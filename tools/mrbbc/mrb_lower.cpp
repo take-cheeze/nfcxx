@@ -22,7 +22,7 @@
 // frame, the home), and the value is the closure's address with the BLK tag. A yield (BLKPUSH to get the method's block,
 // BLKCALL to call it) dispatches on the block number, as a self call does on the method number. A closure is only used
 // while its frame is alive: a block is passed to a method and yielded there, and the program has no way to keep it (a
-// block parameter is refused). A RETURN_BLK sets the pending return of its home, and each call on the way passes it up
+// block parameter is refused when the body reads it: see block_param_unread). A RETURN_BLK sets the pending return of its home, and each call on the way passes it up
 // (emit_unwind_check) until the home's function takes it.
 //
 // Integer operators have an inline fast path when both operands hold (small) integers: a signed compare, and an add,
@@ -84,6 +84,8 @@ struct Shared {
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
+  std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
+  bool top_return = false;                       // a block of the main program has a RETURN_BLK (the main program takes it)
   std::map<const mrb::Irep *, const mrb::Irep *> block_method;  // a block body -> the method body it is made in (at any depth)
   std::set<const mrb::Irep *> method_blocks;     // the block bodies a method makes directly (their creator is the method)
   std::map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
@@ -106,7 +108,7 @@ struct Shared {
 constexpr int kFirstReg = 6;
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
-constexpr long kMaxDepth = 8;
+constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame: four pointers).
 constexpr std::size_t kGcFrameBytes = 32;
@@ -593,12 +595,13 @@ int number_of(const std::map<const mrb::Irep *, int> &ids, const mrb::Irep &body
 // (opt), rest (rest, 0 or 1) and post (post) parameters fill R(1..len) in that order, len = req+opt+rest+post; with keyword
 // parameters, or a `**` parameter (kdict, vm.c's MRB_ASPEC_KDICT: the kwrest local is the keyword hash register itself), the
 // keyword hash is R(len+1); the block slot is R(len+kd+1). A `&nil` parameter (noblock, bit 23) is checked on entry. A body
-// takes these; a block parameter (`&b`, bit 0) and any other bit of the spec are not lowered and make body_params return
-// false, as does a body with no ENTER at pc 0.
+// takes these. A block parameter (`&b`, bit 0) is taken too, as blk: the body must not read its register (block_param_unread).
+// Any other bit of the spec is not lowered and makes body_params return false, as does a body with no ENTER at pc 0.
 struct Params {
   long req = 0, opt = 0, rest = 0, post = 0, kd = 0;
   bool kdict = false;    // a `**` parameter
   bool noblock = false;  // a `&nil` parameter
+  bool blk = false;      // a `&b` parameter (its register is R(block_slot()))
   long len() const { return req + opt + rest + post; }
   long block_slot() const { return len() + kd + 1; }
 };
@@ -613,9 +616,63 @@ bool body_params(const mrb::Irep &body, Params &p) {
   p.post = static_cast<long>((aspec >> 7) & 0x1f);
   p.kdict = ((aspec >> 1) & 0x1u) != 0;
   p.noblock = ((aspec >> 23) & 0x1u) != 0;
+  p.blk = (aspec & 0x1u) != 0;
   p.kd = (static_cast<long>((aspec >> 2) & 0x1f) > 0 || p.kdict) ? 1 : 0;
-  // a block parameter (bit 0); no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
-  return (aspec & 0x1u) == 0 && (aspec >> 24) == 0;
+  // no bit past NOBLOCK (bit 23). p is filled anyway, for report_refusals.
+  return (aspec >> 24) == 0;
+}
+
+// The registers a call with the operand c (n | k << 4) spans past its receiver: the n arguments, the 2k keyword registers, and
+// the block after them (a splat's n = 15 spans more than any body has: that is conservative).
+std::uint32_t callspan(std::uint32_t c) { return (c & 0x0fu) + 2u * (c >> 4); }
+
+// Whether the register of a body's block parameter (p.blk) is never read by the body. The method's block is passed in %2,
+// and BLKPUSH and yield take it from there, so the body reads the parameter only through its register R(block_slot()): mruby
+// copies it into the parameter's local with MOVE (a copy that is not read is fine), and any other instruction that names a
+// register holding it (an operand equal to it, or a call whose registers a..a+n+k+2 span it: SEND, SENDB, SSEND, SSENDB,
+// SUPER, BLKCALL) reads it, and the body is refused (a block is not an object the program can hold).
+bool block_param_unread(const mrb::Irep &body, const Params &p) {
+  if (!p.blk) return true;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  // the registers that hold the block: the parameter's slot, and each register a MOVE copies one of them into
+  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(p.block_slot())};
+  for (bool grew = true; grew;) {
+    grew = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0 && holds.count(in.args.at(0)) == 0) {
+        holds.insert(in.args.at(0));
+        grew = true;
+      }
+    }
+  }
+  for (const mrb::Insn &in : insns) {
+    if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
+    if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) continue;  // the operand is an offset
+    // the operands are registers, except the offset of a conditional jump after its register
+    const std::size_t nops = (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) ? 1 : in.args.size();
+    for (std::size_t i = 0; i < nops; ++i) {
+      if (holds.count(in.args[i]) != 0) return false;
+    }
+    std::uint32_t a = in.args.empty() ? 0 : in.args[0], span = 0;
+    bool is_call = true;
+    switch (in.op) {
+      case mrb::OP_SEND0:
+      case mrb::OP_SSEND0: span = 0; break;
+      case mrb::OP_SEND:
+      case mrb::OP_SENDB:
+      case mrb::OP_SSEND:
+      case mrb::OP_SSENDB: span = callspan(in.args.at(2)); break;
+      case mrb::OP_SUPER: span = callspan(in.args.at(1)); break;
+      case mrb::OP_BLKCALL: span = in.args.at(1); break;
+      default: is_call = false; break;
+    }
+    if (!is_call) continue;
+    for (std::uint32_t r : holds) {
+      if (a <= r && r <= a + span + 2) return false;
+    }
+  }
+  return true;
 }
 
 // Whether a body has only required parameters, the case vm.c's ENTER takes on its fast path: there an empty `**h` splat is
@@ -706,10 +763,13 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
 // is the main program.
 // `method` is the method body that this irep is made in (for a block: the method its chain of blocks starts in; nullptr
 // for the main program and a class body). A block child records it, so that a SUPER in the block finds the method's owner.
-void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const mrb::Irep *method) {
+void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
   const bool child_home_main = kind == Kind::Main || kind == Kind::Class || (kind == Kind::Block && home_main);
+  // whether the home of a child block is the main program (not a class body, nor a method)
+  const bool child_home_prog = kind == Kind::Main || (kind == Kind::Block && home_prog);
+  std::vector<bool> child_prog(irep.reps.size(), false);
   const mrb::Irep *own = kind == Kind::Method ? &irep : method;  // the method the blocks of this irep are made in
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
@@ -733,6 +793,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
   };
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
     if (kind == Kind::Class && in.op == mrb::OP_SSEND) {
       const std::string call = sym_at(irep, in.args[1], in.pc);
       auto &site = sh.attr_sites[{&irep, in.pc}];
@@ -763,6 +824,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
         sh.blocks.push_back(body);
       }
       if (child_home_main) sh.top_blocks.insert(body);
+      if (child_home_prog) sh.main_blocks.insert(body);
+      child_prog[in.args[1]] = child_home_prog;
       if (own != nullptr) sh.block_method[body] = own;
       if (kind == Kind::Method) sh.method_blocks.insert(body);
       // a block made by a block takes the frame of its creator's home (BLOCK passes %4 on), so its depth and that frame
@@ -783,7 +846,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
   for (std::size_t i = 0; i < irep.reps.size(); ++i) {
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
-    collect(sh, irep.reps[i], ck, child_kind[i].second, cm);
+    collect(sh, irep.reps[i], ck, child_kind[i].second, child_prog[i], cm);
   }
 }
 
@@ -802,7 +865,14 @@ const mrb::Irep *upvar_body(const Shared &sh, const mrb::Irep &irep, unsigned le
 // Whether the value of a call's result must be checked for a `return` leaving a block: the calls of a method or a block
 // may run a block that returns out of the method, and the check (mrbbc_unwinding) passes the pending return on.
 void emit_unwind_check(Ctx &c) {
-  if (c.kind == Kind::Main) return;  // a return out of a block always stops at a method on the stack (a home is never main)
+  if (c.kind == Kind::Main) {
+    // a return out of a block of the main program leaves the program (mrbbc_unwind_top takes it into the ret of mrb_irep_0)
+    if (!c.sh.top_return) return;
+    std::string p = c.fresh();
+    c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
+    c.line("(if " + p + " (then (eval (call void &\"mrbbc_unwind_top\" %0 $\"frame\")) (return)))");
+    return;
+  }
   std::string p = c.fresh();
   c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
   c.line("(if " + p + " (then (eval (call void &\"mrbbc_unwind_take\" %0 $\"frame\")) (return)))");
@@ -928,7 +998,8 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
   c.line("(if " + p + " (then");
   c.line("(let " + b + " bool (call bool &\"mrbbc_break_take\" " + dst + " $\"frame\"))");
   c.line("(if " + b + " (then (goto " + lbl(next_pc) + ")))");
-  if (c.kind != Kind::Main) c.line("(eval (call void &\"mrbbc_unwind_take\" %0 $\"frame\"))");
+  c.line(std::string("(eval (call void &\"") + (c.kind == Kind::Main ? "mrbbc_unwind_top" : "mrbbc_unwind_take") +
+         "\" %0 $\"frame\"))");
   c.line("(return)");
   c.line("))");
 }
@@ -965,7 +1036,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && sh.top.count(name) != 0) refuse("is a method of the program (not lowered yet)");
   int code = 0, op = 0;
   const bool is_new = name == "new" && !has_blk;
-  const bool zero = !has_blk && n == 0 && k == 0 && zero_arg_method(name, code);
+  // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
+  const bool zero = n == 0 && k == 0 && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
@@ -1130,11 +1202,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
   if (kind == Kind::Method || kind == Kind::Block) {
-    if (!body_params(irep, pr)) {
+    if (!body_params(irep, pr) || !block_param_unread(irep, pr)) {
       refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
     }
-    if (kind == Kind::Block && (pr.kdict || pr.noblock)) {
-      refuse_or_record(fname, mname, "refused: " + fname + " has a ** or &nil parameter, which a block does not lower yet");
+    if (kind == Kind::Block && pr.noblock) {
+      refuse_or_record(fname, mname, "refused: " + fname + " has a &nil parameter, which a block does not lower yet");
     }
   }
   const long req = pr.req, opt = pr.opt;
@@ -1404,7 +1476,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Main && kind != Kind::Class) refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
         Params bp;
-        if (!body_params(body, bp)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
+        if (!body_params(body, bp) || !block_param_unread(body, bp)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
         // the counts of vm.c's check: the required and post parameters at least, and the rest's -1 or the most (the
         // required, optional and post ones); the flags: bit 0 says the method takes keyword arguments, bit 1 that it has
         // only required parameters (vm.c's ENTER fast path, see fast_params)
@@ -1490,12 +1562,30 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_keyend\" " + c.reg(c.kdict) + "))");
         break;
       case mrb::OP_BLKPUSH: {
-        // R[a] = the block of this method (vm.c: a nil block is "unexpected yield"); only the method's own block (level 0)
-        if (kind != Kind::Method || (x[1] & 0xf) != 0) {
+        // R[a] = the block of this method (vm.c: a nil block is "unexpected yield"); the method's own block (level 0) is %2.
+        // In a block made directly by a method (level 1) or by a block of one (level 2), the method's block is its register
+        // R(block_slot) in the method's frame (%3 or %4, the home, where the method's ENTER copied it). vm.c's operand b
+        // gives that register as m1, r, m2 and kd (the method's parameters): it must be the method's block slot.
+        const unsigned lv = x[1] & 0xf;
+        if (kind == Kind::Method && lv == 0) {
+          c.line("(eval (call void &\"mrbbc_blk_load\" " + c.reg(x[0]) + " %2))");
+          break;
+        }
+        const bool level1 = kind == Kind::Block && lv == 1 && sh.depth.at(&irep) == 1 && sh.method_blocks.count(&irep) != 0;
+        const bool level2 = kind == Kind::Block && lv == 2 && sh.depth.at(&irep) == 2 && sh.block_method.count(&irep) != 0;
+        if (!level1 && !level2) {
           throw Refused("refused: BLKPUSH of a block other than the method's own is not lowered yet (pc " +
                         std::to_string(in.pc) + ")");
         }
-        c.line("(eval (call void &\"mrbbc_blk_load\" " + c.reg(x[0]) + " %2))");
+        const mrb::Irep *method = sh.block_method.at(&irep);
+        const long slot = params_of(*method).block_slot();
+        const long m1 = (x[1] >> 11) & 0x3f, r = (x[1] >> 10) & 0x1, m2 = (x[1] >> 5) & 0x1f, kd = (x[1] >> 4) & 0x1;
+        if (m1 + r + m2 + kd + 1 != slot) {
+          throw Refused("refused: BLKPUSH of a block of another method is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        }
+        const std::string p = c.fresh();
+        c.line("(let " + p + " (ptr unsigned_char) (offset " + (level1 ? "%3" : "%4") + " " + num(kV() * slot) + "))");
+        c.line("(eval (call void &\"mrbbc_blk_load\" " + c.reg(x[0]) + " " + p + "))");
         break;
       }
       case mrb::OP_BLKCALL: {
@@ -1841,9 +1931,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Block) {
           throw Refused("refused: RETURN_BLK outside a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
-        if (sh.top_blocks.count(&irep) != 0) {
-          throw Refused("refused: a return from a block of the top level is not lowered yet (pc " + std::to_string(in.pc) +
-                        ")");
+        if (sh.top_blocks.count(&irep) != 0 && sh.main_blocks.count(&irep) == 0) {
+          throw Refused("refused: a return from a block of a class body is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         c.line("(eval (call void &\"mrbbc_return_block\" " + c.reg(x[0]) + " %4))");
         c.line("(return)");
@@ -1994,7 +2083,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   } reset;
   g_report = &out;
   Shared sh;
-  collect(sh, module.root, Kind::Main, true, nullptr);
+  collect(sh, module.root, Kind::Main, true, true, nullptr);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
@@ -2020,7 +2109,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   const mrb::Irep &root = module.root;
   Shared sh;
-  collect(sh, root, Kind::Main, true, nullptr);
+  collect(sh, root, Kind::Main, true, true, nullptr);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = static_cast<int>(m);
     std::string name;
