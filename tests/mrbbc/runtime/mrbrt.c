@@ -136,6 +136,7 @@ typedef struct MClass {
   const char *key, *name;
   char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
   MDef *defs;
+  MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
   MIvar *ivars;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
@@ -551,7 +552,28 @@ void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, i
   set_owner(id, cls_of(cls));
 }
 
+/* def recv.name: the singleton method of a class. Only a class has a singleton list here: another receiver is a TypeError
+ * (a singleton method of an object is not lowered yet). */
+void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags) {
+  if (tag_of(recv) != MRBBC_CLS) mrbbc_raise("TypeError", "a singleton method is defined on a class (not lowered yet for other objects)");
+  add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
+  set_owner(id, cls_of(recv));
+}
+
+/* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
+static MDef *find_sdef_chain(MClass *c, const char *name) {
+  for (; c != NULL; c = c->super) {
+    MDef *d = find_def(c->sdefs, name);
+    if (d != NULL) return d;
+  }
+  return NULL;
+}
+
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
+  if (tag_of(self) == MRBBC_CLS) {
+    MDef *s = find_sdef_chain(cls_of(self), name);
+    if (s != NULL) return check_arity(s, argc, kw);
+  }
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : object_cls();
   MDef *d = find_chain(start, name, NULL);
   if (d != NULL) return check_arity(d, argc, kw);
@@ -579,7 +601,11 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
     if (where == object_cls()) private_error(recv, name);  /* a top-level def is a private method of Object */
     return check_arity(d, argc, kw);
   }
-  if (tag_of(recv) == MRBBC_CLS && find_def(object_cls()->defs, name) != NULL) private_error(recv, name);
+  if (tag_of(recv) == MRBBC_CLS) {
+    MDef *s = find_sdef_chain(cls_of(recv), name);
+    if (s != NULL) return check_arity(s, argc, kw);
+    if (find_def(object_cls()->defs, name) != NULL) private_error(recv, name);
+  }
   return -1;
 }
 
@@ -2504,6 +2530,7 @@ static void traverse(const void *p) {
       const MClass *c = p;
       const MConst *e;
       mark_obj(c->defs);
+      mark_obj(c->sdefs);
       mark_obj(c->ivars);
       mark_obj(c->super);
       mark_obj(c->next);

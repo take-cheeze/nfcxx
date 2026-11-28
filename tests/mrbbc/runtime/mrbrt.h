@@ -109,6 +109,7 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
  * mrbbc_find_init is the initialize of a new object (-1 when there is none and no argument was given). */
 void mrbbc_def(const char *name, int id, long min, long max, int flags);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
+void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
