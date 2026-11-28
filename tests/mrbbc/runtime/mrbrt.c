@@ -125,6 +125,13 @@ typedef struct MIvar {
   struct MIvar *next;
 } MIvar;
 
+/* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
+typedef struct MConst {
+  const char *name;
+  MV val;
+  struct MConst *next;
+} MConst;
+
 typedef struct MClass {
   const char *key, *name;
   char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
@@ -132,6 +139,8 @@ typedef struct MClass {
   MIvar *ivars;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
+  int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
+  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
 } MClass;
 
 typedef struct MObj {
@@ -632,6 +641,23 @@ static MClass *find_class(const char *key) {
   return NULL;
 }
 
+/* a class or module by its full name (A::B for a nested one) */
+static MClass *find_full(const char *name) {
+  MClass *c;
+  for (c = class_registry; c != NULL; c = c->next) {
+    if (strcmp(c->name, name) == 0) return c;
+  }
+  return NULL;
+}
+
+static MConst *const_find(const MClass *c, const char *name) {
+  MConst *e;
+  for (e = c->consts; e != NULL; e = e->next) {
+    if (strcmp(e->name, name) == 0) return e;
+  }
+  return NULL;
+}
+
 /* The names of the classes and modules of mruby's core: the program does not reopen or read them (not lowered). */
 static int core_name(const char *name) {
   static const char *const names[] = {
@@ -647,7 +673,7 @@ static int core_name(const char *name) {
   return 0;
 }
 
-void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
+static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module) {
   MClass *outer = object_cls(), *c, *sup = NULL;
   if (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "reopening a host class is not lowered yet");
@@ -669,6 +695,11 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
     outer = cls_of(target);
   }
   c = find_class(name);
+  if (c != NULL && c->is_module != is_module) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s is not a %s", c->name, is_module ? "module" : "class");
+    mrbbc_raise("TypeError", msg);
+  }
   if (c == NULL) {
     if (core_name(name)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
     c = gc_alloc(GC_CLS, sizeof *c);
@@ -685,7 +716,9 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
     }
     c->defs = NULL;
     c->ivars = NULL;
-    c->super = sup != NULL ? sup : object_cls();
+    c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
+    c->is_module = is_module;
+    c->consts = NULL;
     c->next = class_registry;
     class_registry = c;
   } else if (sup != NULL && c->super != sup) {
@@ -696,9 +729,59 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
   set_obj(dst, MRBBC_CLS, c);
 }
 
+void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
+  define_type(dst, cbase, super, name, target, 0);
+}
+
+/* MODULE: a module of the given name under the same outer scope as a class (it has no superclass) */
+void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) {
+  MV nil = nil_value();
+  define_type(dst, cbase, &nil, name, target, 1);
+}
+
+/* Foo::X: a constant of the class (or module) cbase, else a class named Foo::X; NameError when neither is defined */
+void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
+  MClass *c;
+  MConst *e;
+  char full[512];
+  if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  c = cls_of(cbase);
+  e = const_find(c, name);
+  if (e != NULL) { *dst = e->val; return; }
+  snprintf(full, sizeof full, "%s::%s", c->name, name);
+  c = find_full(full);
+  if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
+  {
+    char msg[600];
+    snprintf(msg, sizeof msg, "uninitialized constant %s", full);
+    mrbbc_raise("NameError", msg);
+  }
+}
+
+/* Foo::X = v (target is the class body's class) and X = v at the top level (the object's constants) */
+void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
+  MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+  MConst *e = const_find(c, name);
+  if (e == NULL) {
+    e = alloc(sizeof *e);
+    e->name = name;
+    e->next = c->consts;
+    c->consts = e;
+  }
+  e->val = *val;
+}
+
+void mrbbc_setconst_object(const char *name, const MV *val) {
+  MV top;
+  set_obj(&top, MRBBC_CLS, object_cls());
+  mrbbc_setconst(&top, name, val);
+}
+
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 
 void mrbbc_getconst(MV *dst, const char *name) {
+  MConst *top = const_find(object_cls(), name);
+  if (top != NULL) { *dst = top->val; return; }
   if (host_constant(dst, name)) return;
   MClass *c = find_class(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
@@ -1758,6 +1841,15 @@ void mrbbc_strcat(MV *dst, const MV *src) {
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
   MV r;
   switch (m) {
+    case MRBBC_M_NAME:
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv)->is_module) no_method("name", recv);
+      r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name));
+      break;
+    case MRBBC_M_SUPERCLASS:
+      if (tag_of(recv) != MRBBC_CLS || cls_of(recv)->is_module) no_method("superclass", recv);
+      if (cls_of(recv)->super == NULL) r = nil_value();
+      else set_obj(&r, MRBBC_CLS, cls_of(recv)->super);
+      break;
     case MRBBC_M_TO_S:
       switch (tag_of(recv)) {
         case MRBBC_STR: r = *recv; break;
@@ -2410,10 +2502,12 @@ static void traverse(const void *p) {
     case GC_DEF: mark_obj(((const MDef *)p)->next); break;
     case GC_CLS: {
       const MClass *c = p;
+      const MConst *e;
       mark_obj(c->defs);
       mark_obj(c->ivars);
       mark_obj(c->super);
       mark_obj(c->next);
+      for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
       break;
     }
     case GC_CLO: mark_value(&((const Clo *)p)->self); break;

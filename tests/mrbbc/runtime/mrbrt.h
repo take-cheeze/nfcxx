@@ -217,7 +217,7 @@ enum mrbbc_op {
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
-                    MRBBC_M_FIRST, MRBBC_M_JOIN };
+                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
@@ -314,6 +314,11 @@ void mrbbc_ivar_value(MV *dst, const MV *self, long i);
 /* whether a program object's class defines the method (no raise) */
 int mrbbc_responds(const MV *recv, const char *name);
 void mrbbc_ary_set(MV *ary, long i, const MV *v);
+/* classes and modules: a module (MODULE), a constant of a class by path (Foo::X), and constants set in a body or at the top level */
+void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
+void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
+void mrbbc_setconst(const MV *target, const char *name, const MV *val);
+void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
