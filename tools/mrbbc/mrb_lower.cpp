@@ -52,7 +52,8 @@ constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
 constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe = 5, kOpGt = 6, kOpGe = 7, kOpEq = 8,
               kOpNeq = 9;
 // The methods of SEND0 (enum mrbbc_method).
-constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6;
+constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
+    kMSuperclass = 8;
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -532,6 +533,8 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "inspect") code = kMInspect;
   else if (name == "first") code = kMFirst;
   else if (name == "join") code = kMJoin;
+  else if (name == "name") code = kMName;
+  else if (name == "superclass") code = kMSuperclass;
   else return false;
   return true;
 }
@@ -1732,6 +1735,34 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_getconst\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) +
                "\"))");
         break;
+      case mrb::OP_GETMCNST:
+        // R[a] = R[a]::Syms[b]: a constant of the class (or module) R[a] names, else a class of the full name (mrbbc_getmcnst)
+        c.line("(eval (call void &\"mrbbc_getmcnst\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
+               symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"))");
+        break;
+      case mrb::OP_SETCONST: {
+        // Syms[b] = R[a] in the class body (self is the class), or at the top level (the object's constants)
+        if (kind == Kind::Main) {
+          c.line("(eval (call void &\"mrbbc_setconst_object\" @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " +
+                 c.reg(x[0]) + "))");
+        } else if (kind == Kind::Class) {
+          c.line("(eval (call void &\"mrbbc_setconst\" " + c.reg(0) + " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) +
+                 "\" " + c.reg(x[0]) + "))");
+        } else {
+          throw Refused("refused: SETCONST in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        }
+        break;
+      }
+      case mrb::OP_MODULE: {
+        // R[a] = the module Syms[b], under the same outer scope as a CLASS (its cbase R[a], else the body's class, else the top)
+        if (kind != Kind::Main && kind != Kind::Class) {
+          throw Refused("refused: MODULE in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        }
+        const std::string target = kind == Kind::Class ? c.reg(0) : c.reg(x[0]);
+        c.line("(eval (call void &\"mrbbc_module\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
+               symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
+        break;
+      }
       case mrb::OP_CLASS: {
         // R[a] = the class Syms[b] with superclass R[a+1] (nil: Object). It is defined under the class its cbase R[a] names,
         // else under the class body's own class (self), else at the top level; an existing class of the name is reopened.
