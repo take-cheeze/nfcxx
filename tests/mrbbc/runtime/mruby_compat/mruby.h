@@ -334,6 +334,11 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
   }
 }
 
+/* the function type of a method (mruby's mrb_func_t); the registration is a no-op here, see mrb_define_module_function */
+typedef mrb_value (*mrb_func_t)(mrb_state *M, mrb_value self);
+/* GC protection: the runtime's collector scans its own frames, so a value held in C needs no registration here */
+static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v; }
+
 /* ---- helpers for the rest of milestone 2 (strings, hashes, types, pointers, constants) ---- */
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER

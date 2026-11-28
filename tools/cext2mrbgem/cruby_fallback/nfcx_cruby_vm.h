@@ -4,6 +4,10 @@
 #ifndef NFCX_CRUBY_VM_H
 #define NFCX_CRUBY_VM_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 
 /* Boots the embedded VM once and requires the original extension at so_path (an absolute path to its .so). Returns 0 on
@@ -26,5 +30,9 @@ int nfcx_cruby_handle_new(const char *recv_path, const char *ctor, int argc, con
 int nfcx_cruby_handle_release(long id, char *err, size_t errlen);
 
 /* A receiver path naming a handle is "#<index>", as nfcx_cruby_call takes it. */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
