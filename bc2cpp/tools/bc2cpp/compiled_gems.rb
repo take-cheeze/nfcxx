@@ -841,6 +841,9 @@ def bc2cpp_compiled_gem_job(spec, gems_root)
     # CONST_DEF_ELIDE (const_def_elide.rb): a build without the bytecode interpreter runs no Ruby the generation
     # does not compile.
     'BC2CPP_VM_FREE' => spec.build.cc.defines.flatten.include?('MRB_VM_FREE') ? '1' : '0',
+    # ROM_CLASS_CELLS (program_class_slots.rb): a build that defines BC2CPP_ROM_CLASS_CELLS links cells its ROM class
+    # graph chooses.
+    'BC2CPP_ROM_CLASS_CELLS' => spec.build.cc.defines.flatten.include?('BC2CPP_ROM_CLASS_CELLS') ? '1' : '0',
     # IMPLICIT_STATE (implicit_state.rb): a build whose C++ defines BC2CPP_IMPLICIT_STATE has one mrb_state.
     'BC2CPP_IMPLICIT_STATE' => bc2cpp_implicit_state(spec) ? '1' : '0',
     # ABSENT_CLASSES (rbs_signatures.rb): the classes this build's world leaves out (DEBUG_TOOLS).

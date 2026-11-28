@@ -2269,18 +2269,23 @@ class CodeGen
 
     universe = @program_class_universe
     digest, include = ProgramClassSlots.include_line(universe, defined)
-    slots = ProgramClassSlots.slots_name(digest)
     extras = @owner_class_extras || 0
     out << include
-    clear = +"  for (struct RClass*& c : #{slots}) c = nullptr;\n"
+    # ROM_CLASS_CELLS (program_class_slots.rb): slot i is the cell the link put at i; the link's reset clears its RAM
+    # cells, and the gem's init has the link check that a ROM cell is this VM's class (emit_gem_hooks).
+    cells = ProgramClassSlots.cells?
+    slots = cells ? ProgramClassSlots.cells_name(digest) : ProgramClassSlots.slots_name(digest)
+    at = cells ? "*#{slots}[i]" : "#{slots}[i]"
+    clear = cells ? +"  #{ProgramClassSlots.reset_name(digest)}();\n" : +"  for (struct RClass*& c : #{slots}) c = nullptr;\n"
+    @owner_class_claim = ProgramClassSlots.claim_name(digest) if cells
     if extras.zero?
-      out << "static inline struct RClass*& bc2cpp_owner_class_slot(int i) { return #{slots}[i]; }\n"
+      out << "static inline struct RClass*& bc2cpp_owner_class_slot(int i) { return #{at}; }\n"
     else
       gem_owners = owner_class_table_owners(entries).drop(universe.size)
       out << "// PROGRAM_CLASS_SLOTS: the gem's own slots: #{gem_owners.join(', ')}\n"
       out << "static struct RClass* bc2cpp_owner_class_xslots[#{extras}] = {};\n"
       out << "static inline struct RClass*& bc2cpp_owner_class_slot(int i) {\n" \
-             "  return i < #{universe.size} ? #{slots}[i] : bc2cpp_owner_class_xslots[i - #{universe.size}];\n" \
+             "  return i < #{universe.size} ? #{at} : bc2cpp_owner_class_xslots[i - #{universe.size}];\n" \
              "}\n"
       clear << "  for (struct RClass*& c : bc2cpp_owner_class_xslots) c = nullptr;\n"
     end

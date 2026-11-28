@@ -552,6 +552,28 @@ Dir.mktmpdir('bc2cpp-pcs') do |dir|
   suite.check('BC2CPP_PROGRAM_CLASS_SLOTS=0 numbers the gem table 0...n and includes no program table',
               off_names == %w[bc2cpp_owner_class_0 bc2cpp_owner_class_1] && !off_text.include?('bc2cpp_pw_class_') &&
               off_text.include?('static struct RClass* bc2cpp_owner_class_slots[2] = {};'))
+  ENV[ProgramClassSlots::CELLS_KEY] = '1'
+  cells = pcs_gen(PCS_REGISTRY, PCS_SUPER)
+  cells.owner_class_fn_name('Alpha')
+  cells_text = cells.emit_owner_class_cache
+  cells_hooks = cells.emit_gem_hooks
+  ENV.delete(ProgramClassSlots::CELLS_KEY)
+  cells_header = Dir[File.join(dir, 'bc2cpp_pw_classes_*.hxx')].find { |h| File.read(h).include?('bc2cpp_pw_class_cells_') }.to_s
+  d = cells_header[/bc2cpp_pw_classes_(\h{16})\.hxx\z/, 1]
+  owners_file = cells_header.sub(/\.hxx\z/, '.owners')
+  suite.check('ROM_CLASS_CELLS: a header of its own, and an owners file of each slot\'s path in slot order',
+              d && d != header[/\h{16}(?=\.hxx\z)/] && File.file?(owners_file) &&
+                File.read(owners_file).lines.map(&:chomp) == universe.map { |o| o.sub(/\.singleton\z/, '') })
+  suite.check('ROM_CLASS_CELLS: the header declares the link\'s cells, reset and claim, and no table',
+              d && File.read(cells_header).include?("extern \"C\" struct RClass** const bc2cpp_pw_class_cells_#{d}[#{n}];") &&
+                File.read(cells_header).include?("extern \"C\" void bc2cpp_pw_class_reset_#{d}(void);") &&
+                File.read(cells_header).include?("extern \"C\" void bc2cpp_pw_class_claim_#{d}(mrb_state*);") &&
+                !File.read(cells_header).include?('bc2cpp_pw_class_slots_'))
+  suite.check('ROM_CLASS_CELLS: a slot is its cell, the reset is the link\'s, and the gem init claims before any read',
+              d && cells_text.include?("return *bc2cpp_pw_class_cells_#{d}[i]; }") &&
+                cells_text.include?("  bc2cpp_pw_class_reset_#{d}();\n") &&
+                cells_hooks.include?("  bc2cpp_reset_owner_classes();\n  bc2cpp_pw_class_claim_#{d}(M);\n") &&
+                !a.emit_gem_hooks.include?('bc2cpp_pw_class_claim_'))
   ENV.delete(RuntimeHeader::DIR_KEY)
   suite.check('no runtime header directory (a fixture world) keeps the gem table',
               pcs_gen(PCS_REGISTRY, PCS_SUPER).instance_variable_get(:@program_class_universe).nil?)
