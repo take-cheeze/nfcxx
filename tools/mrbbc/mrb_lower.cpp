@@ -1387,7 +1387,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = the symbol of the method Syms[b], defined as the body of child c on the target class (Object here, the
         // only class a program of this subset defines methods on); the body is a function of its own (mrb_m<number>).
         // DEF is the second half of a wide def (TCLASS a; METHOD a+1 c; DEF a b), whose c is the METHOD's. SDEF defines
-        // it on the singleton class of R[a] (a class: mrbbc_def_singleton raises TypeError for another receiver).
+        // it on the singleton class of R[a] (a class or an ordinary object; mrbbc_def_singleton raises TypeError for another
+        // receiver).
         std::uint32_t child = 0;
         if (in.op == mrb::OP_TDEF || in.op == mrb::OP_SDEF) {
           child = x[2];
