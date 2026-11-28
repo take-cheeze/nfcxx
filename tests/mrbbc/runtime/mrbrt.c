@@ -1864,17 +1864,87 @@ void mrbbc_strcat(MV *dst, const MV *src) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The builtin classes of the values that are not program objects or classes, and BasicObject. They are made on first use
+ * and rooted by the collector (mark_roots). They are not constants: the constant lookup does not reach them, so a program
+ * that names one is refused there. Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module <
+ * Object; Object's superclass is BasicObject (super_cls). */
+enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
+       BC_MODULE, BC_COUNT };
+static MClass *bcls[BC_COUNT];
+static MClass *basic_cls;
+
+static MClass *basic_object_cls(void) {
+  if (basic_cls == NULL) {
+    MClass *c = gc_alloc(GC_CLS, sizeof *c);
+    c->key = c->name = "BasicObject";
+    basic_cls = c;
+  }
+  return basic_cls;
+}
+
+static MClass *builtin_cls(int k) {
+  static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
+                                               "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module"};
+  MClass *sup, *c;
+  if (bcls[k] != NULL) return bcls[k];
+  sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = names[k];
+  c->super = sup;
+  bcls[k] = c;
+  return c;
+}
+
+/* the superclass mruby gives a class: Object's is BasicObject, and BasicObject has none */
+static MClass *super_cls(MClass *c) {
+  if (c == object_cls()) return basic_object_cls();
+  return c->super;
+}
+
+/* the class Object#class gives a value: a program object's class, Class or Module for a class value (by is_module), and the
+ * builtin class of the other tags. NULL for a foreign value. */
+static MClass *class_of_value(const MV *v) {
+  switch (tag_of(v)) {
+    case MRBBC_OBJ: return obj_of(v)->cls;
+    case MRBBC_CLS: return builtin_cls(cls_of(v)->is_module ? BC_MODULE : BC_CLASS);
+    case MRBBC_NIL: return builtin_cls(BC_NIL);
+    case MRBBC_TRUE: return builtin_cls(BC_TRUE);
+    case MRBBC_FALSE: return builtin_cls(BC_FALSE);
+    case MRBBC_INT: return builtin_cls(BC_INTEGER);
+    case MRBBC_STR: return builtin_cls(BC_STRING);
+    case MRBBC_ARY: return builtin_cls(BC_ARRAY);
+    case MRBBC_HASH: return builtin_cls(BC_HASH);
+    case MRBBC_SYM: return builtin_cls(BC_SYMBOL);
+    case MRBBC_BLK: return builtin_cls(BC_PROC);
+    default: return NULL;
+  }
+}
+
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
   MV r;
   switch (m) {
     case MRBBC_M_NAME:
-      if (tag_of(recv) != MRBBC_CLS || cls_of(recv)->is_module) no_method("name", recv);
-      r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name));
+      /* this mruby (4.0) defines no Module#name, so every receiver raises NoMethodError, as it does */
+      no_method("name", recv);
       break;
     case MRBBC_M_SUPERCLASS:
       if (tag_of(recv) != MRBBC_CLS || cls_of(recv)->is_module) no_method("superclass", recv);
-      if (cls_of(recv)->super == NULL) r = nil_value();
-      else set_obj(&r, MRBBC_CLS, cls_of(recv)->super);
+      if (super_cls(cls_of(recv)) == NULL) r = nil_value();
+      else set_obj(&r, MRBBC_CLS, super_cls(cls_of(recv)));
+      break;
+    case MRBBC_M_CLASS: {
+      MClass *c = class_of_value(recv);
+      if (c == NULL) mrbbc_raise("NotImplementedError", "class of this value is not lowered yet");
+      set_obj(&r, MRBBC_CLS, c);
+      break;
+    }
+    case MRBBC_M_FROZEN:
+      /* immediates are frozen; a program object, a class, and a String, Array or Hash are not (freeze is not lowered) */
+      switch (tag_of(recv)) {
+        case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: r = bool_value(1); break;
+        case MRBBC_OBJ: case MRBBC_CLS: case MRBBC_STR: case MRBBC_ARY: case MRBBC_HASH: r = bool_value(0); break;
+        default: mrbbc_raise("NotImplementedError", "frozen? of this value is not lowered yet");
+      }
       break;
     case MRBBC_M_TO_S:
       switch (tag_of(recv)) {
@@ -1946,6 +2016,62 @@ static MV to_s_string(const MV *v) {
   mrbbc_send0(&r, v, MRBBC_M_TO_S);
   if (tag_of(&r) != MRBBC_STR) mrbbc_raise("NotImplementedError", "to_s of an instance that gives no string is not lowered yet");
   return r;
+}
+
+/* recv.is_a?(arg) (vm.c's obj_is_kind_of): the class of recv or one of its superclasses is arg. A module is never an
+ * ancestor here, since include is not lowered. recv.respond_to?(arg) (mrb_respond_to): the program defines the name on
+ * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
+ * names are not listed. */
+void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MClass *from;
+  int ans = 0;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *recv;
+  roots[1] = *arg;
+  from = class_of_value(&roots[0]);
+  if (from == NULL) mrbbc_raise("NotImplementedError", "a reflection method of this value is not lowered yet");
+  if (which == MRBBC_R_IS_A) {
+    if (tag_of(&roots[1]) != MRBBC_CLS) {
+      /* mruby's message is the argument's to_s (mrb_obj_as_string) */
+      MV s = to_s_string(&roots[1]);
+      char msg[256];
+      long n = str_of(&s)->len < 200 ? str_of(&s)->len : 200;
+      if (mrbbc_unwinding()) { mrbbc_gc_leave(&frame); return; }
+      snprintf(msg, sizeof msg, "%.*s is not class/module", (int)n, str_of(&s)->p);
+      mrbbc_raise("TypeError", msg);
+    }
+    if (!cls_of(&roots[1])->is_module) {
+      MClass *c;
+      for (c = from; c != NULL && ans == 0; c = super_cls(c)) ans = c == cls_of(&roots[1]);
+    }
+  } else {
+    char name[256];
+    const char *key;
+    MClass *where = NULL;
+    if (tag_of(&roots[1]) == MRBBC_SYM) {
+      key = sym_of(&roots[1]);
+    } else if (tag_of(&roots[1]) == MRBBC_STR && str_of(&roots[1])->len < (long)sizeof name) {
+      long n = str_of(&roots[1])->len;
+      memcpy(name, str_of(&roots[1])->p, (size_t)n);
+      name[n] = '\0';
+      key = name;
+    } else {
+      Buf b = BUF_INIT;
+      char msg[256];
+      inspect_value(&b, &roots[1]);
+      snprintf(msg, sizeof msg, "%.*s is not a symbol nor a string", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
+      buf_release(&b);
+      mrbbc_raise("TypeError", msg);
+    }
+    if (find_chain(from, key, &where) != NULL) ans = 1;
+    else if (find_chain(from, "respond_to_missing?", &where) != NULL)
+      mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
+    else mrbbc_raise("NotImplementedError", "respond_to? of a name the program does not define is not lowered yet");
+  }
+  mrbbc_gc_leave(&frame);
+  *dst = bool_value(ans);
 }
 
 /* A block is either a closure of the module or a Symbol as vm.c's SENDB accepts (&:first, for example). */
@@ -2599,6 +2725,8 @@ static void scan_frames(void) {
 static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
+  mark_obj(basic_cls);
+  for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
   mark_obj(object_cls()->ivars);
