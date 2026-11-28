@@ -866,7 +866,9 @@ class CodeGen
   # mrblib load. It runs each core unit in file order; extern "C" because mrblib.c declares it in C.
   def emit_core_class_units(class_units)
     calls = class_units.map { |unit| "  bc2cpp_top_unit_#{unit[:name]}(M);\n" }.join
-    "extern \"C\" void bc2cpp_core_class_units(mrb_state* M) {\n#{calls}}\n"
+    # ROM_CLASS_CELLS: these run in mrb_open, before any gem's init claims (emit_gem_hooks).
+    claim = @owner_class_claim && !calls.empty? ? "  #{@owner_class_claim}(M);\n" : ''
+    "extern \"C\" void bc2cpp_core_class_units(mrb_state* M) {\n#{claim}#{calls}}\n"
   end
 
   def emit_gem_hooks(class_units: [], top_level: false)
@@ -887,7 +889,10 @@ class CodeGen
         bc2cpp_reset_direct_construct_classes();
       }
     CPP
-    hooks.sub("  bc2cpp_reset_owner_classes();\n  bc2cpp_set_instance_tts", "  bc2cpp_reset_owner_classes();\n#{unit_calls}#{top_level ? "  bc2cpp_top_level_statements(M);\n" : ''}  bc2cpp_set_instance_tts")
+    # ROM_CLASS_CELLS: before any slot is read, the link's claim (program_class_slots.rb) stops a VM its ROM cells are
+    # not the classes of.
+    claim = @owner_class_claim ? "  #{@owner_class_claim}(M);\n" : ''
+    hooks.sub("  bc2cpp_reset_owner_classes();\n  bc2cpp_set_instance_tts", "  bc2cpp_reset_owner_classes();\n#{claim}#{unit_calls}#{top_level ? "  bc2cpp_top_level_statements(M);\n" : ''}  bc2cpp_set_instance_tts")
   end
 
 
