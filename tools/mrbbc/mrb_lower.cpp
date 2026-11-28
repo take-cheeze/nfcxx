@@ -34,6 +34,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <tuple>
@@ -50,10 +51,10 @@ namespace {
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
 constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe = 5, kOpGt = 6, kOpGe = 7, kOpEq = 8,
-              kOpNeq = 9;
+              kOpNeq = 9, kOpPow = 10;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
-    kMSuperclass = 8, kMClass = 9, kMFrozen = 10;
+    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 
@@ -539,6 +540,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "superclass") code = kMSuperclass;
   else if (name == "class") code = kMClass;
   else if (name == "frozen?") code = kMFrozen;
+  else if (name == "to_i") code = kMToI;
   else return false;
   return true;
 }
@@ -563,6 +565,7 @@ bool binary_method(const std::string &name, int &op) {
   else if (name == "<=") op = kOpLe;
   else if (name == ">") op = kOpGt;
   else if (name == ">=") op = kOpGe;
+  else if (name == "**") op = kOpPow;
   else return false;
   return true;
 }
@@ -982,11 +985,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
+  const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !iterate && !host)
+  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !iterate && !host && !round)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1035,6 +1039,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
   } else if (binary) {
     call_binop(c, op, c.reg(a), c.reg(a), c.reg(a + 1));
+  } else if (round) {
+    // the digits are R[a+1] when given; a call with none passes R[a] (not read)
+    c.line("(eval (call void &\"mrbbc_round\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
+           c.reg(n ? a + 1 : a) + "))");
   } else {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   }
@@ -1341,12 +1349,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_ADDILV: emit_immediate(c, kOpAdd, x[0], x[2]); break;
       case mrb::OP_SUBILV: emit_immediate(c, kOpSub, x[0], x[2]); break;
       case mrb::OP_LOADL: {
-        // an integer constant of the pool (LOADI32's range or wider); other constants are refused
+        // an integer or a Float constant of the pool (LOADI32's range or wider); other constants are refused
         if (x[1] >= irep.pool.size()) {
           throw std::runtime_error("malformed: LOADL at pc " + std::to_string(in.pc) + " reads pool entry " +
                                    std::to_string(x[1]) + " of " + std::to_string(irep.pool.size()));
         }
         const mrb::Pool &k = irep.pool[x[1]];
+        if (k.kind == mrb::Pool::Kind::Float) {
+          // a Float constant: its bits (IEEE 754 binary64) make the value (mrbbc_flt_new, a boxed Float in the word layouts)
+          std::int64_t bits;
+          std::memcpy(&bits, &k.f, sizeof bits);
+          c.line("(eval (call void &\"mrbbc_flt_new\" " + c.reg(x[0]) + " (const long_long " + num(bits) + ")))");
+          break;
+        }
         std::int64_t value = k.i;
         if (k.kind == mrb::Pool::Kind::BigInt) {
           if (!bigint_value(k, value)) {
@@ -1354,8 +1369,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                           std::to_string(in.pc) + ")");
           }
         } else if (k.kind != mrb::Pool::Kind::Int) {
-          throw Refused("refused: LOADL of a non-integer constant is not lowered yet (pc " + std::to_string(in.pc) +
-                        ")");
+          throw Refused("refused: LOADL of a string constant is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         store_int_const(c, c.reg(x[0]), value);
         break;
