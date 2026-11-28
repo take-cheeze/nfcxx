@@ -713,7 +713,9 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
   const mrb::Irep *own = kind == Kind::Method ? &irep : method;  // the method the blocks of this irep are made in
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
-  auto add_def = [&](std::uint32_t child, std::uint32_t sym, std::size_t pc) {
+  // singleton: a def obj.name (SDEF), a method of the receiver's singleton class, dispatched like a name of a class body
+  // and never a top-level method
+  auto add_def = [&](std::uint32_t child, std::uint32_t sym, std::size_t pc, bool singleton) {
     const mrb::Irep *body = &child_at(irep, child, pc);
     if (sh.method_ids.count(body) == 0) {
       sh.method_ids[body] = static_cast<int>(sh.methods.size());
@@ -722,8 +724,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
     sh.method_names[body] = name;
-    if (kind == Kind::Class) sh.in_class.insert(name);
-    if (kind == Kind::Main) {
+    if (singleton || kind == Kind::Class) sh.in_class.insert(name);
+    if (!singleton && kind == Kind::Main) {
       sh.top.insert(name);
       sh.top_methods[name].push_back(body);
     }
@@ -749,9 +751,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, const
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
     }
     if (in.op == mrb::OP_TDEF) {
-      add_def(in.args[2], in.args[1], in.pc);
+      add_def(in.args[2], in.args[1], in.pc, false);
+    } else if (in.op == mrb::OP_SDEF) {
+      add_def(in.args[2], in.args[1], in.pc, true);
     } else if (const mrb::Insn *def = wide_def(insns, i)) {
-      add_def(in.args[1], def->args[1], in.pc);
+      add_def(in.args[1], def->args[1], in.pc, false);
     } else if (in.op == mrb::OP_BLOCK) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (sh.block_ids.count(body) == 0) {
@@ -1249,6 +1253,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_MOVE:
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[1]) + ")");
         break;
+      case mrb::OP_LOADSELF:  // R[a] = self, which is R[0] in every irep (the receiver of def self.name)
+        c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+        break;
       case mrb::OP_LOADI__1: store_int_const(c, c.reg(x[0]), -1); break;
       case mrb::OP_LOADI_0:
       case mrb::OP_LOADI_1:
@@ -1375,12 +1382,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         break;
       case mrb::OP_DEF:
-      case mrb::OP_TDEF: {
+      case mrb::OP_TDEF:
+      case mrb::OP_SDEF: {
         // R[a] = the symbol of the method Syms[b], defined as the body of child c on the target class (Object here, the
         // only class a program of this subset defines methods on); the body is a function of its own (mrb_m<number>).
-        // DEF is the second half of a wide def (TCLASS a; METHOD a+1 c; DEF a b), whose c is the METHOD's.
+        // DEF is the second half of a wide def (TCLASS a; METHOD a+1 c; DEF a b), whose c is the METHOD's. SDEF defines
+        // it on the singleton class of R[a] (a class: mrbbc_def_singleton raises TypeError for another receiver).
         std::uint32_t child = 0;
-        if (in.op == mrb::OP_TDEF) {
+        if (in.op == mrb::OP_TDEF || in.op == mrb::OP_SDEF) {
           child = x[2];
         } else {
           const std::size_t m = before(insns, idx);  // the METHOD
@@ -1403,7 +1412,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string id = "(const int " + num(number_of(sh.method_ids, body, "method")) + ") (const long " +
                                num(bp.req + bp.post) + ") (const long " + (bp.rest != 0 ? std::string("-1") : num(bp.len())) +
                                ") (const int " + num(flags) + ")";
-        if (kind == Kind::Class) {
+        if (in.op == mrb::OP_SDEF) {
+          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+        } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"mrbbc_def_in\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else {
           c.line("(eval (call void &\"mrbbc_def\" @\"" + symbol_data(sh, name) + "\" " + id + "))");
