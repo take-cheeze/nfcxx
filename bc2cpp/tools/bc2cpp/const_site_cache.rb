@@ -75,6 +75,14 @@ module StableClassConstants
     class_defs.select { |name, count| one_path.call(name, count) && !assigned.include?(name) && !outside.include?(name) }
               .keys.to_set
   end
+
+  # ROM_CLASS_CELLS: the one class path of each name +analyze+ proved (with the root irep). Every lookup of such a name
+  # finds that one class, which is what the cell of its path holds. A name only analyze_native proves has none: a
+  # nested native class of the same name may exist (point 4 below).
+  def paths(ireps, names, root_label)
+    all = UniqueClassNames.bytecode_class_paths(ireps, root_label)
+    names.to_h { |name| [name, all[name].first] }.select { |_, path| path.is_a?(String) }
+  end
 end
 
 # CONST_VALUE_CACHE: the same cache for a bare name whose one binding is not a
