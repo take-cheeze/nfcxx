@@ -220,7 +220,9 @@ enum mrbbc_op {
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
-                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS };
+                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN };
+/* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
+enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
@@ -269,6 +271,11 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+
+/* dst = recv.is_a?(arg) or recv.respond_to?(arg) (which: enum mrbbc_reflection). is_a? takes a class or a module (a
+ * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
+ * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
+void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
