@@ -8,21 +8,23 @@
 #include <mruby/error.h>
 #include "nfcx_cruby_vm.h"
 
+/* the fork's mruby-marshal C entry points (mruby/marshal.h) */
+extern "C" mrb_value mrb_marshal_dump(mrb_state *mrb, mrb_value obj, mrb_value io);
+extern "C" mrb_value mrb_marshal_load(mrb_state *mrb, mrb_value str);
+
 #define NFCX_CRUBY_MAX_ARGS 16
 #define NFCX_CRUBY_RET_CAP 65536
 #define NFCX_CRUBY_ERR_CAP 512
 
-/* Marshal.dump(v) as an mruby String */
+/* Marshal.dump(v) as an mruby String: the fork's mruby-marshal C entry point (the same bytes as Marshal.dump) */
 static mrb_value marshal_dump(mrb_state *mrb, mrb_value v) {
-  mrb_value marshal = mrb_obj_value(mrb_module_get(mrb, "Marshal"));
-  return mrb_funcall(mrb, marshal, "dump", 1, v);
+  return mrb_marshal_dump(mrb, v, mrb_nil_value());
 }
 
-/* Marshal.load(bytes) */
+/* Marshal.load(bytes): the fork's mruby-marshal C entry point */
 static mrb_value marshal_load(mrb_state *mrb, const char *data, size_t len) {
-  mrb_value marshal = mrb_obj_value(mrb_module_get(mrb, "Marshal"));
   mrb_value s = mrb_str_new(mrb, data, (mrb_int)len);
-  return mrb_funcall(mrb, marshal, "load", 1, s);
+  return mrb_marshal_load(mrb, s);
 }
 
 /* Calls recv_path.meth(*argv) in the embedded CRuby, with the arguments and the result as Marshal bytes. Returns the result
