@@ -53,7 +53,9 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
               kOpNeq = 9;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
-    kMSuperclass = 8;
+    kMSuperclass = 8, kMClass = 9, kMFrozen = 10;
+// The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
+constexpr int kRIsA = 0, kRRespondTo = 1;
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -535,6 +537,16 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "join") code = kMJoin;
   else if (name == "name") code = kMName;
   else if (name == "superclass") code = kMSuperclass;
+  else if (name == "class") code = kMClass;
+  else if (name == "frozen?") code = kMFrozen;
+  else return false;
+  return true;
+}
+
+// The reflection method of a SEND with one argument (is_a?, kind_of?, respond_to?); false for any other name.
+bool reflection_method(const std::string &name, int &which) {
+  if (name == "is_a?" || name == "kind_of?") which = kRIsA;
+  else if (name == "respond_to?") which = kRRespondTo;
   else return false;
   return true;
 }
@@ -968,11 +980,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool zero = !has_blk && n == 0 && k == 0 && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
+  int which = 0;
+  const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !iterate && !host)
+  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !iterate && !host)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1005,6 +1019,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (code == kMJoin) emit_unwind_check(c);
   } else if (append) {
     c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (reflect) {
+    // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
+    // program's to_s for an error message, so the unwind check follows it
+    c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(which) + ")))");
+    emit_unwind_check(c);
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : 2;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
@@ -1686,6 +1706,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2)))");
           }
           store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
+        // The reflection methods of self (self.class, self.frozen?, self.is_a?(C) and the others) when the program defines
+        // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). The top level's self is
+        // the main object, which is not modelled, so it is refused as before.
+        int code = 0, which = 0;
+        const bool self_zero = n == 0 && (name == "class" || name == "frozen?") && zero_arg_method(name, code);
+        const bool self_one = n == 1 && reflection_method(name, which);
+        const bool reflect_self = sh.defined.count(name) == 0 && kind != Kind::Main && in.op != mrb::OP_SSENDB && k == 0;
+        if (reflect_self && (self_zero || self_one)) {
+          if (self_zero) {
+            c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " + num(code) + ")))");
+          } else {
+            c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) +
+                   " (const int " + num(which) + ")))");
+            emit_unwind_check(c);
+          }
           break;
         }
         if (sh.defined.count(name) == 0) {
