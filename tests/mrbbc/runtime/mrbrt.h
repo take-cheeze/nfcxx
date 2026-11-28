@@ -323,6 +323,7 @@ void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
+void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus

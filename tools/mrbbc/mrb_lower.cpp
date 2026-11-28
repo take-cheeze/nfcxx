@@ -1286,15 +1286,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
+      case mrb::OP_FSTRING:
       case mrb::OP_STRING: {
-        // R[a] = a new string of the pool entry b
+        // R[a] = a new string of the pool entry b; FSTRING (a frozen string literal, the fork's
+        // `# frozen_string_literal: true`) is a frozen one: any mutation of it raises FrozenError
         const mrb::Pool &k = pool_at(irep, x[1], in.pc);
         if (k.kind != mrb::Pool::Kind::Str) {
           throw std::runtime_error("malformed: STRING at pc " + std::to_string(in.pc) + " reads a pool entry that is not a string");
         }
         const std::string item = "mrbbc_str" + std::to_string(sh.serial++);
         add_data(sh, item, k.s);
-        c.line("(eval (call void &\"mrbbc_str_new\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+        const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
+        c.line("(eval (call void &\"" + std::string(make) + "\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                num(static_cast<long long>(k.s.size())) + ")))");
         break;
       }
