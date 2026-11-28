@@ -1320,17 +1320,13 @@ BC2CPP_MAIN = lambda do
   warn ''
   # BC2CPP_SELF_REGISTERING: same guard as for the probing CodeGen above.
   CodeGen.engine_registrations = true unless ENV['BC2CPP_SELF_REGISTERING'] == '1'
-  ruby_stable_classes = nil
   CodeGen.stable_class_constants = profile_call.call('StableClassConstants.analyze') do
-    (ruby_stable_classes = StableClassConstants.analyze(ireps, native_paths, foreign_ruby_srcs, root_label)) |
-      StableClassConstants.analyze_native(ireps, native_paths, foreign_ruby_srcs)
+    ruby = StableClassConstants.analyze(ireps, native_paths, foreign_ruby_srcs, root_label)
+    # ROM_CLASS_CELLS (codegen_const_tables.rb): a stable class constant's one path, which its cell is. Set in the block,
+    # since BC2CPP_MAIN is at mrbc's local variable limit.
+    CodeGen.stable_class_paths = ProgramClassSlots.cells? && root_label ? StableClassConstants.paths(ireps, ruby, root_label) : {}
+    ruby | StableClassConstants.analyze_native(ireps, native_paths, foreign_ruby_srcs)
   end
-  # ROM_CLASS_CELLS (codegen_const_tables.rb): a stable class constant's one path, which its cell is.
-  CodeGen.stable_class_paths = if ProgramClassSlots.cells? && root_label
-                                 StableClassConstants.paths(ireps, ruby_stable_classes, root_label)
-                               else
-                                 {}
-                               end
   warn "== stable class constants (CONST_SITE_CACHE): #{CodeGen.stable_class_constants.size} =="
   CodeGen.stable_value_constants = profile_call.call('StableValueConstants.analyze') do
     StableValueConstants.analyze(ireps, native_paths, foreign_ruby_srcs)
