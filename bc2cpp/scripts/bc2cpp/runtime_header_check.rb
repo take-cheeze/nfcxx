@@ -574,6 +574,34 @@ Dir.mktmpdir('bc2cpp-pcs') do |dir|
                 cells_text.include?("  bc2cpp_pw_class_reset_#{d}();\n") &&
                 cells_hooks.include?("  bc2cpp_reset_owner_classes();\n  bc2cpp_pw_class_claim_#{d}(M);\n") &&
                 !a.emit_gem_hooks.include?('bc2cpp_pw_class_claim_'))
+  # A class row or GETMCNST of a stable constant whose path (and outer) are owners reads their cells; others keep slots.
+  ENV[ProgramClassSlots::CELLS_KEY] = '1'
+  consts = pcs_gen(PCS_REGISTRY.merge('go' => [MethodDef.new(name: 'go', owner: 'Beta')]), PCS_SUPER)
+  consts.owner_class_fn_name('Beta')
+  consts.emit_owner_class_cache
+  owners = consts.instance_variable_get(:@program_class_universe)
+  CodeGen.stable_class_paths = { 'Gamma' => 'Beta::Gamma' }
+  gamma = consts.const_site_slot(%w[Beta], 'Gamma')
+  delta = consts.const_site_slot(%w[Beta], 'Delta')
+  hidden = consts.const_site_slot(%w[Delta], 'Gamma')
+  member_gamma = consts.const_member_slot('Gamma')
+  member_delta = consts.const_member_slot('Delta')
+  const_text = consts.emit_const_site_cache_table(nil)
+  CodeGen.stable_class_paths = nil
+  ENV.delete(ProgramClassSlots::CELLS_KEY)
+  suite.check('ROM_CLASS_CELLS: a stable class constant its scope sees is its path\'s cell; the others keep a slot each',
+              const_text.include?("bc2cpp_cconst_#{gamma}(mrb_state* M) { return bc2cpp_cconst_cell(M, 0); }") &&
+                const_text.include?("  {#{owners.index('Beta::Gamma')}, ") &&
+                const_text.include?('if (struct RClass* c = bc2cpp_owner_class_slot(row.owner)) return mrb_obj_value(c);') &&
+                const_text.include?("bc2cpp_cconst_#{delta}(mrb_state* M) { return bc2cpp_cconst_get(M, 0); }") &&
+                const_text.include?("bc2cpp_cconst_#{hidden}(mrb_state* M) { return bc2cpp_cconst_get(M, 1); }") &&
+                const_text.include?('static mrb_value bc2cpp_cconst_slots[2];'))
+  suite.check('ROM_CLASS_CELLS: a member read of one reads its outer\'s and its own cell; the other keeps its slots',
+              const_text.include?("bc2cpp_mcnst_#{member_gamma}(mrb_state* M, mrb_value recv) { return bc2cpp_mcnst_cell(M, 0, recv); }") &&
+                const_text.include?("  {#{owners.index('Beta')}, #{owners.index('Beta::Gamma')}, ") &&
+                const_text.include?('if (!outer) outer = mrb_class_ptr(recv);') &&
+                const_text.include?("bc2cpp_mcnst_#{member_delta}(mrb_state* M, mrb_value recv) { return bc2cpp_mcnst_get(M, 0, recv); }") &&
+                const_text.include?('static mrb_value bc2cpp_mcnst_slots[1];'))
   ENV.delete(RuntimeHeader::DIR_KEY)
   suite.check('no runtime header directory (a fixture world) keeps the gem table',
               pcs_gen(PCS_REGISTRY, PCS_SUPER).instance_variable_get(:@program_class_universe).nil?)

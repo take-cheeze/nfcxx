@@ -144,7 +144,9 @@ class CodeGen
     called = used && helper_calls(used, 'bc2cpp_cconst_')
     live = (@const_site_cache || {}).values.select { |slot| !called || called.include?(slot[:index]) }
                                    .sort_by { |slot| slot[:index] }
+    cell_rows, live = live.partition { |slot| const_class_cell(slot) }
     member_live = (@const_member_sites || []).each_with_index.reject { |_, i| used && !helper_calls(used, 'bc2cpp_mcnst_').include?(i) }
+    member_cells, member_live = member_live.partition { |name, _| member_class_cell(name) }
     count = [live.size, 1].max
     members = [member_live.size, 1].max
     out = +"// CONST_SITE_CACHE -- see tools/bc2cpp/const_site_cache.rb; the rows are STATIC_CONSTANTS'.\n"
@@ -255,7 +257,54 @@ class CodeGen
         out << "static inline mrb_value bc2cpp_cconst_#{slot[:index]}(mrb_state* M) { return bc2cpp_cconst_get(M, #{i}); }\n"
       end
     end
+    out << emit_const_cell_rows(cell_rows)
+    out << emit_member_cell_rows(member_cells)
     out << emit_const_member_cache_table(member_live)
+    out
+  end
+
+  # ROM_CLASS_CELLS (program_class_slots.rb): the universe slot of a class row's constant, whose one class path
+  # (StableClassConstants.paths) is an owner of the program table; nil for a row that keeps a slot of its own.
+  # The path's outer must be Object or one of the row's lexical scopes, whose own tables the lookup reads: then the
+  # lookup finds the class wherever the cell has it, and a cell filled elsewhere answers no lookup that would raise.
+  # BC2CPP_CONST_CLASS_CELLS=0 keeps every row's own slot.
+  def const_class_cell(slot)
+    return nil unless @owner_class_claim && !slot[:value] && !slot[:paths] && !slot[:drop]
+    return nil if ENV['BC2CPP_CONST_CLASS_CELLS'] == '0'
+
+    path = (self.class.stable_class_paths || {})[slot[:name]]
+    outer = path&.delete_suffix("::#{slot[:name]}")
+    scopes = slot[:scope] == ['Object'] ? [] : (1..slot[:scope].size).map { |n| slot[:scope].first(n).join('::') }
+    return nil unless path && (outer == path || scopes.include?(outer))
+
+    universe = @program_class_universe
+    at = path && universe.bsearch_index { |owner| owner >= path }
+    at if at && universe[at] == path
+  end
+
+  # ROM_CLASS_CELLS: a class row reads the cell of its constant's path, a ROM class when the link's graph holds it,
+  # instead of a RAM slot of its own. The lookup is the row's; its class is the one that path names
+  # (StableClassConstants.paths), so storing it fills that cell as the owner lookup would.
+  def emit_const_cell_rows(cell_rows)
+    return +'' if cell_rows.empty?
+    raise 'ROM_CLASS_CELLS: the owner universe outgrew a uint16_t' if @program_class_universe.size > 0xffff
+
+    rows = cell_rows.map do |slot|
+      "  {#{const_class_cell(slot)}, #{static_const_scope(slot[:scope])}, #{static_const_string(slot[:name])}},\n"
+    end
+    out = +"struct bc2cpp_cconst_cell_row { uint16_t owner, scope, name; };\n" \
+           "static const bc2cpp_cconst_cell_row bc2cpp_cconst_cell_rows[] = {\n#{rows.join}};\n" \
+           "[[gnu::noinline]] static mrb_value bc2cpp_cconst_cell(mrb_state* M, int i) {\n" \
+           "  const bc2cpp_cconst_cell_row& row = bc2cpp_cconst_cell_rows[i];\n" \
+           "  if (struct RClass* c = bc2cpp_owner_class_slot(row.owner)) return mrb_obj_value(c);\n" \
+           "  bc2cpp_owner_class_bind(M);\n" \
+           "  mrb_value r0 = bc2cpp_const_lookup(M, row.scope, mrb_intern_cstr(M, bc2cpp_const_strings + row.name));\n" \
+           "  if (mrb_type(r0) == MRB_TT_CLASS || mrb_type(r0) == MRB_TT_MODULE) bc2cpp_owner_class_slot(row.owner) = mrb_class_ptr(r0);\n" \
+           "  return r0;\n" \
+           "}\n"
+    cell_rows.each_with_index do |slot, i|
+      out << "static inline mrb_value bc2cpp_cconst_#{slot[:index]}(mrb_state* M) { return bc2cpp_cconst_cell(M, #{i}); }\n"
+    end
     out
   end
 
@@ -281,6 +330,52 @@ class CodeGen
            "}\n"
     member_live.each_with_index do |(_, index), i|
       out << "static inline mrb_value bc2cpp_mcnst_#{index}(mrb_state* M, mrb_value recv) { return bc2cpp_mcnst_get(M, #{i}, recv); }\n"
+    end
+    out
+  end
+
+  # ROM_CLASS_CELLS: [outer, owner] universe slots for a GETMCNST of a stable class constant whose one path is
+  # OUTER::name, both owners of the program table; nil for a name that keeps its slots.
+  def member_class_cell(name)
+    return nil unless @owner_class_claim && ENV['BC2CPP_CONST_CLASS_CELLS'] != '0'
+
+    path = (self.class.stable_class_paths || {})[name]
+    outer = path&.delete_suffix("::#{name}")
+    return nil unless outer && outer != path
+
+    at = [outer, path].map { |owner| @program_class_universe.bsearch_index { |o| o >= owner }.then { |i| i if i && @program_class_universe[i] == owner } }
+    at if at.all?
+  end
+
+  # ROM_CLASS_CELLS: such a GETMCNST answers from the two cells. Its name's one binding is in OUTER's own table
+  # (StableClassConstants.paths), so the receiver that is OUTER reads the class the name's path names; any other
+  # receiver runs mrb_const_get, as a miss of the slot cache did. A receiver whose own table has the name is OUTER, so
+  # its lookup fills both cells (only an empty one: a ROM cell is never written).
+  def emit_member_cell_rows(cells)
+    return +'' if cells.empty?
+
+    rows = cells.map { |name, _| "  {#{member_class_cell(name).join(', ')}, #{static_const_string(name)}},\n" }
+    out = +"struct bc2cpp_mcnst_cell_row { uint16_t outer, owner, name; };\n" \
+           "static const bc2cpp_mcnst_cell_row bc2cpp_mcnst_cell_rows[] = {\n#{rows.join}};\n" \
+           "[[gnu::noinline]] static mrb_value bc2cpp_mcnst_cell(mrb_state* M, int i, mrb_value recv) {\n" \
+           "  const bc2cpp_mcnst_cell_row& row = bc2cpp_mcnst_cell_rows[i];\n" \
+           "  bool cls = mrb_class_p(recv) || mrb_module_p(recv);\n" \
+           "  if (cls && mrb_class_ptr(recv) == bc2cpp_owner_class_slot(row.outer)) {\n" \
+           "    if (struct RClass* c = bc2cpp_owner_class_slot(row.owner)) return mrb_obj_value(c);\n" \
+           "  }\n" \
+           "  bc2cpp_owner_class_bind(M);\n" \
+           "  mrb_sym name = mrb_intern_cstr(M, bc2cpp_const_strings + row.name);\n" \
+           "  mrb_value r0 = mrb_const_get(M, recv, name);\n" \
+           "  if (cls && (mrb_type(r0) == MRB_TT_CLASS || mrb_type(r0) == MRB_TT_MODULE) && mrb_const_defined_at(M, recv, name)) {\n" \
+           "    struct RClass*& outer = bc2cpp_owner_class_slot(row.outer);\n" \
+           "    struct RClass*& owner = bc2cpp_owner_class_slot(row.owner);\n" \
+           "    if (!outer) outer = mrb_class_ptr(recv);\n" \
+           "    if (!owner) owner = mrb_class_ptr(r0);\n" \
+           "  }\n" \
+           "  return r0;\n" \
+           "}\n"
+    cells.each_with_index do |(_, index), i|
+      out << "static inline mrb_value bc2cpp_mcnst_#{index}(mrb_state* M, mrb_value recv) { return bc2cpp_mcnst_cell(M, #{i}, recv); }\n"
     end
     out
   end
