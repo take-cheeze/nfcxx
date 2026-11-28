@@ -125,8 +125,9 @@ module SymbolCache
 
   # The presym macro for a C string literal, or nil: every spellable name under PRESYM_ALL, otherwise a plain identifier
   # the build's presym table already has.
+  # A name c_string_literal spelled byte by byte (\xHH) is the same name.
   def presym_macro(literal)
-    name = literal[/\A"([^"\\]*)"\z/, 1]
+    name = literal[/\A"([^"\\]*)"\z/, 1] || literal[/\A"((?:\\x\h\h)+)"\z/, 1]&.scan(/\\x(\h\h)/)&.map { |(h)| h.hex }&.pack('C*')
     return nil unless name
     return PresymSpelling.symbol(name) if SymbolCache.presym_all
 
