@@ -11,8 +11,12 @@ work=${TMPDIR:-/tmp}/mrbbc-runtime.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
-cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" || exit 1
+# Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" || exit 1
 
 fail=0
 for th in "" 1; do

@@ -10,6 +10,9 @@ require 'tmpdir'
 require_relative '../../bc2cpp/tools/bc2cpp/backend'
 
 root = File.expand_path('../..', __dir__)
+onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
+abort 'onigmo.sh failed' unless onig_status.success?
+onig_inc, onig_lib = onig.split("\n")
 entry = File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb')
 lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(root, 'build/mrbbc/mrbbc_lower'))
 qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
@@ -54,7 +57,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     binary = File.join(dir, name)
     _, error, status = Open3.capture3(ENV.fetch('CC', 'cc'), '-std=c99', "-DMRBBC_VALUE=#{value}",
       '-DMRBBC_GC_THRESHOLD=1', asm_path, File.join(root, 'tests/mrbbc/runtime/mrbrt.c'),
-      File.join(root, 'tests/mrbbc/runtime/driver.c'), '-o', binary)
+      File.join(root, 'tests/mrbbc/runtime/driver.c'), "-I#{onig_inc}", onig_lib, '-o', binary)
     check.call("runtime link failed: #{error}", status.success?)
     output, error, status = Open3.capture3(binary)
     check.call("runtime failed: #{error}", status.success?)

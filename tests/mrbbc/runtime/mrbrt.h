@@ -37,7 +37,9 @@ enum mrbbc_tag {
   MRBBC_OBJ = 8, /* an instance of a class the program defines (the int64 is its MObj) */
   MRBBC_CLS = 9, /* a class the program defines, or Object (the int64 is its MClass) */
   MRBBC_HASH = 10, /* a hash: the keyword arguments of a call, and the kdict of a method with keyword parameters */
-  MRBBC_FOREIGN = 11 /* an opaque host reference; its release callback runs when collected */
+  MRBBC_FOREIGN = 11, /* an opaque host reference; its release callback runs when collected */
+  MRBBC_REGEXP = 12, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
+  MRBBC_MATCH = 13 /* a MatchData: a copy of the subject and the byte range of each group */
 };
 
 #ifndef MRBBC_VALUE
@@ -141,6 +143,8 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
 void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 void mrbbc_alloc(MV *dst, const MV *cls);
+/* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
+void mrbbc_regexp_compile_check(const MV *cls);
 void mrbbc_getiv(MV *dst, const MV *self, const char *name);
 void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 
@@ -218,7 +222,13 @@ enum mrbbc_op {
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
-                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN };
+                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH };
+/* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
+enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
+/* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
+ * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
+void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
