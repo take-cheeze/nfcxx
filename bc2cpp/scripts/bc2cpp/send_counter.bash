@@ -7,9 +7,9 @@
 #
 # Usage: scripts/bc2cpp/send_counter.bash [BUILD_DIR]   (default ./build-closed-bc2cpp)
 #   BC2CPP_GAME_DIR  the RPG2000 project that plain-host step is run on (default: the world's data/Nepheshel206beta/...).
-#   BUILD_DIR must have had trace_host.bash run on it once (trace_host.o and the LVGL and uni-algo libraries); this
-#   builds that part itself, for one frame, when it is missing. Output: BUILD_DIR/trace-host/trace_host_counted,
-#   linked -no-pie so a return address in the counts is a link address (nm, addr2line).
+#   BUILD_DIR must have had trace_host.bash run on it once (trace_host.o, the uni-algo library and, for a world that
+#   still draws through LVGL, liblvgl.a); this builds that part itself, for one frame, when it is missing.
+#   Output: BUILD_DIR/trace-host/trace_host_counted, linked -no-pie so a return address in the counts is a link address (nm, addr2line).
 set -euo pipefail
 
 tree="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -20,14 +20,17 @@ mruby_lib="$build_dir/closed/lib/libmruby.a"
 mruby_inc="$build_dir/closed/include"
 cxx="${CXX:-c++}"
 
-if [ ! -s "$host_dir/trace_host.o" ] || [ ! -s "$host_dir/liblvgl.a" ] || [ ! -s "$host_dir/libuni-algo.a" ]; then
+if [ ! -s "$host_dir/trace_host.o" ] || [ ! -s "$host_dir/libuni-algo.a" ]; then
   game="${BC2CPP_GAME_DIR:-$root/data/Nepheshel206beta/Nepheshel206Rbeta}"
   echo "send_counter: building the plain host first (trace_host.bash, one frame)"
   BC2CPP_HOST_FRAMES=1 "$tree/scripts/bc2cpp/trace_host.bash" "$build_dir" "$game" > "$host_dir.build.log" 2>&1 || true
 fi
-for f in trace_host.o liblvgl.a libuni-algo.a; do
+for f in trace_host.o libuni-algo.a; do
   [ -s "$host_dir/$f" ] || { echo "send_counter: $host_dir/$f is missing; see $host_dir.build.log" >&2; exit 1; }
 done
+# LVGL only for a world whose libmruby.a still draws through it (trace_host.bash, GFX_BACKEND).
+gfx_libs=()
+[ -s "$host_dir/liblvgl.a" ] && gfx_libs=("$host_dir/liblvgl.a")
 
 # Wrap only what the library defines: the baseline fork has no mrb_method_memo or mrb_funcall_send_with_method.
 defined=$(nm -g --defined-only "$mruby_lib" 2>/dev/null | awk '$2 ~ /^[TW]$/ {print $3}')
@@ -56,5 +59,5 @@ int_defs=()
   -c "$tree/scripts/bc2cpp/send_counter.cxx" -o "$host_dir/send_counter.o"
 
 "$cxx" -no-pie -o "$host_dir/trace_host_counted" "$host_dir/trace_host.o" "$host_dir/send_counter.o" \
-  "$mruby_lib" "$host_dir/liblvgl.a" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections "${wrap_flags[@]}"
+  "$mruby_lib" "${gfx_libs[@]}" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections "${wrap_flags[@]}"
 echo "built $host_dir/trace_host_counted"
