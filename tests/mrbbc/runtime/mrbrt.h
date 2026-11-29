@@ -97,9 +97,12 @@ typedef struct MrbbcGCFrame {
   MV *base;
   long n;
   void *pin;
+  void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
 } MrbbcGCFrame;
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
+/* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
+void mrbbc_method_frame(MrbbcGCFrame *f);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;
@@ -112,15 +115,21 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
  * NoMethodError (no such method). mrbbc_find_send is an explicit receiver's call: it returns -1 when the method is not
  * the receiver's class's (the builtin path then runs), and raises NoMethodError for a top-level method, which is private.
  * mrbbc_find_init is the initialize of a new object (-1 when there is none and no argument was given). */
+/* Copy the currently visible instance method; preserve its body and arity, and record the installing class for super. */
+void mrbbc_alias(const MV *target, const char *name, const char *old);
 void mrbbc_def(const char *name, int id, long min, long max, int flags);
+void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
- * the one the TDEF gave). It returns -1 for the builtin initialize, which mrbbc_super_nil answers with nil. */
-int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw);
+ * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
+ * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_nil answers with nil. */
+int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home);
 void mrbbc_super_nil(MV *dst);
 void mrbbc_no_super(void) __attribute__((noreturn));
 
@@ -157,6 +166,9 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
+/* raise and fail of a self call (0-2 positional arguments): an uncaught exception of RuntimeError for a String first
+ * argument, "exception object expected" for a class (no program class can be an exception), and a TypeError otherwise. */
+void mrbbc_raise_call(const MV *first, long n, const MV *second);
 
 /* The parameters of a method (strict) or a block (not strict), as vm.c's ENTER binds them. R(1) is r1: the required (m1),
  * optional (o), rest (r, 0 or 1) and post (m2) parameters fill R(1..m1+o+r+m2) in order, the rest one with an array, and
@@ -234,7 +246,7 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN };
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
@@ -268,6 +280,8 @@ void *mrbbc_foreign_data(const MV *value, const void *domain);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
+/* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
+void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV *dst, long cap);

@@ -46,5 +46,7 @@ echo 0000000000000000000000000000000000000000 > "$world/PIN"
 "$script" "$up" "$world" "$work/out3" > "$work/log3" 2>&1; status=$?
 check "a missing pin fails" "$status" "1"
 
+ruby "$root/tests/mrbbc/overlay/anonymous_cache.rb" || fail=1
+
 [ "$fail" -eq 0 ] && echo "world-overlay: all checks passed"
 exit "$fail"

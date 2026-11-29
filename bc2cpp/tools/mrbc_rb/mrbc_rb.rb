@@ -307,7 +307,11 @@ module MrbcRb
     zero = {}.compare_by_identity
     names = files.map(&:last).uniq
     files.each_with_index do |(source, filename), i|
-      raise Unsupported, 'a pair without a value at the end of a file' if i < files.size - 1 && source.match?(/\w:(?!:)[ \t\r\n]*(?:#[^\n]*(?:\n[ \t\r\n]*|\z))*\z/)
+      # A label at the very end of a file would take the next file's first line as its value, so concatenation refuses
+      # it. Trailing full-line comments and blank lines cannot merge (a comment ends at its own newline), so only the
+      # last code matters: a file ending in a `vim: ... expandtab:` modeline is fine.
+      tail = source.sub(/(?:[ \t]*#[^\n]*\n|[ \t]*\n)+\z/, '').sub(/[ \t\r]+\z/, '')
+      raise Unsupported, 'a pair without a value at the end of a file' if i < files.size - 1 && tail.match?(/\w:(?!:)[ \t]*(#[^\n]*)?\z/)
       raise Unsupported, 'endless range at the end of a file' if i < files.size - 1 && source.match?(/\.\.\.?(?:[ \t\r\n]|#[^\n]*)*\z/)
 
       source = fork_source(source)
@@ -541,11 +545,15 @@ module MrbcRb
         acc[node] = name
         return
       when Prism::LocalVariableWriteNode, Prism::InstanceVariableWriteNode, Prism::GlobalVariableWriteNode,
-           Prism::ClassVariableWriteNode, Prism::ConstantWriteNode, Prism::LocalVariableOperatorWriteNode,
+           Prism::ClassVariableWriteNode, Prism::ConstantWriteNode, Prism::ConstantPathWriteNode,
+           Prism::LocalVariableOperatorWriteNode,
            Prism::InstanceVariableOperatorWriteNode, Prism::GlobalVariableOperatorWriteNode,
-           Prism::ConstantOperatorWriteNode, Prism::LocalVariableOrWriteNode, Prism::InstanceVariableOrWriteNode,
-           Prism::GlobalVariableOrWriteNode, Prism::ConstantOrWriteNode, Prism::LocalVariableAndWriteNode,
-           Prism::InstanceVariableAndWriteNode, Prism::GlobalVariableAndWriteNode, Prism::ConstantAndWriteNode
+           Prism::ConstantOperatorWriteNode, Prism::ConstantPathOperatorWriteNode,
+           Prism::LocalVariableOrWriteNode, Prism::InstanceVariableOrWriteNode,
+           Prism::GlobalVariableOrWriteNode, Prism::ConstantOrWriteNode, Prism::ConstantPathOrWriteNode,
+           Prism::LocalVariableAndWriteNode,
+           Prism::InstanceVariableAndWriteNode, Prism::GlobalVariableAndWriteNode,
+           Prism::ConstantAndWriteNode, Prism::ConstantPathAndWriteNode
         acc[node] = name
         node = node.value
       when Prism::AndNode, Prism::OrNode
@@ -562,6 +570,11 @@ module MrbcRb
           return unless node
         end
       when Prism::MultiWriteNode
+        acc[node] = name
+        node = node.value
+      when Prism::IndexOperatorWriteNode, Prism::IndexOrWriteNode, Prism::IndexAndWriteNode,
+           Prism::CallOperatorWriteNode, Prism::CallOrWriteNode, Prism::CallAndWriteNode
+        # The receiver and arguments precede the operator; the last token is always in the value.
         acc[node] = name
         node = node.value
       when Prism::CallNode, Prism::SuperNode, Prism::ForwardingSuperNode

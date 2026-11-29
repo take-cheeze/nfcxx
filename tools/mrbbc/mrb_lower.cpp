@@ -32,6 +32,7 @@
 // runtime. The opcodes not handled here are refused by name, as the other producers refuse them.
 #include "mrb_lower.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,7 +56,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
-    kMPostMatch = 15, kMAbs = 16;
+    kMPostMatch = 15, kMAbs = 16, kMFreeze = 17, kMNilP = 18, kMEmptyP = 19, kMToSym = 20, kMIntern = 21;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -79,6 +80,7 @@ struct Shared {
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
+  std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
   // is nullptr -> its instance variable and whether it is the writer; and the methods each such call defines, by its site
@@ -116,8 +118,8 @@ constexpr int kFirstReg = 6;
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
-// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame: four pointers).
-constexpr std::size_t kGcFrameBytes = 32;
+// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
+constexpr std::size_t kGcFrameBytes = 40;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 
@@ -564,6 +566,11 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "superclass") code = kMSuperclass;
   else if (name == "class") code = kMClass;
   else if (name == "frozen?") code = kMFrozen;
+  else if (name == "freeze") code = kMFreeze;
+  else if (name == "nil?") code = kMNilP;
+  else if (name == "empty?") code = kMEmptyP;
+  else if (name == "to_sym") code = kMToSym;
+  else if (name == "intern") code = kMIntern;
   else if (name == "to_i") code = kMToI;
   else if (name == "source") code = kMSource;
   else if (name == "captures") code = kMCaptures;
@@ -807,11 +814,17 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
       if (j == 0) return {};
       const unsigned local = ld->args[1];
       ld = &insns[--j];
-      if (ld->op != mrb::OP_LOADSYM || ld->args[0] != local) return {};
-    } else if (ld->op != mrb::OP_LOADSYM || ld->args[0] != in.args[0] + k) {
+      if ((ld->op != mrb::OP_LOADSYM && ld->op != mrb::OP_SYMBOL) || ld->args[0] != local) return {};
+    } else if ((ld->op != mrb::OP_LOADSYM && ld->op != mrb::OP_SYMBOL) || ld->args[0] != in.args[0] + k) {
       return {};
     }
-    names[k - 1] = sym_at(irep, ld->args[1], ld->pc);
+    if (ld->op == mrb::OP_SYMBOL) {
+      const mrb::Pool &pool = pool_at(irep, ld->args[1], ld->pc);
+      if (pool.kind != mrb::Pool::Kind::Str) return {};
+      names[k - 1] = pool.s;
+    } else {
+      names[k - 1] = sym_at(irep, ld->args[1], ld->pc);
+    }
     if (!plain_symbol(names[k - 1])) return {};
   }
   return names;
@@ -854,6 +867,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
+    if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
+      const std::string name = sym_at(irep, in.args[0], in.pc);
+      sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
+      sh.defined.insert(name);
+      if (kind == Kind::Main) sh.top.insert(name);
+      else sh.in_class.insert(name);
+    }
     if (kind == Kind::Class && in.op == mrb::OP_SSEND) {
       const std::string call = sym_at(irep, in.args[1], in.pc);
       auto &site = sh.attr_sites[{&irep, in.pc}];
@@ -1122,7 +1142,7 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
   }
   if (!found) return false;
   const mrb::Insn &ld = insns[j];
-  if (ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_STRING && ld.op != mrb::OP_FSTRING) return false;
+  if (ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL && ld.op != mrb::OP_STRING && ld.op != mrb::OP_FSTRING) return false;
   for (std::size_t t = j + 1; t < idx; ++t) {
     const mrb::Insn &m = insns[t];
     if (is_jump_op(m.op)) return false;
@@ -1165,7 +1185,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
 // R[a] = R[a].name(R[a+1] .. R[a+n]) with an explicit receiver (SEND0, SEND, and SENDB with the block in R[a+n+1]). The
 // program's methods of the name are looked up on the receiver's class (mrbbc_find_send), one branch per method of the name; when the
 // receiver has none of them, the builtin of the name runs (new, and the SEND0 and binary methods), or else NoMethodError.
-// A name that only a top-level def defines is refused: it is private, and that error is not reproduced here.
+// Lookup enforces visibility for explicit receiver calls, including the program's top-level methods.
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "") {
   auto refuse = [&](const std::string &why) {
@@ -1173,8 +1193,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
-  const bool dispatch = sh.in_class.count(name) != 0 || (mode != SendMode::kDirect && sh.defined.count(name) != 0);
-  if (!dispatch && sh.top.count(name) != 0) refuse("is a method of the program (not lowered yet)");
+  const bool dispatch = sh.defined.count(name) != 0;
   int code = 0, op = 0;
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
@@ -1192,8 +1211,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
-  // respond_to?(name, include_all): the same answer as respond_to?(name) here, since the program's private methods are
-  // refused (the `private` form is not lowered) and a top-level def is public for respond_to? in mruby
+  // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
@@ -1332,7 +1350,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   drop_name(c, a, n, false);
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
-  for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?",
+  for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
@@ -1415,6 +1433,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body) {
   }
   std::ostringstream out;
   out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
+  if (c.kind == Kind::Method) {
+    out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
+  }
   std::istringstream in(body);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
@@ -1515,6 +1536,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
   }
+  if (kind == Kind::Main || kind == Kind::Class) {
+    c.add_slot("visibility", kV());
+    if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
+  }
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     c.pc = in.pc;
@@ -1593,16 +1618,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         store_int_const(c, c.reg(x[0]), static_cast<std::int32_t>(v));
         break;
       }
-      case mrb::OP_LOADSYM: {
+      case mrb::OP_LOADSYM:
+      case mrb::OP_SYMBOL: {
         // R[a] = Syms[b]: the symbol's name is a C string, so a name with a NUL byte is refused (the runtime prints the
         // name as mruby's inspect does, quoted when it is not a plain name)
-        const std::string &name = sym_at(irep, x[1], in.pc);
+        const std::string &name = in.op == mrb::OP_LOADSYM ? sym_at(irep, x[1], in.pc) : pool_at(irep, x[1], in.pc).s;
+        if (in.op == mrb::OP_SYMBOL && pool_at(irep, x[1], in.pc).kind != mrb::Pool::Kind::Str)
+          throw std::runtime_error("malformed: SYMBOL requires a string pool entry");
         if (name.find('\0') != std::string::npos) {
-          throw Refused("refused: LOADSYM of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          throw Refused("refused: " + std::string(in.name) + " of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
+      case mrb::OP_INTERN:
+        c.line("(eval (call void &\"mrbbc_intern\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");
+        break;
       case mrb::OP_FSTRING:
       case mrb::OP_STRING: {
         // R[a] = a new string of the pool entry b; FSTRING (a frozen string literal, the fork's
@@ -1701,6 +1732,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                "))");
         c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");
         break;
+      case mrb::OP_ALIAS: {
+        if (kind != Kind::Main && kind != Kind::Class)
+          throw Refused("refused: ALIAS outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
+        const std::string name = sym_at(irep, x[0], in.pc), old = sym_at(irep, x[1], in.pc);
+        if ((!plain_symbol(name) && !operator_symbol(name)) || (!plain_symbol(old) && !operator_symbol(old)))
+          throw Refused("refused: ALIAS of a name that is not plain or an operator (pc " + std::to_string(in.pc) + ")");
+        c.line("(eval (call void &\"mrbbc_alias\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" @\"" +
+               symbol_data(sh, old) + "\"))");
+        break;
+      }
       case mrb::OP_METHOD:
         // the body of a wide def (wide_def): the DEF after it defines it, and R[a] is not read past that DEF
         if (wide_def(insns, idx) == nullptr) {
@@ -1742,9 +1783,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (in.op == mrb::OP_SDEF) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (kind == Kind::Class) {
-          c.line("(eval (call void &\"mrbbc_def_in\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         } else {
-          c.line("(eval (call void &\"mrbbc_def\" @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_mode\" @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
@@ -1992,7 +2033,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string id = c.fresh();
         c.line("(let " + id + " int (call int &\"mrbbc_find_super\" " + c.reg(0) + " (const int " +
                num(number_of(sh.method_ids, *home, "method")) + ") @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw +
-               "))");
+               " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
@@ -2021,6 +2062,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
+        if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
+          const bool scope = kind == Kind::Main || kind == Kind::Class;
+          if (n == 0 && !scope && sh.defined.count(name) == 0)
+            refuse_method(name, "without names outside the main program or a class body is not lowered yet");
+          const CallArgs ca = emit_call_args(c, "visibility_argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const std::string mode = scope ? "$\"visibility\"" : "(const long 0)";
+          const int visibility = name == "private" ? 1 : name == "protected" ? 2 : 0;
+          if (sh.defined.count(name) != 0) {
+            const std::string id = c.fresh(), neg = c.fresh();
+            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "vis_nil" + std::to_string(in.pc));
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            emit_unwind_check(c);
+            c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + neg + " (then");
+          }
+          c.line("(eval (call void &\"mrbbc_visibility\" " + c.reg(x[0]) + " " + ca.argv + " " + mode + " " + ca.argv + " " + ca.argc + " (const int " + num(visibility) + ")))");
+          if (sh.defined.count(name) != 0) c.line("))");
+          break;
+        }
         // attr_reader, attr_writer and attr_accessor of literal symbols in a class body (attr_names): each accessor is a
         // method of its own (lower_accessor), defined on self as a def is; the call's value is nil, as mruby's
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
@@ -2037,7 +2098,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). self is the main object at
         // the top level (an Object), so the same calls answer there.
         int code = 0, which = 0;
-        const bool self_zero = n == 0 && (name == "class" || name == "frozen?") && zero_arg_method(name, code);
+        const bool self_zero = n == 0 && (name == "class" || name == "frozen?" || name == "freeze" || name == "nil?" ||
+                                             name == "empty?" || name == "to_sym" || name == "intern") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
         const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
@@ -2064,6 +2126,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_puts\" " + ca.argv + " " + ca.argc + "))");
           store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
+        // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the
+        // program (no rescue is lowered yet, so the call never returns). 0-2 positional arguments, no keywords, splat
+        // or block (mrbbc_raise_call): a String raises RuntimeError with its bytes, a class raises "exception object
+        // expected" (no program class can be an exception), and any other first argument is a TypeError.
+        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0) {
+          if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
+          if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
+          if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
+          if (n > 2) refuse_method(name, "with more than two arguments is not lowered yet");
+          const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
+          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
           break;
         }
         // a send of the family, or an instance variable or const_get builtin, on self: an explicit call with self copied into
@@ -2319,6 +2395,7 @@ void lower_accessor(Shared &sh, int id) {
   fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
      << " (param %4 \"kw\" long))\n";
+  fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
     fn << "  (let %5 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
        << "  (eval (call void &\"mrbbc_setiv\" %1 " << ivar << " %5))\n";
@@ -2436,6 +2513,19 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
     sh.methods_named[name].push_back(id);
   }
+  // Alias chains may precede their source in the scan (in another class or a later reopening). Compute every possible
+  // body to dispatch, while the runtime copies only the definition visible when ALIAS actually executes.
+  bool changed;
+  do {
+    changed = false;
+    for (const auto &alias : sh.aliases) {
+      const auto source = sh.methods_named[alias.second];
+      auto &dest = sh.methods_named[alias.first];
+      for (int id : source) {
+        if (std::find(dest.begin(), dest.end(), id) == dest.end()) { dest.push_back(id); changed = true; }
+      }
+    }
+  } while (changed);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     if (sh.methods[m] == nullptr) {

@@ -36,9 +36,11 @@ typedef struct GCHdr {
   struct GCHdr *next;  /* every object, newest first */
   uint32_t size;
   uint8_t kind;
-  uint8_t marked;
+  uint8_t marked : 1;
+  uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
+#define HDR(p) (((GCHdr *)(p)) - 1)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH };
@@ -66,13 +68,14 @@ static int gc_protect(const MV *v) {
 static void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
+static void check_mutable(const MV *v);
+static int value_frozen(const MV *v);
 
 /* Strings and arrays own growable buffers; their object addresses stay stable when an alias appends to them. */
 typedef struct MStr {
   long len;
   size_t cap;
   char *p;
-  int frozen;  /* a frozen string literal (FSTRING): mutating it is a FrozenError */
 } MStr;
 
 /* A growable byte buffer for inspect and to_s. */
@@ -131,7 +134,9 @@ typedef struct MDef {
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
   int kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
+  int visibility; /* 0 public, 1 private, 2 protected */
   int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
+  struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
   struct MDef *next;
 } MDef;
 
@@ -180,6 +185,7 @@ static int host_constant(MV *dst, const char *name);
 
 /* The class each method body is defined on, by the method's number (the TDEF's class; Object for a top-level def). A SUPER
  * looks from the superclass of that class. */
+static MClass *pending_alias_owner = NULL;
 static MClass **owners = NULL;
 static int owners_n = 0;
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
@@ -215,7 +221,9 @@ void mrbbc_raise(const char *cls, const char *message) {
     longjmp(runtime_guard->jump, 1);
   }
   fflush(stdout);
-  fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
+  /* An empty message prints as the class alone, as mruby's error printer does. */
+  if (message[0] == '\0') fprintf(stderr, "%s: %s\n", mrbbc_progname, cls);
+  else fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
   exit(1);
 }
 
@@ -526,22 +534,13 @@ void mrbbc_str_new(MV *dst, const char *p, long n) {
   *dst = v;
 }
 
-/* A frozen string literal: the same bytes, and a string that mrbbc_str_check_mutable refuses to change */
+/* A frozen string literal: the same bytes, and a string whose header prevents mutation */
 void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
   MV v = new_str_value(p, n);
-  str_of(&v)->frozen = 1;
+  HDR(ptr_of(&v))->frozen = 1;
   *dst = v;
 }
 
-/* Raises FrozenError (mruby's and CRuby's message: can't modify frozen String: "...") when s is frozen */
-static void str_check_mutable(const MV *s) {
-  const MStr *st = str_of(s);
-  if (!st->frozen) return;
-  char msg[160];
-  long shown = st->len < 100 ? st->len : 100;
-  snprintf(msg, sizeof msg, "can't modify frozen String: \"%.*s\"", (int)shown, st->p);
-  mrbbc_raise("FrozenError", msg);
-}
 
 void mrbbc_sym(MV *dst, const char *name) { *dst = sym_value(intern(name)); }
 
@@ -575,6 +574,9 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
     *head = d;
   }
   d->name = name;
+  d->visibility = strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
+                  strcmp(name, "respond_to_missing?") == 0 ? 1 : 0;
+  d->alias_owner = NULL;
   d->id = id;
   d->min = min;
   d->max = max;
@@ -608,6 +610,7 @@ static int check_arity(const MDef *d, long argc, long kw) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, d->min);
     mrbbc_raise("ArgumentError", msg);
   }
+  pending_alias_owner = d->alias_owner;
   return d->id;
 }
 
@@ -626,26 +629,74 @@ static MDef *find_chain(MClass *c, const char *name, MClass **where) {
   return NULL;
 }
 
+/* ALIAS copies the current method entry and arity. Its invocation uses the installing class for super lookup,
+ * while the body retains the original method name (mruby resolves an alias proc to that name). */
+static int builtin_name(const char *name);
+void mrbbc_alias(const MV *target, const char *name, const char *old) {
+  MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+  MV owner = ptr_value(MRBBC_CLS, c);
+  check_mutable(&owner);
+  MDef *d = find_chain(c, old, NULL);
+  if (d == NULL) {
+    char msg[512];
+    if (builtin_name(old)) {
+      snprintf(msg, sizeof msg, "alias of the builtin method '%s' is not lowered yet", old);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    snprintf(msg, sizeof msg, "undefined method '%s' for class %s", old, c->name);
+    mrbbc_raise("NameError", msg);
+  }
+  /* Capture before add_def: aliasing onto the same name may replace this very entry. */
+  {
+    int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
+    long min = d->min, max = d->max;
+    add_def(&c->defs, name, id, min, max, flags);
+    find_def(c->defs, name)->alias_owner = c;
+    if (find_def(c->defs, name)->visibility == 0) find_def(c->defs, name)->visibility = visibility;
+  }
+}
+
 void mrbbc_def(const char *name, int id, long min, long max, int flags) {
+  MV owner = ptr_value(MRBBC_CLS, object_cls());
+  check_mutable(&owner);
   add_def(&object_cls()->defs, name, id, min, max, flags);
+  find_def(object_cls()->defs, name)->visibility = 1;
   set_owner(id, object_cls(), OWNER_INSTANCE);
 }
 
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags) {
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
+  check_mutable(cls);
   add_def(&cls_of(cls)->defs, name, id, min, max, flags);
   set_owner(id, cls_of(cls), OWNER_INSTANCE);
+}
+
+/* Definition visibility belongs to this execution of a class body, not to the class object: a reopening starts public. */
+static void set_def_mode(MDef *d, const MV *mode) {
+  if (strcmp(d->name, "initialize") != 0 && strcmp(d->name, "initialize_copy") != 0 &&
+      strcmp(d->name, "respond_to_missing?") != 0)
+    d->visibility = tag_of(mode) == MRBBC_INT ? (int)int_of(mode) : 0;
+}
+void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def(name, id, min, max, flags);
+  set_def_mode(find_def(object_cls()->defs, name), mode);
+}
+void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def_in(cls, name, id, min, max, flags);
+  set_def_mode(find_def(cls_of(cls)->defs, name), mode);
 }
 
 /* def recv.name: the singleton method of a class (MClass.sdefs) or of an ordinary object (MObj.sdefs). Another receiver is a
  * TypeError (a singleton method of a string, an array or a number is not lowered yet). */
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags) {
   if (tag_of(recv) == MRBBC_CLS) {
+    check_mutable(recv);
     add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
     set_owner(id, cls_of(recv), OWNER_CLASS_SINGLETON);
     return;
   }
   if (tag_of(recv) == MRBBC_OBJ) {
+    check_mutable(recv);
     add_def(&obj_of(recv)->sdefs, name, id, min, max, flags);
     set_owner(id, NULL, OWNER_OBJECT_SINGLETON);
     return;
@@ -688,36 +739,47 @@ int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   }
 }
 
-static void private_error(const MV *recv, const char *name) __attribute__((noreturn));
-
-static void private_error(const MV *recv, const char *name) {
+static void visibility_error(const MV *recv, const char *name, int visibility) __attribute__((noreturn));
+static void visibility_error(const MV *recv, const char *name, int visibility) {
   char msg[256];
-  snprintf(msg, sizeof msg, "private method '%s' called for %s", name, class_name(recv));
+  snprintf(msg, sizeof msg, "%s method '%s' called for %s", visibility == 2 ? "protected" : "private", name, class_name(recv));
   mrbbc_raise("NoMethodError", msg);
+}
+static int visible_arity(const MDef *d, const MV *recv, const char *name, long argc, long kw) {
+  if (d->visibility != 0) visibility_error(recv, name, d->visibility);
+  return check_arity(d, argc, kw);
 }
 
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
+  MDef *d = NULL;
   if (tag_of(recv) == MRBBC_OBJ) {
-    MClass *where = NULL;
-    MDef *s = find_obj_sdef(recv, name);
-    if (s != NULL) return check_arity(s, argc, kw);
-    MDef *d = find_chain(obj_of(recv)->cls, name, &where);
-    if (d == NULL) return -1;
-    if (where == object_cls()) private_error(recv, name);  /* a top-level def is a private method of Object */
-    return check_arity(d, argc, kw);
+    d = find_obj_sdef(recv, name);
+    if (d == NULL) d = find_chain(obj_of(recv)->cls, name, NULL);
+  } else if (tag_of(recv) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(recv), name);
+    if (d == NULL) d = find_chain(object_cls(), name, NULL);
+  } else if (!builtin_name(name)) {
+    d = find_chain(object_cls(), name, NULL);
+  } else {
+    d = find_chain(object_cls(), name, NULL);
+    if (d != NULL && d->visibility == 0)
+      mrbbc_raise("NotImplementedError", "public Object methods sharing a builtin name on a primitive are not lowered yet");
+    return -1; /* core methods of a primitive precede Object's methods */
   }
-  if (tag_of(recv) == MRBBC_CLS) {
-    MDef *s = find_sdef_chain(cls_of(recv), name);
-    if (s != NULL) return check_arity(s, argc, kw);
-    if (find_def(object_cls()->defs, name) != NULL) private_error(recv, name);
-  }
-  return -1;
+  return d == NULL ? -1 : visible_arity(d, recv, name, argc, kw);
 }
 
-int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw) {
+int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
   MClass *owner = method >= 0 && method < owners_n ? owners[method] : NULL;
   int kind = method >= 0 && method < owners_n ? owner_kinds[method] : OWNER_INSTANCE;
   MDef *d = NULL;
+  MrbbcGCFrame *frame;
+  for (frame = gc_top; frame != NULL; frame = frame->prev) {
+    if (frame->base == home) {
+      if (frame->alias_owner != NULL) { owner = frame->alias_owner; kind = OWNER_INSTANCE; }
+      break;
+    }
+  }
   if (kind == OWNER_OBJECT_SINGLETON) {
     /* a singleton method of an object: its superclass is the object's class, so the method of the class and its superclasses */
     if (tag_of(self) == MRBBC_OBJ) d = find_chain(obj_of(self)->cls, name, NULL);
@@ -850,6 +912,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     mrbbc_raise("TypeError", msg);
   }
   if (c == NULL) {
+    MV outer_value = ptr_value(MRBBC_CLS, outer);
+    check_mutable(&outer_value);
     if (core_name(name)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
     c = gc_alloc(GC_CLS, sizeof *c);
     c->key = name;
@@ -918,6 +982,8 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
 /* Foo::X = v (target is the class body's class) and X = v at the top level (the object's constants) */
 void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+  MV owner = ptr_value(MRBBC_CLS, c);
+  check_mutable(&owner);
   MConst *e = const_find(c, name);
   if (e == NULL) {
     e = alloc(sizeof *e);
@@ -1039,6 +1105,7 @@ static int is_main_object(const MV *v) {
 }
 
 void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
+  check_mutable(self);
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
   for (v = *head; v != NULL; v = v->next) {
@@ -1234,6 +1301,24 @@ static const char *class_name(const MV *v) {
 }
 
 /* What a TypeError shows for an operand: nil, true and false by their names, anything else by its class. */
+/* Numbers, symbols, booleans and nil are immutable even when a number is boxed in a word layout. Every other value
+ * points to a collected object; use its header so aliasing and GC cannot lose frozen state. */
+static int value_frozen(const MV *v) {
+  switch (tag_of(v)) {
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_FLT: case MRBBC_SYM: return 1;
+    default: return HDR(ptr_of(v))->frozen;
+  }
+}
+
+static void check_mutable(const MV *v) {
+  if (value_frozen(v)) {
+    char msg[256];
+    const char *name = tag_of(v) == MRBBC_CLS && cls_of(v)->is_module ? "Module" : class_name(v);
+    snprintf(msg, sizeof msg, "can't modify frozen %s", name);
+    mrbbc_raise("FrozenError", msg);
+  }
+}
+
 static const char *type_text(const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: return "nil";
@@ -1267,7 +1352,73 @@ static void no_method(const char *name, const MV *recv) {
   mrbbc_raise("NoMethodError", msg);
 }
 
+/* The Module visibility declarations (private/public/protected) are private methods; lowering calls this for a self call.
+ * Named inherited methods are copied locally, preserving the body and its lookup context. */
+void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility) {
+  MClass *c;
+  MV owner;
+  long i;
+  if (tag_of(self) == MRBBC_CLS) c = cls_of(self);
+  else if (is_main_object(self)) c = object_cls();
+  else {
+    no_method(visibility == 1 ? "private" : visibility == 2 ? "protected" : "public", self);
+  }
+  owner = ptr_value(MRBBC_CLS, c);
+  if (argc == 0) {
+    if (mode == NULL) mrbbc_raise("NotImplementedError", "default visibility outside a class body is not lowered yet");
+    *mode = int_value(visibility);
+  } else {
+    for (i = 1; i <= argc; i++) {
+      const char *name;
+      MClass *where = NULL;
+      MDef *d;
+      MDef saved;
+      if (tag_of(&argv[i]) != MRBBC_SYM) {
+        char msg[256];
+        const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
+        snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
+        mrbbc_raise("TypeError", msg);
+      }
+      name = sym_of(&argv[i]);
+      d = find_chain(c, name, &where);
+      if (d == NULL) {
+        char msg[512];
+        if (builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
+        snprintf(msg, sizeof msg, "undefined method '%s' for class %s", name, c->name);
+        mrbbc_raise("NameError", msg);
+      }
+      saved = *d;
+      add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+      d = find_def(c->defs, name);
+      d->visibility = visibility;
+      d->alias_owner = where == c ? saved.alias_owner : c;
+    }
+  }
+  *dst = owner;
+}
+
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
+
+/* raise and fail of a self call (mrbbc_raise_call in the lowering): an uncaught exception, which always leaves the
+ * program, as every error of the runtime does (there is no rescue yet, and no exception objects). A String raises
+ * RuntimeError with its bytes; a class raises "exception object expected", as mrb_make_exception gives for a class that
+ * is no exception (no class of the program can be one: there is no Exception in the world). The .new is still checked:
+ * the instance is made and its initialize counted, but never run, so a wrong count is mruby's ArgumentError. Any other
+ * first argument is a TypeError, as mrb_make_exception gives it. */
+void mrbbc_raise_call(const MV *first, long n, const MV *second) {
+  if (n == 0) mrbbc_raise("RuntimeError", "");
+  if (tag_of(first) == MRBBC_STR) {
+    if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
+    mrbbc_raise("RuntimeError", str_of(first)->p);
+  }
+  if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
+    mrbbc_raise("TypeError", "exception class/object expected");
+  MV tmp;
+  mrbbc_alloc(&tmp, first);
+  mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
+  (void)second;
+  mrbbc_raise("Exception", "exception object expected");
+}
 
 /* The program's method of the name for an instance, found on its class and the superclasses (-1 when there is none, and
  * for any other value: only an instance of a program class has methods of the program). A wrong count is an ArgumentError. */
@@ -1342,6 +1493,9 @@ static int sym_special_global(const char *m) {
   return *m == '\0';
 }
 static int symname_plain(const char *name) {
+  /* This runtime follows the reference's byte-string build: non-ASCII names inspect as escaped, quoted strings. */
+  const unsigned char *byte;
+  for (byte = (const unsigned char *)name; *byte != '\0'; byte++) if (*byte >= 0x80) return 0;
   const char *m = name;
   int localid = 0;
   if (*m == '\0') return 0;
@@ -1750,6 +1904,7 @@ void mrbbc_ary_push(MV *ary, const MV *v) {
   MAry *a;
   MV item = *v;
   if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  check_mutable(ary);
   a = ary_of(ary);
   ary_reserve(a, a->len + 1);
   a->items[a->len++] = item;
@@ -1794,6 +1949,7 @@ void mrbbc_ary_cat(MV *dst, const MV *src) {
     return;
   }
   if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  check_mutable(dst);
   for (k = 0; k < ary_of(&s)->len; k++) mrbbc_ary_push(dst, &ary_of(&s)->items[k]);
 }
 
@@ -1919,6 +2075,7 @@ void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
   MV key;
   long k;
   hash_check(kdict);
+  check_mutable(kdict);
   h = hash_of(kdict);
   mrbbc_sym(&key, name);
   k = hash_index(h, &key);
@@ -1974,6 +2131,7 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   MV roots[4];
   MrbbcGCFrame frame;
   hash_check(hash);
+  check_mutable(hash);
   mrbbc_gc_enter(&frame, roots, 4);
   roots[0] = *hash;
   roots[1] = *key;
@@ -1999,6 +2157,7 @@ void mrbbc_hash_cat(MV *hash, const MV *src) {
   const MHash *from;
   long k;
   hash_check(hash);
+  check_mutable(hash);
   if (tag_of(src) != MRBBC_HASH) {
     char msg[160];
     snprintf(msg, sizeof msg, "%s cannot be converted to Hash", type_text(src));
@@ -2777,6 +2936,12 @@ static int ary_index(const MAry *a, long idx, long *out) {
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   MV r;
   r = nil_value();
+  if (tag_of(recv) == MRBBC_HASH) {
+    const MHash *h = hash_of(recv);
+    long k = hash_index(h, idx);
+    *dst = k < 0 ? r : h->vals[k];
+    return;
+  }
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i;
@@ -2816,11 +2981,16 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MAry *a;
   long i;
   MV item = *v;
+  if (tag_of(recv) == MRBBC_HASH) {
+    mrbbc_hash_set((MV *)recv, idx, v);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) {
     if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#[]= is not implemented by mrbbc");
     no_method("[]=", recv);
   }
   if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[]= with a non-integer index is not implemented by mrbbc");
+  check_mutable(recv);
   a = ary_of(recv);
   i = (long)int_of(idx);
   if (i < 0) {
@@ -2935,13 +3105,30 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       set_obj(&r, MRBBC_CLS, c);
       break;
     }
-    case MRBBC_M_FROZEN:
-      /* immediates are frozen; a program object, a class, and a String, Array or Hash are not (freeze is not lowered) */
+    case MRBBC_M_NIL_P:
+      r = bool_value(tag_of(recv) == MRBBC_NIL);
+      break;
+    case MRBBC_M_EMPTY_P:
       switch (tag_of(recv)) {
-        case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_INT: case MRBBC_SYM: r = bool_value(1); break;
-        case MRBBC_OBJ: case MRBBC_CLS: case MRBBC_STR: case MRBBC_ARY: case MRBBC_HASH: r = bool_value(0); break;
-        default: mrbbc_raise("NotImplementedError", "frozen? of this value is not lowered yet");
+        case MRBBC_STR: r = bool_value(str_of(recv)->len == 0); break;
+        case MRBBC_ARY: r = bool_value(ary_of(recv)->len == 0); break;
+        case MRBBC_HASH: r = bool_value(hash_of(recv)->len == 0); break;
+        case MRBBC_SYM: r = bool_value(sym_of(recv)[0] == '\0'); break;
+        default: no_method("empty?", recv);
       }
+      break;
+    case MRBBC_M_TO_SYM:
+    case MRBBC_M_INTERN:
+      if (tag_of(recv) == MRBBC_SYM) r = *recv;
+      else if (tag_of(recv) == MRBBC_STR) mrbbc_intern(&r, recv);
+      else no_method(m == MRBBC_M_TO_SYM ? "to_sym" : "intern", recv);
+      break;
+    case MRBBC_M_FROZEN:
+      r = bool_value(value_frozen(recv));
+      break;
+    case MRBBC_M_FREEZE:
+      if (!value_frozen(recv)) HDR(ptr_of(recv))->frozen = 1;
+      r = *recv;
       break;
     case MRBBC_M_TO_S:
       switch (tag_of(recv)) {
@@ -2990,6 +3177,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
     case MRBBC_M_LENGTH:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
       else if (tag_of(recv) == MRBBC_ARY) r = int_value(ary_of(recv)->len);
+      else if (tag_of(recv) == MRBBC_HASH) r = int_value(hash_of(recv)->len);
       else if (tag_of(recv) == MRBBC_SYM) r = int_value((int64_t)strlen(sym_of(recv)));
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
       else no_method(m == MRBBC_M_SIZE ? "size" : "length", recv);
@@ -3204,6 +3392,18 @@ static const char *persist_name(const char *s) {
   return sym_names[i];
 }
 
+void mrbbc_intern(MV *dst, const MV *string) {
+  const MStr *str;
+  const char *name;
+  if (tag_of(string) != MRBBC_STR)
+    mrbbc_raise("NotImplementedError", "INTERN of a non-String is not lowered yet");
+  str = str_of(string);
+  if (memchr(str->p, '\0', (size_t)str->len) != NULL)
+    mrbbc_raise("NotImplementedError", "symbols with a NUL byte are not lowered yet");
+  name = persist_name(str->p);
+  *dst = sym_value(intern(name));
+}
+
 /* The dispatch of the lowering tests the name value against each name it lowers: true when it is the name s. */
 int mrbbc_name_is(const MV *name, const char *s) {
   if (tag_of(name) == MRBBC_SYM) return strcmp(sym_of(name), s) == 0;
@@ -3237,7 +3437,10 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
 static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));
 
 static void send_fail(const MV *recv, const char *key, int pub) {
-  if (pub && find_def(object_cls()->defs, key) != NULL) private_error(recv, key);
+  if (pub) {
+    MDef *d = find_def(object_cls()->defs, key);
+    if (d != NULL && d->visibility != 0) visibility_error(recv, key, d->visibility);
+  }
   if (builtin_name(key)) {
     char msg[256];
     snprintf(msg, sizeof msg, "send of the builtin method '%s' is not lowered yet", key);
@@ -3453,6 +3656,10 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "inspect") == 0) method = MRBBC_M_INSPECT;
       else if (strcmp(name, "!") == 0) method = MRBBC_M_NOT;
       else if (strcmp(name, "join") == 0) method = MRBBC_M_JOIN;
+      else if (strcmp(name, "nil?") == 0) method = MRBBC_M_NIL_P;
+      else if (strcmp(name, "empty?") == 0) method = MRBBC_M_EMPTY_P;
+      else if (strcmp(name, "to_sym") == 0) method = MRBBC_M_TO_SYM;
+      else if (strcmp(name, "intern") == 0) method = MRBBC_M_INTERN;
       if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
       mrbbc_send0(ret, &argv[1], method);
     }
@@ -3566,6 +3773,8 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   }
   s = str_of(&roots[0]);
   n = integer ? 1 : str_of(&roots[1])->len;
+  /* mruby permits appending an empty String even to a frozen receiver. Conversion errors precede freeze checks. */
+  if (n > 0) check_mutable(&roots[0]);
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
   str_reserve(s, (size_t)(s->len + n) + 1);
   /* Read the source buffer after reserve: self-append may have moved that same buffer. */
@@ -3821,7 +4030,6 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
  * starts the entry, and again after it returns (the result is printed then, and nothing there can move or free it). */
 #define GC_MIN_THRESHOLD ((size_t)4 << 20)
 #define GC_TOMB ((void *)1)
-#define HDR(p) (((GCHdr *)(p)) - 1)
 
 static GCHdr *all_objects = NULL;
 static long gc_count = 0;             /* the objects allocated and not yet swept */
@@ -3843,10 +4051,15 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->base = frame;
   f->n = n;
   f->pin = NULL;
+  f->alias_owner = NULL;
   gc_top = f;
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
+void mrbbc_method_frame(MrbbcGCFrame *f) {
+  if (f != NULL) f->alias_owner = pending_alias_owner;
+  pending_alias_owner = NULL;
+}
 
 #if MRBBC_GC_CONSERVATIVE
 /* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
@@ -4215,6 +4428,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   RuntimeGuard *previous = runtime_guard;
   MrbbcGCFrame saved_frame, *previous_gc = gc_top;
   MV saved_value;
+  MClass *previous_alias_owner = pending_alias_owner;
   int previous_protect = protect_n, previous_inspect = inspect_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
@@ -4234,6 +4448,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   runtime_guard = previous;
   /* Frames/protections in abandoned generated functions must never be scanned again. */
   gc_top = previous_gc;
+  pending_alias_owner = previous_alias_owner;
   protect_n = previous_protect;
   inspect_depth = previous_inspect;
   unwind_pending = previous_pending;
@@ -4307,6 +4522,7 @@ int mrbbc_responds(const MV *recv, const char *name) {
 /* an array's element i, set in place (the sort! of the compatibility layer writes its result back) */
 void mrbbc_ary_set(MV *ary, long i, const MV *v) {
   MAry *a = ary_of(ary);
+  check_mutable(ary);
   if (i < 0 || i >= a->len) mrbbc_raise("IndexError", "array index out of range");
   a->items[i] = *v;
 }
@@ -4321,7 +4537,7 @@ int mrbbc_const_defined(const char *name) {
  * in place (realloc; the collector frees the buffer it holds when the string is swept) */
 void mrbbc_str_resize(MV *s, long n) {
   MStr *st;
-  str_check_mutable(s);
+  check_mutable(s);
   st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   if ((size_t)n + 1 > st->cap) {
