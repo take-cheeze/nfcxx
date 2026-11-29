@@ -1,0 +1,30 @@
+diff --git a/lib/method_profiler.rb b/lib/method_profiler.rb
+index 940afe95..9517d69e 100644
+--- a/lib/method_profiler.rb
++++ b/lib/method_profiler.rb
+@@ -145,22 +145,9 @@ class MethodProfiler
+       end
+   end
+ 
++  # Off in this build: no method is patched (SQL, Redis and HTTP), so a profile is empty, the state these callers already
++  # get when enable_performance_http_headers is unset. An external profiler replaces these patches.
+   def self.ensure_discourse_instrumentation!
+-    @@instrumentation_setup ||=
+-      begin
+-        MethodProfiler.patch(
+-          PG::Connection,
+-          %i[exec async_exec exec_prepared send_query_prepared query exec_params],
+-          :sql,
+-        )
+-
+-        MethodProfiler.patch(Redis::Client, %i[call_v], :redis)
+-        MethodProfiler.patch(RedisClient::RubyConnection, %i[call_pipelined], :redis)
+-
+-        MethodProfiler.patch(Net::HTTP, [:request], :net, no_recurse: true)
+-
+-        MethodProfiler.patch(Excon::Connection, [:request], :net)
+-        true
+-      end
++    false
+   end
+ end
