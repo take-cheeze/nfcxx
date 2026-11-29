@@ -115,7 +115,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
                build_and_run.call(output, value, "state#{value}") == expected)
   end
   %w[array_collections append_alias collection_override sup_array_each_block
-     symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks].each do |fixture|
+     symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
+     visibility_named visibility_reopen visibility_conditional visibility_inline].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
     reference = inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
     %w[8 4 16].each do |value|

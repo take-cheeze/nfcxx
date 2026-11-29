@@ -118,6 +118,9 @@ void mrbbc_method_frame(MrbbcGCFrame *f);
 /* Copy the currently visible instance method; preserve its body and arity, and record the installing class for super. */
 void mrbbc_alias(const MV *target, const char *name, const char *old);
 void mrbbc_def(const char *name, int id, long min, long max, int flags);
+void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);

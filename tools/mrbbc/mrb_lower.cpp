@@ -1185,7 +1185,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
 // R[a] = R[a].name(R[a+1] .. R[a+n]) with an explicit receiver (SEND0, SEND, and SENDB with the block in R[a+n+1]). The
 // program's methods of the name are looked up on the receiver's class (mrbbc_find_send), one branch per method of the name; when the
 // receiver has none of them, the builtin of the name runs (new, and the SEND0 and binary methods), or else NoMethodError.
-// A name that only a top-level def defines is refused: it is private, and that error is not reproduced here.
+// Lookup enforces visibility for explicit receiver calls, including the program's top-level methods.
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "") {
   auto refuse = [&](const std::string &why) {
@@ -1193,8 +1193,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
-  const bool dispatch = sh.in_class.count(name) != 0 || (mode != SendMode::kDirect && sh.defined.count(name) != 0);
-  if (!dispatch && sh.top.count(name) != 0) refuse("is a method of the program (not lowered yet)");
+  const bool dispatch = sh.defined.count(name) != 0;
   int code = 0, op = 0;
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
@@ -1212,8 +1211,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
-  // respond_to?(name, include_all): the same answer as respond_to?(name) here, since the program's private methods are
-  // refused (the `private` form is not lowered) and a top-level def is public for respond_to? in mruby
+  // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
@@ -1538,6 +1536,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
     c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
   }
+  if (kind == Kind::Main || kind == Kind::Class) {
+    c.add_slot("visibility", kV());
+    if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
+  }
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     c.pc = in.pc;
@@ -1781,9 +1783,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (in.op == mrb::OP_SDEF) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (kind == Kind::Class) {
-          c.line("(eval (call void &\"mrbbc_def_in\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         } else {
-          c.line("(eval (call void &\"mrbbc_def\" @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_mode\" @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
@@ -2058,6 +2060,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           } else {
             refuse_method(name, "in a block is not lowered yet");
           }
+          break;
+        }
+        if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
+          const bool scope = kind == Kind::Main || kind == Kind::Class;
+          if (n == 0 && !scope && sh.defined.count(name) == 0)
+            refuse_method(name, "without names outside the main program or a class body is not lowered yet");
+          const CallArgs ca = emit_call_args(c, "visibility_argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const std::string mode = scope ? "$\"visibility\"" : "(const long 0)";
+          const int visibility = name == "private" ? 1 : name == "protected" ? 2 : 0;
+          if (sh.defined.count(name) != 0) {
+            const std::string id = c.fresh(), neg = c.fresh();
+            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "vis_nil" + std::to_string(in.pc));
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            emit_unwind_check(c);
+            c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + neg + " (then");
+          }
+          c.line("(eval (call void &\"mrbbc_visibility\" " + c.reg(x[0]) + " " + ca.argv + " " + mode + " " + ca.argv + " " + ca.argc + " (const int " + num(visibility) + ")))");
+          if (sh.defined.count(name) != 0) c.line("))");
           break;
         }
         // attr_reader, attr_writer and attr_accessor of literal symbols in a class body (attr_names): each accessor is a

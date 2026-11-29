@@ -286,6 +286,26 @@ alias does not rename the stored entry. Iterators read the array's current lengt
 and propagate `break` and nonlocal `return`. The receiver, block, result and callback arguments remain GC roots across
 callbacks. Program-defined methods of these names retain their normal dispatch ahead of the builtin fallback.
 
+### Method visibility
+
+`private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
+names for existing program methods. The default is local to that execution of the body: a reopening starts public,
+and nested classes have their own defaults. Top-level definitions start private. Named declarations copy inherited
+entries locally without changing the superclass. Aliases retain the source visibility; redefinitions use the current
+default, and singleton definitions remain public. The initialization hooks are private unless explicitly made public
+by a named declaration. Program-defined overrides of the declaration methods still dispatch normally.
+
+The lookup paths enforce stored visibility: implicit calls and `send`/`__send__` can reach private/protected methods,
+while explicit receiver calls and `public_send` reject them. As in the pinned mruby 4.0, protected methods reject explicit
+receiver calls even inside the class, and `respond_to?` reports private program methods too. Its generated accessors are
+public regardless of the default visibility; named declarations can change them. Named visibility changes on a frozen
+class are also permitted by the reference.
+
+Defaults outside the main program or a class body, splatted declarations, and changing builtin method visibility are
+not supported yet. Public Object methods sharing a builtin name on primitive receivers are explicitly refused at
+runtime: the runtime does not yet model the core method tables well enough to choose that lookup safely.
+`visibility_*.rb` and their error/refusal cases check lookup, overrides, aliasing, accessors, inheritance and scope.
+
 ### Symbols and common predicates
 
 `SYMBOL` interns a pooled string and `INTERN` interns the string built by interpolation (`%i`, `%I`, and interpolated

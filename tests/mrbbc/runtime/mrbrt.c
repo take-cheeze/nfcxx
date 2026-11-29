@@ -134,6 +134,7 @@ typedef struct MDef {
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
   int kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
+  int visibility; /* 0 public, 1 private, 2 protected */
   int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
   struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
   struct MDef *next;
@@ -571,6 +572,8 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
     *head = d;
   }
   d->name = name;
+  d->visibility = strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
+                  strcmp(name, "respond_to_missing?") == 0 ? 1 : 0;
   d->alias_owner = NULL;
   d->id = id;
   d->min = min;
@@ -643,10 +646,11 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   }
   /* Capture before add_def: aliasing onto the same name may replace this very entry. */
   {
-    int id = d->id, flags = d->kd | (d->fast ? 2 : 0);
+    int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
     long min = d->min, max = d->max;
     add_def(&c->defs, name, id, min, max, flags);
     find_def(c->defs, name)->alias_owner = c;
+    if (find_def(c->defs, name)->visibility == 0) find_def(c->defs, name)->visibility = visibility;
   }
 }
 
@@ -654,6 +658,7 @@ void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   MV owner = ptr_value(MRBBC_CLS, object_cls());
   check_mutable(&owner);
   add_def(&object_cls()->defs, name, id, min, max, flags);
+  find_def(object_cls()->defs, name)->visibility = 1;
   set_owner(id, object_cls(), OWNER_INSTANCE);
 }
 
@@ -662,6 +667,21 @@ void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, i
   check_mutable(cls);
   add_def(&cls_of(cls)->defs, name, id, min, max, flags);
   set_owner(id, cls_of(cls), OWNER_INSTANCE);
+}
+
+/* Definition visibility belongs to this execution of a class body, not to the class object: a reopening starts public. */
+static void set_def_mode(MDef *d, const MV *mode) {
+  if (strcmp(d->name, "initialize") != 0 && strcmp(d->name, "initialize_copy") != 0 &&
+      strcmp(d->name, "respond_to_missing?") != 0)
+    d->visibility = tag_of(mode) == MRBBC_INT ? (int)int_of(mode) : 0;
+}
+void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def(name, id, min, max, flags);
+  set_def_mode(find_def(object_cls()->defs, name), mode);
+}
+void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode) {
+  mrbbc_def_in(cls, name, id, min, max, flags);
+  set_def_mode(find_def(cls_of(cls)->defs, name), mode);
 }
 
 /* def recv.name: the singleton method of a class (MClass.sdefs) or of an ordinary object (MObj.sdefs). Another receiver is a
@@ -717,30 +737,34 @@ int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   }
 }
 
-static void private_error(const MV *recv, const char *name) __attribute__((noreturn));
-
-static void private_error(const MV *recv, const char *name) {
+static void visibility_error(const MV *recv, const char *name, int visibility) __attribute__((noreturn));
+static void visibility_error(const MV *recv, const char *name, int visibility) {
   char msg[256];
-  snprintf(msg, sizeof msg, "private method '%s' called for %s", name, class_name(recv));
+  snprintf(msg, sizeof msg, "%s method '%s' called for %s", visibility == 2 ? "protected" : "private", name, class_name(recv));
   mrbbc_raise("NoMethodError", msg);
+}
+static int visible_arity(const MDef *d, const MV *recv, const char *name, long argc, long kw) {
+  if (d->visibility != 0) visibility_error(recv, name, d->visibility);
+  return check_arity(d, argc, kw);
 }
 
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
+  MDef *d = NULL;
   if (tag_of(recv) == MRBBC_OBJ) {
-    MClass *where = NULL;
-    MDef *s = find_obj_sdef(recv, name);
-    if (s != NULL) return check_arity(s, argc, kw);
-    MDef *d = find_chain(obj_of(recv)->cls, name, &where);
-    if (d == NULL) return -1;
-    if (where == object_cls()) private_error(recv, name);  /* a top-level def is a private method of Object */
-    return check_arity(d, argc, kw);
+    d = find_obj_sdef(recv, name);
+    if (d == NULL) d = find_chain(obj_of(recv)->cls, name, NULL);
+  } else if (tag_of(recv) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(recv), name);
+    if (d == NULL) d = find_chain(object_cls(), name, NULL);
+  } else if (!builtin_name(name)) {
+    d = find_chain(object_cls(), name, NULL);
+  } else {
+    d = find_chain(object_cls(), name, NULL);
+    if (d != NULL && d->visibility == 0)
+      mrbbc_raise("NotImplementedError", "public Object methods sharing a builtin name on a primitive are not lowered yet");
+    return -1; /* core methods of a primitive precede Object's methods */
   }
-  if (tag_of(recv) == MRBBC_CLS) {
-    MDef *s = find_sdef_chain(cls_of(recv), name);
-    if (s != NULL) return check_arity(s, argc, kw);
-    if (find_def(object_cls()->defs, name) != NULL) private_error(recv, name);
-  }
-  return -1;
+  return d == NULL ? -1 : visible_arity(d, recv, name, argc, kw);
 }
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
@@ -1324,6 +1348,51 @@ static void no_method(const char *name, const MV *recv) {
   char msg[160];
   snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, class_name(recv));
   mrbbc_raise("NoMethodError", msg);
+}
+
+/* The Module visibility declarations (private/public/protected) are private methods; lowering calls this for a self call.
+ * Named inherited methods are copied locally, preserving the body and its lookup context. */
+void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility) {
+  MClass *c;
+  MV owner;
+  long i;
+  if (tag_of(self) == MRBBC_CLS) c = cls_of(self);
+  else if (is_main_object(self)) c = object_cls();
+  else {
+    no_method(visibility == 1 ? "private" : visibility == 2 ? "protected" : "public", self);
+  }
+  owner = ptr_value(MRBBC_CLS, c);
+  if (argc == 0) {
+    if (mode == NULL) mrbbc_raise("NotImplementedError", "default visibility outside a class body is not lowered yet");
+    *mode = int_value(visibility);
+  } else {
+    for (i = 1; i <= argc; i++) {
+      const char *name;
+      MClass *where = NULL;
+      MDef *d;
+      MDef saved;
+      if (tag_of(&argv[i]) != MRBBC_SYM) {
+        char msg[256];
+        const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
+        snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
+        mrbbc_raise("TypeError", msg);
+      }
+      name = sym_of(&argv[i]);
+      d = find_chain(c, name, &where);
+      if (d == NULL) {
+        char msg[512];
+        if (builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
+        snprintf(msg, sizeof msg, "undefined method '%s' for class %s", name, c->name);
+        mrbbc_raise("NameError", msg);
+      }
+      saved = *d;
+      add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+      d = find_def(c->defs, name);
+      d->visibility = visibility;
+      d->alias_owner = where == c ? saved.alias_owner : c;
+    }
+  }
+  *dst = owner;
 }
 
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
@@ -3345,7 +3414,10 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
 static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));
 
 static void send_fail(const MV *recv, const char *key, int pub) {
-  if (pub && find_def(object_cls()->defs, key) != NULL) private_error(recv, key);
+  if (pub) {
+    MDef *d = find_def(object_cls()->defs, key);
+    if (d != NULL && d->visibility != 0) visibility_error(recv, key, d->visibility);
+  }
   if (builtin_name(key)) {
     char msg[256];
     snprintf(msg, sizeof msg, "send of the builtin method '%s' is not lowered yet", key);
