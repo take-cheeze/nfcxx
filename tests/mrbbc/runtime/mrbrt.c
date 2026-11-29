@@ -1031,6 +1031,20 @@ void mrbbc_unwind_take(MV *ret, MV *frame) {
   }
 }
 
+/* A return out of a block of the main program: the program ends there (mruby stops the script, and prints nothing more), so the
+ * value is the main function's ret and mrbbc_top_exited says the driver must not print it. */
+static int top_exited = 0;
+
+void mrbbc_unwind_top(MV *ret, MV *frame) {
+  if (unwind_pending && !unwind_break && unwind_home == frame) {
+    *ret = unwind_value;
+    unwind_pending = 0;
+    top_exited = 1;
+  }
+}
+
+int mrbbc_top_exited(void) { return top_exited; }
+
 /* Takes a pending break whose home is frame: dst gets its value, and the caller goes on after the call. */
 int mrbbc_break_take(MV *dst, MV *frame) {
   if (unwind_pending && unwind_break && unwind_home == frame) {

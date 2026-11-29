@@ -182,7 +182,7 @@ void mrbbc_aref(MV *dst, const MV *v, long i);
  * of the heap; the slot clo that the lowering passes is not used. A block made by a block (mrbbc_block_nested) gets the frames of
  * its creators: outer is the creator's %3 and pdisp its disp, of nd entries; mrbbc_blk_disp is a block's disp array, and
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
-#define MRBBC_MAX_DEPTH 8
+#define MRBBC_MAX_DEPTH 16
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
                         long nd);
@@ -200,6 +200,8 @@ void mrbbc_return_block(const MV *value, MV *home);
 void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
+void mrbbc_unwind_top(MV *ret, MV *frame);
+int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
 
 /* The operators the binop helper takes (the opcode names of mruby's ops.h; NEQ is the SEND of "!="). */

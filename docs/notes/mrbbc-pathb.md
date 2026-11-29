@@ -252,8 +252,9 @@ copies them into R(1)..R(n), n the method's required and optional parameters, an
 is the count at the call site (a constant of the SEND, or the count of a runtime call), which the optional parameters need.
 `blk` is the block the call gave, or a nil value. The signature gained a `kw` argument (`long`, 1 when the call gave
 keyword arguments; the hash is then `argv[argc+1]`; `%4`). A method's ENTER must be its first instruction and must not have
-a block parameter (bit 0); `**` (aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block
-with a `**` or `&nil` parameter is refused.
+a block parameter (bit 0) only when the body never reads its register (`block_param_unread`: mruby copies it into the
+parameter's local with MOVE, which is allowed, and any other read, such as `b.call` or `return b`, is refused); `**`
+(aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block with a `&nil` parameter is refused.
 
 Parameters (vm.c's ENTER, mruby 4.0's layout): the required, optional, rest and post parameters fill R(1..len) in that
 order (len = req+opt+rest+post); with keyword parameters the keyword hash is R(len+1); the block slot is R(len+kd+1). The
@@ -422,7 +423,9 @@ both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
 - `SSENDB a b c` is a self call with the block R[a+n+1] (see "Methods"; `blk` is that register, or nil for SSEND).
 - `BLKPUSH a b` in a method copies the method's block into R[a] (`mrbbc_blk_load`: a nil block raises
-  `unexpected yield (LocalJumpError)`, as vm.c does). `block_given?`, a self call to the Kernel method with no arguments
+  `unexpected yield (LocalJumpError)`, as vm.c does). In a block made directly by a method (level 1) or by a block of one
+  (level 2), it reads the method's block slot in the method's frame (`%3`, or the home `%4`), when the operand's parameter fields
+  name that slot (`blk_yield_in_block.rb`). `block_given?`, a self call to the Kernel method with no arguments
   that the program does not define, is `false` at the top level, `block_given?` of the method's own block in a method,
   and refused in a block.
 - `BLKCALL a b` (yield with b arguments in R[a+1..a+b]): argv[0] is the closure's self and the arguments follow; the
@@ -454,7 +457,7 @@ both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating
   call). `GETUPVAR` and `SETUPVAR` at level L >= 1 of a block of depth 3 or more read the frame `disp[L-1]`
   (`mrbbc_upframe`), and the register must be a local of the body at that level (`upvar_body` walks the creators). A
   return out of such a block and a break from it use the home and the call frame as before (`blk3_return.rb`,
-  `blk3_break.rb`). A block nested more than 8 deep is refused.
+  `blk3_break.rb`). A block nested more than 16 deep (MRBBC_MAX_DEPTH) is refused.
 - `GETUPVAR a b 1` in a block that a method makes directly, with b = the method's parameters + 1 (its block slot R(n+1)), is nil. The
   compiler emits it for the implicit block of a `super` in the block (gen_blkmove), and mruby 4.0.0 reads nil there: the
   method's proc has no environment, so the upvar of level 1 is nil. Checked against the reference (`sup_blk_noblock.rb`:
@@ -467,23 +470,26 @@ both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating
   (`mrbbc_return_block`). After every method or block call in a method or a block, the function checks it
   (`mrbbc_unwinding`) and, if one is pending, `mrbbc_unwind_take` gives the value to its own `ret` when its frame is the
   home, and the function returns either way, so the return passes up the calls until the home takes it.
-- A `return` from a block made at the top level is refused. In mruby it ends the script without printing anything (the
-  value a value program prints would be the producer's, not mruby's), so it is not lowered.
+- A `return` from a block whose home is the main program ends the program: `mrbbc_unwind_top` takes the value into the
+  ret of `mrb_irep_0` (the main program checks the pending return after each call, when it has such a block), and
+  `mrbbc_top_exited` makes the driver print nothing, as mruby stops the script silently (`blk_return_top*.rb`). A return
+  from a block of a class body is refused.
 - A pending return that no frame takes is impossible in this subset: a block is only yielded during the call of the
   method it is passed to, so its home is on the stack while the block runs.
 
 Lifetime: a closure is valid while its frame is alive. A block is passed to a method and yielded there, and the program
-has no way to keep it (a block parameter is refused), so no closure outlives its frame. This is the producer's reading,
+has no way to keep it (a block parameter is refused when the body reads it), so no closure outlives its frame. This is the producer's reading,
 and a program that kept a block would make the closure dangle.
 
 Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a non-integer (`LOADL` never holds a string: mruby compiles a
 string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
-define in a class (a block call to a builtin), `RETURN_BLK` from a block of the top level (see below), `BREAK` outside a
-block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2 cases above, `BLKPUSH` of a block other than the method's own (a yield inside a
-block), any other method name, `ASET`,
+define in a class (a block call to a builtin other than a zero-argument one, which ignores the block), `RETURN_BLK` from a
+block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2
+cases above, `BLKPUSH` at a level other than those above (a yield in a block of depth 3, or in a block of depth 2 that names
+the block between), any other method name, `ASET`,
 `APOST`, `SYMBOL` (a quoted symbol) and `LOADSYM` of a name that is not plain (`:"a b"`,
 `:+`), a float, a global variable, an instance variable of the main program, `RETSELF` of the main program, `TCLASS` and
-`CLASS` in a method or a block, a method with a block parameter (`&b`), a block with a `**` or `&nil` parameter, a method definition
+`CLASS` in a method or a block, a method or block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
 whose name is not plain and not an operator, a `def` inside a method or a block, an operator the program defines at the top
 level, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
 makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with such parameters are refused. A keyword or
@@ -614,10 +620,10 @@ and `SUPER` outside a method (a NoMethodError at run time; see "Super" and "Bloc
 parameters of methods and blocks (see "Parameters"), keyword arguments of calls (`SEND`, `SSEND`, `SENDB`, `SSENDB`, `SUPER`,
 `new`), splats of arguments (`f(*a)`, `super(*a)`, `[*a]`, `ARYCAT`, `ARYSPLAT`), and `HASH`. Round 9 lowers `**`
 parameters and `&nil` of methods, and the `**h` splat of calls (`HASHCAT`, `HASHADD`; see "Parameters"). Still refused: `RETURN_BLK` from a
-block of the top level, yields and variables more than two levels out (a block in a block in a block), `SENDB` of a builtin
-method, `ASET`, `APOST`, the quoted symbols, a zsuper in a block of depth 3, a block nested more than 8 deep, `yield` in a block
-of depth 2 or more (`BLKPUSH` of a block that is not the method's own), the block parameter `&b` (a closure would outlive
-its frame if the block were returned or stored; the lowering has no escape analysis; `err/blk_param.rb`, `blk_param_escape.rb`), `**` and `&nil` parameters of a block (`err/blk_kwrest.rb`), the
+block of a class body, yields and variables more than two levels out (a block in a block in a block), `SENDB` of a builtin
+method that takes a block, `ASET`, `APOST`, the quoted symbols, a zsuper in a block of depth 3, a block nested more than 16 deep, `yield` in a block
+of depth 3 or more, the block parameter `&b` where the body reads it (a closure would outlive its frame if the block were
+returned or stored, and `b.call` is a Proc call; the lowering has no escape analysis; `err/blk_param.rb`, `blk_param_escape.rb`), `&nil` parameters of a block, the
 instance variables of the top level, and a core class as a superclass
 (a run-time NotImplementedError: `class E < StandardError`). The strings and arrays in the
 subset are the ones the examples above name; `Array#-` and `Array#*`, `String#[]=`, ranges as indexes and the other
