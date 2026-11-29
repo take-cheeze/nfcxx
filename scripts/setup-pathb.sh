@@ -13,6 +13,22 @@
 #                        build/pathb-wasm: cmake/bin/cpfe.js and cpfe.wasm, a module (createCpfe) whose callMain runs one
 #                        compilation, with Emscripten's in-memory file system (docs/notes/pathb-wasm-frontend.md)
 set -euo pipefail
+# SoftFloat's pinned commit, cloned anonymously. Retried, and git is told never to prompt: a runner whose first anonymous
+# clone fails would otherwise sit at "Username for https://github.com", which cannot be answered in CI.
+clone_softfloat() {
+  local attempt
+  for attempt in 1 2 3; do
+    rm -rf "$sf"
+    if GIT_TERMINAL_PROMPT=0 git clone -q https://github.com/ucb-bar/berkeley-softfloat-3.git "$sf" &&
+       git -C "$sf" checkout -q "$sf_commit"; then
+      return 0
+    fi
+    echo "setup-pathb: the SoftFloat clone failed (attempt $attempt of 3)" >&2
+    sleep $((attempt * 15))
+  done
+  echo "setup-pathb: could not clone SoftFloat at $sf_commit" >&2
+  return 1
+}
 root=$(cd "$(dirname "$0")/.." && pwd)
 src=${PATHB_EDG_SRC:-$root/3rd/edg}   # PATHB_EDG_SRC: an EDG checkout elsewhere (worktrees with an empty 3rd/)
 emscripten=${PATHB_EMSCRIPTEN:-0}
@@ -109,8 +125,7 @@ sf_commit=497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1; sf_config=${PATHB_SOFTFLOAT_
 sf_cc=${CC:-cc}; sf_ar=${AR:-ar}
 if [ ! -f "$sf/build/$sf_config/softfloat.a" ] || [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; then
   command -v "$sf_cc" >/dev/null || { echo "setup-pathb: $sf_cc is not on PATH" >&2; exit 1; }
-  rm -rf "$sf"; git clone -q https://github.com/ucb-bar/berkeley-softfloat-3.git "$sf"
-  git -C "$sf" checkout -q $sf_commit
+  clone_softfloat
   make -s -C "$sf/build/$sf_config" -j"${PATHB_JOBS:-4}" MAKELIB="$sf_ar crs \$@" \
     COMPILE_C="$sf_cc -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 \$(SOFTFLOAT_OPTS) \$(C_INCLUDES) -O2 -o \$@"
 fi
@@ -139,8 +154,7 @@ if [ "$emscripten" = 1 ]; then
   sf=$root/build/softfloat; sf_commit=497c81c1f5016dc6ef5b3219ece2f3c261d4d8f1; sf_config=${PATHB_SOFTFLOAT_CONFIG:-Linux-x86_64-GCC}
   if [ ! -f "$sf/build/$sf_config/softfloat.a" ] || [ "$(git -C "$sf" rev-parse HEAD 2>/dev/null)" != $sf_commit ]; then
     command -v emcc >/dev/null || { echo "setup-pathb: emcc is not on PATH (scripts/setup-emsdk.sh, then source its env)" >&2; exit 1; }
-    rm -rf "$sf"; git clone -q https://github.com/ucb-bar/berkeley-softfloat-3.git "$sf"
-    git -C "$sf" checkout -q $sf_commit
+    clone_softfloat
     make -s -C "$sf/build/$sf_config" -j"${PATHB_JOBS:-4}" MAKELIB='emar crs $@' \
       COMPILE_C='emcc -c -Werror-implicit-function-declaration -DSOFTFLOAT_FAST_INT64 $(SOFTFLOAT_OPTS) $(C_INCLUDES) -O2 -o $@'
   fi
