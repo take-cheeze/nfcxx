@@ -44,8 +44,12 @@ fi
 
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" \
   "$src/mrbbc_lower_main.cpp" || exit 1
+# Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 # shellcheck disable=SC2086
-cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 # shellcheck disable=SC2086
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
 
@@ -59,7 +63,7 @@ build() {
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # shellcheck disable=SC2086
-  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
+  cc $RT_CFLAGS -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm || { echo "link"; return 1; }
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.

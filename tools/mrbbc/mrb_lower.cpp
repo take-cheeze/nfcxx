@@ -54,9 +54,12 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
               kOpNeq = 9, kOpPow = 10;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
-    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11;
+    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
+    kMPostMatch = 15;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
+// The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
+constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -543,6 +546,10 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "class") code = kMClass;
   else if (name == "frozen?") code = kMFrozen;
   else if (name == "to_i") code = kMToI;
+  else if (name == "source") code = kMSource;
+  else if (name == "captures") code = kMCaptures;
+  else if (name == "pre_match") code = kMPreMatch;
+  else if (name == "post_match") code = kMPostMatch;
   else return false;
   return true;
 }
@@ -551,6 +558,16 @@ bool zero_arg_method(const std::string &name, int &code) {
 bool reflection_method(const std::string &name, int &which) {
   if (name == "is_a?" || name == "kind_of?") which = kRIsA;
   else if (name == "respond_to?") which = kRRespondTo;
+  else return false;
+  return true;
+}
+
+// The method of a SEND with one argument that mrbbc_regex_send runs (=~, ===, match? and match); false for any other name.
+bool regex_method(const std::string &name, int &which) {
+  if (name == "=~") which = kRxMatchOp;
+  else if (name == "===") which = kRxEqq;
+  else if (name == "match?") which = kRxMatchP;
+  else if (name == "match") which = kRxMatch;
   else return false;
   return true;
 }
@@ -1050,19 +1067,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool dispatch = sh.in_class.count(name) != 0;
   if (!dispatch && sh.top.count(name) != 0) refuse("is a method of the program (not lowered yet)");
   int code = 0, op = 0;
-  const bool is_new = name == "new" && !has_blk;
+  // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
+  // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
+  // runtime's NoMethodError, which a program class's compile method would take the place of otherwise.
+  const bool is_compile = name == "compile" && !has_blk && (n == 1 || n == 2) && k == 0;
+  const bool is_new = (name == "new" && !has_blk) || is_compile;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
   const bool zero = n == 0 && k == 0 && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
+  int rx_which = 0;
+  const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
+  // sub and gsub with a String replacement (mrbbc_str_sub), and scan and split with a pattern (no limit): a block or a Hash
+  // replacement is refused, and the split of a limit or of no pattern
+  const bool pattern_str = !has_blk && k == 0 &&
+      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && (name == "scan" || name == "split")));
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !iterate && !host && !round)
+  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !regex && !pattern_str && !iterate && !host && !round)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1089,6 +1116,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(if " + neg + " (then");
   }
   if (is_new) {
+    if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     emit_new(c, sh, a, n, k, in.pc);
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
@@ -1101,6 +1129,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(which) + ")))");
     emit_unwind_check(c);
+  } else if (regex) {
+    // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
+    // check follows it, as the reflection's does
+    c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(rx_which) + ")))");
+    emit_unwind_check(c);
+  } else if (pattern_str) {
+    // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
+    if (name == "scan") {
+      c.line("(eval (call void &\"mrbbc_str_scan\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    } else if (name == "split") {
+      c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
+             " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
+    }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : 2;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
@@ -1886,6 +1930,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_getglobal\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
+      case mrb::OP_OCLASS:
+        // R[a] = ::Object (the class a literal such as /re/ names its constant under)
+        c.line("(eval (call void &\"mrbbc_object_class\" " + c.reg(x[0]) + "))");
+        break;
       case mrb::OP_GETCONST:
         // R[a] = the class Syms[b] (a constant that names a class the program defines; mrbbc_getconst)
         c.line("(eval (call void &\"mrbbc_getconst\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) +

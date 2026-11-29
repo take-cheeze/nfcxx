@@ -14,6 +14,9 @@ set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 src=$root/tools/mrbbc
 rt=$root/tests/mrbbc/runtime
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 dir=$root/tests/mrbbc/lower
 MRBC=${MRBC:-$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb}
 export MRBC_FALLBACK=${MRBC_FALLBACK:-/nonexistent}
@@ -32,7 +35,7 @@ fi
 
 c++ -std=c++17 -O1 -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" "$src/mrbbc_lower_main.cpp" || exit 1
 # shellcheck disable=SC2086
-cc -std=c99 -O1 $RT_FLAGS -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+cc -std=c99 -O1 $RT_FLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 # shellcheck disable=SC2086
 cc -std=c99 -O1 $RT_FLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
 cc -std=c99 -O1 -c -o "$work/count.o" "$rt/count_alloc.c" || exit 1
@@ -51,7 +54,7 @@ for rb in "$dir"/*.rb; do
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" || exit 1
   "$QBE" "$work/$base.ssa" > "$work/$base.s" || exit 1
   cc -c -o "$work/$base.o" "$work/$base.s" || exit 1
-  cc $wrap -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$work/count.o" -lm || exit 1
+  cc $wrap -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$work/count.o" "$onig_lib" -lm || exit 1
   MRBBC_GC_STATS=1 /usr/bin/time -f 'rss %M' -o "$work/$base.time" "$work/$base" > /dev/null 2> "$work/$base.err" \
     || { echo "$base: the program failed: $(tail -n 1 "$work/$base.err")" >&2; exit 1; }
   ir=$(wc -c < "$work/$base.ir")

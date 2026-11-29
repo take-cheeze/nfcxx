@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. */
+#include <onigmo.h>
 
 const char *mrbbc_progname = "mrbbc";
 
@@ -38,8 +40,16 @@ typedef struct GCHdr {
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 
-enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT };
+enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
+       GC_REGEX, GC_MATCH };
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); } MForeign;
+
+/* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
+ * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
+ * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
+ * (group 0 is the whole match). */
+typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
+typedef struct MMatch { MV str; long n; long *pos; } MMatch;
 
 static void *gc_alloc(uint8_t kind, size_t size);
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
@@ -95,6 +105,9 @@ static void buf_release(Buf *b) {
 static void inspect_value(Buf *b, const MV *v);
 static MV to_s_string(const MV *v);
 static void join_value(MV *dst, const MV *recv);
+static void regex_inspect(Buf *b, const MV *v);
+static void match_inspect(Buf *b, const MV *v);
+static void regex_init(const MV *obj, long argc, long kw);
 
 typedef struct MAry {
   long len, cap;
@@ -154,6 +167,10 @@ typedef struct MObj {
 } MObj;
 
 static MClass *object_cls(void);
+/* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
+enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_COUNT };
+static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
 static char **host_argv;
@@ -293,6 +310,8 @@ static int kind_tag(int kind) {
     case GC_CLO: return MRBBC_BLK;
     case GC_FOREIGN: return MRBBC_FOREIGN;
     case GC_FLT: return MRBBC_FLT;
+    case GC_REGEX: return MRBBC_REGEXP;
+    case GC_MATCH: return MRBBC_MATCH;
     default: return MRBBC_INT;
   }
 }
@@ -747,7 +766,13 @@ void mrbbc_super_nil(MV *dst) {
 }
 
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
-  MDef *d = find_chain(obj_of(obj)->cls, "initialize", NULL);
+  MDef *d;
+  if (tag_of(obj) == MRBBC_REGEXP) {
+    /* Regexp.new: the arguments are the vector's after obj, and the builtin initialize has no program method */
+    regex_init(obj, argc, kw);
+    return -1;
+  }
+  d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL) return check_arity(d, argc, kw);
   if (argc + (kw == 1) != 0) {
     char msg[128];
@@ -789,7 +814,7 @@ static int core_name(const char *name) {
       "NilClass",  "TrueClass",   "FalseClass", "Integer",        "Float",     "String",     "Symbol",
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
-      "LocalJumpError", "NotImplementedError", "Math", "Struct", "Time", "File", "IO", "Dir"};
+      "LocalJumpError", "NotImplementedError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -863,15 +888,23 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
+/* The core classes the program names but does not define (Regexp, MatchData): the builtin ones, NULL for any other name. */
+static MClass *core_class(const char *name) {
+  if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
+  if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
+  return NULL;
+}
+
 /* Foo::X: a constant of the class (or module) cbase, else a class named Foo::X; NameError when neither is defined */
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
-  MClass *c;
+  MClass *c, *core;
   MConst *e;
   char full[512];
   if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
   c = cls_of(cbase);
   e = const_find(c, name);
   if (e != NULL) { *dst = e->val; return; }
+  if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   snprintf(full, sizeof full, "%s::%s", c->name, name);
   c = find_full(full);
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
@@ -909,6 +942,7 @@ void mrbbc_getconst(MV *dst, const char *name) {
   if (host_constant(dst, name)) return;
   MClass *c = find_class(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
+  if (c == NULL) c = core_class(name);
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
     return;
@@ -921,9 +955,19 @@ void mrbbc_getconst(MV *dst, const char *name) {
   }
 }
 
+void mrbbc_regexp_compile_check(const MV *cls) {
+  if (tag_of(cls) != MRBBC_CLS || cls_of(cls) != builtin_cls(BC_REGEXP)) mrbbc_no_method(cls, "compile");
+}
+
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_REGEXP)) {
+    /* a Regexp is compiled by its initialize, regex_init (mrbbc_find_init) */
+    set_obj(dst, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+    return;
+  }
+  if (cls_of(cls) == builtin_cls(BC_MATCH)) mrbbc_raise("NoMethodError", "undefined method 'new' for class MatchData");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -1143,6 +1187,8 @@ static const char *class_name(const MV *v) {
     case MRBBC_BLK: return "Proc";
     case MRBBC_FOREIGN: return "ForeignObject";
     case MRBBC_FLT: return "Float";
+    case MRBBC_REGEXP: return "Regexp";
+    case MRBBC_MATCH: return "MatchData";
     default: return "Integer";
   }
 }
@@ -1353,6 +1399,8 @@ static void inspect_value(Buf *b, const MV *v) {
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;
+    case MRBBC_REGEXP: regex_inspect(b, v); break;
+    case MRBBC_MATCH: match_inspect(b, v); break;
     case MRBBC_OBJ: {
       /* the program's inspect, as the p of an instance calls it; the default one prints an address, which is not lowered */
       MV r;
@@ -1424,6 +1472,9 @@ void mrbbc_print(const MV *v) {
   buf_release(&b);
 }
 
+static MRegex *rx_of(const MV *v) { return (MRegex *)ptr_of(v); }
+static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
+
 /* a == b (mruby's ==, for these values). Arrays compare element by element. An instance is equal to itself (rb_equal checks
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
 static int value_eq(const MV *a, const MV *b) {
@@ -1452,7 +1503,12 @@ static int value_eq(const MV *a, const MV *b) {
     case MRBBC_STR: return str_of(a)->len == str_of(b)->len && memcmp(str_of(a)->p, str_of(b)->p, (size_t)str_of(a)->len) == 0;
     case MRBBC_SYM: return strcmp(sym_of(a), sym_of(b)) == 0;
     case MRBBC_CLS:
+    case MRBBC_MATCH:
     case MRBBC_FOREIGN: return same_value(a, b);  /* identity */
+    case MRBBC_REGEXP: {
+      const MRegex *x = rx_of(a), *y = rx_of(b);
+      return x->flags == y->flags && x->srclen == y->srclen && memcmp(x->src, y->src, (size_t)x->srclen) == 0;
+    }
     case MRBBC_ARY: {
       const MAry *x = ary_of(a), *y = ary_of(b);
       long k;
@@ -2076,6 +2132,440 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   }
 }
 
+/* Regexp and MatchData. The pattern is compiled by the initialize of Regexp.new (regex_init, called by mrbbc_find_init with
+ * the vector of the arguments after the new object). A match copies the subject (new_match), so a MatchData keeps its
+ * groups when the String changes. Positions are byte offsets, as the subject's bytes are (no character indices). */
+/* Compiles the pattern of src (len bytes, the Ruby syntax, the options flags) into rx, which keeps a copy of the source.
+ * A pattern that does not compile raises RegexpError. */
+static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
+  OnigErrorInfo einfo;
+  OnigRegex re = NULL;
+  int status;
+  char *copy;
+  status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)flags, ONIG_ENCODING_UTF8,
+                    ONIG_SYNTAX_RUBY, &einfo);
+  if (status != ONIG_NORMAL) {
+    OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
+    char msg[640];
+    onig_error_code_to_str(err, status, &einfo);
+    snprintf(msg, sizeof msg, "'%.*s' is an invalid regular expression because %s.", (int)(len < 256 ? len : 256), src,
+             (const char *)err);
+    mrbbc_raise("RegexpError", msg);
+  }
+  copy = alloc((size_t)len + 1);
+  if (len > 0) memcpy(copy, src, (size_t)len);
+  copy[len] = '\0';
+  rx->re = re;
+  rx->src = copy;
+  rx->srclen = len;
+  rx->flags = (int)flags;
+}
+
+static void regex_init(const MV *obj, long argc, long kw) {
+  MRegex *rx = rx_of(obj);
+  const MV *pat = &obj[1];
+  const char *src;
+  long len, flags = 0, given = argc + (kw == 1 ? 1 : 0);
+  if (given < 1 || given > 3) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", given);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (kw != 0 || given == 3) mrbbc_raise("NotImplementedError", "the encoding argument of Regexp.new is not lowered yet");
+  if (tag_of(pat) == MRBBC_REGEXP) {
+    src = rx_of(pat)->src;
+    len = rx_of(pat)->srclen;
+    flags = rx_of(pat)->flags;
+  } else if (tag_of(pat) == MRBBC_STR) {
+    src = str_of(pat)->p;
+    len = str_of(pat)->len;
+  } else {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(pat));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (argc == 2) {
+    /* the options, as mruby-onig reads them: an Integer (IGNORECASE 1, EXTENDED 2, MULTILINE 4), true (IGNORECASE), or a
+     * String with the letters i, x and m. A regex literal passes its letters as the String ("m" for /x/m). */
+    const MV *f = &obj[2];
+    if (tag_of(f) == MRBBC_INT) {
+      flags = (long)int_of(f) & 7;
+    } else if (tag_of(f) == MRBBC_TRUE) {
+      flags = 1;
+    } else if (tag_of(f) == MRBBC_STR) {
+      long k;
+      for (k = 0; k < str_of(f)->len; k++) {
+        char c = str_of(f)->p[k];
+        if (c == 'i') flags |= 1;
+        else if (c == 'x') flags |= 2;
+        else if (c == 'm') flags |= 4;
+      }
+    }
+  }
+  regex_compile(rx, src, len, flags);
+}
+
+/* The first match of rx in the bytes of the String s from byte start: its start (region has the groups), or -1. */
+static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *region) {
+  const MStr *str = str_of(s);
+  const OnigUChar *p = (const OnigUChar *)str->p;
+  if (start > str->len) return -1;
+  int r = onig_search(rx->re, p, p + str->len, p + start, p + str->len, region, ONIG_OPTION_NONE);
+  if (r == ONIG_MISMATCH) return -1;
+  if (r < 0) mrbbc_raise("RegexpError", "regular expression search failed");
+  return r;
+}
+
+/* A MatchData of the subject s (a String) and the groups of region: it keeps a copy of the subject's bytes. */
+static MV new_match(const MV *s, const OnigRegion *region) {
+  MV str = new_str_value(str_of(s)->p, str_of(s)->len);
+  MMatch *m;
+  int mark = gc_protect(&str);
+  long k, n = region->num_regs;
+  m = gc_alloc(GC_MATCH, sizeof *m);
+  gc_unprotect(mark);
+  m->str = str;
+  m->n = n;
+  m->pos = alloc(sizeof(long) * 2 * (size_t)n);
+  for (k = 0; k < n; k++) {
+    m->pos[2 * k] = region->beg[k];
+    m->pos[2 * k + 1] = region->end[k];
+  }
+  return ptr_value(MRBBC_MATCH, m);
+}
+
+/* group k of a MatchData (m): a new String of its bytes, or nil when the group did not match */
+static MV match_group(const MV *m, long k) {
+  const MMatch *x = match_of(m);
+  if (x->pos[2 * k] < 0) return nil_value();
+  return new_str_value(str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
+}
+
+static const char *regex_name(int which) {
+  switch (which) {
+    case MRBBC_RX_MATCH_OP: return "=~";
+    case MRBBC_RX_MATCH_P: return "match?";
+    case MRBBC_RX_EQQ: return "===";
+    default: return "match";
+  }
+}
+
+void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
+  const MV *rxv, *subject = arg;
+  MV text, out = nil_value();
+  OnigRegion *region;
+  long at;
+  int mark;
+  if (tag_of(recv) == MRBBC_REGEXP) {
+    rxv = recv;
+  } else if (tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP && which != MRBBC_RX_EQQ) {
+    rxv = arg;      /* "text" =~ /re/, "text".match(/re/) and match? with the String as the subject */
+    subject = recv;
+  } else if (tag_of(recv) == MRBBC_NIL && which == MRBBC_RX_MATCH_OP) {
+    *dst = nil_value();
+    return;
+  } else if (tag_of(recv) == MRBBC_STR && which != MRBBC_RX_EQQ) {
+    /* a String receiver with a String (or other) pattern: mruby compiles it as a Regexp, which is not lowered; =~ of nil is nil */
+    if (which == MRBBC_RX_MATCH_OP && tag_of(arg) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    mrbbc_raise("NotImplementedError", "=~, match and match? with a String pattern are not lowered yet");
+  } else if (which == MRBBC_RX_EQQ) {
+    /* Object#=== for the other receivers: a class tests its instances, and any other value is ==. */
+    if (tag_of(recv) == MRBBC_CLS) {
+      mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
+      return;
+    }
+    mrbbc_binop(MRBBC_OP_EQ, dst, recv, arg);
+    return;
+  } else {
+    no_method(regex_name(which), recv);
+  }
+  if (tag_of(subject) != MRBBC_STR && tag_of(subject) != MRBBC_SYM) {
+    /* nil gives nil (match? too, as mruby-onig does); the other values are a TypeError, except === (false for them) */
+    if (which == MRBBC_RX_EQQ) out = bool_value(0);
+    else if (tag_of(subject) == MRBBC_NIL) out = nil_value();
+    else {
+      char msg[160];
+      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(subject));
+      mrbbc_raise("TypeError", msg);
+    }
+    *dst = out;
+    return;
+  }
+  if (tag_of(subject) == MRBBC_STR) {
+    text = *subject;
+  } else {
+    text = new_str_value(sym_of(subject), (long)strlen(sym_of(subject)));
+  }
+  mark = gc_protect(&text);
+  region = onig_region_new();
+  at = regex_search(rx_of(rxv), &text, 0, region);
+  switch (which) {
+    case MRBBC_RX_EQQ:
+    case MRBBC_RX_MATCH_P: out = bool_value(at >= 0); break;
+    case MRBBC_RX_MATCH_OP: out = at >= 0 ? int_value(at) : nil_value(); break;
+    default: out = at >= 0 ? new_match(&text, region) : nil_value(); break;
+  }
+  onig_region_free(region, 1);
+  gc_unprotect(mark);
+  *dst = out;
+}
+
+static void regex_inspect(Buf *b, const MV *v) {
+  const MRegex *rx = rx_of(v);
+  long k;
+  buf_char(b, '/');
+  for (k = 0; k < rx->srclen; k++) {
+    char c = rx->src[k];
+    if (c == '\\' && k + 1 < rx->srclen) {
+      buf_char(b, c);
+      buf_char(b, rx->src[++k]);
+    } else if (c == '/') {
+      buf_str(b, "\\/");
+    } else {
+      buf_char(b, c);
+    }
+  }
+  buf_char(b, '/');
+  if (rx->flags & 4) buf_char(b, 'm');
+  if (rx->flags & 1) buf_char(b, 'i');
+  if (rx->flags & 2) buf_char(b, 'x');
+}
+
+static void match_inspect(Buf *b, const MV *v) {
+  const MMatch *m = match_of(v);
+  const MStr *s = str_of(&m->str);
+  long k;
+  buf_str(b, "#<MatchData ");
+  inspect_bytes(b, s->p + m->pos[0], m->pos[1] - m->pos[0]);
+  for (k = 1; k < m->n; k++) {
+    char h[32];
+    snprintf(h, sizeof h, " %ld:", k);
+    buf_str(b, h);
+    if (m->pos[2 * k] < 0) buf_str(b, "nil");
+    else inspect_bytes(b, s->p + m->pos[2 * k], m->pos[2 * k + 1] - m->pos[2 * k]);
+  }
+  buf_char(b, '>');
+}
+
+/* sub, gsub, scan and split of a String with a pattern: a Regexp, or a String matched literally (a Regexp of its escaped
+ * text). The loops are mruby-onig's (string_sub, string_gsub, string_scan and string_split): byte offsets, and an empty match
+ * steps over one UTF-8 character. */
+static long utf8_step(const char *p, const char *e) {
+  unsigned char c = (unsigned char)*p;
+  long n = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF8 ? 4 : 1, i;
+  if (p + n > e) return 1;
+  for (i = 1; i < n; i++) {
+    if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
+  }
+  return n;
+}
+
+/* The pattern a String stands for, escaped for Onigmo (the metacharacters are backslashed); the caller frees it. */
+static char *escape_literal(const MStr *s, long *n) {
+  char *out = alloc((size_t)s->len * 2 + 1);
+  long k, m = 0;
+  for (k = 0; k < s->len; k++) {
+    char c = s->p[k];
+    if (c != '\0' && strchr("[]{}()|-*.\\?+^$#", c) != NULL) out[m++] = '\\';
+    out[m++] = c;
+  }
+  *n = m;
+  return out;
+}
+
+/* The Regexp of a pattern argument: itself, or one that matches the String literally, built into *keep (which the caller
+ * protects). Any other argument is a TypeError, as mruby-onig raises it. */
+static const MV *pattern_regexp(const MV *pat, MV *keep) {
+  long n;
+  char *esc;
+  if (tag_of(pat) == MRBBC_REGEXP) return pat;
+  if (tag_of(pat) != MRBBC_STR) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "wrong argument type %s (expected Regexp)", type_text(pat));
+    mrbbc_raise("TypeError", msg);
+  }
+  esc = escape_literal(str_of(pat), &n);
+  set_obj(keep, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+  regex_compile(rx_of(keep), esc, n, 0);
+  free(esc);
+  return keep;
+}
+
+/* The replacement of sub and gsub into b: \0 to \9 are the groups (one that did not match is empty), \\ is a backslash,
+ * and any other backslash is kept. A named reference (\k) is not lowered. */
+static void expand_replacement(Buf *b, const MStr *rp, const char *s, const OnigRegion *r) {
+  long k;
+  for (k = 0; k < rp->len; k++) {
+    char c = rp->p[k];
+    if (c != '\\' || k + 1 >= rp->len) {
+      buf_char(b, c);
+      continue;
+    }
+    c = rp->p[++k];
+    if (c == 'k') mrbbc_raise("NotImplementedError", "a named group reference (\\k) in a replacement is not lowered yet");
+    if (c == '\\') {
+      buf_char(b, '\\');
+    } else if (c >= '0' && c <= '9') {
+      int idx = c - '0';
+      if (idx < r->num_regs && r->beg[idx] >= 0) buf_put(b, s + r->beg[idx], (size_t)(r->end[idx] - r->beg[idx]));
+    } else {
+      buf_char(b, '\\');
+      buf_char(b, c);
+    }
+  }
+}
+
+/* sub (global 0) and gsub (global 1) of the String recv with pat and the String repl. A sub with no match is recv itself. */
+void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int global) {
+  MV keep = nil_value(), out;
+  const MV *rxv;
+  OnigRegion *region;
+  Buf b = BUF_INIT;
+  long last = 0, len, at;
+  int mark, matched = 0;
+  if (tag_of(recv) != MRBBC_STR) no_method(global ? "gsub" : "sub", recv);
+  if (tag_of(repl) != MRBBC_STR) mrbbc_raise("NotImplementedError", "a sub or gsub replacement that is not a String is not lowered yet");
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  len = str_of(recv)->len;
+  region = onig_region_new();
+  while ((at = regex_search(rx_of(rxv), recv, last, region)) >= 0) {
+    long beg = region->beg[0], end = region->end[0];
+    matched = 1;
+    buf_put(&b, str_of(recv)->p + last, (size_t)(beg - last));
+    expand_replacement(&b, str_of(repl), str_of(recv)->p, region);
+    last = end;
+    if (!global) break;
+    if (beg == end) {
+      long n;
+      if (end >= len) break;
+      n = utf8_step(str_of(recv)->p + end, str_of(recv)->p + len);
+      buf_put(&b, str_of(recv)->p + end, (size_t)n);
+      last = end + n;
+    }
+  }
+  onig_region_free(region, 1);
+  if (!matched && !global) {
+    buf_release(&b);
+    gc_unprotect(mark);
+    *dst = *recv;
+    return;
+  }
+  buf_put(&b, str_of(recv)->p + last, (size_t)(len - last));
+  out = new_str_value(b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+  gc_unprotect(mark);
+  *dst = out;
+}
+
+/* the group k of a match, as a String (nil when it did not match) */
+static MV group_str(const MV *s, const OnigRegion *r, long k) {
+  if (r->beg[k] < 0) return nil_value();
+  return new_str_value(str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
+}
+
+/* scan: the matches of pat in recv, each the matched String, or the array of its groups when the pattern has any */
+void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
+  MV keep = nil_value(), result, item;
+  const MV *rxv;
+  OnigRegion *region;
+  long last = 0, len;
+  int mark;
+  if (tag_of(recv) != MRBBC_STR) no_method("scan", recv);
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  result = new_ary_value(0);
+  gc_protect(&result);
+  len = str_of(recv)->len;
+  region = onig_region_new();
+  for (;;) {
+    long from = last, beg, end, k;
+    if (regex_search(rx_of(rxv), recv, from, region) < 0) break;
+    beg = region->beg[0];
+    end = region->end[0];
+    if (region->num_regs == 1) {
+      item = new_str_value(str_of(recv)->p + beg, end - beg);
+    } else {
+      int m2;
+      item = new_ary_value(region->num_regs - 1);
+      m2 = gc_protect(&item);
+      for (k = 1; k < region->num_regs; k++) {
+        MV g = group_str(recv, region, k);
+        mrbbc_ary_push(&item, &g);
+      }
+      gc_unprotect(m2);
+    }
+    mrbbc_ary_push(&result, &item);
+    /* an empty match steps over the character at the search's start (mruby-onig's scan) */
+    if (beg == end) last = len > end ? end + utf8_step(str_of(recv)->p + from, str_of(recv)->p + len) : end + 1;
+    else last = end;
+  }
+  onig_region_free(region, 1);
+  gc_unprotect(mark);
+  *dst = result;
+}
+
+static void push_sub(MV *ary, const char *p, long n) {
+  MV v = new_str_value(p, n);
+  mrbbc_ary_push(ary, &v);
+}
+
+/* split with a pattern (no limit): mruby-onig's string_split, which is MRI's: an empty match splits off one character, a
+ * group that did not match is left out, and the trailing empty fields are dropped. */
+void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+  MV keep = nil_value(), result;
+  const MV *rxv;
+  OnigRegion *region;
+  const char *s;
+  long len, start = 0, beg = 0, last_null = 0;
+  int mark;
+  if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ')
+    mrbbc_raise("NotImplementedError", "split with a single space (awk-style) is not lowered yet");
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  len = str_of(recv)->len;
+  if (len == 0) {
+    gc_unprotect(mark);
+    *dst = new_ary_value(0);
+    return;
+  }
+  s = str_of(recv)->p;
+  result = new_ary_value(0);
+  gc_protect(&result);
+  region = onig_region_new();
+  while (regex_search(rx_of(rxv), recv, start, region) >= 0) {
+    long mb = region->beg[0], me = region->end[0], idx;
+    if (start == mb && mb == me) {
+      if (last_null == 1) {
+        push_sub(&result, s + beg, utf8_step(s + beg, s + len));
+        beg = start;
+      } else {
+        start += start == len ? 1 : utf8_step(s + start, s + len);
+        last_null = 1;
+        continue;
+      }
+    } else {
+      push_sub(&result, s + beg, mb - beg);
+      beg = start = me;
+    }
+    last_null = 0;
+    for (idx = 1; idx < region->num_regs; idx++) {
+      if (region->beg[idx] == -1) continue;
+      push_sub(&result, s + region->beg[idx], region->end[idx] - region->beg[idx]);
+    }
+  }
+  onig_region_free(region, 1);
+  if (len > beg) push_sub(&result, s + beg, len - beg);
+  while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
+    ary_of(&result)->len--;
+  gc_unprotect(mark);
+  *dst = result;
+}
+
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */
 static int ary_index(const MAry *a, long idx, long *out) {
   long i = idx;
@@ -2101,6 +2591,15 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     if (i < 0) i += s->len;
     if (i >= 0 && i < s->len) r = new_str_value(s->p + i, 1);
     *dst = r;
+    return;
+  }
+  if (tag_of(recv) == MRBBC_MATCH) {
+    long n, i;
+    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[] with a non-integer index of a MatchData is not lowered yet");
+    n = match_of(recv)->n;
+    i = (long)int_of(idx);
+    if (i < 0) i += n;
+    *dst = i >= 0 && i < n ? match_group(recv, i) : nil_value();
     return;
   }
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_STR) {
@@ -2166,8 +2665,6 @@ void mrbbc_strcat(MV *dst, const MV *src) {
  * and rooted by the collector (mark_roots). They are not constants: the constant lookup does not reach them, so a program
  * that names one is refused there. Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module <
  * Object; Object's superclass is BasicObject (super_cls). */
-enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_COUNT };
 static MClass *bcls[BC_COUNT];
 static MClass *basic_cls;
 
@@ -2182,7 +2679,8 @@ static MClass *basic_object_cls(void) {
 
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
-                                               "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module"};
+                                               "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
+                                               "Regexp",  "MatchData"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -2214,6 +2712,8 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_HASH: return builtin_cls(BC_HASH);
     case MRBBC_SYM: return builtin_cls(BC_SYMBOL);
     case MRBBC_BLK: return builtin_cls(BC_PROC);
+    case MRBBC_REGEXP: return builtin_cls(BC_REGEXP);
+    case MRBBC_MATCH: return builtin_cls(BC_MATCH);
     default: return NULL;
   }
 }
@@ -2318,6 +2818,38 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
     case MRBBC_M_JOIN:
       join_value(dst, recv);
       return;
+    case MRBBC_M_SOURCE:
+      if (tag_of(recv) != MRBBC_REGEXP) no_method("source", recv);
+      r = new_str_value(rx_of(recv)->src, rx_of(recv)->srclen);
+      break;
+    case MRBBC_M_CAPTURES: {
+      long k, n;
+      MV item;
+      int mark;
+      if (tag_of(recv) != MRBBC_MATCH) no_method("captures", recv);
+      n = match_of(recv)->n;
+      r = new_ary_value(n - 1);
+      mark = gc_protect(&r);
+      for (k = 1; k < n; k++) {
+        item = match_group(recv, k);
+        mrbbc_ary_push(&r, &item);
+      }
+      gc_unprotect(mark);
+      break;
+    }
+    case MRBBC_M_PRE_MATCH:
+    case MRBBC_M_POST_MATCH: {
+      const MMatch *x;
+      const MStr *s;
+      long from, to;
+      if (tag_of(recv) != MRBBC_MATCH) no_method(m == MRBBC_M_PRE_MATCH ? "pre_match" : "post_match", recv);
+      x = match_of(recv);
+      s = str_of(&x->str);
+      from = m == MRBBC_M_PRE_MATCH ? 0 : x->pos[1];
+      to = m == MRBBC_M_PRE_MATCH ? x->pos[0] : s->len;
+      r = new_str_value(s->p + from, to - from);
+      break;
+    }
     default: mrbbc_raise("RuntimeError", "unknown method code");
   }
   *dst = r;
@@ -2992,6 +3524,8 @@ static void mark_value(const MV *v) {
     case MRBBC_OBJ:
     case MRBBC_CLS:
     case MRBBC_BLK:
+    case MRBBC_REGEXP:
+    case MRBBC_MATCH:
     case MRBBC_FOREIGN: mark_obj(ptr_of(v)); break;
 #if MRBBC_VALUE != 16
     case MRBBC_INT:
@@ -3053,7 +3587,8 @@ static void traverse(const void *p) {
       break;
     }
     case GC_CLO: mark_value(&((const Clo *)p)->self); break;
-    default: break;  /* a string, a boxed integer or a boxed Float: its bytes are all of it */
+    case GC_MATCH: mark_value(&((const MMatch *)p)->str); break;
+    default: break;  /* a string, a Regexp or a boxed integer: its bytes are all of it */
   }
 }
 
@@ -3152,6 +3687,11 @@ static void free_object(GCHdr *h) {
       free(((MHash *)p)->vals);
       break;
     case GC_CLS: free(((MClass *)p)->owned_name); break;
+    case GC_REGEX:
+      if (((MRegex *)p)->re != NULL) onig_free(((MRegex *)p)->re);
+      free(((MRegex *)p)->src);
+      break;
+    case GC_MATCH: free(((MMatch *)p)->pos); break;
     default: break;
   }
   gc_count--;
