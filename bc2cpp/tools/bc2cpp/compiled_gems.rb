@@ -118,7 +118,8 @@ end
 
 def scan_c_definition_owners(c_files)
   owners = Set.new
-  c_files.reject { |path| path =~ %r{test|\.orig} }.sort.each do |path|
+  # Matched below 3rd/ only: the checkout's own path may contain "test".
+  c_files.reject { |path| path.delete_prefix(BC2CPP_OWNER_SOURCE_ROOT) =~ %r{test|\.orig} }.sort.each do |path|
     src = File.read(path, encoding: 'BINARY')
     bound = {}
     src.scan(/\b(\w+)\s*=\s*mrb_define_(?:class|module)(?:_id|_under|_under_id)?\s*\(\s*mrb\s*,\s*(?:\w+\s*,\s*)?(?:"(\w+)"|MRB_SYM\((\w+)\))/) do |var, literal, sym|
