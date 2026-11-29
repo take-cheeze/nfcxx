@@ -84,14 +84,7 @@ module Bc2cppBackend
     symbol = ENV['OUT_SYMBOL'] || File.basename(sources.first, '.rb').gsub(/[^a-zA-Z0-9_]/, '_')
     out_dir = ENV['OUT_DIR'] || File.dirname(sources.first)
     FileUtils.mkdir_p(out_dir)
-    image = run_mrbc(sources, symbol, out_dir)
-    # The fork appends FSTRING to stock mruby's opcodes. Refuse it explicitly instead of treating a valid fork image
-    # as a malformed stock image, or silently losing frozen-string semantics in mrbbc's standalone runtime.
-    rites = image.rites || RiteBinary.parse(image.bytes)
-    if rites.any? { |rite| InsnDecoder.decode(rite).first.any?(&:frozen_literal) }
-      warn 'refused: mrbbc backend does not lower FSTRING (frozen string literals) yet'
-      return 3
-    end
+    run_mrbc(sources, symbol, out_dir)
 
     output, errors, status = Open3.capture3(lower, "--value=#{value}", *exports.map { |name| "--export-i64=#{name}" },
                                           File.join(out_dir, "#{symbol}.mrb"))

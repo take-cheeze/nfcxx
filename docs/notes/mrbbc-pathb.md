@@ -91,6 +91,46 @@ Emit and link this IR with the same QBE/runtime commands above. The harness exer
 `get`, shared value arrays, and NUL-delimited `records`; CI compares these with Ruby in all three layouts under GC stress.
 The full nfcxx command-line driver still needs modules, general constants, requires, and further host APIs.
 
+### Discourse boot discovery
+
+`scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
+object store, exports it with the overlay patches, and runs `config/environment.rb` with CRuby. The default output is
+`build/discourse-discovery`; the export at `OUTPUT_DIR/source` is recreated on each invocation. Dependencies live outside
+that export. `--prepared` reuses the export and its installed JavaScript assets/bundles; it checks the preparation
+recipe stamp against the current pin and overlays. It does not prove the absence of local source edits. The selected interpreter (`RUBY`, default `ruby`) must satisfy the pinned Gemfile (currently `~> 4.0.0`).
+For a production discovery run:
+
+```sh
+scripts/discourse-discover.sh --prepare-only
+# Use the matching Ruby's bundle executable. Keep installation local and the upstream lockfile unchanged.
+BUNDLE_GEMFILE="$PWD/build/discourse-discovery/source/Gemfile" \
+  BUNDLE_PATH="$PWD/build/discourse-discovery/gems" BUNDLE_FROZEN=true \
+  BUNDLE_WITHOUT=development:test /path/to/ruby4/bin/bundle install
+RUBY=/path/to/ruby4/bin/ruby scripts/discourse-discover.sh --prepared
+```
+
+The wrapper sets production mode, frozen Bundler resolution, an output-local gem directory, and excludes development/test
+groups by default; the caller can select these explicitly. Bootsnap is disabled so the compilation trace sees Ruby sources.
+`LOAD_PLUGINS` selects the upstream plugin policy. The harness does not provision PostgreSQL, Redis, database contents or
+credentials; supply the normal Discourse configuration for a real boot.
+
+`manifest.json` records the pin, overlay hashes, interpreter, selected environment flags, configuration/lockfile/schema-file
+hashes, activated gem versions and plugins, compilation order with caller locations, resolved loaded features (including
+native libraries), and generated eval source hashes. Recorder dependencies are listed separately. CRuby's `script_compiled`
+trace observes require, require_relative, load, autoload and eval without changing require_relative's caller semantics.
+Repeated load events remain distinct; repeated requires do not recompile. World, gem and Ruby paths receive logical prefixes.
+The root path and external paths remain machine-specific. Manifests are replaced atomically, including on a failed boot,
+and the original exception/exit status is preserved. A worker preserves discovery configuration across Bundler re-exec
+without exposing harness arguments to the application. `entry_returned` means the entry file returned successfully; it does
+not validate subsequent shutdown hooks or worker startup.
+
+This is discovery evidence, not closure: every manifest has `closed_world: false`. Unvisited autoloads, request-dependent
+requires, later generated methods, external configuration and the live database schema still need an explicit audit.
+A file compilation event does not imply that execution of that file completed. Environment capture is an allowlist,
+not a complete configuration snapshot; arbitrary environment values and generated eval source text are not exported.
+`ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
+without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see
@@ -246,7 +286,41 @@ alias does not rename the stored entry. Iterators read the array's current lengt
 and propagate `break` and nonlocal `return`. The receiver, block, result and callback arguments remain GC roots across
 callbacks. Program-defined methods of these names retain their normal dispatch ahead of the builtin fallback.
 
+### Symbols and common predicates
+
+`SYMBOL` interns a pooled string and `INTERN` interns the string built by interpolation (`%i`, `%I`, and interpolated
+symbol literals). `String#to_sym`/`intern` copy the name into the symbol table, so later string mutation or collection
+cannot change it; Symbol's conversions return itself. Duplicate names reuse a symbol. The runtime retains interned
+names for the process lifetime. NUL-bearing symbols remain unsupported: literals are refused at lowering time and
+runtime interning raises NotImplementedError, rather than truncating the name.
+
+`nil?` works on every value. `empty?` works on String, Array, Hash and Symbol; other receivers raise NoMethodError.
+Hash `size` and `length` return its entry count. The new calls preserve program-defined overrides and support dynamic
+send names; the predicates and symbol conversions also work as Symbol blocks (`map(&:nil?)`, for example).
+`symbol_*.rb`, `predicate_*.rb` and their error cases compare against mruby, including interning under GC stress,
+source string mutation, empty/binary/Unicode names, and the explicit NUL limitation.
+
+### Frozen values
+
+`freeze` and `frozen?` work for the runtime's values, including implicit self calls and names dispatched through
+`send`/`__send__`. A program-defined `freeze` retains its normal dispatch. Freezing is shallow and returns the receiver:
+aliases see the same frozen state, while referenced children remain mutable. Numbers, symbols, nil and booleans are
+already frozen. A frozen bit independent of the collector's mark bit preserves the state through collections.
+Mutation checks cover array append/index writes, hash insertion/replacement, string append/resize, instance variable
+writes, class/module constants, nested class creation, aliases and method installation (including singleton methods).
+These raise mruby's FrozenError. As in mruby, appending an empty string is allowed even when the receiver is frozen. FSTRING literals use the same frozen bit; concatenating them makes a new mutable string.
+Hash `[]` and `[]=` also use the existing key lookup and insertion primitives; missing keys read as nil, and inserted
+String keys are copied. `freeze_*.rb`, `fstring_frozen.rb`, `rterr/freeze_*.rb` and `hash_{get,set}.rb` cover these paths.
+
 ### Methods
+
+`ALIAS` in the main program or a class/module body copies the program method visible when the instruction executes,
+including its arity and keyword handling. Later redefinitions of the source leave the alias unchanged. Alias chains,
+inherited methods, accessors and operator names are supported. Dispatch includes every body an alias can copy, while
+runtime lookup selects the actual definition. As in mruby, an inherited alias starts `super` at the installing class,
+using the original method name; the invocation's root frame records that context, including for `super` inside blocks.
+A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias_method` calls and aliases
+outside the main program or a class/module body remain unsupported. `alias_*.rb` covers these construction steps.
 
 A method is a child irep that a `TDEF` names. Each such body is a function of its own,
 `mrb_m<N>(MV *ret, MV *argv, MV *blk, long argc)`, numbered over the module in the order the TDEFs are found (the main
@@ -598,7 +672,7 @@ NotImplementedError at run time (mruby compiles the String as a Regexp there, wh
   `GETCONST` does. mruby finds `B` only inside `A` (and `A::B` needs `GETMCNST`, which is refused), so a program that
   names `B` at the top level is an error in mruby and a value here. `inspect` of a nested class prints `A::B`, as mruby.
 - **Collector limits.** Strings, arrays, hashes, instances and argument vectors are collected (mark and sweep, see mrbrt.c).
-  Classes are never collected (the class table is a root), and neither are symbols (their names are static).
+  Classes are never collected (the class table is a root), and neither are symbols (interned names are retained for the process lifetime).
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same.
 - **Collection forms.** Iterator results without an explicit block (Enumerators), custom block `to_proc` conversion,

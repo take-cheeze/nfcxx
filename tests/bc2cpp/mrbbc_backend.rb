@@ -43,7 +43,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   run = lambda do |args, overrides = {}|
     Open3.capture3(env.merge(overrides), RbConfig.ruby, entry, *args, chdir: dir)
   end
-  build_and_run = lambda do |ir, value, name|
+  build_and_run = lambda do |ir, value, name, expected_status = 0|
     ir_path = File.join(dir, "#{name}.ir")
     File.write(ir_path, ir)
     ssa, error, status = Open3.capture3(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir_path)
@@ -60,8 +60,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
       File.join(root, 'tests/mrbbc/runtime/driver.c'), "-I#{onig_inc}", onig_lib, '-lm', '-o', binary)
     check.call("runtime link failed: #{error}", status.success?)
     output, error, status = Open3.capture3(binary)
-    check.call("runtime failed: #{error}", status.success?)
-    output
+    check.call("runtime status #{status.exitstatus}, expected #{expected_status}: #{error}", status.exitstatus == expected_status)
+    expected_status == 0 ? output : error
   end
 
   %w[8 4 16].each do |value|
@@ -87,9 +87,20 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     value.is_a?(String) ? value.b : value.is_a?(Array) ? value.map { |v| binary_values.call(v) } :
       value.is_a?(Hash) ? value.to_h { |k, v| [binary_values.call(k), binary_values.call(v)] } : value
   end
+  # mruby 4 uses `{key: value, "key" => value}`; CRuby versions differ in Hash#inspect spelling.
+  inspect_form = lambda do |value|
+    case value
+    when Array then '[' + value.map { |item| inspect_form.call(item) }.join(', ') + ']'
+    when Hash
+      '{' + value.map { |key, item|
+        (key.is_a?(Symbol) ? "#{key}: " : inspect_form.call(key) + ' => ') + inspect_form.call(item)
+      }.join(', ') + '}'
+    else binary_values.call(value).inspect
+    end
+  end
   # CRuby prints byte escapes in uppercase, mruby in lowercase. Preserve escaped literal backslashes.
   inspect_bytes = lambda do |value|
-    binary_values.call(value).inspect.gsub(/((?<!\\)(?:\\\\)*)\\x([0-9A-Fa-f]{2})/) do
+    inspect_form.call(value).gsub(/((?<!\\)(?:\\\\)*)\\x([0-9A-Fa-f]{2})/) do
       "#{Regexp.last_match(1)}\\x#{Regexp.last_match(2).downcase}"
     end + "\n"
   end
@@ -103,7 +114,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call("real nfcxx-state runtime differs for layout #{value}",
                build_and_run.call(output, value, "state#{value}") == expected)
   end
-  %w[array_collections append_alias collection_override sup_array_each_block].each do |fixture|
+  %w[array_collections append_alias collection_override sup_array_each_block
+     symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
     reference = inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
     %w[8 4 16].each do |value|
@@ -116,9 +128,17 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   end
 
   frozen_source = File.join(dir, 'frozen.rb')
-  File.write(frozen_source, "# frozen_string_literal: true\n'no thawing'\n")
-  output, error, status = run.call(['--backend=mrbbc', frozen_source])
-  check.call('FSTRING lost its semantics', status.exitstatus == 3 && output.empty? && error.start_with?('refused:') && error.include?('FSTRING'))
+  %w[8 4 16].each do |value|
+    File.write(frozen_source, "# frozen_string_literal: true\ns = 'no thawing'\n[s.frozen?, (s + '!').frozen?]\n")
+    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", frozen_source])
+    check.call("FSTRING lowering failed: #{error}", status.success?)
+    check.call('FSTRING lost frozen state', build_and_run.call(output, value, "frozen#{value}") == "[true, false]\n")
+    File.write(frozen_source, "# frozen_string_literal: true\ns = 'no thawing'\ns << '!'\n")
+    output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", frozen_source])
+    check.call("FSTRING mutation lowering failed: #{error}", status.success?)
+    errors = build_and_run.call(output, value, "frozen_error#{value}", 1)
+    check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String (FrozenError)"))
+  end
   refused = File.join(dir, 'refused.rb')
   File.write(refused, "`echo no_shell`\n")
   output, error, status = run.call(['--backend=mrbbc', refused])
