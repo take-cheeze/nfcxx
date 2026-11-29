@@ -42,6 +42,36 @@ sets.each do |paths|
 end
 puts "tree == parse(image) and CDump.dump == cstruct(image): #{n} inputs"
 
+# Multi-file boundary tails: a trailing comment that ends in `word:` cannot merge with the next file, and a file that
+# ends in a complete write (a constant path, a call or an index assignment) concatenates; a real trailing label still
+# refuses. Needs no oracle: the emitter must take the files itself.
+Dir.mktmpdir('mrbc_rb_lib_multi') do |dir|
+  files = {
+    'modeline.rb' => "x = 1\n# vim: set shiftwidth=2 tabstop=8 expandtab:\n",
+    'path_write.rb' => "A::B = 1\n",
+    'call_write.rb' => "Rails.application.config.filter_parameters += %i[\n  password\n]\n",
+    'index_write.rb' => "h = {}\nh[:k] ||= 1\n"
+  }.each { |name, src| File.write(File.join(dir, name), src) }
+  tail = File.join(dir, 'tail.rb')
+  File.write(tail, "p x\n")
+  paths = files.keys.map { |name| File.join(dir, name) } + [tail]
+  image = begin
+    MrbcRb.compile_files(paths.map { |p| [File.binread(p), p] })
+  rescue MrbcRb::Error => e
+    check.call(false, "boundary tails refused: #{e.message}")
+    nil
+  end
+  check.call(!image.nil? && !image.empty?, 'boundary tails concatenate')
+  hazard = [File.join(dir, 'hazard.rb'), tail]
+  File.write(hazard.first, "foo a:\n")
+  begin
+    MrbcRb.compile_files(hazard.map { |p| [File.binread(p), p] })
+    check.call(false, 'a trailing label concatenates')
+  rescue MrbcRb::Unsupported => e
+    check.call(e.message == 'a pair without a value at the end of a file', "trailing label: #{e.message}")
+  end
+end
+
 Dir.mktmpdir('mrbc_rb_lib') do |dir|
   a = File.join(dir, 'a.rb')
   File.write(a, "x = 1\ndef f(v); v + x; end\n")
