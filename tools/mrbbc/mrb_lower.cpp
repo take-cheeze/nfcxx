@@ -525,14 +525,6 @@ bool plain_symbol(const std::string &s) {
   return i == s.size();
 }
 
-// A symbol that prints as :NAME with no quotes, and a variable's name (:@x, :@@x, :$x, whose identifier is plain).
-bool loadable_symbol(const std::string &s) {
-  std::size_t skip = 0;
-  if (s.compare(0, 2, "@@") == 0) skip = 2;
-  else if (!s.empty() && (s[0] == '@' || s[0] == '$')) skip = 1;
-  return plain_symbol(s.substr(skip)) && (skip == 0 || s.find_first_of("?!=") == std::string::npos);
-}
-
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
 bool plain_global(const std::string &s) {
@@ -1591,10 +1583,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string &name = sym_at(irep, x[1], in.pc);
         if (name.find('\0') != std::string::npos) {
           throw Refused("refused: LOADSYM of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
-        if (!loadable_symbol(name)) {
-          throw Refused("refused: LOADSYM of the symbol :" + name + " (not a plain name) is not lowered yet (pc " +
-                        std::to_string(in.pc) + ")");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
