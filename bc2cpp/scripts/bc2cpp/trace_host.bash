@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Headless host for the closed bc2cpp libmruby.a: builds scripts/bc2cpp/trace_host.cxx
 # against it, runs RPG2000 New Game for a bounded number of frames, and checks
-# the BC2CPP_TRACE_TYPES dump. No SDL, no window: LVGL draws into a discarded
-# framebuffer and the input bridges are the closed build's own no-ops.
+# the BC2CPP_TRACE_TYPES dump. No SDL, no window: the game draws into a
+# framebuffer only the frame hash reads, and the input bridges are the closed
+# build's own no-ops.
 #
 # Usage:
 #   scripts/bc2cpp/trace_host.bash [BUILD_DIR] [GAME_DIR]
@@ -51,13 +52,21 @@ cxx="${CXX:-c++}"
 for tool in "$cxx" cc ar nproc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found on PATH" >&2; exit 1; }
 done
-for f in "$mruby_lib" "$mruby_inc/mrbconf.h" "$root/3rd/lvgl/lvgl.h" \
-         "$root/3rd/uni-algo/src/data.cpp" "$root/include/lv_conf.h"; do
+# GFX_BACKEND: a libmruby.a built with RGSS_GFX_OWN draws through its own compositor and needs no LVGL; one built
+# without it (a world from before LVGL was removed) draws through LVGL, which is compiled here into liblvgl.a.
+gfx_own=0
+grep -a -q rgss_own_display_create "$mruby_lib" 2>/dev/null && gfx_own=1
+need=("$mruby_lib" "$mruby_inc/mrbconf.h" "$root/3rd/uni-algo/src/data.cpp")
+[ "$gfx_own" = 1 ] || need+=("$root/3rd/lvgl/lvgl.h" "$root/include/lv_conf.h")
+for f in "${need[@]}"; do
   [ -e "$f" ] || { echo "error: missing $f (run closed_build.bash / git submodule update --init --depth 1)" >&2; exit 1; }
 done
 
-mkdir -p "$host_dir/lvgl" "$host_dir/uni-algo"
-
+mkdir -p "$host_dir/uni-algo"
+gfx_libs=()
+rm -f "$host_dir/liblvgl.a"
+if [ "$gfx_own" = 0 ]; then
+mkdir -p "$host_dir/lvgl"
 # LVGL 9 as the device builds it: include/lv_conf.h, the same config the
 # RGSS natives compile against (mruby-rgss/mrbgem.rake).
 export LVGL_CFLAGS="-O1 -g -DLV_CONF_INCLUDE_SIMPLE -I$root/include -I$root/3rd/lvgl -I$root/3rd/lvgl/src"
@@ -76,6 +85,8 @@ export root host_dir
 find "$root/3rd/lvgl/src" -name '*.c' -not -path '*/drivers/*' -print0 \
   | xargs -0 -P "$jobs" -n 1 bash -c 'compile_lvgl "$0"'
 ar rcs "$host_dir/liblvgl.a" "$host_dir"/lvgl/*.o
+gfx_libs=("$host_dir/liblvgl.a")
+fi
 
 # uni-algo's data unit, with the same trims build_config.rb's UNI_ALGO_TRIM_DEFINES
 # gives mruby-rgss and mruby-lcf, so the tables the headers expose are present.
@@ -101,8 +112,7 @@ int_defs=()
 # MRB_ROM_CLASS_GRAPH (build_config.rb): class.h's method-table accessor then reads a ROM class's slot.
 grep -a -q mrb_rom_graph_claim "$mruby_lib" && int_defs+=(-DMRB_ROM_CLASS_GRAPH)
 [ "${BC2CPP_CLOSED_WIO_INT:-0}" = 1 ] && int_defs+=(-DMRB_INT32)
-# GFX_BACKEND: a libmruby.a built with RGSS_GFX_OWN (BC2CPP_CLOSED_GFX=own) draws through its own compositor.
-grep -a -q rgss_own_display_create "$mruby_lib" && int_defs+=(-DRGSS_GFX_OWN)
+[ "$gfx_own" = 1 ] && int_defs+=(-DRGSS_GFX_OWN)
 "$cxx" -std=gnu++17 -O1 -g -Wall "${lookup_defs[@]}" \
   -DMRB_ENABLE_CXX_EXCEPTION -DMRB_DEBUG "${int_defs[@]}" \
   -DMRB_STR_LENGTH_MAX=0 -DMRB_HEAP_PAGE_SIZE=256 -DKHASH_INITIAL_SIZE=16 \
@@ -112,7 +122,7 @@ grep -a -q rgss_own_display_create "$mruby_lib" && int_defs+=(-DRGSS_GFX_OWN)
 # --gc-sections: the closed libmruby.a is built with one section per function (build_config.rb
 # GC_SECTIONS), so the host keeps only what it reaches, as a device build does.
 "$cxx" "${lookup_link[@]}" -o "$host_dir/trace_host" "$host_dir/trace_host.o" \
-  "$mruby_lib" "$host_dir/liblvgl.a" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
+  "$mruby_lib" "${gfx_libs[@]}" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
   -Wl,--wrap=mrb_obj_alloc
 
 echo "built $host_dir/trace_host"
@@ -127,7 +137,7 @@ if [ "${BC2CPP_HOST_ROM_GRAPH:-0}" = 1 ]; then
   cc -std=gnu99 -O1 -g -c "${int_defs[@]}" -I"$mruby_inc" -I"$root/3rd/mruby/include" "$graph" \
     -o "$host_dir/rom_graph.o"
   "$cxx" "${lookup_link[@]}" -o "$host_dir/trace_host" "$host_dir/trace_host.o" "$host_dir/rom_graph.o" \
-    "$mruby_lib" "$host_dir/liblvgl.a" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
+    "$mruby_lib" "${gfx_libs[@]}" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
     -Wl,--wrap=mrb_obj_alloc
   BC2CPP_HOST_ROM_GRAPH_DUMP="$host_dir/rom_graph.again.c" BC2CPP_HOST_ROM_GRAPH_DUMP_ONLY=1 \
     "$host_dir/trace_host" "$game_dir" 1 > "$host_dir/rom_graph.again.log" 2>&1 \
