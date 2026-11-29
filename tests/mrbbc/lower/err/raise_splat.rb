@@ -1,0 +1,2 @@
+args = ["x"]
+raise(*args)

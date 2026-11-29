@@ -2128,6 +2128,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           store_tag(c, c.reg(x[0]), kTagNil);
           break;
         }
+        // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the
+        // program (no rescue is lowered yet, so the call never returns). 0-2 positional arguments, no keywords, splat
+        // or block (mrbbc_raise_call): a String raises RuntimeError with its bytes, a class raises "exception object
+        // expected" (no program class can be an exception), and any other first argument is a TypeError.
+        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0) {
+          if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
+          if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
+          if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
+          if (n > 2) refuse_method(name, "with more than two arguments is not lowered yet");
+          const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
+          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
+          break;
+        }
         // a send of the family, or an instance variable or const_get builtin, on self: an explicit call with self copied into
         // the receiver's register (the register itself is the call's result, and no argument)
         const bool self_blk = in.op == mrb::OP_SSENDB;

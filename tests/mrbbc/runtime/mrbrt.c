@@ -221,7 +221,9 @@ void mrbbc_raise(const char *cls, const char *message) {
     longjmp(runtime_guard->jump, 1);
   }
   fflush(stdout);
-  fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
+  /* An empty message prints as the class alone, as mruby's error printer does. */
+  if (message[0] == '\0') fprintf(stderr, "%s: %s\n", mrbbc_progname, cls);
+  else fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
   exit(1);
 }
 
@@ -1396,6 +1398,27 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
 }
 
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
+
+/* raise and fail of a self call (mrbbc_raise_call in the lowering): an uncaught exception, which always leaves the
+ * program, as every error of the runtime does (there is no rescue yet, and no exception objects). A String raises
+ * RuntimeError with its bytes; a class raises "exception object expected", as mrb_make_exception gives for a class that
+ * is no exception (no class of the program can be one: there is no Exception in the world). The .new is still checked:
+ * the instance is made and its initialize counted, but never run, so a wrong count is mruby's ArgumentError. Any other
+ * first argument is a TypeError, as mrb_make_exception gives it. */
+void mrbbc_raise_call(const MV *first, long n, const MV *second) {
+  if (n == 0) mrbbc_raise("RuntimeError", "");
+  if (tag_of(first) == MRBBC_STR) {
+    if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
+    mrbbc_raise("RuntimeError", str_of(first)->p);
+  }
+  if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
+    mrbbc_raise("TypeError", "exception class/object expected");
+  MV tmp;
+  mrbbc_alloc(&tmp, first);
+  mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
+  (void)second;
+  mrbbc_raise("Exception", "exception object expected");
+}
 
 /* The program's method of the name for an instance, found on its class and the superclasses (-1 when there is none, and
  * for any other value: only an instance of a program class has methods of the program). A wrong count is an ArgumentError. */

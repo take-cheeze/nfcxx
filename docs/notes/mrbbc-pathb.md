@@ -286,6 +286,10 @@ alias does not rename the stored entry. Iterators read the array's current lengt
 and propagate `break` and nonlocal `return`. The receiver, block, result and callback arguments remain GC roots across
 callbacks. Program-defined methods of these names retain their normal dispatch ahead of the builtin fallback.
 
+A self call (`SSEND0`, `SSEND` and `SSENDB`) the program does not define also lowers `puts` (0-14 positional arguments,
+no keywords; the call is nil), `raise` and `fail` (see "Explicit errors"), and the zero- and one-argument reflection
+builtins on self (see "Methods").
+
 ### Method visibility
 
 `private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
@@ -653,6 +657,21 @@ sources):
 | `size` or `length` on nil, true or false, and `length` on an integer | `undefined method 'size' for NilClass` (NoMethodError) |
 
 `==` never raises on these values.
+
+An error with an empty message prints as `NAME: CLASS`, as mruby's error printer does (its `mrb_exc_get_output` gives the
+class alone then).
+
+### Explicit errors
+
+`raise` and `fail` of a self call the program does not define lower to an uncaught exception (`mrbbc_raise_call`), with
+0-2 positional arguments and no keywords, splat or block. A String raises RuntimeError with its bytes, a class raises
+`exception object expected` (Exception: no class of the program can be an exception, since there is no Exception in the
+world), and any other first argument is `exception class/object expected` (TypeError), as `mrb_make_exception` gives. The
+`.new` is still arity-checked: the instance is made and its initialize counted, but never run, so a wrong count is
+mruby's ArgumentError. A program-defined `raise` keeps its normal dispatch for explicit receiver calls; a self call to
+one the program also defines is refused, as any redefined Object method is (see "Methods"). There is no rescue yet, no
+exception objects, and no initialize side effects on this path; keyword, splat, block and longer forms are refused, as is
+an explicit receiver call (private in mruby). `raise_*.rb` and their refusal cases check these paths.
 
 Messages the runtime does not reproduce as mruby does are not in the table: an integer overflow (see the deviations),
 `Array#-` and `Array#*`, indexing or assignment with a range, and `String#[]=`. Those exit with a `NotImplementedError`
