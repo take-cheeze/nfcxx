@@ -1837,15 +1837,37 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
 /* Regexp and MatchData. The pattern is compiled by the initialize of Regexp.new (regex_init, called by mrbbc_find_init with
  * the vector of the arguments after the new object). A match copies the subject (new_match), so a MatchData keeps its
  * groups when the String changes. Positions are byte offsets, as the subject's bytes are (no character indices). */
+/* Compiles the pattern of src (len bytes, the Ruby syntax, the options flags) into rx, which keeps a copy of the source.
+ * A pattern that does not compile raises RegexpError. */
+static void regex_compile(MRegex *rx, const char *src, long len, long flags) {
+  OnigErrorInfo einfo;
+  OnigRegex re = NULL;
+  int status;
+  char *copy;
+  status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)flags, ONIG_ENCODING_UTF8,
+                    ONIG_SYNTAX_RUBY, &einfo);
+  if (status != ONIG_NORMAL) {
+    OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
+    char msg[640];
+    onig_error_code_to_str(err, status, &einfo);
+    snprintf(msg, sizeof msg, "'%.*s' is an invalid regular expression because %s.", (int)(len < 256 ? len : 256), src,
+             (const char *)err);
+    mrbbc_raise("RegexpError", msg);
+  }
+  copy = alloc((size_t)len + 1);
+  if (len > 0) memcpy(copy, src, (size_t)len);
+  copy[len] = '\0';
+  rx->re = re;
+  rx->src = copy;
+  rx->srclen = len;
+  rx->flags = (int)flags;
+}
+
 static void regex_init(const MV *obj, long argc, long kw) {
   MRegex *rx = rx_of(obj);
   const MV *pat = &obj[1];
   const char *src;
   long len, flags = 0, given = argc + (kw == 1 ? 1 : 0);
-  OnigErrorInfo einfo;
-  OnigRegex re = NULL;
-  int status;
-  char *copy;
   if (given < 1 || given > 3) {
     char msg[96];
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", given);
@@ -1882,29 +1904,14 @@ static void regex_init(const MV *obj, long argc, long kw) {
       }
     }
   }
-  status = onig_new(&re, (const OnigUChar *)src, (const OnigUChar *)src + len, (OnigOptionType)flags, ONIG_ENCODING_UTF8,
-                    ONIG_SYNTAX_RUBY, &einfo);
-  if (status != ONIG_NORMAL) {
-    OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
-    char msg[640];
-    onig_error_code_to_str(err, status, &einfo);
-    snprintf(msg, sizeof msg, "'%.*s' is an invalid regular expression because %s.", (int)(len < 256 ? len : 256), src,
-             (const char *)err);
-    mrbbc_raise("RegexpError", msg);
-  }
-  copy = alloc((size_t)len + 1);
-  if (len > 0) memcpy(copy, src, (size_t)len);
-  copy[len] = '\0';
-  rx->re = re;
-  rx->src = copy;
-  rx->srclen = len;
-  rx->flags = (int)flags;
+  regex_compile(rx, src, len, flags);
 }
 
 /* The first match of rx in the bytes of the String s from byte start: its start (region has the groups), or -1. */
 static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *region) {
   const MStr *str = str_of(s);
   const OnigUChar *p = (const OnigUChar *)str->p;
+  if (start > str->len) return -1;
   int r = onig_search(rx->re, p, p + str->len, p + start, p + str->len, region, ONIG_OPTION_NONE);
   if (r == ONIG_MISMATCH) return -1;
   if (r < 0) mrbbc_raise("RegexpError", "regular expression search failed");
@@ -2036,6 +2043,222 @@ static void match_inspect(Buf *b, const MV *v) {
     else inspect_bytes(b, s->p + m->pos[2 * k], m->pos[2 * k + 1] - m->pos[2 * k]);
   }
   buf_char(b, '>');
+}
+
+/* sub, gsub, scan and split of a String with a pattern: a Regexp, or a String matched literally (a Regexp of its escaped
+ * text). The loops are mruby-onig's (string_sub, string_gsub, string_scan and string_split): byte offsets, and an empty match
+ * steps over one UTF-8 character. */
+static long utf8_step(const char *p, const char *e) {
+  unsigned char c = (unsigned char)*p;
+  long n = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF8 ? 4 : 1, i;
+  if (p + n > e) return 1;
+  for (i = 1; i < n; i++) {
+    if (((unsigned char)p[i] & 0xC0) != 0x80) return 1;
+  }
+  return n;
+}
+
+/* The pattern a String stands for, escaped for Onigmo (the metacharacters are backslashed); the caller frees it. */
+static char *escape_literal(const MStr *s, long *n) {
+  char *out = alloc((size_t)s->len * 2 + 1);
+  long k, m = 0;
+  for (k = 0; k < s->len; k++) {
+    char c = s->p[k];
+    if (c != '\0' && strchr("[]{}()|-*.\\?+^$#", c) != NULL) out[m++] = '\\';
+    out[m++] = c;
+  }
+  *n = m;
+  return out;
+}
+
+/* The Regexp of a pattern argument: itself, or one that matches the String literally, built into *keep (which the caller
+ * protects). Any other argument is a TypeError, as mruby-onig raises it. */
+static const MV *pattern_regexp(const MV *pat, MV *keep) {
+  long n;
+  char *esc;
+  if (tag_of(pat) == MRBBC_REGEXP) return pat;
+  if (tag_of(pat) != MRBBC_STR) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "wrong argument type %s (expected Regexp)", type_text(pat));
+    mrbbc_raise("TypeError", msg);
+  }
+  esc = escape_literal(str_of(pat), &n);
+  set_obj(keep, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+  regex_compile(rx_of(keep), esc, n, 0);
+  free(esc);
+  return keep;
+}
+
+/* The replacement of sub and gsub into b: \0 to \9 are the groups (one that did not match is empty), \\ is a backslash,
+ * and any other backslash is kept. A named reference (\k) is not lowered. */
+static void expand_replacement(Buf *b, const MStr *rp, const char *s, const OnigRegion *r) {
+  long k;
+  for (k = 0; k < rp->len; k++) {
+    char c = rp->p[k];
+    if (c != '\\' || k + 1 >= rp->len) {
+      buf_char(b, c);
+      continue;
+    }
+    c = rp->p[++k];
+    if (c == 'k') mrbbc_raise("NotImplementedError", "a named group reference (\\k) in a replacement is not lowered yet");
+    if (c == '\\') {
+      buf_char(b, '\\');
+    } else if (c >= '0' && c <= '9') {
+      int idx = c - '0';
+      if (idx < r->num_regs && r->beg[idx] >= 0) buf_put(b, s + r->beg[idx], (size_t)(r->end[idx] - r->beg[idx]));
+    } else {
+      buf_char(b, '\\');
+      buf_char(b, c);
+    }
+  }
+}
+
+/* sub (global 0) and gsub (global 1) of the String recv with pat and the String repl. A sub with no match is recv itself. */
+void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int global) {
+  MV keep = nil_value(), out;
+  const MV *rxv;
+  OnigRegion *region;
+  Buf b = BUF_INIT;
+  long last = 0, len, at;
+  int mark, matched = 0;
+  if (tag_of(recv) != MRBBC_STR) no_method(global ? "gsub" : "sub", recv);
+  if (tag_of(repl) != MRBBC_STR) mrbbc_raise("NotImplementedError", "a sub or gsub replacement that is not a String is not lowered yet");
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  len = str_of(recv)->len;
+  region = onig_region_new();
+  while ((at = regex_search(rx_of(rxv), recv, last, region)) >= 0) {
+    long beg = region->beg[0], end = region->end[0];
+    matched = 1;
+    buf_put(&b, str_of(recv)->p + last, (size_t)(beg - last));
+    expand_replacement(&b, str_of(repl), str_of(recv)->p, region);
+    last = end;
+    if (!global) break;
+    if (beg == end) {
+      long n;
+      if (end >= len) break;
+      n = utf8_step(str_of(recv)->p + end, str_of(recv)->p + len);
+      buf_put(&b, str_of(recv)->p + end, (size_t)n);
+      last = end + n;
+    }
+  }
+  onig_region_free(region, 1);
+  if (!matched && !global) {
+    buf_release(&b);
+    gc_unprotect(mark);
+    *dst = *recv;
+    return;
+  }
+  buf_put(&b, str_of(recv)->p + last, (size_t)(len - last));
+  out = new_str_value(b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+  gc_unprotect(mark);
+  *dst = out;
+}
+
+/* the group k of a match, as a String (nil when it did not match) */
+static MV group_str(const MV *s, const OnigRegion *r, long k) {
+  if (r->beg[k] < 0) return nil_value();
+  return new_str_value(str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
+}
+
+/* scan: the matches of pat in recv, each the matched String, or the array of its groups when the pattern has any */
+void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
+  MV keep = nil_value(), result, item;
+  const MV *rxv;
+  OnigRegion *region;
+  long last = 0, len;
+  int mark;
+  if (tag_of(recv) != MRBBC_STR) no_method("scan", recv);
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  result = new_ary_value(0);
+  gc_protect(&result);
+  len = str_of(recv)->len;
+  region = onig_region_new();
+  for (;;) {
+    long from = last, beg, end, k;
+    if (regex_search(rx_of(rxv), recv, from, region) < 0) break;
+    beg = region->beg[0];
+    end = region->end[0];
+    if (region->num_regs == 1) {
+      item = new_str_value(str_of(recv)->p + beg, end - beg);
+    } else {
+      int m2;
+      item = new_ary_value(region->num_regs - 1);
+      m2 = gc_protect(&item);
+      for (k = 1; k < region->num_regs; k++) {
+        MV g = group_str(recv, region, k);
+        mrbbc_ary_push(&item, &g);
+      }
+      gc_unprotect(m2);
+    }
+    mrbbc_ary_push(&result, &item);
+    /* an empty match steps over the character at the search's start (mruby-onig's scan) */
+    if (beg == end) last = len > end ? end + utf8_step(str_of(recv)->p + from, str_of(recv)->p + len) : end + 1;
+    else last = end;
+  }
+  onig_region_free(region, 1);
+  gc_unprotect(mark);
+  *dst = result;
+}
+
+static void push_sub(MV *ary, const char *p, long n) {
+  MV v = new_str_value(p, n);
+  mrbbc_ary_push(ary, &v);
+}
+
+/* split with a pattern (no limit): mruby-onig's string_split, which is MRI's: an empty match splits off one character, a
+ * group that did not match is left out, and the trailing empty fields are dropped. */
+void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+  MV keep = nil_value(), result;
+  const MV *rxv;
+  OnigRegion *region;
+  const char *s;
+  long len, start = 0, beg = 0, last_null = 0;
+  int mark;
+  if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ')
+    mrbbc_raise("NotImplementedError", "split with a single space (awk-style) is not lowered yet");
+  mark = gc_protect(&keep);
+  rxv = pattern_regexp(pat, &keep);
+  len = str_of(recv)->len;
+  if (len == 0) {
+    gc_unprotect(mark);
+    *dst = new_ary_value(0);
+    return;
+  }
+  s = str_of(recv)->p;
+  result = new_ary_value(0);
+  gc_protect(&result);
+  region = onig_region_new();
+  while (regex_search(rx_of(rxv), recv, start, region) >= 0) {
+    long mb = region->beg[0], me = region->end[0], idx;
+    if (start == mb && mb == me) {
+      if (last_null == 1) {
+        push_sub(&result, s + beg, utf8_step(s + beg, s + len));
+        beg = start;
+      } else {
+        start += start == len ? 1 : utf8_step(s + start, s + len);
+        last_null = 1;
+        continue;
+      }
+    } else {
+      push_sub(&result, s + beg, mb - beg);
+      beg = start = me;
+    }
+    last_null = 0;
+    for (idx = 1; idx < region->num_regs; idx++) {
+      if (region->beg[idx] == -1) continue;
+      push_sub(&result, s + region->beg[idx], region->end[idx] - region->beg[idx]);
+    }
+  }
+  onig_region_free(region, 1);
+  if (len > beg) push_sub(&result, s + beg, len - beg);
+  while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
+    ary_of(&result)->len--;
+  gc_unprotect(mark);
+  *dst = result;
 }
 
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */

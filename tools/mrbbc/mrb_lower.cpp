@@ -1004,11 +1004,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
+  // sub and gsub with a String replacement (mrbbc_str_sub), and scan and split with a pattern (no limit): a block or a Hash
+  // replacement is refused, and the split of a limit or of no pattern
+  const bool pattern_str = !has_blk && k == 0 &&
+      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && (name == "scan" || name == "split")));
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !regex && !iterate && !host)
+  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !regex && !pattern_str && !iterate && !host)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1054,6 +1058,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")))");
     emit_unwind_check(c);
+  } else if (pattern_str) {
+    // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
+    if (name == "scan") {
+      c.line("(eval (call void &\"mrbbc_str_scan\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    } else if (name == "split") {
+      c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
+             " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
+    }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : 2;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
