@@ -281,6 +281,20 @@ void mrbbc_send0(MV *dst, const MV *recv, int m);
  * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
  * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+
+/* Method names known at run time (mrbrt.c, "Method names known only at run time"). mrbbc_name_is is true when the name
+ * value (a Symbol or a String, a TypeError for any other) is the name s. mrbbc_find_any is send's lookup: the method of
+ * recv's class chain, a top-level one included, or -1 (then the builtin or mrbbc_send_fail runs). mrbbc_send_fail raises
+ * the NoMethodError of a name no method answers (pub: public_send, where a top-level def is private), or NotImplementedError
+ * for a builtin name. mrbbc_ivar_dyn is instance_variable_get, _set and _defined? (enum mrbbc_ivar_op) of a name value.
+ * mrbbc_const_get is mod.const_get of a name value, a path such as A::B allowed. */
+enum mrbbc_ivar_op { MRBBC_IVAR_GET, MRBBC_IVAR_SET, MRBBC_IVAR_DEFINED };
+int mrbbc_name_is(const MV *name, const char *s);
+int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw);
+void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((noreturn));
+void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
+void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
  * dst may alias recv. */
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);

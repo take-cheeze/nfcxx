@@ -20,6 +20,11 @@
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address).
+# NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
+# for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
+# program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
+# is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
+# same result for a public method), checked by hand where the rewrite does not apply.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -104,7 +109,11 @@ for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym"; do
     echo "FAIL $base: --report-all lists [$(echo "$report" | head -n 1)]"; fail=1; continue
   fi
   got=$("$work/$base") || { echo "FAIL $base: the program exited with status $?"; fail=1; continue; }
-  want=$("$MRUBY" "$work/$base.ref.rb") || { echo "FAIL $base: the reference failed"; fail=1; continue; }
+  if [ -f "${rb%.rb}.want" ]; then
+    want=$(cat "${rb%.rb}.want")
+  else
+    want=$("$MRUBY" "$work/$base.ref.rb") || { echo "FAIL $base: the reference failed"; fail=1; continue; }
+  fi
   n=$((n + 1))
   if [ "$got" != "$want" ]; then
     echo "FAIL $base: got [$got], mruby gives [$want]"
@@ -117,9 +126,14 @@ for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
   "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
-  "$MRUBY" "$rb" > "$work/$base.mout" 2> "$work/$base.mstderr"; mstatus=$?
+  if [ -f "${rb%.rb}.want" ]; then
+    mstatus=1
+    want=$(cat "${rb%.rb}.want")
+  else
+    "$MRUBY" "$rb" > "$work/$base.mout" 2> "$work/$base.mstderr"; mstatus=$?
+    want=$(tail -n 1 "$work/$base.mstderr" | sed -E 's/.*: //')
+  fi
   got=$(tail -n 1 "$work/$base.stderr" | sed -E 's/.*: //')
-  want=$(tail -n 1 "$work/$base.mstderr" | sed -E 's/.*: //')
   nr=$((nr + 1))
   if [ "$status" -ne 1 ] || [ "$mstatus" -ne 1 ] || [ "$got" != "$want" ] || [ -s "$work/$base.out" ]; then
     echo "FAIL $base: got [$got] (status $status), mruby gives [$want] (status $mstatus)"
