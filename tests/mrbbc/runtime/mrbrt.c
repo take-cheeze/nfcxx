@@ -1971,9 +1971,9 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
     no_method(regex_name(which), recv);
   }
   if (tag_of(subject) != MRBBC_STR && tag_of(subject) != MRBBC_SYM) {
-    /* nil matches nothing; the other values are a TypeError, except === (which is false for them) */
+    /* nil gives nil (match? too, as mruby-onig does); the other values are a TypeError, except === (false for them) */
     if (which == MRBBC_RX_EQQ) out = bool_value(0);
-    else if (tag_of(subject) == MRBBC_NIL) out = which == MRBBC_RX_MATCH_P ? bool_value(0) : nil_value();
+    else if (tag_of(subject) == MRBBC_NIL) out = nil_value();
     else {
       char msg[160];
       snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(subject));
