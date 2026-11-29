@@ -998,6 +998,29 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   *dst = out;
 }
 
+/* The program's globals ($name): a list of MIvar nodes keyed by the name (the lowering's C string), rooted by mark_roots. A
+ * global that is not set reads as nil. */
+static MIvar *gvar_head = NULL;
+
+static MIvar *gvar_find(const char *name) {
+  MIvar *g;
+  for (g = gvar_head; g != NULL; g = g->next) {
+    if (strcmp(g->name, name) == 0) return g;
+  }
+  return NULL;
+}
+
+void mrbbc_setglobal(const char *name, const MV *val) {
+  MIvar *g = gvar_find(name);
+  if (g == NULL) {
+    g = gc_alloc(GC_IVAR, sizeof *g);
+    g->name = name;
+    g->next = gvar_head;
+    gvar_head = g;
+  }
+  g->val = *val;
+}
+
 void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
@@ -3354,7 +3377,11 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     return;
   }
   fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
-  if (fd < 0) mrbbc_raise("NotImplementedError", "this global is not lowered yet");
+  if (fd < 0) {
+    MIvar *g = gvar_find(name);
+    *dst = g != NULL ? g->val : nil_value();
+    return;
+  }
 #if MRBBC_LIBUV
   if (tag_of(&host_streams[fd]) == MRBBC_NIL) {
     MClass *cls = host_class("IO");
@@ -3774,6 +3801,7 @@ static void mark_roots(void) {
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
   mark_obj(object_cls()->ivars);
+  mark_obj(gvar_head);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
   mark_value(&host_args);

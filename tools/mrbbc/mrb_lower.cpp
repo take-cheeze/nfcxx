@@ -523,6 +523,23 @@ bool plain_symbol(const std::string &s) {
   return i == s.size();
 }
 
+// A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
+// globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
+bool plain_global(const std::string &s) {
+  static const char *const reserved[] = {"_", "DEBUG", "VERBOSE", "LOAD_PATH", "LOADED_FEATURES", "FILENAME",
+                                         "PROGRAM_NAME", "stdin", "stdout", "stderr"};
+  auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; };
+  auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+  if (s.size() < 2 || s[0] != '$' || !alpha(s[1])) return false;
+  for (std::size_t i = 2; i < s.size(); ++i) {
+    if (!alpha(s[i]) && !digit(s[i])) return false;
+  }
+  for (const char *r : reserved) {
+    if (s.substr(1) == r) return false;
+  }
+  return true;
+}
+
 // The name of an operator method that a def may give (`def +(o)`): it prints as :+ with no quotes, as mruby's inspect does.
 bool operator_symbol(const std::string &s) {
   static const char *const names[] = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "!", "<<"};
@@ -1897,10 +1914,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       }
       case mrb::OP_GETGV: {
+        // R[a] = $Syms[b]: the program's globals (mrbbc_setglobal), or the host's standard streams and $0
         const std::string name = sym_at(irep, x[1], in.pc);
-        if (name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" && name != "$PROGRAM_NAME")
+        if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
+            name != "$PROGRAM_NAME")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"mrbbc_getglobal\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
+        break;
+      }
+      case mrb::OP_SETGV: {
+        // $Syms[b] = R[a]: a program's global (the host's streams and $0 are refused, see plain_global)
+        const std::string name = sym_at(irep, x[1], in.pc);
+        if (!plain_global(name)) throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        c.line("(eval (call void &\"mrbbc_setglobal\" @\"" + symbol_data(sh, name) + "\" " + c.reg(x[0]) + "))");
         break;
       }
       case mrb::OP_OCLASS:
