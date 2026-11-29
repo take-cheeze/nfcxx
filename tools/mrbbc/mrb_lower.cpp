@@ -1074,7 +1074,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool is_compile = name == "compile" && !has_blk && (n == 1 || n == 2) && k == 0;
   const bool is_new = (name == "new" && !has_blk) || is_compile;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
-  const bool zero = n == 0 && k == 0 && zero_arg_method(name, code);
+  // Array#first ignores keyword arguments (mruby passes them to it as none: first(n: 1) is first), so a first with keywords
+  // is its zero-argument call once the keywords are evaluated
+  const bool first_kw = n == 0 && k != 0 && name == "first";
+  const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
   // push of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
@@ -1094,7 +1097,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !regex && !pattern_str && !iterate && !host && !round)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
-  if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
   if (n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
   if (is_new && n == 15) refuse("with a splat of arguments is not lowered yet");
