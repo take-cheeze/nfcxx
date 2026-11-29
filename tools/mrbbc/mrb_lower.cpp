@@ -55,8 +55,12 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
               kOpNeq = 9, kOpPow = 10;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
-    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
-    kMPostMatch = 15, kMAbs = 16, kMFreeze = 17, kMNilP = 18, kMEmptyP = 19, kMToSym = 20, kMIntern = 21;
+    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMSource = 13, kMCaptures = 14, kMPreMatch = 15,
+    kMPostMatch = 16, kMAbs = 17, kMFreeze = 18, kMNilP = 19, kMEmptyP = 20, kMToSym = 21, kMIntern = 22;
+// The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix, partition,
+// rpartition, casecmp, casecmp?, equal? and getbyte.
+constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
+                kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -572,11 +576,27 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "to_sym") code = kMToSym;
   else if (name == "intern") code = kMIntern;
   else if (name == "to_i") code = kMToI;
+  else if (name == "ord") code = kMOrd;
   else if (name == "source") code = kMSource;
   else if (name == "captures") code = kMCaptures;
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
   else if (name == "abs") code = kMAbs;
+  else return false;
+  return true;
+}
+
+// The one-argument String (and Array) builtins of a SEND (mrbbc_str_one, by its code); false for any other name.
+bool str1_method(const std::string &name, int &which) {
+  if (name == "include?") which = kStrInclude;
+  else if (name == "delete_prefix") which = kStrDelPrefix;
+  else if (name == "delete_suffix") which = kStrDelSuffix;
+  else if (name == "partition") which = kStrPartition;
+  else if (name == "rpartition") which = kStrRpartition;
+  else if (name == "casecmp") which = kStrCasecmp;
+  else if (name == "casecmp?") which = kStrCasecmpP;
+  else if (name == "equal?") which = kStrEqual;
+  else if (name == "getbyte") which = kStrGetbyte;
   else return false;
   return true;
 }
@@ -1173,12 +1193,14 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, <<, round and new): the candidates of a dynamic name that are not program methods.
+// reflection_method, str1_method, <<, round, new, start_with? and end_with?): the candidates of a dynamic name that are
+// not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && zero_arg_method(name, code)) return true;
-  if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || name == "<<")) return true;
+  if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || str1_method(name, which) || name == "<<")) return true;
   if (name == "round" && n <= 1) return true;
+  if (name == "start_with?" || name == "end_with?") return true;
   return name == "new" && n < 15;
 }
 
@@ -1211,6 +1233,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
+  // the one-argument String (and Array) builtins (mrbbc_str_one)
+  const bool str1 = !has_blk && n == 1 && k == 0 && str1_method(name, which);
+  // start_with? and end_with? take any number of prefix arguments (none: false), passed as an argument vector
+  const bool str_any = !has_blk && k == 0 && (name == "start_with?" || name == "end_with?");
   // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
@@ -1230,7 +1256,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
+      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1277,6 +1303,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(kRRespondTo) + ")))");
     emit_unwind_check(c);
+  } else if (str1) {
+    // a one-argument String (or Array) builtin of R[a] with R[a+1] (mrbbc_str_one); no program code runs in these
+    c.line("(eval (call void &\"mrbbc_str_one\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(which) + ")))");
+  } else if (str_any) {
+    // start_with? and end_with? of R[a] with any number of prefixes: the arguments go in a vector of their own, self
+    // first (as a call's does); the count is the vector's (self and the prefixes). Each prefix must be a String (a
+    // TypeError for any other, in order, as mruby converts them).
+    const CallArgs ca = emit_call_args(c, "strargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_str_any\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
+           ") (const int " + num(name == "start_with?" ? 0 : 1) + ")))");
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
@@ -1351,8 +1388,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
-                        "to_i", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
-                        "respond_to?", "round", "new"}) {
+                        "to_i", "ord", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
+                        "respond_to?", "round", "new", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
+                        "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -1370,13 +1408,17 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   for (std::size_t i = 0; i < open; ++i) c.line("))");
 }
 
-// Whether a self call of name with n arguments is lowered as an explicit call on self (a send of the family, or an
-// instance variable or const_get builtin); the caller copies self into the call's receiver register first.
+// Whether a self call of name with n arguments is lowered as an explicit call on self (a send of the family, an
+// instance variable or const_get builtin, or a one-argument String builtin); the caller copies self into the call's
+// receiver register first.
 bool self_builtin(const std::string &name, unsigned n) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
-  return (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") ? n == 1
-                                                                                                       : name == "instance_variable_set" && n == 2;
+  if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") return n == 1;
+  if (name == "instance_variable_set") return n == 2;
+  int which = 0;
+  if (str1_method(name, which)) return n == 1;
+  return (name == "start_with?" || name == "end_with?");
 }
 
 // A copy of one value, `(copy N DST SRC)` on a line of its own, becomes loads and stores of its words: the emitter makes a
@@ -2099,7 +2141,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // the top level (an Object), so the same calls answer there.
         int code = 0, which = 0;
         const bool self_zero = n == 0 && (name == "class" || name == "frozen?" || name == "freeze" || name == "nil?" ||
-                                             name == "empty?" || name == "to_sym" || name == "intern") && zero_arg_method(name, code);
+                                              name == "empty?" || name == "to_sym" || name == "intern" || name == "ord") &&
+                               zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
         const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
@@ -2142,8 +2185,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
           break;
         }
-        // a send of the family, or an instance variable or const_get builtin, on self: an explicit call with self copied into
-        // the receiver's register (the register itself is the call's result, and no argument)
+        // equal? of a self call the program does not define: identity, which holds for the main object too (unlike the
+        // builtins above, this one also runs at the top level)
+        if (name == "equal?" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
+        // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
+        // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
+        // no argument)
         const bool self_blk = in.op == mrb::OP_SSENDB;
         if (sh.defined.count(name) == 0 && kind != Kind::Main && k == 0 && self_builtin(name, n)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");

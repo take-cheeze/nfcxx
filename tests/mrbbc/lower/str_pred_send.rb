@@ -1,0 +1,1 @@
+["abc".__send__(:include?, "b"), "abc".__send__(:start_with?, "x", "a"), "abc".__send__(:delete_suffix, "c"), "abc".__send__(:ord), [1, 2].__send__(:include?, 2), "abc".__send__("includ" + "e?", "b")]

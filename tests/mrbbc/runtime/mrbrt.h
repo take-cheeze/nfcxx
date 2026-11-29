@@ -245,8 +245,15 @@ enum mrbbc_op {
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
-                    MRBBC_M_TO_I,
+                    MRBBC_M_TO_I, MRBBC_M_ORD,
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN };
+/* The one-argument String (and Array) builtins of an explicit receiver (mrbbc_str_one; the codes of mrb_lower.cpp). */
+enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
+                  MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE };
+/* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
+ * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
+void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
+void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String

@@ -280,6 +280,14 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
+| `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
+| `include?` (one argument) | whether a string contains the argument (a String, else a TypeError) or an array has an element `==` to it |
+| `delete_prefix`, `delete_suffix` (one argument) | the string without the leading/trailing argument (a String, else a TypeError), or a copy of itself |
+| `partition`, `rpartition` (one argument) | `[head, separator, tail]` around the first/last argument (a String, else a TypeError), or the whole string and two empty ones |
+| `casecmp` (one argument), `casecmp?` (one argument) | `-1`, `0` or `1` (ASCII case-insensitive), or `true`/`false`; a non-String is nil, as mruby answers it |
+| `equal?` (one argument) | identity (same value, same bits, same object) |
+| `getbyte` (one argument) | the byte at the index (negative wraps), or nil past the ends; the index converts as `mrb_as_int` does |
+| `start_with?`, `end_with?` (any number of arguments, none: false) | whether the string starts/ends with any prefix (each a String, else a TypeError in order) |
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,

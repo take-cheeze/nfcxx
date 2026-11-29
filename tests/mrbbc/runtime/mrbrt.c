@@ -3208,6 +3208,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
       break;
+    case MRBBC_M_ORD:
+      /* the codepoint of the first byte (strings are bytes here); an empty string is an ArgumentError */
+      if (tag_of(recv) != MRBBC_STR) no_method("ord", recv);
+      if (str_of(recv)->len == 0) mrbbc_raise("ArgumentError", "empty string");
+      r = int_value((unsigned char)str_of(recv)->p[0]);
+      break;
     case MRBBC_M_TO_I:
       if (tag_of(recv) == MRBBC_INT) {
         r = *recv;
@@ -3328,6 +3334,194 @@ void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits) {
   }
   if (number >= -9223372036854775808.0 && number < 9223372036854775808.0) *dst = int_value((int64_t)number);
   else *dst = flt_value(number);
+}
+
+/* An index argument as mrb_as_int gives it (getbyte, byteslice, index): an Integer itself, a Float truncated toward zero
+ * (a NaN or an infinity is a RangeError, a value past 64 bits too), and any other value a TypeError naming it. dst may
+ * alias nothing: the value is a C long long. */
+static long long str_to_index(const MV *v) {
+  if (tag_of(v) == MRBBC_INT) return (long long)int_of(v);
+  if (tag_of(v) == MRBBC_FLT) {
+    double f = flt_of(v);
+    char message[64];
+    if (isnan(f)) mrbbc_raise("RangeError", "float NaN out of range");
+    if (isinf(f)) {
+      snprintf(message, sizeof message, "float %sInfinity out of range", f < 0 ? "-" : "");
+      mrbbc_raise("RangeError", message);
+    }
+    if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0))
+      mrbbc_raise("RangeError", "integer out of range");
+    return (long long)(f > 0.0 ? floor(f) : ceil(f));
+  }
+  {
+    char message[160];
+    snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(v));
+    mrbbc_raise("TypeError", message);
+  }
+}
+
+/* memmem: the first byte offset of needle (length nlen) in haystack (length hlen) at or after from, or -1. */
+static long str_search(const char *haystack, long hlen, const char *needle, long nlen, long from) {
+  long k;
+  if (nlen == 0) return from <= hlen ? from : -1;
+  for (k = from; k + nlen <= hlen; k++) {
+    if (memcmp(haystack + k, needle, (size_t)nlen) == 0) return k;
+  }
+  return -1;
+}
+
+/* The one-argument String (and Array) builtins (lower_send's str1): include?, delete_prefix, delete_suffix, partition,
+ * rpartition, casecmp, casecmp?, equal? and getbyte. No program code runs in these (Array#include? uses ==, which calls
+ * a program == only for an instance, as the operator does). */
+void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
+  if (which == MRBBC_S_EQUAL) {
+    *dst = bool_value(same_value(recv, arg));
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
+    long k;
+    for (k = 0; k < ary_of(recv)->len; k++) {
+      if (value_eq(&ary_of(recv)->items[k], arg)) {
+        *dst = bool_value(1);
+        return;
+      }
+    }
+    *dst = bool_value(0);
+    return;
+  }
+  if (tag_of(recv) != MRBBC_STR) {
+    no_method(which == MRBBC_S_INCLUDE ? "include?" :
+              which == MRBBC_S_DEL_PREFIX ? "delete_prefix" :
+              which == MRBBC_S_DEL_SUFFIX ? "delete_suffix" :
+              which == MRBBC_S_PARTITION ? "partition" :
+              which == MRBBC_S_RPARTITION ? "rpartition" :
+              which == MRBBC_S_CASECMP ? "casecmp" :
+              which == MRBBC_S_CASECMP_P ? "casecmp?" : "getbyte", recv);
+  }
+  {
+    const char *p = str_of(recv)->p;
+    long len = str_of(recv)->len;
+    if (which == MRBBC_S_INCLUDE || which == MRBBC_S_PARTITION || which == MRBBC_S_RPARTITION ||
+        which == MRBBC_S_DEL_PREFIX || which == MRBBC_S_DEL_SUFFIX ||
+        which == MRBBC_S_CASECMP || which == MRBBC_S_CASECMP_P) {
+      const char *q;
+      long n;
+      if (which == MRBBC_S_CASECMP || which == MRBBC_S_CASECMP_P) {
+        long k = 0, common, order = 0;
+        /* a non-String compares as nil (both forms), not a TypeError, as mruby answers it */
+        if (tag_of(arg) != MRBBC_STR) {
+          *dst = nil_value();
+          return;
+        }
+        q = str_of(arg)->p;
+        n = str_of(arg)->len;
+        common = len < n ? len : n;
+        for (; k < common; k++) {
+          unsigned char a = (unsigned char)p[k], b = (unsigned char)q[k];
+          if (a >= 'A' && a <= 'Z') a += (unsigned char)('a' - 'A');
+          if (b >= 'A' && b <= 'Z') b += (unsigned char)('a' - 'A');
+          if (a != b) {
+            order = a < b ? -1 : 1;
+            break;
+          }
+        }
+        if (order == 0 && len != n) order = len < n ? -1 : 1;
+        *dst = which == MRBBC_S_CASECMP_P ? bool_value(order == 0) : int_value(order);
+        return;
+      }
+      if (tag_of(arg) != MRBBC_STR) {
+        char message[160];
+        snprintf(message, sizeof message, "%s cannot be converted to String", type_text(arg));
+        mrbbc_raise("TypeError", message);
+      }
+      q = str_of(arg)->p;
+      n = str_of(arg)->len;
+      if (which == MRBBC_S_INCLUDE) {
+        *dst = bool_value(str_search(p, len, q, n, 0) >= 0);
+        return;
+      }
+      if (which == MRBBC_S_DEL_PREFIX) {
+        *dst = (n <= len && memcmp(p, q, (size_t)n) == 0) ? new_str_value(p + n, len - n) : new_str_value(p, len);
+        return;
+      }
+      if (which == MRBBC_S_DEL_SUFFIX) {
+        *dst = (n <= len && memcmp(p + len - n, q, (size_t)n) == 0) ? new_str_value(p, len - n) : new_str_value(p, len);
+        return;
+      }
+      {
+        /* partition and rpartition: the head, the separator and the tail (a missing separator leaves the whole string
+         * in the head for partition, in the tail for rpartition, as mruby splits it) */
+        long at = which == MRBBC_S_PARTITION ? str_search(p, len, q, n, 0) : -1, k;
+        MV out, head, sep, tail;
+        int mark;
+        if (which == MRBBC_S_RPARTITION) {
+          for (k = len - n; k >= 0; k--) {
+            if (n == 0 || memcmp(p + k, q, (size_t)n) == 0) {
+              at = k;
+              break;
+            }
+          }
+        }
+        if (at < 0) {
+          head = which == MRBBC_S_PARTITION ? new_str_value(p, len) : new_str_value("", 0);
+          mark = gc_protect(&head);
+          sep = new_str_value("", 0);
+          gc_protect(&sep);
+          tail = which == MRBBC_S_PARTITION ? new_str_value("", 0) : new_str_value(p, len);
+          gc_protect(&tail);
+        } else {
+          head = new_str_value(p, at);
+          mark = gc_protect(&head);
+          sep = new_str_value(p + at, n);
+          gc_protect(&sep);
+          tail = new_str_value(p + at + n, len - at - n);
+          gc_protect(&tail);
+        }
+        out = new_ary_value(3);
+        gc_protect(&out);
+        mrbbc_ary_push(&out, &head);
+        mrbbc_ary_push(&out, &sep);
+        mrbbc_ary_push(&out, &tail);
+        gc_unprotect(mark);
+        *dst = out;
+        return;
+      }
+    }
+    /* getbyte: the byte at the index (negative wraps), or nil past the ends */
+    {
+      long long idx = str_to_index(arg);
+      if (idx < 0) idx += len;
+      if (idx < 0 || idx >= len) *dst = nil_value();
+      else *dst = int_value((unsigned char)p[(long)idx]);
+      return;
+    }
+  }
+}
+
+/* start_with? and end_with? (lower_send's str_any): whether R[a] starts or ends with any of the argv[1..argc-1] prefixes.
+ * Each prefix must be a String (a TypeError for any other, in order, as mruby converts them); none matches, or none
+ * given, is false. */
+void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which) {
+  const MV *recv = &argv[0];
+  long k;
+  if (tag_of(recv) != MRBBC_STR) no_method(which == 0 ? "start_with?" : "end_with?", recv);
+  for (k = 1; k < argc; k++) {
+    const char *p = str_of(recv)->p, *q;
+    long len = str_of(recv)->len, n;
+    if (tag_of(&argv[k]) != MRBBC_STR) {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to String", type_text(&argv[k]));
+      mrbbc_raise("TypeError", message);
+    }
+    q = str_of(&argv[k])->p;
+    n = str_of(&argv[k])->len;
+    if (n > len) continue;
+    if (which == 0 ? memcmp(p, q, (size_t)n) == 0 : memcmp(p + len - n, q, (size_t)n) == 0) {
+      *dst = bool_value(1);
+      return;
+    }
+  }
+  *dst = bool_value(0);
 }
 
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.
