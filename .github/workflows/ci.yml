@@ -706,6 +706,7 @@ jobs:
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/mrb.rb"
+            - "scripts/world-overlay.sh"
             - "scripts/tool-ensure.rb"
             - "scripts/setup-mruby.sh"
             - "scripts/mruby-tool-config.rb"
@@ -735,6 +736,7 @@ jobs:
             run: |
               tests/mrbbc/reader/run.sh
               tests/mrbbc/runtime/run.sh
+              tests/mrbbc/overlay/run.sh
               bundle exec tests/mrbbc/lower/run.sh
           - name: lowering under GC stress (value 8)
             run: MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
