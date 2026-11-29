@@ -88,6 +88,7 @@ static inline int mrb_type(mrb_value v) {
     case MRBBC_NIL: case MRBBC_FALSE: return MRB_TT_FALSE;
     case MRBBC_TRUE: return MRB_TT_TRUE;
     case MRBBC_INT: return MRB_TT_INTEGER;
+    case MRBBC_FLT: return MRB_TT_FLOAT;
     case MRBBC_STR: return MRB_TT_STRING;
     case MRBBC_ARY: return MRB_TT_ARRAY;
     case MRBBC_SYM: return MRB_TT_SYMBOL;

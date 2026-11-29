@@ -50,7 +50,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     flags = hosted ? ['-DMRBBC_LIBUV=1', File.join(rt, 'mrbrt_uv.c'), *uv_flags] : []
     _, err, result = Open3.capture3(cc, '-std=c99', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}",
                                   '-DMRBBC_GC_THRESHOLD=1', *extra, asm_path, File.join(rt, 'mrbrt.c'),
-                                  File.join(rt, 'uv_driver.c'), *flags, "-I#{onig_inc}", onig_lib, '-o', exe)
+                                  File.join(rt, 'uv_driver.c'), *flags, "-I#{onig_inc}", onig_lib, '-lm', '-o', exe)
     check.call("link #{name}: #{err}", result.success?)
     exe
   end

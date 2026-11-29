@@ -17,14 +17,17 @@ mruby_lib="$build_dir/closed/lib/libmruby.a"
 mruby_inc="$build_dir/closed/include"
 cxx="${CXX:-c++}"
 
-if [ ! -s "$host_dir/trace_host.o" ] || [ ! -s "$host_dir/liblvgl.a" ] || [ ! -s "$host_dir/libuni-algo.a" ]; then
+if [ ! -s "$host_dir/trace_host.o" ] || [ ! -s "$host_dir/libuni-algo.a" ]; then
   game="${BC2CPP_GAME_DIR:-$root/data/Nepheshel206beta/Nepheshel206Rbeta}"
   echo "alloc_counter: building the plain host first (trace_host.bash, one frame)"
   BC2CPP_HOST_FRAMES=1 "$tree/scripts/bc2cpp/trace_host.bash" "$build_dir" "$game" > "$host_dir.build.log" 2>&1 || true
 fi
-for f in trace_host.o liblvgl.a libuni-algo.a; do
+for f in trace_host.o libuni-algo.a; do
   [ -s "$host_dir/$f" ] || { echo "alloc_counter: $host_dir/$f is missing; see $host_dir.build.log" >&2; exit 1; }
 done
+# LVGL only for a world whose libmruby.a still draws through it (trace_host.bash, GFX_BACKEND).
+gfx_libs=()
+[ -s "$host_dir/liblvgl.a" ] && gfx_libs=("$host_dir/liblvgl.a")
 
 # The closed target's defines (trace_host.bash, int_defs there too); the layout-relevant ones must match libmruby.a.
 int_defs=()
@@ -37,6 +40,6 @@ int_defs=()
   -c "$tree/scripts/bc2cpp/alloc_counter.cxx" -o "$host_dir/alloc_counter.o"
 
 "$cxx" -no-pie -o "$host_dir/trace_host_alloc" "$host_dir/trace_host.o" "$host_dir/alloc_counter.o" \
-  "$mruby_lib" "$host_dir/liblvgl.a" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
+  "$mruby_lib" "${gfx_libs[@]}" "$host_dir/libuni-algo.a" -lpthread -lm -Wl,--gc-sections \
   -Wl,--wrap=mrb_obj_alloc -Wl,--wrap=mrb_basic_alloc_func
 echo "built $host_dir/trace_host_alloc"

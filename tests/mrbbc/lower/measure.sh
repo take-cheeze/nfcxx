@@ -54,7 +54,7 @@ for rb in "$dir"/*.rb; do
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" || exit 1
   "$QBE" "$work/$base.ssa" > "$work/$base.s" || exit 1
   cc -c -o "$work/$base.o" "$work/$base.s" || exit 1
-  cc $wrap -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$work/count.o" "$onig_lib" || exit 1
+  cc $wrap -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$work/count.o" "$onig_lib" -lm || exit 1
   MRBBC_GC_STATS=1 /usr/bin/time -f 'rss %M' -o "$work/$base.time" "$work/$base" > /dev/null 2> "$work/$base.err" \
     || { echo "$base: the program failed: $(tail -n 1 "$work/$base.err")" >&2; exit 1; }
   ir=$(wc -c < "$work/$base.ir")

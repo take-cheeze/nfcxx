@@ -10,7 +10,9 @@
 #endif
 
 #include <setjmp.h>
+#include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,8 +40,8 @@ typedef struct GCHdr {
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 
-enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_REGEX,
-       GC_MATCH };
+enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
+       GC_REGEX, GC_MATCH };
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); } MForeign;
 
 /* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
@@ -70,6 +72,7 @@ typedef struct MStr {
   long len;
   size_t cap;
   char *p;
+  int frozen;  /* a frozen string literal (FSTRING): mutating it is a FrozenError */
 } MStr;
 
 /* A growable byte buffer for inspect and to_s. */
@@ -160,6 +163,7 @@ typedef struct MClass {
 typedef struct MObj {
   MClass *cls;
   MIvar *ivars;
+  MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
 } MObj;
 
 static MClass *object_cls(void);
@@ -178,17 +182,28 @@ static int host_constant(MV *dst, const char *name);
  * looks from the superclass of that class. */
 static MClass **owners = NULL;
 static int owners_n = 0;
+/* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
+ * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
+ * the class of self, which is the object it was defined on) */
+enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
+static unsigned char *owner_kinds = NULL;
 
-static void set_owner(int id, MClass *c) {
+static void set_owner(int id, MClass *c, int kind) {
   int k;
   if (id >= owners_n) {
     MClass **p = realloc(owners, (size_t)(id + 1) * sizeof *p);
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    unsigned char *q = realloc(owner_kinds, (size_t)(id + 1) * sizeof *q);
+    if (p == NULL || q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     owners = p;
-    for (k = owners_n; k <= id; k++) owners[k] = NULL;
+    owner_kinds = q;
+    for (k = owners_n; k <= id; k++) {
+      owners[k] = NULL;
+      owner_kinds[k] = OWNER_INSTANCE;
+    }
     owners_n = id + 1;
   }
   owners[id] = c;
+  owner_kinds[id] = (unsigned char)kind;
 }
 
 void mrbbc_raise(const char *cls, const char *message) {
@@ -294,6 +309,7 @@ static int kind_tag(int kind) {
     case GC_CLS: return MRBBC_CLS;
     case GC_CLO: return MRBBC_BLK;
     case GC_FOREIGN: return MRBBC_FOREIGN;
+    case GC_FLT: return MRBBC_FLT;
     case GC_REGEX: return MRBBC_REGEXP;
     case GC_MATCH: return MRBBC_MATCH;
     default: return MRBBC_INT;
@@ -316,6 +332,17 @@ static MV make_value(int tag, int64_t i) {
 static MV nil_value(void) { return make_value(MRBBC_NIL, 0); }
 static MV bool_value(int truth) { return make_value(truth ? MRBBC_TRUE : MRBBC_FALSE, 0); }
 static MV int_value(int64_t i) { return make_value(MRBBC_INT, i); }
+/* a Float keeps its bits in the int64 (no object) */
+static double flt_of(const MV *v) {
+  double d;
+  memcpy(&d, &v->i, sizeof d);
+  return d;
+}
+static MV flt_value(double d) {
+  int64_t i;
+  memcpy(&i, &d, sizeof i);
+  return make_value(MRBBC_FLT, i);
+}
 static MV ptr_value(int tag, const void *p) { return make_value(tag, (int64_t)(intptr_t)p); }
 static MV sym_value(long index) { return make_value(MRBBC_SYM, index); }
 static long sym_index(const MV *v) { return (long)v->i; }
@@ -360,6 +387,17 @@ static MV int_value(int64_t i) {
   *b = i;
   return ptr_value(MRBBC_INT, b);
 }
+/* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
+static double flt_of(const MV *v) {
+  double d;
+  memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
+  return d;
+}
+static MV flt_value(double d) {
+  double *b = gc_alloc(GC_FLT, sizeof *b);
+  *b = d;
+  return ptr_value(MRBBC_FLT, b);
+}
 static MV sym_value(long index) { return word_value(((MRBBC_WORD)index << 2) | 2); }
 static long sym_index(const MV *v) { return (long)(v->w >> 2); }
 #endif
@@ -377,6 +415,17 @@ long long mrbbc_int_require(const MV *value) {
   if (!mrbbc_int_read(value, &out)) mrbbc_raise("TypeError", "i64 export must return an Integer");
   return (long long)out;
 }
+
+void mrbbc_flt_new(MV *dst, long long bits) {
+  int64_t i = (int64_t)bits;
+  double d;
+  memcpy(&d, &i, sizeof d);
+  *dst = flt_value(d);
+}
+
+/* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
+static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
+static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
 
@@ -477,6 +526,23 @@ void mrbbc_str_new(MV *dst, const char *p, long n) {
   *dst = v;
 }
 
+/* A frozen string literal: the same bytes, and a string that mrbbc_str_check_mutable refuses to change */
+void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
+  MV v = new_str_value(p, n);
+  str_of(&v)->frozen = 1;
+  *dst = v;
+}
+
+/* Raises FrozenError (mruby's and CRuby's message: can't modify frozen String: "...") when s is frozen */
+static void str_check_mutable(const MV *s) {
+  const MStr *st = str_of(s);
+  if (!st->frozen) return;
+  char msg[160];
+  long shown = st->len < 100 ? st->len : 100;
+  snprintf(msg, sizeof msg, "can't modify frozen String: \"%.*s\"", (int)shown, st->p);
+  mrbbc_raise("FrozenError", msg);
+}
+
 void mrbbc_sym(MV *dst, const char *name) { *dst = sym_value(intern(name)); }
 
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
@@ -562,21 +628,35 @@ static MDef *find_chain(MClass *c, const char *name, MClass **where) {
 
 void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   add_def(&object_cls()->defs, name, id, min, max, flags);
-  set_owner(id, object_cls());
+  set_owner(id, object_cls(), OWNER_INSTANCE);
 }
 
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags) {
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
   add_def(&cls_of(cls)->defs, name, id, min, max, flags);
-  set_owner(id, cls_of(cls));
+  set_owner(id, cls_of(cls), OWNER_INSTANCE);
 }
 
-/* def recv.name: the singleton method of a class. Only a class has a singleton list here: another receiver is a TypeError
- * (a singleton method of an object is not lowered yet). */
+/* def recv.name: the singleton method of a class (MClass.sdefs) or of an ordinary object (MObj.sdefs). Another receiver is a
+ * TypeError (a singleton method of a string, an array or a number is not lowered yet). */
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags) {
-  if (tag_of(recv) != MRBBC_CLS) mrbbc_raise("TypeError", "a singleton method is defined on a class (not lowered yet for other objects)");
-  add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
-  set_owner(id, cls_of(recv));
+  if (tag_of(recv) == MRBBC_CLS) {
+    add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
+    set_owner(id, cls_of(recv), OWNER_CLASS_SINGLETON);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_OBJ) {
+    add_def(&obj_of(recv)->sdefs, name, id, min, max, flags);
+    set_owner(id, NULL, OWNER_OBJECT_SINGLETON);
+    return;
+  }
+  mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
+}
+
+/* The singleton method of the name on an object (its own list only: an object's singleton class has no superclass chain). */
+static MDef *find_obj_sdef(const MV *recv, const char *name) {
+  if (tag_of(recv) != MRBBC_OBJ) return NULL;
+  return find_def(obj_of(recv)->sdefs, name);
 }
 
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
@@ -591,6 +671,10 @@ static MDef *find_sdef_chain(MClass *c, const char *name) {
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   if (tag_of(self) == MRBBC_CLS) {
     MDef *s = find_sdef_chain(cls_of(self), name);
+    if (s != NULL) return check_arity(s, argc, kw);
+  }
+  if (tag_of(self) == MRBBC_OBJ) {
+    MDef *s = find_obj_sdef(self, name);
     if (s != NULL) return check_arity(s, argc, kw);
   }
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : object_cls();
@@ -615,6 +699,8 @@ static void private_error(const MV *recv, const char *name) {
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   if (tag_of(recv) == MRBBC_OBJ) {
     MClass *where = NULL;
+    MDef *s = find_obj_sdef(recv, name);
+    if (s != NULL) return check_arity(s, argc, kw);
     MDef *d = find_chain(obj_of(recv)->cls, name, &where);
     if (d == NULL) return -1;
     if (where == object_cls()) private_error(recv, name);  /* a top-level def is a private method of Object */
@@ -630,7 +716,19 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw) {
   MClass *owner = method >= 0 && method < owners_n ? owners[method] : NULL;
-  MDef *d = owner != NULL ? find_chain(owner->super, name, NULL) : NULL;
+  int kind = method >= 0 && method < owners_n ? owner_kinds[method] : OWNER_INSTANCE;
+  MDef *d = NULL;
+  if (kind == OWNER_OBJECT_SINGLETON) {
+    /* a singleton method of an object: its superclass is the object's class, so the method of the class and its superclasses */
+    if (tag_of(self) == MRBBC_OBJ) d = find_chain(obj_of(self)->cls, name, NULL);
+  } else if (kind == OWNER_CLASS_SINGLETON) {
+    /* a class method: the singleton methods of the owner's superclasses, then the methods of Object (Class inherits from
+     * Module and Object, so a top-level def is found too) */
+    if (owner != NULL) d = find_sdef_chain(owner->super, name);
+    if (d == NULL) d = find_chain(object_cls(), name, NULL);
+  } else if (owner != NULL) {
+    d = find_chain(owner->super, name, NULL);
+  }
   if (d != NULL) return check_arity(d, argc, kw);
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
@@ -647,7 +745,7 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
         "respond_to?", "send", "method", "methods", "freeze", "frozen?", "dup", "clone", "object_id", "p", "puts", "print",
         "raise", "loop", "format", "sprintf", "lambda", "proc", "block_given?", "require"};
     char msg[256];
-    const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : "Object";
+    const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : tag_of(self) == MRBBC_CLS ? "Class" : "Object";
     size_t k;
     for (k = 0; k < sizeof builtins / sizeof builtins[0]; k++) {
       if (strcmp(builtins[k], name) == 0) {
@@ -875,6 +973,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = cls_of(cls);
   o->ivars = NULL;
+  o->sdefs = NULL;
   set_obj(dst, MRBBC_OBJ, o);
 }
 
@@ -1012,6 +1111,20 @@ void mrbbc_unwind_take(MV *ret, MV *frame) {
   }
 }
 
+/* A return out of a block of the main program: the program ends there (mruby stops the script, and prints nothing more), so the
+ * value is the main function's ret and mrbbc_top_exited says the driver must not print it. */
+static int top_exited = 0;
+
+void mrbbc_unwind_top(MV *ret, MV *frame) {
+  if (unwind_pending && !unwind_break && unwind_home == frame) {
+    *ret = unwind_value;
+    unwind_pending = 0;
+    top_exited = 1;
+  }
+}
+
+int mrbbc_top_exited(void) { return top_exited; }
+
 /* Takes a pending break whose home is frame: dst gets its value, and the caller goes on after the call. */
 int mrbbc_break_take(MV *dst, MV *frame) {
   if (unwind_pending && unwind_break && unwind_home == frame) {
@@ -1073,6 +1186,7 @@ static const char *class_name(const MV *v) {
     case MRBBC_CLS: return "Class";
     case MRBBC_BLK: return "Proc";
     case MRBBC_FOREIGN: return "ForeignObject";
+    case MRBBC_FLT: return "Float";
     case MRBBC_REGEXP: return "Regexp";
     case MRBBC_MATCH: return "MatchData";
     default: return "Integer";
@@ -1100,6 +1214,7 @@ static const char *op_method(int op) {
     case MRBBC_OP_GT: return ">";
     case MRBBC_OP_GE: return ">=";
     case MRBBC_OP_NEQ: return "!=";
+    case MRBBC_OP_POW: return "**";
     default: return "==";
   }
 }
@@ -1119,7 +1234,8 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
 static int user_method(const MV *recv, const char *name, long argc) {
   MDef *d;
   if (tag_of(recv) != MRBBC_OBJ) return -1;
-  d = find_chain(obj_of(recv)->cls, name, NULL);
+  d = find_obj_sdef(recv, name);
+  if (d == NULL) d = find_chain(obj_of(recv)->cls, name, NULL);
   return d == NULL ? -1 : check_arity(d, argc, 0);
 }
 
@@ -1198,6 +1314,67 @@ static void inspect_bytes(Buf *b, const char *s, long n) {
 static const MAry *inspecting[INSPECT_DEPTH];
 static int inspect_depth;
 
+/* The text of a Float as mruby's flo_to_s gives it (numeric.c): the shortest digits that read back as the same double, laid
+ * out by the place of the decimal point (decpt): fixed when -4 < decpt <= 15, else d.ddde+XX. mruby's printf keeps 15
+ * significant digits, so a double that needs more is the 15-digit one (p is at most 15). out has room for 96 bytes. */
+static void flo_format(char *out, double f) {
+  char buf[64], digits[32], fmt[16];
+  int p, neg, nd = 0, exp10, decpt, i, o = 0;
+  const char *c;
+  if (isinf(f)) {
+    strcpy(out, f < 0 ? "-Infinity" : "Infinity");
+    return;
+  }
+  if (isnan(f)) {
+    strcpy(out, "NaN");
+    return;
+  }
+  for (p = 1; p <= 15; p++) {
+    snprintf(fmt, sizeof fmt, "%%.%de", p - 1);
+    snprintf(buf, sizeof buf, fmt, f);
+    if (strtod(buf, NULL) == f) break;
+  }
+  /* buf: [-]d[.ddd]e[+-]XX */
+  c = buf;
+  neg = (*c == '-');
+  if (neg) c++;
+  for (; *c && *c != 'e'; c++) {
+    if (*c >= '0' && *c <= '9' && nd < (int)sizeof digits - 1) digits[nd++] = *c;
+  }
+  exp10 = (*c == 'e') ? atoi(c + 1) : 0;
+  while (nd > 1 && digits[nd - 1] == '0') nd--; /* trailing zeros are not significant */
+  digits[nd] = '\0';
+  decpt = exp10 + 1;
+  if (neg) out[o++] = '-';
+  if (decpt > 0 && decpt <= 15) { /* DBL_DIG: 1e15 is 1.0e+15, 123456789012345.0 is fixed */
+    if (nd <= decpt) {
+      for (i = 0; i < nd; i++) out[o++] = digits[i];
+      for (i = nd; i < decpt; i++) out[o++] = '0';
+      out[o++] = '.';
+      out[o++] = '0';
+    } else {
+      for (i = 0; i < decpt; i++) out[o++] = digits[i];
+      out[o++] = '.';
+      for (i = decpt; i < nd; i++) out[o++] = digits[i];
+    }
+  } else if (decpt <= 0 && decpt > -4) {
+    out[o++] = '0';
+    out[o++] = '.';
+    for (i = 0; i < -decpt; i++) out[o++] = '0';
+    for (i = 0; i < nd; i++) out[o++] = digits[i];
+  } else {
+    out[o++] = digits[0];
+    out[o++] = '.';
+    if (nd > 1) {
+      for (i = 1; i < nd; i++) out[o++] = digits[i];
+    } else {
+      out[o++] = '0';
+    }
+    o += snprintf(out + o, 96 - (size_t)o, "e%+03d", decpt - 1);
+  }
+  out[o] = '\0';
+}
+
 static void inspect_value(Buf *b, const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: buf_str(b, "nil"); break;
@@ -1206,6 +1383,12 @@ static void inspect_value(Buf *b, const MV *v) {
     case MRBBC_INT: {
       char h[32];
       snprintf(h, sizeof h, "%lld", (long long)int_of(v));
+      buf_str(b, h);
+      break;
+    }
+    case MRBBC_FLT: {
+      char h[96];
+      flo_format(h, flt_of(v));
       buf_str(b, h);
       break;
     }
@@ -1303,6 +1486,15 @@ static int value_eq(const MV *a, const MV *b) {
     if (id < 0) return 0;
     call_user(&r, id, a, b);
     return tag_of(&r) != MRBBC_NIL && tag_of(&r) != MRBBC_FALSE;
+  }
+  if (is_num(a) && is_num(b)) {
+    if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) == int_of(b);
+    /* as mruby, a Float whose bits are those of another is equal to it (a NaN too: mruby's Floats are words of their bits) */
+    if (tag_of(a) == MRBBC_FLT && tag_of(b) == MRBBC_FLT) {
+      double x = flt_of(a), y = flt_of(b);
+      if (memcmp(&x, &y, sizeof x) == 0) return 1;
+    }
+    return num_double(a) == num_double(b);
   }
   if (tag_of(a) != tag_of(b)) return 0;
   switch (tag_of(a)) {
@@ -1517,6 +1709,9 @@ static long hash_index(const MHash *h, const MV *key) {
       case MRBBC_INT:
         if (int_of(x) == int_of(key)) return k;
         break;
+      case MRBBC_FLT:
+        if (flt_of(x) == flt_of(key)) return k;
+        break;
       case MRBBC_STR:
         if (str_of(x)->len == str_of(key)->len && memcmp(str_of(x)->p, str_of(key)->p, (size_t)str_of(key)->len) == 0) return k;
         break;
@@ -1654,12 +1849,54 @@ static int64_t floor_div(int64_t x, int64_t y) {
   return q;
 }
 
+/* Float arithmetic and comparisons on two doubles (an Integer operand is converted to one, as mruby's flo_* do). A comparison
+ * with NaN is false, and a division by zero is not an error (1.0 / 0 is Infinity). */
+static void dbl_op(int op, MV *dst, double x, double y) {
+  switch (op) {
+    case MRBBC_OP_ADD: *dst = flt_value(x + y); return;
+    case MRBBC_OP_SUB: *dst = flt_value(x - y); return;
+    case MRBBC_OP_MUL: *dst = flt_value(x * y); return;
+    case MRBBC_OP_DIV: *dst = flt_value(x / y); return;
+    case MRBBC_OP_LT: *dst = bool_value(x < y); return;
+    case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
+    case MRBBC_OP_GT: *dst = bool_value(x > y); return;
+    case MRBBC_OP_GE: *dst = bool_value(x >= y); return;
+    default: *dst = bool_value(op == MRBBC_OP_NEQ ? x != y : x == y); return;
+  }
+}
+
+/* A Float on the left: the other operand is an Integer or a Float, else a TypeError (an ArgumentError for a comparison). */
+static void flt_op(int op, MV *dst, const MV *a, const MV *b) {
+  char msg[160];
+  double x = flt_of(a);
+  if (is_num(b)) {
+    double y = num_double(b);
+    dbl_op(op, dst, x, y);
+    return;
+  }
+  if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
+    *dst = bool_value(op == MRBBC_OP_NEQ);
+    return;
+  }
+  if (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE) {
+    snprintf(msg, sizeof msg, "comparison of Float with %s failed", class_name(b));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
+  snprintf(msg, sizeof msg, "%s cannot be converted to Float", type_text(b));
+  mrbbc_raise("TypeError", msg);
+}
+
 /* Integer on the left. The integer operators are exact up to overflow, which traps (see the header). */
 static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   char msg[160];
   int64_t r = 0;
   MV out;
 
+  if (tag_of(b) == MRBBC_FLT) { /* an Integer with a Float is a Float */
+    dbl_op(op, dst, (double)int_of(a), flt_of(b));
+    return;
+  }
   if (tag_of(b) != MRBBC_INT) {
     if (op >= MRBBC_OP_LT) {
       snprintf(msg, sizeof msg, "comparison of Integer with %s failed", class_name(b));
@@ -1815,7 +2052,67 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
   no_method(op_method(op), a);
 }
 
+/* The Integer of a Float, truncated (Float#to_i): a NaN or an infinity is a FloatDomainError, and a value past 64 bits would be
+ * a Bignum, which is not promoted here. */
+static MV flo_to_int(double f) {
+  if (isnan(f)) mrbbc_raise("FloatDomainError", "NaN");
+  if (isinf(f)) mrbbc_raise("FloatDomainError", f < 0 ? "-Infinity" : "Infinity");
+  if (f > 0.0) f = floor(f);
+  if (f < 0.0) f = ceil(f);
+  if (!(f >= -9223372036854775808.0 && f < 9223372036854775808.0)) {
+    mrbbc_raise("NotImplementedError", "integer overflow: mrbbc does not promote to Bignum");
+  }
+  return int_value((int64_t)f);
+}
+
+/* a ** b (integral_pow in mruby's numeric.c): an Integer power is exact while it fits 64 bits, and a negative exponent gives a
+ * Float. A Float receiver, or a Float exponent, is pow of the two doubles. */
+static void pow_op(MV *dst, const MV *a, const MV *b) {
+  char msg[160];
+  if (tag_of(a) == MRBBC_OBJ) {
+    obj_op(MRBBC_OP_POW, dst, a, b);
+    return;
+  }
+  if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT && int_of(b) >= 0) {
+    int64_t result = 1, base = int_of(a), e = int_of(b);
+    int overflow = 0;
+    while (e > 0) {
+      if ((e & 1) && __builtin_mul_overflow(result, base, &result)) {
+        overflow = 1;
+        break;
+      }
+      e >>= 1;
+      if (e > 0 && __builtin_mul_overflow(base, base, &base)) {
+        overflow = 1;
+        break;
+      }
+    }
+    if (overflow) mrbbc_raise("NotImplementedError", "integer power overflow: mrbbc does not promote to Bignum");
+    *dst = int_value(result);
+    return;
+  }
+  if (is_num(a) && is_num(b)) {
+    double x = num_double(a), y = num_double(b);
+    *dst = flt_value(pow(x, y));
+    return;
+  }
+  if (tag_of(a) == MRBBC_FLT) {
+    if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
+    snprintf(msg, sizeof msg, "%s cannot be converted to Float", type_text(b));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (is_num(a)) { /* an Integer with a non-number */
+    if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "nil cannot be converted to Integer");
+    mrbbc_raise("NotImplementedError", "** of an Integer with a non-number is not lowered yet");
+  }
+  no_method("**", a);
+}
+
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (op == MRBBC_OP_POW) {
+    pow_op(dst, a, b);
+    return;
+  }
   if (tag_of(a) == MRBBC_OBJ) {
     obj_op(op, dst, a, b);
     return;
@@ -1827,6 +2124,7 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   }
   switch (tag_of(a)) {
     case MRBBC_INT: int_op(op, dst, a, b); return;
+    case MRBBC_FLT: flt_op(op, dst, a, b); return;
     case MRBBC_STR: str_op(op, dst, a, b); return;
     case MRBBC_ARY: ary_op(op, dst, a, b); return;
     case MRBBC_SYM: sym_op(op, dst, a, b); return;
@@ -2452,6 +2750,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         case MRBBC_NIL: r = new_str_value("", 0); break;
         case MRBBC_TRUE: r = new_str_value("true", 4); break;
         case MRBBC_FALSE: r = new_str_value("false", 5); break;
+        case MRBBC_FLT: {
+          char h[96];
+          flo_format(h, flt_of(recv));
+          r = new_str_value(h, (long)strlen(h));
+          break;
+        }
         case MRBBC_SYM: r = new_str_value(sym_of(recv), (long)strlen(sym_of(recv))); break;
         case MRBBC_CLS: r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name)); break;
         case MRBBC_OBJ: {
@@ -2500,6 +2804,17 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
       break;
+    case MRBBC_M_TO_I:
+      if (tag_of(recv) == MRBBC_INT) {
+        r = *recv;
+      } else if (tag_of(recv) == MRBBC_FLT) {
+        r = flo_to_int(flt_of(recv));
+      } else {
+        char msg[160];
+        snprintf(msg, sizeof msg, "to_i of %s is not lowered yet", class_name(recv));
+        mrbbc_raise("NotImplementedError", msg);
+      }
+      break;
     case MRBBC_M_JOIN:
       join_value(dst, recv);
       return;
@@ -2538,6 +2853,77 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
     default: mrbbc_raise("RuntimeError", "unknown method code");
   }
   *dst = r;
+}
+
+/* recv.round(digits) (flo_round in mruby's numeric.c). An Integer's round is itself. A Float rounds half away from zero to
+ * digits decimal places (a Float when there are more than 0, an Integer when there are none, or a Float when the Integer would
+ * not fit 64 bits); a Float digits argument is truncated. dst may alias recv. */
+void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits) {
+  MV self = *recv;
+  int64_t nd = 0, i;
+  double number, f;
+  if (n > 0) {
+    if (tag_of(digits) == MRBBC_INT) {
+      nd = int_of(digits);
+    } else if (tag_of(digits) == MRBBC_FLT) {
+      double t = flt_of(digits);
+      if (!(t >= -9223372036854775808.0 && t < 9223372036854775808.0)) {
+        mrbbc_raise("NotImplementedError", "round with digits out of range is not lowered yet");
+      }
+      nd = (int64_t)t;
+    } else if (tag_of(digits) == MRBBC_NIL) {
+      mrbbc_raise("TypeError", "nil cannot be converted to Integer");
+    } else {
+      mrbbc_raise("NotImplementedError", "round with a non-number argument is not lowered yet");
+    }
+  }
+  if (tag_of(&self) == MRBBC_INT) {
+    *dst = self;
+    return;
+  }
+  if (tag_of(&self) != MRBBC_FLT) mrbbc_raise("NotImplementedError", "round of this value is not lowered yet");
+  number = flt_of(&self);
+  if (nd > 0 && (isinf(number) || isnan(number))) {
+    *dst = self;
+    return;
+  }
+  if (isnan(number)) mrbbc_raise("FloatDomainError", "NaN");
+  if (isinf(number)) mrbbc_raise("FloatDomainError", number < 0 ? "-Infinity" : "Infinity");
+  if (nd > DBL_DIG + 2) {
+    *dst = self;
+    return;
+  }
+  /* f = 10 ** |nd| (an infinite f stays infinite, so the loop stops there) */
+  i = nd >= 0 ? nd : (nd < -400 ? 400 : -nd);
+  f = 1.0;
+  while (--i >= 0 && !isinf(f)) f = f * 10.0;
+  if (isinf(f)) {
+    if (nd < 0) number = 0;
+  } else {
+    double d;
+    if (nd < 0) number /= f;
+    else number *= f;
+    /* round half away from zero, as mruby's home-made round does */
+    if (number > 0.0) {
+      d = floor(number);
+      number = d + (number - d >= 0.5);
+    } else if (number < 0.0) {
+      d = ceil(number);
+      number = d - (d - number >= 0.5);
+    }
+    if (nd < 0) number *= f;
+    else number /= f;
+  }
+  if (nd > 0) {
+    if (!isfinite(number)) {
+      *dst = self;
+      return;
+    }
+    *dst = flt_value(number);
+    return;
+  }
+  if (number >= -9223372036854775808.0 && number < 9223372036854775808.0) *dst = int_value((int64_t)number);
+  else *dst = flt_value(number);
 }
 
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.
@@ -2854,6 +3240,7 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     MClass *cls = host_class("IO");
     MObj *stream = gc_alloc(GC_OBJ, sizeof *stream);
     stream->cls = cls;
+    stream->sdefs = NULL;
     set_obj(&host_streams[fd], MRBBC_OBJ, stream);
   }
   *dst = host_streams[fd];
@@ -3144,6 +3531,7 @@ static void mark_value(const MV *v) {
     case MRBBC_INT:
       if (!(v->w & 1)) mark_obj(ptr_of(v)); /* a boxed integer */
       break;
+    case MRBBC_FLT: mark_obj(ptr_of(v)); break; /* a boxed Float */
 #endif
     default: break;  /* nil, booleans, small integers, and symbols (their names are static) */
   }
@@ -3177,6 +3565,7 @@ static void traverse(const void *p) {
       const MObj *o = p;
       mark_obj(o->cls);
       mark_obj(o->ivars);
+      mark_obj(o->sdefs);
       break;
     }
     case GC_IVAR: {
@@ -3462,6 +3851,7 @@ void mrbbc_ivar_value(MV *dst, const MV *self, long i) {
 int mrbbc_responds(const MV *recv, const char *name) {
   MClass *where = NULL;
   if (tag_of(recv) != MRBBC_OBJ) return 0;
+  if (find_obj_sdef(recv, name) != NULL) return 1;
   return find_chain(obj_of(recv)->cls, name, &where) != NULL;
 }
 /* an array's element i, set in place (the sort! of the compatibility layer writes its result back) */
@@ -3480,7 +3870,9 @@ int mrbbc_const_defined(const char *name) {
 /* a string's length set to n (the bytes past the old length are zero), and the bytes p..p+n appended to it: the storage grows
  * in place (realloc; the collector frees the buffer it holds when the string is swept) */
 void mrbbc_str_resize(MV *s, long n) {
-  MStr *st = str_of(s);
+  MStr *st;
+  str_check_mutable(s);
+  st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   if ((size_t)n + 1 > st->cap) {
     char *q = realloc(st->p, (size_t)n + 1);

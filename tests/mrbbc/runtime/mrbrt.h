@@ -38,8 +38,9 @@ enum mrbbc_tag {
   MRBBC_CLS = 9, /* a class the program defines, or Object (the int64 is its MClass) */
   MRBBC_HASH = 10, /* a hash: the keyword arguments of a call, and the kdict of a method with keyword parameters */
   MRBBC_FOREIGN = 11, /* an opaque host reference; its release callback runs when collected */
-  MRBBC_REGEXP = 12, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
-  MRBBC_MATCH = 13 /* a MatchData: a copy of the subject and the byte range of each group */
+  MRBBC_FLT = 12, /* a Float: an object holding the double in the word layouts, the double's bits in the int64 of the 16-byte one */
+  MRBBC_REGEXP = 13, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
+  MRBBC_MATCH = 14 /* a MatchData: a copy of the subject and the byte range of each group */
 };
 
 #ifndef MRBBC_VALUE
@@ -72,6 +73,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */
 void mrbbc_int_new(MV *dst, long long i);
+/* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
+void mrbbc_flt_new(MV *dst, long long bits);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
@@ -186,7 +189,7 @@ void mrbbc_aref(MV *dst, const MV *v, long i);
  * of the heap; the slot clo that the lowering passes is not used. A block made by a block (mrbbc_block_nested) gets the frames of
  * its creators: outer is the creator's %3 and pdisp its disp, of nd entries; mrbbc_blk_disp is a block's disp array, and
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
-#define MRBBC_MAX_DEPTH 8
+#define MRBBC_MAX_DEPTH 16
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
                         long nd);
@@ -204,6 +207,8 @@ void mrbbc_return_block(const MV *value, MV *home);
 void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
+void mrbbc_unwind_top(MV *ret, MV *frame);
+int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
 
 /* The operators the binop helper takes (the opcode names of mruby's ops.h; NEQ is the SEND of "!="). */
@@ -217,12 +222,14 @@ enum mrbbc_op {
   MRBBC_OP_GT,
   MRBBC_OP_GE,
   MRBBC_OP_EQ,
-  MRBBC_OP_NEQ
+  MRBBC_OP_NEQ,
+  MRBBC_OP_POW
 };
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
+                    MRBBC_M_TO_I,
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH };
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
@@ -289,6 +296,9 @@ void mrbbc_send0(MV *dst, const MV *recv, int m);
  * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
  * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+/* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
+ * dst may alias recv. */
+void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
@@ -345,6 +355,7 @@ void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */
 void mrbbc_str_resize(MV *s, long n);
+void mrbbc_str_new_frozen(MV *dst, const char *p, long n); /* a frozen string literal (FSTRING) */
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus

@@ -2434,6 +2434,15 @@ BC2CPP_MAIN = lambda do
       const struct RProc* p = M->c->ci->proc;
       const struct REnv* e = MRB_PROC_ENV(p);
       if (mrb_integer(e->stack[MRB_ENV_LEN(e) - 1]) & BC2CPP_BLOCK_SELF_CHECK) bc2cpp_block_self_check(M, self, nullptr);
+      // Plain positional args stay on the VM stack for the call, which keeps them alive; a C copy survives the stack
+      // moving, so they need no Array (mrb_get_args "*" makes one a yield).
+      const mrb_callinfo* ci = M->c->ci;
+      if (!M->direct_call && ci->nk == 0 && ci->n <= 8) {
+        mrb_value args[8];
+        const mrb_int n = ci->n;
+        for (mrb_int i = 0; i < n; ++i) args[i] = ci->stack[1 + i];
+        return bc2cpp_block_entry(MRB_PROC_ENV(p))(M, MRB_PROC_ENV(p), MRB_PROC_STRICT_P(p), n, args);
+      }
       mrb_value* argv;
       mrb_int argc;
       mrb_get_args(M, "*", &argv, &argc);

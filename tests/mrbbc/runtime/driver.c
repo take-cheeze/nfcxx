@@ -12,6 +12,6 @@ int main(int argc, char **argv) {
   mrbbc_progname = argv[0];
   mrbbc_set_args(argc, argv);
   mrbbc_run(mrb_irep_0, &ret);
-  mrbbc_print(&ret);
+  if (!mrbbc_top_exited()) mrbbc_print(&ret); /* a return out of a top-level block ends the program with no value */
   return 0;
 }
