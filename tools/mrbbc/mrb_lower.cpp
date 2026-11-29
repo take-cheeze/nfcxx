@@ -1077,6 +1077,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool zero = n == 0 && k == 0 && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
+  // push of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
+  const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
   int rx_which = 0;
@@ -1090,7 +1092,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !regex && !pattern_str && !iterate && !host && !round)
+  if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !regex && !pattern_str && !iterate && !host && !round)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1124,6 +1126,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (code == kMJoin) emit_unwind_check(c);
   } else if (append) {
     c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (push) {
+    for (unsigned i = 1; i <= n; ++i) c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
   } else if (reflect) {
     // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
     // program's to_s for an error message, so the unwind check follows it

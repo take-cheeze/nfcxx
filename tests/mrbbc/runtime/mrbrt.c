@@ -3095,6 +3095,12 @@ static void str_reserve(MStr *s, size_t need) {
   s->cap = cap;
 }
 
+/* recv.push(value): an Array's push (mrbbc_append of an array); any other receiver has no push, so it is a NoMethodError. */
+void mrbbc_push(MV *dst, const MV *recv, const MV *value) {
+  if (tag_of(recv) != MRBBC_ARY) no_method("push", recv);
+  mrbbc_append(dst, recv, value);
+}
+
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   MV roots[3];
   MrbbcGCFrame frame;

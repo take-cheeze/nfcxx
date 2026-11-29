@@ -246,6 +246,8 @@ enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
+/* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
+void mrbbc_push(MV *dst, const MV *recv, const MV *value);
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
 
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
