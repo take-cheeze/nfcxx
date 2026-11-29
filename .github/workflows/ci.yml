@@ -952,6 +952,7 @@ jobs:
       - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
+          git submodule update --init --depth 1 3rd/mruby-onig-regexp
           scripts/setup-mrbbc.sh
           scripts/setup-qbe.sh
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
