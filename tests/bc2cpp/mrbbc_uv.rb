@@ -8,6 +8,9 @@ require 'shellwords'
 require 'tmpdir'
 
 root = File.expand_path('../..', __dir__)
+onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
+abort 'onigmo.sh failed' unless onig_status.success?
+onig_inc, onig_lib = onig.split("\n")
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
 qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
 abort 'run scripts/setup-mrbbc.sh and scripts/setup-qbe.sh first' unless [lower, qbe].all? { |p| File.executable?(p) }
@@ -47,7 +50,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     flags = hosted ? ['-DMRBBC_LIBUV=1', File.join(rt, 'mrbrt_uv.c'), *uv_flags] : []
     _, err, result = Open3.capture3(cc, '-std=c99', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}",
                                   '-DMRBBC_GC_THRESHOLD=1', *extra, asm_path, File.join(rt, 'mrbrt.c'),
-                                  File.join(rt, 'uv_driver.c'), *flags, '-lm', '-o', exe)
+                                  File.join(rt, 'uv_driver.c'), *flags, "-I#{onig_inc}", onig_lib, '-lm', '-o', exe)
     check.call("link #{name}: #{err}", result.success?)
     exe
   end

@@ -6,18 +6,21 @@
 set -eu
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
 rt=$root/tests/mrbbc/runtime
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 mr=$root/3rd/mruby
 work=${TMPDIR:-/tmp}/marshal-link.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 cxx=${CXX:-g++}
 cc=${CC:-gcc}
-"$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1 -c "$rt/mrbrt.c" -o "$work/mrbrt.o" -lm
+"$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o" -lm
 "$cxx" -std=c++17 -O1 -c -I"$rt/mruby_compat" -I"$mr/mrbgems/mruby-marshal/include" -I"$mr/include" \
   -DMRUBY_RELEASE_MAJOR=4 -DMRUBY_RELEASE_MINOR=0 -DMRBBC_VALUE=8 "$mr/mrbgems/mruby-marshal/src/marshal.cpp" -o "$work/marshal.o"
 "$cxx" -std=c++17 -Wall -Wno-unused-parameter -Wno-unused-variable -DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1 \
   -I"$rt/mruby_compat" -I"$mr/include" -o "$work/marshal_link_test" "$rt/mruby_compat/test/marshal_link_test.cpp" \
-  "$work/marshal.o" "$work/mrbrt.o" -lm
+  "$work/marshal.o" "$work/mrbrt.o" "$onig_lib" -lm
 "$work/marshal_link_test" > "$work/got.txt"
 if diff -q "$rt/mruby_compat/test/marshal_link_expected.txt" "$work/got.txt" >/dev/null; then
   echo "marshal link: the fork's marshal output matches the expected bytes (28 cases, every dump reloads)"

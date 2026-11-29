@@ -8,6 +8,9 @@ require 'shellwords'
 require 'tmpdir'
 
 root = File.expand_path('../..', __dir__)
+onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
+abort 'onigmo.sh failed' unless onig_status.success?
+onig_inc, onig_lib = onig.split("\n")
 selected = []
 selected << 'tvm' if ENV['TVM_FFI_ROOT']
 selected << 'torch' if ENV['LIBTORCH']
@@ -80,7 +83,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
     objects = %w[mrbrt mrbrt_call].map do |name|
       object = File.join(dir, "#{name}#{value}.o")
       run.call(cc, '-std=c99', '-O2', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1',
-               *extra, '-c', File.join(rt, "#{name}.c"), '-o', object)
+               *extra, "-I#{onig_inc}", '-c', File.join(rt, "#{name}.c"), '-o', object)
       object
     end
     flags_by_adapter = {}
@@ -115,7 +118,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
       exe = File.join(dir, "#{adapter}#{value}")
       run.call(cxx, '-std=c++20', '-O1', '-fPIC', '-pthread', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}",
                *Shellwords.split(ENV.fetch('CXXFLAGS', '')), *extra, File.join(test_dir, "#{adapter}.cpp"), *sources,
-               "#{base}.s", *objects, *flags, '-lm', '-o', exe)
+               "#{base}.s", *objects, onig_lib, *flags, '-lm', '-o', exe)
       puts "layout #{value}: #{run.call(exe).strip}"
     end
   end

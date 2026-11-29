@@ -19,6 +19,9 @@ set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 src=$root/tools/yarvbc
 rt=$root/tests/mrbbc/runtime
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 dir=$root/tests/yarv/lower
 RUBY=${RUBY:-ruby}
 QBE=${QBE:-$root/build/qbe/qbe}
@@ -41,7 +44,7 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/yarv_ib
 # producer's lowering (yarv_lower.cpp: the 16-byte copies, the slot strides, the tag tests) is written for that layout. The
 # runtime's default is the 8-byte word since f83174e3c, which the mrbbc producer lowers; porting this one to the word layout
 # is separate work. A mismatch overruns the frames (stack smashing), so the layout is pinned here, not left to the default.
-cc -std=c99 -DMRBBC_VALUE=16 -Wall -Wextra -Werror -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+cc -std=c99 -DMRBBC_VALUE=16 -Wall -Wextra -Werror -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -DMRBBC_VALUE=16 -Wall -Wextra -Werror -c -o "$work/driver.o" "$rt/driver.c" || exit 1
 
 # compile SRC OUT: the binary iseq of the program (ruby 3.3's to_binary).
@@ -58,7 +61,7 @@ build() {
   "$RUBY" "$emit" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
-  cc -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
+  cc -o "$work/$base" "$work/$base.s" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm || { echo "link"; return 1; }
 }
 
 # value_ref SRC OUT: SRC with its last line replaced by p(LAST), the reference program.

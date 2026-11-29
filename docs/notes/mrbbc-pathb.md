@@ -21,6 +21,7 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tools/mrbbc/mrbbc_lower_main.cpp` | `mrbbc_lower program.rite > program.ir`. |
 | `tests/mrbbc/runtime/mrbrt.{h,c}`, `driver.c` | The runtime: the tagged value, heap strings, arrays and symbols, the operators, indexing, the SEND0 methods, the classes and objects of the program, the blocks and breaks, the inspect printer, error exits, the program's entry point. |
 | `tests/mrbbc/corpus/*.rb` | Programs for the reader suite. |
+| `tests/mrbbc/runtime/onigmo.sh` | Builds the static Onigmo library that the runtime's Regexp links (see "Regexp and String patterns"). |
 | `tests/mrbbc/reader/run.sh` | The reader suite. |
 | `tests/mrbbc/lower/*.rb`, `lower/rterr/`, `lower/err/`, `lower/run.sh` | The end-to-end suite. |
 
@@ -557,6 +558,28 @@ sources):
 Messages the runtime does not reproduce as mruby does are not in the table: an integer overflow (see the deviations),
 `Array#-` and `Array#*`, indexing or assignment with a range, and `String#[]=`. Those exit with a `NotImplementedError`
 whose message says so, never with a value.
+
+### Regexp and String patterns
+
+A Regexp is a runtime object (`MRBBC_REGEXP`) holding its compiled Onigmo pattern in the Ruby syntax, its source and its
+flags (IGNORECASE 1, EXTENDED 2, MULTILINE 4). A regex literal is `compile(str, "letters")` in mruby 4.0's bytecode, lowered
+as `Regexp.new` when its receiver is the builtin Regexp (`mrbbc_regexp_compile_check`). Regexp.new's options follow
+mruby-onig: an Integer, `true`, or a String with the letters i, x and m. An invalid pattern raises RegexpError with the
+message of mruby-onig.
+
+Onigmo 6.2.0 is linked statically: `tests/mrbbc/runtime/onigmo.sh` unpacks the vendored tarball
+(`3rd/mruby-onig-regexp/onigmo-6.2.0.tar.gz`) into `build/mrbbc-onigmo` and builds `libonigmo.a` once. Each build path that
+compiles `mrbrt.c` passes its include directory and archive, so the runtime needs no shared library on the target.
+
+Lowered: `=~`, `match`, `match?` and `===` of a Regexp (and `"text" =~ /re/`, `"text".match(/re/)`), the MatchData `[]` with
+an Integer index, `captures`, `pre_match`, `post_match`, `source`; and `sub`, `gsub` (a Regexp or a String pattern, a String
+replacement with `\0`..`\9` and `\\`), `scan` and `split` (no limit). Positions are byte offsets, and an empty match steps
+over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
+
+Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), `$~` and `$1` (a global the lowering keeps
+nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
+`split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
+NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
 
 ## Deviations from mruby
 
