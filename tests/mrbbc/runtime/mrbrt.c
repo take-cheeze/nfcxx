@@ -1615,6 +1615,40 @@ void mrbbc_print(const MV *v) {
   buf_release(&b);
 }
 
+/* Kernel#puts of the arguments argv[1..n] (argv[0] is self, not printed). Each argument is written on a line of its own: a
+ * String as it is (with no newline added when it has one at its end), nil as an empty line, and a number, a symbol or a
+ * boolean as its text. An Array, or an object, is not lowered (its to_s may be the program's), so puts raises for it
+ * before anything is written. */
+void mrbbc_puts(const MV *argv, long n) {
+  Buf b = BUF_INIT;
+  long i;
+  for (i = 1; i <= n; i++) {
+    const MV *v = &argv[i];
+    const char *data = NULL;
+    long size = 0;
+    char h[96];
+    if (mrbbc_str_view(v, &data, &size)) {
+      buf_put(&b, data, (size_t)size);
+      if (size == 0 || data[size - 1] != '\n') buf_char(&b, '\n');
+      continue;
+    }
+    switch (tag_of(v)) {
+      case MRBBC_NIL: buf_char(&b, '\n'); break;
+      case MRBBC_TRUE: buf_str(&b, "true\n"); break;
+      case MRBBC_FALSE: buf_str(&b, "false\n"); break;
+      case MRBBC_INT: snprintf(h, sizeof h, "%lld\n", (long long)int_of(v)); buf_str(&b, h); break;
+      case MRBBC_FLT: flo_format(h, flt_of(v)); buf_str(&b, h); buf_char(&b, '\n'); break;
+      case MRBBC_SYM: buf_str(&b, sym_of(v)); buf_char(&b, '\n'); break;
+      default:
+        buf_release(&b);
+        mrbbc_raise("NotImplementedError", "puts of this value is not lowered yet");
+    }
+  }
+  if (n == 0) buf_char(&b, '\n');
+  fwrite(b.p, 1, b.n, stdout);
+  buf_release(&b);
+}
+
 static MRegex *rx_of(const MV *v) { return (MRegex *)ptr_of(v); }
 static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 
@@ -2970,6 +3004,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       buf_release(&b);
       break;
     }
+    case MRBBC_M_ABS:
+      /* Integer#abs and Float#abs; the least Integer has no int64 magnitude (mruby's is a bignum), so it is not lowered */
+      if (tag_of(recv) == MRBBC_INT) {
+        int64_t i = int_of(recv);
+        if (i == INT64_MIN) mrbbc_raise("NotImplementedError", "abs of the least Integer is not lowered yet");
+        r = int_value(i < 0 ? -i : i);
+      } else if (tag_of(recv) == MRBBC_FLT) {
+        r = flt_value(fabs(flt_of(recv)));
+      } else {
+        no_method("abs", recv);
+      }
+      break;
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
@@ -3473,6 +3519,12 @@ static void str_reserve(MStr *s, size_t need) {
   s->p = p;
   gc_grow(s, cap - s->cap);
   s->cap = cap;
+}
+
+/* recv.push(value): an Array's push (mrbbc_append of an array); any other receiver has no push, so it is a NoMethodError. */
+void mrbbc_push(MV *dst, const MV *recv, const MV *value) {
+  if (tag_of(recv) != MRBBC_ARY) no_method("push", recv);
+  mrbbc_append(dst, recv, value);
 }
 
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {

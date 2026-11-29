@@ -55,7 +55,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
-    kMPostMatch = 15;
+    kMPostMatch = 15, kMAbs = 16;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -569,6 +569,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "captures") code = kMCaptures;
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
+  else if (name == "abs") code = kMAbs;
   else return false;
   return true;
 }
@@ -786,8 +787,9 @@ const mrb::Insn *wide_def(const std::vector<mrb::Insn> &insns, std::size_t i) {
 }
 
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
-// R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. Empty for any
-// other instruction, and for a call whose arguments are not those literal symbols (it is refused, as before).
+// R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. An argument
+// may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
+// and for a call whose arguments are not those symbols (it is refused, as before).
 std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND) return {};
@@ -800,9 +802,16 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
   for (unsigned k = n; k > 0; --k) {
     if (j > 0 && ext_prefix(insns[j - 1])) --j;
     if (j == 0) return {};
-    const mrb::Insn &ld = insns[--j];
-    if (ld.op != mrb::OP_LOADSYM || ld.args[0] != in.args[0] + k) return {};
-    names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+    const mrb::Insn *ld = &insns[--j];
+    if (ld->op == mrb::OP_MOVE && ld->args[0] == in.args[0] + k) {
+      if (j == 0) return {};
+      const unsigned local = ld->args[1];
+      ld = &insns[--j];
+      if (ld->op != mrb::OP_LOADSYM || ld->args[0] != local) return {};
+    } else if (ld->op != mrb::OP_LOADSYM || ld->args[0] != in.args[0] + k) {
+      return {};
+    }
+    names[k - 1] = sym_at(irep, ld->args[1], ld->pc);
     if (!plain_symbol(names[k - 1])) return {};
   }
   return names;
@@ -1173,9 +1182,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool is_compile = name == "compile" && !has_blk && (n == 1 || n == 2) && k == 0;
   const bool is_new = (name == "new" && !has_blk) || is_compile;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
-  const bool zero = n == 0 && k == 0 && zero_arg_method(name, code);
+  // Array#first ignores keyword arguments (mruby passes them to it as none: first(n: 1) is first), so a first with keywords
+  // is its zero-argument call once the keywords are evaluated
+  const bool first_kw = n == 0 && k != 0 && name == "first";
+  const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
+  // push of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
+  const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && name == "push";
   int which = 0;
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
   // respond_to?(name, include_all): the same answer as respond_to?(name) here, since the program's private methods are
@@ -1197,10 +1211,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
-  if (!dispatch && !is_new && !zero && !binary && !append && !reflect && !reflect2 && !regex && !pattern_str &&
-      !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
+  if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
+      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
-  if (!dispatch && !is_new && k != 0) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
   if (n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
   if (is_new && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1233,6 +1247,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (code == kMJoin) emit_unwind_check(c);
   } else if (append) {
     c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (push) {
+    for (unsigned i = 1; i <= n; ++i) c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
   } else if (reflect) {
     // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
     // program's to_s for an error message, so the unwind check follows it
@@ -2032,6 +2048,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                    " (const int " + num(which) + ")))");
             emit_unwind_check(c);
           }
+          break;
+        }
+        // The main object's to_s and inspect are singleton methods of it (mruby defines them to give "main"), so they are
+        // "main" whatever the program defines at the top level (a top-level def is an Object method, which main does not use).
+        if (kind == Kind::Main && n == 0 && k == 0 && (name == "to_s" || name == "inspect") && in.op != mrb::OP_SSENDB) {
+          const std::string item = "mrbbc_str" + std::to_string(sh.serial++);
+          add_data(sh, item, "main");
+          c.line("(eval (call void &\"mrbbc_str_new\" " + c.reg(x[0]) + " @\"" + item + "\" (const long 4)))");
+          break;
+        }
+        // Kernel#puts of a self call the program does not define: the arguments are printed by the runtime (mrbbc_puts),
+        // and the call is nil
+        if (name == "puts" && sh.defined.count(name) == 0 && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_puts\" " + ca.argv + " " + ca.argc + "))");
+          store_tag(c, c.reg(x[0]), kTagNil);
           break;
         }
         // a send of the family, or an instance variable or const_get builtin, on self: an explicit call with self copied into

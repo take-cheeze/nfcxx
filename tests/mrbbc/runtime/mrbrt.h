@@ -234,7 +234,7 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS };
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
@@ -250,6 +250,8 @@ enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
+/* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
+void mrbbc_push(MV *dst, const MV *recv, const MV *value);
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
 
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
@@ -321,6 +323,8 @@ void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
 
+/* Kernel#puts of argv[1..n] (argv[0] is self): see mrbbc_puts in mrbrt.c. */
+void mrbbc_puts(const MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
