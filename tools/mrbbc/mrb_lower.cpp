@@ -1885,6 +1885,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
+        // The main object's to_s and inspect are singleton methods of it (mruby defines them to give "main"), so they are
+        // "main" whatever the program defines at the top level (a top-level def is an Object method, which main does not use).
+        if (kind == Kind::Main && n == 0 && k == 0 && (name == "to_s" || name == "inspect") && in.op != mrb::OP_SSENDB) {
+          const std::string item = "mrbbc_str" + std::to_string(sh.serial++);
+          add_data(sh, item, "main");
+          c.line("(eval (call void &\"mrbbc_str_new\" " + c.reg(x[0]) + " @\"" + item + "\" (const long 4)))");
+          break;
+        }
         // Kernel#puts of a self call the program does not define: the arguments are printed by the runtime (mrbbc_puts),
         // and the call is nil
         if (name == "puts" && sh.defined.count(name) == 0 && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
