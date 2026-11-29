@@ -54,7 +54,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     binary = File.join(dir, name)
     _, error, status = Open3.capture3(ENV.fetch('CC', 'cc'), '-std=c99', "-DMRBBC_VALUE=#{value}",
       '-DMRBBC_GC_THRESHOLD=1', asm_path, File.join(root, 'tests/mrbbc/runtime/mrbrt.c'),
-      File.join(root, 'tests/mrbbc/runtime/driver.c'), '-o', binary)
+      File.join(root, 'tests/mrbbc/runtime/driver.c'), '-lm', '-o', binary)
     check.call("runtime link failed: #{error}", status.success?)
     output, error, status = Open3.capture3(binary)
     check.call("runtime failed: #{error}", status.success?)

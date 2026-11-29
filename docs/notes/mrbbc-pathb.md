@@ -176,7 +176,9 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 
 Integers are exact to 64 bits in every layout: one outside the small range is a boxed integer, an object of the heap. Past
-64 bits the runtime raises `NotImplementedError` (see the deviations). A symbol is the index of its interned name. The
+64 bits the runtime raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
+layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
+mruby does (an Integer is converted to a double), and a Float prints with at most 15 significant digits, as mruby's printf does. A symbol is the index of its interned name. The
 objects (strings, arrays, hashes, instances, closures, boxed integers) are allocated by the runtime's collector (mark and
 sweep, mrbrt.c, "the collector"), and freed when they are unreachable. The main program becomes one IR function
 `mrb_irep_0(MV *ret)`. A `RETURN` copies R(a) into `*ret`, and the driver prints `*ret` the way `p` does. A copy of a
@@ -209,7 +211,7 @@ Lowered (`mrb_lower.cpp`):
 | Group | Opcodes |
 | --- | --- |
 | No-op | `NOP` |
-| Moves and constants | `MOVE`, `LOADI__1`, `LOADI_0` ... `LOADI_7`, `LOADI8`, `LOADINEG`, `LOADI16`, `LOADI32`, `LOADL` (integer or bigint constants that fit in 64 bits), `LOADNIL`, `LOADTRUE`, `LOADFALSE` |
+| Moves and constants | `MOVE`, `LOADI__1`, `LOADI_0` ... `LOADI_7`, `LOADI8`, `LOADINEG`, `LOADI16`, `LOADI32`, `LOADL` (integer, bigint constants that fit in 64 bits, and Float constants), `LOADNIL`, `LOADTRUE`, `LOADFALSE` |
 | Integer arithmetic | `ADD`, `SUB`, `MUL`, `DIV` (floor division, as mruby), `ADDI`, `SUBI`, `ADDILV`, `SUBILV` (the last two add an 8-bit immediate; `ADDILV a b c` adds `c` to local `a`, as `i += 1` compiles to) |
 | Comparison | `EQ` (identity on nil, booleans and integers; contents on strings and symbols; elementwise on arrays), `LT`, `LE`, `GT`, `GE` |
 | Strings and symbols | `STRING` (a new string of a pool entry), `STRCAT` (`R[a] << to_s(R[a+1])`, for `"#{x}"`), `LOADSYM` (a symbol with a plain name: an identifier, optionally ending in `?`, `!` or `=`) |
@@ -481,7 +483,7 @@ Lifetime: a closure is valid while its frame is alive. A block is passed to a me
 has no way to keep it (a block parameter is refused when the body reads it), so no closure outlives its frame. This is the producer's reading,
 and a program that kept a block would make the closure dangle.
 
-Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a non-integer (`LOADL` never holds a string: mruby compiles a
+Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a bigint past 64 bits (`LOADL` never holds a string: mruby compiles a
 string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
 define in a class (a block call to a builtin other than a zero-argument one, which ignores the block), `RETURN_BLK` from a
 block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2
@@ -525,6 +527,9 @@ sources):
 | integer `*` or `/` with a string, an array or a symbol | `can't convert String into Integer` (TypeError) |
 | string `+` with anything but a string | `Integer cannot be converted to String` (TypeError); nil, true and false by their names: `nil cannot be converted to String` |
 | string `*` with a negative integer | `negative argument` (ArgumentError) |
+| Float `+ - * / **` with nil | `can't convert nil into Float` (TypeError); a string, an array or a symbol: `String cannot be converted to Float` |
+| Float `< <= > >=` with a non-number | `comparison of Float with NilClass failed` (ArgumentError); the class name otherwise |
+| Float `to_i` or `round` of NaN or an infinity | `NaN`, `Infinity` or `-Infinity` (FloatDomainError) |
 | string `*` with a non-integer | `nil cannot be converted to Integer` (TypeError); a class name otherwise: `Array cannot be converted to Integer` |
 | string `<` (and the other comparisons) with anything but a string | `comparison of String with NilClass failed` (ArgumentError) |
 | string `-` and `/` | `undefined method '-' for String` (NoMethodError) |

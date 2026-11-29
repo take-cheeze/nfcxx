@@ -115,7 +115,7 @@ Dir.mktmpdir('mrbbc-external') do |dir|
       exe = File.join(dir, "#{adapter}#{value}")
       run.call(cxx, '-std=c++20', '-O1', '-fPIC', '-pthread', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}",
                *Shellwords.split(ENV.fetch('CXXFLAGS', '')), *extra, File.join(test_dir, "#{adapter}.cpp"), *sources,
-               "#{base}.s", *objects, *flags, '-o', exe)
+               "#{base}.s", *objects, *flags, '-lm', '-o', exe)
       puts "layout #{value}: #{run.call(exe).strip}"
     end
   end

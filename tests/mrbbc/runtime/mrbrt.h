@@ -37,7 +37,8 @@ enum mrbbc_tag {
   MRBBC_OBJ = 8, /* an instance of a class the program defines (the int64 is its MObj) */
   MRBBC_CLS = 9, /* a class the program defines, or Object (the int64 is its MClass) */
   MRBBC_HASH = 10, /* a hash: the keyword arguments of a call, and the kdict of a method with keyword parameters */
-  MRBBC_FOREIGN = 11 /* an opaque host reference; its release callback runs when collected */
+  MRBBC_FOREIGN = 11, /* an opaque host reference; its release callback runs when collected */
+  MRBBC_FLT = 12 /* a Float: an object holding the double in the word layouts, the double's bits in the int64 of the 16-byte one */
 };
 
 #ifndef MRBBC_VALUE
@@ -70,6 +71,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 /* dst = the integer i: a boxed one when i is outside the small range of the layout (the lowering calls it for a constant
  * or a result past that range). */
 void mrbbc_int_new(MV *dst, long long i);
+/* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
+void mrbbc_flt_new(MV *dst, long long bits);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
@@ -215,12 +218,14 @@ enum mrbbc_op {
   MRBBC_OP_GT,
   MRBBC_OP_GE,
   MRBBC_OP_EQ,
-  MRBBC_OP_NEQ
+  MRBBC_OP_NEQ,
+  MRBBC_OP_POW
 };
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
-                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN };
+                    MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
+                    MRBBC_M_TO_I };
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH };
@@ -276,6 +281,9 @@ void mrbbc_send0(MV *dst, const MV *recv, int m);
  * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
  * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+/* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
+ * dst may alias recv. */
+void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
