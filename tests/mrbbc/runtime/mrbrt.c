@@ -60,6 +60,7 @@ typedef struct MStr {
   long len;
   size_t cap;
   char *p;
+  int frozen;  /* a frozen string literal (FSTRING): mutating it is a FrozenError */
 } MStr;
 
 /* A growable byte buffer for inspect and to_s. */
@@ -456,6 +457,23 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
 void mrbbc_str_new(MV *dst, const char *p, long n) {
   MV v = new_str_value(p, n);
   *dst = v;
+}
+
+/* A frozen string literal: the same bytes, and a string that mrbbc_str_check_mutable refuses to change */
+void mrbbc_str_new_frozen(MV *dst, const char *p, long n) {
+  MV v = new_str_value(p, n);
+  str_of(&v)->frozen = 1;
+  *dst = v;
+}
+
+/* Raises FrozenError (mruby's and CRuby's message: can't modify frozen String: "...") when s is frozen */
+static void str_check_mutable(const MV *s) {
+  const MStr *st = str_of(s);
+  if (!st->frozen) return;
+  char msg[160];
+  long shown = st->len < 100 ? st->len : 100;
+  snprintf(msg, sizeof msg, "can't modify frozen String: \"%.*s\"", (int)shown, st->p);
+  mrbbc_raise("FrozenError", msg);
 }
 
 void mrbbc_sym(MV *dst, const char *name) { *dst = sym_value(intern(name)); }
@@ -2940,7 +2958,9 @@ int mrbbc_const_defined(const char *name) {
 /* a string's length set to n (the bytes past the old length are zero), and the bytes p..p+n appended to it: the storage grows
  * in place (realloc; the collector frees the buffer it holds when the string is swept) */
 void mrbbc_str_resize(MV *s, long n) {
-  MStr *st = str_of(s);
+  MStr *st;
+  str_check_mutable(s);
+  st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   if ((size_t)n + 1 > st->cap) {
     char *q = realloc(st->p, (size_t)n + 1);

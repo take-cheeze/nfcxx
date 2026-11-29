@@ -68,7 +68,7 @@ verification. The standalone backend dispatches before loading the C++ world's s
 This backend uses mrbbc's standalone runtime and supported subset, described below. C++ gem metadata, native/outside
 source lists, owner filtering, type-check-only mode and self-registration are rejected: supply the complete Ruby
 program as source arguments. It accepts neither C++ output switches such as `--annotated` nor shared-unit plans.
-The fork's `FSTRING` opcode (frozen string literals) is explicitly refused until mrbbc supports those semantics.
+The fork's `FSTRING` opcode (frozen string literals) lowers to a frozen string: mutating it (`<<`) raises FrozenError. The reference mruby (pin 13a9bc9) compiles the same literals as plain strings, so a program that mutates one differs from the reference only in that error.
 Other unsupported constructs retain mrbbc's `refused:` diagnostic and status 3. A failed lowering writes no IR to
 stdout, even if an alternate lowerer printed partial output; option errors exit 2 and missing tools or I/O errors
 exit 1. The bytecode artifact may remain after a refusal.
