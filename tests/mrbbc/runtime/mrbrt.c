@@ -998,6 +998,46 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   *dst = out;
 }
 
+/* The program's globals ($name): a list of MIvar nodes keyed by the name (the lowering's C string), rooted by mark_roots. A
+ * global that is not set reads as nil. */
+static MIvar *gvar_head = NULL;
+
+static MIvar *gvar_find(const char *name) {
+  MIvar *g;
+  for (g = gvar_head; g != NULL; g = g->next) {
+    if (strcmp(g->name, name) == 0) return g;
+  }
+  return NULL;
+}
+
+void mrbbc_setglobal(const char *name, const MV *val) {
+  MIvar *g = gvar_find(name);
+  if (g == NULL) {
+    g = gc_alloc(GC_IVAR, sizeof *g);
+    g->name = name;
+    g->next = gvar_head;
+    gvar_head = g;
+  }
+  g->val = *val;
+}
+
+/* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
+ * takes it as R(0); the program's top-level defs are Object's methods, so a self call finds them. */
+static MV main_value;
+
+void mrbbc_main_object(MV *dst) {
+  if (tag_of(&main_value) != MRBBC_OBJ) {
+    MV cls;
+    mrbbc_object_class(&cls);
+    mrbbc_alloc(&main_value, &cls);
+  }
+  *dst = main_value;
+}
+
+static int is_main_object(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && tag_of(&main_value) == MRBBC_OBJ && obj_of(v) == obj_of(&main_value);
+}
+
 void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
@@ -1276,6 +1316,102 @@ static void buf_char(Buf *b, char c) { buf_put(b, &c, 1); }
 
 /* String#inspect of this build (byte strings): the named escapes, \# before #{ #$ #@, \xHH for other bytes that are
  * not printable ASCII. */
+/* mruby's symname_p (src/symbol.c): whether a symbol's name prints with no quotes, as :NAME. Its identifier characters are
+ * the ASCII letters, digits and _, and any byte from 0x80 up (MRB_UTF8 is not on). */
+static int sym_identchar(unsigned char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
+}
+static int sym_special_global(const char *m) {
+  switch (*m) {
+    case '~': case '*': case '$': case '?': case '!': case '@':
+    case '/': case '\\': case ';': case ',': case '.': case '=':
+    case ':': case '<': case '>': case '"':
+    case '&': case '`': case '\'': case '+':
+    case '0':
+      ++m;
+      break;
+    case '-':
+      ++m;
+      if (sym_identchar((unsigned char)*m)) m += 1;
+      break;
+    default:
+      if (!(*m >= '0' && *m <= '9')) return 0;
+      do ++m; while (*m >= '0' && *m <= '9');
+      break;
+  }
+  return *m == '\0';
+}
+static int symname_plain(const char *name) {
+  const char *m = name;
+  int localid = 0;
+  if (*m == '\0') return 0;
+  switch (*m) {
+    case '$':
+      if (sym_special_global(++m)) return 1;
+      goto id;
+    case '@':
+      if (*++m == '@') ++m;
+      goto id;
+    case '<':
+      switch (*++m) {
+        case '<': ++m; break;
+        case '=': if (*++m == '>') ++m; break;
+        default: break;
+      }
+      break;
+    case '>':
+      switch (*++m) {
+        case '>': case '=': ++m; break;
+        default: break;
+      }
+      break;
+    case '=':
+      switch (*++m) {
+        case '~': ++m; break;
+        case '=': if (*++m == '=') ++m; break;
+        default: return 0;
+      }
+      break;
+    case '*':
+      if (*++m == '*') ++m;
+      break;
+    case '!':
+      switch (*++m) {
+        case '=': case '~': ++m;
+      }
+      break;
+    case '+': case '-':
+      if (*++m == '@') ++m;
+      break;
+    case '|':
+      if (*++m == '|') ++m;
+      break;
+    case '&':
+      if (*++m == '&') ++m;
+      break;
+    case '^': case '/': case '%': case '~': case '`':
+      ++m;
+      break;
+    case '[':
+      if (*++m != ']') return 0;
+      if (*++m == '=') ++m;
+      break;
+    default:
+      localid = !(*m >= 'A' && *m <= 'Z');
+id:
+      if (*m != '_' && !((*m >= 'a' && *m <= 'z') || (*m >= 'A' && *m <= 'Z') || (unsigned char)*m >= 0x80)) return 0;
+      while (sym_identchar((unsigned char)*m)) m += 1;
+      if (localid) {
+        switch (*m) {
+          case '!': case '?': case '=': ++m;
+          default: break;
+        }
+      }
+      break;
+  }
+  return *m == '\0';
+}
+
 static void inspect_bytes(Buf *b, const char *s, long n) {
   long k;
   buf_char(b, '"');
@@ -1394,16 +1530,23 @@ static void inspect_value(Buf *b, const MV *v) {
     }
     case MRBBC_STR: inspect_bytes(b, str_of(v)->p, str_of(v)->len); break;
     case MRBBC_SYM:
+      /* mruby's sym_inspect: the name with no quotes when it is a plain one, else the String#inspect of the name */
       buf_char(b, ':');
-      buf_str(b, sym_of(v));
+      if (symname_plain(sym_of(v))) buf_str(b, sym_of(v));
+      else inspect_bytes(b, sym_of(v), (long)strlen(sym_of(v)));
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;
     case MRBBC_REGEXP: regex_inspect(b, v); break;
     case MRBBC_MATCH: match_inspect(b, v); break;
     case MRBBC_OBJ: {
-      /* the program's inspect, as the p of an instance calls it; the default one prints an address, which is not lowered */
+      /* the main object prints as "main"; else the program's inspect, as the p of an instance calls it (the default one
+       * prints an address, which is not lowered) */
       MV r;
+      if (is_main_object(v)) {
+        buf_str(b, "main");
+        break;
+      }
       MV s;
       int pm;
       int id = user_method(v, "inspect", 0);
@@ -2108,6 +2251,19 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
   no_method("**", a);
 }
 
+/* Whether the class of a builtin value defines the operator itself (Comparable's for a String and a Symbol, Enumerable's and
+ * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
+static int builtin_op(const MV *a, int op) {
+  switch (tag_of(a)) {
+    case MRBBC_INT:
+    case MRBBC_FLT: return 1;
+    case MRBBC_STR: return op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW;
+    case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ;
+    case MRBBC_SYM: return op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE);
+    default: return 0;
+  }
+}
+
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_POW) {
     pow_op(dst, a, b);
@@ -2116,6 +2272,15 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
     obj_op(op, dst, a, b);
     return;
+  }
+  if (!builtin_op(a, op)) {
+    /* a top-level def of the operator is an Object method, which nil, true, false and the other builtin values reach (mruby
+     * calls it for those operands, the operators of a program's class are found by obj_op) */
+    MDef *d = find_def(object_cls()->defs, op_method(op));
+    if (d != NULL) {
+      call_user(dst, check_arity(d, 1, 0), a, b);
+      return;
+    }
   }
   if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
     int eq = value_eq(a, b);
@@ -2759,9 +2924,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         case MRBBC_SYM: r = new_str_value(sym_of(recv), (long)strlen(sym_of(recv))); break;
         case MRBBC_CLS: r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name)); break;
         case MRBBC_OBJ: {
-          /* the program's to_s; the default one prints an address, which is not lowered */
-          int id = user_method(recv, "to_s", 0);
+          /* the main object's to_s is "main"; else the program's to_s (the default one prints an address, not lowered) */
+          int id;
           MV out;
+          if (is_main_object(recv)) {
+            r = new_str_value("main", 4);
+            break;
+          }
+          id = user_method(recv, "to_s", 0);
           if (id < 0) mrbbc_raise("NotImplementedError", "to_s of an instance is not lowered yet");
           call_user(&out, id, recv, NULL);
           r = out;
@@ -3456,7 +3626,11 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     return;
   }
   fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
-  if (fd < 0) mrbbc_raise("NotImplementedError", "this global is not lowered yet");
+  if (fd < 0) {
+    MIvar *g = gvar_find(name);
+    *dst = g != NULL ? g->val : nil_value();
+    return;
+  }
 #if MRBBC_LIBUV
   if (tag_of(&host_streams[fd]) == MRBBC_NIL) {
     MClass *cls = host_class("IO");
@@ -3876,6 +4050,8 @@ static void mark_roots(void) {
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
   mark_obj(object_cls()->ivars);
+  mark_obj(gvar_head);
+  mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
   mark_value(&host_args);

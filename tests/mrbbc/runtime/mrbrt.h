@@ -149,6 +149,10 @@ void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
 void mrbbc_regexp_compile_check(const MV *cls);
 void mrbbc_getiv(MV *dst, const MV *self, const char *name);
+/* dst = the main object (self of the top level), which the lowered entry takes as R(0). */
+void mrbbc_main_object(MV *dst);
+/* a global of the program ($name, unset globals read as nil); mrbbc_getglobal also reads $stdin, $stdout, $stderr, $0 */
+void mrbbc_setglobal(const char *name, const MV *val);
 void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */

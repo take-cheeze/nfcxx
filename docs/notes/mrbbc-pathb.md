@@ -89,7 +89,7 @@ OUT_DIR=build/driver-state OUT_SYMBOL=state \
 
 Emit and link this IR with the same QBE/runtime commands above. The harness exercises `names`, first-match and missing
 `get`, shared value arrays, and NUL-delimited `records`; CI compares these with Ruby in all three layouts under GC stress.
-The full nfcxx command-line driver still needs modules, general constants/globals, requires, and further host APIs.
+The full nfcxx command-line driver still needs modules, general constants, requires, and further host APIs.
 
 ### Optional libuv host runtime
 
@@ -128,8 +128,8 @@ not match mruby's libc formatting. The existing runtime error path still termina
 
 The libuv dependency is optional: ordinary runtime builds and embedded targets need neither its headers nor its library;
 host calls there fail explicitly with `NotImplementedError`. Length/offset/keyword forms, File/IO handle construction,
-custom String/path coercion, environment access, process spawning, dynamic requires, and general globals remain
-unsupported. This is a host I/O foundation, not full CLI compilation or asynchronous Ruby I/O.
+custom String/path coercion, environment access, process spawning, dynamic requires, and the special globals remain
+unsupported (the program's own globals are lowered). This is a host I/O foundation, not full CLI compilation or asynchronous Ruby I/O.
 
 `bundle exec ruby tests/bc2cpp/mrbbc_uv.rb` compares the actual state-library scenario and stream operations against Ruby
 in byte mode, for all three layouts with GC stress; it also checks I/O errors and refusal without the optional adapter.
@@ -364,7 +364,12 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `initialize` runs with the arguments (`mrbbc_find_init`: when the class has none, no argument is allowed and the
   message is mruby's ArgumentError), and the instance is the value.
 - `GETIV a b` and `SETIV a b` (`mrbbc_getiv`, `mrbbc_setiv`): self's instance variable Syms[b] (an object or a class; nil
-  for an unset one). In the main program self is not modelled, so the top level's ivars are refused.
+  for an unset one). The top level's self is the main object (`mrbbc_main_object`, R(0) of the main program): an instance
+  of Object that prints as `main`, so its ivars, `self`, and the reflection of an implicit receiver work as in a method.
+- `GETGV a b` and `SETGV a b` (`mrbbc_getglobal`, `mrbbc_setglobal`): the program's globals `$name` (a plain identifier;
+  unset ones read as nil), kept in a list the collector marks. `$_`, `$DEBUG`, `$VERBOSE`, `$LOAD_PATH`, `$LOADED_FEATURES`,
+  `$FILENAME`, `$PROGRAM_NAME` and the host streams are not program globals: `SETGV` of them is refused, `GETGV` of the
+  streams and `$0` is the host's, and any other special global is refused.
 - A class prints its name, as `p` does. The printing of instances is in "Operators, to_s and inspect" below.
 
 ### Super
@@ -419,8 +424,10 @@ nil does not get a user method), so `1 == obj` is false, as mruby's Integer#== i
   (its to_s, when the inspect gives something else). An instance without an `inspect` of the program prints mruby's
   default `#<Foo:0x...>`, which is not reproduced: NotImplementedError. So is the `to_s` of an instance without a
   program `to_s`.
-- An operator the program defines at the top level (an Object method every value inherits) is refused: the runtime does
-  not reach it for nil and the other values. A `def` of an operator name is lowered (its symbol prints as `:+`).
+- An operator the program defines at the top level (an Object method every value inherits) is lowered: `mrbbc_binop` calls
+  it for an operand whose class has no operator of its own (nil, true, false, a Symbol's `+`, an Array's `<`, the objects of
+  a class without that operator). Integer, Float, String and Array keep their own operators, as mruby's lookup gives.
+  A `def` of an operator name is lowered (its symbol prints as `:+`).
 
 ### Blocks
 
@@ -501,11 +508,9 @@ define in a class (a block call to a builtin other than a zero-argument one, whi
 block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2
 cases above, `BLKPUSH` at a level other than those above (a yield in a block of depth 3, or in a block of depth 2 that names
 the block between), any other method name, `ASET`,
-`APOST`, `SYMBOL` (a quoted symbol) and `LOADSYM` of a name that is not plain (`:"a b"`,
-`:+`), a float, a global variable, an instance variable of the main program, `RETSELF` of the main program, `TCLASS` and
+`APOST`, `SYMBOL` (a quoted symbol), `LOADSYM` of a name with a NUL byte, a global variable that is special (`$~`, `$1`, ...), `TCLASS` and
 `CLASS` in a method or a block, a method or block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
-whose name is not plain and not an operator, a `def` inside a method or a block, an operator the program defines at the top
-level, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
+whose name is not plain and not an operator, a `def` inside a method or a block, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
 makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with such parameters are refused. A keyword or
 splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
 `SUPER` and `ARGARY` outside a method (the main program, a class body, or a block of one) are not refused: vm.c raises
