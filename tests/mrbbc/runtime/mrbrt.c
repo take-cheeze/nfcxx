@@ -1276,6 +1276,102 @@ static void buf_char(Buf *b, char c) { buf_put(b, &c, 1); }
 
 /* String#inspect of this build (byte strings): the named escapes, \# before #{ #$ #@, \xHH for other bytes that are
  * not printable ASCII. */
+/* mruby's symname_p (src/symbol.c): whether a symbol's name prints with no quotes, as :NAME. Its identifier characters are
+ * the ASCII letters, digits and _, and any byte from 0x80 up (MRB_UTF8 is not on). */
+static int sym_identchar(unsigned char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
+}
+static int sym_special_global(const char *m) {
+  switch (*m) {
+    case '~': case '*': case '$': case '?': case '!': case '@':
+    case '/': case '\\': case ';': case ',': case '.': case '=':
+    case ':': case '<': case '>': case '"':
+    case '&': case '`': case '\'': case '+':
+    case '0':
+      ++m;
+      break;
+    case '-':
+      ++m;
+      if (sym_identchar((unsigned char)*m)) m += 1;
+      break;
+    default:
+      if (!(*m >= '0' && *m <= '9')) return 0;
+      do ++m; while (*m >= '0' && *m <= '9');
+      break;
+  }
+  return *m == '\0';
+}
+static int symname_plain(const char *name) {
+  const char *m = name;
+  int localid = 0;
+  if (*m == '\0') return 0;
+  switch (*m) {
+    case '$':
+      if (sym_special_global(++m)) return 1;
+      goto id;
+    case '@':
+      if (*++m == '@') ++m;
+      goto id;
+    case '<':
+      switch (*++m) {
+        case '<': ++m; break;
+        case '=': if (*++m == '>') ++m; break;
+        default: break;
+      }
+      break;
+    case '>':
+      switch (*++m) {
+        case '>': case '=': ++m; break;
+        default: break;
+      }
+      break;
+    case '=':
+      switch (*++m) {
+        case '~': ++m; break;
+        case '=': if (*++m == '=') ++m; break;
+        default: return 0;
+      }
+      break;
+    case '*':
+      if (*++m == '*') ++m;
+      break;
+    case '!':
+      switch (*++m) {
+        case '=': case '~': ++m;
+      }
+      break;
+    case '+': case '-':
+      if (*++m == '@') ++m;
+      break;
+    case '|':
+      if (*++m == '|') ++m;
+      break;
+    case '&':
+      if (*++m == '&') ++m;
+      break;
+    case '^': case '/': case '%': case '~': case '`':
+      ++m;
+      break;
+    case '[':
+      if (*++m != ']') return 0;
+      if (*++m == '=') ++m;
+      break;
+    default:
+      localid = !(*m >= 'A' && *m <= 'Z');
+id:
+      if (*m != '_' && !((*m >= 'a' && *m <= 'z') || (*m >= 'A' && *m <= 'Z') || (unsigned char)*m >= 0x80)) return 0;
+      while (sym_identchar((unsigned char)*m)) m += 1;
+      if (localid) {
+        switch (*m) {
+          case '!': case '?': case '=': ++m;
+          default: break;
+        }
+      }
+      break;
+  }
+  return *m == '\0';
+}
+
 static void inspect_bytes(Buf *b, const char *s, long n) {
   long k;
   buf_char(b, '"');
@@ -1394,8 +1490,10 @@ static void inspect_value(Buf *b, const MV *v) {
     }
     case MRBBC_STR: inspect_bytes(b, str_of(v)->p, str_of(v)->len); break;
     case MRBBC_SYM:
+      /* mruby's sym_inspect: the name with no quotes when it is a plain one, else the String#inspect of the name */
       buf_char(b, ':');
-      buf_str(b, sym_of(v));
+      if (symname_plain(sym_of(v))) buf_str(b, sym_of(v));
+      else inspect_bytes(b, sym_of(v), (long)strlen(sym_of(v)));
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;

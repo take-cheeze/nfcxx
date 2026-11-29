@@ -1394,11 +1394,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       }
       case mrb::OP_LOADSYM: {
-        // R[a] = Syms[b]: a symbol with a plain name (the others are quoted in inspect, which is not lowered)
+        // R[a] = Syms[b]: the symbol's name is a C string, so a name with a NUL byte is refused (the runtime prints the
+        // name as mruby's inspect does, quoted when it is not a plain name)
         const std::string &name = sym_at(irep, x[1], in.pc);
-        if (!plain_symbol(name)) {
-          throw Refused("refused: LOADSYM of the symbol :" + name + " (not a plain name) is not lowered yet (pc " +
-                        std::to_string(in.pc) + ")");
+        if (name.find('\0') != std::string::npos) {
+          throw Refused("refused: LOADSYM of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
