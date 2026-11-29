@@ -768,8 +768,9 @@ const mrb::Insn *wide_def(const std::vector<mrb::Insn> &insns, std::size_t i) {
 }
 
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
-// R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. Empty for any
-// other instruction, and for a call whose arguments are not those literal symbols (it is refused, as before).
+// R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. An argument
+// may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
+// and for a call whose arguments are not those symbols (it is refused, as before).
 std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND) return {};
@@ -782,9 +783,16 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
   for (unsigned k = n; k > 0; --k) {
     if (j > 0 && ext_prefix(insns[j - 1])) --j;
     if (j == 0) return {};
-    const mrb::Insn &ld = insns[--j];
-    if (ld.op != mrb::OP_LOADSYM || ld.args[0] != in.args[0] + k) return {};
-    names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+    const mrb::Insn *ld = &insns[--j];
+    if (ld->op == mrb::OP_MOVE && ld->args[0] == in.args[0] + k) {
+      if (j == 0) return {};
+      const unsigned local = ld->args[1];
+      ld = &insns[--j];
+      if (ld->op != mrb::OP_LOADSYM || ld->args[0] != local) return {};
+    } else if (ld->op != mrb::OP_LOADSYM || ld->args[0] != in.args[0] + k) {
+      return {};
+    }
+    names[k - 1] = sym_at(irep, ld->args[1], ld->pc);
     if (!plain_symbol(names[k - 1])) return {};
   }
   return names;
