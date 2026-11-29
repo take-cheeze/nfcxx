@@ -1332,6 +1332,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       store_tag(c, c.reg(static_cast<unsigned>(i)), kTagNil);
     }
   }
+  if (kind == Kind::Main) {
+    // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
+    c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
+  }
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     c.pc = in.pc;
@@ -1851,12 +1855,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         // The reflection methods of self (self.class, self.frozen?, self.is_a?(C) and the others) when the program defines
-        // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). The top level's self is
-        // the main object, which is not modelled, so it is refused as before.
+        // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). self is the main object at
+        // the top level (an Object), so the same calls answer there.
         int code = 0, which = 0;
         const bool self_zero = n == 0 && (name == "class" || name == "frozen?") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
-        const bool reflect_self = sh.defined.count(name) == 0 && kind != Kind::Main && in.op != mrb::OP_SSENDB && k == 0;
+        const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
           if (self_zero) {
             c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " + num(code) + ")))");
@@ -1901,10 +1905,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_GETIV:
       case mrb::OP_SETIV: {
-        // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0) in a method, a block or a class body
-        if (kind == Kind::Main) {
-          throw Refused("refused: an instance variable of the main program is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
+        // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         if (in.op == mrb::OP_GETIV) {
           c.line("(eval (call void &\"mrbbc_getiv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
@@ -2040,8 +2041,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(return)");
         break;
       case mrb::OP_RETSELF:
-        // self is R(0) in a method, a block or a class body; the top level's self is the main object, which is not modelled
-        if (kind == Kind::Main) throw Refused("refused: RETSELF of the main program is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        // self is R(0) in every irep: the main object at the top level, the class in a class body
         c.line("(copy " + vsize() + " %0 " + c.reg(0) + ")");
         c.line("(return)");
         break;

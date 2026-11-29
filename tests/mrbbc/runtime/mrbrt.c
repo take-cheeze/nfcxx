@@ -1021,6 +1021,23 @@ void mrbbc_setglobal(const char *name, const MV *val) {
   g->val = *val;
 }
 
+/* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
+ * takes it as R(0); the program's top-level defs are Object's methods, so a self call finds them. */
+static MV main_value;
+
+void mrbbc_main_object(MV *dst) {
+  if (tag_of(&main_value) != MRBBC_OBJ) {
+    MV cls;
+    mrbbc_object_class(&cls);
+    mrbbc_alloc(&main_value, &cls);
+  }
+  *dst = main_value;
+}
+
+static int is_main_object(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && tag_of(&main_value) == MRBBC_OBJ && obj_of(v) == obj_of(&main_value);
+}
+
 void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
@@ -1523,8 +1540,13 @@ static void inspect_value(Buf *b, const MV *v) {
     case MRBBC_REGEXP: regex_inspect(b, v); break;
     case MRBBC_MATCH: match_inspect(b, v); break;
     case MRBBC_OBJ: {
-      /* the program's inspect, as the p of an instance calls it; the default one prints an address, which is not lowered */
+      /* the main object prints as "main"; else the program's inspect, as the p of an instance calls it (the default one
+       * prints an address, which is not lowered) */
       MV r;
+      if (is_main_object(v)) {
+        buf_str(b, "main");
+        break;
+      }
       MV s;
       int pm;
       int id = user_method(v, "inspect", 0);
@@ -2902,9 +2924,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         case MRBBC_SYM: r = new_str_value(sym_of(recv), (long)strlen(sym_of(recv))); break;
         case MRBBC_CLS: r = new_str_value(cls_of(recv)->name, (long)strlen(cls_of(recv)->name)); break;
         case MRBBC_OBJ: {
-          /* the program's to_s; the default one prints an address, which is not lowered */
-          int id = user_method(recv, "to_s", 0);
+          /* the main object's to_s is "main"; else the program's to_s (the default one prints an address, not lowered) */
+          int id;
           MV out;
+          if (is_main_object(recv)) {
+            r = new_str_value("main", 4);
+            break;
+          }
+          id = user_method(recv, "to_s", 0);
           if (id < 0) mrbbc_raise("NotImplementedError", "to_s of an instance is not lowered yet");
           call_user(&out, id, recv, NULL);
           r = out;
@@ -3802,6 +3829,7 @@ static void mark_roots(void) {
   mark_obj(object_cls()->defs);
   mark_obj(object_cls()->ivars);
   mark_obj(gvar_head);
+  mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
   mark_value(&host_args);
