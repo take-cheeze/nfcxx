@@ -556,7 +556,8 @@ over one UTF-8 character, as mruby-onig does. The string methods follow mruby-on
 
 Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), `$~` and `$1` (a global the lowering keeps
 nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
-`split(" ")`. A Hash or a non-String replacement and a `match` with a String pattern raise NotImplementedError at run time.
+`split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
+NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
 
 ## Deviations from mruby
 

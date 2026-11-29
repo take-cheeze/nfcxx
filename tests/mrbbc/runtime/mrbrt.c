@@ -1966,6 +1966,13 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   } else if (tag_of(recv) == MRBBC_NIL && which == MRBBC_RX_MATCH_OP) {
     *dst = nil_value();
     return;
+  } else if (tag_of(recv) == MRBBC_STR && which != MRBBC_RX_EQQ) {
+    /* a String receiver with a String (or other) pattern: mruby compiles it as a Regexp, which is not lowered; =~ of nil is nil */
+    if (which == MRBBC_RX_MATCH_OP && tag_of(arg) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    mrbbc_raise("NotImplementedError", "=~, match and match? with a String pattern are not lowered yet");
   } else if (which == MRBBC_RX_EQQ) {
     /* Object#=== for the other receivers: a class tests its instances, and any other value is ==. */
     if (tag_of(recv) == MRBBC_CLS) {
