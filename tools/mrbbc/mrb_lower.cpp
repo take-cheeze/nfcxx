@@ -523,6 +523,23 @@ bool plain_symbol(const std::string &s) {
   return i == s.size();
 }
 
+// A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
+// globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
+bool plain_global(const std::string &s) {
+  static const char *const reserved[] = {"_", "DEBUG", "VERBOSE", "LOAD_PATH", "LOADED_FEATURES", "FILENAME",
+                                         "PROGRAM_NAME", "stdin", "stdout", "stderr"};
+  auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; };
+  auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+  if (s.size() < 2 || s[0] != '$' || !alpha(s[1])) return false;
+  for (std::size_t i = 2; i < s.size(); ++i) {
+    if (!alpha(s[i]) && !digit(s[i])) return false;
+  }
+  for (const char *r : reserved) {
+    if (s.substr(1) == r) return false;
+  }
+  return true;
+}
+
 // The name of an operator method that a def may give (`def +(o)`): it prints as :+ with no quotes, as mruby's inspect does.
 bool operator_symbol(const std::string &s) {
   static const char *const names[] = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "!", "<<"};
@@ -1165,26 +1182,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch) c.line("))");
 }
 
-// The operator method an opcode calls on its fast path, for the operators whose redefinition is refused (nullptr otherwise).
-const char *operator_method(int op) {
-  switch (op) {
-    case mrb::OP_ADD:
-    case mrb::OP_ADDI:
-    case mrb::OP_ADDILV: return "+";
-    case mrb::OP_SUB:
-    case mrb::OP_SUBI:
-    case mrb::OP_SUBILV: return "-";
-    case mrb::OP_MUL: return "*";
-    case mrb::OP_DIV: return "/";
-    case mrb::OP_EQ: return "==";
-    case mrb::OP_LT: return "<";
-    case mrb::OP_LE: return "<=";
-    case mrb::OP_GT: return ">";
-    case mrb::OP_GE: return ">=";
-    default: return nullptr;
-  }
-}
-
 // A copy of one value, `(copy N DST SRC)` on a line of its own, becomes loads and stores of its words: the emitter makes a
 // memmove call of a copy, and a value is one word (two for the 16-byte layout).
 std::string expand_copies(Ctx &c, const std::string &body) {
@@ -1335,21 +1332,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       store_tag(c, c.reg(static_cast<unsigned>(i)), kTagNil);
     }
   }
+  if (kind == Kind::Main) {
+    // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
+    c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
+  }
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     c.pc = in.pc;
     c.line("");
     c.body << "  (label " << lbl(in.pc) << ")\n";
     try {
-    // an operator the program defines at the top level is an Object method that every value inherits (and mruby calls
-    // for a nil or a Symbol operand too): the runtime's operators do not reach it, so it is refused. A class's operator
-    // is found by the runtime from the receiver's class (mrbbc_binop, see "Operators" in the notes).
-    if (const char *op_name = operator_method(in.op)) {
-      if (sh.top.count(op_name) != 0) {
-        throw Refused("refused: " + std::string(in.name) + " of the operator '" + op_name +
-                      "', which the program defines at the top level, is not lowered yet (pc " + std::to_string(in.pc) + ")");
-      }
-    }
+    // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
+    // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
     if (ext_prefix(in)) continue;
     const std::vector<std::uint32_t> &x = in.args;
@@ -1421,11 +1415,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       }
       case mrb::OP_LOADSYM: {
-        // R[a] = Syms[b]: a symbol with a plain name (the others are quoted in inspect, which is not lowered)
+        // R[a] = Syms[b]: the symbol's name is a C string, so a name with a NUL byte is refused (the runtime prints the
+        // name as mruby's inspect does, quoted when it is not a plain name)
         const std::string &name = sym_at(irep, x[1], in.pc);
-        if (!plain_symbol(name)) {
-          throw Refused("refused: LOADSYM of the symbol :" + name + " (not a plain name) is not lowered yet (pc " +
-                        std::to_string(in.pc) + ")");
+        if (name.find('\0') != std::string::npos) {
+          throw Refused("refused: LOADSYM of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
@@ -1861,12 +1855,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         // The reflection methods of self (self.class, self.frozen?, self.is_a?(C) and the others) when the program defines
-        // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). The top level's self is
-        // the main object, which is not modelled, so it is refused as before.
+        // none of the name: the builtin of self, as an explicit receiver's call (see lower_send). self is the main object at
+        // the top level (an Object), so the same calls answer there.
         int code = 0, which = 0;
         const bool self_zero = n == 0 && (name == "class" || name == "frozen?") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
-        const bool reflect_self = sh.defined.count(name) == 0 && kind != Kind::Main && in.op != mrb::OP_SSENDB && k == 0;
+        const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
           if (self_zero) {
             c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " + num(code) + ")))");
@@ -1911,10 +1905,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_GETIV:
       case mrb::OP_SETIV: {
-        // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0) in a method, a block or a class body
-        if (kind == Kind::Main) {
-          throw Refused("refused: an instance variable of the main program is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
+        // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         if (in.op == mrb::OP_GETIV) {
           c.line("(eval (call void &\"mrbbc_getiv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
@@ -1924,10 +1915,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       }
       case mrb::OP_GETGV: {
+        // R[a] = $Syms[b]: the program's globals (mrbbc_setglobal), or the host's standard streams and $0
         const std::string name = sym_at(irep, x[1], in.pc);
-        if (name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" && name != "$PROGRAM_NAME")
+        if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
+            name != "$PROGRAM_NAME")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"mrbbc_getglobal\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
+        break;
+      }
+      case mrb::OP_SETGV: {
+        // $Syms[b] = R[a]: a program's global (the host's streams and $0 are refused, see plain_global)
+        const std::string name = sym_at(irep, x[1], in.pc);
+        if (!plain_global(name)) throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        c.line("(eval (call void &\"mrbbc_setglobal\" @\"" + symbol_data(sh, name) + "\" " + c.reg(x[0]) + "))");
         break;
       }
       case mrb::OP_OCLASS:
@@ -2041,8 +2041,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(return)");
         break;
       case mrb::OP_RETSELF:
-        // self is R(0) in a method, a block or a class body; the top level's self is the main object, which is not modelled
-        if (kind == Kind::Main) throw Refused("refused: RETSELF of the main program is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        // self is R(0) in every irep: the main object at the top level, the class in a class body
         c.line("(copy " + vsize() + " %0 " + c.reg(0) + ")");
         c.line("(return)");
         break;
