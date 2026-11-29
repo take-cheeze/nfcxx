@@ -349,6 +349,17 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   checked); otherwise the builtin of the name runs (`new`, the SEND0 methods and the binary methods), and a name none of
   those has is NoMethodError (`undefined method 'NAME' for CLASS`). A name only a top-level def defines is refused (it is
   private in mruby, and that error is not reproduced).
+- `send`, `__send__` and `public_send` (`lower_send_family`) take the name as their first argument. A literal name (a LOADSYM
+  or a STRING that reaches the call on every path) makes the call the method's own call, with the arguments moved down over
+  the name. A name known at run time is tested in turn against each program name and each builtin of that arity, and a
+  call with no match is `mrbbc_send_fail_dyn`: NoMethodError; under public_send a top-level def is private; a builtin name
+  the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
+  name with a block, a splat or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+- `instance_variable_get`, `instance_variable_set` and `instance_variable_defined?` (`mrbbc_ivar_dyn`) and `const_get`
+  (`mrbbc_const_get`, a path such as `A::B`) take a name value on any receiver. `respond_to?` of a name the program does not
+  define is false; of a builtin name it is refused (NotImplementedError at run time).
+- The pinned mruby build has no `send`, `public_send` or `instance_variable_*` (no mruby-metaprog), so their value tests carry
+  a `.want` file (see tests/mrbbc/lower/run.sh) instead of a run of that build.
 - `new` (`SEND0` or `SEND` of a class): `mrbbc_alloc` makes the instance (an object of the class, its ivars empty), its
   `initialize` runs with the arguments (`mrbbc_find_init`: when the class has none, no argument is allowed and the
   message is mruby's ArgumentError), and the instance is the value.

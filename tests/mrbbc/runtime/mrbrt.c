@@ -3106,6 +3106,225 @@ static MV to_s_string(const MV *v) {
   return r;
 }
 
+/* Method names known only at run time (send, public_send, __send__, instance_variable_get and the others, const_get, and
+ * respond_to? with a name value). The lowering passes the name's value (a Symbol or a String) or the name of a dispatch
+ * it has picked. A name that is no method of the receiver is a NoMethodError, except a builtin name
+ * (mrbbc_builtin_names.inc, the method names of mruby's builtin classes): the lowering runs the builtins it implements,
+ * and any other is refused at run time with NotImplementedError, since mruby would call that builtin. */
+#include "mrbbc_builtin_names.inc"
+
+static int cmp_builtin_name(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int builtin_name(const char *name) {
+  const char *key = name;
+  return bsearch(&key, mrbbc_builtin_names, sizeof mrbbc_builtin_names / sizeof mrbbc_builtin_names[0],
+                 sizeof mrbbc_builtin_names[0], cmp_builtin_name) != NULL;
+}
+
+static void not_a_name(const MV *v) __attribute__((noreturn));
+
+static void not_a_name(const MV *v) {
+  /* mruby's TypeError for a method name that is neither a Symbol nor a String */
+  Buf b = BUF_INIT;
+  char msg[256];
+  inspect_value(&b, v);
+  snprintf(msg, sizeof msg, "%.*s is not a symbol nor a string", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
+  buf_release(&b);
+  mrbbc_raise("TypeError", msg);
+}
+
+/* The C name of a Symbol or a String value: a Symbol's own name, or a String's bytes copied into buf. */
+static const char *name_cstr(const MV *v, char *buf, size_t size) {
+  if (tag_of(v) == MRBBC_SYM) return sym_of(v);
+  if (tag_of(v) != MRBBC_STR) not_a_name(v);
+  if (str_of(v)->len >= (long)size) mrbbc_raise("NameError", "a name this long is not lowered yet");
+  if (str_of(v)->len > 0) memcpy(buf, str_of(v)->p, (size_t)str_of(v)->len);
+  buf[str_of(v)->len] = '\0';
+  return buf;
+}
+
+/* A copy of a name that outlives the caller's buffer: ivars and constants keep the name by pointer. The symbol table
+ * keeps the first copy of each name, so a copy it already has is freed. */
+static const char *persist_name(const char *s) {
+  size_t n = strlen(s);
+  char *copy = malloc(n + 1);
+  long i;
+  if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memcpy(copy, s, n + 1);
+  i = intern(copy);
+  if (sym_names[i] != copy) free(copy);
+  return sym_names[i];
+}
+
+/* The dispatch of the lowering tests the name value against each name it lowers: true when it is the name s. */
+int mrbbc_name_is(const MV *name, const char *s) {
+  if (tag_of(name) == MRBBC_SYM) return strcmp(sym_of(name), s) == 0;
+  if (tag_of(name) != MRBBC_STR) not_a_name(name);
+  return str_of(name)->len == (long)strlen(s) &&
+         (str_of(name)->len == 0 || memcmp(str_of(name)->p, s, (size_t)str_of(name)->len) == 0);
+}
+
+/* send with an explicit receiver: the method of the name on the receiver's class chain (a top-level def included, as send
+ * calls private methods), or -1 when there is none. A wrong count is an ArgumentError. Unlike mrbbc_find_send, a top-level
+ * method is found for any receiver, not only for an object or a class. */
+int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
+  MClass *start = object_cls();
+  MDef *d;
+  if (tag_of(recv) == MRBBC_CLS) {
+    MDef *s = find_sdef_chain(cls_of(recv), name);
+    if (s != NULL) return check_arity(s, argc, kw);
+  }
+  if (tag_of(recv) == MRBBC_OBJ) {
+    MDef *s = find_obj_sdef(recv, name);
+    if (s != NULL) return check_arity(s, argc, kw);
+    start = obj_of(recv)->cls;
+  }
+  d = find_chain(start, name, NULL);
+  if (d != NULL) return check_arity(d, argc, kw);
+  return -1;
+}
+
+/* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
+ * under public_send is private; a builtin name is refused; anything else is mruby's NoMethodError. */
+static void send_fail(const MV *recv, const char *key, int pub) __attribute__((noreturn));
+
+static void send_fail(const MV *recv, const char *key, int pub) {
+  if (pub && find_def(object_cls()->defs, key) != NULL) private_error(recv, key);
+  if (builtin_name(key)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "send of the builtin method '%s' is not lowered yet", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  no_method(key, recv);
+}
+
+void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub); }
+
+void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
+  char buf[256];
+  send_fail(recv, name_cstr(name, buf, sizeof buf), pub);
+}
+
+static int ivar_defined(const MV *self, const char *key) {
+  MIvar **head = ivars_of(self), *v;
+  if (head == NULL) return 0;
+  for (v = *head; v != NULL; v = v->next) {
+    if (strcmp(v->name, key) == 0) return 1;
+  }
+  return 0;
+}
+
+/* instance_variable_get (op MRBBC_IVAR_GET), instance_variable_set (SET, with val) and instance_variable_defined?
+ * (DEFINED) of a name value. A name that is not an instance variable name (@ and an identifier) is a NameError. */
+void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op) {
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  size_t i;
+  int ok = key[0] == '@' && key[1] != '\0' && key[1] != '@' && !(key[1] >= '0' && key[1] <= '9');
+  for (i = 1; ok && key[i] != '\0'; i++) {
+    unsigned char ch = (unsigned char)key[i];
+    ok = ch == '_' || ch >= 0x80 || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  }
+  if (!ok) {
+    char msg[300];
+    snprintf(msg, sizeof msg, "'%s' is not allowed as an instance variable name", key);
+    mrbbc_raise("NameError", msg);
+  }
+  if (op == MRBBC_IVAR_SET) {
+    key = persist_name(key);
+    mrbbc_setiv(self, key, val);
+    *dst = *val;
+  } else if (op == MRBBC_IVAR_GET) {
+    mrbbc_getiv(dst, self, key);
+  } else {
+    *dst = bool_value(ivar_defined(self, key));
+  }
+}
+
+/* A constant of the class c, or of its superclasses, or of Object (the top level, where a class is found by its name).
+ * Returns 0 when there is none. */
+static int const_lookup(MV *out, MClass *c, const char *seg) {
+  MClass *k;
+  for (k = c; k != NULL; k = k->super) {
+    MConst *e = const_find(k, seg);
+    if (e != NULL) {
+      *out = e->val;
+      return 1;
+    }
+    if (k != object_cls()) {
+      char full[512];
+      MClass *f;
+      snprintf(full, sizeof full, "%s::%s", k->name, seg);
+      f = find_full(full);
+      if (f != NULL) {
+        set_obj(out, MRBBC_CLS, f);
+        return 1;
+      }
+    }
+  }
+  if (c != object_cls()) return const_lookup(out, object_cls(), seg);
+  if (strcmp(seg, "Object") == 0) {
+    set_obj(out, MRBBC_CLS, object_cls());
+    return 1;
+  }
+  {
+    MClass *f = find_class(seg);
+    if (f != NULL) {
+      set_obj(out, MRBBC_CLS, f);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* mod.const_get(name) for a Symbol or a String name, which may be a path (A::B; a leading :: is a wrong name, as in
+ * mruby). Each segment is looked up in the class the one before it names. A missing constant is a NameError naming the
+ * path. */
+void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
+  char buf[256], path[256], seg[128];
+  const char *key;
+  char *p;
+  MV cur = *mod;
+  if (tag_of(mod) != MRBBC_CLS) mrbbc_no_method(mod, "const_get");
+  key = name_cstr(name, buf, sizeof buf);
+  snprintf(path, sizeof path, "%s", key);
+  p = path;
+  for (;;) {
+    char *sep = strstr(p, "::");
+    size_t n = sep != NULL ? (size_t)(sep - p) : strlen(p);
+    MV val;
+    if (n == 0 || n >= sizeof seg || p[0] < 'A' || p[0] > 'Z') {
+      char msg[300];
+      snprintf(msg, sizeof msg, "wrong constant name %s", key);
+      mrbbc_raise("NameError", msg);
+    }
+    memcpy(seg, p, n);
+    seg[n] = '\0';
+    if (!const_lookup(&val, cls_of(&cur), seg)) {
+      if (cls_of(&cur) == object_cls()) {
+        mrbbc_getconst(&val, seg);  /* raises NameError, or NotImplementedError for a core constant */
+      } else {
+        char msg[600];
+        snprintf(msg, sizeof msg, "uninitialized constant %s::%s", cls_of(&cur)->name, seg);
+        mrbbc_raise("NameError", msg);
+      }
+    }
+    if (sep == NULL) {
+      *dst = val;
+      return;
+    }
+    if (tag_of(&val) != MRBBC_CLS) {
+      char msg[300];
+      snprintf(msg, sizeof msg, "%s is not a class/module", seg);
+      mrbbc_raise("TypeError", msg);
+    }
+    cur = val;
+    p = sep + 2;
+  }
+}
+
 /* recv.is_a?(arg) (vm.c's obj_is_kind_of): the class of recv or one of its superclasses is arg. A module is never an
  * ancestor here, since include is not lowered. recv.respond_to?(arg) (mrb_respond_to): the program defines the name on
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
@@ -3156,7 +3375,10 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     if (find_chain(from, key, &where) != NULL) ans = 1;
     else if (find_chain(from, "respond_to_missing?", &where) != NULL)
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
-    else mrbbc_raise("NotImplementedError", "respond_to? of a name the program does not define is not lowered yet");
+    /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
+    else if (builtin_name(key))
+      mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
+    /* any other name the program does not define: false */
   }
   mrbbc_gc_leave(&frame);
   *dst = bool_value(ans);
