@@ -49,13 +49,14 @@ mruby_inc="$build_dir/closed/include"
 jobs="$(nproc)"
 cxx="${CXX:-c++}"
 
-for tool in "$cxx" cc ar nproc; do
+for tool in "$cxx" cc ar nm nproc; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: '$tool' not found on PATH" >&2; exit 1; }
 done
 # GFX_BACKEND: a libmruby.a built with RGSS_GFX_OWN draws through its own compositor and needs no LVGL; one built
 # without it (a world from before LVGL was removed) draws through LVGL, which is compiled here into liblvgl.a.
+# Defined, not just named: a library can call the own display's functions from a backend file without building them.
 gfx_own=0
-grep -a -q rgss_own_display_create "$mruby_lib" 2>/dev/null && gfx_own=1
+[ -e "$mruby_lib" ] && nm -C --defined-only "$mruby_lib" 2>/dev/null | grep ' T rgss_own_display_create(' > /dev/null && gfx_own=1
 need=("$mruby_lib" "$mruby_inc/mrbconf.h" "$root/3rd/uni-algo/src/data.cpp")
 [ "$gfx_own" = 1 ] || need+=("$root/3rd/lvgl/lvgl.h" "$root/include/lv_conf.h")
 for f in "${need[@]}"; do
