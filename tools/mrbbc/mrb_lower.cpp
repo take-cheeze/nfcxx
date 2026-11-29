@@ -55,7 +55,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
-    kMPostMatch = 15;
+    kMPostMatch = 15, kMAbs = 16;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -550,6 +550,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "captures") code = kMCaptures;
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
+  else if (name == "abs") code = kMAbs;
   else return false;
   return true;
 }

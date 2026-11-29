@@ -2800,6 +2800,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       buf_release(&b);
       break;
     }
+    case MRBBC_M_ABS:
+      /* Integer#abs and Float#abs; the least Integer has no int64 magnitude (mruby's is a bignum), so it is not lowered */
+      if (tag_of(recv) == MRBBC_INT) {
+        int64_t i = int_of(recv);
+        if (i == INT64_MIN) mrbbc_raise("NotImplementedError", "abs of the least Integer is not lowered yet");
+        r = int_value(i < 0 ? -i : i);
+      } else if (tag_of(recv) == MRBBC_FLT) {
+        r = flt_value(fabs(flt_of(recv)));
+      } else {
+        no_method("abs", recv);
+      }
+      break;
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();

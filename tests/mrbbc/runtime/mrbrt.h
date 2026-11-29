@@ -230,7 +230,7 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS };
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
