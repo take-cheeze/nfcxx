@@ -1885,6 +1885,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
+        // Kernel#puts of a self call the program does not define: the arguments are printed by the runtime (mrbbc_puts),
+        // and the call is nil
+        if (name == "puts" && sh.defined.count(name) == 0 && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_puts\" " + ca.argv + " " + ca.argc + "))");
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if (sh.defined.count(name) == 0) {
           refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
         }

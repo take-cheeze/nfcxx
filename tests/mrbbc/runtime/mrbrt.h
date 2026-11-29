@@ -305,6 +305,8 @@ void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
 
+/* Kernel#puts of argv[1..n] (argv[0] is self): see mrbbc_puts in mrbrt.c. */
+void mrbbc_puts(const MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
