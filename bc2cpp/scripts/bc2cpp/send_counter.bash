@@ -8,8 +8,8 @@
 # Usage: scripts/bc2cpp/send_counter.bash [BUILD_DIR]   (default ./build-closed-bc2cpp)
 #   BC2CPP_GAME_DIR  the RPG2000 project that plain-host step is run on (default: the world's data/Nepheshel206beta/...).
 #   BUILD_DIR must have had trace_host.bash run on it once (trace_host.o, the uni-algo library and, for a world that
-#   still draws through LVGL, liblvgl.a); this builds that part itself, for one frame, when it is missing. Output: BUILD_DIR/trace-host/trace_host_counted,
-#   linked -no-pie so a return address in the counts is a link address (nm, addr2line).
+#   still draws through LVGL, liblvgl.a); this builds that part itself, for one frame, when it is missing.
+#   Output: BUILD_DIR/trace-host/trace_host_counted, linked -no-pie so a return address in the counts is a link address (nm, addr2line).
 set -euo pipefail
 
 tree="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
