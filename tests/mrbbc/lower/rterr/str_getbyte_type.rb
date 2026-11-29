@@ -1,0 +1,1 @@
+"abc".getbyte("x")

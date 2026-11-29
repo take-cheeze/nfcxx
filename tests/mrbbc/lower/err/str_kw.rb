@@ -1,0 +1,1 @@
+"a".chomp(sep: "\n")

@@ -116,7 +116,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   end
   %w[array_collections append_alias collection_override sup_array_each_block
      symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
-     visibility_named visibility_reopen visibility_conditional visibility_inline].each do |fixture|
+     visibility_named visibility_reopen visibility_conditional visibility_inline string_affix].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
     reference = inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
     %w[8 4 16].each do |value|

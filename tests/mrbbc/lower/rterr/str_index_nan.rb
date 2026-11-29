@@ -1,0 +1,1 @@
+"abcdef".index("d", 0.0 / 0)
