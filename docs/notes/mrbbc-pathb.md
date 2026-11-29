@@ -283,11 +283,19 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
 | `include?` (one argument) | whether a string contains the argument (a String, else a TypeError) or an array has an element `==` to it |
 | `delete_prefix`, `delete_suffix` (one argument) | the string without the leading/trailing argument (a String, else a TypeError), or a copy of itself |
+| `delete_prefix!`, `delete_suffix!` (one argument) | the same in place and self, or nil with no match (`delete_prefix!` checks the match before the frozen state, `delete_suffix!` the frozen state first, as mruby orders them) |
 | `partition`, `rpartition` (one argument) | `[head, separator, tail]` around the first/last argument (a String, else a TypeError), or the whole string and two empty ones |
 | `casecmp` (one argument), `casecmp?` (one argument) | `-1`, `0` or `1` (ASCII case-insensitive), or `true`/`false`; a non-String is nil, as mruby answers it |
 | `equal?` (one argument) | identity (same value, same bits, same object) |
 | `getbyte` (one argument) | the byte at the index (negative wraps), or nil past the ends; the index converts as `mrb_as_int` does |
 | `start_with?`, `end_with?` (any number of arguments, none: false) | whether the string starts/ends with any prefix (each a String, else a TypeError in order) |
+| `chomp`, `chop` (zero or one argument for `chomp`) | the string without one trailing record separator (`chomp("")` strips all trailing newlines; `chop` removes one byte, `\r\n` counting as one), or a copy |
+| `chomp!`, `chop!` (zero or one argument for `chomp!`) | the same in place (a FrozenError, even with nothing to remove), or nil with no change |
+| `strip`, `lstrip`, `rstrip` (no argument) | the string without leading/trailing `isspace` bytes (trailing NUL bytes also strip, as mruby does), or a copy |
+| `downcase`, `upcase`, `capitalize`, `swapcase` (no argument) | the ASCII case mapping (first-letter wording for `capitalize`), or a copy |
+| `strip!`, `lstrip!`, `rstrip!`, `downcase!`, `upcase!`, `capitalize!`, `swapcase!` (no argument) | the same in place (a FrozenError, as the non-bang check runs first), or nil with no change |
+| `byteslice` (one or two arguments), `index`, `rindex` (one or two arguments) | the 1-byte or clamped substring (nil past the end; `byteslice(3)` of length 3 is nil, `byteslice(3, 1)` is `""`), or the start offset (nil past the end; a negative offset wraps, still negative finds nothing; `rindex` searches at or before the offset, clamped to the end) |
+| `setbyte` (two arguments) | writes the value (an Integer truncated to a byte) into the string at the index and gives the written byte (past the end is an IndexError) |
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,

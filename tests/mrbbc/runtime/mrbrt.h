@@ -249,11 +249,25 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN };
 /* The one-argument String (and Array) builtins of an explicit receiver (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
-                  MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE };
+                  MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
+                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG };
 /* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
  * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
 void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
+/* The chomp family (mrbbc_str_chomp; the codes of mrb_lower.cpp): chomp, chomp!, chop and chop! of recv, with the
+ * separator arg when n is 1. The no-argument strip/lstrip/rstrip and case mappings, and their bang forms, are
+ * mrbbc_str_mut; byteslice, index and rindex (one or two arguments) are mrbbc_str_idx. dst may alias recv. */
+enum mrbbc_str_chomp { MRBBC_S_CHOMP, MRBBC_S_CHOMP_BANG, MRBBC_S_CHOP, MRBBC_S_CHOP_BANG };
+enum mrbbc_str_mut { MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_STRIP_BANG, MRBBC_S_LSTRIP_BANG,
+                     MRBBC_S_RSTRIP_BANG, MRBBC_S_DOWNCASE, MRBBC_S_UPCASE, MRBBC_S_CAPITALIZE, MRBBC_S_SWAPCASE,
+                     MRBBC_S_DOWNCASE_BANG, MRBBC_S_UPCASE_BANG, MRBBC_S_CAPITALIZE_BANG, MRBBC_S_SWAPCASE_BANG };
+enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
+void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
+void mrbbc_str_mut(MV *dst, const MV *recv, int which);
+void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
+/* setbyte writes the byte value into recv at the index and gives the written byte. */
+void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String

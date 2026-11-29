@@ -10,6 +10,7 @@
 #endif
 
 #include <setjmp.h>
+#include <ctype.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -3393,6 +3394,8 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     no_method(which == MRBBC_S_INCLUDE ? "include?" :
               which == MRBBC_S_DEL_PREFIX ? "delete_prefix" :
               which == MRBBC_S_DEL_SUFFIX ? "delete_suffix" :
+              which == MRBBC_S_DEL_PREFIX_BANG ? "delete_prefix!" :
+              which == MRBBC_S_DEL_SUFFIX_BANG ? "delete_suffix!" :
               which == MRBBC_S_PARTITION ? "partition" :
               which == MRBBC_S_RPARTITION ? "rpartition" :
               which == MRBBC_S_CASECMP ? "casecmp" :
@@ -3402,8 +3405,8 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     const char *p = str_of(recv)->p;
     long len = str_of(recv)->len;
     if (which == MRBBC_S_INCLUDE || which == MRBBC_S_PARTITION || which == MRBBC_S_RPARTITION ||
-        which == MRBBC_S_DEL_PREFIX || which == MRBBC_S_DEL_SUFFIX ||
-        which == MRBBC_S_CASECMP || which == MRBBC_S_CASECMP_P) {
+        which == MRBBC_S_DEL_PREFIX || which == MRBBC_S_DEL_SUFFIX || which == MRBBC_S_DEL_PREFIX_BANG ||
+        which == MRBBC_S_DEL_SUFFIX_BANG || which == MRBBC_S_CASECMP || which == MRBBC_S_CASECMP_P) {
       const char *q;
       long n;
       if (which == MRBBC_S_CASECMP || which == MRBBC_S_CASECMP_P) {
@@ -3446,6 +3449,22 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
       }
       if (which == MRBBC_S_DEL_SUFFIX) {
         *dst = (n <= len && memcmp(p + len - n, q, (size_t)n) == 0) ? new_str_value(p, len - n) : new_str_value(p, len);
+        return;
+      }
+      /* delete_prefix! checks the match first (nil on a frozen string with no match), delete_suffix! the frozen state:
+       * asymmetric, as mruby orders them */
+      if (which == MRBBC_S_DEL_PREFIX_BANG || which == MRBBC_S_DEL_SUFFIX_BANG) {
+        int match = which == MRBBC_S_DEL_PREFIX_BANG ? (n <= len && memcmp(p, q, (size_t)n) == 0)
+                                                     : (n <= len && memcmp(p + len - n, q, (size_t)n) == 0);
+        if (which == MRBBC_S_DEL_SUFFIX_BANG) check_mutable(recv);
+        if (!match) {
+          *dst = nil_value();
+          return;
+        }
+        if (which == MRBBC_S_DEL_PREFIX_BANG) check_mutable(recv);
+        *dst = *recv;
+        if (which == MRBBC_S_DEL_PREFIX_BANG && n > 0) memmove(str_of(dst)->p, str_of(dst)->p + n, (size_t)(len - n));
+        mrbbc_str_resize(dst, len - n);
         return;
       }
       {
@@ -3522,6 +3541,278 @@ void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which) {
     }
   }
   *dst = bool_value(0);
+}
+
+/* chomp, chomp!, chop and chop! (lower_send's str_chomp): chomp removes one trailing record separator (the argument when
+ * n is 1, a String, else a TypeError; none with 0), chop removes the last byte (\r\n counting as one). The bang forms
+ * mutate the receiver (a FrozenError, even with nothing to remove) and give nil with no change; the others copy. */
+void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) {
+  const char *p;
+  long len;
+  int bang = which == MRBBC_S_CHOMP_BANG || which == MRBBC_S_CHOP_BANG;
+  if (tag_of(recv) != MRBBC_STR)
+    no_method(which == MRBBC_S_CHOMP ? "chomp" : which == MRBBC_S_CHOMP_BANG ? "chomp!" : which == MRBBC_S_CHOP ? "chop" : "chop!", recv);
+  if (bang) check_mutable(recv);
+  p = str_of(recv)->p;
+  len = str_of(recv)->len;
+  if (which == MRBBC_S_CHOP || which == MRBBC_S_CHOP_BANG) {
+    long cut = len == 0 ? 0 : len - 1;
+    if (len > 1 && p[len - 1] == '\n' && p[len - 2] == '\r') cut = len - 2;
+    if (bang) {
+      if (len == 0) {
+        *dst = nil_value();
+        return;
+      }
+      *dst = *recv;
+      mrbbc_str_resize(dst, cut);
+      return;
+    }
+    *dst = new_str_value(p, cut);
+    return;
+  }
+  if (n == 0) {
+    long cut = len;
+    if (cut > 0 && p[cut - 1] == '\n') {
+      cut--;
+      if (cut > 0 && p[cut - 1] == '\r') cut--;
+    } else if (cut > 0 && p[cut - 1] == '\r') {
+      cut--;
+    }
+    if (bang) {
+      if (cut == len) {
+        *dst = nil_value();
+        return;
+      }
+      *dst = *recv;
+      mrbbc_str_resize(dst, cut);
+      return;
+    }
+    *dst = new_str_value(p, cut);
+    return;
+  } else {
+    const char *q;
+    long nlen, cut = len;
+    if (tag_of(arg) != MRBBC_STR) {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to String", type_text(arg));
+      mrbbc_raise("TypeError", message);
+    }
+    q = str_of(arg)->p;
+    nlen = str_of(arg)->len;
+    if (nlen == 0) {
+      while (cut > 0 && p[cut - 1] == '\n') {
+        cut--;
+        if (cut > 0 && p[cut - 1] == '\r') cut--;
+      }
+    } else if (nlen == 1 && q[0] == '\n') {
+      if (cut > 0 && p[cut - 1] == '\n') {
+        cut--;
+        if (cut > 0 && p[cut - 1] == '\r') cut--;
+      }
+    } else if (nlen <= len && p[len - 1] == q[nlen - 1] && (nlen == 1 || memcmp(q, p + len - nlen, (size_t)nlen) == 0)) {
+      cut = len - nlen;
+    }
+    if (bang) {
+      if (cut == len) {
+        *dst = nil_value();
+        return;
+      }
+      *dst = *recv;
+      mrbbc_str_resize(dst, cut);
+      return;
+    }
+    *dst = new_str_value(p, cut);
+    return;
+  }
+}
+
+/* strip, lstrip, rstrip and the case mappings downcase, upcase, capitalize and swapcase, and their bang forms
+ * (lower_send's str_mut): the bang forms mutate the receiver (a FrozenError, even with no change) and give nil with no
+ * change; the others copy. Whitespace is C isspace; case folds ASCII only, as mruby does. */
+void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
+  const char *p;
+  long len, from = 0, to;
+  int bang = which == MRBBC_S_STRIP_BANG || which == MRBBC_S_LSTRIP_BANG || which == MRBBC_S_RSTRIP_BANG ||
+             which == MRBBC_S_DOWNCASE_BANG || which == MRBBC_S_UPCASE_BANG || which == MRBBC_S_CAPITALIZE_BANG ||
+             which == MRBBC_S_SWAPCASE_BANG;
+  if (tag_of(recv) != MRBBC_STR) {
+    no_method(which == MRBBC_S_STRIP ? "strip" :
+              which == MRBBC_S_LSTRIP ? "lstrip" :
+              which == MRBBC_S_RSTRIP ? "rstrip" :
+              which == MRBBC_S_STRIP_BANG ? "strip!" :
+              which == MRBBC_S_LSTRIP_BANG ? "lstrip!" :
+              which == MRBBC_S_RSTRIP_BANG ? "rstrip!" :
+              which == MRBBC_S_DOWNCASE ? "downcase" :
+              which == MRBBC_S_UPCASE ? "upcase" :
+              which == MRBBC_S_CAPITALIZE ? "capitalize" :
+              which == MRBBC_S_SWAPCASE ? "swapcase" :
+              which == MRBBC_S_DOWNCASE_BANG ? "downcase!" :
+              which == MRBBC_S_UPCASE_BANG ? "upcase!" :
+              which == MRBBC_S_CAPITALIZE_BANG ? "capitalize!" : "swapcase!", recv);
+  }
+  if (bang) check_mutable(recv);
+  p = str_of(recv)->p;
+  len = str_of(recv)->len;
+  to = len;
+  if (which <= MRBBC_S_RSTRIP_BANG) {
+    if (which == MRBBC_S_STRIP || which == MRBBC_S_STRIP_BANG || which == MRBBC_S_LSTRIP || which == MRBBC_S_LSTRIP_BANG) {
+      while (from < len && isspace((unsigned char)p[from])) from++;
+    }
+    if (which == MRBBC_S_STRIP || which == MRBBC_S_STRIP_BANG || which == MRBBC_S_RSTRIP || which == MRBBC_S_RSTRIP_BANG) {
+      /* the trailing set also strips NUL bytes, as mruby does */
+      while (to > from && (p[to - 1] == '\0' || isspace((unsigned char)p[to - 1]))) to--;
+    }
+    if (bang) {
+      if (from == 0 && to == len) {
+        *dst = nil_value();
+        return;
+      }
+      *dst = *recv;
+      if (from > 0) memmove(str_of(dst)->p, str_of(dst)->p + from, (size_t)(to - from));
+      mrbbc_str_resize(dst, to - from);
+      return;
+    }
+    *dst = new_str_value(p + from, to - from);
+    return;
+  }
+  {
+    /* the case mappings: a changed byte count, or -1 when nothing changes (a bang then gives nil) */
+    long k = 0, changed = 0;
+    MV out;
+    if (!bang) {
+      out = new_str_value(p, len);
+      p = str_of(recv)->p;
+    } else {
+      *dst = *recv;
+    }
+    char *q = bang ? str_of(dst)->p : str_of(&out)->p;
+    if (which == MRBBC_S_CAPITALIZE || which == MRBBC_S_CAPITALIZE_BANG) {
+      if (len > 0) {
+        unsigned char c = (unsigned char)p[0], up = c >= 'a' && c <= 'z' ? (unsigned char)(c - ('a' - 'A')) : c;
+        q[0] = (char)up;
+        changed += up != c;
+        for (k = 1; k < len; k++) {
+          c = (unsigned char)p[k];
+          unsigned char low = c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+          q[k] = (char)low;
+          changed += low != c;
+        }
+      }
+    } else {
+      for (; k < len; k++) {
+        unsigned char c = (unsigned char)p[k], mapped = c;
+        if (which == MRBBC_S_DOWNCASE || which == MRBBC_S_DOWNCASE_BANG) {
+          if (c >= 'A' && c <= 'Z') mapped = (unsigned char)(c + ('a' - 'A'));
+        } else if (which == MRBBC_S_UPCASE || which == MRBBC_S_UPCASE_BANG) {
+          if (c >= 'a' && c <= 'z') mapped = (unsigned char)(c - ('a' - 'A'));
+        } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+          mapped = (unsigned char)(c ^ 0x20);
+        }
+        q[k] = (char)mapped;
+        changed += mapped != c;
+      }
+    }
+    if (bang) {
+      if (!changed) {
+        *dst = nil_value();
+        return;
+      }
+      return;
+    }
+    *dst = out;
+    return;
+  }
+}
+
+/* byteslice, index and rindex (lower_send's str_idx): the first argument is the index or pattern, the second (when n is
+ * 2) the length or offset. A non-String pattern is a TypeError; an index converts as mrb_as_int does. */
+void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which) {
+  const char *p;
+  long len;
+  if (tag_of(recv) != MRBBC_STR) {
+    no_method(which == MRBBC_S_BYTESLICE ? "byteslice" : which == MRBBC_S_INDEX ? "index" : "rindex", recv);
+  }
+  p = str_of(recv)->p;
+  len = str_of(recv)->len;
+  if (which == MRBBC_S_BYTESLICE) {
+    long long i = str_to_index(first), l = n == 2 ? str_to_index(second) : 1;
+    if (i < 0) i += len;
+    if (n == 1) {
+      if (i < 0 || i >= len) *dst = nil_value();
+      else *dst = new_str_value(p + (long)i, 1);
+      return;
+    }
+    if (i < 0 || i > len || l < 0) {
+      *dst = nil_value();
+      return;
+    }
+    if (i + l > len) l = len - i;
+    *dst = new_str_value(p + (long)i, (long)l);
+    return;
+  }
+  {
+    /* index and rindex of the String pattern (a TypeError for any other): the first start at or after the offset, the
+     * last start at or before it (past the end clamps to the end, before the start finds nothing). */
+    const char *q;
+    long nlen, from;
+    if (tag_of(first) != MRBBC_STR) {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to String", type_text(first));
+      mrbbc_raise("TypeError", message);
+    }
+    q = str_of(first)->p;
+    nlen = str_of(first)->len;
+    from = n == 2 ? (long)str_to_index(second) : (which == MRBBC_S_INDEX ? 0 : len);
+    if (from < 0) from += len;
+    if (which == MRBBC_S_INDEX) {
+      long at;
+      if (from < 0) at = -1;
+      else at = str_search(p, len, q, nlen, from);
+      *dst = at < 0 ? nil_value() : int_value(at);
+      return;
+    }
+    {
+      long k, start;
+      if (from < 0) {
+        *dst = nil_value();
+        return;
+      }
+      if (from > len) from = len;
+      if (nlen == 0) {
+        *dst = int_value(from);
+        return;
+      }
+      /* the last start at or before the offset */
+      start = from - nlen + 1;
+      if (start > len - nlen) start = len - nlen;
+      for (k = start; k >= 0; k--) {
+        if (memcmp(p + k, q, (size_t)nlen) == 0) {
+          *dst = int_value(k);
+          return;
+        }
+      }
+      *dst = nil_value();
+      return;
+    }
+  }
+}
+
+/* setbyte (lower_send's str_setbyte): writes the value (an Integer, truncated to a byte) into recv at the index and
+ * gives the written byte. Past the ends is an IndexError. */
+void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
+  long long idx, byte;
+  if (tag_of(recv) != MRBBC_STR) no_method("setbyte", recv);
+  idx = str_to_index(at);
+  byte = str_to_index(value);
+  if (idx < 0) idx += str_of(recv)->len;
+  if (idx < 0 || idx >= str_of(recv)->len) {
+    char message[64];
+    snprintf(message, sizeof message, "index %lld out of string", idx);
+    mrbbc_raise("IndexError", message);
+  }
+  check_mutable(recv);
+  str_of(recv)->p[(long)idx] = (char)(byte & 0xFF);
+  *dst = int_value(byte & 0xFF);
 }
 
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.

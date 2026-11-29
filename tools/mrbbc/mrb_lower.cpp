@@ -57,10 +57,20 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMSource = 13, kMCaptures = 14, kMPreMatch = 15,
     kMPostMatch = 16, kMAbs = 17, kMFreeze = 18, kMNilP = 19, kMEmptyP = 20, kMToSym = 21, kMIntern = 22;
-// The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix, partition,
-// rpartition, casecmp, casecmp?, equal? and getbyte.
+// The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
+// bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
-                kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8;
+                kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
+                kStrDelSuffixBang = 10;
+// The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
+constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
+// The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
+// its bang form.
+constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, kStrLstripBang = 4, kStrRstripBang = 5,
+                kStrDowncase = 6, kStrUpcase = 7, kStrCapitalize = 8, kStrSwapcase = 9, kStrDowncaseBang = 10,
+                kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
+// byteslice, index and rindex (enum mrbbc_str_idx).
+constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -586,7 +596,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   return true;
 }
 
-// The one-argument String (and Array) builtins of a SEND (mrbbc_str_one, by its code); false for any other name.
+// The one-argument String (and Array) builtins of a SEND (mrbbc_str_one, by its code): include?, delete_prefix,
+// delete_suffix and their bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte. False for any other
+// name.
 bool str1_method(const std::string &name, int &which) {
   if (name == "include?") which = kStrInclude;
   else if (name == "delete_prefix") which = kStrDelPrefix;
@@ -597,6 +609,48 @@ bool str1_method(const std::string &name, int &which) {
   else if (name == "casecmp?") which = kStrCasecmpP;
   else if (name == "equal?") which = kStrEqual;
   else if (name == "getbyte") which = kStrGetbyte;
+  else if (name == "delete_prefix!") which = kStrDelPrefixBang;
+  else if (name == "delete_suffix!") which = kStrDelSuffixBang;
+  else return false;
+  return true;
+}
+
+// The chomp-family methods (mrbbc_str_chomp, by its code): chomp, chomp!, chop and chop!. False for any other name.
+bool str_chomp_method(const std::string &name, int &which) {
+  if (name == "chomp") which = kStrChomp;
+  else if (name == "chomp!") which = kStrChompBang;
+  else if (name == "chop") which = kStrChop;
+  else if (name == "chop!") which = kStrChopBang;
+  else return false;
+  return true;
+}
+
+// The mutating String builtins of no argument (mrbbc_str_mut, by its code): strip, lstrip, rstrip and the case mappings
+// downcase, upcase, capitalize and swapcase, each with its bang form. False for any other name.
+bool str_mut_method(const std::string &name, int &which) {
+  if (name == "strip") which = kStrStrip;
+  else if (name == "lstrip") which = kStrLstrip;
+  else if (name == "rstrip") which = kStrRstrip;
+  else if (name == "strip!") which = kStrStripBang;
+  else if (name == "lstrip!") which = kStrLstripBang;
+  else if (name == "rstrip!") which = kStrRstripBang;
+  else if (name == "downcase") which = kStrDowncase;
+  else if (name == "upcase") which = kStrUpcase;
+  else if (name == "capitalize") which = kStrCapitalize;
+  else if (name == "swapcase") which = kStrSwapcase;
+  else if (name == "downcase!") which = kStrDowncaseBang;
+  else if (name == "upcase!") which = kStrUpcaseBang;
+  else if (name == "capitalize!") which = kStrCapitalizeBang;
+  else if (name == "swapcase!") which = kStrSwapcaseBang;
+  else return false;
+  return true;
+}
+
+// byteslice, index and rindex (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
+bool str_idx_method(const std::string &name, int &which) {
+  if (name == "byteslice") which = kStrByteslice;
+  else if (name == "index") which = kStrIndex;
+  else if (name == "rindex") which = kStrRindex;
   else return false;
   return true;
 }
@@ -1197,9 +1251,12 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 // not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
-  if (n == 0 && zero_arg_method(name, code)) return true;
+  if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
   if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || str1_method(name, which) || name == "<<")) return true;
   if (name == "round" && n <= 1) return true;
+  if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
+  if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
+  if (name == "setbyte" && n == 2) return true;
   if (name == "start_with?" || name == "end_with?") return true;
   return name == "new" && n < 15;
 }
@@ -1237,6 +1294,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str1 = !has_blk && n == 1 && k == 0 && str1_method(name, which);
   // start_with? and end_with? take any number of prefix arguments (none: false), passed as an argument vector
   const bool str_any = !has_blk && k == 0 && (name == "start_with?" || name == "end_with?");
+  // chomp and chomp! take zero or one argument, chop and chop! none (mrbbc_str_chomp, by its code)
+  const bool str_chomp = !has_blk && k == 0 && str_chomp_method(name, which) &&
+                         (which == kStrChomp || which == kStrChompBang ? n <= 1 : n == 0);
+  // strip, lstrip, rstrip and their bang forms, and the case mappings downcase, upcase, capitalize, swapcase and their
+  // bang forms (mrbbc_str_mut, by its code)
+  const bool str_mut = !has_blk && n == 0 && k == 0 && str_mut_method(name, which);
+  // byteslice, index and rindex take one or two arguments (mrbbc_str_idx, by its code)
+  const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
+  // setbyte takes the index and the value (mrbbc_str_setbyte)
+  const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
   // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
@@ -1256,7 +1323,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any)
+      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any &&
+      !str_chomp && !str_mut && !str_idx && !str_setbyte)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1314,6 +1382,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "strargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     c.line("(eval (call void &\"mrbbc_str_any\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
            ") (const int " + num(name == "start_with?" ? 0 : 1) + ")))");
+  } else if (str_chomp) {
+    // chomp, chomp!, chop and chop! of R[a] (the argument, when given, is R[a+1]; R[a] stands in without one, as round's
+    // digits do). No program code runs in these.
+    c.line("(eval (call void &\"mrbbc_str_chomp\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(which) + ")))");
+  } else if (str_mut) {
+    // strip, lstrip, rstrip and the case mappings of R[a], and their bang forms, which mutate the receiver in place
+    c.line("(eval (call void &\"mrbbc_str_mut\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(which) + ")))");
+  } else if (str_idx) {
+    // byteslice, index and rindex of R[a] (one or two arguments; the second is R[a] itself when absent, as round's is)
+    c.line("(eval (call void &\"mrbbc_str_idx\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
+           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
+  } else if (str_setbyte) {
+    // setbyte writes R[a+2] into R[a] at R[a+1] and gives the written byte
+    c.line("(eval (call void &\"mrbbc_str_setbyte\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           c.reg(a + 2) + "))");
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
@@ -1390,7 +1474,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
-                        "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?"}) {
+                        "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
+                        "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
+                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -1418,6 +1504,11 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "instance_variable_set") return n == 2;
   int which = 0;
   if (str1_method(name, which)) return n == 1;
+  if (str_chomp_method(name, which)) return n <= 1;
+  if (name == "chop" || name == "chop!") return n == 0;
+  if (str_mut_method(name, which)) return n == 0;
+  if (str_idx_method(name, which)) return n == 1 || n == 2;
+  if (name == "setbyte") return n == 2;
   return (name == "start_with?" || name == "end_with?");
 }
 
