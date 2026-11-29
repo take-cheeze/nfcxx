@@ -1165,26 +1165,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch) c.line("))");
 }
 
-// The operator method an opcode calls on its fast path, for the operators whose redefinition is refused (nullptr otherwise).
-const char *operator_method(int op) {
-  switch (op) {
-    case mrb::OP_ADD:
-    case mrb::OP_ADDI:
-    case mrb::OP_ADDILV: return "+";
-    case mrb::OP_SUB:
-    case mrb::OP_SUBI:
-    case mrb::OP_SUBILV: return "-";
-    case mrb::OP_MUL: return "*";
-    case mrb::OP_DIV: return "/";
-    case mrb::OP_EQ: return "==";
-    case mrb::OP_LT: return "<";
-    case mrb::OP_LE: return "<=";
-    case mrb::OP_GT: return ">";
-    case mrb::OP_GE: return ">=";
-    default: return nullptr;
-  }
-}
-
 // A copy of one value, `(copy N DST SRC)` on a line of its own, becomes loads and stores of its words: the emitter makes a
 // memmove call of a copy, and a value is one word (two for the 16-byte layout).
 std::string expand_copies(Ctx &c, const std::string &body) {
@@ -1341,15 +1321,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.line("");
     c.body << "  (label " << lbl(in.pc) << ")\n";
     try {
-    // an operator the program defines at the top level is an Object method that every value inherits (and mruby calls
-    // for a nil or a Symbol operand too): the runtime's operators do not reach it, so it is refused. A class's operator
-    // is found by the runtime from the receiver's class (mrbbc_binop, see "Operators" in the notes).
-    if (const char *op_name = operator_method(in.op)) {
-      if (sh.top.count(op_name) != 0) {
-        throw Refused("refused: " + std::string(in.name) + " of the operator '" + op_name +
-                      "', which the program defines at the top level, is not lowered yet (pc " + std::to_string(in.pc) + ")");
-      }
-    }
+    // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
+    // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
     if (ext_prefix(in)) continue;
     const std::vector<std::uint32_t> &x = in.args;

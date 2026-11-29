@@ -2108,6 +2108,19 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
   no_method("**", a);
 }
 
+/* Whether the class of a builtin value defines the operator itself (Comparable's for a String and a Symbol, Enumerable's and
+ * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
+static int builtin_op(const MV *a, int op) {
+  switch (tag_of(a)) {
+    case MRBBC_INT:
+    case MRBBC_FLT: return 1;
+    case MRBBC_STR: return op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW;
+    case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ;
+    case MRBBC_SYM: return op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE);
+    default: return 0;
+  }
+}
+
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_POW) {
     pow_op(dst, a, b);
@@ -2116,6 +2129,15 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
     obj_op(op, dst, a, b);
     return;
+  }
+  if (!builtin_op(a, op)) {
+    /* a top-level def of the operator is an Object method, which nil, true, false and the other builtin values reach (mruby
+     * calls it for those operands, the operators of a program's class are found by obj_op) */
+    MDef *d = find_def(object_cls()->defs, op_method(op));
+    if (d != NULL) {
+      call_user(dst, check_arity(d, 1, 0), a, b);
+      return;
+    }
   }
   if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
     int eq = value_eq(a, b);
