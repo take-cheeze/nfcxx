@@ -148,6 +148,7 @@ typedef struct MClass {
 typedef struct MObj {
   MClass *cls;
   MIvar *ivars;
+  MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
 } MObj;
 
 static MClass *object_cls(void);
@@ -162,17 +163,28 @@ static int host_constant(MV *dst, const char *name);
  * looks from the superclass of that class. */
 static MClass **owners = NULL;
 static int owners_n = 0;
+/* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
+ * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
+ * the class of self, which is the object it was defined on) */
+enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
+static unsigned char *owner_kinds = NULL;
 
-static void set_owner(int id, MClass *c) {
+static void set_owner(int id, MClass *c, int kind) {
   int k;
   if (id >= owners_n) {
     MClass **p = realloc(owners, (size_t)(id + 1) * sizeof *p);
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    unsigned char *q = realloc(owner_kinds, (size_t)(id + 1) * sizeof *q);
+    if (p == NULL || q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     owners = p;
-    for (k = owners_n; k <= id; k++) owners[k] = NULL;
+    owner_kinds = q;
+    for (k = owners_n; k <= id; k++) {
+      owners[k] = NULL;
+      owner_kinds[k] = OWNER_INSTANCE;
+    }
     owners_n = id + 1;
   }
   owners[id] = c;
+  owner_kinds[id] = (unsigned char)kind;
 }
 
 void mrbbc_raise(const char *cls, const char *message) {
@@ -561,21 +573,35 @@ static MDef *find_chain(MClass *c, const char *name, MClass **where) {
 
 void mrbbc_def(const char *name, int id, long min, long max, int flags) {
   add_def(&object_cls()->defs, name, id, min, max, flags);
-  set_owner(id, object_cls());
+  set_owner(id, object_cls(), OWNER_INSTANCE);
 }
 
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags) {
   if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
   add_def(&cls_of(cls)->defs, name, id, min, max, flags);
-  set_owner(id, cls_of(cls));
+  set_owner(id, cls_of(cls), OWNER_INSTANCE);
 }
 
-/* def recv.name: the singleton method of a class. Only a class has a singleton list here: another receiver is a TypeError
- * (a singleton method of an object is not lowered yet). */
+/* def recv.name: the singleton method of a class (MClass.sdefs) or of an ordinary object (MObj.sdefs). Another receiver is a
+ * TypeError (a singleton method of a string, an array or a number is not lowered yet). */
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags) {
-  if (tag_of(recv) != MRBBC_CLS) mrbbc_raise("TypeError", "a singleton method is defined on a class (not lowered yet for other objects)");
-  add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
-  set_owner(id, cls_of(recv));
+  if (tag_of(recv) == MRBBC_CLS) {
+    add_def(&cls_of(recv)->sdefs, name, id, min, max, flags);
+    set_owner(id, cls_of(recv), OWNER_CLASS_SINGLETON);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_OBJ) {
+    add_def(&obj_of(recv)->sdefs, name, id, min, max, flags);
+    set_owner(id, NULL, OWNER_OBJECT_SINGLETON);
+    return;
+  }
+  mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
+}
+
+/* The singleton method of the name on an object (its own list only: an object's singleton class has no superclass chain). */
+static MDef *find_obj_sdef(const MV *recv, const char *name) {
+  if (tag_of(recv) != MRBBC_OBJ) return NULL;
+  return find_def(obj_of(recv)->sdefs, name);
 }
 
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
@@ -590,6 +616,10 @@ static MDef *find_sdef_chain(MClass *c, const char *name) {
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   if (tag_of(self) == MRBBC_CLS) {
     MDef *s = find_sdef_chain(cls_of(self), name);
+    if (s != NULL) return check_arity(s, argc, kw);
+  }
+  if (tag_of(self) == MRBBC_OBJ) {
+    MDef *s = find_obj_sdef(self, name);
     if (s != NULL) return check_arity(s, argc, kw);
   }
   MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : object_cls();
@@ -614,6 +644,8 @@ static void private_error(const MV *recv, const char *name) {
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   if (tag_of(recv) == MRBBC_OBJ) {
     MClass *where = NULL;
+    MDef *s = find_obj_sdef(recv, name);
+    if (s != NULL) return check_arity(s, argc, kw);
     MDef *d = find_chain(obj_of(recv)->cls, name, &where);
     if (d == NULL) return -1;
     if (where == object_cls()) private_error(recv, name);  /* a top-level def is a private method of Object */
@@ -629,7 +661,19 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw) {
   MClass *owner = method >= 0 && method < owners_n ? owners[method] : NULL;
-  MDef *d = owner != NULL ? find_chain(owner->super, name, NULL) : NULL;
+  int kind = method >= 0 && method < owners_n ? owner_kinds[method] : OWNER_INSTANCE;
+  MDef *d = NULL;
+  if (kind == OWNER_OBJECT_SINGLETON) {
+    /* a singleton method of an object: its superclass is the object's class, so the method of the class and its superclasses */
+    if (tag_of(self) == MRBBC_OBJ) d = find_chain(obj_of(self)->cls, name, NULL);
+  } else if (kind == OWNER_CLASS_SINGLETON) {
+    /* a class method: the singleton methods of the owner's superclasses, then the methods of Object (Class inherits from
+     * Module and Object, so a top-level def is found too) */
+    if (owner != NULL) d = find_sdef_chain(owner->super, name);
+    if (d == NULL) d = find_chain(object_cls(), name, NULL);
+  } else if (owner != NULL) {
+    d = find_chain(owner->super, name, NULL);
+  }
   if (d != NULL) return check_arity(d, argc, kw);
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
@@ -646,7 +690,7 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
         "respond_to?", "send", "method", "methods", "freeze", "frozen?", "dup", "clone", "object_id", "p", "puts", "print",
         "raise", "loop", "format", "sprintf", "lambda", "proc", "block_given?", "require"};
     char msg[256];
-    const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : "Object";
+    const char *cname = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls->name : tag_of(self) == MRBBC_CLS ? "Class" : "Object";
     size_t k;
     for (k = 0; k < sizeof builtins / sizeof builtins[0]; k++) {
       if (strcmp(builtins[k], name) == 0) {
@@ -849,6 +893,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = cls_of(cls);
   o->ivars = NULL;
+  o->sdefs = NULL;
   set_obj(dst, MRBBC_OBJ, o);
 }
 
@@ -1091,7 +1136,8 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
 static int user_method(const MV *recv, const char *name, long argc) {
   MDef *d;
   if (tag_of(recv) != MRBBC_OBJ) return -1;
-  d = find_chain(obj_of(recv)->cls, name, NULL);
+  d = find_obj_sdef(recv, name);
+  if (d == NULL) d = find_chain(obj_of(recv)->cls, name, NULL);
   return d == NULL ? -1 : check_arity(d, argc, 0);
 }
 
@@ -2340,6 +2386,7 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     MClass *cls = host_class("IO");
     MObj *stream = gc_alloc(GC_OBJ, sizeof *stream);
     stream->cls = cls;
+    stream->sdefs = NULL;
     set_obj(&host_streams[fd], MRBBC_OBJ, stream);
   }
   *dst = host_streams[fd];
@@ -2661,6 +2708,7 @@ static void traverse(const void *p) {
       const MObj *o = p;
       mark_obj(o->cls);
       mark_obj(o->ivars);
+      mark_obj(o->sdefs);
       break;
     }
     case GC_IVAR: {
@@ -2940,6 +2988,7 @@ void mrbbc_ivar_value(MV *dst, const MV *self, long i) {
 int mrbbc_responds(const MV *recv, const char *name) {
   MClass *where = NULL;
   if (tag_of(recv) != MRBBC_OBJ) return 0;
+  if (find_obj_sdef(recv, name) != NULL) return 1;
   return find_chain(obj_of(recv)->cls, name, &where) != NULL;
 }
 /* an array's element i, set in place (the sort! of the compatibility layer writes its result back) */
