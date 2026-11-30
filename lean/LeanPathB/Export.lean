@@ -1,17 +1,58 @@
 /-
-Lean LCNF exporter to Path-B IR text (see docs/notes/lean-pathb.md).
+Lean LCNF exporter to the Path-B dump S-expr (see docs/notes/lean-pathb.md and
+`tools/lean/lean_lower.hpp` for the dump contract).
 
-v0 scaffold: the dump format and the refusal contract only. The real walk of
-`Lean.Compiler.LCNF Decl/FunDecl/Code` (post-`Phase.mono`, pre-C) lands in `exportLcnf`;
-`dumpModule` writes the `(lcnf <toolchain> ...)` text that `tools/lean/lean_lower`
-reads. Mirror of `tools/cpython/cpy_marshal` + `cpy_lower` split: this file owns the
-Lean side, the C++ side owns the IR text.
+Usage (in any package that can see the target declarations):
+
+  import LeanPathB
+  open LeanPathB in
+  run_cmd exportLeanPathB #[`MyModule.myFun] "out.lcnf"
+
+`exportLeanPathB` runs `Lean.Compiler.LCNF.compile` on the names plus every
+auxiliary they reference (worklist), walks post-pass `Code`, and writes one
+`(lcnf TOOLCHAIN)` header plus one `(fun ...)` form per declaration. Anything
+outside the lowered subset throws `refused: <reason>`.
+
+Lowering map (verified against `ppDecl'` on 4.14.0):
+- `LitValue.natVal v` (small) as the value of a `let` is `(const SLOT v)`; a
+  bigger literal is refused (bignum consts).
+- `instOfNatNat [n]` is an alias (same slot, OfNat is identity at runtime).
+- `instHAdd [_, instAddNat, a, b]` and friends map to `add`/`sub`/`mul`/`div`/`mod`;
+  `Nat.decLt [a, b]` to `lt`; `instBEqOfDecidableEq`/`instDecidableEqBool` to `eq`.
+- `Nat.succ [x]` is `x + 1`, `Nat.pred [x]` is `x - 1` (saturating, like Nat),
+  `Nat.ble [a, b]` is `a - b == 0`; each synthesizes fresh slots.
+- `Bool.true`/`Bool.false` (no args) are `(const SLOT 1/0)`;
+  `Unit.unit`/`PUnit.unit` are `(const SLOT 0 unit)`;
+  `Nat.zero` is `(const SLOT 0)`.
+- Instance markers with no value args are skipped (consumed structurally, never
+  read; a read is refused).
+- A saturated application of a declaration in the unit is `(call DST F ARGS...)`
+  (type/erased args are skipped; partial application is refused as pap).
+- `cases` on `Nat` (`Nat.zero`/`Nat.succ p`) is `(switch D (case 0 ZERO) (default
+  (sub P D 1) SUCC...))`; on `Bool` (`Bool.false`/`Bool.true`) it is
+  `(switch D (case 0 F) (case 1 T))`.
+- `.jp f params body` in `k` is `(label L)` with param slots; `.jmp f args` copies
+  the value args into those slots and `(goto L)`.
+- `.return f` is `(return SLOT)`.
+- A local `.fun` (closure) is refused, as is `.proj`, `.unreach`, `strVal`, an
+  unknown constant, an extern/noncomputable reference, and a use of an
+  erased/skipped value.
+- A function is `(unboxed)` when every value is a small Nat literal, a Nat op,
+  a Nat/Bool case, or a call: the lowering emits the `leanf_K_ub` twin, and the
+  box is only a fallback, so usage-based inference is sound by construction.
 -/
+import Lean.Compiler.LCNF.Main
+import Lean.CoreM
+import Lean.Elab.Command
+
+namespace LeanPathB
+
+open Lean Compiler LCNF Elab Command
 
 /-- The toolchain this exporter was built with (must match `lean/lean-toolchain`). -/
 def leanPathBToolchain : String := "leanprover--lean4---v4.14.0"
 
-/-- A refused LCNF construct: the CLI reports it as `refused: <reason>` (exit 3). -/
+/-- A refused LCNF construct: reported as `refused: <reason>`. -/
 inductive LeanPathBRefusal where
   | externDecl : String → LeanPathBRefusal
   | ioOutsideAllowlist : String → LeanPathBRefusal
@@ -22,3 +63,415 @@ inductive LeanPathBRefusal where
 
 /-- The v0 dump header that `tools/lean/lean_lower` accepts. -/
 def leanPathBDumpHeader : String := s!"(lcnf {leanPathBToolchain}\n"
+
+namespace Export
+
+/-- Per-function lowering state. -/
+structure FunSt where
+  slots : Std.HashMap FVarId Nat := {}
+  erased : Std.HashSet FVarId := {}
+  /-- jp fvar to (label id, param slots in order). -/
+  jps : Std.HashMap FVarId (Nat × Array Nat) := {}
+  nextSlot : Nat := 0
+  nextLabel : Nat := 0
+  /-- False once anything outside the unboxed subset is seen. -/
+  allNat : Bool := true
+
+abbrev ExportM := StateRefT FunSt CoreM
+
+private def freshSlot : ExportM Nat := do
+  let s ← get
+  set { s with nextSlot := s.nextSlot + 1 }
+  return s.nextSlot
+
+private def freshLabel : ExportM Nat := do
+  let s ← get
+  set { s with nextLabel := s.nextLabel + 1 }
+  return s.nextLabel
+
+private def slotOf (f : FVarId) : ExportM Nat := do
+  let s ← get
+  match s.slots[f]? with
+  | some n => return n
+  | none =>
+    let n := s.nextSlot
+    set { s with slots := s.slots.insert f n, nextSlot := n + 1 }
+    return n
+
+private def markErased (f : FVarId) : ExportM Unit := do
+  modify fun s => { s with erased := s.erased.insert f }
+
+private def notNat : ExportM Unit :=
+  modify fun s => { s with allNat := false }
+
+private def useSlot (f : FVarId) (what : String) : ExportM Nat := do
+  let s ← get
+  if s.erased.contains f then
+    throwError "refused: use of an erased or skipped value ({f.name}, {what})"
+  match s.slots[f]? with
+  | some n => return n
+  | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
+
+/-- Value args only: drops `.erased` and `.type` (compile-time) arguments. -/
+private def valueArgs (args : Array Arg) : Array FVarId :=
+  args.filterMap fun
+    | .fvar f => some f
+    | _ => none
+
+/-- The extra names a `Code` references (saturated or not; filtered later). -/
+private partial def codeRefs : Code → Array Name
+  | .let decl k =>
+    (match decl.value with
+      | .const n _ _ => #[n]
+      | _ => #[]) ++ codeRefs k
+  | .fun d k | .jp d k => codeRefs d.value ++ codeRefs k
+  | .jmp .. => #[]
+  | .cases c => c.alts.flatMap fun
+    | .alt _ _ k => codeRefs k
+    | .default k => codeRefs k
+  | .return .. | .unreach .. => #[]
+
+/-- Names the Nat-op set covers (never unit references). -/
+private def natOpNames : Std.HashSet Name :=
+  Std.HashSet.empty
+    |>.insert ``instHAdd |>.insert ``instHMul |>.insert ``instHSub |>.insert ``instHDiv
+    |>.insert ``instHMod |>.insert ``Nat.decLt |>.insert ``instBEqOfDecidableEq
+    |>.insert ``instDecidableEqBool |>.insert ``instOfNatNat |>.insert ``Nat.succ
+    |>.insert ``Nat.pred |>.insert ``Nat.ble |>.insert ``Nat.zero |>.insert ``Bool.true
+    |>.insert ``Bool.false |>.insert ``Unit.unit |>.insert ``PUnit.unit
+    |>.insert ``instAddNat |>.insert ``instMulNat |>.insert ``instSubNat
+    |>.insert ``Nat.instDiv |>.insert ``Nat.instMod |>.insert ``instDecidableEqNat
+
+mutual
+
+/-- Emit one `let` value; returns the dump lines for it. `calls` resolves a
+saturated unit reference to `(call ...)`, else `none` (driver refuses). -/
+private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
+    (v : LetValue) : ExportM (Array String) := do
+  match v with
+  | .value (.natVal n) =>
+    if n > (1 : Nat) <<< 62 then
+      throwError "refused: integer constant wider than 62 bits not lowered yet (bignum const)"
+    let d ← slotOf fvar
+    return #[s!"(const {d} {n})"]
+  | .value (.strVal _) => throwError "refused: string literal not lowered yet"
+  | .erased =>
+    markErased fvar
+    return #[]
+  | .proj t _ _ => throwError "refused: struct projection ({t}) not lowered yet"
+  | .const n _ args => emitConst calls fvar n args
+  | .fvar f args =>
+    if (valueArgs args).isEmpty then
+      -- Alias (same slot; OfNat-style identity, or a bare forwarding).
+      let s ← useSlot f "alias"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    else
+      throwError "refused: partial application or closure call not lowered yet"
+
+/-- Emit a `.const` let value. -/
+private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
+    (n : Name) (args : Array Arg) : ExportM (Array String) := do
+  let fvarArgs := valueArgs args
+  let use2 (op : String) : ExportM (Array String) := do
+    -- valueArgs drops the leading `.erased`: [instance, a, b].
+    match fvarArgs with
+    | #[_, a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let d ← slotOf fvar
+      return #[s!"({op} {d} {sa} {sb})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  if n == ``instHAdd then use2 "add"
+  else if n == ``instHMul then use2 "mul"
+  else if n == ``instHSub then use2 "sub"
+  else if n == ``instHDiv then use2 "div"
+  else if n == ``instHMod then use2 "mod"
+  else if n == ``Nat.decLt then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let d ← slotOf fvar
+      return #[s!"(lt {d} {sa} {sb})"]
+    | _ => throwError "refused: malformed Nat.decLt application not lowered yet"
+  else if n == ``instBEqOfDecidableEq then
+    -- valueArgs drops the leading `.erased`: [instance, a, b].
+    match fvarArgs with
+    | #[_, a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let d ← slotOf fvar
+      return #[s!"(eq {d} {sa} {sb})"]
+    | _ => throwError "refused: malformed instBEqOfDecidableEq application not lowered yet"
+  else if n == ``instDecidableEqBool then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let d ← slotOf fvar
+      return #[s!"(eq {d} {sa} {sb})"]
+    | _ => throwError "refused: malformed instDecidableEqBool application not lowered yet"
+  else if n == ``instOfNatNat then
+    match fvarArgs with
+    | #[a] =>
+      let s ← useSlot a "OfNat argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed instOfNatNat application not lowered yet"
+  else if n == ``Nat.succ then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "operand"
+      let one ← freshSlot
+      let d ← slotOf fvar
+      return #[s!"(const {one} 1)", s!"(add {d} {sa} {one})"]
+    | _ => throwError "refused: malformed Nat.succ application not lowered yet"
+  else if n == ``Nat.pred then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "operand"
+      let one ← freshSlot
+      let d ← slotOf fvar
+      return #[s!"(const {one} 1)", s!"(sub {d} {sa} {one})"]
+    | _ => throwError "refused: malformed Nat.pred application not lowered yet"
+  else if n == ``Nat.ble then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let t ← freshSlot
+      let z ← freshSlot
+      let d ← slotOf fvar
+      -- a ≤ b iff a - b == 0 (Nat subtraction saturates).
+      return #[s!"(sub {t} {sa} {sb})", s!"(const {z} 0)", s!"(eq {d} {t} {z})"]
+    | _ => throwError "refused: malformed Nat.ble application not lowered yet"
+  else if n == ``Nat.zero then
+    let d ← slotOf fvar
+    return #[s!"(const {d} 0)"]
+  else if n == ``Bool.true then
+    notNat
+    let d ← slotOf fvar
+    return #[s!"(const {d} 1)"]
+  else if n == ``Bool.false then
+    notNat
+    let d ← slotOf fvar
+    return #[s!"(const {d} 0)"]
+  else if n == ``Unit.unit || n == ``PUnit.unit then
+    notNat
+    let d ← slotOf fvar
+    return #[s!"(const {d} 0 unit)"]
+  else if n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
+      n == ``Nat.instMod || n == ``instDecidableEqNat then
+    if fvarArgs.isEmpty then
+      markErased fvar
+      return #[]
+    else
+      throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
+  else
+    -- A call: resolved by the driver (unknown = extern = refused there).
+    match calls n with
+    | some (idx, arity) =>
+      let mut slots := #[]
+      for a in fvarArgs do
+        slots := slots.push (← useSlot a "call argument")
+      if slots.size != arity then
+        throwError s!"refused: partial application of {n} ({slots.size} of {arity} args) not lowered yet"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
+    | none => throwError s!"refused: reference to {n} is not a compiled unit function"
+
+/-- Emit a `Code` tree to dump lines. `calls` resolves unit references. -/
+private partial def emitCode (calls : Name → Option (Nat × Nat)) : Code → ExportM (Array String) :=
+  go
+where
+  go : Code → ExportM (Array String)
+  | .let decl k => do
+    let here ← emitLet calls decl.fvarId decl.value
+    return here ++ (← go k)
+  | .fun d _ =>
+    throwError s!"refused: local function ({d.binderName}) is a closure, not lowered yet"
+  | .jp d k => do
+    let lab ← freshLabel
+    let mut ps := #[]
+    for p in d.params do
+      ps := ps.push (← slotOf p.fvarId)
+    modify fun s => { s with jps := s.jps.insert d.fvarId (lab, ps) }
+    let mut out := #[s!"(label {lab})"]
+    out := out ++ (← go d.value)
+    out := out ++ (← go k)
+    return out
+  | .jmp f args => do
+    let t ← get
+    match t.jps[f]? with
+    | none => throwError "refused: jump to an unknown join point not lowered yet"
+    | some (lab, ps) =>
+      let vs := valueArgs args
+      if vs.size != ps.size then
+        throwError "refused: join-point arity mismatch not lowered yet"
+      -- Copies are positional slot assignments; express each as (add DST SRC 0)
+      -- with a shared zero slot (the dump has no copy op).
+      let mut lines := #[]
+      let mut needZero := false
+      for pv in ps.zip vs do
+        match pv with
+        | (p, v) =>
+          if p != (← useSlot v "join-point argument") then
+            needZero := true
+      let z ← freshSlot
+      if needZero then
+        lines := lines.push s!"(const {z} 0)"
+      for pv in ps.zip vs do
+        match pv with
+        | (p, v) =>
+          let s ← useSlot v "join-point argument"
+          if p != s then
+            lines := lines.push s!"(add {p} {s} {z})"
+      lines := lines.push s!"(goto {lab})"
+      return lines
+  | .cases c => emitCases calls c
+  | .return f => do
+    let s ← useSlot f "return"
+    return #[s!"(return {s})"]
+  | .unreach _ => throwError "refused: unreachable code not lowered yet"
+
+/-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. -/
+private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases) :
+    ExportM (Array String) := do
+  let d ← useSlot c.discr "scrutinee"
+  if c.typeName == ``Nat then
+    let mut zeroOps : Option (Array String) := none
+    let mut succArm : Option (Nat × Array String) := none
+    for alt in c.alts do
+      match alt with
+      | .alt n ps k =>
+        if n == ``Nat.zero then
+          if ps.size != 0 then throwError "refused: malformed Nat.zero arm not lowered yet"
+          zeroOps := some (← emitCode calls k)
+        else if n == ``Nat.succ then
+          match ps with
+          | #[p] =>
+            -- Bind the predecessor slot BEFORE emitting the arm body.
+            let ps ← slotOf p.fvarId
+            succArm := some (ps, (← emitCode calls k))
+          | _ => throwError "refused: malformed Nat.succ arm not lowered yet"
+        else
+          throwError s!"constructor {n} of Nat not lowered yet"
+      | .default _ => throwError "refused: default arm on Nat not lowered yet (want zero/succ)"
+    match zeroOps, succArm with
+    | some z, some (ps, s) =>
+      -- p = d - 1 (d ≥ 1 on this arm). Synthesize (const 1) + (sub p d 1).
+      let one ← freshSlot
+      let head := #[s!"(switch {d} (case 0"] ++ z ++ #[s!") (default", s!"(const {one} 1)", s!"(sub {ps} {d} {one})"] ++ s ++ #[s!"))"]
+      return head
+    | _, _ => throwError "refused: Nat cases without zero and succ not lowered yet"
+  else if c.typeName == ``Bool then
+    let mut fOps : Option (Array String) := none
+    let mut tOps : Option (Array String) := none
+    let mut dOps : Option (Array String) := none
+    for alt in c.alts do
+      match alt with
+      | .alt n ps k =>
+        if ps.size != 0 then throwError "refused: constructor arm with binders not lowered yet"
+        if n == ``Bool.false then fOps := some (← emitCode calls k)
+        else if n == ``Bool.true then tOps := some (← emitCode calls k)
+        else throwError s!"refused: constructor {n} of Bool not lowered yet"
+      | .default k => dOps := some (← emitCode calls k)
+    -- Missing arms fall through to the default, or are refused when absent.
+    -- A Bool switch with both arms is exhaustive: synthesize an unreachable
+    -- default so the C++ fall-off check passes (it is unreachable by construction).
+    let f := fOps.orElse (fun _ => dOps)
+    let t := tOps.orElse (fun _ => dOps)
+    match f, t, dOps with
+    | some f, some t, some d =>
+      notNat
+      return #[s!"(switch {d} (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default"] ++ d ++ #[s!"))"]
+    | some f, some t, none =>
+      notNat
+      return #[s!"(switch {d} (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default (unreachable)))"]
+    | _, _, _ => throwError "refused: non-exhaustive Bool cases without default not lowered yet"
+  else
+    notNat
+    throwError s!"refused: cases on {c.typeName} not lowered yet (want Nat or Bool)"
+
+end
+
+/-- Lower one compiled `Decl` to a `(fun ...)` form. `arity` maps unit names to
+their parameter counts; `idx` maps them to dump indices. -/
+private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM String := do
+  -- Params take slots 0..P-1 in order.
+  for p in d.params do
+    let _ ← slotOf p.fvarId
+  let calls (n : Name) : Option (Nat × Nat) :=
+    match idx[n]?, arity[n]? with
+    | some i, some a => some (i, a)
+    | _, _ => none
+  let ops ← emitCode calls d.value
+  let s ← get
+  let nslots := s.nextSlot
+  let ps := " ".intercalate ((List.range d.params.size).map toString)
+  let ub := if s.allNat then " (unboxed)" else ""
+  -- Full dotted name as linkage (unique; atoms may contain dots).
+  return s!"(fun {d.name} (params {ps}) (locals {nslots}){ub}\n{"\n".intercalate ops.toList})"
+
+/-- The compiled unit: dump index, arity, and LCNF decl per name. -/
+structure CompUnit where
+  order : Array Name := #[]
+  arity : Std.HashMap Name Nat := {}
+  decls : Std.HashMap Name Decl := {}
+
+end Export
+
+namespace Export
+
+/-- Compile `names` plus every auxiliary they reference, and write the dump to
+`out`. Throws `refused: <reason>` for anything outside the subset. -/
+def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit := do
+  let mut unit : CompUnit := {}
+  let mut todo := names.toList
+  let mut seen : Std.HashSet Name := {}
+  -- Worklist: compile each batch, collect unknown const references, repeat.
+  while !todo.isEmpty do
+    let batch := todo.toArray
+    todo := []
+    let fresh := batch.filter (!seen.contains ·)
+    for n in fresh do
+      seen := seen.insert n
+    if fresh.isEmpty then break
+    let decls ← LCNF.compile fresh
+    let got := decls.map (·.name)
+    for n in fresh do
+      if !got.contains n then
+        throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
+    for d in decls do
+      if !unit.decls.contains d.name then
+        unit := { unit with
+          order := unit.order.push d.name
+          arity := unit.arity.insert d.name d.params.size
+          decls := unit.decls.insert d.name d }
+    for d in decls do
+      for r in codeRefs d.value do
+        if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
+          todo := r :: todo
+  -- Emit in discovery order.
+  let mut idx : Std.HashMap Name Nat := {}
+  let mut i := 0
+  for m in unit.order do
+    idx := idx.insert m i
+    i := i + 1
+  let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
+  for m in unit.order do
+    match unit.decls[m]? with
+    | none => throwError s!"refused: internal error (missing {m})"
+    | some d =>
+      try
+        let r ← (emitFun unit.arity idx d).run {}
+        forms := forms.push r.1
+      catch e =>
+        throwError "in {m}: {e.toMessageData}"
+  IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
+
+end Export
+
+end LeanPathB
