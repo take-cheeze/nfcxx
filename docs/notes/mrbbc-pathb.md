@@ -297,6 +297,22 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Native SSA quoted-string scanner
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_quote_scan` compiles the unchanged `quoted_end`
+method extracted from `scripts/pathb-ssa-structurize.rb`. The 336 cases give 2,016 comparisons across all value
+layouts with normal/stress GC: empty/unterminated strings, escaped quotes/backslashes, escaped newline rejection,
+sigil prefixes, offsets, NUL/all-byte inputs and deterministic malformed byte strings. Inputs are binary, as the
+SSA file reader's byte-string contract requires. This is scanner-method coverage; the complete structurizer,
+Range indexing, SSA parsing and structuring passes remain outside this native world.
+
+mrbc emits `RETURN_BLK` for an explicit method return inside a loop. The pinned VM's
+[`OP_RETURN_BLK`](https://github.com/mruby/mruby/blob/831da26b9021de0369d17b71b5667e2941a1a32d/src/vm.c#L2761)
+uses normal return for strict method procs. Native method ireps now do the same, without setting the pending
+nonlocal-block-return flag. `method_loop_return.rb` checks while/until/nested loops, recursive methods, instance
+and singleton methods, nil/false/zero returns, and continued execution in callers/blocks. Block ireps retain their
+existing home-return behavior; class/main `RETURN_BLK` contexts remain refused.
+
 ### Installed sanitizer CLI
 
 `ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize` builds
