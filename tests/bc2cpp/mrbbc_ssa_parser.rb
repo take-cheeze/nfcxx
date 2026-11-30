@@ -15,7 +15,8 @@ until queue.empty?
   nodes[node.name] = node.location.slice if node.is_a?(Prism::DefNode)
   queue.concat(node.compact_child_nodes)
 end
-program = %i[space_char? quoted_end tokenize parse_tokens head show atoms all_digits? value_name?].map { |name| nodes.fetch(name) }.join("\n") + "\n"
+program = "class BadSSA < StandardError; end\n"
+program += %i[space_char? quoted_end tokenize parse_tokens head show atoms all_digits? value_name?].map { |name| nodes.fetch(name) }.join("\n") + "\n"
 program << <<~'RUBY_SOURCE'
   tree = parse_tokens(tokenize($stdin.read.b))
   $stdout.write("ok;#{show(tree)};")
@@ -66,29 +67,32 @@ Dir.mktmpdir('mrbbc-ssa-parser') do |dir|
   source = File.join(dir, 'parser.rb')
   File.write(source, program)
   reference = File.join(dir, 'reference.rb')
-  File.write(reference, "class BadSSA < StandardError; end\n" + program)
-  valid_cases = []
-  expected = cases.filter_map do |input|
+  File.write(reference, program)
+  expected = cases.map do |input|
     out, err, status = Open3.capture3(RbConfig.ruby, reference, stdin_data: input)
     if status.success? && err.empty?
-      valid_cases << input
-      out.b
+      [:ok, out.b]
     elsif !status.success? && err.include?("(BadSSA)")
-      nil
+      match = err.match(/(unbalanced '[()]')/)
+      raise "missing BadSSA message: #{err}" unless match
+      [:error, match[1]]
     else
       raise "parser reference failed: #{err}"
     end
   end
-  raise "valid parser corpus unexpectedly shrank" unless valid_cases.size == 138
+  raise "valid parser corpus unexpectedly shrank" unless expected.count { |kind, _| kind == :ok } == 138
   %w[8 4 16].each do |value|
     exe = ScriptWorldMrbbcBuild.build(sources: [source], output: File.join(dir, "parser-#{value}"), return_status: true, value: value)
     [nil, '1'].each do |threshold|
-      valid_cases.each_with_index do |input, index|
+      cases.each_with_index do |input, index|
         out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, stdin_data: input)
-        raise "parser #{index} layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == expected[index]
+        kind, result = expected[index]
+        valid = kind == :ok ? status.success? && err.empty? && out.b == result :
+          status.exitstatus == 1 && out.empty? && err.end_with?("#{result} (BadSSA)\n")
+        raise "parser #{index} layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless valid
         checks += 1
       end
     end
   end
 end
-puts "SSA parser: #{checks / 6} cases, #{checks} differential checks passed"
+puts "SSA parser: #{checks / 6} cases, #{checks} differential/error checks passed"

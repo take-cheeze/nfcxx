@@ -168,7 +168,8 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
 /* raise and fail of a self call (0-2 positional arguments): an uncaught exception of RuntimeError for a String first
- * argument, "exception object expected" for a class (no program class can be an exception), and a TypeError otherwise. */
+ * argument or the default protocol of an exposed exception class/subclass. Custom hooks/objects are refused;
+ * a non-exception class retains "exception object expected", and other first arguments give TypeError. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second);
 
 /* The parameters of a method (strict) or a block (not strict), as vm.c's ENTER binds them. R(1) is r1: the required (m1),
