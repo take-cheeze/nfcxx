@@ -1362,8 +1362,8 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
 // reflection_method, mod_query_method, str1_method, str_chomp_method, str_idx_method, acc_method in their ranges, <<,
-// round, join with a separator, format/sprintf with 1-14 arguments, and new): the candidates of a dynamic name that
-// are not program methods.
+// round, join with a separator, format/sprintf with 1-14 args, Integer/Array/Float with 1-2, and new): the
+// candidates of a dynamic name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
@@ -1382,6 +1382,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
   if ((name == "format" || name == "sprintf") && n >= 1 && n <= 14) return true;
+  if ((name == "Integer" || name == "Array" || name == "Float") && (n == 1 || n == 2)) return true;
   return name == "new" && n < 15;
 }
 
@@ -1462,6 +1463,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // format and sprintf take the format string and up to 13 arguments (mrbbc_format)
   const bool format = !has_blk && k == 0 && n >= 1 && n <= 14 && (name == "format" || name == "sprintf");
+  // Kernel conversions Integer/Array/Float (1-2 args) lower to mrbbc_convert (no block, keywords or splat)
+  const bool convert = !has_blk && k == 0 && n != 15 && (n == 1 || n == 2) &&
+                       (name == "Integer" || name == "Array" || name == "Float");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1471,7 +1475,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !format && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !format && !convert && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1620,6 +1624,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_format\" " + c.reg(a) + " " + ca.argv + " (const long " +
            num(self_call ? n - 1 : n) + ")))");
     emit_unwind_check(c);
+  } else if (convert) {
+    // Kernel#Integer/Array/Float of R[a+1] (and R[a+2] as the base for Integer): program classes are not coerced, so no
+    // program code runs and no method table is consulted (mrbbc_convert)
+    c.line("(eval (call void &\"mrbbc_convert\" " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(n == 2 ? a + 2 : a + 1) +
+           " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
+    emit_unwind_check(c);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1678,7 +1688,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
-                        "[]", "format", "sprintf"}) {
+                        "[]", "format", "sprintf", "Integer", "Array", "Float"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -2511,6 +2521,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             in.op != mrb::OP_SSENDB) {
           const CallArgs fca = emit_call_args(c, "fmtargv" + std::to_string(in.pc), c.reg(x[0] + 1), x[0] + 1, n - 1, k);
           c.line("(eval (call void &\"mrbbc_format\" " + c.reg(x[0]) + " " + fca.argv + " (const long " + num(n - 1) + ")))");
+          emit_unwind_check(c);
+          break;
+        }
+        // Kernel conversions of a self call the program does not define (Integer/Array/Float take the value and,
+        // for Integer, the base): the value is explicit, so self is never read and the runtime coerces directly
+        if (sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB &&
+            (name == "Integer" || name == "Array" || name == "Float")) {
+          if (n == 2 && name != "Integer") refuse_method(name, "with the wrong number of arguments is not lowered yet");
+          const CallArgs ca = emit_call_args(c, "convargv" + std::to_string(in.pc), c.reg(x[0] + 1), x[0] + 1, n - 1, k);
+          c.line("(eval (call void &\"mrbbc_convert\" " + c.reg(x[0]) + " " + ca.argv + " (const long " + num(n) + ") @\"" +
+                 symbol_data(sh, name) + "\"))");
           emit_unwind_check(c);
           break;
         }

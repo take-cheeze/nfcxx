@@ -276,6 +276,13 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
  * and coercions follow the pinned mruby's messages. No program code runs in these (a program to_s runs for %s/%p,
  * so the unwind check follows the call). */
 void mrbbc_format(MV *dst, const MV *argv, long argc);
+/* Kernel#Integer/Array/Float of value (and base for Integer, as a String name "Integer"/"Array"/"Float"): an Integer
+ * parses Strings with mruby's base-0 rules ('invalid string for number("...")', overflow included), truncates Floats
+ * and reads Integers (nil is "can't convert nil into Integer", other types "X cannot be converted to Integer"); an
+ * Array wraps non-arrays (nil is [], a Hash is its pairs) and copies arrays; a Float converts Integers and Floats and
+ * parses numeric Strings ('invalid string for float("...")', nil is "can't convert nil into Float"). Program classes
+ * are never coerced (their to_int/to_str/to_ary hooks are NotImplementedError); arities follow the pinned mruby. */
+void mrbbc_convert(MV *dst, const MV *argv, long argc, const char *name);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
 enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED };
