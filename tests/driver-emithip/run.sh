@@ -6,7 +6,6 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
-ruby_bin=${RUBY:-$(command -v ruby)}
 pass=0; fail=0
 
 # run_case NAME [CFLAG...]: the bash filter and the planner over these cflags
@@ -19,7 +18,7 @@ run_case() {
   local want=("${hip_opts[@]+"${hip_opts[@]}"}")
   # the planner, read back as the driver reads it (the status is the planner's)
   local got=()
-  while IFS= read -r -d '' x; do got+=("$x"); done < <("$ruby_bin" "$repo/scripts/nfcxx-emit-hip.rb" plan ${cflags[@]+"${cflags[@]}"})
+  while IFS= read -r -d '' x; do got+=("$x"); done < <("$repo/scripts/nfcxx-emit-hip" plan ${cflags[@]+"${cflags[@]}"})
   wait $! || rc=$?
   local same=1
   if [ "${#want[@]}" != "${#got[@]}" ]; then same=0; else
@@ -49,7 +48,7 @@ run_case "glob characters" "*" "-I*" "-I/tmp/*" "[D]"
 run_case "case-sensitive prefixes" -i/x -d -u -Ix -Dx -Ux
 
 # the planner's usage error
-"$ruby_bin" "$repo/scripts/nfcxx-emit-hip.rb" --bogus </dev/null >/dev/null 2>&1; rc=$?
+"$repo/scripts/nfcxx-emit-hip" --bogus </dev/null >/dev/null 2>&1; rc=$?
 if [ "$rc" = 2 ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL usage: status $rc, want 2"; fi
 
 # a planner that fails ends the read with its status (the driver's wait $! || exit $?)

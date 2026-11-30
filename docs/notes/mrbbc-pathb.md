@@ -131,6 +131,14 @@ not a complete configuration snapshot; arbitrary environment values and generate
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
 
+Method-level native coverage is available with `bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb`: 36 cases compare
+Git URL normalization, tracking-query filtering and normalized paths from hash-checked snapshots of the pinned
+Discourse source against the original files under CRuby. All cases run in three layouts with default/stress GC.
+The native route adds block-form `Array#reject`, including receiver mutation, break/return and program overrides;
+blockless enumeration and argument forms remain refused. The test supplies explicit query/Set/URI dependency
+facades and immutable constant aliases; it does not establish Rails or Discourse boot coverage. The precise
+adapter boundaries and provenance are documented in `tests/mrbbc/discourse/README.md`.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see
@@ -173,6 +181,73 @@ unsupported (the program's own globals are lowered). This is a host I/O foundati
 
 `bundle exec ruby tests/bc2cpp/mrbbc_uv.rb` compares the actual state-library scenario and stream operations against Ruby
 in byte mode, for all three layouts with GC stress; it also checks I/O errors and refusal without the optional adapter.
+
+### Compiled driver state-record CLI
+
+The state-record writer now has a standalone executable build. The Ruby loader (`scripts/nfcxx-state-records.rb`)
+and the compiled build share `scripts/nfcxx-state-records-main.rb`; its dependency, `nfcxx-state.rb`, is supplied
+explicitly at compile time. No dynamic require or source rewriting is needed.
+
+```sh
+scripts/setup-mrbbc.sh
+scripts/setup-qbe.sh
+bundle exec ruby scripts/setup-mrbbc-scripts.rb
+scripts/nfcxx-state-records inputs a.cpp b.cpp $'\x1e' > state.bin
+NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
+bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
+```
+
+This needs the same Onigmo submodule and libuv development package as the hosted runtime above. The setup command
+prints the installed executable, defaults to `build/mrbbc-scripts`, and accepts another output directory as its sole
+argument. `MRBBC_VALUE=8|4|16`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
+rename only after a successful build, preserving an existing executable if any stage fails.
+
+The launcher `scripts/nfcxx-state-records` prefers the installed executable when fresh and otherwise runs the Ruby
+loader. `NFCXX_STATE_RECORDS_BACKEND=ruby` forces Ruby; `mrbbc` requires a fresh compiled executable and fails with
+a rebuild instruction if it is absent or older than its sources. The `.rb` entry continues to run directly under Ruby.
+This migrates the state-record helper; the full driver and IR optimizer still run through their existing routes.
+
+For a reproducible C++ backend comparison, use a prebuilt full mruby fork runtime and its world:
+
+```sh
+BC2CPP_WORLD_ROOT=/path/to/rpg-maker-clone \
+BC2CPP_MRUBY_FULL=/path/to/mruby/build/host \
+MRBC=/path/to/mruby/build/host/bin/mrbc \
+  bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb --compare-cpp
+```
+
+The check compares stdout bytes, stderr and status with CRuby for empty/repeated groups, omitted final separators,
+empty values, newlines, non-UTF-8 bytes and a larger argument list. All three mrbbc layouts run under GC stress;
+the default layout also runs with the release runtime. The C++ comparison requires all five `NfcxxState` methods
+to translate successfully and registers them over the same class bytecode. Its CLI entry remains mruby bytecode,
+while mrbbc lowers both the class and CLI entry to native code. C++ therefore retains libmruby and dynamic builtin
+dispatch; it is not a VM-free executable comparison.
+
+The command reports generation/link time (with prerequisite runtimes/tools already built), executable size and
+mean process runtime across 20 invocations. These small CLI timings include process startup and should not be
+read as optimizer throughput measurements. The CRuby size column is its entry source size, not interpreter size.
+
+### Compiled HIP option filter
+
+The `-I`/`-D`/`-U` filter used by the HIP emission helper has a second native CLI target:
+
+```sh
+bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
+scripts/nfcxx-emit-hip plan -O2 '-I/include path' -DVALUE=1 -UOLD > hip-options.bin
+NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
+bundle exec ruby tests/bc2cpp/mrbbc_hip.rb
+```
+
+`nfcxx-emit-hip-core.rb` holds the shared byte-based filter; the original `NfcxxEmitHip.hip_options` API delegates
+to it and still returns binary strings under Ruby. The native entry supplies the same class and runs its CLI method.
+It writes each selected argument followed by NUL, preserves order, and reports usage errors on stderr with status 2.
+The native entry uses `uv_driver.c` with `MRBBC_RETURN_STATUS` to return the script's final Integer as its process
+status; the default driver behavior used by existing programs still ignores the final expression.
+
+`scripts/nfcxx-emit-hip` uses the installed executable when fresh, with the same freshness checks and Ruby fallback
+as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects the route. The test checks stdout,
+stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
+in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -722,11 +797,43 @@ compiles `mrbrt.c` passes its include directory and archive, so the runtime need
 
 Lowered: `=~`, `match`, `match?` and `===` of a Regexp (and `"text" =~ /re/`, `"text".match(/re/)`), the MatchData `[]` with
 an Integer index, `captures`, `pre_match`, `post_match`, `source`; and `sub`, `gsub` (a Regexp or a String pattern, a String
-replacement with `\0`..`\9` and `\\`), `scan` and `split` (no limit). Positions are byte offsets, and an empty match steps
+replacement with `\0`..`\9` and `\\`), `scan` and `split` (a pattern and optional numeric limit). Positive split limits
+count fields rather than captured groups; negative limits preserve trailing empty fields, and zero drops them.
+A limit of one returns the unsplit receiver (or an empty array for an empty receiver) without inspecting the pattern.
+Positions are byte offsets, and an empty match steps
 over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
 
-Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), `$~` and `$1` (a global the lowering keeps
-nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
+Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_with?` (any count of String arguments),
+`delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and
+`rstrip`, `bytesize`, `ord` (the first byte, `ArgumentError` for an empty string), `valid_encoding?` (the bytes walked as
+UTF-8, as the encoding gem's `str_valid_enc_p` gives), `bytes`, `index` and `rindex` (a String and an optional Integer
+offset, byte-based), `byteslice` (one or two Integers), `partition` (one String), `getbyte` (one Integer) and `casecmp`
+(one String, nil for any other). Also lowered: `Array#join` with a separator (`mrbbc_join`; nil, or a String, as
+`mrb_get_args "|S!"` gives, between every element past the first at every level, as `join_ary` does; a block is ignored,
+as mruby's does). An Array receiver is required (NoMethodError otherwise); a non-String separator is
+`X cannot be converted to String` (TypeError). A String receiver is required (NoMethodError otherwise); a non-String argument is
+`X cannot be converted to String` (TypeError) and a non-Integer index `X cannot be converted to Integer`, while a Float
+index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
+these paths, including a program-defined name (the explicit call still takes the builtin) and dynamic `send` names.
+
+Lowered Hash and Array accessors (`mrbbc_acc_fn`): `Hash#fetch` (a key and an optional default; a missing key without one
+is `Key not found: ...` (KeyError), as the hash-ext fetch gives) and `Hash#delete` (the value, nil when missing; a frozen
+hash cannot be modified, as `hash_modify` gives), each without a block; `Array#fetch` (an index and an optional default,
+`index %i outside of array bounds: %i...%i` (IndexError) without one, as `__fetch` gives) and `Array#delete` (the last `==`
+element, nil when none; no frozen check, as `mrb_ary_delete` gives), each without a block; and two-argument `Array#[]`
+(beg and len, as `mrb_ary_aget` gives). A block form of fetch and delete would run it, so the lowering refuses one; a
+block given to `[]` is ignored, as mruby's does. A Hash or Array receiver is required (NoMethodError otherwise); a
+non-Integer slice index is `X cannot be converted to Integer` (TypeError) and a Float one truncates (RangeError out of
+range). `acc_*.rb` and their `rterr`/`err` cases check these paths.
+
+Also lowered: `Array#include?` using the runtime's existing element equality (including a program object's `==` and
+its pending nonlocal returns), and zero-argument `Array#pop` (nil when empty, FrozenError on a frozen receiver even
+when empty). The counted pop form is still refused. The element being compared by `include?` is rooted independently
+so its equality method can mutate the receiver. The existing equality limitations still apply, including Hash equality.
+
+Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
+`strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
+nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
 

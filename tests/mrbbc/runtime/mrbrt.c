@@ -111,6 +111,8 @@ static MV to_s_string(const MV *v);
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
+/* An Integer argument (mrb_as_int), defined with the String builtins below. */
+static int64_t int_arg(const MV *v);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
 static void regex_init(const MV *obj, long argc, long kw);
@@ -1813,7 +1815,7 @@ static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
 static int value_eq(const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
-    MV r;
+    MV r = nil_value();
     int id;
     if (same_value(a, b)) return 1;
     id = user_method(a, "==", 1);
@@ -2175,6 +2177,139 @@ void mrbbc_hash_cat(MV *hash, const MV *src) {
 long mrbbc_kw_flag(const MV *h) {
   hash_check(h);
   return hash_of(h)->len > 0 ? 1 : 2;
+}
+
+/* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an
+ * Array (fetch, delete and the two-argument []); any other receiver is NoMethodError of the method's name. No program
+ * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
+ * arguments are the frame's registers already; the slices built below are protected while they grow. */
+void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
+  MV out = nil_value(), result = nil_value();
+  int mark;
+  static const char *const names[] = {"fetch", "delete", "[]"};
+  if (which == MRBBC_A_SLICE ? tag_of(recv) != MRBBC_ARY
+                             : (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_ARY)) {
+    no_method(names[which], recv);
+  }
+  switch (which) {
+    case MRBBC_A_FETCH: {
+      if (tag_of(recv) == MRBBC_HASH) {
+        const MHash *h = hash_of(recv);
+        long k = hash_index(h, &args[0]);
+        if (k >= 0) {
+          *dst = h->vals[k];
+          return;
+        }
+        /* a missing key: the default, or KeyError "Key not found: ...", as the hash-ext fetch gives */
+        if (argc == 2) {
+          *dst = args[1];
+          return;
+        }
+        {
+          Buf b = BUF_INIT;
+          inspect_value(&b, &args[0]);
+          {
+            char msg[160 + 256];
+            snprintf(msg, sizeof msg, "Key not found: %s", b.p ? b.p : "");
+            buf_release(&b);
+            mrbbc_raise("KeyError", msg);
+          }
+        }
+      } else {
+        /* __fetch of the array-ext: the index Integer-coerced (mrb_as_int), negative from the end, the default when
+         * out of bounds, else IndexError "index %i outside of array bounds: %i...%i" with the original index. */
+        const MAry *a = ary_of(recv);
+        long idx = (long)int_arg(&args[0]), at = idx;
+        if (at < 0) at += a->len;
+        if (at < 0 || at >= a->len) {
+          if (argc == 2) {
+            *dst = args[1];
+            return;
+          }
+          {
+            char msg[160];
+            snprintf(msg, sizeof msg, "index %ld outside of array bounds: %ld...%ld", idx, -a->len, a->len);
+            mrbbc_raise("IndexError", msg);
+          }
+        }
+        *dst = a->items[at];
+        return;
+      }
+      break;
+    }
+    case MRBBC_A_DELETE: {
+      if (tag_of(recv) == MRBBC_HASH) {
+        /* __delete: the value, nil when missing; a frozen hash cannot be modified even then (hash_modify). */
+        MHash *h;
+        long k;
+        check_mutable(recv);
+        h = hash_of(recv);
+        k = hash_index(h, &args[0]);
+        if (k < 0) {
+          *dst = nil_value();
+          return;
+        }
+        out = h->vals[k];
+        memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+        memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+        h->len--;
+        *dst = out;
+        return;
+      } else {
+        /* mrb_ary_delete without a block: the last == element, nil when none; == comparison, no frozen check. */
+        MAry *a = ary_of(recv);
+        long i, j = 0;
+        int found = 0;
+        mark = gc_protect(&out);
+        for (i = 0; i < a->len; i++) {
+          if (value_eq(&a->items[i], &args[0])) {
+            out = a->items[i];
+            found = 1;
+            continue;
+          }
+          if (i != j) a->items[j] = a->items[i];
+          j++;
+        }
+        if (found) a->len = j;
+        gc_unprotect(mark);
+        *dst = found ? out : nil_value();
+        return;
+      }
+      break;
+    }
+    default: {
+      /* mrb_ary_aget with beg and len: beg Integer-coerced (mrb_as_int, negative from the end), nil below the start
+       * or past the end, an empty array at the end, a negative len nil, the rest clamped. */
+      const MAry *a = ary_of(recv);
+      long beg = (long)int_arg(&args[0]), len = (long)int_arg(&args[1]), k;
+      if (beg < 0) {
+        beg += a->len;
+        if (beg < 0) {
+          *dst = nil_value();
+          return;
+        }
+      }
+      if (beg > a->len) {
+        *dst = nil_value();
+        return;
+      }
+      if (len < 0) {
+        *dst = nil_value();
+        return;
+      }
+      if (len > a->len - beg) len = a->len - beg;
+      mark = gc_protect(&result);
+      result = new_ary_value(len);
+      gc_protect(&result);
+      for (k = 0; k < len; k++) {
+        MV item = a->items[beg + k];
+        mrbbc_ary_push(&result, &item);
+      }
+      gc_unprotect(mark);
+      *dst = result;
+      return;
+    }
+  }
 }
 
 /* `&nil` in a parameter list (vm.c's ENTER): a block given to the method is an ArgumentError. */
@@ -2874,16 +3009,25 @@ static void push_sub(MV *ary, const char *p, long n) {
   mrbbc_ary_push(ary, &v);
 }
 
-/* split with a pattern (no limit): mruby-onig's string_split, which is MRI's: an empty match splits off one character, a
- * group that did not match is left out, and the trailing empty fields are dropped. */
-void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+/* Pattern split: captures do not count toward a positive field limit. A negative limit keeps trailing empty fields;
+ * zero (also the one-argument form) drops them. Empty matches split off one character. */
+static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit) {
   MV keep = nil_value(), result;
   const MV *rxv;
   OnigRegion *region;
   const char *s;
   long len, start = 0, beg = 0, last_null = 0;
+  int64_t fields = 1;
   int mark;
   if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  if (limit == 1) {
+    MV array = new_ary_value(0);
+    int root = gc_protect(&array);
+    if (str_of(recv)->len != 0) push_sub(&array, str_of(recv)->p, str_of(recv)->len);
+    gc_unprotect(root);
+    *dst = array;
+    return;
+  }
   if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ')
     mrbbc_raise("NotImplementedError", "split with a single space (awk-style) is not lowered yet");
   mark = gc_protect(&keep);
@@ -2898,11 +3042,12 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
   result = new_ary_value(0);
   gc_protect(&result);
   region = onig_region_new();
-  while (regex_search(rx_of(rxv), recv, start, region) >= 0) {
+  while ((limit <= 0 || fields < limit) && regex_search(rx_of(rxv), recv, start, region) >= 0) {
     long mb = region->beg[0], me = region->end[0], idx;
     if (start == mb && mb == me) {
       if (last_null == 1) {
         push_sub(&result, s + beg, utf8_step(s + beg, s + len));
+        fields++;
         beg = start;
       } else {
         start += start == len ? 1 : utf8_step(s + start, s + len);
@@ -2911,6 +3056,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
       }
     } else {
       push_sub(&result, s + beg, mb - beg);
+      fields++;
       beg = start = me;
     }
     last_null = 0;
@@ -2920,11 +3066,371 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
     }
   }
   onig_region_free(region, 1);
-  if (len > beg) push_sub(&result, s + beg, len - beg);
-  while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
-    ary_of(&result)->len--;
+  if (len > beg || limit != 0) push_sub(&result, s + beg, len - beg);
+  if (limit == 0) {
+    while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
+      ary_of(&result)->len--;
+  }
   gc_unprotect(mark);
   *dst = result;
+}
+
+void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+  str_split_impl(dst, recv, pat, 0);
+}
+
+/* A String argument (mrb_ensure_string_type): any other value is "X cannot be converted to String" (TypeError). */
+static const MStr *str_arg(const MV *v) {
+  if (tag_of(v) != MRBBC_STR) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  return str_of(v);
+}
+
+/* An Integer argument (mrb_as_int): an Integer itself, or a Float truncated (mrb_float_to_integer, then flo_to_i: NaN
+ * and infinite ones are "float %f out of range" (RangeError), huge finite ones "integer out of range", as mruby's
+ * formatting gives), else "X cannot be converted to Integer" (TypeError, nil included). */
+static int64_t int_arg(const MV *v) {
+  if (tag_of(v) == MRBBC_INT) return int_of(v);
+  if (tag_of(v) == MRBBC_FLT) {
+    double f = flt_of(v);
+    if (isnan(f)) mrbbc_raise("RangeError", "float NaN out of range");
+    if (isinf(f)) mrbbc_raise("RangeError", f > 0 ? "float Infinity out of range" : "float -Infinity out of range");
+    if (f < -9223372036854775808.0 || f >= 9223372036854775808.0) mrbbc_raise("RangeError", "integer out of range");
+    return f > 0 ? (int64_t)floor(f) : (int64_t)ceil(f);
+  }
+  {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s cannot be converted to Integer", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  return 0;
+}
+
+/* The first occurrence of needle (n bytes) in hay (h bytes) at or after from, or -1. */
+void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit) {
+  if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  str_split_impl(dst, recv, pat, int_arg(limit));
+}
+
+static long str_find(const char *hay, long h, const char *needle, long n, long from) {
+  long k;
+  if (n == 0) return from;
+  for (k = from; k + n <= h; k++) {
+    if (memcmp(hay + k, needle, (size_t)n) == 0) return k;
+  }
+  return -1;
+}
+
+/* The last occurrence of needle (n bytes) starting at or before through (a match starts there at the latest, as
+ * str_rindex clamps to slen - len first), or -1. */
+static long str_rfind(const char *hay, long h, const char *needle, long n, long through) {
+  long start = through, k;
+  if (h - start < n) start = h - n;
+  for (k = start; k >= 0; k--) {
+    if (memcmp(hay + k, needle, (size_t)n) == 0) return k;
+  }
+  return -1;
+}
+
+/* Whether c is whitespace for the strip family (space, tab, newline, carriage return, form feed, vertical tab and NUL,
+ * as CRuby's strip treats NUL on both ends). */
+static int str_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || c == '\0';
+}
+
+/* The UTF-8 length of the character at p (e past the end): mrb_utf8len of the pinned mruby, without its table. */
+static long str_utf8len(const char *p, const char *e) {
+  unsigned char c = (unsigned char)p[0];
+  long len = c < 0x80 ? 1 : c < 0xc2 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 1;
+  const char *q;
+  if (len == 1 || len > e - p) return 1;
+  for (q = p + 1; q < p + len; q++) {
+    if (((unsigned char)*q & 0xc0) != 0x80) return 1;
+  }
+  return len;
+}
+
+/* The String predicate, affix, trim, size, index and split builtins (mrbrt.h, enum mrbbc_string). The receiver is a
+ * String (NoMethodError otherwise); the argument counts are the call's (the lowering gates the arities, and rest
+ * arguments are the call's own). No program code runs in these. Roots: the receiver and the arguments are the frame's
+ * registers already; the results built below are protected while they grow. */
+void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
+  MV out = nil_value(), result = nil_value();
+  int mark;
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
+    MV item = nil_value();
+    long index = 0;
+    int found = 0;
+    mark = gc_protect(&item);
+    while (index < ary_of(recv)->len) {
+      /* Snapshot and root the element: its == can grow or clear the receiver. */
+      item = ary_of(recv)->items[index++];
+      found = value_eq(&item, &args[0]);
+      if (mrbbc_unwinding() || found) break;
+    }
+    gc_unprotect(mark);
+    if (!mrbbc_unwinding()) *dst = bool_value(found);
+    return;
+  }
+  if (tag_of(recv) != MRBBC_STR) {
+    static const char *const names[] = {
+      "include?", "start_with?", "end_with?", "delete_prefix", "delete_suffix", "chomp", "strip", "lstrip",
+      "rstrip", "bytesize", "ord", "valid_encoding?", "bytes", "index", "rindex", "byteslice", "partition",
+      "getbyte", "casecmp"};
+    no_method(names[which], recv);
+  }
+  switch (which) {
+    case MRBBC_S_INCLUDE: {
+      const MStr *s = str_of(recv), *sub = str_arg(&args[0]);
+      *dst = bool_value(str_find(s->p, s->len, sub->p, sub->len, 0) >= 0);
+      return;
+    }
+    case MRBBC_S_START_WITH:
+    case MRBBC_S_END_WITH: {
+      const MStr *s = str_of(recv);
+      long k;
+      for (k = 0; k < argc; k++) {
+        const MStr *sub = str_arg(&args[k]);
+        long off = which == MRBBC_S_START_WITH ? 0 : s->len - sub->len;
+        if (off >= 0 && (sub->len == 0 || memcmp(s->p + off, sub->p, (size_t)sub->len) == 0)) {
+          *dst = bool_value(1);
+          return;
+        }
+      }
+      *dst = bool_value(0);
+      return;
+    }
+    case MRBBC_S_DEL_PREFIX:
+    case MRBBC_S_DEL_SUFFIX: {
+      const MStr *s = str_of(recv), *fix = str_arg(&args[0]);
+      long off = which == MRBBC_S_DEL_PREFIX ? 0 : s->len - fix->len;
+      if (fix->len <= s->len && (fix->len == 0 || memcmp(s->p + off, fix->p, (size_t)fix->len) == 0)) {
+        *dst = which == MRBBC_S_DEL_PREFIX ? new_str_value(s->p + fix->len, s->len - fix->len)
+                                           : new_str_value(s->p, s->len - fix->len);
+      } else {
+        *dst = new_str_value(s->p, s->len);
+      }
+      return;
+    }
+    case MRBBC_S_CHOMP: {
+      /* mrb_str_chomp_bang with no separator (smart: \n, \r\n or \r), an empty one (every trailing \n, each taking its
+       * \r, as mruby's loop does), or a literal suffix (its last byte first, then the rest). A nil separator is a
+       * TypeError, as mrb_get_args "S" gives. */
+      const MStr *s = str_of(recv);
+      const char *sep = "\n";
+      long seplen = 1, len = s->len, cut = 0;
+      if (argc == 1) {
+        const MStr *r = str_arg(&args[0]);
+        sep = r->p;
+        seplen = r->len;
+      }
+      if (seplen == 1 && sep[0] == '\n') {
+        if (len > 0 && s->p[len - 1] == '\n') {
+          cut = 1;
+          if (len > 1 && s->p[len - 2] == '\r') cut = 2;
+        } else if (len > 0 && s->p[len - 1] == '\r') {
+          cut = 1;
+        }
+      } else if (seplen == 0) {
+        while (len > 0 && s->p[len - 1] == '\n') {
+          len--;
+          if (len > 0 && s->p[len - 1] == '\r') len--;
+        }
+        cut = s->len - len;
+        len = s->len;
+      } else if (seplen <= len && s->p[len - 1] == sep[seplen - 1] &&
+                 (seplen == 1 || memcmp(s->p + len - seplen, sep, (size_t)seplen) == 0)) {
+        cut = seplen;
+      }
+      *dst = new_str_value(s->p, len - cut);
+      return;
+    }
+    case MRBBC_S_STRIP:
+    case MRBBC_S_LSTRIP:
+    case MRBBC_S_RSTRIP: {
+      const MStr *s = str_of(recv);
+      long start = 0, end = s->len;
+      if (which != MRBBC_S_RSTRIP) {
+        while (start < end && str_space(s->p[start])) start++;
+      }
+      if (which != MRBBC_S_LSTRIP) {
+        while (end > start && str_space(s->p[end - 1])) end--;
+      }
+      *dst = new_str_value(s->p + start, end - start);
+      return;
+    }
+    case MRBBC_S_BYTESIZE:
+      *dst = int_value(str_of(recv)->len);
+      return;
+    case MRBBC_S_ORD:
+      if (str_of(recv)->len == 0) mrbbc_raise("ArgumentError", "empty string");
+      *dst = int_value((unsigned char)str_of(recv)->p[0]);
+      return;
+    case MRBBC_S_VALID_ENC: {
+      /* str_valid_enc_p of the encoding gem: an ASCII string is valid; else the bytes are walked as UTF-8. */
+      const MStr *s = str_of(recv);
+      const char *p = s->p, *e = p + s->len;
+      while (p < e) {
+        long n = str_utf8len(p, e);
+        if (n == 1 && (*p & 0x80)) {
+          *dst = bool_value(0);
+          return;
+        }
+        p += n;
+      }
+      *dst = bool_value(1);
+      return;
+    }
+    case MRBBC_S_BYTES: {
+      const MStr *s = str_of(recv);
+      long k;
+      mark = gc_protect(&result);
+      result = new_ary_value(s->len);
+      gc_protect(&result);
+      for (k = 0; k < s->len; k++) {
+        MV b = int_value((unsigned char)s->p[k]);
+        mrbbc_ary_push(&result, &b);
+      }
+      gc_unprotect(mark);
+      *dst = result;
+      return;
+    }
+    case MRBBC_S_INDEX:
+    case MRBBC_S_RINDEX: {
+      /* mrb_str_byteindex_m and mrb_str_byterindex_m (this build has no UTF-8 character handling, so the byte forms):
+       * a negative offset counts back from the end (below zero reads as no match); a missing needle in a clamped range
+       * is no match. An empty needle is the offset itself (index), or the offset clamped to the end (rindex). */
+      const MStr *s = str_of(recv), *sub = str_arg(&args[0]);
+      long pos = which == MRBBC_S_INDEX ? 0 : s->len, at;
+      if (argc == 2) {
+        pos = (long)int_arg(&args[1]);
+        if (pos < 0) {
+          pos += s->len;
+          if (pos < 0) {
+            *dst = nil_value();
+            return;
+          }
+        }
+      }
+      if (which == MRBBC_S_INDEX) {
+        if (sub->len == 0) {
+          *dst = pos > s->len ? nil_value() : int_value(pos);
+          return;
+        }
+        if (pos > s->len) {
+          *dst = nil_value();
+          return;
+        }
+        at = str_find(s->p, s->len, sub->p, sub->len, pos);
+      } else {
+        if (sub->len == 0) {
+          if (pos > s->len) pos = s->len;
+          *dst = int_value(pos);
+          return;
+        }
+        at = str_rfind(s->p, s->len, sub->p, sub->len, pos);
+      }
+      *dst = at < 0 ? nil_value() : int_value(at);
+      return;
+    }
+    case MRBBC_S_BYTESLICE: {
+      /* one Integer (a single byte, nil past the end) or two (beg and len, mrb_str_beg_len: a negative beg counts
+       * back, a len past the end is clamped, a negative one is nil). A Range is not lowered. */
+      const MStr *s = str_of(recv);
+      long beg, len;
+      if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "byteslice with a Range is not lowered yet");
+      beg = (long)int_arg(&args[0]);
+      if (argc == 1) {
+        if (beg < 0) beg += s->len;
+        *dst = beg < 0 || beg >= s->len ? nil_value() : new_str_value(s->p + beg, 1);
+        return;
+      }
+      len = (long)int_arg(&args[1]);
+      if (beg < 0) {
+        beg += s->len;
+        if (beg < 0) {
+          *dst = nil_value();
+          return;
+        }
+      }
+      if (len < 0) {
+        *dst = nil_value();
+        return;
+      }
+      if (beg > s->len) {
+        *dst = nil_value();
+        return;
+      }
+      if (len > s->len - beg) len = s->len - beg;
+      *dst = new_str_value(s->p + beg, len);
+      return;
+    }
+    case MRBBC_S_PARTITION: {
+      const MStr *s = str_of(recv), *sep = str_arg(&args[0]);
+      long at;
+      mark = gc_protect(&result);
+      result = new_ary_value(3);
+      gc_protect(&result);
+      gc_protect(&out);
+      if (sep->len == 0) {
+        out = new_str_value("", 0);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value("", 0);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value(s->p, s->len);
+        mrbbc_ary_push(&result, &out);
+      } else if ((at = str_find(s->p, s->len, sep->p, sep->len, 0)) >= 0) {
+        out = new_str_value(s->p, at);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value(sep->p, sep->len);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value(s->p + at + sep->len, s->len - at - sep->len);
+        mrbbc_ary_push(&result, &out);
+      } else {
+        out = new_str_value(s->p, s->len);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value("", 0);
+        mrbbc_ary_push(&result, &out);
+        out = new_str_value("", 0);
+        mrbbc_ary_push(&result, &out);
+      }
+      gc_unprotect(mark);
+      *dst = result;
+      return;
+    }
+    case MRBBC_S_GETBYTE: {
+      const MStr *s = str_of(recv);
+      long pos = (long)int_arg(&args[0]);
+      if (pos < 0) pos += s->len;
+      *dst = pos < 0 || pos >= s->len ? nil_value() : int_value((unsigned char)s->p[pos]);
+      return;
+    }
+    default: {
+      /* casecmp: nil for a non-String (a TypeError only for the integer-coercing builtins above). */
+      const MStr *a = str_of(recv);
+      if (tag_of(&args[0]) != MRBBC_STR) {
+        *dst = nil_value();
+        return;
+      } else {
+        const MStr *b = str_of(&args[0]);
+        long n = a->len < b->len ? a->len : b->len, k;
+        for (k = 0; k < n; k++) {
+          int c1 = (unsigned char)a->p[k], c2 = (unsigned char)b->p[k];
+          if (c1 >= 'A' && c1 <= 'Z') c1 += 'a' - 'A';
+          if (c2 >= 'A' && c2 <= 'Z') c2 += 'a' - 'A';
+          if (c1 != c2) {
+            *dst = int_value(c1 < c2 ? -1 : 1);
+            return;
+          }
+        }
+        *dst = int_value(a->len == b->len ? 0 : a->len < b->len ? -1 : 1);
+        return;
+      }
+    }
+  }
 }
 
 /* The index of an element: a negative index counts from the end. Returns false when it is below zero after that. */
@@ -3216,6 +3722,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_STR) no_method("ord", recv);
       if (str_of(recv)->len == 0) mrbbc_raise("ArgumentError", "empty string");
       r = int_value((unsigned char)str_of(recv)->p[0]);
+      break;
+    case MRBBC_M_POP:
+      if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
+      check_mutable(recv);
+      r = ary_of(recv)->len ? ary_of(recv)->items[--ary_of(recv)->len] : nil_value();
       break;
     case MRBBC_M_TO_I:
       if (tag_of(recv) == MRBBC_INT) {
@@ -4403,6 +4914,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
     } else {
       if (strcmp(name, "first") == 0) method = MRBBC_M_FIRST;
+      else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;
@@ -4433,7 +4945,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : "each";
+  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : "reject";
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4451,13 +4963,15 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   roots[0] = *recv;
   roots[1] = *blk;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
-  if (method == MRBBC_I_MAP) roots[2] = new_ary_value(ary_of(&roots[0])->len);
+  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT) roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < ary_of(&roots[0])->len; i++) {
     roots[3] = ary_of(&roots[0])->items[i];
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
     if (method == MRBBC_I_MAP) mrbbc_ary_push(&roots[2], &roots[4]);
+    if (method == MRBBC_I_REJECT && (tag_of(&roots[4]) == MRBBC_NIL || tag_of(&roots[4]) == MRBBC_FALSE))
+      mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
       roots[2] = roots[3];
       break;
@@ -4543,7 +5057,7 @@ typedef struct JoinFrame {
   const struct JoinFrame *prev;
 } JoinFrame;
 
-static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
+static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const MStr *sep) {
   MV roots[2];
   MrbbcGCFrame frame;
   JoinFrame here;
@@ -4557,9 +5071,11 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
     if (p->array == here.array) mrbbc_raise("ArgumentError", "recursive array join");
   }
   for (i = 0; i < here.array->len; i++) {
+    /* join_ary of the pinned mruby: the separator goes before every element past the first, at every level. */
+    if (i > 0 && sep != NULL) buf_put(buffer, sep->p, (size_t)sep->len);
     roots[1] = here.array->items[i];
     if (tag_of(&roots[1]) == MRBBC_ARY) {
-      join_into(buffer, &roots[1], &here);
+      join_into(buffer, &roots[1], &here, sep);
     } else {
       /* mruby's Array#join uses to_s here, not CRuby's to_str/to_ary coercion protocol. */
       roots[1] = to_s_string(&roots[1]);
@@ -4573,7 +5089,25 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
-  join_into(&buffer, recv, NULL);
+  join_into(&buffer, recv, NULL, NULL);
+  if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
+  buf_release(&buffer);
+}
+
+/* Array#join with a separator (nil, or a String, as mrb_get_args "|S!" gives): the separator between elements. */
+void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
+  Buf buffer = BUF_INIT;
+  const MStr *s = NULL;
+  if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
+  if (tag_of(sep) != MRBBC_NIL) {
+    if (tag_of(sep) != MRBBC_STR) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(sep));
+      mrbbc_raise("TypeError", msg);
+    }
+    s = str_of(sep);
+  }
+  join_into(&buffer, recv, NULL, s);
   if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
 }

@@ -57,25 +57,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
-    kMToSym = 24, kMIntern = 25;
-// The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
-// bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
-constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
-                kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
-                kStrDelSuffixBang = 10;
-// The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
-constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
-// The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
-// its bang form.
-constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, kStrLstripBang = 4, kStrRstripBang = 5,
-                kStrDowncase = 6, kStrUpcase = 7, kStrCapitalize = 8, kStrSwapcase = 9, kStrDowncaseBang = 10,
-                kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
-// byteslice, index and rindex (enum mrbbc_str_idx).
-constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
-// The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
-constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
-// The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
-constexpr int kModMethodDefined = 0, kModConstDefined = 1;
+    kMToSym = 24, kMIntern = 25, kMPop = 26;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -600,6 +582,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
   else if (name == "abs") code = kMAbs;
+  else if (name == "pop") code = kMPop;
   else return false;
   return true;
 }
@@ -698,6 +681,27 @@ bool regex_method(const std::string &name, int &which) {
   else if (name == "match?") which = kRxMatchP;
   else if (name == "match") which = kRxMatch;
   else return false;
+  return true;
+}
+
+// The Hash and Array accessor builtin (mrbbc_acc_fn, enum mrbbc_access) of a SEND, by its name, with its code and its
+// argument range (lo..hi positional arguments); false for any other name. fetch takes an optional default, delete one
+// key, and [] one index or a beg/len pair (a block form of fetch and delete runs the block, so the caller refuses one;
+// a block given to [] is ignored, as mruby's does). A splat call (n = 15) is refused by the caller, as are keywords.
+constexpr int kAFetch = 0, kADelete = 1, kASlice = 2;
+bool acc_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) {
+  if (name == "fetch") {
+    code = kAFetch;
+    lo = 1, hi = 2;
+  } else if (name == "delete") {
+    code = kADelete;
+    lo = hi = 1;
+  } else if (name == "[]") {
+    code = kASlice;
+    lo = 1, hi = 2;
+  } else {
+    return false;
+  }
   return true;
 }
 
@@ -1334,15 +1338,19 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, mod_query_method, str1_method, <<, round, new, start_with? and end_with?): the candidates of a dynamic
-// name that are not program methods.
+// reflection_method, mod_query_method, str1_method, str_chomp_method, str_idx_method, acc_method in their ranges, <<,
+// round, join with a separator, and new): the candidates of a dynamic name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
   if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || mod_query_method(name, which) ||
                  str1_method(name, which) || name == "<<"))
     return true;
+  int acode = 0;
+  unsigned alo = 0, ahi = 0;
+  if (acc_method(name, acode, alo, ahi) && n >= alo && n <= ahi) return true;
   if (name == "round" && n <= 1) return true;
+  if (name == "join" && n <= 1) return true;
   if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
   if (n == 2 && name == "setbyte") return true;
@@ -1407,12 +1415,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
-  // sub and gsub with a String replacement (mrbbc_str_sub), and scan and split with a pattern (no limit): a block or a Hash
-  // replacement is refused, and the split of a limit or of no pattern
+  // sub and gsub with a String replacement, scan with a pattern, and split with a pattern and optional limit.
   const bool pattern_str = !has_blk && k == 0 &&
-      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && (name == "scan" || name == "split")));
+      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && name == "scan") ||
+       ((n == 1 || n == 2) && name == "split"));
+  int str_which = 0;
+  unsigned str_lo = 0, str_hi = 0;
+  // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
+  // in R[a+1..] (rest arguments are the call's own); the runtime raises for a non-String receiver or argument
+  const bool str_fn = !has_blk && k == 0 && string_method(name, str_which, str_lo, str_hi) && n >= str_lo && n <= str_hi;
+  int acc_which = 0;
+  unsigned acc_lo = 0, acc_hi = 0;
+  // the Hash and Array accessor builtins (mrbbc_acc_fn): a block form of fetch and delete would run it, so those refuse
+  // one; a block given to [] is ignored, as mruby's does
+  const bool acc_fn = k == 0 && acc_method(name, acc_which, acc_lo, acc_hi) && n >= acc_lo && n <= acc_hi &&
+                      (!has_blk || acc_which == kASlice);
+  // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
+  const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
-  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
+  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1422,8 +1443,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any &&
-      !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap && !then_yield && !loop)
+      !pattern_str && !acc_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap &&
+      !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1456,6 +1478,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (code == kMJoin) emit_unwind_check(c);
+  } else if (join_sep) {
+    // Array#join with the separator in R[a+1] (mrbbc_join): a block is passed and not used, as mruby's ignores one
+    // given. The element to_s calls may run the program, so the unwind check follows it, as the zero-argument join's
+    c.line("(eval (call void &\"mrbbc_join\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    emit_unwind_check(c);
   } else if (append) {
     c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (push) {
@@ -1521,18 +1548,34 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")))");
     emit_unwind_check(c);
+  } else if (str_fn) {
+    // the String builtin of R[a] with R[a+1..R[a+n] (mrbbc_str_fn); a zero-argument call passes R[a] (not read). No
+    // program code runs in these, so no unwind check
+    c.line("(eval (call void &\"mrbbc_str_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(str_which) + ")))");
+    if (str_which == kSInclude) emit_unwind_check(c);  // Array#include? may invoke a program element's ==.
+  } else if (acc_fn) {
+    // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
+    // No program code runs in these, so no unwind check
+    c.line("(eval (call void &\"mrbbc_acc_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
+           " (const long " + num(n) + ") (const int " + num(acc_which) + ")))");
   } else if (pattern_str) {
     // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
     if (name == "scan") {
       c.line("(eval (call void &\"mrbbc_str_scan\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
     } else if (name == "split") {
-      c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      if (n == 2) {
+        c.line("(eval (call void &\"mrbbc_str_split_limit\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
+               " " + c.reg(a + 2) + "))");
+      } else {
+        c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      }
     } else {
       c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
   } else if (iterate) {
-    const int method = name == "map" ? 0 : name == "find" ? 1 : 2;
+    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : 3;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1589,11 +1632,12 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
-                        "to_i", "ord", "object_id", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
+                        "to_i", "ord", "object_id", "pop", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
-                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte"}) {
+                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
+                        "[]"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;

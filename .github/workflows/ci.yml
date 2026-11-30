@@ -816,6 +816,21 @@ jobs:
             bc2cpp:
             - "bc2cpp/**"
             - "tests/bc2cpp/**"
+            - "tools/mrbbc/**"
+            - "tests/mrbbc/**"
+            - "tests/driver-state-records/**"
+            - "scripts/nfcxx-state*"
+            - "scripts/nfcxx-emit-hip*"
+            - "scripts/nfcxx-emit-hip.rb"
+            - "scripts/nfcxx-emit-hip-core.rb"
+            - "scripts/nfcxx-emit-hip-main.rb"
+            - "scripts/nfcxx-state.rb"
+            - "scripts/nfcxx-state-records.rb"
+            - "scripts/nfcxx-state-records-main.rb"
+            - "scripts/nfcxx-sanitize.rb"
+            - "scripts/nfcxx-sanitize-main.rb"
+            - "tests/driver-emithip/**"
+            - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
             # The other Ruby scripts a world compiles (tests/bc2cpp/worlds.list): a change to one is a change to its world. Without
             # these a change that the interpreter takes and the compiled build does not (a backtick, ENV, a regexp) reached main
@@ -965,6 +980,18 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_hip.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_sanitizer.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
+          bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
+          NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
+          NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
+          NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
+          NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
