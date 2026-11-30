@@ -3441,6 +3441,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
       }
       break;
+    case MRBBC_M_BINARY:
+      if (tag_of(recv) != MRBBC_STR) no_method("b", recv);
+      /* Strings carry bytes, not encoding tags; b makes a fresh, unfrozen byte copy for the driver tokenizers. */
+      r = new_str_value(str_of(recv)->p, str_of(recv)->len);
+      break;
     case MRBBC_M_BYTESIZE:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
       else no_method("bytesize", recv);
@@ -3591,7 +3596,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           call_user(&ignored, id, &copy, recv);
         }
       }
-      break;
+      /* dst already holds the copy; r is not initialized on this path. */
+      return;
     }
     case MRBBC_M_JOIN:
       join_value(dst, recv);
@@ -4725,6 +4731,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
+      else if (strcmp(name, "b") == 0) method = MRBBC_M_BINARY;
       else if (strcmp(name, "max") == 0) method = MRBBC_M_MAX;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;
@@ -4755,10 +4762,11 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
+  int bytes = method == MRBBC_I_EACH_BYTE;
   const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
-                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : "filter_map";
-  /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
+                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : "each_byte";
+  /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
     if (tag_of(blk) == MRBBC_OBJ && user_method(blk, "to_proc", 0) >= 0)
@@ -4766,21 +4774,22 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
     mrbbc_raise("TypeError", message);
   }
-  if (tag_of(recv) != MRBBC_ARY) {
-    if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (bytes ? tag_of(recv) != MRBBC_STR : tag_of(recv) != MRBBC_ARY) {
+    if (!bytes && tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
     no_method(name, recv);
   }
-  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", bytes ? "blockless String iteration is not lowered yet" : "blockless Array iteration is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 7);
   roots[0] = *recv;
   roots[1] = *blk;
-  original_len = ary_of(&roots[0])->len;
+  original_len = bytes ? str_of(&roots[0])->len : ary_of(&roots[0])->len;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
   if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT || method == MRBBC_I_FILTER ||
       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     roots[2] = new_ary_value(ary_of(&roots[0])->len);
-  for (i = 0; i < (method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
-    roots[3] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
+  for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
+    roots[3] = bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
+               i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
@@ -4813,7 +4822,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       break;
     }
   }
-  *dst = method == MRBBC_I_EACH || method == MRBBC_I_MAP_BANG ? roots[0] : roots[2];
+  *dst = bytes || method == MRBBC_I_EACH || method == MRBBC_I_MAP_BANG ? roots[0] : roots[2];
   mrbbc_gc_leave(&frame);
 }
 
