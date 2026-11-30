@@ -325,23 +325,32 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
   else
     -- A call or partial application: resolved by the driver (unknown = extern = refused there).
+    -- Positional mapping (the C backend requires equal sizes too): arg[i] fills
+    -- slot[i]; erased/type args emit -1 (skipped at copy time, never read).
     match calls n with
     | some (idx, arity) =>
-      let mut slots := #[]
-      for a in fvarArgs do
-        slots := slots.push (← useSlot a "call argument")
-      if slots.size == arity then
-        let d ← slotOf fvar
-        -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
-        -- with unbox-or-bail, so usage-based inference stays sound.
-        return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
-      else if slots.size < arity then
-        -- Partial application: capture the given args into a closure object.
-        let d ← slotOf fvar
-        notNat
-        return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
-      else
-        throwError s!"refused: over-application of {n} ({slots.size} of {arity} args) not lowered yet"
+      if args.size != arity then
+        if args.size < arity then
+          -- Partial application: capture positionally (with -1 for erased spots).
+          let mut slots : Array Int := #[]
+          for a in args do
+            match a with
+            | .fvar f => slots := slots.push (← useSlot f "call argument")
+            | _ => slots := slots.push (-1)
+          let d ← slotOf fvar
+          notNat
+          return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
+        else
+          throwError s!"refused: over-application of {n} ({args.size} of {arity} args) not lowered yet"
+      let mut slots : Array Int := #[]
+      for a in args do
+        match a with
+        | .fvar f => slots := slots.push (← useSlot f "call argument")
+        | _ => slots := slots.push (-1)  -- erased position: skipped at copy time
+      let d ← slotOf fvar
+      -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
+      -- with unbox-or-bail, so usage-based inference stays sound.
+      return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
     | none =>
       if isIOAction n then
         throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
@@ -546,7 +555,10 @@ end
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `arity` maps unit names to
 their parameter counts; `idx` maps them to dump indices. -/
 private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM String := do
-  -- Params take slots 0..P-1 in order.
+  -- Params take slots 0..P-1 in order, INCLUDING erased ones: LCNF call args
+  -- align 1:1 with params (the C backend requires equal sizes too), and erased
+  -- positions simply never get meaningful values. Value arguments therefore map
+  -- positionally: arg[i] fills slot[i] when it is a `.fvar`.
   for p in d.params do
     let _ ← slotOf p.fvarId
   let calls (n : Name) : Option (Nat × Nat) :=
@@ -556,6 +568,8 @@ private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM Stri
   let ops ← emitCode calls d.value
   let s ← get
   let nslots := s.nextSlot
+  -- `(params ...)` lists all param slots in order; the C++ side copies args
+  -- positionally into slots 0...
   let ps := " ".intercalate ((List.range d.params.size).map toString)
   let ub := if s.allNat then " (unboxed)" else ""
   -- Full dotted name as linkage (unique; atoms may contain dots).
@@ -596,6 +610,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
     for d in decls do
       if !unit.decls.contains d.name then
+        -- Total arity (including erased positions): call args align 1:1.
         unit := { unit with
           order := unit.order.push d.name
           arity := unit.arity.insert d.name d.params.size

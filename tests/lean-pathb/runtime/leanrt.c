@@ -139,9 +139,20 @@ void leanrt_cfield(LO *dst, LO *src, long i) {
 }
 
 void leanrt_ctag(LO *dst, LO *src) {
-  Ctor *c = as_ctor(src, "tag of a non-constructor");
+  /* Nullary constructors are small payloads (their cidx); fieldful ones live on
+   * the heap. Either way the result is the constructor index as a small Nat. */
+  int64_t tag;
+  if (src->tag == LEANRT_CTOR) {
+    if (src->a == 0) leanrt_panic("tag of a null constructor");
+    tag = ((Ctor *)src->a)->tag;
+  } else if (src->tag == LEANRT_SMALL_NAT) {
+    tag = src->a;
+  } else {
+    leanrt_panic("tag of a non-constructor");
+    tag = -1;
+  }
   dst->tag = LEANRT_SMALL_NAT;
-  dst->a = c->tag;
+  dst->a = tag;
   dst->b = 0;
 }
 

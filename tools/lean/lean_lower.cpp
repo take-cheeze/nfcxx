@@ -217,6 +217,10 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
     auto check_slot = [&](long v) {
       if (v < 0 || v >= f.nlocals) fail("lcnf: slot out of range in fun " + f.name);
     };
+    // A call argument is either a slot or -1 (an erased position, skipped when copying).
+    auto check_arg = [&](long v) {
+      if (v != -1) check_slot(v);
+    };
     parse_op = [&]() -> Op {
       ps.expect_lpar();
       std::string op = ps.atom();
@@ -256,7 +260,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.a = parse_long(ps.atom());
         while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
         check_slot(o.dst);
-        for (const long v : o.args) check_slot(v);
+        for (const long v : o.args) check_arg(v);
         if (o.a < 0) fail("lcnf: negative callee in fun " + f.name);
       } else if (op == "pap") {
         o.kind = Op::Kind::Pap;
@@ -265,7 +269,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.b = parse_long(ps.atom());  // arity of F
         while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
         check_slot(o.dst);
-        for (const long v : o.args) check_slot(v);
+        for (const long v : o.args) check_arg(v);
         if (o.a < 0) fail("lcnf: negative pap target in fun " + f.name);
       } else if (op == "apply") {
         o.kind = Op::Kind::Apply;
@@ -274,7 +278,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
         check_slot(o.dst);
         check_slot(o.a);
-        for (const long v : o.args) check_slot(v);
+        for (const long v : o.args) check_arg(v);
       } else if (op == "extern") {
         o.kind = Op::Kind::Extern;
         o.dst = parse_long(ps.atom());
@@ -286,7 +290,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         }
         while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
         check_slot(o.dst);
-        for (const long v : o.args) check_slot(v);
+        for (const long v : o.args) check_arg(v);
       } else if (op == "world") {
         o.kind = Op::Kind::World;
         o.dst = parse_long(ps.atom());
@@ -297,7 +301,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.a = parse_long(ps.atom());  // ctor tag
         while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
         check_slot(o.dst);
-        for (const long v : o.args) check_slot(v);
+        for (const long v : o.args) check_arg(v);
       } else if (op == "proj") {
         o.kind = Op::Kind::Proj;
         o.dst = parse_long(ps.atom());
@@ -562,8 +566,14 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       // directly on the raw longs (no LO boxing roundtrip). The ub contract
       // holds: lslots only ever contain small values or the body bailed already.
       // A nested bail (return 0) propagates to our own bail.
+      // Erased positions (-1) have no meaningful lslots entry: bail to the
+      // boxed path, which skips them (the callee never reads them).
       const Fun &callee = all[(std::size_t)o.a];  // validated by the pre-pass
-      if (callee.unboxed) {
+      bool has_erased = false;
+      for (long a : o.args) {
+        if (a < 0) has_erased = true;
+      }
+      if (callee.unboxed && !has_erased) {
         std::string argp = reg();
         out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -579,12 +589,14 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
         // lslots[dst] holds the small result (written by the callee through rp).
       } else {
       // Boxed path: box the long args, direct call, unbox-or-bail the result.
+      // Erased positions (-1) are skipped (the callee never reads them).
       std::string argp = reg();
       if (o.args.empty()) {
         out << "  (let " << argp << " (ptr long) (offset $\"tmp\" 0))\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) continue;
           std::string v = sload(o.args[i]), di = reg(), ti = reg(), ai = reg(), bi = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           out << "  (let " << ti << " (ptr long) (offset " << di << " 0))\n";
@@ -681,6 +693,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   out << "  (slot \"loc\" (struct \"LO\") " << std::max<long>(nloc, 1) * kLoBytes << " 8)\n";
   if (max_args > 0)
     out << "  (slot \"argv\" (struct \"LO\") " << max_args * kLoBytes << " 8)\n";
+  // Scratch for dummy values (erased pap captures).
+  out << "  (slot \"tmp\" (struct \"LO\") " << kLoBytes << " 8)\n";
   bool use_lloc = f.unboxed || any_ub_callee;
   if (use_lloc)
     out << "  (slot \"lloc\" long " << std::max<long>(nloc, 1) * 8 << " 8)\n";
@@ -815,6 +829,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // overflow bail runs the boxed path with tier dispatch. Sound by construction:
       // the ub body only ever sees proven-small values.
       bool take_ub = callee.unboxed;
+      // Erased positions (-1) have no meaningful slot: force the boxed path,
+      // whose argv fill simply skips them (the callee never reads them).
+      for (long a : o.args) {
+        if (a < 0) take_ub = false;
+      }
       std::string dst = reg(), argp = reg();
       locp(o.dst, dst);
       // Leaf inlining: unboxed, straight-line callees (no calls/control flow,
@@ -858,6 +877,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << allok << " bool (eq int (const int 0) (const int 0)))\n";
         std::vector<std::string> argvals;
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          // Erased positions (-1) are skipped: the callee never reads them
+          // (take_ub is false when any arg is erased, so no uargv/tag check here).
+          if (o.args[i] < 0) continue;
           std::string si = reg(), ap = reg(), av = reg();
           locp(o.args[i], si);
           if (o.args[i] >= 0 && o.args[i] < nloc && small[(std::size_t)o.args[i]]) {
@@ -890,6 +912,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           std::string argp2 = reg();
           b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
+            // Erased positions (-1) are skipped: the callee never reads them.
+            if (o.args[i] < 0) continue;
             std::string di = reg(), si = reg();
             b << pad << "(let " << di << " (ptr (struct \"LO\")) (offset " << argp2 << " " << i * kLoBytes << "))";
             // locp writes with two-space indent; rebuild inline for nesting.
@@ -1010,6 +1034,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         } else {
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
+            // Erased positions (-1) are skipped: the callee never reads them.
+            if (o.args[i] < 0) continue;
             std::string di = reg(), si = reg();
             out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
             locp(o.args[i], si);
@@ -1036,6 +1062,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (unreachable)\n";
     } else if (o.kind == Op::Kind::Pap) {
       // Closure creation: allocate + capture each arg with an RC inc.
+      // Erased positions (-1) capture a dummy small 0 (never read).
       if ((std::size_t)o.a >= all.size())
         refuse("pap of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
       const Fun &tgt = all[(std::size_t)o.a];
@@ -1047,12 +1074,24 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           << tgt.params.size() << ") (const long " << o.args.size() << ")))\n";
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         std::string si = reg();
-        locp(o.args[i], si);
+        if (o.args[i] < 0) {
+          out << "  (let " << si << " (ptr (struct \"LO\")) $\"tmp\")\n";
+          std::string t = reg(), a = reg(), b = reg();
+          out << "  (let " << t << " (ptr long) (offset " << si << " 0))\n";
+          out << "  (let " << a << " (ptr long) (offset " << si << " 8))\n";
+          out << "  (let " << b << " (ptr long) (offset " << si << " 16))\n";
+          out << "  (store long " << t << " (const long 1))\n";
+          out << "  (store long " << a << " (const long 0))\n";
+          out << "  (store long " << b << " (const long 0))\n";
+        } else {
+          locp(o.args[i], si);
+        }
         out << "  (eval (call void &\"leanrt_capture\" " << dst << " (const long " << i << ") " << si << "))\n";
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Apply) {
       // Unknown-function application through the per-module apply switch.
+      // Erased positions (-1) are skipped: the callee never reads them.
       std::string dst = reg(), fnp = reg(), argp = reg();
       locp(o.dst, dst);
       locp(o.a, fnp);
@@ -1061,6 +1100,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           locp(o.args[i], si);
@@ -1079,6 +1119,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           locp(o.args[i], si);
