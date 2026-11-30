@@ -1456,6 +1456,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
                           name == "flat_map" || name == "filter_map" || name == "each_byte");
+  // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
+  const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1465,7 +1467,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1599,6 +1601,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : 8;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (iterate2) {
+    // each_with_object passes its argument (R[a+1]) with each element
+    c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
+           " (const int " + num(9) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +

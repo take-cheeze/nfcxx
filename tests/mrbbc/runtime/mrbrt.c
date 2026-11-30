@@ -4826,6 +4826,44 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   mrbbc_gc_leave(&frame);
 }
 
+/* each_with_object yields the element with extra and returns extra. Array receivers and lowered closure blocks are
+ * supported; Symbol blocks and blockless enumeration remain unsupported. */
+void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method) {
+  MV roots[9];
+  MrbbcGCFrame frame;
+  long i;
+  (void)method;
+  if (tag_of(blk) != MRBBC_BLK) {
+    if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
+    if (tag_of(blk) == MRBBC_SYM) mrbbc_raise("NotImplementedError", "Symbol block with two arguments is not lowered yet");
+    if (tag_of(blk) == MRBBC_OBJ && user_method(blk, "to_proc", 0) >= 0)
+      mrbbc_raise("NotImplementedError", "block to_proc coercion is not lowered yet");
+    {
+      char message[128];
+      snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
+      mrbbc_raise("TypeError", message);
+    }
+  }
+  if (tag_of(recv) != MRBBC_ARY) {
+    if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+    no_method("each_with_object", recv);
+  }
+  mrbbc_gc_enter(&frame, roots, 9);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = *extra;
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[3] = ary_of(&roots[0])->items[i];
+    roots[4] = roots[2];
+    roots[7] = roots[3];
+    roots[8] = roots[4];
+    mrbbc_yield(&roots[5], &roots[1], &roots[6], 2);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 static void str_reserve(MStr *s, size_t need) {
   size_t cap = s->cap;
   char *p;
