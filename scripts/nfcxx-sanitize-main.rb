@@ -1,4 +1,4 @@
-# Native entry adapter for the unchanged check function in nfcxx-sanitize.rb.
+# Native entry adapter for the unchanged check function in nfcxx-sanitize-core.rb.
 def nfcxx_sanitize_run(args)
   unless args[0] == "check" && args[2]
     $stderr.write("nfcxx-sanitize: check SANITIZE FREESTANDING\n")
@@ -11,3 +11,5 @@ def nfcxx_sanitize_run(args)
   end
   0
 end
+
+nfcxx_sanitize_run(ARGV)

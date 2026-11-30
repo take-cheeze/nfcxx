@@ -20,8 +20,8 @@ File.open(ARGV.fetch(0), 'wb') do |file|
 end
 RUBY
 "$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \
-  --script scripts/nfcxx-sanitize.rb --source scripts/nfcxx-sanitize-main.rb \
-  --tail 'if $PROGRAM_NAME == __FILE__\n  cmd, sanitize, freestanding = ARGV\n  abort "nfcxx-sanitize: check SANITIZE FREESTANDING" unless cmd == "check" && freestanding\n  msg = check(sanitize, freestanding)\n  if msg\n    warn msg\n    exit 2\n  end\nend\n' \
+  --script scripts/nfcxx-sanitize-main.rb --source scripts/nfcxx-sanitize-core.rb \
+  --reference-script scripts/nfcxx-sanitize.rb --tail 'nfcxx_sanitize_run(ARGV)\n' \
   --entry 'nfcxx_sanitize_run(ARGV)' --cases-format base64-json --cases "$work/cases" \
   --bench 'check undefined,bounds 0' --repeat "${PATHB_BENCH_REPEAT:-3}" --chdir "$root"
 echo 'PASS mrbbc nfcxx_sanitize'

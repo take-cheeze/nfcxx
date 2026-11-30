@@ -22,9 +22,9 @@ for s in "" undefined bounds "undefined,bounds" "signed-integer-overflow,shift,n
          address "undefined,address" "bounds," ",bounds" "bounds,,null" "thread" "null," "undefined,foo" "shift"; do
   for fs in 0 1; do
     want=$(bash_check "$s" "$fs" 2>&1); wrc=$?
-    got=$("${RUBY:-ruby}" "$root/scripts/nfcxx-sanitize.rb" check "$s" "$fs" 2>&1); grc=$?
+    got=$("$root/scripts/nfcxx-sanitize" check "$s" "$fs" 2>&1); grc=$?
     if [ "$wrc" = "$grc" ] && [ "$want" = "$got" ]; then pass=$((pass + 1)); else
-      fail=$((fail + 1)); echo "FAIL [$s] freestanding=$fs: bash $wrc [$want] ruby $grc [$got]"; fi
+      fail=$((fail + 1)); echo "FAIL [$s] freestanding=$fs: bash $wrc [$want] helper $grc [$got]"; fi
   done
 done
 echo "driver-sanitize: $pass passed, $fail failed"

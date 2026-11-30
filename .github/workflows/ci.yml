@@ -827,8 +827,11 @@ jobs:
             - "scripts/nfcxx-state.rb"
             - "scripts/nfcxx-state-records.rb"
             - "scripts/nfcxx-state-records-main.rb"
+            - "scripts/nfcxx-sanitize*"
+            - "tests/driver-sanitize/**"
             - "scripts/nfcxx-sanitize.rb"
             - "scripts/nfcxx-sanitize-main.rb"
+            - "scripts/nfcxx-sanitize-core.rb"
             - "tests/driver-emithip/**"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -993,6 +996,10 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
           bundle exec ruby scripts/setup-mrbbc-scripts.rb
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
+          NFCXX_SANITIZE_BACKEND=mrbbc bash tests/driver-sanitize/run.sh
+          NFCXX_SANITIZE_BACKEND=ruby bash tests/driver-sanitize/run.sh
+          bundle exec ruby tests/bc2cpp/mrbbc_sanitize_launcher.rb
           NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
           NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
