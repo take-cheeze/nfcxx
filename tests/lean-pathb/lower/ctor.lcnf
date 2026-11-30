@@ -1,0 +1,17 @@
+(lcnf test)
+(fun main (params) (locals 7)
+(const 0 10)
+(const 1 20)
+(ctor 2 5 0 1)
+(ctag 3 2)
+(proj 4 2 1)
+(switch 3 (body
+(case (const long 5)
+(return 4)
+)
+(default
+(const 5 0)
+(return 5)
+)
+))
+(return 0))

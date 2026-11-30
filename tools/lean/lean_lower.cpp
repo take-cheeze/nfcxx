@@ -2,7 +2,9 @@
 // Frame/IR idioms mirror tools/cpython/cpy_lower.cpp: the IR holds control flow,
 // frame and calls; Lean semantics live in tests/lean-pathb/runtime/leanrt.c.
 #include <cctype>
+#include <cstdlib>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -88,6 +90,10 @@ struct Parser {
     if (eof() || t[p].k != Tok::Atom) fail("lcnf: expected an atom");
     return t[p++].v;
   }
+  std::string str() {
+    if (eof() || t[p].k != Tok::Str) fail("lcnf: expected a string");
+    return t[p++].v;
+  }
 };
 
 long parse_long(const std::string &s) {
@@ -124,6 +130,42 @@ constexpr int kTagSmallNat = 1;
 }  // namespace
 
 [[noreturn]] void refuse(const std::string &what) { throw std::runtime_error("refused: " + what); }
+
+namespace {
+// Frame scratch sizing + call validation, recursive over nested arms (a call in
+// any if/switch/loop arm needs argv/uargv space too).
+void max_call_args(const std::vector<Op> &ops, const std::vector<Fun> &all, std::size_t &max_args,
+                   std::size_t &max_uargs, bool &any_ub_callee) {
+  auto need_argv = [&](std::size_t n) { max_args = std::max(max_args, n); };
+  for (const Op &o : ops) {
+    if (o.kind == Op::Kind::Call) {
+      if ((std::size_t)o.a >= all.size())
+        refuse("call of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
+      const Fun &callee = all[(std::size_t)o.a];
+      if (o.args.size() != callee.params.size())
+        refuse("call of " + callee.name + " with " + std::to_string(o.args.size()) + " arguments, but it has " +
+               std::to_string(callee.params.size()) + " parameter(s)");
+      max_args = std::max(max_args, o.args.size());
+      if (callee.unboxed) {
+        any_ub_callee = true;
+        max_uargs = std::max(max_uargs, std::max<std::size_t>(o.args.size(), 1));
+      }
+    } else if (o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern) {
+      // Unknown-function application and extern calls also stage args in argv.
+      need_argv(o.args.size() > 0 ? o.args.size() : 1);
+    } else if (o.kind == Op::Kind::If) {
+      max_call_args(o.then_ops, all, max_args, max_uargs, any_ub_callee);
+      max_call_args(o.else_ops, all, max_args, max_uargs, any_ub_callee);
+    } else if (o.kind == Op::Kind::Switch) {
+      for (const auto &c : o.cases) max_call_args(c.second, all, max_args, max_uargs, any_ub_callee);
+      max_call_args(o.default_ops, all, max_args, max_uargs, any_ub_callee);
+    } else if (o.kind == Op::Kind::Loop) {
+      max_call_args(o.body_ops, all, max_args, max_uargs, any_ub_callee);
+      max_call_args(o.step_ops, all, max_args, max_uargs, any_ub_callee);
+    }
+  }
+}
+}  // namespace
 
 Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
   std::string text(bytes.begin(), bytes.end());
@@ -216,6 +258,65 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         check_slot(o.dst);
         for (const long v : o.args) check_slot(v);
         if (o.a < 0) fail("lcnf: negative callee in fun " + f.name);
+      } else if (op == "pap") {
+        o.kind = Op::Kind::Pap;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        o.b = parse_long(ps.atom());  // arity of F
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+        if (o.a < 0) fail("lcnf: negative pap target in fun " + f.name);
+      } else if (op == "apply") {
+        o.kind = Op::Kind::Apply;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());  // closure slot
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        check_slot(o.a);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "extern") {
+        o.kind = Op::Kind::Extern;
+        o.dst = parse_long(ps.atom());
+        // NAME is a quoted string, not an atom.
+        o.ext = ps.str();
+        for (const char c : o.ext) {
+          if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            fail("lcnf: bad extern name in fun " + f.name);
+        }
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "world") {
+        o.kind = Op::Kind::World;
+        o.dst = parse_long(ps.atom());
+        check_slot(o.dst);
+      } else if (op == "ctor") {
+        o.kind = Op::Kind::Ctor;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());  // ctor tag
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "proj") {
+        o.kind = Op::Kind::Proj;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        o.b = parse_long(ps.atom());  // field index
+        check_slot(o.dst);
+        check_slot(o.a);
+      } else if (op == "ctag") {
+        o.kind = Op::Kind::Ctag;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        check_slot(o.dst);
+        check_slot(o.a);
+      } else if (op == "tagof") {
+        o.kind = Op::Kind::Tagof;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        check_slot(o.dst);
+        check_slot(o.a);
       } else if (op == "return") {
         o.kind = Op::Kind::Return;
         o.dst = parse_long(ps.atom());
@@ -236,11 +337,37 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.kind = Op::Kind::Switch;
         o.a = parse_long(ps.atom());
         check_slot(o.a);
+        // Arms live in a (body ...) wrapper, mirroring the IR text form; the
+        // wrapper may be omitted (hand-written dumps).
+        bool wrapped = false;
+        std::size_t save = 0;
+        if (ps.peek().k == Tok::LPar) {
+          save = ps.p;
+          ps.expect_lpar();
+          if (ps.peek().k == Tok::Atom && ps.peek().v == "body") {
+            ps.atom();
+            wrapped = true;
+          } else {
+            ps.p = save;
+          }
+        }
+        // Arms nest their bodies: (case VAL OPS...) / (default OPS...),
+        // mirroring the IR text form.
         while (ps.peek().k == Tok::LPar) {
           ps.expect_lpar();
           std::string arm = ps.atom();
           if (arm == "case") {
-            long kv = parse_long(ps.atom());
+            // Case value: a bare integer or a (const TYPE V) form.
+            long kv = 0;
+            if (ps.peek().k == Tok::LPar) {
+              ps.expect_lpar();
+              if (ps.atom() != "const") fail("lcnf: bad case value in fun " + f.name);
+              ps.atom();  // type; the value must fit long
+              kv = parse_long(ps.atom());
+              ps.expect_rpar();
+            } else {
+              kv = parse_long(ps.atom());
+            }
             o.cases.push_back({kv, parse_ops()});
           } else if (arm == "default") {
             if (!o.default_ops.empty()) fail("lcnf: two defaults in fun " + f.name);
@@ -250,6 +377,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
           }
           ps.expect_rpar();
         }
+        if (wrapped) ps.expect_rpar();
         if (o.cases.empty() && o.default_ops.empty()) refuse("switch without arms not lowered yet");
       } else if (op == "loop") {
         o.kind = Op::Kind::Loop;
@@ -340,23 +468,22 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
 
 // The unboxed version leanf_K_ub(ret ptr long, args ptr long) -> int: the same ops
 // on raw longs, no LO boxing. Overflow bails (returns 0) and the caller runs the
-// boxed version, so it never miscompiles. Calls inside use the boxed path (box args,
-// direct leanf_F call, unbox-or-bail); nested callu is a follow-up. div/mod by zero
-// bails too: the boxed path raises the identical panic.
+// boxed version, so it never miscompiles. Calls to unboxed callees go directly to
+// their ub twins (no LO roundtrip; a nested bail propagates); other calls use the
+// boxed path (box args, direct leanf_F call, unbox-or-bail). div/mod by zero bails
+// too: the boxed path raises the identical panic.
 static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all) {
-  std::size_t max_args = 0;
-  for (const Op &o : f.ops) {
-    if (o.kind == Op::Kind::Call) {
-      if ((std::size_t)o.a >= all.size())
-        refuse("call of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
-      max_args = std::max(max_args, o.args.size());
-    }
-  }
+  std::size_t max_args = 0, max_uargs = 0;
+  bool any_ub_callee = false;
+  max_call_args(f.ops, all, max_args, max_uargs, any_ub_callee);
+  (void)any_ub_callee;
   std::ostringstream out;
   long nloc = f.nlocals;
   out << "(function \"leanf_" << k << "_ub\" (ret int) (params (param %0 \"ret\" (ptr long)) (param %1 \"args\" (ptr long)))\n";
   if (max_args > 0)
     out << "  (slot \"argv\" (struct \"LO\") " << max_args * kLoBytes << " 8)\n";
+  if (max_uargs > 0)
+    out << "  (slot \"uargv\" long " << max_uargs * 8 << " 8)\n";
   out << "  (slot \"tmp\" (struct \"LO\") " << kLoBytes << " 8)\n";
   // Join-safe slots: every slot lives in lslots memory (loaded per use, stored
   // per def), so if/switch/loop arms cannot diverge the map. QBE promotes these.
@@ -431,6 +558,26 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       }
       if (o.dst < nloc) sstore(o.dst, r);
     } else if (o.kind == Op::Kind::Call) {
+      // Unboxed-to-unboxed fast path: when the callee has a ub twin, call it
+      // directly on the raw longs (no LO boxing roundtrip). The ub contract
+      // holds: lslots only ever contain small values or the body bailed already.
+      // A nested bail (return 0) propagates to our own bail.
+      const Fun &callee = all[(std::size_t)o.a];  // validated by the pre-pass
+      if (callee.unboxed) {
+        std::string argp = reg();
+        out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string v = sload(o.args[i]), di = reg();
+          out << "  (let " << di << " (ptr long) (offset " << argp << " " << i * 8 << "))\n";
+          out << "  (store long " << di << " " << v << ")\n";
+        }
+        std::string rp = reg(), ok = reg(), okb = reg();
+        out << "  (let " << rp << " (ptr long) (offset $\"lslots\" " << o.dst * 8 << "))\n";
+        out << "  (let " << ok << " int (call int &\"leanf_" << o.a << "_ub\" " << rp << " " << argp << "))\n";
+        out << "  (let " << okb << " bool (ne int " << ok << " (const int 0)))\n";
+        out << "  (if " << okb << " (then) (else (goto \"bail\")))\n";
+        // lslots[dst] holds the small result (written by the callee through rp).
+      } else {
       // Boxed path: box the long args, direct call, unbox-or-bail the result.
       std::string argp = reg();
       if (o.args.empty()) {
@@ -459,12 +606,19 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       out << "  (let " << okb << " bool (eq long " << tv << " (const long 1)))\n";
       out << "  (if " << okb << " (then) (else (goto \"bail\")))\n";
       if (o.dst < nloc) sstore(o.dst, av);
+      }  // else (boxed path)
     } else if (o.kind == Op::Kind::Return) {
       std::string v = sload(o.dst);
       out << "  (store long %0 " << v << ")\n";
       out << "  (return (const int 1))\n";
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
+    } else if (o.kind == Op::Kind::Pap || o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern ||
+               o.kind == Op::Kind::World || o.kind == Op::Kind::Tagof || o.kind == Op::Kind::Ctor ||
+               o.kind == Op::Kind::Proj || o.kind == Op::Kind::Ctag) {
+      // Heap/runtime shapes have no unboxed form: bail to the boxed path,
+      // which handles them with the runtime helpers.
+      out << "  (goto \"bail\")\n";
     } else if (o.kind == Op::Kind::If) {
       std::string c = sload(o.a), cb = reg();
       out << "  (let " << cb << " bool (ne long " << c << " (const long 0)))\n";
@@ -507,44 +661,6 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
   out << "  (return (const int 0))\n";
   out << ")\n";
   return out.str();
-}
-
-// One lowered function: leanf_K(ret ptr LO, args ptr LO) with a loc frame plus an
-// argv scratch slot for call arguments (the callee reads args[0..P) contiguously).
-// all validates (call ...) against the module; refuse() on mismatch.
-//
-// Unboxed slots: when the fun or a callee is (unboxed), slots holding small-Nats are
-// tracked (params of an unboxed fun, small consts, unboxed call results in lloc) and
-// call sites with all-small args take the leanf_F_ub fast path first, materializing
-// the LO result on success and falling back to the boxed call otherwise.
-// Frame scratch sizing + call validation, recursive over nested arms (a call in
-// any if/switch/loop arm needs argv/uargv space too).
-static void max_call_args(const std::vector<Op> &ops, const std::vector<Fun> &all, std::size_t &max_args,
-                          std::size_t &max_uargs, bool &any_ub_callee) {
-  for (const Op &o : ops) {
-    if (o.kind == Op::Kind::Call) {
-      if ((std::size_t)o.a >= all.size())
-        refuse("call of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
-      const Fun &callee = all[(std::size_t)o.a];
-      if (o.args.size() != callee.params.size())
-        refuse("call of " + callee.name + " with " + std::to_string(o.args.size()) + " arguments, but it has " +
-               std::to_string(callee.params.size()) + " parameter(s)");
-      max_args = std::max(max_args, o.args.size());
-      if (callee.unboxed) {
-        any_ub_callee = true;
-        max_uargs = std::max(max_uargs, std::max<std::size_t>(o.args.size(), 1));
-      }
-    } else if (o.kind == Op::Kind::If) {
-      max_call_args(o.then_ops, all, max_args, max_uargs, any_ub_callee);
-      max_call_args(o.else_ops, all, max_args, max_uargs, any_ub_callee);
-    } else if (o.kind == Op::Kind::Switch) {
-      for (const auto &c : o.cases) max_call_args(c.second, all, max_args, max_uargs, any_ub_callee);
-      max_call_args(o.default_ops, all, max_args, max_uargs, any_ub_callee);
-    } else if (o.kind == Op::Kind::Loop) {
-      max_call_args(o.body_ops, all, max_args, max_uargs, any_ub_callee);
-      max_call_args(o.step_ops, all, max_args, max_uargs, any_ub_callee);
-    }
-  }
 }
 
 // One lowered function: leanf_K(ret ptr LO, args ptr LO) with a loc frame plus an
@@ -701,10 +817,46 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       bool take_ub = callee.unboxed;
       std::string dst = reg(), argp = reg();
       locp(o.dst, dst);
+      // Leaf inlining: unboxed, straight-line callees (no calls/control flow,
+      // single trailing return, bounded size) are pasted at the call site on
+      // raw long regs — no ub call, no uargv fill, no materialize roundtrip
+      // except the final store. Bail jumps to the boxed path like a ub bail.
+      auto canInline = [&]() -> bool {
+        if (!callee.unboxed || callee.ops.size() > 32 || getenv("LEAN_PATHB_NOINLINE")) return false;
+        if (callee.ops.empty() || callee.ops.back().kind != Op::Kind::Return) return false;
+        for (const Op &c : callee.ops) {
+          switch (c.kind) {
+            case Op::Kind::Const:
+              if (c.value_kind != 1) return false;
+              break;
+            case Op::Kind::Add:
+            case Op::Kind::Sub:
+            case Op::Kind::Mul:
+            case Op::Kind::Div:
+            case Op::Kind::Mod:
+            case Op::Kind::Eq:
+            case Op::Kind::Lt:
+            case Op::Kind::Return: break;
+            default: return false;
+          }
+        }
+        return true;
+      };
+      bool do_inline = take_ub && canInline();
+      // Per-site labels for the inline bail/join.
+      int lin_id = -1;
+      if (do_inline) {
+        // Reserve label ids from the register counter (unique per site).
+        lin_id = next_reg;
+        next_reg += 1;
+      }
+      auto linlab = [&](const char *tag, int id) { return "lin" + std::string(tag) + std::to_string(id); };
       if (take_ub) {
-        out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
+        // Fill uargv only when actually calling out (not for inline).
+        if (!do_inline) out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
         std::string allok = reg();
         out << "  (let " << allok << " bool (eq int (const int 0) (const int 0)))\n";
+        std::vector<std::string> argvals;
         for (std::size_t i = 0; i < o.args.size(); ++i) {
           std::string si = reg(), ap = reg(), av = reg();
           locp(o.args[i], si);
@@ -721,9 +873,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             out << "  (let " << ap << " (ptr long) (offset " << si << " 8))\n";
             out << "  (let " << av << " long (load long " << ap << "))\n";
           }
-          std::string di = reg();
-          out << "  (let " << di << " (ptr long) (offset " << argp << " " << i * 8 << "))\n";
-          out << "  (store long " << di << " " << av << ")\n";
+          argvals.push_back(av);
+          if (!do_inline) {
+            std::string di = reg();
+            out << "  (let " << di << " (ptr long) (offset " << argp << " " << i * 8 << "))\n";
+            out << "  (store long " << di << " " << av << ")\n";
+          }
         }
         // (if allok (then ub-call; if ok materialize else boxed-path) (else boxed-path)).
         // The boxed path is emitted by a helper lambda to avoid duplication.
@@ -750,18 +905,101 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             << argp2 << "))))";
           return b.str();
         };
+        // Materialize helper: loc[dst] = small(uv).
+        auto materialize = [&](const std::string &pad, const std::string &uv) {
+          std::ostringstream b;
+          std::string t = reg(), a = reg(), bb = reg();
+          b << pad << "(let " << t << " (ptr long) (offset " << dst << " 0))";
+          b << pad << "(let " << a << " (ptr long) (offset " << dst << " 8))";
+          b << pad << "(let " << bb << " (ptr long) (offset " << dst << " 16))";
+          b << pad << "(store long " << t << " (const long 1))";
+          b << pad << "(store long " << a << " " << uv << ")";
+          b << pad << "(store long " << bb << " (const long 0))";
+          return b.str();
+        };
+        if (do_inline) {
+          // Pasted body on raw regs: callee params map to the checked argvals,
+          // consts/arith to fresh regs; overflow checks jump to the bail label.
+          // (if allok (then INLINE; materialize; goto join) (else goto bail))
+          // (label bail) BOXED (label join).
+          std::string bail = linlab("bail", lin_id), join = linlab("join", lin_id);
+          std::map<long, std::string> imap;
+          for (std::size_t i = 0; i < callee.params.size() && i < argvals.size(); ++i) {
+            // Callee param slots are 0..P-1 (params take the first slots).
+            imap[(long)i] = argvals[i];
+          }
+          auto iuse = [&](long slot) -> std::string {
+            auto it = imap.find(slot);
+            if (it != imap.end()) return it->second;
+            std::string r = reg();
+            out << "  (let " << r << " long (const long 0))\n";
+            imap[slot] = r;
+            return r;
+          };
+          std::string uresult;
+          out << "  (if " << allok << " (then";
+          for (const Op &c : callee.ops) {
+            if (c.kind == Op::Kind::Const) {
+              std::string r = reg();
+              out << " (let " << r << " long (const long " << c.value << "))";
+              imap[c.dst] = r;
+            } else if (c.kind == Op::Kind::Add || c.kind == Op::Kind::Sub || c.kind == Op::Kind::Mul ||
+                       c.kind == Op::Kind::Div || c.kind == Op::Kind::Mod || c.kind == Op::Kind::Eq ||
+                       c.kind == Op::Kind::Lt) {
+              std::string ra = iuse(c.a), rb = iuse(c.b), r = reg();
+              if (c.kind == Op::Kind::Add) {
+                out << " (let " << r << " long (wadd long " << ra << " " << rb << "))";
+                std::string ng = reg();
+                out << " (let " << ng << " bool (lt.s long " << r << " (const long 0)))";
+                out << " (if " << ng << " (then (goto \"" << bail << "\")))";
+              } else if (c.kind == Op::Kind::Sub) {
+                out << " (let " << r << " long (wsub long " << ra << " " << rb << "))";
+                std::string ng = reg();
+                out << " (let " << ng << " bool (lt.s long " << r << " (const long 0)))";
+                out << " (if " << ng << " (then (set " << r << " (const long 0))))";
+              } else if (c.kind == Op::Kind::Mul) {
+                out << " (let " << r << " long (wmul long " << ra << " " << rb << "))";
+                std::string zb = reg();
+                out << " (let " << zb << " bool (eq long " << rb << " (const long 0)))";
+                out << " (if " << zb << " (then) (else";
+                std::string q = reg(), ok2 = reg();
+                out << " (let " << q << " long (cdiv long " << r << " " << rb << "))";
+                out << " (let " << ok2 << " bool (eq long " << q << " " << ra << "))";
+                out << " (if " << ok2 << " (then) (else (goto \"" << bail << "\")))";
+                out << "))";
+              } else if (c.kind == Op::Kind::Div || c.kind == Op::Kind::Mod) {
+                std::string zb = reg();
+                out << " (let " << zb << " bool (eq long " << rb << " (const long 0)))";
+                out << " (if " << zb << " (then (goto \"" << bail << "\")))";
+                out << " (let " << r << " long (" << (c.kind == Op::Kind::Div ? "cdiv" : "crem") << " long " << ra
+                    << " " << rb << "))";
+              } else {
+                const char *cmp = c.kind == Op::Kind::Eq ? "eq" : "lt.s";
+                out << " (let " << r << " long (const long 0))";
+                std::string cc = reg();
+                out << " (let " << cc << " bool (" << cmp << " long " << ra << " " << rb << "))";
+                out << " (if " << cc << " (then (set " << r << " (const long 1))))";
+              }
+              imap[c.dst] = r;
+            } else if (c.kind == Op::Kind::Return) {
+              uresult = iuse(c.dst);
+            }
+          }
+          out << " " << materialize(" ", uresult);
+          out << " (goto \"" << join << "\")";
+          out << ") (else (goto \"" << bail << "\")))";
+          out << " (label \"" << bail << "\")" << boxedPath(" ");
+          out << " (label \"" << join << "\")\n";
+          if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+          continue;
+        }
         out << "  (if " << allok << " (then";
         out << " (let " << ok << " int (call int &\"leanf_" << o.a << "_ub\" " << ures << " " << argp << "))";
         out << " (let " << okb << " bool (ne int " << ok << " (const int 0)))";
         out << " (if " << okb << " (then";
-        std::string uv = reg(), t = reg(), a = reg(), b = reg();
+        std::string uv = reg();
         out << " (let " << uv << " long (load long " << ures << "))";
-        out << " (let " << t << " (ptr long) (offset " << dst << " 0))";
-        out << " (let " << a << " (ptr long) (offset " << dst << " 8))";
-        out << " (let " << b << " (ptr long) (offset " << dst << " 16))";
-        out << " (store long " << t << " (const long 1))";
-        out << " (store long " << a << " " << uv << ")";
-        out << " (store long " << b << " (const long 0))";
+        out << " " << materialize(" ", uv);
         out << ") (else" << boxedPath(" ") << "))";
         out << ") (else" << boxedPath(" ") << "))\n";
         if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
@@ -796,6 +1034,130 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (return)\n";
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
+    } else if (o.kind == Op::Kind::Pap) {
+      // Closure creation: allocate + capture each arg with an RC inc.
+      if ((std::size_t)o.a >= all.size())
+        refuse("pap of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
+      const Fun &tgt = all[(std::size_t)o.a];
+      if (o.args.size() > tgt.params.size())
+        refuse("pap of " + tgt.name + " with more captures than parameters not lowered yet");
+      std::string dst = reg();
+      locp(o.dst, dst);
+      out << "  (eval (call void &\"leanrt_closure\" " << dst << " (const long " << o.a << ") (const long "
+          << tgt.params.size() << ") (const long " << o.args.size() << ")))\n";
+      for (std::size_t i = 0; i < o.args.size(); ++i) {
+        std::string si = reg();
+        locp(o.args[i], si);
+        out << "  (eval (call void &\"leanrt_capture\" " << dst << " (const long " << i << ") " << si << "))\n";
+      }
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Apply) {
+      // Unknown-function application through the per-module apply switch.
+      std::string dst = reg(), fnp = reg(), argp = reg();
+      locp(o.dst, dst);
+      locp(o.a, fnp);
+      if (o.args.empty()) {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+      } else {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string di = reg(), si = reg();
+          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          locp(o.args[i], si);
+          out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+        }
+      }
+      out << "  (eval (call void &\"leanrt_apply\" " << dst << " " << fnp << " (const long " << o.args.size() << ") "
+          << argp << "))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Extern) {
+      // Direct extern call with the runtime-helper convention NAME(dst, args...).
+      std::string dst = reg(), argp = reg();
+      locp(o.dst, dst);
+      if (o.args.empty()) {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+      } else {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string di = reg(), si = reg();
+          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          locp(o.args[i], si);
+          out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+        }
+      }
+      out << "  (eval (call void &\"" << o.ext << "\" " << dst << " " << argp << "))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Ctor) {
+      // Heap constructor: {rc, tag, nfields, fields...}; the LO holds the pointer
+      // (CTOR tag). RC: fresh (rc=1), no dec yet (documented leak).
+      std::string dst = reg();
+      locp(o.dst, dst);
+      out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
+          << o.args.size() << ")))\n";
+      for (std::size_t i = 0; i < o.args.size(); ++i) {
+        std::string si = reg();
+        locp(o.args[i], si);
+        out << "  (eval (call void &\"leanrt_cstore\" " << dst << " (const long " << i << ") " << si << "))\n";
+      }
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Proj) {
+      // Field load: dst = fields[I] of the heap object in slot A.
+      std::string dst = reg(), src = reg();
+      locp(o.dst, dst);
+      locp(o.a, src);
+      out << "  (eval (call void &\"leanrt_cfield\" " << dst << " " << src << " (const long " << o.b << ")))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Ctag) {
+      // Heap ctor index: dst = small(heap_tag(src)). Non-closure heap object.
+      std::string dst = reg(), src = reg();
+      locp(o.dst, dst);
+      locp(o.a, src);
+      out << "  (eval (call void &\"leanrt_ctag\" " << dst << " " << src << "))\n";
+      if (o.dst < nloc) {
+        small[(std::size_t)o.dst] = 1;
+        if (use_lloc) {
+          std::string lp = reg(), ap = reg(), lv = reg();
+          llocp(o.dst, lp);
+          out << "  (let " << ap << " (ptr long) (offset " << dst << " 8))\n";
+          out << "  (let " << lv << " long (load long " << ap << "))\n";
+          out << "  (store long " << lp << " " << lv << ")\n";
+        }
+      }
+    } else if (o.kind == Op::Kind::World) {
+      // The World token: unique per token value, never small.
+      std::string p = reg(), t = reg(), a = reg(), b = reg();
+      locp(o.dst, p);
+      field(p, 0, t);
+      field(p, 8, a);
+      field(p, 16, b);
+      std::string tok = reg(), one = reg();
+      out << "  (let " << tok << " long (call long &\"leanrt_world_token\"))\n";
+      out << "  (let " << one << " long (const long 1))\n";
+      out << "  (store long " << t << " (const long 8))\n";
+      out << "  (store long " << a << " " << tok << ")\n";
+      out << "  (store long " << b << " (const long 0))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Tagof) {
+      std::string sp = reg(), tp = reg(), tv = reg(), dp = reg();
+      locp(o.a, sp);
+      locp(o.dst, dp);
+      out << "  (let " << tp << " (ptr long) (offset " << sp << " 0))\n";
+      out << "  (let " << tv << " long (load long " << tp << "))\n";
+      std::string t = reg(), a = reg(), b = reg();
+      field(dp, 0, t);
+      field(dp, 8, a);
+      field(dp, 16, b);
+      out << "  (store long " << t << " (const long 1))\n";
+      out << "  (store long " << a << " " << tv << ")\n";
+      out << "  (store long " << b << " (const long 0))\n";
+      if (o.dst < nloc) {
+        small[(std::size_t)o.dst] = 1;
+        if (use_lloc) {
+          std::string lp = reg();
+          llocp(o.dst, lp);
+          out << "  (store long " << lp << " " << tv << ")\n";
+        }
+      }
     } else if (o.kind == Op::Kind::If) {
       // Condition: nonzero payload means true. Non-small conditions trap via
       // unreachable (subset boundary, documented): only 0/1 small-Nats flow here.
@@ -923,6 +1285,22 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
     out << "\n" << lower_fun(mod.fns[k], (int)k, mod.fns, k == 0) << "\n";
     if (mod.fns[k].unboxed) out << "\n" << lower_fun_ub(mod.fns[k], (int)k, mod.fns) << "\n";
+  }
+  // The per-module apply switch: leanrt_apply unpacks a closure and tail-calls
+  // here with (fn_id, dst, argv). Unknown ids are unreachable by construction
+  // (the runtime checks the range against NFUNS).
+  {
+    std::ostringstream apply;
+    apply << "(function \"leanf_apply\" (ret void) (params (param %0 \"fid\" long) (param %1 \"ret\" (ptr (struct \"LO\"))) (param %2 \"argv\" (ptr (struct \"LO\"))))\n";
+    apply << "  (switch %0 (body";
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      // Each arm ends with (break): unlike user switches (C fallthrough), the
+      // dispatcher must not fall through to the next callee.
+      apply << " (case (const long " << k << ")) (eval (call void &\"leanf_" << k << "\" %1 %2)) (break)";
+    }
+    // Closes: default, body, switch; then the function itself.
+    apply << " (default (unreachable))))\n)\n";
+    out << "\n" << apply.str() << "\n";
   }
   return out.str();
 }

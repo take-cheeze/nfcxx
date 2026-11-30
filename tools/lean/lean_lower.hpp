@@ -10,6 +10,14 @@
 //     (sub|mul|div|mod DST A B)  same shape as add (Nat div/mod panic on zero, sub saturates)
 //     (eq|lt DST A B)            DST = (A==B)/(A<B) as 0/1 small-Nat, inline + leanrt_nat_cmp fallback
 //     (call DST F A...)          DST = leanf_F(params A...); F is a module function index
+//     (pap DST F ARITY CAP...)   DST = closure of F capturing CAPs (ARITY = F params)
+//     (apply DST FN ARG...)      DST = apply closure FN to ARGs (via leanf_apply)
+//     (extern DST NAME ARG...)   DST = NAME(DST, ARGS...) direct runtime helper call
+//     (world DST)                DST = the World token (for IO actions)
+//     (tagof DST SRC)            DST = small-Nat tag of SRC (for casing runtime sums)
+//     (ctor DST TAG F...)        DST = heap object {tag, fields...} (TAG = ctor index)
+//     (proj DST SRC I)           DST = field I of heap object SRC (0-based)
+//     (ctag DST SRC)             DST = small-Nat ctor index of heap object SRC
 //     (if C (then T...) [(else E...)])   if slot C != 0 run T ops else E ops
 //     (switch V (case K OPS...)... [(default OPS...)])  C fallthrough arms
 //     (loop (body B...) (step S...))     with (break)/(continue)
@@ -33,10 +41,11 @@ namespace lean {
 
 // One LCNF-level operation inside a Fun body.
 struct Op {
-  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return, Eq, Lt, If, Switch, Loop, Goto, Label, Break, Continue, Unreachable } kind = Kind::Const;
+  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return, Eq, Lt, If, Switch, Loop, Goto, Label, Break, Continue, Unreachable, Pap, Apply, Extern, World, Tagof, Ctor, Proj, Ctag } kind = Kind::Const;
   long dst = 0;              // Const/Add/Sub/Mul/Div/Mod/Call/Eq/Lt: destination slot
   long a = 0, b = 0;         // Add/Sub/Mul/Div/Mod/Eq/Lt: operand slots; Call: callee index in a
   std::vector<long> args;    // Call: argument slots
+  std::string ext;           // Extern: the runtime helper name
   long value = 0;            // Const: the small integer value
   int value_kind = 1;        // Const: LO tag (1 small-Nat, 2 bool, 3 unit)
   // If: cond slot in a; then/else op lists. Switch: scrutinee in a; cases.

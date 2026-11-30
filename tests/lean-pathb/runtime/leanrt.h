@@ -22,23 +22,41 @@ enum {
   LEANRT_CTOR = 4,
   LEANRT_CLOSURE = 5,
   LEANRT_BIGNUM = 6,
-  LEANRT_STRING = 7
+  LEANRT_STRING = 7,
+  LEANRT_WORLD = 8,
+  LEANRT_RESULT_OK = 9,
+  LEANRT_RESULT_ERROR = 10
 };
 
 /* The module's code, lowered: leanf_0 runs the module, leanf_K is the K-th LCNF FunDecl.
  * Declared by the driver; defined by the compiled IR, not by leanrt.c. */
 void leanf_0(LO *ret, LO *args);
 
-/* RC: explicit, emitted by the lowering around borrows; mirror of lean_inc/lean_dec. */
+/* RC: refcount field on heap objects; inc on capture. No dec yet: values leak
+ * (like mpy's "no GC yet: kept"); precise decrements need LCNF liveness. */
 void leanrt_inc(LO *o);
 void leanrt_dec(LO *o);
 int leanrt_is_exclusive(LO *o);
 
-/* Closures/pap: lowered from LCNF fun/jp values used as values. */
-void leanrt_closure(LO *dst, long fn_id, long ncap);
+/* Closures/pap: uniform function values. A closure is a heap object {rc, fn_id,
+ * arity, ncaps, caps[]}; every function value (including a bare top-level
+ * reference) is one. leanrt_apply unpacks and tail-calls the per-module
+ * leanf_apply switch. Arity mismatch panics, like Lean. */
+void leanrt_closure(LO *dst, long fn_id, long arity, long ncap);
 void leanrt_capture(LO *dst, long i, LO *v);
-void leanrt_pap(LO *dst, LO *fn, long nargs, LO *args);
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args);
+
+/* World token + Result for IO actions. The token is unique per call; Result
+ * carries the payload inline (small values and pointers alike, no inc). */
+long leanrt_world_token(void);
+void leanrt_io_monomsnow(LO *dst, LO *world);
+
+/* Heap constructors: {rc, tag, nfields, fields...} with the LO holding the
+ * pointer (CTOR tag). cstoreincs the stored value; no dec yet (leak). */
+void leanrt_ctor(LO *dst, long tag, long nfields);
+void leanrt_cstore(LO *dst, long i, LO *v);
+void leanrt_cfield(LO *dst, LO *src, long i);
+void leanrt_ctag(LO *dst, LO *src);
 
 /* Bignum fallback: small-Nat fast path is inline IR; overflow calls these (GMP). */
 void leanrt_nat_add(LO *dst, LO *a, LO *b);
