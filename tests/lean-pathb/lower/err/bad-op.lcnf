@@ -1,0 +1,3 @@
+(lcnf test)
+(fun main (params) (locals 1)
+  (blit 0 0))
