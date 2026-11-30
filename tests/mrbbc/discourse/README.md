@@ -31,3 +31,23 @@ GitUrl's singleton-class wrapper becomes an explicit singleton method, preservin
 lexical constant lookup is not implemented in mrbbc, immutable fixture constants are also mirrored at Object; this
 does not test lexical shadowing or constant reassignment. These dependencies are explicit so passing these tests
 cannot be mistaken for compiling the complete upstream files or booting Discourse.
+
+## Email text helpers
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb` tests the unchanged `Email.is_valid?`, `obfuscate`,
+`obfuscate_part` and `cleanup_alias` methods extracted from the pinned `email.rb` snapshot. The reference loads
+the original complete file; the unused `mail` require is satisfied by an empty fixture because no parsing methods
+are called. `EmailAddressValidator.valid_value?` is a controlled validity flag on both sides. This tests the real
+String type guard, obfuscation and alias-cleanup behavior, not email-address validity or MIME parsing.
+
+The 30 cases run in all layouts and GC modes (180 comparisons): masking lengths, multiple domain components,
+preserved top-level domains, rejected addresses, non-String inputs and alias punctuation/Unicode. Obfuscation
+inputs are ASCII; the runtime's byte-based String indexing is not equivalent to CRuby character indexing for
+internationalized addresses. Alias cleanup includes UTF-8 text because it does not index or count characters.
+
+The supporting primitive tests check rightmost String partition, in-place Array mapping and String/Class type
+checks, plus mutation, frozen receivers, invalid types/arities and unsupported construction/enumeration. `map!`
+follows the pinned mruby's initial-length loop: appended elements are not visited and a frozen empty array is
+returned unchanged. The mutation fixture's `.want` was recorded with the pinned mruby interpreter; these cases
+are deliberately not compared with MRI's different mutation semantics. `String.new` remains explicitly refused
+at runtime, as does subclassing core String; exposing the constant must not create incorrectly tagged objects.
