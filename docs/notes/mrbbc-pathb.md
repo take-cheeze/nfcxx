@@ -131,6 +131,14 @@ not a complete configuration snapshot; arbitrary environment values and generate
 `ruby tests/mrbbc/discovery/run.rb` checks load order, require-once, autoload, eval, input hashes, repeatability, Bundler-style re-exec and failures
 without Discourse dependencies. The generic recorder is also available as `scripts/world-discover.rb --root DIR --output FILE`.
 
+Method-level native coverage is available with `bundle exec ruby tests/bc2cpp/mrbbc_discourse.rb`: 36 cases compare
+Git URL normalization, tracking-query filtering and normalized paths from hash-checked snapshots of the pinned
+Discourse source against the original files under CRuby. All cases run in three layouts with default/stress GC.
+The native route adds block-form `Array#reject`, including receiver mutation, break/return and program overrides;
+blockless enumeration and argument forms remain refused. The test supplies explicit query/Set/URI dependency
+facades and immutable constant aliases; it does not establish Rails or Discourse boot coverage. The precise
+adapter boundaries and provenance are documented in `tests/mrbbc/discourse/README.md`.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see

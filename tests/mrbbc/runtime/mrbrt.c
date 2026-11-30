@@ -4192,7 +4192,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : "each";
+  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : "reject";
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4210,13 +4210,15 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   roots[0] = *recv;
   roots[1] = *blk;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
-  if (method == MRBBC_I_MAP) roots[2] = new_ary_value(ary_of(&roots[0])->len);
+  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT) roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < ary_of(&roots[0])->len; i++) {
     roots[3] = ary_of(&roots[0])->items[i];
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
     if (method == MRBBC_I_MAP) mrbbc_ary_push(&roots[2], &roots[4]);
+    if (method == MRBBC_I_REJECT && (tag_of(&roots[4]) == MRBBC_NIL || tag_of(&roots[4]) == MRBBC_FALSE))
+      mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
       roots[2] = roots[3];
       break;
