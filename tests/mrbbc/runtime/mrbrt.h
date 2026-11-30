@@ -292,6 +292,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
  * one truncates (RangeError out of range, as mrb_as_int gives). No program code runs in these. */
 enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE };
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
+/* Array#join of recv with the separator sep (nil for none, else a String, as mrb_get_args "|S!" gives). */
+void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
 
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
  * returns on an error. dst may alias a or b. */
