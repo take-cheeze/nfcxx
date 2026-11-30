@@ -22,16 +22,8 @@
 #include <gmp.h>
 #endif
 
-void leanrt_inc(LO *o) { (void)o; }
-void leanrt_dec(LO *o) { (void)o; }
-int leanrt_is_exclusive(LO *o) {
-  (void)o;
-  return 1;
-}
-
-/* Closures: heap objects with a refcount (inc on capture; no dec yet, so they
- * leak like mpy's kept objects). leanf_apply is defined by the compiled module
- * (a switch on fn_id emitted by tools/lean/lean_lower). */
+/* Heap layouts (rc first, like Lean). Defined up front: inc/dec/free below
+ * need them, and capture/cstore/field need inc. */
 typedef struct Clo {
   int64_t rc;
   int64_t fn;
@@ -40,6 +32,168 @@ typedef struct Clo {
   LO caps[];
 } Clo;
 
+typedef struct Ctor {
+  int64_t rc;
+  int64_t tag;
+  int64_t nfields;
+  LO fields[];
+} Ctor;
+
+/* RC: every slot holds one owned reference (or UNBOUND); small values need no
+ * counting. inc shares (caller keeps its ref, new owner takes one); dec
+ * releases, freeing heap objects at zero and cascading to their children.
+ * Bignums carry their rc in a header before the mpz (LO has no room for it). */
+typedef struct BigNum {
+  int64_t rc;
+  mpz_t v;
+} BigNum;
+
+/* Strings: rc header + NUL-terminated chars; LO holds the char* in a and the
+ * length in b. Immutable: shared via inc, freed (chars + header) at zero. */
+typedef struct StrHead {
+  int64_t rc;
+  char chars[];
+} StrHead;
+
+static const char *str_chars(const LO *o) { return (const char *)o->a; }
+
+static StrHead *str_head(const char *p) { return (StrHead *)(p - sizeof(int64_t)); }
+
+void leanrt_inc(LO *o) {
+  switch (o->tag) {
+    case LEANRT_CTOR:
+      if (o->a) ((Ctor *)o->a)->rc++;
+      break;
+    case LEANRT_CLOSURE:
+      if (o->a) ((Clo *)o->a)->rc++;
+      break;
+    case LEANRT_BIGNUM:
+      if (o->a) ((BigNum *)o->a)->rc++;
+      break;
+    case LEANRT_STRING:
+      if (o->a) str_head(str_chars(o))->rc++;
+      break;
+    default:
+      break;  // small/unit/bool/world/result payloads: nothing to count
+  }
+}
+
+static void leanrt_free_obj(LO *o);
+
+void leanrt_dec(LO *o) {
+  int64_t *rcp = NULL;
+  switch (o->tag) {
+    case LEANRT_CTOR:
+      if (!o->a) return;
+      rcp = &((Ctor *)o->a)->rc;
+      break;
+    case LEANRT_CLOSURE:
+      if (!o->a) return;
+      rcp = &((Clo *)o->a)->rc;
+      break;
+    case LEANRT_BIGNUM:
+      if (!o->a) return;
+      rcp = &((BigNum *)o->a)->rc;
+      break;
+    case LEANRT_STRING:
+      if (!o->a) return;
+      rcp = &str_head(str_chars(o))->rc;
+      break;
+    default:
+      return;  // small/unit/bool/world/result payloads and UNBOUND: nothing to free
+  }
+  if (--(*rcp) == 0) leanrt_free_obj(o);
+}
+
+static void leanrt_free_obj(LO *o) {
+  if (o->tag == LEANRT_CTOR) {
+    Ctor *c = (Ctor *)o->a;
+    for (long i = 0; i < c->nfields; i++) leanrt_dec(&c->fields[i]);
+    free(c);
+  } else if (o->tag == LEANRT_CLOSURE) {
+    Clo *c = (Clo *)o->a;
+    for (long i = 0; i < c->ncaps; i++) leanrt_dec(&c->caps[i]);
+    free(c);
+  } else if (o->tag == LEANRT_BIGNUM) {
+#ifdef LEANRT_HAVE_GMP
+    BigNum *b = (BigNum *)o->a;
+    mpz_clear(b->v);
+    free(b);
+#else
+    (void)o;
+#endif
+  } else if (o->tag == LEANRT_STRING) {
+    free(str_head(str_chars(o)));
+  }
+  o->tag = LEANRT_UNBOUND;
+  o->a = 0;
+  o->b = 0;
+}
+
+int leanrt_is_exclusive(LO *o) {
+  if (o->tag == LEANRT_CTOR && o->a) return ((Ctor *)o->a)->rc <= 1;
+  if (o->tag == LEANRT_CLOSURE && o->a) return ((Clo *)o->a)->rc <= 1;
+  if (o->tag == LEANRT_BIGNUM && o->a) return ((BigNum *)o->a)->rc <= 1;
+  if (o->tag == LEANRT_STRING && o->a) return str_head(str_chars(o))->rc <= 1;
+  return 1;
+}
+
+/* Strings: copy bytes into a fresh rc-headed buffer (immutable, shared).
+ * `len` excludes the NUL; the stored copy is NUL-terminated for C use. */
+void leanrt_string_lit(LO *dst, const char *bytes, long len) {
+  if (!bytes || len < 0) leanrt_panic("bad string literal");
+  StrHead *h = malloc(sizeof(StrHead) + (size_t)len + 1);
+  if (!h) leanrt_panic("out of memory");
+  h->rc = 1;
+  memcpy(h->chars, bytes, (size_t)len);
+  h->chars[len] = 0;
+  dst->tag = LEANRT_STRING;
+  dst->a = (int64_t)h->chars;
+  dst->b = len;
+}
+
+void leanrt_string_append(LO *dst, LO *argv) {
+  LO *a = &argv[0], *b = &argv[1];
+  if (a->tag != LEANRT_STRING || b->tag != LEANRT_STRING) leanrt_panic("append of a non-String value");
+  long la = a->b, lb = b->b;
+  StrHead *h = malloc(sizeof(StrHead) + (size_t)(la + lb) + 1);
+  if (!h) leanrt_panic("out of memory");
+  h->rc = 1;
+  memcpy(h->chars, str_chars(a), (size_t)la);
+  memcpy(h->chars + la, str_chars(b), (size_t)lb);
+  h->chars[la + lb] = 0;
+  dst->tag = LEANRT_STRING;
+  dst->a = (int64_t)h->chars;
+  dst->b = la + lb;
+}
+
+/* IO.println for String messages: prints + newline, returns
+ * `EStateM.Result.ok ((), world)` (cidx 0, fields [value, world]) so `bind`
+ * sees success and threads the same world token through. Non-String messages
+ * are refused loudly (ToString on other types is not lowered yet). */
+void leanrt_io_println(LO *dst, LO *argv) {
+  LO *msg = &argv[0], *world = &argv[1];
+  if (msg->tag != LEANRT_STRING) leanrt_panic("println of a non-String value not lowered yet");
+  fputs(str_chars(msg), stdout);
+  fputc('\n', stdout);
+  Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
+  if (!c) leanrt_panic("out of memory");
+  c->rc = 1;
+  c->tag = 0;  // EStateM.Result.ok
+  c->nfields = 2;
+  c->fields[0].tag = LEANRT_UNIT;
+  c->fields[0].a = 0;
+  c->fields[0].b = 0;
+  c->fields[1] = *world;
+  leanrt_inc(&c->fields[1]);  // the Result owns the world now
+  dst->tag = LEANRT_CTOR;
+  dst->a = (int64_t)c;
+  dst->b = 0;
+}
+
+/* Closures: heap objects with a refcount (inc on capture, above).
+ * leanf_apply is defined by the compiled module (a switch on fn_id emitted
+ * by tools/lean/lean_lower). */
 void leanrt_closure(LO *dst, long fn_id, long arity, long ncap) {
   if (ncap < 0 || arity < ncap) leanrt_panic("bad closure arity");
   Clo *c = malloc(sizeof(Clo) + (size_t)(ncap > 0 ? ncap : 1) * sizeof(LO));
@@ -62,7 +216,9 @@ void leanrt_capture(LO *dst, long i, LO *v) {
   if (dst->tag != LEANRT_CLOSURE) leanrt_panic("capture into a non-closure");
   Clo *c = (Clo *)dst->a;
   if (i < 0 || i >= c->ncaps) leanrt_panic("capture out of range");
+  leanrt_dec(&c->caps[i]);  // release any previous value (UNBOUND is a no-op)
   c->caps[i] = *v;
+  leanrt_inc(&c->caps[i]);  // the closure owns a reference now
 }
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
@@ -96,14 +252,8 @@ void leanrt_io_monomsnow(LO *dst, LO *world) {
 }
 
 /* Heap constructors for general inductives. Layout mirrors closures: a header
- * plus a flexible field array. Field stores inc (no dec: leak, documented). */
-typedef struct Ctor {
-  int64_t rc;
-  int64_t tag;
-  int64_t nfields;
-  LO fields[];
-} Ctor;
-
+ * plus a flexible field array. Field stores take ownership (inc); freeing a
+ * constructor decs its fields (cascade in leanrt_free_obj, above). */
 void leanrt_ctor(LO *dst, long tag, long nfields) {
   if (nfields < 0) leanrt_panic("bad constructor arity");
   Ctor *c = malloc(sizeof(Ctor) + (size_t)(nfields > 0 ? nfields : 1) * sizeof(LO));
@@ -129,13 +279,16 @@ static Ctor *as_ctor(const LO *o, const char *what) {
 void leanrt_cstore(LO *dst, long i, LO *v) {
   Ctor *c = as_ctor(dst, "store into a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  leanrt_dec(&c->fields[i]);  // release any previous value (UNBOUND is a no-op)
   c->fields[i] = *v;
+  leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
 
 void leanrt_cfield(LO *dst, LO *src, long i) {
   Ctor *c = as_ctor(src, "projection of a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
   *dst = c->fields[i];
+  leanrt_inc(dst);  // the destination slot owns a reference now
 }
 
 void leanrt_ctag(LO *dst, LO *src) {
@@ -174,10 +327,10 @@ static void set_small(LO *dst, int64_t v) {
 }
 
 #ifdef LEANRT_HAVE_GMP
-/* Bignum payload: a mpz_t* in a (allocated, refcounted coarsely: never freed in v0). */
+/* Bignum payload: a BigNum* (rc + mpz) in a, freed by leanrt_dec at zero. */
 static void to_mpz(mpz_t r, const LO *o) {
   if (o->tag == LEANRT_BIGNUM) {
-    mpz_set(r, *(mpz_t *)o->a);
+    mpz_set(r, ((BigNum *)o->a)->v);
   } else {
     mpz_set_si(r, o->a);
   }
@@ -188,12 +341,18 @@ static void set_mpz(LO *dst, const mpz_t v) {
     set_small(dst, mpz_get_si(v));
     return;
   }
-  mpz_t *p = malloc(sizeof(mpz_t));
-  if (!p) leanrt_panic("out of memory");
-  mpz_init_set(*p, v);
+  BigNum *b = malloc(sizeof(BigNum));
+  if (!b) leanrt_panic("out of memory");
+  b->rc = 1;
+  mpz_init_set(b->v, v);
   dst->tag = LEANRT_BIGNUM;
-  dst->a = (int64_t)p;
+  dst->a = (int64_t)b;
   dst->b = 0;
+}
+
+const void *leanrt_bignum_mpz(const LO *o) {
+  if (o->tag != LEANRT_BIGNUM || o->a == 0) return NULL;
+  return ((const BigNum *)o->a)->v;
 }
 
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
@@ -441,7 +600,371 @@ static int tier_mkdirp(char *d) {
 /* Codegen: one fun's ops -> C with hoisted small-Nat fast paths.
  * Slots are C locals sN (tag in stN): const materializes both; add/sub/mul use
  * __int128 with a SMALL_MAX check, else the generic helper; div/mod check zero
- * (panic, like the generic); call/return unsupported -> -1 (no tier version). */
+ * (panic, like the generic). Control flow (if/switch/loop/goto/label/break/
+ * continue), copy, and calls to boxed leanf_F are supported; heap ops
+ * (pap/apply/extern/ctor/proj/ctag/str/world/tagof) refuse a tier version.
+ * RC mirrors the generic path (entry incs, dec-before-write, exit decs) so
+ * tiered code frees exactly like generic code. */
+typedef struct TierTok {
+  int kind; /* 0=lparen 1=rparen 2=atom 3=string */
+  char text[64];
+} TierTok;
+
+static int tier_lex(const char *p, TierTok *toks, int cap) {
+  int n = 0;
+  while (*p) {
+    if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+      p++;
+      continue;
+    }
+    if (n >= cap) return -1;
+    if (*p == '(') {
+      toks[n++].kind = 0;
+      p++;
+    } else if (*p == ')') {
+      toks[n++].kind = 1;
+      p++;
+    } else if (*p == '"') {
+      p++;
+      size_t k = 0;
+      while (*p && *p != '"' && k + 1 < sizeof toks[0].text) toks[n].text[k++] = *p++;
+      toks[n].text[k] = 0;
+      if (*p == '"') p++;
+      toks[n].kind = 3;
+      n++;
+    } else {
+      size_t k = 0;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '(' && *p != ')' &&
+             k + 1 < sizeof toks[0].text)
+        toks[n].text[k++] = *p++;
+      toks[n].text[k] = 0;
+      toks[n].kind = 2;
+      n++;
+    }
+  }
+  return n;
+}
+
+typedef struct TierCtx {
+  char *src;
+  size_t cap;
+  size_t n;
+  long nlocal;
+  long fn_id;
+  int lab;
+  int failed;
+  /* loop context stack for break/continue (goto-based loops, matching the
+   * generic lowering where continue runs step first). */
+  int loop_exit[16];
+  int loop_step[16];
+  int loop_depth;
+  int sw_depth; /* inside a C switch: break is C break, not goto exit */
+} TierCtx;
+
+#define TEMIT(c, ...)                                                                                         \
+  do {                                                                                                        \
+    int w = snprintf((c)->src + (c)->n, (c)->n < (c)->cap ? (c)->cap - (c)->n : 0, __VA_ARGS__);               \
+    if (w < 0 || (c)->n + (size_t)w >= (c)->cap) (c)->failed = 1;                                             \
+    else (c)->n += (size_t)w;                                                                                 \
+  } while (0)
+
+/* Recursive tier emitter over the tokenized dump. Returns the position after
+ * the form, or -1 on refuse. Heap ops (pap/apply/extern/ctor/proj/ctag/str/
+ * world/tagof) refuse: the C tier cannot provide their RC/heap semantics
+ * cheaply (ub bails identically); control flow, copy, calls, and Nat ops emit. */
+static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos);
+static int tier_emit_branch(TierCtx *c, TierTok *toks, int ntok, int pos, const char *name);
+
+static long tier_tok_long(TierTok *toks, int ntok, int *pos) {
+  if (*pos >= ntok || toks[*pos].kind != 2) return -2;
+  char *e = NULL;
+  long v = strtol(toks[*pos].text, &e, 0);
+  if (e == toks[*pos].text || *e) return -2;
+  (*pos)++;
+  return v;
+}
+
+static int tier_expect(TierTok *toks, int ntok, int *pos, int kind) {
+  if (*pos >= ntok || toks[*pos].kind != kind) return -1;
+  (*pos)++;
+  return 0;
+}
+
+static int tier_slot_ok(TierCtx *c, long s) { return s >= 0 && s < c->nlocal; }
+
+/* (dec s) before overwrite, mirroring the generic path (frees old bignums). */
+static void tier_dec(TierCtx *c, long d) { TEMIT(c, "leanrt_dec(&s[%ld]);\n", d); }
+
+static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
+  while (pos < ntok) {
+    if (toks[pos].kind == 1) return pos + 1; /* ')' closes the enclosing list */
+    if (tier_expect(toks, ntok, &pos, 0) < 0) return -1; /* '(' */
+    if (pos >= ntok || toks[pos].kind != 2) return -1;
+    const char *op = toks[pos++].text;
+    if (!strcmp(op, "const")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      long v = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || v == -2 || !tier_slot_ok(c, d)) return -1;
+      /* optional trailing bool/unit marker */
+      int is_bool = 0, is_unit = 0;
+      if (pos < ntok && toks[pos].kind == 2) {
+        if (!strcmp(toks[pos].text, "bool")) {
+          is_bool = 1;
+          pos++;
+        } else if (!strcmp(toks[pos].text, "unit")) {
+          is_unit = 1;
+          pos++;
+        }
+      }
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      tier_dec(c, d);
+      if (is_bool) TEMIT(c, "s[%ld].tag=2;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=2;\n", d, d, v, d, d);
+      else if (is_unit) TEMIT(c, "s[%ld].tag=3;s[%ld].a=0;s[%ld].b=0;t[%ld]=3;\n", d, d, d, d);
+      else TEMIT(c, "s[%ld].tag=1;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=1;\n", d, d, v, d, d);
+    } else if (!strcmp(op, "add") || !strcmp(op, "sub") || !strcmp(op, "mul") || !strcmp(op, "div") ||
+               !strcmp(op, "mod") || !strcmp(op, "eq") || !strcmp(op, "lt")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      long a = tier_tok_long(toks, ntok, &pos);
+      long b = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || a == -2 || b == -2) return -1;
+      if (!tier_slot_ok(c, d) || !tier_slot_ok(c, a) || !tier_slot_ok(c, b)) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      tier_dec(c, d);
+      if (!strcmp(op, "eq") || !strcmp(op, "lt")) {
+        TEMIT(c, "{long x=s[%ld].a,y=s[%ld].a;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
+        TEMIT(c, "if(ok){s[%ld].tag=1;s[%ld].a=(x%sy)?1:0;s[%ld].b=0;t[%ld]=1;}\n", d, d,
+              !strcmp(op, "eq") ? "=" : "<", d, d);
+        TEMIT(c, "else{LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(s[%ld].tag==1);}}\n", a, b, op,
+              d, d, d);
+      } else {
+        TEMIT(c, "{__int128 x=s[%ld].a,y=s[%ld].a,r;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
+        TEMIT(c, "if(ok){");
+        if (!strcmp(op, "add")) TEMIT(c, "r=x+y;");
+        else if (!strcmp(op, "sub")) TEMIT(c, "r=x-y;if(r<0)r=0;");
+        else if (!strcmp(op, "mul")) TEMIT(c, "r=x*y;");
+        else if (!strcmp(op, "div")) TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x/y;");
+        else TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x%%y;");
+        TEMIT(c, "if(r>=0&&r<=0x7FFFFFFFFFFFFFFFLL){s[%ld].tag=1;s[%ld].a=(long)r;s[%ld].b=0;t[%ld]=1;}\n", d,
+              d, d, d);
+        TEMIT(c, "else ok=0;}\n");
+        TEMIT(c, "if(!ok){LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(s[%ld].tag==1);}}\n", a,
+              b, op, d, d, d);
+      }
+    } else if (!strcmp(op, "call")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      long f = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || f == -2) return -1;
+      if (!tier_slot_ok(c, d) || f < 0 || f >= 256) return -1;
+      /* collect args (may include -1 erased dummies) */
+      long args[64];
+      int nargs = 0;
+      while (pos < ntok && toks[pos].kind == 2) {
+        if (nargs >= 64) return -1;
+        long v = tier_tok_long(toks, ntok, &pos);
+        if (v == -2 && strcmp(toks[pos - 1].text, "-1")) return -1;
+        args[nargs++] = v;
+      }
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      /* argv borrows from s[] (valid for the call); callee owns via entry incs. */
+      tier_dec(c, d);
+      TEMIT(c, "{LO av[%d];for(long k=0;k<%d;k++){long q;}\n", nargs > 0 ? nargs : 1, nargs);
+      TEMIT(c, "for(long k=0;k<%d;k++)av[k].tag=0,av[k].a=0,av[k].b=0;\n", nargs);
+      for (int i = 0; i < nargs; i++) {
+        if (args[i] < 0) {
+          TEMIT(c, "av[%d].tag=1;av[%d].a=0;av[%d].b=0;\n", i, i, i);
+        } else {
+          if (!tier_slot_ok(c, args[i])) return -1;
+          TEMIT(c, "av[%d]=s[%ld];\n", i, args[i]);
+        }
+      }
+      TEMIT(c, "leanrt_note_call(%ld);leanf_%ld(&s[%ld],av);t[%ld]=(s[%ld].tag==1&&s[%ld].a>=0);}\n", f, f,
+            d, d, d, d);
+    } else if (!strcmp(op, "return")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || !tier_slot_ok(c, d)) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      /* Ownership moves to the caller: inc, then release every other slot.
+       * No closing brace here: tier_gen closes the function once at the end
+       * (returns may nest inside arms; trailing code after them parses but
+       * never runs). */
+      TEMIT(c, "*d=s[%ld];leanrt_inc(d);for(i=0;i<%ld;i++){if(i!=%ld)leanrt_dec(&s[i]);}return 1;\n", d,
+            c->nlocal, d);
+    } else if (!strcmp(op, "copy")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      long s0 = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || s0 == -2 || !tier_slot_ok(c, d) || !tier_slot_ok(c, s0)) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      if (d != s0) {
+        tier_dec(c, d);
+        TEMIT(c, "s[%ld]=s[%ld];leanrt_inc(&s[%ld]);\n", d, s0, d);
+      }
+    } else if (!strcmp(op, "inc")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || !tier_slot_ok(c, d)) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      TEMIT(c, "leanrt_inc(&s[%ld]);\n", d);
+    } else if (!strcmp(op, "dec")) {
+      long d = tier_tok_long(toks, ntok, &pos);
+      if (d == -2 || !tier_slot_ok(c, d)) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      TEMIT(c, "leanrt_dec(&s[%ld]);\n", d);
+    } else if (!strcmp(op, "if")) {
+      long cond = tier_tok_long(toks, ntok, &pos);
+      if (cond == -2 || !tier_slot_ok(c, cond)) return -1;
+      /* (if C (then T...) [(else E...)]). Match generic semantics: trap on
+       * non-small conditions (the generic emits an unreachable guard). */
+      TEMIT(c, "{if(s[%ld].tag!=1)leanrt_panic(\"tier: non-small if\");if(s[%ld].a){\n", cond, cond);
+      pos = tier_emit_branch(c, toks, ntok, pos, "then");
+      if (pos < 0) return -1;
+      if (pos < ntok && toks[pos].kind == 0) {
+        /* peek (else ...): check without consuming */
+        int save = pos + 1;
+        if (save < ntok && toks[save].kind == 2 && !strcmp(toks[save].text, "else")) {
+          TEMIT(c, "}else{\n");
+          pos = tier_emit_branch(c, toks, ntok, pos, "else");
+          if (pos < 0) return -1;
+        }
+      }
+      TEMIT(c, "}}\n");
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+    } else if (!strcmp(op, "switch")) {
+      long v = tier_tok_long(toks, ntok, &pos);
+      if (v == -2 || !tier_slot_ok(c, v)) return -1;
+      /* (switch V (body (case (const long K) OPS...)... [(default OPS...)])).
+       * C switch with fallthrough (no breaks), matching the dump's C semantics.
+       * Tag-guarded like the generic path (non-small scrutinee traps). */
+      if (tier_expect(toks, ntok, &pos, 0) < 0) return -1; /* (body */
+      if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, "body")) return -1;
+      pos++;
+      TEMIT(c, "{long sv;if(s[%ld].tag!=1)leanrt_panic(\"tier: non-small switch\");sv=s[%ld].a;\n", v, v);
+      TEMIT(c, "switch(sv){\n");
+      c->sw_depth++;
+      while (pos < ntok && toks[pos].kind == 0) {
+        pos++; /* '(' */
+        if (pos >= ntok || toks[pos].kind != 2) {
+          c->sw_depth--;
+          return -1;
+        }
+        if (!strcmp(toks[pos].text, "case")) {
+          pos++;
+          /* K is (const long K) */
+          if (tier_expect(toks, ntok, &pos, 0) < 0) {
+            c->sw_depth--;
+            return -1;
+          }
+          if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, "const")) {
+            c->sw_depth--;
+            return -1;
+          }
+          pos++;
+          if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, "long")) {
+            c->sw_depth--;
+            return -1;
+          }
+          pos++;
+          long kv = tier_tok_long(toks, ntok, &pos);
+          if (kv == -2) {
+            c->sw_depth--;
+            return -1;
+          }
+          if (tier_expect(toks, ntok, &pos, 1) < 0) {
+            c->sw_depth--;
+            return -1;
+          }
+          TEMIT(c, "case %ld:{\n", kv);
+          pos = tier_emit_ops(c, toks, ntok, pos);
+          if (pos < 0) {
+            c->sw_depth--;
+            return -1;
+          }
+          TEMIT(c, "}\n");
+        } else if (!strcmp(toks[pos].text, "default")) {
+          pos++;
+          TEMIT(c, "default:{\n");
+          pos = tier_emit_ops(c, toks, ntok, pos);
+          if (pos < 0) {
+            c->sw_depth--;
+            return -1;
+          }
+          TEMIT(c, "}\n");
+        } else {
+          c->sw_depth--;
+          return -1;
+        }
+      }
+      c->sw_depth--;
+      TEMIT(c, "}}\n");
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1; /* ) body */
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1; /* ) switch */
+    } else if (!strcmp(op, "loop")) {
+      /* (loop (body B...) (step S...)) -> head:{B} step:{S} goto head.
+       * continue jumps to step (runs step, then loops), like the generic path. */
+      if (c->loop_depth >= 16) return -1;
+      int my = c->lab++;
+      c->loop_exit[c->loop_depth] = my;
+      c->loop_step[c->loop_depth] = my;
+      c->loop_depth++;
+      TEMIT(c, "head_%d:{\n", my);
+      pos = tier_emit_branch(c, toks, ntok, pos, "body");
+      if (pos < 0) {
+        c->loop_depth--;
+        return -1;
+      }
+      TEMIT(c, "}\nstep_%d:{\n", my);
+      pos = tier_emit_branch(c, toks, ntok, pos, "step");
+      if (pos < 0) {
+        c->loop_depth--;
+        return -1;
+      }
+      TEMIT(c, "}\ngoto head_%d;\nexit_%d:;\n", my, my);
+      c->loop_depth--;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+    } else if (!strcmp(op, "goto")) {
+      long l = tier_tok_long(toks, ntok, &pos);
+      if (l == -2) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      TEMIT(c, "goto l_%ld;\n", l);
+    } else if (!strcmp(op, "label")) {
+      long l = tier_tok_long(toks, ntok, &pos);
+      if (l == -2) return -1;
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      TEMIT(c, "l_%ld:;\n", l);
+    } else if (!strcmp(op, "break")) {
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      /* In a C switch: C break (exits switch). Else: exit innermost loop. */
+      if (c->sw_depth > 0) {
+        TEMIT(c, "break;\n");
+      } else {
+        if (c->loop_depth <= 0) return -1;
+        TEMIT(c, "goto exit_%d;\n", c->loop_exit[c->loop_depth - 1]);
+      }
+    } else if (!strcmp(op, "continue")) {
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      /* Runs step first (generic semantics), so jump to step, not head. */
+      if (c->loop_depth <= 0) return -1;
+      TEMIT(c, "goto step_%d;\n", c->loop_step[c->loop_depth - 1]);
+    } else if (!strcmp(op, "unreachable")) {
+      /* Traps like the generic path (fires only on broken invariants). */
+      if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
+      TEMIT(c, "leanrt_panic(\"tier: unreachable\");\n");
+    } else {
+      /* pap/apply/extern/ctor/proj/ctag/str/world/tagof: refuse. */
+      return -1;
+    }
+    if (c->failed) return -1;
+  }
+  return pos;
+}
+
+/* Emit a named branch: (NAME OPS...) — consumes through the closing paren. */
+static int tier_emit_branch(TierCtx *c, TierTok *toks, int ntok, int pos, const char *name) {
+  if (tier_expect(toks, ntok, &pos, 0) < 0) return -1;
+  if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, name)) return -1;
+  pos++;
+  pos = tier_emit_ops(c, toks, ntok, pos);
+  return pos;
+}
+
 static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
   long nparam = 0, nlocal = 0;
   if (sscanf(ops, "%ld %ld", &nparam, &nlocal) != 2) return -1;
@@ -456,59 +979,39 @@ static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
     n += (size_t)w;                                                                                           \
   } while (0)
   EMIT("#include <stdint.h>\ntypedef struct LO{int64_t tag,a,b;}LO;\n");
+  EMIT("extern void leanrt_inc(LO*);extern void leanrt_dec(LO*);\n");
   EMIT("extern void leanrt_nat_add(LO*,LO*,LO*);\nextern void leanrt_nat_sub(LO*,LO*,LO*);\n");
   EMIT("extern void leanrt_nat_mul(LO*,LO*,LO*);\nextern void leanrt_nat_div(LO*,LO*,LO*);\n");
-  EMIT("extern void leanrt_nat_mod(LO*,LO*,LO*);\nextern void leanrt_panic(const char*);\n");
+  EMIT("extern void leanrt_nat_mod(LO*,LO*,LO*);\nextern void leanrt_nat_eq(LO*,LO*,LO*);\n");
+  EMIT("extern void leanrt_nat_lt(LO*,LO*,LO*);\nextern void leanrt_panic(const char*);\n");
+  EMIT("extern void leanrt_note_call(long);\nextern int leanrt_tier_try(long,LO*,LO*);\n");
+  EMIT("extern void leanrt_register_ops(long,const char*);\n");
+  for (long k = 0; k < 256; k++) EMIT("extern void leanf_%ld(LO*,LO*);\n", k);
   EMIT("int leanf_%ld_tier(LO*d,LO*g){LO s[%ld];int t[%ld];long i;\n", fn_id, nlocal > 0 ? nlocal : 1,
        nlocal > 0 ? nlocal : 1);
+  // Entry guard: all params small-Nat, else miss to generic. This also means
+  // entry copies need no incs (smalls); bignums allocated mid-tier are owned
+  // by their slots and released by dec-before-write/exit decs.
   EMIT("for(i=0;i<%ld;i++){if(g[i].tag!=1||g[i].a<0)return 0;s[i]=g[i];t[i]=1;}\n", nparam);
   EMIT("for(;i<%ld;i++){s[i].tag=0;s[i].a=0;s[i].b=0;t[i]=0;}\n", nlocal);
-  // Parse each (op ...) line from the body.
-  const char *p = body;
-  char line[1024];
-  while (*p) {
-    size_t k = 0;
-    while (*p && *p != '\n' && k + 1 < sizeof line) line[k++] = *p++;
-    if (*p == '\n') p++;
-    line[k] = 0;
-    char op[16];
-    long d = -1, a = -1, b = -1;
-    if (sscanf(line, " ( %15[^ )]", op) != 1) return -1;
-    if (!strcmp(op, "const")) {
-      char extra[16] = "";
-      long v = 0;
-      if (sscanf(line, " ( const %ld %ld %15s", &d, &v, extra) < 2) return -1;
-      if (d < 0 || d >= nlocal) return -1;
-      if (!strcmp(extra, "bool")) EMIT("s[%ld].tag=2;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=2;\n", d, d, v, d, d);
-      else if (!strcmp(extra, "unit")) EMIT("s[%ld].tag=3;s[%ld].a=0;s[%ld].b=0;t[%ld]=3;\n", d, d, d, d);
-      else EMIT("s[%ld].tag=1;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=1;\n", d, d, v, d, d);
-    } else if (!strcmp(op, "add") || !strcmp(op, "sub") || !strcmp(op, "mul") || !strcmp(op, "div") ||
-               !strcmp(op, "mod")) {
-      if (sscanf(line, " ( %*s %ld %ld %ld", &d, &a, &b) != 3) return -1;
-      if (d < 0 || d >= nlocal || a < 0 || a >= nlocal || b < 0 || b >= nlocal) return -1;
-      EMIT("{__int128 x=s[%ld].a,y=s[%ld].a,r;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
-      EMIT("if(ok){");
-      if (!strcmp(op, "add")) EMIT("r=x+y;");
-      else if (!strcmp(op, "sub")) EMIT("r=x-y;if(r<0)r=0;");
-      else if (!strcmp(op, "mul")) EMIT("r=x*y;");
-      else if (!strcmp(op, "div")) EMIT("if(y==0)leanrt_panic(\"division by zero\");r=x/y;");
-      else EMIT("if(y==0)leanrt_panic(\"division by zero\");r=x%%y;");
-      EMIT("if(r>=0&&r<=0x7FFFFFFFFFFFFFFFLL){s[%ld].tag=1;s[%ld].a=(long)r;s[%ld].b=0;t[%ld]=1;}\n", d, d, d, d);
-      EMIT("else ok=0;}\n");
-      EMIT("if(!ok){LO A=s[%ld],B=s[%ld];A.tag=t[%ld]==2?2:t[%ld]==3?3:(A.a<0?1:1);", a, b, a, a);
-      EMIT("B.tag=t[%ld]==2?2:t[%ld]==3?3:(B.a<0?1:1);", b, b);
-      EMIT("leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(s[%ld].tag==1);}}\n", op, d, d, d);
-    } else if (!strcmp(op, "return")) {
-      if (sscanf(line, " ( return %ld", &d) != 1) return -1;
-      if (d < 0 || d >= nlocal) return -1;
-      EMIT("*d=s[%ld];return 1;}\n", d);
-      return (int)n;
-    } else {
-      // call and anything else: no tier version (mirrors kMaxVersions giving up).
-      return -1;
-    }
+  TierTok toks[4096];
+  int ntok = tier_lex(body, toks, 4096);
+  if (ntok < 0) return -1;
+  TierCtx ctx;
+  ctx.src = src; ctx.cap = cap; ctx.n = n;
+  ctx.nlocal = nlocal; ctx.fn_id = fn_id; ctx.lab = 0; ctx.failed = 0;
+  ctx.loop_depth = 0; ctx.sw_depth = 0;
+  int end = tier_emit_ops(&ctx, toks, ntok, 0);
+  if (end < 0 || ctx.failed) return -1;
+  /* Close the tier function (emission may have returned early from nested
+   * positions; the C return inside is unreachable here but harmless). */
+  n = ctx.n;
+  {
+    int w = snprintf(src + n, n < cap ? cap - n : 0, "}\n");
+    if (w < 0 || n + (size_t)w >= cap) return -1;
+    n += (size_t)w;
   }
-  return -1;
+  return (int)n;
 #undef EMIT
 }
 

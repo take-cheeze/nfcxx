@@ -107,6 +107,38 @@ long parse_long(const std::string &s) {
   }
 }
 
+// Decode the `(str ...)` escape form the exporter writes: printable ASCII
+// passthrough, \" and \\, plus 3-digit octal \OOO for everything else.
+std::string decode_str(const std::string &s) {
+  std::string out;
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] != '\\') {
+      out += s[i++];
+      continue;
+    }
+    if (i + 1 >= s.size()) fail("lcnf: bad string escape");
+    char e = s[i + 1];
+    if (e == '"' || e == '\\') {
+      out += e;
+      i += 2;
+    } else if (e >= '0' && e <= '7') {
+      // Need exactly 3 octal digits.
+      if (i + 4 > s.size()) fail("lcnf: bad octal escape");
+      int v = 0;
+      for (int k = 1; k <= 3; k++) {
+        char d = s[i + k];
+        if (d < '0' || d > '7') fail("lcnf: bad octal escape");
+        v = v * 8 + (d - '0');
+      }
+      out += (char)v;
+      i += 4;
+    } else {
+      fail("lcnf: bad string escape");
+    }
+  }
+  return out;
+}
+
 std::string ir_escape(const std::string &s) {
   std::string out;
   char buf[8];
@@ -315,6 +347,25 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.a = parse_long(ps.atom());
         check_slot(o.dst);
         check_slot(o.a);
+      } else if (op == "str") {
+        o.kind = Op::Kind::Str;
+        o.dst = parse_long(ps.atom());
+        o.str = decode_str(ps.str());
+        check_slot(o.dst);
+      } else if (op == "copy") {
+        o.kind = Op::Kind::Copy;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        check_slot(o.dst);
+        check_slot(o.a);
+      } else if (op == "inc") {
+        o.kind = Op::Kind::Inc;
+        o.dst = parse_long(ps.atom());
+        check_slot(o.dst);
+      } else if (op == "dec") {
+        o.kind = Op::Kind::Dec;
+        o.dst = parse_long(ps.atom());
+        check_slot(o.dst);
       } else if (op == "tagof") {
         o.kind = Op::Kind::Tagof;
         o.dst = parse_long(ps.atom());
@@ -566,19 +617,20 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       // directly on the raw longs (no LO boxing roundtrip). The ub contract
       // holds: lslots only ever contain small values or the body bailed already.
       // A nested bail (return 0) propagates to our own bail.
-      // Erased positions (-1) have no meaningful lslots entry: bail to the
-      // boxed path, which skips them (the callee never reads them).
+      // Erased positions (-1) pass a dummy 0 (the callee never reads them, and
+      // 0 is small so the contract holds).
       const Fun &callee = all[(std::size_t)o.a];  // validated by the pre-pass
-      bool has_erased = false;
-      for (long a : o.args) {
-        if (a < 0) has_erased = true;
-      }
-      if (callee.unboxed && !has_erased) {
+      if (callee.unboxed) {
         std::string argp = reg();
         out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          std::string v = sload(o.args[i]), di = reg();
+          std::string di = reg();
           out << "  (let " << di << " (ptr long) (offset " << argp << " " << i * 8 << "))\n";
+          if (o.args[i] < 0) {
+            out << "  (store long " << di << " (const long 0))\n";
+            continue;
+          }
+          std::string v = sload(o.args[i]);
           out << "  (store long " << di << " " << v << ")\n";
         }
         std::string rp = reg(), ok = reg(), okb = reg();
@@ -589,19 +641,26 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
         // lslots[dst] holds the small result (written by the callee through rp).
       } else {
       // Boxed path: box the long args, direct call, unbox-or-bail the result.
-      // Erased positions (-1) are skipped (the callee never reads them).
+      // Erased positions (-1) get a small-0 dummy (the callee never reads them,
+      // but entry incs/exit decs touch every slot, so garbage is unsound).
       std::string argp = reg();
       if (o.args.empty()) {
         out << "  (let " << argp << " (ptr long) (offset $\"tmp\" 0))\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) continue;
-          std::string v = sload(o.args[i]), di = reg(), ti = reg(), ai = reg(), bi = reg();
+          std::string di = reg(), ti = reg(), ai = reg(), bi = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           out << "  (let " << ti << " (ptr long) (offset " << di << " 0))\n";
           out << "  (let " << ai << " (ptr long) (offset " << di << " 8))\n";
           out << "  (let " << bi << " (ptr long) (offset " << di << " 16))\n";
+          if (o.args[i] < 0) {
+            out << "  (store long " << ti << " (const long 1))\n";
+            out << "  (store long " << ai << " (const long 0))\n";
+            out << "  (store long " << bi << " (const long 0))\n";
+            continue;
+          }
+          std::string v = sload(o.args[i]);
           out << "  (store long " << ti << " (const long 1))\n";
           out << "  (store long " << ai << " " << v << ")\n";
           out << "  (store long " << bi << " (const long 0))\n";
@@ -627,9 +686,19 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       out << "  (unreachable)\n";
     } else if (o.kind == Op::Kind::Pap || o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern ||
                o.kind == Op::Kind::World || o.kind == Op::Kind::Tagof || o.kind == Op::Kind::Ctor ||
-               o.kind == Op::Kind::Proj || o.kind == Op::Kind::Ctag) {
+               o.kind == Op::Kind::Proj || o.kind == Op::Kind::Ctag || o.kind == Op::Kind::Str) {
       // Heap/runtime shapes have no unboxed form: bail to the boxed path,
       // which handles them with the runtime helpers.
+      out << "  (goto \"bail\")\n";
+    } else if (o.kind == Op::Kind::Copy || o.kind == Op::Kind::Inc || o.kind == Op::Kind::Dec) {
+      // RC bookkeeping on raw longs: ub bodies only ever hold small values
+      // (heap ops bail above), so inc/dec are no-ops and copy is a plain move.
+      if (o.kind == Op::Kind::Copy && o.dst != o.a) {
+        std::string v = sload(o.a);
+        sstore(o.dst, v);
+      }
+    } else if (o.kind == Op::Kind::Str) {
+      // Heap strings have no unboxed form: bail to the boxed path.
       out << "  (goto \"bail\")\n";
     } else if (o.kind == Op::Kind::If) {
       std::string c = sload(o.a), cb = reg();
@@ -683,7 +752,8 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
 // tracked (params of an unboxed fun, small consts, unboxed call results in lloc) and
 // call sites with all-small args take the leanf_F_ub fast path first, materializing
 // the LO result on success and falling back to the boxed call otherwise.
-static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, bool is_entry) {
+static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, bool is_entry,
+                               const std::map<std::string, std::size_t> &str_index) {
   std::size_t max_args = 0, max_uargs = 0;
   bool any_ub_callee = false;
   max_call_args(f.ops, all, max_args, max_uargs, any_ub_callee);
@@ -723,19 +793,42 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // lloc. Params are NOT trusted here (boxed callers are untrusted); the ub call
   // sites below check LO tags at run time, so soundness never depends on tracking.
   std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
-  // Copy params from args[0..P).
+  // Copy params from args[0..P), taking ownership (inc each): the frame owns
+  // its slots (argv borrows from the caller, valid for the whole call), so the
+  // exit decs below balance these.
   for (std::size_t i = 0; i < f.params.size(); ++i) {
     std::string dst = reg(), src = reg();
     out << "  (let " << dst << " (ptr (struct \"LO\")) (offset %2 " << i * kLoBytes << "))\n";
     out << "  (let " << src << " (ptr (struct \"LO\")) (offset %1 " << i * kLoBytes << "))\n";
     out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+    out << "  (eval (call void &\"leanrt_inc\" " << dst << "))\n";
   }
+  // Release a slot's old reference before overwriting it (UNBOUND/small are
+  // no-ops). Skipped when dst aliases a source (e.g. call args): the old value
+  // flows into the op, so freeing it first would be use-after-free; the one
+  // leaked ref in that rare shape is documented in lean-pathb.md.
+  auto dec_before_write = [&](long dst, const std::vector<long> &srcs) {
+    for (long s : srcs) {
+      if (s == dst) return;
+    }
+    if (dst < 0 || dst >= nloc) return;
+    std::string dp = reg();
+    locp(dst, dp);
+    out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
+  };
+  auto dec_slot = [&](long dst) {
+    if (dst < 0 || dst >= nloc) return;
+    std::string dp = reg();
+    locp(dst, dp);
+    out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
+  };
   // Recursive over nested arms (if/switch/loop bodies). Indentation is cosmetic:
   // the emitter tokenizes, so nested emission reuses the same two-space prefix.
   std::function<void(const std::vector<Op> &)> emit_ops;
   emit_ops = [&](const std::vector<Op> &ops) {
   for (const Op &o : ops) {
     if (o.kind == Op::Kind::Const) {
+      dec_before_write(o.dst, {});
       std::string p = reg(), t = reg(), a = reg(), b = reg();
       locp(o.dst, p);
       field(p, 0, t);
@@ -757,6 +850,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     } else if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub || o.kind == Op::Kind::Mul ||
                o.kind == Op::Kind::Div || o.kind == Op::Kind::Mod || o.kind == Op::Kind::Eq ||
                o.kind == Op::Kind::Lt) {
+      dec_before_write(o.dst, {o.a, o.b});
       if (o.kind == Op::Kind::Eq || o.kind == Op::Kind::Lt) {
         // Comparison to 0/1 small-Nat: inline payload compare with a tag-guard
         // fallback to leanrt_nat_cmp (same GMP semantics for bignums).
@@ -823,14 +917,22 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Call) {
       const Fun &callee = all[(std::size_t)o.a];  // validated above
+      // The call overwrites dst with a fresh owned value: release the old one
+      // first (unless dst aliases an arg, handled inside dec_before_write).
+      // argv borrows from caller slots (valid for the whole call); the callee
+      // frame takes ownership via entry incs, balanced by exit decs.
+      dec_before_write(o.dst, o.args);
       // Unboxed first when the callee has a ub version: check every arg's LO tag
       // at run time (free for slots already known small), call leanf_F_ub writing
       // its raw result to lloc[dst], materialize loc[dst] on success. Any check or
       // overflow bail runs the boxed path with tier dispatch. Sound by construction:
       // the ub body only ever sees proven-small values.
       bool take_ub = callee.unboxed;
-      // Erased positions (-1) have no meaningful slot: force the boxed path,
-      // whose argv fill simply skips them (the callee never reads them).
+      // Erased positions (-1) force the boxed path: a ub twin for an
+      // erased-arg call adds a call layer (ub body + boxed) with no Nat work
+      // to amortize it (measured 2x slower on getD-style forwarders), while the
+      // boxed path calls directly. The ub-body dummy support below stays for
+      // ub->ub calls, which can carry erased args from unboxed callers.
       for (long a : o.args) {
         if (a < 0) take_ub = false;
       }
@@ -877,9 +979,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << allok << " bool (eq int (const int 0) (const int 0)))\n";
         std::vector<std::string> argvals;
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          // Erased positions (-1) are skipped: the callee never reads them
-          // (take_ub is false when any arg is erased, so no uargv/tag check here).
-          if (o.args[i] < 0) continue;
+          // Erased positions (-1) fill a dummy 0 (never read, small by
+          // construction): no slot access, no tag check.
+          if (o.args[i] < 0) {
+            argvals.push_back("(const long 0)");
+            if (!do_inline) {
+              std::string di = reg();
+              out << "  (let " << di << " (ptr long) (offset " << argp << " " << i * 8 << "))\n";
+              out << "  (store long " << di << " (const long 0))\n";
+            }
+            continue;
+          }
           std::string si = reg(), ap = reg(), av = reg();
           locp(o.args[i], si);
           if (o.args[i] >= 0 && o.args[i] < nloc && small[(std::size_t)o.args[i]]) {
@@ -912,10 +1022,20 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           std::string argp2 = reg();
           b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
-            // Erased positions (-1) are skipped: the callee never reads them.
-            if (o.args[i] < 0) continue;
+            // Erased positions (-1) get a small-0 dummy (entry incs/exit decs
+            // touch every slot, so garbage is unsound).
             std::string di = reg(), si = reg();
             b << pad << "(let " << di << " (ptr (struct \"LO\")) (offset " << argp2 << " " << i * kLoBytes << "))";
+            if (o.args[i] < 0) {
+              std::string t = reg(), a = reg(), bb = reg();
+              b << pad << "(let " << t << " (ptr long) (offset " << di << " 0))";
+              b << pad << "(let " << a << " (ptr long) (offset " << di << " 8))";
+              b << pad << "(let " << bb << " (ptr long) (offset " << di << " 16))";
+              b << pad << "(store long " << t << " (const long 1))";
+              b << pad << "(store long " << a << " (const long 0))";
+              b << pad << "(store long " << bb << " (const long 0))";
+              continue;
+            }
             // locp writes with two-space indent; rebuild inline for nesting.
             b << pad << "(let " << si << " (ptr (struct \"LO\")) (offset %2 " << o.args[i] * kLoBytes << "))";
             b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")";
@@ -1034,10 +1154,20 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         } else {
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
-            // Erased positions (-1) are skipped: the callee never reads them.
-            if (o.args[i] < 0) continue;
+            // Erased positions (-1) get a small-0 dummy (entry incs/exit decs
+            // touch every slot, so garbage is unsound).
             std::string di = reg(), si = reg();
             out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+            if (o.args[i] < 0) {
+              std::string t = reg(), a = reg(), b = reg();
+              out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
+              out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
+              out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
+              out << "  (store long " << t << " (const long 1))\n";
+              out << "  (store long " << a << " (const long 0))\n";
+              out << "  (store long " << b << " (const long 0))\n";
+              continue;
+            }
             locp(o.args[i], si);
             out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
           }
@@ -1054,15 +1184,21 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
       }
     } else if (o.kind == Op::Kind::Return) {
+      // Ownership moves to the caller: copy out, inc the returned slot (its new
+      // owner is the caller), then release every frame slot including it (the
+      // inc balances the frame's own dec). Caller already dec'd its dst-old.
       std::string src = reg();
       locp(o.dst, src);
       out << "  (copy " << kLoBytes << " %0 " << src << ")\n";
+      out << "  (eval (call void &\"leanrt_inc\" %0))\n";
+      for (long s = 0; s < nloc; ++s) dec_slot(s);
       out << "  (return)\n";
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
     } else if (o.kind == Op::Kind::Pap) {
-      // Closure creation: allocate + capture each arg with an RC inc.
+      // Closure creation: allocate + capture each arg (capture incs).
       // Erased positions (-1) capture a dummy small 0 (never read).
+      dec_before_write(o.dst, o.args);
       if ((std::size_t)o.a >= all.size())
         refuse("pap of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
       const Fun &tgt = all[(std::size_t)o.a];
@@ -1091,7 +1227,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Apply) {
       // Unknown-function application through the per-module apply switch.
-      // Erased positions (-1) are skipped: the callee never reads them.
+      // Erased positions (-1) get a small-0 dummy (entry incs/exit decs touch
+      // every slot, so garbage is unsound). argv borrows from caller slots.
+      dec_before_write(o.dst, o.args);
       std::string dst = reg(), fnp = reg(), argp = reg();
       locp(o.dst, dst);
       locp(o.a, fnp);
@@ -1100,9 +1238,18 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          if (o.args[i] < 0) {
+            std::string t = reg(), a = reg(), b = reg();
+            out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
+            out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
+            out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
+            out << "  (store long " << t << " (const long 1))\n";
+            out << "  (store long " << a << " (const long 0))\n";
+            out << "  (store long " << b << " (const long 0))\n";
+            continue;
+          }
           locp(o.args[i], si);
           out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
         }
@@ -1112,6 +1259,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Extern) {
       // Direct extern call with the runtime-helper convention NAME(dst, args...).
+      // Borrowed args, fresh dst (helpers must not retain args without incing).
+      // Erased positions get a small-0 dummy (same soundness reason as above).
+      dec_before_write(o.dst, o.args);
       std::string dst = reg(), argp = reg();
       locp(o.dst, dst);
       if (o.args.empty()) {
@@ -1119,9 +1269,18 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          if (o.args[i] < 0) {
+            std::string t = reg(), a = reg(), b = reg();
+            out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
+            out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
+            out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
+            out << "  (store long " << t << " (const long 1))\n";
+            out << "  (store long " << a << " (const long 0))\n";
+            out << "  (store long " << b << " (const long 0))\n";
+            continue;
+          }
           locp(o.args[i], si);
           out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
         }
@@ -1130,7 +1289,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Ctor) {
       // Heap constructor: {rc, tag, nfields, fields...}; the LO holds the pointer
-      // (CTOR tag). RC: fresh (rc=1), no dec yet (documented leak).
+      // (CTOR tag). Fresh object (rc=1); cstore takes ownership of each field.
+      dec_before_write(o.dst, o.args);
       std::string dst = reg();
       locp(o.dst, dst);
       out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
@@ -1142,14 +1302,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Proj) {
-      // Field load: dst = fields[I] of the heap object in slot A.
+      // Field load: dst = fields[I] of the heap object in slot A (cfield incs
+      // it, so dst owns a reference).
+      dec_before_write(o.dst, {o.a});
       std::string dst = reg(), src = reg();
       locp(o.dst, dst);
       locp(o.a, src);
       out << "  (eval (call void &\"leanrt_cfield\" " << dst << " " << src << " (const long " << o.b << ")))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Ctag) {
-      // Heap ctor index: dst = small(heap_tag(src)). Non-closure heap object.
+      // Heap ctor index: dst = small(heap_tag(src)). Fresh small, no RC.
+      dec_before_write(o.dst, {o.a});
       std::string dst = reg(), src = reg();
       locp(o.dst, dst);
       locp(o.a, src);
@@ -1165,7 +1328,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         }
       }
     } else if (o.kind == Op::Kind::World) {
-      // The World token: unique per token value, never small.
+      // The World token: unique per token value, never small. Fresh, no RC.
+      dec_before_write(o.dst, {});
       std::string p = reg(), t = reg(), a = reg(), b = reg();
       locp(o.dst, p);
       field(p, 0, t);
@@ -1178,7 +1342,19 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (store long " << a << " " << tok << ")\n";
       out << "  (store long " << b << " (const long 0))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Str) {
+      // Heap string from the module table blob: fresh owned value.
+      dec_before_write(o.dst, {});
+      auto it = str_index.find(o.str);
+      if (it == str_index.end()) fail("lcnf: string literal missing from table in fun " + f.name);
+      std::string dst = reg();
+      locp(o.dst, dst);
+      out << "  (eval (call void &\"leanrt_string_lit\" " << dst << " @\"leanstr_" << it->second << "\" (const long "
+          << (long)o.str.size() << ")))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Tagof) {
+      // Fresh small payload; borrows src.
+      dec_before_write(o.dst, {o.a});
       std::string sp = reg(), tp = reg(), tv = reg(), dp = reg();
       locp(o.a, sp);
       locp(o.dst, dp);
@@ -1260,6 +1436,26 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (break)\n";
     } else if (o.kind == Op::Kind::Continue) {
       out << "  (continue)\n";
+    } else if (o.kind == Op::Kind::Copy) {
+      // Owned copy: release dst-old (unless self-copy, which is a no-op),
+      // struct-copy, then inc (dst owns a reference now).
+      if (o.dst != o.a) {
+        dec_before_write(o.dst, {o.a});
+        std::string dst = reg(), src = reg();
+        locp(o.dst, dst);
+        locp(o.a, src);
+        out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+        out << "  (eval (call void &\"leanrt_inc\" " << dst << "))\n";
+        if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+      }
+    } else if (o.kind == Op::Kind::Inc) {
+      std::string dp = reg();
+      locp(o.dst, dp);
+      out << "  (eval (call void &\"leanrt_inc\" " << dp << "))\n";
+    } else if (o.kind == Op::Kind::Dec) {
+      std::string dp = reg();
+      locp(o.dst, dp);
+      out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
     }
   }
   };  // emit_ops
@@ -1269,9 +1465,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
 }
 
 // The ops of one fun, serialized back to dump S-expr: the tier compiler (leanrt.c)
-// parses this same text, so the IR carries its own tier source. Control flow is
-// refused for tiering (the tier handles straight-line Nat kernels; anything else
-// falls back to generic, like kMaxVersions giving up).
+// parses this same text, so the IR carries its own tier source. Nat ops, calls,
+// control flow, copy/inc/dec serialize faithfully; heap ops refuse tiering
+// (tier_gen returns -1), like kMaxVersions giving up.
 static std::string dump_arm(const std::vector<Op> &ops) {
   std::ostringstream out;
   for (const Op &o : ops) {
@@ -1287,15 +1483,37 @@ static std::string dump_arm(const std::vector<Op> &ops) {
       case Op::Kind::Mul: out << "(mul " << o.dst << " " << o.a << " " << o.b << ")"; break;
       case Op::Kind::Div: out << "(div " << o.dst << " " << o.a << " " << o.b << ")"; break;
       case Op::Kind::Mod: out << "(mod " << o.dst << " " << o.a << " " << o.b << ")"; break;
+      case Op::Kind::Eq: out << "(eq " << o.dst << " " << o.a << " " << o.b << ")"; break;
+      case Op::Kind::Lt: out << "(lt " << o.dst << " " << o.a << " " << o.b << ")"; break;
       case Op::Kind::Call:
-        // Calls refuse a tier version (tier_gen returns -1); the text is kept so
-        // the refusal names the op instead of miscompiling.
         out << "(call " << o.dst << " " << o.a;
         for (long a : o.args) out << " " << a;
         out << ")";
         break;
       case Op::Kind::Return: out << "(return " << o.dst << ")"; break;
       case Op::Kind::Unreachable: out << "(unreachable)"; break;
+      case Op::Kind::Copy: out << "(copy " << o.dst << " " << o.a << ")"; break;
+      case Op::Kind::Inc: out << "(inc " << o.dst << ")"; break;
+      case Op::Kind::Dec: out << "(dec " << o.dst << ")"; break;
+      case Op::Kind::If:
+        out << "(if " << o.a << " (then " << dump_arm(o.then_ops) << ")";
+        if (!o.else_ops.empty()) out << " (else " << dump_arm(o.else_ops) << ")";
+        out << ")";
+        break;
+      case Op::Kind::Switch: {
+        out << "(switch " << o.a << " (body";
+        for (const auto &c : o.cases) out << " (case (const long " << c.first << ") " << dump_arm(c.second) << ")";
+        if (!o.default_ops.empty()) out << " (default " << dump_arm(o.default_ops) << ")";
+        out << "))";
+        break;
+      }
+      case Op::Kind::Loop:
+        out << "(loop (body " << dump_arm(o.body_ops) << ") (step " << dump_arm(o.step_ops) << "))";
+        break;
+      case Op::Kind::Goto: out << "(goto " << o.a << ")"; break;
+      case Op::Kind::Label: out << "(label " << o.a << ")"; break;
+      case Op::Kind::Break: out << "(break)"; break;
+      case Op::Kind::Continue: out << "(continue)"; break;
       default: out << "(unsupported-tier-op)";
     }
     out << "\n";
@@ -1323,8 +1541,32 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
     out << "(data \"leanops_" << k << "\" (const (array " << ops_text[k].size() + 1 << " (const char))) (string \""
         << ir_escape(ops_text[k]) << "\\000\"))\n";
   }
+  // String literal table: dedupe module-wide, one NUL-terminated blob each.
+  std::vector<std::string> strings;
+  std::map<std::string, std::size_t> str_index;
+  for (const Fun &f : mod.fns) {
+    std::function<void(const std::vector<Op> &)> collect = [&](const std::vector<Op> &ops) {
+      for (const Op &o : ops) {
+        if (o.kind == Op::Kind::Str && !str_index.count(o.str)) {
+          str_index[o.str] = strings.size();
+          strings.push_back(o.str);
+        }
+        collect(o.then_ops);
+        collect(o.else_ops);
+        for (const auto &c : o.cases) collect(c.second);
+        collect(o.default_ops);
+        collect(o.body_ops);
+        collect(o.step_ops);
+      }
+    };
+    collect(f.ops);
+  }
+  for (std::size_t k = 0; k < strings.size(); ++k) {
+    out << "(data \"leanstr_" << k << "\" (const (array " << strings[k].size() + 1 << " (const char))) (string \""
+        << ir_escape(strings[k]) << "\\000\"))\n";
+  }
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
-    out << "\n" << lower_fun(mod.fns[k], (int)k, mod.fns, k == 0) << "\n";
+    out << "\n" << lower_fun(mod.fns[k], (int)k, mod.fns, k == 0, str_index) << "\n";
     if (mod.fns[k].unboxed) out << "\n" << lower_fun_ub(mod.fns[k], (int)k, mod.fns) << "\n";
   }
   // The per-module apply switch: leanrt_apply unpacks a closure and tail-calls

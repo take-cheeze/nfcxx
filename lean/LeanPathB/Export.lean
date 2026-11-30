@@ -72,6 +72,8 @@ structure FunSt where
   erased : Std.HashSet FVarId := {}
   /-- jp fvar to (label id, param slots in order). -/
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
+  /-- FVars known to hold the `String.append` instance (for `++` dispatch). -/
+  strAppends : Std.HashSet FVarId := {}
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -142,12 +144,25 @@ private def natOpNames : Std.HashSet Name :=
     |>.insert ``instAddNat |>.insert ``instMulNat |>.insert ``instSubNat
     |>.insert ``Nat.instDiv |>.insert ``Nat.instMod |>.insert ``instDecidableEqNat
 
-/-- IO actions (needs World threading + EStateM bind; refused with a named reason). -/
+/-- IO actions (needs World threading + EStateM bind; refused with a named reason).
+`EStateM.bind` itself is pure Lean code (fvar apply + cases) and compiles
+normally; `IO.println` is an extern primitive mapped below. -/
 private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
-  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``EStateM.bind ||
+  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep ||
   n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftTOfMonadLift ||
   n == ``instMonadLiftT || n == ``liftM
+
+/-- Names mapped to runtime primitives at emission (never compiled, so the
+worklist must not try to compile them and must not refuse them as IO). -/
+private def isMappedPrimitive (n : Name) : Bool :=
+  n == ``IO.println || n == ``String.append || n == ``instHAppendOfAppend
+
+/-- Instance values erased at emission (0-arg consts only; applied uses refuse).
+The worklist skips these entirely (never compiled). -/
+private def isErasedInstance (n : Name) : Bool :=
+  n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -163,6 +178,19 @@ private def numCtorsOf (n : Name) : CoreM (Option Nat) := do
   | some (.inductInfo v) => return some v.numCtors
   | _ => return none
 
+/-- Escape a string for the `(str ...)` dump form: printable ASCII passes
+through; `"` and `\` get C escapes; everything else becomes 3-digit octal
+(`\OOO`), which the C++ lowering decodes. -/
+private def escapeStr (s : String) : String :=
+  "".intercalate (s.toList.map fun c =>
+    if c == '"' then "\\\""
+    else if c == '\\' then "\\\\"
+    else if 0x20 <= c.val && c.val < 0x7f then c.toString
+    else
+      let d := Nat.toDigits 8 c.toNat
+      let pad := List.replicate (3 - d.length) '0'
+      s!"\\{(pad ++ d).asString}")
+
 mutual
 
 /-- Emit one `let` value; returns the dump lines for it. `calls` resolves a
@@ -175,7 +203,11 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       throwError "refused: integer constant wider than 62 bits not lowered yet (bignum const)"
     let d ← slotOf fvar
     return #[s!"(const {d} {n})"]
-  | .value (.strVal _) => throwError "refused: string literal not lowered yet"
+  | .value (.strVal s) =>
+    -- String literal: bytes go through the module string table (`(str ...)`).
+    notNat
+    let d ← slotOf fvar
+    return #[s!"(str {d} \"{escapeStr s}\")"]
   | .erased =>
     markErased fvar
     return #[]
@@ -316,13 +348,50 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     let d ← slotOf fvar
     return #[s!"(const {d} 0 unit)"]
-  else if n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-      n == ``Nat.instMod || n == ``instDecidableEqNat then
+  else if isErasedInstance n then
     if fvarArgs.isEmpty then
+      if n == ``String.instAppend then
+        -- Remember string-append instances for `++` dispatch below.
+        modify fun s => { s with strAppends := s.strAppends.insert fvar }
       markErased fvar
       return #[]
     else
       throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
+  -- String append through the generic `HAppend` (`"a" ++ b`): the instance arg
+  -- must be a `String.instAppend` fvar (tracked above); other `++`s are refused.
+  else if n == ``instHAppendOfAppend then
+    match args.toList with
+    | [.erased, .fvar inst, .fvar a, .fvar b] => do
+      let t ← get
+      if !t.strAppends.contains inst then
+        throwError "refused: non-String HAppend (++) not lowered yet"
+      let sa ← useSlot a "string append lhs"
+      let sb ← useSlot b "string append rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+    | _ => throwError "refused: malformed HAppend application not lowered yet"
+  -- `String.append` direct calls (same shape minus the instance wrapper).
+  else if n == ``String.append then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "string append lhs"
+      let sb ← useSlot b "string append rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+    | _ => throwError "refused: malformed String.append application not lowered yet"
+  -- `IO.println msg world`: the ToString instance is ignored (String messages
+  -- only); the runtime builds an `EStateM.Result.ok` around the same world.
+  else if n == ``IO.println then
+    match args.toList with
+    | [.erased, .fvar _, .fvar msg, .fvar world] => do
+      let sm ← useSlot msg "println message"
+      let sw ← useSlot world "println world"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_io_println\" {sm} {sw})"]
+    | _ => throwError "refused: malformed IO.println application not lowered yet"
   else
     -- A call or partial application: resolved by the driver (unknown = extern = refused there).
     -- Positional mapping (the C backend requires equal sizes too): arg[i] fills
@@ -385,24 +454,15 @@ where
       let vs := valueArgs args
       if vs.size != ps.size then
         throwError "refused: join-point arity mismatch not lowered yet"
-      -- Copies are positional slot assignments; express each as (add DST SRC 0)
-      -- with a shared zero slot (the dump has no copy op).
+      -- Copies are positional slot assignments; `(copy ...)` is an owned move
+      -- (struct copy + inc, with the lowering's dec-before-write releasing dst-old).
       let mut lines := #[]
-      let mut needZero := false
-      for pv in ps.zip vs do
-        match pv with
-        | (p, v) =>
-          if p != (← useSlot v "join-point argument") then
-            needZero := true
-      let z ← freshSlot
-      if needZero then
-        lines := lines.push s!"(const {z} 0)"
       for pv in ps.zip vs do
         match pv with
         | (p, v) =>
           let s ← useSlot v "join-point argument"
           if p != s then
-            lines := lines.push s!"(add {p} {s} {z})"
+            lines := lines.push s!"(copy {p} {s})"
       lines := lines.push s!"(goto {lab})"
       return lines
   | .cases c => emitCases calls c
@@ -617,14 +677,17 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
           decls := unit.decls.insert d.name d }
     for d in decls do
       for r in codeRefs d.value do
-        if isIOAction r then
+        if isIOAction r && !isMappedPrimitive r then
           throwError s!"refused: IO action ({r}) needs World threading and bind (EStateM) not lowered yet"
         -- Constructors are data, not compiled code: the lowering resolves them
-        -- by cidx at emission time.
+        -- by cidx at emission time. Mapped primitives are emitted, not compiled;
+        -- erased instances are skipped entirely.
         match ← ctorInfoOf r with
         | some _ => pure ()
         | none =>
-          if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
+          if isMappedPrimitive r || isErasedInstance r then
+            pure ()
+          else if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
             todo := r :: todo
   -- Emit in discovery order.
   let mut idx : Std.HashMap Name Nat := {}
