@@ -5,3 +5,4 @@ nfcxx_emit_hip      1
 nfcxx_sanitize      1
 nfcxx_driver_tokens 1
 pathb_quote_scan    1
+pathb_ssa_tokenizer 1

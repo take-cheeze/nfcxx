@@ -620,7 +620,11 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       // Erased positions (-1) pass a dummy 0 (the callee never reads them, and
       // 0 is small so the contract holds).
       const Fun &callee = all[(std::size_t)o.a];  // validated by the pre-pass
-      if (callee.unboxed) {
+      bool has_erased = false;
+      for (long a : o.args) {
+        if (a < 0) has_erased = true;
+      }
+      if (callee.unboxed && !has_erased) {
         std::string argp = reg();
         out << "  (let " << argp << " (ptr long) $\"uargv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1238,6 +1242,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
@@ -1269,6 +1274,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) continue;
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
