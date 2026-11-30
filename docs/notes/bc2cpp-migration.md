@@ -144,7 +144,7 @@ bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/2
 bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_emit_hip
 ```
 
-`worlds-mrbbc.list` currently contains `nfcxx_state_records` and `nfcxx_emit_hip`. Each compiles its shared implementation
+`worlds-mrbbc.list` currently contains `nfcxx_state_records`, `nfcxx_emit_hip` and `nfcxx_sanitize`. Each compiles its implementation
 and CLI entry through bc2cpp's `--backend=mrbbc`, Path B and QBE, then checks stdout bytes, stderr bytes and process
 status against CRuby for the entire world corpus. The tests include empty inputs, binary/newline arguments, larger
 lists and nonzero usage statuses. The runner reports build-to-executable time, executable size and benchmark time.
@@ -152,6 +152,13 @@ CI runs this native list independently of the existing C++ shards. Missing prere
 fail; there is no C++ fallback. This route requires libuv development files and the Onigmo submodule, as described in
 [mrbbc-pathb.md](mrbbc-pathb.md), but no pinned-world checkout, native mrbc, RBS or mruby interpreter. Its Ruby bytecode
 emitter does not use the C++ worlds' `BC2CPP_MRBC_RB_OVERRIDE` verification/recording modes.
+
+The sanitizer world compiles the original `check` function unchanged, with a separate native entry adapter replacing
+the Ruby-only argument destructuring/abort/exit tail. It checks accepted checks, unsupported checks, leading/interior/
+trailing commas, freestanding refusals, missing arguments and ignored extra arguments. Option tokens are text;
+malformed UTF-8 raises CRuby encoding exceptions and is outside this world's corpus. The required native operations
+(`split` with a limit, Array `include?` and zero-argument `pop`) have separate differential tests in every value
+layout and with GC stress, including mutation and nonlocal returns from an element's equality method.
 
 `compiled_run.rb --backend=mrbbc` accepts the same `--script`, `--tail`, `--entry`, `--cases`, `--chdir` and benchmark
 options. It validates the exact tail, replaces it with the entry expression, and returns that expression's Integer

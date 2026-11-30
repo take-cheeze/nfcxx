@@ -56,7 +56,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMSource = 12, kMCaptures = 13, kMPreMatch = 14,
-    kMPostMatch = 15, kMAbs = 16, kMFreeze = 17, kMNilP = 18, kMEmptyP = 19, kMToSym = 20, kMIntern = 21;
+    kMPostMatch = 15, kMAbs = 16, kMFreeze = 17, kMNilP = 18, kMEmptyP = 19, kMToSym = 20, kMIntern = 21, kMPop = 22;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -581,6 +581,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
   else if (name == "abs") code = kMAbs;
+  else if (name == "pop") code = kMPop;
   else return false;
   return true;
 }
@@ -1315,10 +1316,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
   const bool regex = !has_blk && n == 1 && k == 0 && regex_method(name, rx_which);
-  // sub and gsub with a String replacement (mrbbc_str_sub), and scan and split with a pattern (no limit): a block or a Hash
-  // replacement is refused, and the split of a limit or of no pattern
+  // sub and gsub with a String replacement, scan with a pattern, and split with a pattern and optional limit.
   const bool pattern_str = !has_blk && k == 0 &&
-      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && (name == "scan" || name == "split")));
+      ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && name == "scan") ||
+       ((n == 1 || n == 2) && name == "split"));
   int str_which = 0;
   unsigned str_lo = 0, str_hi = 0;
   // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
@@ -1407,6 +1408,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // program code runs in these, so no unwind check
     c.line("(eval (call void &\"mrbbc_str_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") (const int " + num(str_which) + ")))");
+    if (str_which == kSInclude) emit_unwind_check(c);  // Array#include? may invoke a program element's ==.
   } else if (acc_fn) {
     // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
     // No program code runs in these, so no unwind check
@@ -1417,7 +1419,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (name == "scan") {
       c.line("(eval (call void &\"mrbbc_str_scan\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
     } else if (name == "split") {
-      c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      if (n == 2) {
+        c.line("(eval (call void &\"mrbbc_str_split_limit\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
+               " " + c.reg(a + 2) + "))");
+      } else {
+        c.line("(eval (call void &\"mrbbc_str_split\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      }
     } else {
       c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
