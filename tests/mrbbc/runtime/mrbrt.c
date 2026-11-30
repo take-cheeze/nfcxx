@@ -1812,7 +1812,7 @@ static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
 static int value_eq(const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
-    MV r;
+    MV r = nil_value();
     int id;
     if (same_value(a, b)) return 1;
     id = user_method(a, "==", 1);
@@ -3006,16 +3006,25 @@ static void push_sub(MV *ary, const char *p, long n) {
   mrbbc_ary_push(ary, &v);
 }
 
-/* split with a pattern (no limit): mruby-onig's string_split, which is MRI's: an empty match splits off one character, a
- * group that did not match is left out, and the trailing empty fields are dropped. */
-void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+/* Pattern split: captures do not count toward a positive field limit. A negative limit keeps trailing empty fields;
+ * zero (also the one-argument form) drops them. Empty matches split off one character. */
+static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit) {
   MV keep = nil_value(), result;
   const MV *rxv;
   OnigRegion *region;
   const char *s;
   long len, start = 0, beg = 0, last_null = 0;
+  int64_t fields = 1;
   int mark;
   if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  if (limit == 1) {
+    MV array = new_ary_value(0);
+    int root = gc_protect(&array);
+    if (str_of(recv)->len != 0) push_sub(&array, str_of(recv)->p, str_of(recv)->len);
+    gc_unprotect(root);
+    *dst = array;
+    return;
+  }
   if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ')
     mrbbc_raise("NotImplementedError", "split with a single space (awk-style) is not lowered yet");
   mark = gc_protect(&keep);
@@ -3030,11 +3039,12 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
   result = new_ary_value(0);
   gc_protect(&result);
   region = onig_region_new();
-  while (regex_search(rx_of(rxv), recv, start, region) >= 0) {
+  while ((limit <= 0 || fields < limit) && regex_search(rx_of(rxv), recv, start, region) >= 0) {
     long mb = region->beg[0], me = region->end[0], idx;
     if (start == mb && mb == me) {
       if (last_null == 1) {
         push_sub(&result, s + beg, utf8_step(s + beg, s + len));
+        fields++;
         beg = start;
       } else {
         start += start == len ? 1 : utf8_step(s + start, s + len);
@@ -3043,6 +3053,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
       }
     } else {
       push_sub(&result, s + beg, mb - beg);
+      fields++;
       beg = start = me;
     }
     last_null = 0;
@@ -3052,11 +3063,17 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
     }
   }
   onig_region_free(region, 1);
-  if (len > beg) push_sub(&result, s + beg, len - beg);
-  while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
-    ary_of(&result)->len--;
+  if (len > beg || limit != 0) push_sub(&result, s + beg, len - beg);
+  if (limit == 0) {
+    while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
+      ary_of(&result)->len--;
+  }
   gc_unprotect(mark);
   *dst = result;
+}
+
+void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
+  str_split_impl(dst, recv, pat, 0);
 }
 
 /* A String argument (mrb_ensure_string_type): any other value is "X cannot be converted to String" (TypeError). */
@@ -3090,6 +3107,11 @@ static int64_t int_arg(const MV *v) {
 }
 
 /* The first occurrence of needle (n bytes) in hay (h bytes) at or after from, or -1. */
+void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit) {
+  if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
+  str_split_impl(dst, recv, pat, int_arg(limit));
+}
+
 static long str_find(const char *hay, long h, const char *needle, long n, long from) {
   long k;
   if (n == 0) return from;
@@ -3135,6 +3157,21 @@ static long str_utf8len(const char *p, const char *e) {
 void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
+    MV item = nil_value();
+    long index = 0;
+    int found = 0;
+    mark = gc_protect(&item);
+    while (index < ary_of(recv)->len) {
+      /* Snapshot and root the element: its == can grow or clear the receiver. */
+      item = ary_of(recv)->items[index++];
+      found = value_eq(&item, &args[0]);
+      if (mrbbc_unwinding() || found) break;
+    }
+    gc_unprotect(mark);
+    if (!mrbbc_unwinding()) *dst = bool_value(found);
+    return;
+  }
   if (tag_of(recv) != MRBBC_STR) {
     static const char *const names[] = {
       "include?", "start_with?", "end_with?", "delete_prefix", "delete_suffix", "chomp", "strip", "lstrip",
@@ -3677,6 +3714,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
       break;
+    case MRBBC_M_POP:
+      if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
+      check_mutable(recv);
+      r = ary_of(recv)->len ? ary_of(recv)->items[--ary_of(recv)->len] : nil_value();
+      break;
     case MRBBC_M_TO_I:
       if (tag_of(recv) == MRBBC_INT) {
         r = *recv;
@@ -4119,6 +4161,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
     } else {
       if (strcmp(name, "first") == 0) method = MRBBC_M_FIRST;
+      else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;

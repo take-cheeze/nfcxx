@@ -758,7 +758,10 @@ compiles `mrbrt.c` passes its include directory and archive, so the runtime need
 
 Lowered: `=~`, `match`, `match?` and `===` of a Regexp (and `"text" =~ /re/`, `"text".match(/re/)`), the MatchData `[]` with
 an Integer index, `captures`, `pre_match`, `post_match`, `source`; and `sub`, `gsub` (a Regexp or a String pattern, a String
-replacement with `\0`..`\9` and `\\`), `scan` and `split` (no limit). Positions are byte offsets, and an empty match steps
+replacement with `\0`..`\9` and `\\`), `scan` and `split` (a pattern and optional numeric limit). Positive split limits
+count fields rather than captured groups; negative limits preserve trailing empty fields, and zero drops them.
+A limit of one returns the unsplit receiver (or an empty array for an empty receiver) without inspecting the pattern.
+Positions are byte offsets, and an empty match steps
 over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
 
 Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_with?` (any count of String arguments),
@@ -784,9 +787,14 @@ block given to `[]` is ignored, as mruby's does. A Hash or Array receiver is req
 non-Integer slice index is `X cannot be converted to Integer` (TypeError) and a Float one truncates (RangeError out of
 range). `acc_*.rb` and their `rterr`/`err` cases check these paths.
 
+Also lowered: `Array#include?` using the runtime's existing element equality (including a program object's `==` and
+its pending nonlocal returns), and zero-argument `Array#pop` (nil when empty, FrozenError on a frozen receiver even
+when empty). The counted pop form is still refused. The element being compared by `include?` is rooted independently
+so its equality method can mutate the receiver. The existing equality limitations still apply, including Hash equality.
+
 Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
 `strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
-nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
+nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
 

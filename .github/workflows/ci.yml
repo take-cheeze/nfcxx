@@ -827,6 +827,8 @@ jobs:
             - "scripts/nfcxx-state.rb"
             - "scripts/nfcxx-state-records.rb"
             - "scripts/nfcxx-state-records-main.rb"
+            - "scripts/nfcxx-sanitize.rb"
+            - "scripts/nfcxx-sanitize-main.rb"
             - "tests/driver-emithip/**"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
@@ -980,6 +982,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hip.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_sanitizer.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
           bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
           bundle exec ruby scripts/setup-mrbbc-scripts.rb
