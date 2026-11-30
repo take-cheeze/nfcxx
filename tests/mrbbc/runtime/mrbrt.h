@@ -282,6 +282,16 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
 void mrbbc_push(MV *dst, const MV *recv, const MV *value);
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
+/* The Hash and Array accessor builtins (enum mrbbc_access): Hash#fetch (a key and an optional default; a missing key
+ * without one is KeyError "Key not found: ...", as the hash-ext fetch gives) and Hash#delete (the value, nil when
+ * missing; a frozen hash cannot be modified, as hash_modify gives), each without a block; Array#fetch (an index and
+ * an optional default, IndexError "index %i outside of array bounds: ..." without one, as __fetch gives) and
+ * Array#delete (the last matching element, nil when none; == comparison, no frozen check, as mrb_ary_delete gives);
+ * and two-argument Array#[] (mrb_ary_aget: beg and len, Integer-coerced). The receiver must be a Hash or an Array
+ * (NoMethodError otherwise); a non-Integer slice index is "X cannot be converted to Integer" (TypeError) and a Float
+ * one truncates (RangeError out of range, as mrb_as_int gives). No program code runs in these. */
+enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE };
+void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
 /* Array#join of recv with the separator sep (nil for none, else a String, as mrb_get_args "|S!" gives). */
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
 

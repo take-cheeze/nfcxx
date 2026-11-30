@@ -108,6 +108,8 @@ static void buf_release(Buf *b) {
 static void inspect_value(Buf *b, const MV *v);
 static MV to_s_string(const MV *v);
 static void join_value(MV *dst, const MV *recv);
+/* An Integer argument (mrb_as_int), defined with the String builtins below. */
+static int64_t int_arg(const MV *v);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
 static void regex_init(const MV *obj, long argc, long kw);
@@ -2172,6 +2174,139 @@ void mrbbc_hash_cat(MV *hash, const MV *src) {
 long mrbbc_kw_flag(const MV *h) {
   hash_check(h);
   return hash_of(h)->len > 0 ? 1 : 2;
+}
+
+/* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an
+ * Array (fetch, delete and the two-argument []); any other receiver is NoMethodError of the method's name. No program
+ * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
+ * arguments are the frame's registers already; the slices built below are protected while they grow. */
+void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
+  MV out = nil_value(), result = nil_value();
+  int mark;
+  static const char *const names[] = {"fetch", "delete", "[]"};
+  if (which == MRBBC_A_SLICE ? tag_of(recv) != MRBBC_ARY
+                             : (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_ARY)) {
+    no_method(names[which], recv);
+  }
+  switch (which) {
+    case MRBBC_A_FETCH: {
+      if (tag_of(recv) == MRBBC_HASH) {
+        const MHash *h = hash_of(recv);
+        long k = hash_index(h, &args[0]);
+        if (k >= 0) {
+          *dst = h->vals[k];
+          return;
+        }
+        /* a missing key: the default, or KeyError "Key not found: ...", as the hash-ext fetch gives */
+        if (argc == 2) {
+          *dst = args[1];
+          return;
+        }
+        {
+          Buf b = BUF_INIT;
+          inspect_value(&b, &args[0]);
+          {
+            char msg[160 + 256];
+            snprintf(msg, sizeof msg, "Key not found: %s", b.p ? b.p : "");
+            buf_release(&b);
+            mrbbc_raise("KeyError", msg);
+          }
+        }
+      } else {
+        /* __fetch of the array-ext: the index Integer-coerced (mrb_as_int), negative from the end, the default when
+         * out of bounds, else IndexError "index %i outside of array bounds: %i...%i" with the original index. */
+        const MAry *a = ary_of(recv);
+        long idx = (long)int_arg(&args[0]), at = idx;
+        if (at < 0) at += a->len;
+        if (at < 0 || at >= a->len) {
+          if (argc == 2) {
+            *dst = args[1];
+            return;
+          }
+          {
+            char msg[160];
+            snprintf(msg, sizeof msg, "index %ld outside of array bounds: %ld...%ld", idx, -a->len, a->len);
+            mrbbc_raise("IndexError", msg);
+          }
+        }
+        *dst = a->items[at];
+        return;
+      }
+      break;
+    }
+    case MRBBC_A_DELETE: {
+      if (tag_of(recv) == MRBBC_HASH) {
+        /* __delete: the value, nil when missing; a frozen hash cannot be modified even then (hash_modify). */
+        MHash *h;
+        long k;
+        check_mutable(recv);
+        h = hash_of(recv);
+        k = hash_index(h, &args[0]);
+        if (k < 0) {
+          *dst = nil_value();
+          return;
+        }
+        out = h->vals[k];
+        memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+        memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+        h->len--;
+        *dst = out;
+        return;
+      } else {
+        /* mrb_ary_delete without a block: the last == element, nil when none; == comparison, no frozen check. */
+        MAry *a = ary_of(recv);
+        long i, j = 0;
+        int found = 0;
+        mark = gc_protect(&out);
+        for (i = 0; i < a->len; i++) {
+          if (value_eq(&a->items[i], &args[0])) {
+            out = a->items[i];
+            found = 1;
+            continue;
+          }
+          if (i != j) a->items[j] = a->items[i];
+          j++;
+        }
+        if (found) a->len = j;
+        gc_unprotect(mark);
+        *dst = found ? out : nil_value();
+        return;
+      }
+      break;
+    }
+    default: {
+      /* mrb_ary_aget with beg and len: beg Integer-coerced (mrb_as_int, negative from the end), nil below the start
+       * or past the end, an empty array at the end, a negative len nil, the rest clamped. */
+      const MAry *a = ary_of(recv);
+      long beg = (long)int_arg(&args[0]), len = (long)int_arg(&args[1]), k;
+      if (beg < 0) {
+        beg += a->len;
+        if (beg < 0) {
+          *dst = nil_value();
+          return;
+        }
+      }
+      if (beg > a->len) {
+        *dst = nil_value();
+        return;
+      }
+      if (len < 0) {
+        *dst = nil_value();
+        return;
+      }
+      if (len > a->len - beg) len = a->len - beg;
+      mark = gc_protect(&result);
+      result = new_ary_value(len);
+      gc_protect(&result);
+      for (k = 0; k < len; k++) {
+        MV item = a->items[beg + k];
+        mrbbc_ary_push(&result, &item);
+      }
+      gc_unprotect(mark);
+      *dst = result;
+      return;
+    }
+  }
 }
 
 /* `&nil` in a parameter list (vm.c's ENTER): a block given to the method is an ArgumentError. */

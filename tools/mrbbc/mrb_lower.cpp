@@ -670,6 +670,27 @@ bool string_method(const std::string &name, int &code, unsigned &lo, unsigned &h
   return true;
 }
 
+// The Hash and Array accessor builtin (mrbbc_acc_fn, enum mrbbc_access) of a SEND, by its name, with its code and its
+// argument range (lo..hi positional arguments); false for any other name. fetch takes an optional default, delete one
+// key, and [] one index or a beg/len pair (a block form of fetch and delete runs the block, so the caller refuses one;
+// a block given to [] is ignored, as mruby's does). A splat call (n = 15) is refused by the caller, as are keywords.
+constexpr int kAFetch = 0, kADelete = 1, kASlice = 2;
+bool acc_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) {
+  if (name == "fetch") {
+    code = kAFetch;
+    lo = 1, hi = 2;
+  } else if (name == "delete") {
+    code = kADelete;
+    lo = hi = 1;
+  } else if (name == "[]") {
+    code = kASlice;
+    lo = 1, hi = 2;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 // The operator of a SEND with one argument (`a.+(b)`, which is the same as the opcode ADD when a is an integer).
 bool binary_method(const std::string &name, int &op) {
   if (name == "+") op = kOpAdd;
@@ -1244,8 +1265,8 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, string_method in its range, <<, round, join with a separator, and new): the candidates of a dynamic
-// name that are not program methods.
+// reflection_method, string_method and acc_method in their ranges, <<, round, join with a separator, and new): the
+// candidates of a dynamic name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && zero_arg_method(name, code)) return true;
@@ -1253,6 +1274,9 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   int scode = 0;
   unsigned slo = 0, shi = 0;
   if (string_method(name, scode, slo, shi) && n >= slo && n <= shi) return true;
+  int acode = 0;
+  unsigned alo = 0, ahi = 0;
+  if (acc_method(name, acode, alo, ahi) && n >= alo && n <= ahi) return true;
   if (name == "round" && n <= 1) return true;
   if (name == "join" && n <= 1) return true;
   return name == "new" && n < 15;
@@ -1300,6 +1324,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
   // in R[a+1..] (rest arguments are the call's own); the runtime raises for a non-String receiver or argument
   const bool str_fn = !has_blk && k == 0 && string_method(name, str_which, str_lo, str_hi) && n >= str_lo && n <= str_hi;
+  int acc_which = 0;
+  unsigned acc_lo = 0, acc_hi = 0;
+  // the Hash and Array accessor builtins (mrbbc_acc_fn): a block form of fetch and delete would run it, so those refuse
+  // one; a block given to [] is ignored, as mruby's does
+  const bool acc_fn = k == 0 && acc_method(name, acc_which, acc_lo, acc_hi) && n >= acc_lo && n <= acc_hi &&
+                      (!has_blk || acc_which == kASlice);
   // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
@@ -1313,7 +1343,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !str_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !str_fn && !acc_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
@@ -1377,6 +1407,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // program code runs in these, so no unwind check
     c.line("(eval (call void &\"mrbbc_str_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") (const int " + num(str_which) + ")))");
+  } else if (acc_fn) {
+    // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
+    // No program code runs in these, so no unwind check
+    c.line("(eval (call void &\"mrbbc_acc_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
+           " (const long " + num(n) + ") (const int " + num(acc_which) + ")))");
   } else if (pattern_str) {
     // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
     if (name == "scan") {
@@ -1448,7 +1483,8 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "to_i", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "include?", "start_with?", "end_with?", "delete_prefix",
                         "delete_suffix", "chomp", "strip", "lstrip", "rstrip", "bytesize", "ord", "valid_encoding?",
-                        "bytes", "index", "rindex", "byteslice", "partition", "getbyte", "casecmp"}) {
+                        "bytes", "index", "rindex", "byteslice", "partition", "getbyte", "casecmp", "fetch", "delete",
+                        "[]"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
