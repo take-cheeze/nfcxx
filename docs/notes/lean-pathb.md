@@ -75,23 +75,40 @@ Each refusal names the construct; `tests/lean-pathb/lower/err/*.lcnf` holds one 
   the generic path. Covers takeover (`hotcall`: 42) and overflow bailout to GMP
   (`overflow`: 2^63).
 
-## Benchmarks (2026-11-30, x86-64, single core, 2M calls of a 20-op Nat chain)
+## Unboxing (2026-11-30)
 
-Driver: `tests/lean-pathb/runtime/bench.c` (calls `leanf_0` N times; Lean side is
-`/tmp/leanbench` `hot` with the same shape, `buildType := .release`):
+`(fun ... (unboxed))` marks all-Nat functions. The lowering emits a second version
+`leanf_K_ub(ret ptr long, args ptr long) -> int` running on raw longs: `wadd`/`wsub`/
+`wmul` with explicit overflow checks (`lt.s 0` for add, `div`-verification for mul,
+saturation for sub, bail on zero divisor), calls via the boxed path with
+unbox-or-bail. Overflow or a non-small result bails (returns 0) and the caller runs
+the boxed version, so it never miscompiles.
+
+Call sites check arg LO tags at run time (free for slots already known small from
+consts) and call `_ub` first, materializing the `LO` on success. Sound by
+construction: the ub body only ever sees proven-small values; entry trust is the
+checked call site, documented at emission.
+
+Measured (same 2M-call chain): boxed generic 75ns/call, unboxed 27ns/call (~2.8x),
+matching Lean AOT's 33ns/call on the loop-variant bench. ub + tier are
+complementary: ub for statically-small shapes, the C-tier for dynamically-hot ones.
+
+## Benchmarks (2026-11-30, x86-64, single core, 2M loop-variant calls, 20-op Nat chain)
 
 | path | time | per call |
 | --- | --- | --- |
-| Lean AOT (`lake build` binary) | 8 ms | ~4 ns |
-| nfcxx tier, hash-cache hot (`LEANTIER_THRESHOLD=1`) | 70 ms | ~35 ns |
-| `lake env lean --run` | 79 ms | ~40 ns |
-| nfcxx generic (`LEANTIER=0`) | 129 ms | ~64 ns |
+| Lean AOT (`lake build` binary) | 65 ms | ~33 ns |
+| nfcxx unboxed (`(unboxed)` + `_ub`, `LEANTIER=0`) | 55 ms | ~27 ns |
+| nfcxx tier, hash-cache hot (`LEANTIER_THRESHOLD=1`) | 74 ms | ~37 ns |
+| `lake env lean --run` | 1063 ms | ~532 ns |
+| nfcxx generic boxed (`LEANTIER=0`, no ub) | 150 ms | ~75 ns |
 
-The tier matches `lean --run` and is ~1.8x the generic path (inlined `__int128`
-fast paths vs a `leanrt_nat_*` call per op). Lean AOT is ~9x faster: unboxed Nats,
-no `LO` boxing or call dispatch. Closing that gap is unboxed small-Nat-only
-functions + `cases`/`jp`/`loop` ops + cross-`leanf` inlining (all in "Not yet").
-Tier compile cost is ~45 ms once per new hash, then cached.
+The earlier table (8/70/79/129 ms) used a loop-invariant benchmark both compilers
+could hoist; the loop-variant form above (`acc := acc + hot i`) is the honest one.
+Unboxing closes the gap to Lean AOT on straight chains (~2.8x over boxed). The tier
+matches neither extreme: it beats generic ~2x and badly beats `lean --run` on
+loop-variant arithmetic, losing only to static unboxing. Tier compile cost is
+~45 ms once per new hash, then cached.
 
 Two dispatch lessons already applied: `getenv` reads are cached (they cost ~100 ns
 per call through `tier_enabled`/`tier_threshold`), and `leanrt_register_ops` skips

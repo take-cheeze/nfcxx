@@ -4,7 +4,7 @@
 //
 // Dump format (written by lean/LeanPathB/Export.lean, one S-expr per line):
 //   (lcnf TOOLCHAIN)
-//   (fun NAME (params P...) (locals N)
+//   (fun NAME (params P...) (locals N) [(unboxed)]
 //     (const C VAL) ...          small-Nat/bool/unit constants bound to slot C
 //     (add DST A B)              DST = A + B, small-Nat inline, GMP fallback via leanrt_nat_add
 //     (sub|mul|div|mod DST A B)  same shape as add (Nat div/mod panic on zero, sub saturates)
@@ -12,6 +12,11 @@
 //     (return C)                 copy slot C to %0 (the ret out-param), return
 //     )
 // Operands A/B/C are local slot indices. Anything else is refused with a named reason.
+// `(unboxed)`: all params and the result are small-Nat. The lowering emits a second,
+// unboxed version leanf_K_ub operating on raw longs (no LO boxing): overflow bails
+// out (returns 0) to the boxed version, so it never miscompiles. Call sites whose
+// args are provably small call the unboxed version first (callu selection is inferred,
+// never trusted from the dump).
 #ifndef NFCXX_LEAN_LEAN_LOWER_HPP
 #define NFCXX_LEAN_LEAN_LOWER_HPP
 
@@ -36,6 +41,7 @@ struct Fun {
   std::string name;
   std::vector<std::string> params;
   long nlocals = 0;
+  bool unboxed = false;  // all params + result are small-Nat: emit leanf_K_ub too
   std::vector<Op> ops;
 };
 

@@ -1,0 +1,4 @@
+(lcnf test)
+(fun main (params) (locals 1) (unboxed)
+  (const 0 1 bool)
+  (return 0))

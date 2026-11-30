@@ -18,13 +18,16 @@ static long now_ms(void) {
 int main(int argc, char **argv) {
   long n = argc > 1 ? atol(argv[1]) : 200000;
   LO args, ret;
-  args.tag = LEANRT_UNIT;
-  args.a = 0;
-  args.b = 0;
+  long long acc = 0;
   long t0 = now_ms();
-  for (long i = 0; i < n; i++) leanf_0(&ret, &args);
+  for (long i = 0; i < n; i++) {
+    args.tag = LEANRT_SMALL_NAT;
+    args.a = i;
+    args.b = 0;
+    leanf_0(&ret, &args);
+    acc += ret.a;
+  }
   long t1 = now_ms();
-  printf("calls=%ld ms=%ld ns_per_call=%ld result_tag=%lld result_a=%lld\n", n, t1 - t0,
-         n ? (t1 - t0) * 1000000L / n : 0, (long long)ret.tag, (long long)ret.a);
+  printf("calls=%ld ms=%ld ns_per_call=%ld acc=%lld\n", n, t1 - t0, n ? (t1 - t0) * 1000000L / n : 0, acc);
   return 0;
 }
