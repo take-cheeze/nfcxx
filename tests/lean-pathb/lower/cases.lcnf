@@ -1,0 +1,18 @@
+(lcnf test)
+(fun main (params) (locals 3)
+  (const 0 2)
+  (call 1 1 0)
+  (return 1))
+(fun grade (params x) (locals 2)
+  (switch 0
+    (case 0
+      (const 1 100)
+    )
+    (case 1
+      (const 1 200)
+    )
+    (default
+      (const 1 300)
+    )
+  )
+  (return 1))

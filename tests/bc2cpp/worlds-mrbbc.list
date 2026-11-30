@@ -3,3 +3,4 @@
 nfcxx_state_records 1
 nfcxx_emit_hip      1
 nfcxx_sanitize      1
+nfcxx_driver_tokens 1
