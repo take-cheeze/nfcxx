@@ -3359,6 +3359,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         }
       }
       break;
+    case MRBBC_M_BYTESIZE:
+      if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
+      else no_method("bytesize", recv);
+      break;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
@@ -4593,6 +4597,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       if (strcmp(name, "first") == 0) method = MRBBC_M_FIRST;
       else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
+      else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;
       else if (strcmp(name, "inspect") == 0) method = MRBBC_M_INSPECT;
