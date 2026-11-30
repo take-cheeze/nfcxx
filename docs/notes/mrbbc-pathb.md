@@ -297,6 +297,26 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Native SSA tokenizer and integer Range slices
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_tokenizer` compiles the unchanged
+`space_char?`, `quoted_end` and `tokenize` bodies from `scripts/pathb-ssa-structurize.rb`. Its 84 binary-input cases
+include three real IR files, sigil/quoted names, whitespace, malformed quotes, UTF-8/NUL/all-byte data and seeded
+random bytes (504 comparisons across layouts 8/4/16 with normal/stress GC). Token boundaries and token bytes are
+compared with CRuby through length-prefixed output. This establishes the full tokenizer method, not the SSA parser,
+structuring passes or complete command-line tool.
+
+Integer/nil Range literals now have traced endpoints in all value layouts. String/Array `[]` supports inclusive,
+exclusive, negative, beginless and endless ranges, returning fresh slices or nil past the start boundary. Strings
+use byte offsets. The dedicated Range suite checks 4,638 slice/metadata/error/refusal cases, copy/frozen state,
+shallow Array copies, hash-key equality, integer membership and boxed endpoint lifetime after the factory returns.
+`begin`, `end`, `exclude_end?`, structural equality, inspection and Range type reflection are supported.
+
+`range_values.want` records pinned-mruby behavior where CRuby differs: literal frozen state, unbounded inspection
+and integer-limit slicing/membership. Oversized positive bounds clamp before inclusive-end arithmetic; the
+minimum signed-64 slice endpoint raises RangeError, matching the pinned conversion. Non-integer bounds,
+Range.new/subclassing, enumeration and the broader Range API remain outside this increment.
+
 ### Native SSA quoted-string scanner
 
 `bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_quote_scan` compiles the unchanged `quoted_end`

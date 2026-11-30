@@ -40,7 +40,8 @@ enum mrbbc_tag {
   MRBBC_FOREIGN = 11, /* an opaque host reference; its release callback runs when collected */
   MRBBC_FLT = 12, /* a Float: an object holding the double in the word layouts, the double's bits in the int64 of the 16-byte one */
   MRBBC_REGEXP = 13, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
-  MRBBC_MATCH = 14 /* a MatchData: a copy of the subject and the byte range of each group */
+  MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
+  MRBBC_RANGE = 15 /* an integer/nil bounded Range; endpoints are traced values */
 };
 
 #ifndef MRBBC_VALUE
@@ -246,7 +247,7 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -323,6 +324,8 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
  * returns on an error. dst may alias a or b. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b);
 
+/* dst = an Integer/nil bounded Range; endpoints remain traced even when dst aliases first or last. */
+void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
