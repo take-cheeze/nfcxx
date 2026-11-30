@@ -4410,6 +4410,305 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
   *dst = int_value(byte & 0xFF);
 }
 
+/* An Integer of the string with an explicit base (0: the 0x/0b/0o/0d prefixes, else 8 with a leading 0;
+ * mruby's mrb_cint_parse): underscores split digits (never doubled, leading or trailing); overflow and trailing junk
+ * (past blanks) are 'invalid string for number("...")' (ArgumentError). */
+static long long conv_parse_int(const MStr *s, long base) {
+  const char *p = s->p, *pend = s->p + s->len;
+  const char *q = p;
+  long long n = 0;
+  int sign = 1, any = 0;
+  long long limit;
+  while (q < pend && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\v' || *q == '\f' || *q == '\r')) q++;
+  if (q < pend && (*q == '+' || *q == '-')) {
+    if (*q == '-') sign = -1;
+    q++;
+  }
+  if (base == 0) {
+    if (q + 1 < pend && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+      base = 16;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'b' || q[1] == 'B')) {
+      base = 2;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'o' || q[1] == 'O')) {
+      base = 8;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'd' || q[1] == 'D')) {
+      base = 10;
+      q += 2;
+    } else if (q < pend && q[0] == '0' && q + 1 < pend) {
+      base = 8;
+    } else {
+      base = 10;
+    }
+  }
+  if (base == 8 && q < pend && q[0] == '0') {
+    while (q < pend && q[0] == '0') q++;
+    if (q < pend && q[0] == '_' && q + 1 < pend && q[1] == '_') {
+      char message[160];
+      snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+      mrbbc_raise("ArgumentError", message);
+    }
+  }
+  limit = sign > 0 ? 9223372036854775807LL : -9223372036854775807LL - 1;
+  for (; q < pend; q++) {
+    int c;
+    if (*q == '_') {
+      if (q + 1 >= pend || q[1] == '_' || !((q[1] >= '0' && q[1] <= '9') || (base == 16 && ((q[1] >= 'a' && q[1] <= 'f') || (q[1] >= 'A' && q[1] <= 'F'))) ||
+                                             (base == 8 && q[1] >= '0' && q[1] <= '7')))
+        break;
+      continue;
+    }
+    if (*q >= '0' && *q <= '9') c = *q - '0';
+    else if (*q >= 'a' && *q <= 'f') c = *q - 'a' + 10;
+    else if (*q >= 'A' && *q <= 'F') c = *q - 'A' + 10;
+    else break;
+    if (c >= base) break;
+    any = 1;
+    if (n > (limit - c) / base) {
+      char message[160];
+      snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+      mrbbc_raise("ArgumentError", message);
+    }
+    n = n * base + c;
+  }
+  if (!any) {
+    char message[160];
+    snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+    mrbbc_raise("ArgumentError", message);
+  }
+  {
+    const char *t = q;
+    while (t < pend && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\v' || *t == '\f' || *t == '\r')) t++;
+    if (t < pend) {
+      char message[160];
+      snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+      mrbbc_raise("ArgumentError", message);
+    }
+  }
+  return sign > 0 ? n : -n;
+}
+
+/* Kernel#Integer/Array/Float (lower_send's convert): argv[0..argc) are the values. Integer takes one value or a value
+ * and a base; Array and Float take exactly one (else 'wrong number of arguments (given N, expected 1..2)' /
+ * '(given N, expected 1)', as the pinned mruby counts them). An Integer value reads itself, a Float truncates (NaN
+ * and infinities are RangeError), and a String parses with conv_parse_int (nil is "can't convert nil into Integer",
+ * other types "X cannot be converted to Integer"). An Array value copies itself; nil is [], a Hash is its pairs, and
+ * any other value wraps in one element (a program class's to_ary is NotImplementedError). A Float value reads Integers
+ * and Floats and parses Strings with strtod ('invalid string for float("...")'; nil is "can't convert nil into
+ * Float"). Program-class values never coerce (their to_int/to_str/to_f hooks are NotImplementedError). */
+void mrbbc_convert(MV *dst, const MV *argv, long argc, const char *name) {
+  int is_int = strcmp(name, "Integer") == 0, is_ary = strcmp(name, "Array") == 0;
+  if (argc < 1 || (argc == 2 && !(is_int || is_ary))) {
+    char message[160];
+    if (argc == 0 && is_int) {
+      snprintf(message, sizeof message, "wrong number of arguments (given 0, expected 1)");
+    } else if (argc == 0) {
+      snprintf(message, sizeof message, "wrong number of arguments (given 0, expected 1)");
+    } else {
+      snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 1..2)", argc);
+    }
+    if (argc > 2 || (argc == 2 && !is_int)) {
+      snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 1..2)", argc);
+    }
+    if (argc == 0) {
+      snprintf(message, sizeof message, "wrong number of arguments (given 0, expected 1)");
+    }
+    mrbbc_raise("ArgumentError", message);
+  }
+  if (argc > 2 || (argc == 2 && !is_int)) {
+    char message[160];
+    snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 1..2)", argc);
+    mrbbc_raise("ArgumentError", message);
+  }
+  if (is_int && argc == 2) {
+    long long base;
+    if (tag_of(&argv[1]) != MRBBC_INT) {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(&argv[1]));
+      mrbbc_raise("TypeError", message);
+    }
+    base = (long long)int_of(&argv[1]);
+    if (base != 0 && (base < 2 || base > 36)) mrbbc_raise("ArgumentError", "illegal radix");
+    if (tag_of(&argv[0]) == MRBBC_INT && base != 10 && base != 0) {
+      *dst = argv[0];
+      return;
+    }
+    if (tag_of(&argv[0]) == MRBBC_STR) {
+      /* base given: mruby parses with that base, no prefix handling */
+      const MStr *s = str_of(&argv[0]);
+      const char *p = s->p, *pend = s->p + s->len;
+      const char *q = p;
+      long long n = 0;
+      int sign = 1, any = 0;
+      long long limit;
+      if (base == 0) {
+        *dst = int_value((int64_t)conv_parse_int(s, 0));
+        return;
+      }
+      while (q < pend && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\v' || *q == '\f' || *q == '\r')) q++;
+      if (q < pend && (*q == '+' || *q == '-')) {
+        if (*q == '-') sign = -1;
+        q++;
+      }
+      limit = sign > 0 ? 9223372036854775807LL : -9223372036854775807LL - 1;
+      for (; q < pend; q++) {
+        int c;
+        if (*q == '_') {
+          if (q + 1 >= pend || q[1] == '_') break;
+          continue;
+        }
+        if (*q >= '0' && *q <= '9') c = *q - '0';
+        else if (*q >= 'a' && *q <= 'f') c = *q - 'a' + 10;
+        else if (*q >= 'A' && *q <= 'F') c = *q - 'A' + 10;
+        else break;
+        if (c >= base) break;
+        any = 1;
+        if (n > (limit - c) / base) {
+          char message[160];
+          snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+          mrbbc_raise("ArgumentError", message);
+        }
+        n = n * base + c;
+      }
+      if (!any) {
+        char message[160];
+        snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+        mrbbc_raise("ArgumentError", message);
+      }
+      *dst = int_value(sign > 0 ? (int64_t)n : (int64_t)-n);
+      return;
+    }
+    if (tag_of(&argv[0]) == MRBBC_INT) {
+      *dst = argv[0];
+      return;
+    }
+    if (tag_of(&argv[0]) == MRBBC_FLT || tag_of(&argv[0]) == MRBBC_NIL || tag_of(&argv[0]) == MRBBC_OBJ) {
+      char message[160];
+      if (tag_of(&argv[0]) == MRBBC_OBJ && (user_method(&argv[0], "to_int", 0) >= 0 || user_method(&argv[0], "to_str", 0) >= 0))
+        mrbbc_raise("NotImplementedError", "Integer() coercion is not lowered yet");
+      snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(&argv[0]));
+      mrbbc_raise("TypeError", message);
+    }
+    {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(&argv[0]));
+      mrbbc_raise("TypeError", message);
+    }
+  }
+  if (is_int) {
+    const MV *v = &argv[0];
+    if (tag_of(v) == MRBBC_INT) {
+      *dst = *v;
+      return;
+    }
+    if (tag_of(v) == MRBBC_FLT) {
+      double f = flt_of(v);
+      if (isnan(f)) mrbbc_raise("RangeError", "float NaN out of range");
+      if (isinf(f)) mrbbc_raise("RangeError", f > 0 ? "float Infinity out of range" : "float -Infinity out of range");
+      if (!(f > -9223372036854775808.0 && f < 9223372036854775808.0))
+        mrbbc_raise("RangeError", "integer out of range");
+      *dst = int_value((int64_t)(f > 0.0 ? floor(f) : ceil(f)));
+      return;
+    }
+    if (tag_of(v) == MRBBC_STR) {
+      *dst = int_value((int64_t)conv_parse_int(str_of(v), 0));
+      return;
+    }
+    if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Integer");
+    if (tag_of(v) == MRBBC_OBJ) {
+      if (user_method(v, "to_int", 0) >= 0)
+        mrbbc_raise("NotImplementedError", "Integer() to_int coercion is not lowered yet");
+      if (user_method(v, "to_str", 0) >= 0)
+        mrbbc_raise("NotImplementedError", "Integer() to_str coercion is not lowered yet");
+    }
+    {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(v));
+      mrbbc_raise("TypeError", message);
+    }
+  } else if (is_ary) {
+    const MV *v = &argv[0];
+    if (tag_of(v) == MRBBC_ARY) {
+      long k;
+      int mark;
+      *dst = new_ary_value(ary_of(v)->len);
+      mark = gc_protect(dst);
+      for (k = 0; k < ary_of(v)->len; k++) mrbbc_ary_push(dst, &ary_of(v)->items[k]);
+      gc_unprotect(mark);
+      return;
+    }
+    if (tag_of(v) == MRBBC_NIL) {
+      *dst = new_ary_value(0);
+      return;
+    }
+    if (tag_of(v) == MRBBC_HASH) {
+      const MHash *h = hash_of(v);
+      long k;
+      int mark;
+      MV pair;
+      *dst = new_ary_value(h->len);
+      mark = gc_protect(dst);
+      for (k = 0; k < h->len; k++) {
+        int pm;
+        pair = new_ary_value(2);
+        pm = gc_protect(&pair);
+        mrbbc_ary_push(&pair, &h->keys[k]);
+        mrbbc_ary_push(&pair, &h->vals[k]);
+        mrbbc_ary_push(dst, &pair);
+        gc_unprotect(pm);
+      }
+      gc_unprotect(mark);
+      return;
+    }
+    if (tag_of(v) == MRBBC_OBJ && user_method(v, "to_ary", 0) >= 0)
+      mrbbc_raise("NotImplementedError", "Array() to_ary coercion is not lowered yet");
+    {
+      int mark;
+      *dst = new_ary_value(1);
+      mark = gc_protect(dst);
+      mrbbc_ary_push(dst, v);
+      gc_unprotect(mark);
+      return;
+    }
+  } else {
+    const MV *v = &argv[0];
+    if (tag_of(v) == MRBBC_FLT || tag_of(v) == MRBBC_INT) {
+      *dst = flt_value(tag_of(v) == MRBBC_INT ? (double)int_of(v) : flt_of(v));
+      return;
+    }
+    if (tag_of(v) == MRBBC_STR) {
+      const MStr *s = str_of(v);
+      char *end;
+      double f;
+      if (s->len == 0) mrbbc_raise("ArgumentError", "invalid string for float(\"\")");
+      f = strtod(s->p, &end);
+      if (end == s->p) {
+        char message[160];
+        snprintf(message, sizeof message, "invalid string for float(\"%.*s\")", (int)s->len, s->p);
+        mrbbc_raise("ArgumentError", message);
+      }
+      *dst = flt_value(f);
+      return;
+    }
+    if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
+    if (tag_of(v) == MRBBC_OBJ) {
+      if (user_method(v, "to_str", 0) >= 0)
+        mrbbc_raise("NotImplementedError", "Float() to_str coercion is not lowered yet");
+      if (user_method(v, "to_f", 0) >= 0)
+        mrbbc_raise("NotImplementedError", "Float() to_f coercion is not lowered yet");
+    }
+    {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to Float", type_text(v));
+      mrbbc_raise("TypeError", message);
+    }
+  }
+}
+
+
+
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.
  * A to_s that gives no string falls back to mruby's default one, which prints an address: not lowered. */
 static MV to_s_string(const MV *v) {
