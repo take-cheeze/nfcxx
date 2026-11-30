@@ -4927,7 +4927,32 @@ void mrbbc_format(MV *dst, const MV *argv, long argc) {
         if (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b') {
           ival = fmt_to_int(&named, fmt, apos);
           gc_unprotect(nm);
-          goto base_conv;
+          {
+            /* render here (not via the base_conv label below): the label path cannot see this block's base, and a
+             * jump would leave base uninitialized on the compiler's flow graph */
+            int nbase = conv == 'o' ? 8 : conv == 'b' ? 2 : 16;
+            if (ival < 0) {
+              unsigned long long uv = (unsigned long long)(int64_t)ival;
+              Buf db = BUF_INIT;
+              buf_str(&db, "..");
+              fmt_digits(&db, uv, nbase, conv == 'X');
+              {
+                MV ds = new_str_value(db.p ? db.p : "", (long)db.n);
+                int dm = gc_protect(&ds);
+                fmt_put_padded(&out, str_of(&ds)->p, str_of(&ds)->len, left, ' ', width);
+                gc_unprotect(dm);
+              }
+              buf_release(&db);
+              fpos = p + 1 - fmt->p;
+              continue;
+            }
+            {
+              char fill = (zero && !left) ? '0' : ' ';
+              fmt_pad_sign(&out, ival, nbase, conv == 'X', alt, 0, 0, left, fill, width, prec, 0, NULL);
+              fpos = p + 1 - fmt->p;
+              continue;
+            }
+          }
         }
         if (conv == 'c') {
           char ch = fmt_to_char(&named);
@@ -4952,14 +4977,15 @@ void mrbbc_format(MV *dst, const MV *argv, long argc) {
       }
     }
     /* the conversion takes argv[apos] (a * width or precision above already consumed one first) */
-    if (conv == 's' || conv == 'p' || conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' ||
-        conv == 'o' || conv == 'c' || conv == 'b' || conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' ||
-        conv == 'G') {
+    if (v == NULL && (conv == 's' || conv == 'p' || conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' ||
+                      conv == 'o' || conv == 'c' || conv == 'b' || conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' ||
+                      conv == 'G')) {
       if (apos > argc) mrbbc_raise("ArgumentError", "too few arguments");
       v = &argv[apos];
       apos++;
       if (apos - 1 > used) used = apos - 1;
     }
+    if (v == NULL) fmt_malformed(fmt, start);
     if (conv == 'd' || conv == 'i' || conv == 'u') {
       ival = fmt_to_int(v, fmt, apos - 1);
     int_conv: {
@@ -4970,9 +4996,8 @@ void mrbbc_format(MV *dst, const MV *argv, long argc) {
       }
     }
     if (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b') {
-      int base = conv == 'x' || conv == 'X' ? 16 : conv == 'o' ? 8 : 2;
+      int base = conv == 'o' ? 8 : conv == 'b' ? 2 : 16;
       ival = fmt_to_int(v, fmt, apos - 1);
-    base_conv:
       if (ival < 0 && (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b')) {
         unsigned long long uv = (unsigned long long)(int64_t)ival;
         Buf db = BUF_INIT;
