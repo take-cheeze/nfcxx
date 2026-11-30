@@ -282,6 +282,8 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
 void mrbbc_push(MV *dst, const MV *recv, const MV *value);
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
+/* Array#join of recv with the separator sep (nil for none, else a String, as mrb_get_args "|S!" gives). */
+void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
 
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
  * returns on an error. dst may alias a or b. */

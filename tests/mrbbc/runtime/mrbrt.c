@@ -4124,7 +4124,7 @@ typedef struct JoinFrame {
   const struct JoinFrame *prev;
 } JoinFrame;
 
-static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
+static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev, const MStr *sep) {
   MV roots[2];
   MrbbcGCFrame frame;
   JoinFrame here;
@@ -4138,9 +4138,11 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
     if (p->array == here.array) mrbbc_raise("ArgumentError", "recursive array join");
   }
   for (i = 0; i < here.array->len; i++) {
+    /* join_ary of the pinned mruby: the separator goes before every element past the first, at every level. */
+    if (i > 0 && sep != NULL) buf_put(buffer, sep->p, (size_t)sep->len);
     roots[1] = here.array->items[i];
     if (tag_of(&roots[1]) == MRBBC_ARY) {
-      join_into(buffer, &roots[1], &here);
+      join_into(buffer, &roots[1], &here, sep);
     } else {
       /* mruby's Array#join uses to_s here, not CRuby's to_str/to_ary coercion protocol. */
       roots[1] = to_s_string(&roots[1]);
@@ -4154,7 +4156,25 @@ static void join_into(Buf *buffer, const MV *value, const JoinFrame *prev) {
 static void join_value(MV *dst, const MV *recv) {
   Buf buffer = BUF_INIT;
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
-  join_into(&buffer, recv, NULL);
+  join_into(&buffer, recv, NULL, NULL);
+  if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
+  buf_release(&buffer);
+}
+
+/* Array#join with a separator (nil, or a String, as mrb_get_args "|S!" gives): the separator between elements. */
+void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
+  Buf buffer = BUF_INIT;
+  const MStr *s = NULL;
+  if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
+  if (tag_of(sep) != MRBBC_NIL) {
+    if (tag_of(sep) != MRBBC_STR) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(sep));
+      mrbbc_raise("TypeError", msg);
+    }
+    s = str_of(sep);
+  }
+  join_into(&buffer, recv, NULL, s);
   if (!mrbbc_unwinding()) *dst = new_str_value(buffer.p ? buffer.p : "", (long)buffer.n);
   buf_release(&buffer);
 }
