@@ -281,6 +281,8 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
+| `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
+| `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
 | `include?` (one argument) | whether a string contains the argument (a String, else a TypeError) or an array has an element `==` to it |
 | `delete_prefix`, `delete_suffix` (one argument) | the string without the leading/trailing argument (a String, else a TypeError), or a copy of itself |
 | `delete_prefix!`, `delete_suffix!` (one argument) | the same in place and self, or nil with no match (`delete_prefix!` checks the match before the frozen state, `delete_suffix!` the frozen state first, as mruby orders them) |
@@ -307,8 +309,9 @@ no keywords; the call is nil), `raise` and `fail` (see "Explicit errors"), and t
 builtins on self (see "Methods").
 
 A self call the program does not define also lowers `tap` (no arguments; without a block it is LocalJumpError, as a
-yield without one is), `object_id` (no arguments; the identity word, stable for the same object), `method_defined?` and
-`const_defined?` (one argument, or two for the latter with the inherit flag; the name must be a Symbol or a String, and a
+yield without one is), `then` and `yield_self` (no arguments with a block; without one they are refused, as the
+Enumerator has no lowering yet), `loop` (no arguments with a block; without one it is refused for the same reason),
+`object_id` (no arguments; the identity word, stable for the same object), `method_defined?` and `const_defined?` (one argument, or two for the latter with the inherit flag; the name must be a Symbol or a String, and a
 constant name must start uppercase, as mruby checks them), and the metaprogramming declarations `alias_method` (exactly
 two names), `module_function` (any number, copying each named instance method to a singleton one; none is a no-op, as mruby
 leaves the mode unimplemented) and `private_class_method` (at least one name), in the main program or a class body. The

@@ -56,7 +56,8 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
-    kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMNilP = 20, kMEmptyP = 21, kMToSym = 22, kMIntern = 23;
+    kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
+    kMToSym = 24, kMIntern = 25;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -585,6 +586,8 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "class") code = kMClass;
   else if (name == "frozen?") code = kMFrozen;
   else if (name == "freeze") code = kMFreeze;
+  else if (name == "dup") code = kMDup;
+  else if (name == "clone") code = kMClone;
   else if (name == "nil?") code = kMNilP;
   else if (name == "empty?") code = kMEmptyP;
   else if (name == "to_sym") code = kMToSym;
@@ -1395,8 +1398,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
   const bool mod_query = !has_blk && k == 0 && mod_query_method(name, which) &&
                          (n == 1 || (n == 2 && name == "const_defined?"));
-  // tap takes no arguments and yields the receiver to its block (mrbbc_tap; without a block it is LocalJumpError)
+  // tap takes no arguments (a block is required at run time, but the call lowers without one too); then/yield_self and
+  // loop take no arguments and require the block (mrbbc_tap, mrbbc_then, mrbbc_loop)
   const bool tap = n == 0 && k == 0 && name == "tap";
+  const bool then_yield = has_blk && n == 0 && k == 0 && (name == "then" || name == "yield_self");
+  const bool loop = has_blk && n == 0 && k == 0 && name == "loop";
   // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
@@ -1417,7 +1423,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any &&
-      !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap)
+      !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap && !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1501,6 +1507,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "tapnil" + pc);
     c.line("(eval (call void &\"mrbbc_tap\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (then_yield) {
+    // then and yield_self give the block's value for R[a]
+    c.line("(eval (call void &\"mrbbc_then\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(block_reg(a, n, k)) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (loop) {
+    // loop yields forever; a break takes its value, any other pending exit passes through
+    c.line("(eval (call void &\"mrbbc_loop\" " + c.reg(a) + " " + c.reg(block_reg(a, n, k)) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
@@ -1576,11 +1590,10 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
-                        "respond_to?", "round", "new", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
+                        "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
-                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte",
-                        "method_defined?", "const_defined?", "tap"}) {
+                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -2407,10 +2420,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                  " (const int " + num(meta_which) + ")))");
           break;
         }
+        // tap, then, yield_self and loop of a self call the program does not define run on any self, including the
+        // main object (unlike the builtins above, these run at the top level too)
+        const bool self_blk = in.op == mrb::OP_SSENDB;
+        if (sh.defined.count(name) == 0 && k == 0 && n == 0 &&
+            ((name == "tap") || (self_blk && (name == "then" || name == "yield_self" || name == "loop")))) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk);
+          break;
+        }
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
-        const bool self_blk = in.op == mrb::OP_SSENDB;
         if (sh.defined.count(name) == 0 && kind != Kind::Main && k == 0 && self_builtin(name, n)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;

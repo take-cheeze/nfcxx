@@ -3232,6 +3232,74 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       /* every value's identity word (integers by value, heap objects by address): stable for the same object */
       r = int_value((int64_t)mrbbc_obj_identity(recv));
       break;
+    case MRBBC_M_DUP:
+    case MRBBC_M_CLONE: {
+      /* dup and clone (a shallow copy; clone keeps the frozen state, dup does not): immediates are themselves, as
+       * mruby answers them; a program-defined initialize_copy runs on the copy */
+      int clone = m == MRBBC_M_CLONE, mark;
+      MV copy;
+      if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_FLT || tag_of(recv) == MRBBC_SYM ||
+          tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_TRUE || tag_of(recv) == MRBBC_FALSE) {
+        r = *recv;
+        break;
+      }
+      if (tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_STR &&
+          tag_of(recv) != MRBBC_HASH) {
+        char message[160];
+        snprintf(message, sizeof message, "dup of %s is not lowered yet", class_name(recv));
+        mrbbc_raise("NotImplementedError", message);
+      }
+      if (tag_of(recv) == MRBBC_STR) {
+        copy = new_str_value(str_of(recv)->p, str_of(recv)->len);
+      } else if (tag_of(recv) == MRBBC_ARY) {
+        long k;
+        copy = new_ary_value(ary_of(recv)->len);
+        mark = gc_protect(&copy);
+        for (k = 0; k < ary_of(recv)->len; k++) mrbbc_ary_push(&copy, &ary_of(recv)->items[k]);
+        gc_unprotect(mark);
+      } else if (tag_of(recv) == MRBBC_HASH) {
+        MHash *h = hash_of(recv), *n;
+        long k;
+        n = gc_alloc(GC_HASH, sizeof *n);
+        n->len = h->len;
+        n->cap = h->len;
+        n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
+        n->vals = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
+        gc_grow(n, sizeof(MV) * (size_t)(h->len ? h->len : 1) * 2);
+        for (k = 0; k < h->len; k++) {
+          n->keys[k] = h->keys[k];
+          n->vals[k] = h->vals[k];
+        }
+        set_obj(&copy, MRBBC_HASH, n);
+      } else {
+        MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+        MIvar *v;
+        o->cls = obj_of(recv)->cls;
+        o->ivars = NULL;
+        o->sdefs = NULL;
+        set_obj(&copy, MRBBC_OBJ, o);
+        mark = gc_protect(&copy);
+        for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
+          MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
+          w->name = v->name;
+          w->val = v->val;
+          w->next = obj_of(&copy)->ivars;
+          obj_of(&copy)->ivars = w;
+        }
+        gc_unprotect(mark);
+      }
+      if (clone && value_frozen(recv)) HDR(ptr_of(&copy))->frozen = 1;
+      *dst = copy;
+      {
+        /* initialize_copy runs when the program defines it, as mruby's init_copy calls it */
+        int id = user_method(&copy, "initialize_copy", 1);
+        if (id >= 0) {
+          MV ignored;
+          call_user(&ignored, id, &copy, recv);
+        }
+      }
+      break;
+    }
     case MRBBC_M_JOIN:
       join_value(dst, recv);
       return;
@@ -3621,6 +3689,31 @@ void mrbbc_tap(MV *dst, const MV *recv, const MV *blk) {
   argv[1] = *recv;
   mark = gc_protect(&argv[1]);
   mrbbc_yield(&ignored, blk, argv, 1);
+  gc_unprotect(mark);
+}
+
+/* then and yield_self (lower_send's then): give the block's value for the receiver. */
+void mrbbc_then(MV *dst, const MV *recv, const MV *blk) {
+  MV argv[2];
+  int mark = gc_protect(recv);
+  argv[1] = *recv;
+  gc_protect(&argv[1]);
+  mrbbc_yield(dst, blk, argv, 1);
+  gc_unprotect(mark);
+}
+
+/* loop (lower_send's loop): yields forever; a break takes the value at the caller's block site, any other pending exit
+ * passes through it the same way. */
+void mrbbc_loop(MV *dst, const MV *blk) {
+  MV argv[1], ignored;
+  int mark;
+  (void)dst;
+  mrbbc_blk_args(argv, blk);
+  mark = gc_protect(&argv[0]);
+  for (;;) {
+    mrbbc_yield(&ignored, blk, argv, 0);
+    if (mrbbc_unwinding()) break;
+  }
   gc_unprotect(mark);
 }
 
