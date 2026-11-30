@@ -33,13 +33,14 @@ isolated.module_eval(source, snapshot)
 klass = isolated.const_get(:Email).const_get(:AuthenticationResults)
 names = %i[CFWS VALUE VERSION KEYWORD NO_RESULT PAYLOAD METHODSPEC REASONSPEC RESINFO PROPSPEC]
 native = "module Email\nclass AuthenticationResults\n"
+native << "VERDICTS = #{klass.const_get(:VERDICTS).inspect}.freeze\n"
 names.each do |name|
   regexp = klass.const_get(name)
   native << "#{name} = Regexp.new(#{regexp.source.dump}, #{regexp.options & 7})\n"
 end
-%i[initialize results parse_header].each { |name| native << definitions.fetch(name) << "\n" }
+%i[initialize results verdict action calc_verdict parse_header].each { |name| native << definitions.fetch(name) << "\n" }
 native << "end\nend\n"
-names.each { |name| native << "#{name} = Email::AuthenticationResults::#{name}\n" }
+([:VERDICTS] + names).each { |name| native << "#{name} = Email::AuthenticationResults::#{name}\n" }
 reference_support = <<~'RUBY'
   class String
     def blank?
@@ -105,9 +106,15 @@ entry = <<~'RUBY'
   end
   parser = Email::AuthenticationResults.new(headers)
   emit_auth_results(parser.results)
+  auth_field(parser.verdict.to_s)
+  auth_field(parser.action.to_s)
   headers << "later.example; spf=fail smtp.mailfrom=later.example"
   $stdout.write("|again|")
   emit_auth_results(parser.results)
+  # A later conflicting trusted result must not replace the memoized verdict/action.
+  parser.results << { authserv_id: ARGV[0], resinfo: [{ method: "dmarc", result: "fail" }] }
+  auth_field(parser.verdict.to_s)
+  auth_field(parser.action.to_s)
   0
 RUBY
 headers = [
@@ -131,6 +138,23 @@ headers = [
 cases = headers.flat_map { |header| [['', header], ['example.com', header], ['untrusted.example', header]] }
 cases.concat([[''], ['example.com'], ['', headers[0], headers[1], headers[7]], ['example.com', headers[0], headers[1], headers[7]], [" \t", headers[1]]])
 cases << ['EXAMPLE.COM', headers[1]]
+[
+  'example.com; dmarc=pass',
+  'example.com; DMARC=PASS',
+  'example.com; DmArC=FaIl',
+  'example.com; dmarc=gray',
+  'example.com; dmarc=temperror',
+  'example.com; dmarc=none; spf=fail; dkim=fail',
+  'example.com; dmarc=pass; dmarc=fail',
+  'example.com; dmarc=fail; dmarc=pass',
+  'example.com; dmarc=unknown; dmarc=pass',
+  'example.com; x-dmarc=fail; dmarc=pass'
+].each do |header|
+  cases << ['example.com', header]
+  cases << ['', header]
+end
+cases << ['example.com', 'other.example; dmarc=fail', 'example.com; dmarc=pass']
+cases << ['example.com', 'example.com; dmarc=pass', 'example.com; dmarc=fail']
 checks = 0
 iterator_checks = 0
 Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
@@ -153,31 +177,41 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
       end
     end
   end
-  source = File.join(root, 'tests/mrbbc/lower/array_filter.rb')
-  lines = File.readlines(source)
-  printable = File.join(dir, 'filter.rb')
-  File.write(printable, lines[0...-1].join + "$stdout.write((#{lines.last.strip}).inspect)\n0\n")
-  expected, err, status = Open3.capture3(RbConfig.ruby, printable)
-  raise "filter reference failed: #{err}" unless status.success? && err.empty?
-  %w[8 4 16].each do |value|
-    exe = ScriptWorldMrbbcBuild.build(sources: [printable], output: File.join(dir, "filter-#{value}"), return_status: true, value: value)
-    [nil, '1'].each do |threshold|
-      out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
-      raise "filter layout=#{value} GC=#{threshold.inspect}: #{out} #{err}" unless status.success? && err.empty? && out.b == expected.b
-      iterator_checks += 1
+  %w[array_filter array_filter_map array_flat_map array_auth_queries].each do |name|
+    source = File.join(root, "tests/mrbbc/lower/#{name}.rb")
+    lines = File.readlines(source)
+    printable = File.join(dir, "#{name}.rb")
+    File.write(printable, lines[0...-1].join + "$stdout.write((#{lines.last.strip}).inspect)\n0\n")
+    expected, err, status = Open3.capture3(RbConfig.ruby, printable)
+    raise "#{name} reference failed: #{err}" unless status.success? && err.empty?
+    %w[8 4 16].each do |value|
+      exe = ScriptWorldMrbbcBuild.build(sources: [printable], output: File.join(dir, "#{name}-#{value}"), return_status: true, value: value)
+      [nil, '1'].each do |threshold|
+        out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+        raise "#{name} layout=#{value} GC=#{threshold.inspect}: #{out} #{err}" unless status.success? && err.empty? && out.b == expected.b
+        iterator_checks += 1
+      end
     end
-    %w[array_filter_no_block array_filter_arity].each do |name|
+  end
+  %w[8 4 16].each do |value|
+    %w[array_filter_no_block array_filter_arity array_filter_map_no_block array_filter_map_arity
+       array_flat_map_no_block array_flat_map_arity array_max_arity array_max_block array_index_block].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       '--backend=mrbbc', "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
       raise "#{name} must refuse: #{out} #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
       iterator_checks += 1
     end
-    exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, 'tests/mrbbc/lower/rterr/array_filter_block.rb')], output: File.join(dir, "filter-error-#{value}"), value: value)
-    out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
-    raise "invalid filter block did not fail: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?('(TypeError)')
-    iterator_checks += 1
+    { 'array_filter_block' => 'TypeError', 'array_filter_map_block' => 'TypeError',
+      'array_flat_map_block' => 'TypeError', 'array_max_receiver' => 'NoMethodError',
+      'array_index_receiver' => 'NoMethodError', 'array_index_arity' => 'ArgumentError',
+      'array_flat_map_coercion' => 'NotImplementedError', 'array_max_comparison' => 'NotImplementedError' }.each do |name, error|
+      exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, "tests/mrbbc/lower/rterr/#{name}.rb")], output: File.join(dir, "#{name}-#{value}"), value: value)
+      out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+      raise "#{name} did not fail: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
+      iterator_checks += 1
+    end
   end
 end
 puts "Discourse AuthenticationResults: #{cases.size} cases, #{checks} differential checks passed"
-puts "Array#filter: #{iterator_checks} differential/error/refusal checks passed"
+puts "Array verdict primitives: #{iterator_checks} differential/error/refusal checks passed"
