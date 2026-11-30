@@ -93,6 +93,19 @@ Measured (same 2M-call chain): boxed generic 75ns/call, unboxed 27ns/call (~2.8x
 matching Lean AOT's 33ns/call on the loop-variant bench. ub + tier are
 complementary: ub for statically-small shapes, the C-tier for dynamically-hot ones.
 
+## Unboxed chaining + leaf inlining (2026-11-30)
+
+Two call-overhead removals on top of plain ub calls:
+- **ub→ub direct calls**: an unboxed body calls an unboxed callee directly on raw
+  longs (no LO boxing roundtrip). Sound because `lslots` only ever holds small
+  values or the body bailed already; a nested bail propagates via `goto "bail"`.
+  On fib(33) (recursive): boxed 200ms → ub→ub 25ms (~8x), vs Lean AOT 19ms.
+- **Leaf inlining**: unboxed, straight-line callees (≤32 ops, no calls/control
+  flow, single trailing return) are pasted at the call site on raw regs, with
+  overflow checks jumping to the boxed path like a ub bail.
+  `LEAN_PATHB_NOINLINE=1` disables it (debugging). Measured on the 20-op chain:
+  54ms → 52ms (~4%; the ub call was already cheap).
+
 ## Benchmarks (2026-11-30, x86-64, single core, 2M loop-variant calls, 20-op Nat chain)
 
 | path | time | per call |

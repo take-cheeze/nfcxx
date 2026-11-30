@@ -278,7 +278,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if slots.size != arity then
         throwError s!"refused: partial application of {n} ({slots.size} of {arity} args) not lowered yet"
       let d ← slotOf fvar
-      notNat
+      -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
+      -- with unbox-or-bail, so usage-based inference stays sound.
       return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
     | none => throwError s!"refused: reference to {n} is not a compiled unit function"
 
