@@ -99,11 +99,20 @@ require_relative "nfcxx-second-pass"
 require_relative "nfcxx-cache-config"
 require_relative "nfcxx-sycl"
 require_relative "nfcxx-syntax-only"
+require_relative "nfcxx-layout-dump"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
 oracle = File.join(root, "tests", "driver-body", "nfcxx-oracle.sh")
 SYCL_SCRIPT = File.join(root, "scripts", "nfcxx-sycl.rb")
+
+# The class layout dumps (-fdump-record-layouts, -fdump-vtable-layouts, -fdump-lang-class=, /d1reportAllClassLayout, ...; docs/notes/
+# layout-dump.md) run first, on the C++ inputs, and their options are removed: the compile then goes on as if they were not given.
+if (layout = NfcxxLayoutDump.plan(ARGV))
+  layout_status = NfcxxLayoutDump.run(layout)
+  exit layout_status unless layout_status.zero?
+  ARGV.replace(NfcxxLayoutDump.strip(ARGV))
+end
 
 # -fsyntax-only (the type check) comes first, as it came first in the body: the command is rewritten (scripts/nfcxx-syntax-only.rb),
 # and this driver runs again on the rewritten command in a temporary directory, with its status.
