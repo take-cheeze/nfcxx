@@ -243,16 +243,23 @@ static struct {
 static long g_tier_compiled = 0, g_tier_cache_hits = 0, g_tier_guard_misses = 0, g_tier_aborts = 0;
 static int g_tier_stats_done = 0;
 
+static long g_tier_threshold_cache = -1;
+static int g_tier_enabled_cache = -1;
+
 static long tier_threshold(void) {
-  const char *e = getenv("LEANTIER_THRESHOLD");
-  if (e && *e) return atol(e);
-  return 2000;
+  if (g_tier_threshold_cache < 0) {
+    const char *e = getenv("LEANTIER_THRESHOLD");
+    g_tier_threshold_cache = (e && *e) ? atol(e) : 2000;
+  }
+  return g_tier_threshold_cache;
 }
 
 static int tier_enabled(void) {
-  const char *e = getenv("LEANTIER");
-  if (e && (*e == '0' || *e == 'n' || *e == 'N')) return 0;
-  return 1;
+  if (g_tier_enabled_cache < 0) {
+    const char *e = getenv("LEANTIER");
+    g_tier_enabled_cache = (e && (*e == '0' || *e == 'n' || *e == 'N')) ? 0 : 1;
+  }
+  return g_tier_enabled_cache;
 }
 
 static void tier_stats(void) {
@@ -265,6 +272,7 @@ static void tier_stats(void) {
 
 void leanrt_register_ops(long fn_id, const char *ops) {
   if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return;
+  if (g_tier[fn_id].ops == ops) return;  // same string constant: already registered
   free((void *)g_tier[fn_id].ops);
   size_t n = strlen(ops) + 1;
   char *copy = malloc(n);

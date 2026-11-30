@@ -75,6 +75,28 @@ Each refusal names the construct; `tests/lean-pathb/lower/err/*.lcnf` holds one 
   the generic path. Covers takeover (`hotcall`: 42) and overflow bailout to GMP
   (`overflow`: 2^63).
 
+## Benchmarks (2026-11-30, x86-64, single core, 2M calls of a 20-op Nat chain)
+
+Driver: `tests/lean-pathb/runtime/bench.c` (calls `leanf_0` N times; Lean side is
+`/tmp/leanbench` `hot` with the same shape, `buildType := .release`):
+
+| path | time | per call |
+| --- | --- | --- |
+| Lean AOT (`lake build` binary) | 8 ms | ~4 ns |
+| nfcxx tier, hash-cache hot (`LEANTIER_THRESHOLD=1`) | 70 ms | ~35 ns |
+| `lake env lean --run` | 79 ms | ~40 ns |
+| nfcxx generic (`LEANTIER=0`) | 129 ms | ~64 ns |
+
+The tier matches `lean --run` and is ~1.8x the generic path (inlined `__int128`
+fast paths vs a `leanrt_nat_*` call per op). Lean AOT is ~9x faster: unboxed Nats,
+no `LO` boxing or call dispatch. Closing that gap is unboxed small-Nat-only
+functions + `cases`/`jp`/`loop` ops + cross-`leanf` inlining (all in "Not yet").
+Tier compile cost is ~45 ms once per new hash, then cached.
+
+Two dispatch lessons already applied: `getenv` reads are cached (they cost ~100 ns
+per call through `tier_enabled`/`tier_threshold`), and `leanrt_register_ops` skips
+the `strdup` when the same string constant re-registers.
+
 ## Not yet
 
 The real `LCNF.Decl` walk in `lean/LeanPathB/Export.lean` (needs `lake`; dump fixtures
