@@ -1334,7 +1334,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
-  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
+  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1430,7 +1430,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
   } else if (iterate) {
-    const int method = name == "map" ? 0 : name == "find" ? 1 : 2;
+    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : 3;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
