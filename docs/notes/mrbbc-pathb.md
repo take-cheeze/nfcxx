@@ -310,6 +310,20 @@ semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads
 length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
 SSA parser world now also calls the unchanged digit predicate for every flattened atom.
 
+### Native SSA type-zero helpers
+
+The mandatory `pathb_ssa_types` world compiles the unchanged `strip_const` and `zero_of` helpers with the
+SSA tokenizer/parser and `INT_TYPES` source declaration from `scripts/pathb-ssa-structurize.rb`. It compares
+stripped types, emitted zero forms, stdout before an error, exit status and uncaught `Refused` messages with
+CRuby: 74 cases / 444 comparisons across layouts 4/8/16 with normal and stress GC.
+
+Coverage includes every source-listed scalar with zero, one and two const wrappers, pointers to scalar/const/
+aggregate/pointer types, 64-level const recursion, unsupported void/aggregate/array/function/vector/unknown
+forms and malformed type shapes. Batched inputs check repeated calls and partial output before refusal. This
+extends native coverage of the actual type helpers without changing their type rules or runtime behavior.
+`SsaFn` construction, graph algorithms, structuring passes and the full CLI remain future work; the function
+constructor still needs Array drop/select/uniq/concat support.
+
 ### Uncaught exception class raises
 
 `Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
