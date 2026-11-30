@@ -245,30 +245,48 @@ enum mrbbc_op {
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
-                    MRBBC_M_TO_I,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP };
+                    MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE };
+/* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
+enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
+                  MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
+                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG };
+/* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
+ * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
+void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
+void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
+/* The chomp family (mrbbc_str_chomp; the codes of mrb_lower.cpp): chomp, chomp!, chop and chop! of recv, with the
+ * separator arg when n is 1. The no-argument strip/lstrip/rstrip and case mappings, and their bang forms, are
+ * mrbbc_str_mut; byteslice, index and rindex (one or two arguments) are mrbbc_str_idx. dst may alias recv. */
+enum mrbbc_str_chomp { MRBBC_S_CHOMP, MRBBC_S_CHOMP_BANG, MRBBC_S_CHOP, MRBBC_S_CHOP_BANG };
+enum mrbbc_str_mut { MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_STRIP_BANG, MRBBC_S_LSTRIP_BANG,
+                     MRBBC_S_RSTRIP_BANG, MRBBC_S_DOWNCASE, MRBBC_S_UPCASE, MRBBC_S_CAPITALIZE, MRBBC_S_SWAPCASE,
+                     MRBBC_S_DOWNCASE_BANG, MRBBC_S_UPCASE_BANG, MRBBC_S_CAPITALIZE_BANG, MRBBC_S_SWAPCASE_BANG };
+enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
+void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
+void mrbbc_str_mut(MV *dst, const MV *recv, int which);
+void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
+/* setbyte writes the byte value into recv at the index and gives the written byte. */
+void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
+/* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
+ * const_defined? (the latter with the inherit flag when given). */
+enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED };
+void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which);
+/* tap (lower_send's tap): yields the receiver to the block and gives the receiver. */
+void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
+/* then and yield_self (lower_send's then): give the block's value for the receiver. */
+void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
+/* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
+void mrbbc_loop(MV *dst, const MV *blk);
+/* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
+enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS };
+void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
  * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
-/* The String predicate, affix, trim, size, index and split builtins (enum mrbbc_string): include?, start_with? and
- * end_with? (any count of String arguments), delete_prefix and delete_suffix (one String), chomp (an optional String
- * separator), strip, lstrip and rstrip, bytesize, ord, valid_encoding?, bytes, index and rindex (a String and an
- * optional Integer offset), byteslice (one or two Integers, a Range is not lowered), partition (one String), getbyte
- * (one Integer) and casecmp (one String, nil for any other). The receiver must be a String (NoMethodError otherwise);
- * a non-String argument is a TypeError, a non-Integer index one ("X cannot be converted to ...", as mruby's ensure
- * gives), a Float index truncates (RangeError out of range for NaN, infinite and huge ones, as mrb_float_to_integer and
- * flo_to_i give). Strings are byte strings (no UTF-8 handling, as size counts bytes): ord is the first byte (ArgumentError
- * "empty string" for one), index and rindex are byte-based, valid_encoding? validates the bytes as UTF-8 (every ASCII
- * string is valid, as the encoding gem's str_valid_enc_p gives for these). The bang mutators (chomp!, strip!, delete_!)
- * are not lowered. No program code runs in these. */
-enum mrbbc_string {
-  MRBBC_S_INCLUDE, MRBBC_S_START_WITH, MRBBC_S_END_WITH, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_CHOMP,
-  MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_BYTESIZE, MRBBC_S_ORD, MRBBC_S_VALID_ENC, MRBBC_S_BYTES,
-  MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_BYTESLICE, MRBBC_S_PARTITION, MRBBC_S_GETBYTE, MRBBC_S_CASECMP, MRBBC_S_RPARTITION
-};
-void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
+
 /* String#sub and #gsub (global 1) of recv with a pattern (a Regexp, or a String matched literally) and a String repl, #scan
  * and #split (no limit) of recv with a pattern. A block or a Hash replacement is not lowered. */
 void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int global);

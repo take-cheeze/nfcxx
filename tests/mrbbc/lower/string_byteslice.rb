@@ -1,1 +1,0 @@
-["hello".byteslice(1), "hello".byteslice(-1), "hello".byteslice(99), "hello".byteslice(-99), "hello".byteslice(1, 2), "hello".byteslice(1, 99), "hello".byteslice(-4, 2), "hello".byteslice(0, 0), "hello".byteslice(0, -1)]

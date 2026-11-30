@@ -369,6 +369,24 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
+| `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
+| `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
+| `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
+| `include?` (one argument) | whether a string contains the argument (a String, else a TypeError) or an array has an element `==` to it |
+| `delete_prefix`, `delete_suffix` (one argument) | the string without the leading/trailing argument (a String, else a TypeError), or a copy of itself |
+| `delete_prefix!`, `delete_suffix!` (one argument) | the same in place and self, or nil with no match (`delete_prefix!` checks the match before the frozen state, `delete_suffix!` the frozen state first, as mruby orders them) |
+| `partition`, `rpartition` (one argument) | `[head, separator, tail]` around the first/last argument (a String, else a TypeError), or the whole string and two empty ones |
+| `casecmp` (one argument), `casecmp?` (one argument) | `-1`, `0` or `1` (ASCII case-insensitive), or `true`/`false`; a non-String is nil, as mruby answers it |
+| `equal?` (one argument) | identity (same value, same bits, same object) |
+| `getbyte` (one argument) | the byte at the index (negative wraps), or nil past the ends; the index converts as `mrb_as_int` does |
+| `start_with?`, `end_with?` (any number of arguments, none: false) | whether the string starts/ends with any prefix (each a String, else a TypeError in order) |
+| `chomp`, `chop` (zero or one argument for `chomp`) | the string without one trailing record separator (`chomp("")` strips all trailing newlines; `chop` removes one byte, `\r\n` counting as one), or a copy |
+| `chomp!`, `chop!` (zero or one argument for `chomp!`) | the same in place (a FrozenError, even with nothing to remove), or nil with no change |
+| `strip`, `lstrip`, `rstrip` (no argument) | the string without leading/trailing `isspace` bytes (trailing NUL bytes also strip, as mruby does), or a copy |
+| `downcase`, `upcase`, `capitalize`, `swapcase` (no argument) | the ASCII case mapping (first-letter wording for `capitalize`), or a copy |
+| `strip!`, `lstrip!`, `rstrip!`, `downcase!`, `upcase!`, `capitalize!`, `swapcase!` (no argument) | the same in place (a FrozenError, as the non-bang check runs first), or nil with no change |
+| `byteslice` (one or two arguments), `index`, `rindex` (one or two arguments) | the 1-byte or clamped substring (nil past the end; `byteslice(3)` of length 3 is nil, `byteslice(3, 1)` is `""`), or the start offset (nil past the end; a negative offset wraps, still negative finds nothing; `rindex` searches at or before the offset, clamped to the end) |
+| `setbyte` (two arguments) | writes the value (an Integer truncated to a byte) into the string at the index and gives the written byte (past the end is an IndexError) |
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,
@@ -378,6 +396,19 @@ callbacks. Program-defined methods of these names retain their normal dispatch a
 A self call (`SSEND0`, `SSEND` and `SSENDB`) the program does not define also lowers `puts` (0-14 positional arguments,
 no keywords; the call is nil), `raise` and `fail` (see "Explicit errors"), and the zero- and one-argument reflection
 builtins on self (see "Methods").
+
+A self call the program does not define also lowers `tap` (no arguments; without a block it is LocalJumpError, as a
+yield without one is), `then` and `yield_self` (no arguments with a block; without one they are refused, as the
+Enumerator has no lowering yet), `loop` (no arguments with a block; without one it is refused for the same reason),
+`object_id` (no arguments; the identity word, stable for the same object), `method_defined?` and `const_defined?` (one argument, or two for the latter with the inherit flag; the name must be a Symbol or a String, and a
+constant name must start uppercase, as mruby checks them), and the metaprogramming declarations `alias_method` (exactly
+two names), `module_function` (any number, copying each named instance method to a singleton one; none is a no-op, as mruby
+leaves the mode unimplemented) and `private_class_method` (at least one name), in the main program or a class body. The
+declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
+runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
+class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
+answer dynamic `send` calls of a literal name; `define_method`, `instance_method`, `singleton_class` and
+`private_constant` are refused (blocks as values, singleton objects and caller-scoped constant checks are not lowered yet).
 
 ### Method visibility
 

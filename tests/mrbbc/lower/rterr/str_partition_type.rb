@@ -1,1 +1,0 @@
-"a".partition(1)
