@@ -3,6 +3,8 @@
   "files": {
     "LICENSE.txt": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
     "git_url.rb": "c57bf93e557850668d967c039c3389ffb2547eb27c47449c343aa4b970d25a6d",
-    "browser_pageview_event_url_normalizer.rb": "3fdbfd95adfb764577e81b6119381f4e8654ab9dc2df993d6db9258acc760eb1"
+    "browser_pageview_event_url_normalizer.rb": "3fdbfd95adfb764577e81b6119381f4e8654ab9dc2df993d6db9258acc760eb1",
+    "email.rb": "99ebebf096369af5bb765b5105abff94e28f6054be440ae922f0361ce1c1c0c2",
+    "authentication_results.rb": "f7c0610a9808b2e0042736ec5dffda991033a22086c71450364f1685490b904e"
   }
 }

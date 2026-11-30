@@ -58,10 +58,29 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26;
+// The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
+// bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
+constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
+                kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
+                kStrDelSuffixBang = 10;
+// The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
+constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
+// The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
+// its bang form.
+constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, kStrLstripBang = 4, kStrRstripBang = 5,
+                kStrDowncase = 6, kStrUpcase = 7, kStrCapitalize = 8, kStrSwapcase = 9, kStrDowncaseBang = 10,
+                kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
+// byteslice, index and rindex (enum mrbbc_str_idx).
+constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
+// The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
+constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
+// The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
+constexpr int kModMethodDefined = 0, kModConstDefined = 1;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
 constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
+
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -683,6 +702,7 @@ bool regex_method(const std::string &name, int &which) {
   else return false;
   return true;
 }
+
 
 // The Hash and Array accessor builtin (mrbbc_acc_fn, enum mrbbc_access) of a SEND, by its name, with its code and its
 // argument range (lo..hi positional arguments); false for any other name. fetch takes an optional default, delete one
@@ -1419,11 +1439,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool pattern_str = !has_blk && k == 0 &&
       ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && name == "scan") ||
        ((n == 1 || n == 2) && name == "split"));
-  int str_which = 0;
-  unsigned str_lo = 0, str_hi = 0;
-  // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
-  // in R[a+1..] (rest arguments are the call's own); the runtime raises for a non-String receiver or argument
-  const bool str_fn = !has_blk && k == 0 && string_method(name, str_which, str_lo, str_hi) && n >= str_lo && n <= str_hi;
   int acc_which = 0;
   unsigned acc_lo = 0, acc_hi = 0;
   // the Hash and Array accessor builtins (mrbbc_acc_fn): a block form of fetch and delete would run it, so those refuse
@@ -1433,7 +1448,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
-  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject");
+  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1548,12 +1563,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")))");
     emit_unwind_check(c);
-  } else if (str_fn) {
-    // the String builtin of R[a] with R[a+1..R[a+n] (mrbbc_str_fn); a zero-argument call passes R[a] (not read). No
-    // program code runs in these, so no unwind check
-    c.line("(eval (call void &\"mrbbc_str_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n) + ") (const int " + num(str_which) + ")))");
-    if (str_which == kSInclude) emit_unwind_check(c);  // Array#include? may invoke a program element's ==.
   } else if (acc_fn) {
     // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
     // No program code runs in these, so no unwind check
@@ -1575,7 +1584,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
   } else if (iterate) {
-    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : 3;
+    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 : 5;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);

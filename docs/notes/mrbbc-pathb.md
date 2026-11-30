@@ -139,6 +139,20 @@ blockless enumeration and argument forms remain refused. The test supplies expli
 facades and immutable constant aliases; it does not establish Rails or Discourse boot coverage. The precise
 adapter boundaries and provenance are documented in `tests/mrbbc/discourse/README.md`.
 
+`tests/bc2cpp/mrbbc_discourse_email.rb` adds 180 comparisons for the pinned email type guard, ASCII-address
+obfuscation and alias cleanup. Address validity is an explicit test input; MIME parsing, mail delivery and Rails
+boot are not exercised. The additional primitives are String `rpartition` with a String separator, block-form
+Array `map!`, and the `String` class constant for `===`/`is_a?` checks. Core String construction still raises
+NotImplementedError. `map!` uses the pinned mruby's cached initial length (including its empty/frozen behavior),
+so mutation cases use a pinned-interpreter oracle rather than MRI. Non-ASCII address obfuscation remains outside
+the coverage because the runtime indexes String bytes; UTF-8 alias cleanup is covered.
+
+`tests/bc2cpp/mrbbc_discourse_auth.rb` covers the pinned AuthenticationResults header parser, service-ID filtering
+and results memoization. It compares every field through a length-prefixed serializer, including nil/empty
+distinctions, and adds block-form `Array#filter` support. It uses explicit Array/configuration facades and
+reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
+established. Verdict calculation, mail handling and Discourse boot remain outside this fixture's scope.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see
