@@ -114,12 +114,14 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call("real nfcxx-state runtime differs for layout #{value}",
                build_and_run.call(output, value, "state#{value}") == expected)
   end
-  %w[array_last array_collections append_alias collection_override sup_array_each_block
+  %w[iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
      symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
      visibility_named visibility_reopen visibility_conditional visibility_inline
      str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
-    reference = inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
+    # Pinned mruby reads each_char's live String length; CRuby snapshots it during mutation.
+    reference = fixture == 'iter_each_char' ? File.binread(path.sub(/\.rb\z/, '.want')) :
+      inspect_bytes.call(TOPLEVEL_BINDING.eval(File.read(path)))
     %w[8 4 16].each do |value|
       output, error, status = run.call(['--backend=mrbbc', "--mrbbc-value=#{value}", path])
       check.call("collection lowering failed for #{fixture}: #{error}", status.success?)

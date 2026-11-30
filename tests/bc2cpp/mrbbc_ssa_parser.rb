@@ -15,12 +15,12 @@ until queue.empty?
   nodes[node.name] = node.location.slice if node.is_a?(Prism::DefNode)
   queue.concat(node.compact_child_nodes)
 end
-program = %i[space_char? quoted_end tokenize parse_tokens head show atoms value_name?].map { |name| nodes.fetch(name) }.join("\n") + "\n"
+program = %i[space_char? quoted_end tokenize parse_tokens head show atoms all_digits? value_name?].map { |name| nodes.fetch(name) }.join("\n") + "\n"
 program << <<~'RUBY_SOURCE'
   tree = parse_tokens(tokenize($stdin.read.b))
   $stdout.write("ok;#{show(tree)};")
   atoms(tree).each do |atom|
-    $stdout.write("#{atom.bytesize}:#{atom};#{value_name?(atom)};")
+    $stdout.write("#{atom.bytesize}:#{atom};#{all_digits?(atom)};#{value_name?(atom)};")
   end
   values = [head(tree)]
   tree.each { |form| values << head(form) }

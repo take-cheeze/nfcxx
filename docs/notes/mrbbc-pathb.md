@@ -297,10 +297,23 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Byte-oriented String character iteration
+
+String#each_char with an explicit block now yields fresh one-byte Strings and returns the receiver, matching the
+pinned mruby build without UTF-8 mode. It supports binary bytes, frozen receivers, live receiver growth/shrinkage,
+block next/break/method return, and user-method overrides. Blockless enumeration and extra arguments remain refused.
+The iterator roots its receiver, closure and yielded String while the block allocates.
+
+`tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
+(ASCII-8BIT input) in all layouts with normal/stress GC, plus wrong-block/receiver and refusal cases. Mutation
+semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads live length, whereas CRuby snapshots
+length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
+SSA parser world now also calls the unchanged digit predicate for every flattened atom.
+
 ### Native SSA parser on valid input
 
 The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms` and
-`value_name?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
+`value_name?` and `all_digits?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
 serialization, flattened atoms, value-name predicates and form heads for 138 valid binary inputs, including three
 real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (828 comparisons).
 Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
@@ -310,7 +323,7 @@ frozen arrays and Symbol blocks. `Array` is exposed for type reflection; core Ar
 explicitly refused. Backend fixtures also check user-method overrides and false/nil/zero elements.
 
 Malformed parentheses are filtered by a CRuby oracle using the script's `BadSSA` definition. Native exception
-classes/rescue, `all_digits?`'s String#each_char block, the structuring passes and the complete CLI remain future work.
+classes/rescue, the structuring passes and the complete CLI remain future work.
 This world establishes valid-input parsing and tree operations, not malformed-input exception parity.
 
 ### Native SSA tokenizer and integer Range slices
