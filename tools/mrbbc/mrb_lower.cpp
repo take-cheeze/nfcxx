@@ -22,7 +22,7 @@
 // frame, the home), and the value is the closure's address with the BLK tag. A yield (BLKPUSH to get the method's block,
 // BLKCALL to call it) dispatches on the block number, as a self call does on the method number. A closure is only used
 // while its frame is alive: a block is passed to a method and yielded there, and the program has no way to keep it (a
-// block parameter is refused when the body reads it: see block_param_unread). A RETURN_BLK sets the pending return of its home, and each call on the way passes it up
+// block parameter is refused when the body reads it: see block_param_unread). A block's RETURN_BLK sets the pending return of its home, and each call on the way passes it up
 // (emit_unwind_check) until the home's function takes it.
 //
 // Integer operators have an inline fast path when both operands hold (small) integers: a signed compare, and an add,
@@ -57,7 +57,7 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
-    kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28;
+    kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -578,6 +578,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   if (name == "to_s") code = kMToS;
   else if (name == "size") code = kMSize;
   else if (name == "bytesize") code = kMBytesize;
+  else if (name == "b") code = kMBinary;
   else if (name == "max") code = kMMax;
   else if (name == "length") code = kMLength;
   else if (name == "!") code = kMNot;
@@ -1454,7 +1455,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "flat_map" || name == "filter_map");
+                          name == "flat_map" || name == "filter_map" || name == "each_byte");
+  // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
+  const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1464,7 +1467,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1595,9 +1598,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
-                       name == "filter" ? 5 : name == "flat_map" ? 6 : 7;
+                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : 8;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (iterate2) {
+    // each_with_object passes its argument (R[a+1]) with each element
+    c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
+           " (const int " + num(9) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
@@ -1651,7 +1659,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   drop_name(c, a, n, false);
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
-  for (const char *b : {"to_s", "size", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
+  for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
@@ -2669,6 +2677,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(return)");
         break;
       case mrb::OP_RETURN_BLK:
+        // vm.c's OP_RETURN_BLK takes NORMAL_RETURN for strict method procs. mrbc emits it for returns inside loops too.
+        if (kind == Kind::Method) {
+          c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
+          c.line("(return)");
+          break;
+        }
         // return from a block: the value becomes the pending return of the block's home (the method it was made in), and
         // this block returns; each call on the way passes it on (emit_unwind_check) until the home takes it
         if (kind != Kind::Block) {

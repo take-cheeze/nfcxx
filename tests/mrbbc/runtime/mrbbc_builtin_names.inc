@@ -256,6 +256,7 @@ static const char *const mrbbc_builtin_names[] = {
   "attr_accessor",
   "attr_reader",
   "attr_writer",
+  "b",
   "backtrace",
   "basename",
   "begin",

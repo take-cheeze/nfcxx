@@ -211,6 +211,25 @@ unsupported (the program's own globals are lowered). This is a host I/O foundati
 `bundle exec ruby tests/bc2cpp/mrbbc_uv.rb` compares the actual state-library scenario and stream operations against Ruby
 in byte mode, for all three layouts with GC stress; it also checks I/O errors and refusal without the optional adapter.
 
+### Native driver tokenizer method world
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_driver_tokens` runs the unchanged
+`split_response_text` from `scripts/response-file.rb` and `split_wp_fields` from `scripts/driver-options.rb` as
+native methods. Prism extracts the exact definitions and response-tokenizer constants from this checkout; the
+same generated source is the CRuby oracle. The complete response fixture-file contents plus quoting, comma,
+whitespace, UTF-8, NUL and all-byte inputs give 33 cases and 198 comparisons across layouts 8/4/16 with
+normal/stress GC. The native world is mandatory in `worlds-mrbbc.list`; failures cannot become skips.
+
+This adds `String#b` as a fresh unfrozen byte copy and block-form `String#each_byte`, including live receiver
+mutation, symbol blocks, original-receiver return, break and nonlocal return. The byte primitive suite also checks
+copy identity/freeze state, invalid blocks/receivers, and refused arities/blockless enumeration. Native strings
+still have no encoding tags: `b` supplies byte-copy semantics for these tokenizers, not general encoding support.
+This is method-level migration; recursive response-file expansion, file I/O/rescue behavior, Struct-based option
+state and the complete driver CLIs remain outside this world. The existing C++ response/option worlds remain.
+
+The allocation-under-iteration regression also covers `dup`/`clone` dispatch: after installing their copy in the
+destination, that path returns immediately instead of overwriting it with an uninitialized temporary value.
+
 ### Compiled driver state-record CLI
 
 The state-record writer now has a standalone executable build. The Ruby loader (`scripts/nfcxx-state-records.rb`)
@@ -277,6 +296,37 @@ status; the default driver behavior used by existing programs still ignores the 
 as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects the route. The test checks stdout,
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
+
+### Native SSA quoted-string scanner
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_quote_scan` compiles the unchanged `quoted_end`
+method extracted from `scripts/pathb-ssa-structurize.rb`. The 336 cases give 2,016 comparisons across all value
+layouts with normal/stress GC: empty/unterminated strings, escaped quotes/backslashes, escaped newline rejection,
+sigil prefixes, offsets, NUL/all-byte inputs and deterministic malformed byte strings. Inputs are binary, as the
+SSA file reader's byte-string contract requires. This is scanner-method coverage; the complete structurizer,
+Range indexing, SSA parsing and structuring passes remain outside this native world.
+
+mrbc emits `RETURN_BLK` for an explicit method return inside a loop. The pinned VM's
+[`OP_RETURN_BLK`](https://github.com/mruby/mruby/blob/831da26b9021de0369d17b71b5667e2941a1a32d/src/vm.c#L2761)
+uses normal return for strict method procs. Native method ireps now do the same, without setting the pending
+nonlocal-block-return flag. `method_loop_return.rb` checks while/until/nested loops, recursive methods, instance
+and singleton methods, nil/false/zero returns, and continued execution in callers/blocks. Block ireps retain their
+existing home-return behavior; class/main `RETURN_BLK` contexts remain refused.
+
+### Installed sanitizer CLI
+
+`ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize` builds
+`build/mrbbc-scripts/nfcxx-sanitize` from the shared `nfcxx-sanitize-core.rb` validator and its native CLI entry.
+`scripts/nfcxx-sanitize` selects a fresh installed executable and otherwise runs the Ruby entry during bootstrap.
+`NFCXX_SANITIZE_BACKEND=auto|ruby|mrbbc` selects the backend; forced mrbbc reports an error for a missing or stale
+binary. Validator, entry, build-helper, emitter and runtime changes invalidate the installed executable.
+
+The Ruby library/CLI API remains in `nfcxx-sanitize.rb`, which requires the unchanged validator body from its core
+file. The native CLI preserves stdout/stderr and statuses 0 (accepted), 2 (unsupported sanitizer/host combination),
+and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes with the original Bash validation;
+`tests/bc2cpp/mrbbc_sanitize_launcher.rb` checks installed status/diagnostic parity and isolated bootstrap,
+selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
+Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -384,6 +434,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
+| `each_with_object` (one argument, explicit block) | array iteration yielding the element with the object; gives the object (Symbol blocks and blockless enumeration remain unsupported) |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
 | `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
 | `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
@@ -402,6 +453,12 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `strip!`, `lstrip!`, `rstrip!`, `downcase!`, `upcase!`, `capitalize!`, `swapcase!` (no argument) | the same in place (a FrozenError, as the non-bang check runs first), or nil with no change |
 | `byteslice` (one or two arguments), `index`, `rindex` (one or two arguments) | the 1-byte or clamped substring (nil past the end; `byteslice(3)` of length 3 is nil, `byteslice(3, 1)` is `""`), or the start offset (nil past the end; a negative offset wraps, still negative finds nothing; `rindex` searches at or before the offset, clamped to the end) |
 | `setbyte` (two arguments) | writes the value (an Integer truncated to a byte) into the string at the index and gives the written byte (past the end is an IndexError) |
+
+`tests/bc2cpp/mrbbc_each_with_object.rb` compares mutable/frozen receivers, Array/Hash/nil/false/Integer memos,
+object identity, receiver growth/shrinkage, ignored block results, overrides, break and nonlocal return across
+all layouts with normal/stress GC. It also checks invalid blocks, explicit nil/Symbol blocks, frozen-memo mutation,
+receiver errors and refused argument counts/blockless enumeration. Hash receivers and Symbol blocks remain
+explicitly unsupported. Iterator IDs keep the existing String `each_byte` code unchanged.
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,

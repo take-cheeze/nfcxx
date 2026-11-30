@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Prefer the fresh native sanitizer CLI; Ruby remains available before bootstrapping.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+exe=$root/build/mrbbc-scripts/nfcxx-sanitize
+backend=${NFCXX_SANITIZE_BACKEND:-auto}
+case $backend in auto|ruby|mrbbc) ;; *) echo 'NFCXX_SANITIZE_BACKEND must be auto, ruby or mrbbc' >&2; exit 2 ;; esac
+fresh=1
+[ -x "$exe" ] || fresh=0
+for source in scripts/nfcxx-sanitize.rb scripts/nfcxx-sanitize-core.rb scripts/nfcxx-sanitize-main.rb scripts/setup-mrbbc-scripts.rb \
+              bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb \
+              tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h tests/mrbbc/runtime/mrbbc_builtin_names.inc \
+              tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c build/mrbbc/mrbbc_lower; do
+  [ ! "$root/$source" -nt "$exe" ] || fresh=0
+done
+if [ "$backend" != ruby ] && [ "$fresh" = 1 ]; then exec "$exe" "$@"; fi
+if [ "$backend" = mrbbc ]; then
+  echo 'sanitizer: compiled executable missing or stale; run ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize' >&2
+  exit 1
+fi
+exec "${RUBY:-ruby}" "$root/scripts/nfcxx-sanitize.rb" "$@"
