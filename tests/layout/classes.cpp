@@ -11,6 +11,7 @@ struct E {};
 struct U { int i; char c[5]; };
 struct Pad { char a; double b; char c; };
 struct Mixed { short s; char c; long long ll; };
+template <class T> struct Box { T v; char tag; };
 
 #ifdef LAYOUT_CHECK
 #define OFF(T, m) std::printf("%s.%s %zu\n", #T, #m, offsetof(T, m))
@@ -24,9 +25,13 @@ int main() {
   SZ(U); OFF(U, i); OFF(U, c);
   SZ(Pad); OFF(Pad, a); OFF(Pad, b); OFF(Pad, c);
   SZ(Mixed); OFF(Mixed, s); OFF(Mixed, c); OFF(Mixed, ll);
+  // a member of a base, by its offset in the derived object (the dump expands non-virtual bases)
+  std::printf("D.b %zu\n", (size_t)((char *)&((D *)0)->b - (char *)0));
+  SZ(Box<long>); OFF(Box<long>, v); OFF(Box<long>, tag);
+  SZ(Box<char>); OFF(Box<char>, v); OFF(Box<char>, tag);
 }
 #else
 void X::f() {}
 X::~X() {}
-int main() { X x; D d; V v; E e; U u; Pad p; Mixed m; (void)x; (void)d; (void)v; (void)e; (void)u; (void)p; (void)m; return 0; }
+int main() { X x; D d; V v; E e; U u; Pad p; Mixed m; Box<long> bl; Box<char> bc; (void)x; (void)d; (void)v; (void)e; (void)u; (void)p; (void)m; (void)bl; (void)bc; return 0; }
 #endif

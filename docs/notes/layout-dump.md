@@ -28,17 +28,20 @@ back end walks the primary file's classes and reads EDG's own layout: `field->of
 
 ## What is checked
 
-`tests/layout/run.sh` builds `tests/layout/classes.cpp` with g++ (`-DLAYOUT_CHECK`, which prints every
-`offsetof`, `sizeof` and `alignof`) and compares them with the dump's offsets and sizes: 30 values for the current
-classes (a vptr, a base, bit-fields, a virtual base, an empty class, padding).
+`tests/layout/run.sh` builds `tests/layout/classes.cpp` and `classes_c.c` with the host compiler (`-DLAYOUT_CHECK`, which prints
+every `offsetof`, `sizeof` and `alignof`) and compares them with the dump's offsets and sizes: 38 and 13 values. The
+classes cover a vptr, base members (expanded), bit-fields, a virtual base, an empty class, padding, a template instance,
+and C structs.
 
 ## Limits
 
 - The text is nfcxx's own, shaped like clang's record layout. It is not the byte-for-byte output of gcc, clang or
-  MSVC, and the output format of the article's sample was not verified (the article was not readable verbatim).
-- Base-class members are not expanded (a base is one line, with its offset); clang expands them.
-- The vtable report lists the virtual functions each class declares, in declaration order. It does not number the
-  ABI's slots, and does not print the offset-to-top or RTTI entries clang prints.
-- A virtual base has no offset in the object, so it is printed as `-`.
-- Class templates are not printed (their patterns are not complete classes); C inputs are skipped.
-- The MSVC spellings print nfcxx's report, not MSVC's. The layouts are the Itanium ABI's (x86-64 Linux).
+  MSVC. The article's full sample output was not readable (only a summary was fetched), and MSVC is not installed here,
+  so the MSVC spellings are not checked against MSVC.
+- The vtable report lists the virtual functions each class declares, in declaration order. The ABI's vtable slots,
+  and the offset-to-top and RTTI entries clang prints, need IL lowering. The layout front end builds without lowering
+  (`scripts/setup-layout-edg.sh` explains why), so these are not available yet.
+- A virtual base has no fixed offset in the front end's layout without lowering, so it is printed as `-`.
+- For a class with a virtual base, nvsize is EDG's size without its virtual bases; it can differ from clang's nvsize.
+- The Path B backend's own layout is not tested here (QBE is not built in the test environment); the dumps use the
+  front end's layout, which the host-compiler comparison checks.

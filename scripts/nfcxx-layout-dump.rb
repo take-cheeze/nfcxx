@@ -15,7 +15,7 @@
 #   /d1reportSingleClassLayout<C>  MSVC                the report for class C only
 #
 # The report is nfcxx's own text (see be/nfcxx_layout.c): the offsets and sizes are the front end's, but the text is
-# not the output of gcc, clang or MSVC. The dump covers C++ inputs (.cpp .cc .cxx .C .c++); the others are skipped.
+# not the output of gcc, clang or MSVC. The dump covers C (.c) and C++ (.cpp .cc .cxx .C .c++) inputs; the others are skipped.
 # The options that shape the front end (-I, -D, -U, -isystem, -include, -std=) are passed on, as the AST dump does.
 
 require "fileutils"
@@ -25,7 +25,7 @@ require_relative "host-sys"
 
 module NfcxxLayoutDump
   ROOT = Launch.root_of(__FILE__)
-  CXX_EXT = %w[.cpp .cc .cxx .C .c++].freeze
+  SOURCE_EXT = %w[.c .cpp .cc .cxx .C .c++].freeze
   DEFAULT_CPFE = File.join(ROOT, "build", "layout-edg", "cmake", "bin", "cpfe")
   DEFAULT_BASE = File.join(ROOT, "build", "layout-edg", "edg-base")
 
@@ -133,11 +133,14 @@ module NfcxxLayoutDump
   # Runs the front end on one file. Returns [stdout, status]; the diagnostics go to stderr.
   def self.dump_file(cpfe, base, plan, file)
     f = Launch.realpath!(file)
+    c_source = File.extname(f) == ".c"
     mode, gnu_opts, opts = frontend_args(plan.opts)
-    sys_inc = HostSys.sys_includes("c++").reject(&:empty?).map { |d| "--sys_include=#{d}" }
+    # a C file is read in C mode (what nfcxx-ast-dump.rb uses): the C11 dialect with GNU extensions, __STRICT_ANSI__ off
+    mode, tused = c_source ? [["--c11", "--gcc", "-U__STRICT_ANSI__"], []] : [mode, ["-tused"]]
+    sys_inc = HostSys.sys_includes(c_source ? "c" : "c++").reject(&:empty?).map { |d| "--sys_include=#{d}" }
     env = { "NFCXX_LAYOUT_RECORDS" => plan.records ? "1" : "", "NFCXX_LAYOUT_VTABLES" => plan.vtables ? "1" : "",
             "NFCXX_LAYOUT_CLASS" => plan.class_name.to_s, "NFCXX_LAYOUT_ALL" => plan.all ? "1" : "" }
-    cmd = [cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, "-tused", *opts, *sys_inc,
+    cmd = [cpfe, "-D__CHAR_BIT__=8", *mode, "--wdir", "/", *gnu_opts, *tused, *opts, *sys_inc,
            "--sys_include=#{base}/include", f]
     out, err, st = Open3.capture3(env, *cmd, chdir: base)
     $stderr.write(err)
@@ -152,9 +155,9 @@ module NfcxxLayoutDump
       warn "nfcxx: layout dump: the front end is not built; run scripts/setup-layout-edg.sh"
       return 2
     end
-    inputs = plan.files.select { |f| CXX_EXT.include?(File.extname(f)) }
+    inputs = plan.files.select { |f| SOURCE_EXT.include?(File.extname(f)) }
     if inputs.empty?
-      warn "nfcxx: layout dump: no C++ input (#{CXX_EXT.join(" ")}); nothing dumped"
+      warn "nfcxx: layout dump: no C or C++ input (#{SOURCE_EXT.join(" ")}); nothing dumped"
       return 0
     end
     status = 0
