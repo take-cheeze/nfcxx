@@ -8,6 +8,10 @@ require_relative '../mrbc_rb/mrbc_default.rb'
 # times both (and CRuby) on the benchmark arguments.
 #
 #   ruby compiled_run.rb --script SCRIPT --tail TEXT --entry EXPR --cases FILE --bench ARGS [--bench ARGS ...]
+#     --backend cpp|mrbbc (default cpp, or SCRIPT_WORLD_BACKEND): mrbbc builds a native program and checks against CRuby
+#     --source PATH (mrbbc, repeatable): dependencies supplied before the program
+#     --reference-script PATH (mrbbc): original Ruby entry when --script is a separate compiled entry
+#     --cases-format shell|base64-json (mrbbc): base64-json is a JSON array of base64 argv strings per line
 #     --script   the script (it must end with --tail)
 #     --tail     the script's final statements; they become the body of ScriptWorld.run, with --entry in their place
 #     --entry    the expression that runs it and gives the exit status (e.g. main(ARGV))
@@ -30,8 +34,12 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 
-options = { bench: [], repeat: 3, bench_status: 0 }
+options = { bench: [], repeat: 3, bench_status: 0, sources: [], cases_format: 'shell', backend: ENV.fetch('SCRIPT_WORLD_BACKEND', 'cpp') }
 OptionParser.new do |o|
+  o.on('--backend NAME', %w[cpp mrbbc]) { |v| options[:backend] = v }
+  o.on('--source PATH') { |v| options[:sources] << File.expand_path(v) }
+  o.on('--reference-script PATH') { |v| options[:reference_script] = File.expand_path(v) }
+  o.on('--cases-format NAME', %w[shell base64-json]) { |v| options[:cases_format] = v }
   o.on('--script PATH') { |v| options[:script] = File.expand_path(v) }
   o.on('--tail TEXT') { |v| options[:tail] = v }
   o.on('--entry EXPR') { |v| options[:entry] = v }
@@ -43,6 +51,12 @@ OptionParser.new do |o|
 end.parse!
 %i[script tail entry cases].each { |key| abort "--#{key} is required" unless options[key] }
 options[:tail] = options[:tail].gsub('\n', "\n")
+abort '--backend must be cpp or mrbbc' unless %w[cpp mrbbc].include?(options[:backend])
+if options[:backend] == 'mrbbc'
+  require_relative 'mrbbc_run'
+  exit ScriptWorldMrbbcRun.run(options)
+end
+abort '--source, --reference-script and --cases-format require --backend=mrbbc' if options[:sources].any? || options[:reference_script] || options[:cases_format] != 'shell'
 
 ROOT = BC2CPP_WORLD_ROOT
 MRUBY = File.join(ROOT, '3rd/mruby')

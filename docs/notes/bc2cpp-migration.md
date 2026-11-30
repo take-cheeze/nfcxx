@@ -131,6 +131,45 @@ The second world is one of nfcxx's own mruby scripts ([mruby-scripting.md](mruby
 - **Another script** needs its own `tests/bc2cpp/run_<name>.sh` (the tail, the entry, the cases), nothing else, as long as
   the script's inputs are files given on the command line.
 
+### Native mrbbc worlds
+
+There is a separate native route for script worlds:
+
+```sh
+scripts/setup-mrbbc.sh
+scripts/setup-qbe.sh
+bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
+# Selection and sharding use the same runner:
+bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/2
+bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_emit_hip
+```
+
+`worlds-mrbbc.list` currently contains `nfcxx_state_records` and `nfcxx_emit_hip`. Each compiles its shared implementation
+and CLI entry through bc2cpp's `--backend=mrbbc`, Path B and QBE, then checks stdout bytes, stderr bytes and process
+status against CRuby for the entire world corpus. The tests include empty inputs, binary/newline arguments, larger
+lists and nonzero usage statuses. The runner reports build-to-executable time, executable size and benchmark time.
+CI runs this native list independently of the existing C++ shards. Missing prerequisites and skipped native worlds
+fail; there is no C++ fallback. This route requires libuv development files and the Onigmo submodule, as described in
+[mrbbc-pathb.md](mrbbc-pathb.md), but no pinned-world checkout, native mrbc, RBS or mruby interpreter. Its Ruby bytecode
+emitter does not use the C++ worlds' `BC2CPP_MRBC_RB_OVERRIDE` verification/recording modes.
+
+`compiled_run.rb --backend=mrbbc` accepts the same `--script`, `--tail`, `--entry`, `--cases`, `--chdir` and benchmark
+options. It validates the exact tail, replaces it with the entry expression, and returns that expression's Integer
+as the executable's status. Repeated `--source PATH` supplies dependencies explicitly before the program, and
+`--reference-script PATH` selects the original Ruby loader when compilation uses a separate entry file. Dynamic
+requires remain unsupported and are not stripped automatically.
+
+The default shell-word case format is unchanged, including `<FILE` for binary stdin. For arguments containing
+newlines or invalid UTF-8, `--cases-format=base64-json` takes one JSON array per line, with each argument encoded as
+standard base64. An empty array is a no-argument case. Blank/comment lines are ignored; an empty corpus fails.
+The runner regression checks binary stdin, status 2, a deliberate parity mismatch, an unsupported program and
+rejection of skipped worlds (`tests/bc2cpp/mrbbc_world_runner.rb`).
+
+The existing 20-world C++ list remains the default. Moving those worlds requires further mrbbc support: initial
+lowering probes encounter `Hash#merge` in the IR optimizer, catch tables in the checklist parser, `File.open` blocks
+in the report generator, and further bytecodes/collection methods in the emitters. Those are compilation failures,
+not passing migrated worlds. Add each world to the native list after its complete corpus passes.
+
 ### Regexp in a closed world
 
 `Regexp` is a build-profile choice, not a limit of the compiler. `mruby-onig-regexp` bundles Onigmo, the engine CRuby

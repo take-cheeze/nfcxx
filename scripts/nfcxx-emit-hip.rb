@@ -11,6 +11,8 @@
 # A word is kept when it starts with -I, -D or -U, so the bare -I, -D and -U are kept too (the bash pattern -I* matches
 # "-I"). The empty word and every other word are dropped (the bash case does not match "").
 
+require_relative "nfcxx-emit-hip-core"
+
 module NfcxxEmitHip
   module_function
 
@@ -18,14 +20,11 @@ module NfcxxEmitHip
 
   # the words of CFLAGS that the rewriter gets, in order (binary strings)
   def hip_options(cflags)
-    cflags.map(&:b).select { |w| PREFIXES.any? { |p| w.start_with?(p) } }
+    NfcxxHipOptions.new.options(cflags.map(&:b))
   end
 end
 
 if $PROGRAM_NAME == __FILE__
-  if ARGV.first != "plan"
-    warn "usage: nfcxx-emit-hip.rb plan [CFLAG...]"
-    exit 2
-  end
-  $stdout.binmode.write(*NfcxxEmitHip.hip_options(ARGV.drop(1)).map { |w| w + "\0".b })
+  $stdout.binmode
+  exit NfcxxHipOptions.new.run(ARGV)
 end

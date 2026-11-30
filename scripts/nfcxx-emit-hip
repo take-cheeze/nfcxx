@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Prefer the fresh mrbbc executable; Ruby remains available before bootstrapping.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+exe=$root/build/mrbbc-scripts/nfcxx-emit-hip
+backend=${NFCXX_EMIT_HIP_BACKEND:-auto}
+case $backend in auto|ruby|mrbbc) ;; *) echo 'NFCXX_EMIT_HIP_BACKEND must be auto, ruby or mrbbc' >&2; exit 2 ;; esac
+fresh=1
+[ -x "$exe" ] || fresh=0
+for source in scripts/nfcxx-emit-hip.rb scripts/nfcxx-emit-hip-core.rb scripts/nfcxx-emit-hip-main.rb \
+              scripts/setup-mrbbc-scripts.rb tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h \
+              bc2cpp/tools/script_world/mrbbc_build.rb \
+              tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c \
+              build/mrbbc/mrbbc_lower; do
+  [ ! "$root/$source" -nt "$exe" ] || fresh=0
+done
+if [ "$backend" != ruby ] && [ "$fresh" = 1 ]; then exec "$exe" "$@"; fi
+if [ "$backend" = mrbbc ]; then
+  echo 'emit-hip: compiled executable missing or stale; run ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip' >&2
+  exit 1
+fi
+exec "${RUBY:-ruby}" "$root/scripts/nfcxx-emit-hip.rb" "$@"
