@@ -174,6 +174,73 @@ unsupported (the program's own globals are lowered). This is a host I/O foundati
 `bundle exec ruby tests/bc2cpp/mrbbc_uv.rb` compares the actual state-library scenario and stream operations against Ruby
 in byte mode, for all three layouts with GC stress; it also checks I/O errors and refusal without the optional adapter.
 
+### Compiled driver state-record CLI
+
+The state-record writer now has a standalone executable build. The Ruby loader (`scripts/nfcxx-state-records.rb`)
+and the compiled build share `scripts/nfcxx-state-records-main.rb`; its dependency, `nfcxx-state.rb`, is supplied
+explicitly at compile time. No dynamic require or source rewriting is needed.
+
+```sh
+scripts/setup-mrbbc.sh
+scripts/setup-qbe.sh
+bundle exec ruby scripts/setup-mrbbc-scripts.rb
+scripts/nfcxx-state-records inputs a.cpp b.cpp $'\x1e' > state.bin
+NFCXX_STATE_RECORDS_BACKEND=mrbbc bash tests/driver-state-records/run.sh
+bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
+```
+
+This needs the same Onigmo submodule and libuv development package as the hosted runtime above. The setup command
+prints the installed executable, defaults to `build/mrbbc-scripts`, and accepts another output directory as its sole
+argument. `MRBBC_VALUE=8|4|16`, `QBE`, `BC2CPP_MRBBC_LOWER`, `CC` and `RT_CFLAGS` select build settings. It installs by
+rename only after a successful build, preserving an existing executable if any stage fails.
+
+The launcher `scripts/nfcxx-state-records` prefers the installed executable when fresh and otherwise runs the Ruby
+loader. `NFCXX_STATE_RECORDS_BACKEND=ruby` forces Ruby; `mrbbc` requires a fresh compiled executable and fails with
+a rebuild instruction if it is absent or older than its sources. The `.rb` entry continues to run directly under Ruby.
+This migrates the state-record helper; the full driver and IR optimizer still run through their existing routes.
+
+For a reproducible C++ backend comparison, use a prebuilt full mruby fork runtime and its world:
+
+```sh
+BC2CPP_WORLD_ROOT=/path/to/rpg-maker-clone \
+BC2CPP_MRUBY_FULL=/path/to/mruby/build/host \
+MRBC=/path/to/mruby/build/host/bin/mrbc \
+  bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb --compare-cpp
+```
+
+The check compares stdout bytes, stderr and status with CRuby for empty/repeated groups, omitted final separators,
+empty values, newlines, non-UTF-8 bytes and a larger argument list. All three mrbbc layouts run under GC stress;
+the default layout also runs with the release runtime. The C++ comparison requires all five `NfcxxState` methods
+to translate successfully and registers them over the same class bytecode. Its CLI entry remains mruby bytecode,
+while mrbbc lowers both the class and CLI entry to native code. C++ therefore retains libmruby and dynamic builtin
+dispatch; it is not a VM-free executable comparison.
+
+The command reports generation/link time (with prerequisite runtimes/tools already built), executable size and
+mean process runtime across 20 invocations. These small CLI timings include process startup and should not be
+read as optimizer throughput measurements. The CRuby size column is its entry source size, not interpreter size.
+
+### Compiled HIP option filter
+
+The `-I`/`-D`/`-U` filter used by the HIP emission helper has a second native CLI target:
+
+```sh
+bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
+scripts/nfcxx-emit-hip plan -O2 '-I/include path' -DVALUE=1 -UOLD > hip-options.bin
+NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
+bundle exec ruby tests/bc2cpp/mrbbc_hip.rb
+```
+
+`nfcxx-emit-hip-core.rb` holds the shared byte-based filter; the original `NfcxxEmitHip.hip_options` API delegates
+to it and still returns binary strings under Ruby. The native entry supplies the same class and runs its CLI method.
+It writes each selected argument followed by NUL, preserves order, and reports usage errors on stderr with status 2.
+The native entry uses `uv_driver.c` with `MRBBC_RETURN_STATUS` to return the script's final Integer as its process
+status; the default driver behavior used by existing programs still ignores the final expression.
+
+`scripts/nfcxx-emit-hip` uses the installed executable when fresh, with the same freshness checks and Ruby fallback
+as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects the route. The test checks stdout,
+stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
+in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
+
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
 The layouts come from `src/dump.c` (writer) and `src/load.c` (reader). Corrections to the first brief, found from the

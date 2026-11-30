@@ -1,0 +1,4 @@
+# Native mrbbc worlds. Same world/weight format as worlds.list; no native mrbc oracle is needed.
+# Add a world only after its entire case corpus passes. Unsupported compilation is a failure, never a skip.
+nfcxx_state_records 1
+nfcxx_emit_hip      1
