@@ -2190,7 +2190,10 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   k = hash_index(h, &roots[1]);
   if (k < 0) {
     /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. */
-    roots[3] = tag_of(&roots[1]) == MRBBC_STR ? new_str_value(str_of(&roots[1])->p, str_of(&roots[1])->len) : roots[1];
+    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1])) {
+      roots[3] = new_str_value(str_of(&roots[1])->p, str_of(&roots[1])->len);
+      HDR(ptr_of(&roots[3]))->frozen = 1;
+    } else roots[3] = roots[1];
     hash_grow(h);
     h->keys[h->len] = roots[3];
     h->vals[h->len] = roots[2];
@@ -4864,6 +4867,34 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   mrbbc_gc_leave(&frame);
 }
 
+/* The pinned mruby's Hash#each walks a shallow to_a snapshot. Capture every pair before the first yield so
+ * deletions, additions and value replacement during a block do not change the current pass. */
+static void hash_iter(MV *dst, const MV *recv, const MV *blk, const MV *memo) {
+  MV roots[9];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Hash iteration is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 9);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  if (memo != NULL) roots[2] = *memo;
+  roots[3] = new_ary_value(hash_of(&roots[0])->len);
+  for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    roots[4] = new_ary_value(2);
+    mrbbc_ary_push(&roots[4], &hash_of(&roots[0])->keys[i]);
+    mrbbc_ary_push(&roots[4], &hash_of(&roots[0])->vals[i]);
+    mrbbc_ary_push(&roots[3], &roots[4]);
+  }
+  for (i = 0; i < ary_of(&roots[3])->len; i++) {
+    roots[7] = ary_of(&roots[3])->items[i];
+    roots[8] = roots[2];
+    mrbbc_yield(&roots[5], &roots[1], &roots[6], memo != NULL ? 2 : 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = memo != NULL ? roots[2] : roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
@@ -4879,6 +4910,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       mrbbc_raise("NotImplementedError", "block to_proc coercion is not lowered yet");
     snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
     mrbbc_raise("TypeError", message);
+  }
+  if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_EACH) {
+    hash_iter(dst, recv, blk, NULL);
+    return;
   }
   if (bytes ? tag_of(recv) != MRBBC_STR : tag_of(recv) != MRBBC_ARY) {
     if (!bytes && tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
@@ -4932,8 +4967,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   mrbbc_gc_leave(&frame);
 }
 
-/* each_with_object yields the element with extra and returns extra. Array receivers and lowered closure blocks are
- * supported; Symbol blocks and blockless enumeration remain unsupported. */
+/* each_with_object yields the element/pair with extra and returns extra. Lowered closure blocks are supported;
+ * Symbol blocks and blockless enumeration remain unsupported. */
 void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method) {
   MV roots[9];
   MrbbcGCFrame frame;
@@ -4950,10 +4985,11 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
       mrbbc_raise("TypeError", message);
     }
   }
-  if (tag_of(recv) != MRBBC_ARY) {
-    if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
-    no_method("each_with_object", recv);
+  if (tag_of(recv) == MRBBC_HASH) {
+    hash_iter(dst, recv, blk, extra);
+    return;
   }
+  if (tag_of(recv) != MRBBC_ARY) no_method("each_with_object", recv);
   mrbbc_gc_enter(&frame, roots, 9);
   roots[0] = *recv;
   roots[1] = *blk;

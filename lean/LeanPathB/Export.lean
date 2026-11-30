@@ -142,6 +142,27 @@ private def natOpNames : Std.HashSet Name :=
     |>.insert ``instAddNat |>.insert ``instMulNat |>.insert ``instSubNat
     |>.insert ``Nat.instDiv |>.insert ``Nat.instMod |>.insert ``instDecidableEqNat
 
+/-- IO actions (needs World threading + EStateM bind; refused with a named reason). -/
+private def isIOAction (n : Name) : Bool :=
+  n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
+  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``EStateM.bind ||
+  n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftTOfMonadLift ||
+  n == ``instMonadLiftT || n == ``liftM
+
+/-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
+private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
+  let env ← getEnv
+  match env.find? n with
+  | some (.ctorInfo v) => return some (v.cidx, v.numFields)
+  | _ => return none
+
+/-- Number of constructors of the inductive `n`, or none. -/
+private def numCtorsOf (n : Name) : CoreM (Option Nat) := do
+  let env ← getEnv
+  match env.find? n with
+  | some (.inductInfo v) => return some v.numCtors
+  | _ => return none
+
 mutual
 
 /-- Emit one `let` value; returns the dump lines for it. `calls` resolves a
@@ -158,7 +179,13 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
   | .erased =>
     markErased fvar
     return #[]
-  | .proj t _ _ => throwError "refused: struct projection ({t}) not lowered yet"
+  | .proj _ i s =>
+    -- Flat field load: our heap layout stores constructor fields in order,
+    -- matching LCNF's 0-based field index for the matched constructor.
+    notNat
+    let src ← useSlot s "projection base"
+    let d ← slotOf fvar
+    return #[s!"(proj {d} {src} {i})"]
   | .const n _ args => emitConst calls fvar n args
   | .fvar f args =>
     if (valueArgs args).isEmpty then
@@ -167,12 +194,67 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     else
-      throwError "refused: partial application or closure call not lowered yet"
+      -- Unknown-function application through the runtime apply switch.
+      let mut slots := #[]
+      for a in valueArgs args do
+        slots := slots.push (← useSlot a "apply argument")
+      let fn ← useSlot f "applied function"
+      let d ← slotOf fvar
+      notNat
+        return #[s!"(apply {d} {fn} {" ".intercalate (slots.toList.map toString)})"]
 
 /-- Emit a `.const` let value. -/
 private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
     (n : Name) (args : Array Arg) : ExportM (Array String) := do
   let fvarArgs := valueArgs args
+  -- Nat primitives first: Nat.succ/pred/ble stay small-Nat arithmetic even though
+  -- `Nat.succ` is technically a constructor (the generic path below would heap it).
+  if n == ``Nat.succ then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "operand"
+      let one ← freshSlot
+      let d ← slotOf fvar
+      return #[s!"(const {one} 1)", s!"(add {d} {sa} {one})"]
+    | _ => throwError "refused: malformed Nat.succ application not lowered yet"
+  else if n == ``Nat.pred then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "operand"
+      let one ← freshSlot
+      let d ← slotOf fvar
+      return #[s!"(const {one} 1)", s!"(sub {d} {sa} {one})"]
+    | _ => throwError "refused: malformed Nat.pred application not lowered yet"
+  else if n == ``Nat.ble then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "operand"
+      let sb ← useSlot b "operand"
+      let t ← freshSlot
+      let z ← freshSlot
+      let d ← slotOf fvar
+      -- a ≤ b iff a - b == 0 (Nat subtraction saturates).
+      return #[s!"(sub {t} {sa} {sb})", s!"(const {z} 0)", s!"(eq {d} {t} {z})"]
+    | _ => throwError "refused: malformed Nat.ble application not lowered yet"
+  -- General constructors (verified against 4.14.0 LCNF: `.const C args`,
+  -- `.proj` for fields, `cases` arms naming ctors). Nat.zero is cidx 0 (same as
+  -- the old explicit form); fieldful ctors become heap objects.
+  match ← ctorInfoOf n with
+  | some (cidx, nfields) =>
+    if fvarArgs.size != nfields then
+      throwError s!"refused: constructor {n} with erased fields not lowered yet"
+    if nfields == 0 then
+      -- Nullary ctor: a small payload (enum tag). Stays unboxed-compatible.
+      let d ← slotOf fvar
+      return #[s!"(const {d} {cidx})"]
+    else
+      notNat
+      let mut slots := #[]
+      for a in fvarArgs do
+        slots := slots.push (← useSlot a "constructor argument")
+      let d ← slotOf fvar
+      return #[s!"(ctor {d} {cidx} {" ".intercalate (slots.toList.map toString)})"]
+  | none => pure ()
   let use2 (op : String) : ExportM (Array String) := do
     -- valueArgs drops the leading `.erased`: [instance, a, b].
     match fvarArgs with
@@ -219,33 +301,6 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed instOfNatNat application not lowered yet"
-  else if n == ``Nat.succ then
-    match fvarArgs with
-    | #[a] =>
-      let sa ← useSlot a "operand"
-      let one ← freshSlot
-      let d ← slotOf fvar
-      return #[s!"(const {one} 1)", s!"(add {d} {sa} {one})"]
-    | _ => throwError "refused: malformed Nat.succ application not lowered yet"
-  else if n == ``Nat.pred then
-    match fvarArgs with
-    | #[a] =>
-      let sa ← useSlot a "operand"
-      let one ← freshSlot
-      let d ← slotOf fvar
-      return #[s!"(const {one} 1)", s!"(sub {d} {sa} {one})"]
-    | _ => throwError "refused: malformed Nat.pred application not lowered yet"
-  else if n == ``Nat.ble then
-    match fvarArgs with
-    | #[a, b] =>
-      let sa ← useSlot a "operand"
-      let sb ← useSlot b "operand"
-      let t ← freshSlot
-      let z ← freshSlot
-      let d ← slotOf fvar
-      -- a ≤ b iff a - b == 0 (Nat subtraction saturates).
-      return #[s!"(sub {t} {sa} {sb})", s!"(const {z} 0)", s!"(eq {d} {t} {z})"]
-    | _ => throwError "refused: malformed Nat.ble application not lowered yet"
   else if n == ``Nat.zero then
     let d ← slotOf fvar
     return #[s!"(const {d} 0)"]
@@ -269,18 +324,38 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     else
       throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
   else
-    -- A call: resolved by the driver (unknown = extern = refused there).
+    -- A call or partial application: resolved by the driver (unknown = extern = refused there).
+    -- Positional mapping (the C backend requires equal sizes too): arg[i] fills
+    -- slot[i]; erased/type args emit -1 (skipped at copy time, never read).
     match calls n with
     | some (idx, arity) =>
-      let mut slots := #[]
-      for a in fvarArgs do
-        slots := slots.push (← useSlot a "call argument")
-      if slots.size != arity then
-        throwError s!"refused: partial application of {n} ({slots.size} of {arity} args) not lowered yet"
+      if args.size != arity then
+        if args.size < arity then
+          -- Partial application: capture positionally (with -1 for erased spots).
+          let mut slots : Array Int := #[]
+          for a in args do
+            match a with
+            | .fvar f => slots := slots.push (← useSlot f "call argument")
+            | _ => slots := slots.push (-1)
+          let d ← slotOf fvar
+          notNat
+          return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
+        else
+          throwError s!"refused: over-application of {n} ({args.size} of {arity} args) not lowered yet"
+      let mut slots : Array Int := #[]
+      for a in args do
+        match a with
+        | .fvar f => slots := slots.push (← useSlot f "call argument")
+        | _ => slots := slots.push (-1)  -- erased position: skipped at copy time
       let d ← slotOf fvar
-      notNat
+      -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
+      -- with unbox-or-bail, so usage-based inference stays sound.
       return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
-    | none => throwError s!"refused: reference to {n} is not a compiled unit function"
+    | none =>
+      if isIOAction n then
+        throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
+      else
+        throwError s!"refused: reference to {n} is not a compiled unit function"
 
 /-- Emit a `Code` tree to dump lines. `calls` resolves unit references. -/
 private partial def emitCode (calls : Name → Option (Nat × Nat)) : Code → ExportM (Array String) :=
@@ -336,11 +411,18 @@ where
     return #[s!"(return {s})"]
   | .unreach _ => throwError "refused: unreachable code not lowered yet"
 
-/-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. -/
+/-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. Dispatches on the
+arm constructor names (the scrutinee type is unreliable after erasure: a
+`decide`-coerced Bool can carry type `Nat`). -/
 private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases) :
     ExportM (Array String) := do
   let d ← useSlot c.discr "scrutinee"
-  if c.typeName == ``Nat then
+  let ctorNames := c.alts.toList.map fun
+    | .alt n _ _ => some n
+    | .default _ => none
+  let isNat := ctorNames.all (fun | some n => n == ``Nat.zero || n == ``Nat.succ | none => true)
+  let isBool := ctorNames.all (fun | some n => n == ``Bool.false || n == ``Bool.true | none => true)
+  if isNat && !isBool then
     let mut zeroOps : Option (Array String) := none
     let mut succArm : Option (Nat × Array String) := none
     for alt in c.alts do
@@ -361,12 +443,13 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
       | .default _ => throwError "refused: default arm on Nat not lowered yet (want zero/succ)"
     match zeroOps, succArm with
     | some z, some (ps, s) =>
-      -- p = d - 1 (d ≥ 1 on this arm). Synthesize (const 1) + (sub p d 1).
+      -- p = d - 1 (d ≥ 1 on this arm). Arms nest their bodies:
+      -- (switch D (body (case 0 Z...) (default (const 1) (sub P D 1) S...))).
       let one ← freshSlot
-      let head := #[s!"(switch {d} (case 0"] ++ z ++ #[s!") (default", s!"(const {one} 1)", s!"(sub {ps} {d} {one})"] ++ s ++ #[s!"))"]
+      let head := #[s!"(switch {d} (body (case 0"] ++ z ++ #[s!") (default", s!"(const {one} 1)", s!"(sub {ps} {d} {one})"] ++ s ++ #[s!")))"]
       return head
     | _, _ => throwError "refused: Nat cases without zero and succ not lowered yet"
-  else if c.typeName == ``Bool then
+  else if isBool && !isNat then
     let mut fOps : Option (Array String) := none
     let mut tOps : Option (Array String) := none
     let mut dOps : Option (Array String) := none
@@ -386,21 +469,96 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
     match f, t, dOps with
     | some f, some t, some d =>
       notNat
-      return #[s!"(switch {d} (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default"] ++ d ++ #[s!"))"]
+      return #[s!"(switch {d} (body (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default"] ++ d ++ #[s!")))"]
     | some f, some t, none =>
       notNat
-      return #[s!"(switch {d} (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default (unreachable)))"]
+      return #[s!"(switch {d} (body (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default (unreachable))))"]
     | _, _, _ => throwError "refused: non-exhaustive Bool cases without default not lowered yet"
   else
-    notNat
-    throwError s!"refused: cases on {c.typeName} not lowered yet (want Nat or Bool)"
+    -- General inductives: resolve each arm constructor to its cidx; binders become
+    -- field projections. Non-nullary scrutinees need their heap tag first: emit
+    -- `(ctag T D)` and switch on T. All-nullary (enum) switches run directly on
+    -- the small payload. A missing default is refused unless the arms cover every
+    -- constructor (checked against the inductive's numCtors).
+    let mut arms : Array (Nat × Array String) := #[]
+    let mut dflt : Option (Array String) := none
+    let mut hasFields := false
+    for alt in c.alts do
+      match alt with
+      | .alt n ps k =>
+        match ← ctorInfoOf n with
+        | some (cidx, nfields) =>
+          if ps.size != nfields then
+            throwError s!"refused: arm {n} binds {ps.size} of {nfields} fields not lowered yet"
+          if nfields > 0 then hasFields := true
+          -- Bind field slots BEFORE emitting the arm body.
+          let mut pslots : Array Nat := #[]
+          for p in ps do
+            pslots := pslots.push (← slotOf p.fvarId)
+          let ops ← emitCode calls k
+          -- Then project each field: (proj P D I).
+          let mut head : Array String := #[]
+          let mut i := 0
+          for s in pslots do
+            head := head.push s!"(proj {s} {d} {i})"
+            i := i + 1
+          arms := arms.push (cidx, head ++ ops)
+        | none => throwError s!"refused: non-constructor {n} in cases not lowered yet"
+      | .default k => dflt := some (← emitCode calls k)
+    -- Exhaustiveness: every cidx 0..numCtors-1 present.
+    let mut covers : Std.HashSet Nat := {}
+    for ac in arms do
+      match ac with
+      | (cidx, _) => covers := covers.insert cidx
+    let mut need := 0
+    if let some fst := c.alts[0]? then
+      match fst with
+      | .alt an _ _ =>
+        match (← getEnv).find? an with
+        | some (.ctorInfo v) =>
+          match (← getEnv).find? v.induct with
+          | some (.inductInfo iv) => need := iv.numCtors
+          | _ => throwError s!"refused: cannot find inductive of {an}"
+        | _ => throwError s!"refused: cannot resolve {an}"
+      | .default _ => pure ()
+    let mut exhaustive := true
+    for i in List.range need do
+      if !covers.contains i then exhaustive := false
+    -- Enum (all-nullary) switches run on the small payload directly and stay
+    -- unboxed-compatible; fieldful switches need ctag and block unboxing.
+    if hasFields then notNat
+    let mut out : Array String := #[]
+    if hasFields then
+      let t ← freshSlot
+      out := out.push s!"(ctag {t} {d})"
+      out := out.push s!"(switch {t} (body"
+    else
+      out := out.push s!"(switch {d} (body"
+    for ac in arms do
+      match ac with
+      | (cidx, ops) =>
+        out := out.push s!"(case (const long {cidx})"
+        out := out ++ ops
+        out := out.push ")"
+    match dflt with
+    | some dd => out := out.push "(default" ++ dd ++ #[")"]
+    | none =>
+      if exhaustive then
+        out := out.push "(default (unreachable))"
+      else
+        throwError "refused: non-exhaustive cases without default not lowered yet"
+    out := out.push "))"
+    return out
 
 end
 
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `arity` maps unit names to
 their parameter counts; `idx` maps them to dump indices. -/
 private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM String := do
-  -- Params take slots 0..P-1 in order.
+  -- Params take slots 0..P-1 in order, INCLUDING erased ones: LCNF call args
+  -- align 1:1 with params (the C backend requires equal sizes too), and erased
+  -- positions simply never get meaningful values. Value arguments therefore map
+  -- positionally: arg[i] fills slot[i] when it is a `.fvar`.
   for p in d.params do
     let _ ← slotOf p.fvarId
   let calls (n : Name) : Option (Nat × Nat) :=
@@ -410,6 +568,8 @@ private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM Stri
   let ops ← emitCode calls d.value
   let s ← get
   let nslots := s.nextSlot
+  -- `(params ...)` lists all param slots in order; the C++ side copies args
+  -- positionally into slots 0...
   let ps := " ".intercalate ((List.range d.params.size).map toString)
   let ub := if s.allNat then " (unboxed)" else ""
   -- Full dotted name as linkage (unique; atoms may contain dots).
@@ -432,6 +592,10 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
   let mut todo := names.toList
   let mut seen : Std.HashSet Name := {}
   -- Worklist: compile each batch, collect unknown const references, repeat.
+  -- IO actions are refused upfront (no World threading / EStateM bind yet).
+  for n in names do
+    if isIOAction n then
+      throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
   while !todo.isEmpty do
     let batch := todo.toArray
     todo := []
@@ -446,14 +610,22 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
     for d in decls do
       if !unit.decls.contains d.name then
+        -- Total arity (including erased positions): call args align 1:1.
         unit := { unit with
           order := unit.order.push d.name
           arity := unit.arity.insert d.name d.params.size
           decls := unit.decls.insert d.name d }
     for d in decls do
       for r in codeRefs d.value do
-        if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
-          todo := r :: todo
+        if isIOAction r then
+          throwError s!"refused: IO action ({r}) needs World threading and bind (EStateM) not lowered yet"
+        -- Constructors are data, not compiled code: the lowering resolves them
+        -- by cidx at emission time.
+        match ← ctorInfoOf r with
+        | some _ => pure ()
+        | none =>
+          if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
+            todo := r :: todo
   -- Emit in discovery order.
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0

@@ -2,9 +2,19 @@
  * Small Nat (63-bit, non-negative) is the inline fast path; anything wider goes
  * through GMP when available (LEANRT_HAVE_GMP, like BIGNUM=gmp in docs/notes/astro.md),
  * else wraps (BIGNUM=wrap). */
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "leanrt.h"
 
@@ -19,34 +29,131 @@ int leanrt_is_exclusive(LO *o) {
   return 1;
 }
 
-void leanrt_closure(LO *dst, long fn_id, long ncap) {
-  (void)dst;
-  (void)fn_id;
-  (void)ncap;
-  leanrt_panic("closure is not lowered yet");
+/* Closures: heap objects with a refcount (inc on capture; no dec yet, so they
+ * leak like mpy's kept objects). leanf_apply is defined by the compiled module
+ * (a switch on fn_id emitted by tools/lean/lean_lower). */
+typedef struct Clo {
+  int64_t rc;
+  int64_t fn;
+  int64_t arity;
+  int64_t ncaps;
+  LO caps[];
+} Clo;
+
+void leanrt_closure(LO *dst, long fn_id, long arity, long ncap) {
+  if (ncap < 0 || arity < ncap) leanrt_panic("bad closure arity");
+  Clo *c = malloc(sizeof(Clo) + (size_t)(ncap > 0 ? ncap : 1) * sizeof(LO));
+  if (!c) leanrt_panic("out of memory");
+  c->rc = 1;
+  c->fn = fn_id;
+  c->arity = arity;
+  c->ncaps = ncap;
+  for (long i = 0; i < ncap; i++) {
+    c->caps[i].tag = LEANRT_UNBOUND;
+    c->caps[i].a = 0;
+    c->caps[i].b = 0;
+  }
+  dst->tag = LEANRT_CLOSURE;
+  dst->a = (int64_t)c;
+  dst->b = 0;
 }
 
 void leanrt_capture(LO *dst, long i, LO *v) {
-  (void)dst;
-  (void)i;
-  (void)v;
-  leanrt_panic("closure is not lowered yet");
+  if (dst->tag != LEANRT_CLOSURE) leanrt_panic("capture into a non-closure");
+  Clo *c = (Clo *)dst->a;
+  if (i < 0 || i >= c->ncaps) leanrt_panic("capture out of range");
+  c->caps[i] = *v;
 }
 
-void leanrt_pap(LO *dst, LO *fn, long nargs, LO *args) {
-  (void)dst;
-  (void)fn;
-  (void)nargs;
-  (void)args;
-  leanrt_panic("pap is not lowered yet");
-}
+void leanf_apply(long fn_id, LO *dst, LO *argv);
 
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
-  (void)dst;
-  (void)fn;
-  (void)nargs;
-  (void)args;
-  leanrt_panic("apply is not lowered yet");
+  if (fn->tag != LEANRT_CLOSURE) leanrt_panic("apply of a non-closure value");
+  Clo *c = (Clo *)fn->a;
+  if (c->ncaps + nargs != c->arity)
+    leanrt_panic("arity mismatch in function application");
+  LO *full = malloc((size_t)c->arity * sizeof(LO));
+  if (!full && c->arity > 0) leanrt_panic("out of memory");
+  for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
+  for (long i = 0; i < nargs; i++) full[c->ncaps + i] = args[i];
+  leanf_apply(c->fn, dst, full);
+  free(full);
+}
+
+/* World token: unique per call (a counter). Results carry the payload inline. */
+static long g_world_next = 1;
+
+long leanrt_world_token(void) { return g_world_next++; }
+
+void leanrt_io_monomsnow(LO *dst, LO *world) {
+  (void)world;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+  dst->tag = LEANRT_RESULT_OK;
+  dst->a = ms;
+  dst->b = 0;
+}
+
+/* Heap constructors for general inductives. Layout mirrors closures: a header
+ * plus a flexible field array. Field stores inc (no dec: leak, documented). */
+typedef struct Ctor {
+  int64_t rc;
+  int64_t tag;
+  int64_t nfields;
+  LO fields[];
+} Ctor;
+
+void leanrt_ctor(LO *dst, long tag, long nfields) {
+  if (nfields < 0) leanrt_panic("bad constructor arity");
+  Ctor *c = malloc(sizeof(Ctor) + (size_t)(nfields > 0 ? nfields : 1) * sizeof(LO));
+  if (!c) leanrt_panic("out of memory");
+  c->rc = 1;
+  c->tag = tag;
+  c->nfields = nfields;
+  for (long i = 0; i < nfields; i++) {
+    c->fields[i].tag = LEANRT_UNBOUND;
+    c->fields[i].a = 0;
+    c->fields[i].b = 0;
+  }
+  dst->tag = LEANRT_CTOR;
+  dst->a = (int64_t)c;
+  dst->b = 0;
+}
+
+static Ctor *as_ctor(const LO *o, const char *what) {
+  if (o->tag != LEANRT_CTOR || o->a == 0) leanrt_panic(what);
+  return (Ctor *)o->a;
+}
+
+void leanrt_cstore(LO *dst, long i, LO *v) {
+  Ctor *c = as_ctor(dst, "store into a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  c->fields[i] = *v;
+}
+
+void leanrt_cfield(LO *dst, LO *src, long i) {
+  Ctor *c = as_ctor(src, "projection of a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  *dst = c->fields[i];
+}
+
+void leanrt_ctag(LO *dst, LO *src) {
+  /* Nullary constructors are small payloads (their cidx); fieldful ones live on
+   * the heap. Either way the result is the constructor index as a small Nat. */
+  int64_t tag;
+  if (src->tag == LEANRT_CTOR) {
+    if (src->a == 0) leanrt_panic("tag of a null constructor");
+    tag = ((Ctor *)src->a)->tag;
+  } else if (src->tag == LEANRT_SMALL_NAT) {
+    tag = src->a;
+  } else {
+    leanrt_panic("tag of a non-constructor");
+    tag = -1;
+  }
+  dst->tag = LEANRT_SMALL_NAT;
+  dst->a = tag;
+  dst->b = 0;
 }
 
 /* Small Nat: 63-bit non-negative payload in a. */
@@ -245,15 +352,6 @@ void leanrt_init_frame(LO *loc, long n) {
  * entry guards -> fallback. Guards: every param small-Nat; a miss returns 0
  * and the generic leanf_F runs. Overflow inside the body bails to the generic
  * leanrt_nat_* helpers (same GMP semantics), so the tier never miscompiles. */
-
-#include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #define LEAN_TIER_MAXFNS 256
 #define LEAN_TIER_MAXVERS 4
