@@ -22,7 +22,7 @@
 // frame, the home), and the value is the closure's address with the BLK tag. A yield (BLKPUSH to get the method's block,
 // BLKCALL to call it) dispatches on the block number, as a self call does on the method number. A closure is only used
 // while its frame is alive: a block is passed to a method and yielded there, and the program has no way to keep it (a
-// block parameter is refused when the body reads it: see block_param_unread). A RETURN_BLK sets the pending return of its home, and each call on the way passes it up
+// block parameter is refused when the body reads it: see block_param_unread). A block's RETURN_BLK sets the pending return of its home, and each call on the way passes it up
 // (emit_unwind_check) until the home's function takes it.
 //
 // Integer operators have an inline fast path when both operands hold (small) integers: a signed compare, and an add,
@@ -2677,6 +2677,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(return)");
         break;
       case mrb::OP_RETURN_BLK:
+        // vm.c's OP_RETURN_BLK takes NORMAL_RETURN for strict method procs. mrbc emits it for returns inside loops too.
+        if (kind == Kind::Method) {
+          c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
+          c.line("(return)");
+          break;
+        }
         // return from a block: the value becomes the pending return of the block's home (the method it was made in), and
         // this block returns; each call on the way passes it on (emit_unwind_check) until the home takes it
         if (kind != Kind::Block) {
