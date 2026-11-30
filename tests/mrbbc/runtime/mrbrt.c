@@ -44,7 +44,7 @@ typedef struct GCHdr {
 #define HDR(p) (((GCHdr *)(p)) - 1)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH };
+       GC_REGEX, GC_MATCH, GC_RANGE };
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); } MForeign;
 
 /* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
@@ -53,6 +53,7 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
  * (group 0 is the whole match). */
 typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
 typedef struct MMatch { MV str; long n; long *pos; } MMatch;
+typedef struct MRange { MV first, last; int exclude; } MRange;
 
 static void *gc_alloc(uint8_t kind, size_t size);
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
@@ -179,7 +180,7 @@ typedef struct MObj {
 static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_COUNT };
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -325,6 +326,7 @@ static int kind_tag(int kind) {
     case GC_FLT: return MRBBC_FLT;
     case GC_REGEX: return MRBBC_REGEXP;
     case GC_MATCH: return MRBBC_MATCH;
+    case GC_RANGE: return MRBBC_RANGE;
     default: return MRBBC_INT;
   }
 }
@@ -532,6 +534,24 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
   if (tag_of(value) != MRBBC_FOREIGN) return NULL;
   foreign = ptr_of(value);
   return foreign->domain == domain ? foreign->data : NULL;
+}
+
+void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MRange *range;
+  if ((tag_of(first) != MRBBC_INT && tag_of(first) != MRBBC_NIL) ||
+      (tag_of(last) != MRBBC_INT && tag_of(last) != MRBBC_NIL))
+    mrbbc_raise("NotImplementedError", "only Integer/nil Range bounds are lowered");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *first;
+  roots[1] = *last;
+  range = gc_alloc(GC_RANGE, sizeof *range);
+  range->first = roots[0];
+  range->last = roots[1];
+  range->exclude = exclude_end != 0;
+  *dst = ptr_value(MRBBC_RANGE, range);
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_str_new(MV *dst, const char *p, long n) {
@@ -904,6 +924,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("TypeError", msg);
     }
     sup = cls_of(super);
+    if (sup == builtin_cls(BC_RANGE))
+      mrbbc_raise("NotImplementedError", "subclassing core Range is not lowered yet");
     if (sup == builtin_cls(BC_STRING))
       mrbbc_raise("NotImplementedError", "subclassing core String is not lowered yet");
   }
@@ -959,8 +981,9 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
-/* Exposed core classes: the String type guard and the Regexp/MatchData runtime, NULL for any other name. */
+/* Exposed core classes for String/Range type guards and Regexp/MatchData, NULL for any other name. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
   if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
@@ -1036,6 +1059,8 @@ void mrbbc_regexp_compile_check(const MV *cls) {
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_RANGE))
+    mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
   if (cls_of(cls) == builtin_cls(BC_STRING))
     mrbbc_raise("NotImplementedError", "constructing core Strings is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_REGEXP)) {
@@ -1306,6 +1331,7 @@ static const char *class_name(const MV *v) {
     case MRBBC_FLT: return "Float";
     case MRBBC_REGEXP: return "Regexp";
     case MRBBC_MATCH: return "MatchData";
+    case MRBBC_RANGE: return "Range";
     default: return "Integer";
   }
 }
@@ -1744,6 +1770,13 @@ static void inspect_value(Buf *b, const MV *v) {
       buf_char(b, ']');
       break;
     }
+    case MRBBC_RANGE: {
+      const MRange *range = (const MRange *)ptr_of(v);
+      if (tag_of(&range->first) != MRBBC_NIL) inspect_value(b, &range->first);
+      buf_str(b, range->exclude ? "..." : "..");
+      if (tag_of(&range->last) != MRBBC_NIL) inspect_value(b, &range->last);
+      break;
+    }
     case MRBBC_HASH: {
       /* mruby 4's form: `{k: 1, "s" => 2}` (a symbol key is written as its name and a colon) */
       const MHash *h = hash_of(v);
@@ -1849,6 +1882,10 @@ static int value_eq(const MV *a, const MV *b) {
     case MRBBC_REGEXP: {
       const MRegex *x = rx_of(a), *y = rx_of(b);
       return x->flags == y->flags && x->srclen == y->srclen && memcmp(x->src, y->src, (size_t)x->srclen) == 0;
+    }
+    case MRBBC_RANGE: {
+      const MRange *x = (const MRange *)ptr_of(a), *y = (const MRange *)ptr_of(b);
+      return x->exclude == y->exclude && value_eq(&x->first, &y->first) && value_eq(&x->last, &y->last);
     }
     case MRBBC_ARY: {
       const MAry *x = ary_of(a), *y = ary_of(b);
@@ -2057,6 +2094,9 @@ static long hash_index(const MHash *h, const MV *key) {
         break;
       case MRBBC_STR:
         if (str_of(x)->len == str_of(key)->len && memcmp(str_of(x)->p, str_of(key)->p, (size_t)str_of(key)->len) == 0) return k;
+        break;
+      case MRBBC_RANGE:
+        if (value_eq(x, key)) return k;
         break;
       case MRBBC_NIL:
       case MRBBC_TRUE:
@@ -2764,6 +2804,17 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   OnigRegion *region;
   long at;
   int mark;
+  if (tag_of(recv) == MRBBC_RANGE && which == MRBBC_RX_EQQ) {
+    const MRange *range = (const MRange *)ptr_of(recv);
+    int64_t value;
+    if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Range membership requires an Integer");
+    value = int_of(arg);
+    *dst = bool_value((tag_of(&range->first) != MRBBC_NIL || tag_of(&range->last) != MRBBC_NIL) &&
+                     (tag_of(&range->first) == MRBBC_NIL || value >= int_of(&range->first)) &&
+                     (tag_of(&range->last) == MRBBC_NIL ||
+                      (range->exclude ? value < int_of(&range->last) : value <= int_of(&range->last))));
+    return;
+  }
   if (tag_of(recv) == MRBBC_REGEXP) {
     rxv = recv;
   } else if (tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP && which != MRBBC_RX_EQQ) {
@@ -3189,6 +3240,44 @@ static int ary_index(const MAry *a, long idx, long *out) {
   return 1;
 }
 
+/* Integer Range slicing is byte based for String, like the pinned non-UTF8 mruby build. Clamp before adding one
+ * to an inclusive upper bound, so INT64_MAX and negative/endless bounds cannot overflow. */
+static void range_slice(MV *dst, const MV *recv, const MV *index) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  const MRange *range;
+  int64_t first, end;
+  long n, i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *index;
+  range = (const MRange *)ptr_of(&roots[1]);
+  /* The pinned mruby's integer conversion rejects the minimum signed-64 endpoint. */
+  if ((tag_of(&range->first) == MRBBC_INT && int_of(&range->first) == INT64_MIN) ||
+      (tag_of(&range->last) == MRBBC_INT && int_of(&range->last) == INT64_MIN))
+    mrbbc_raise("RangeError", "integer out of range");
+  n = tag_of(&roots[0]) == MRBBC_STR ? str_of(&roots[0])->len : ary_of(&roots[0])->len;
+  first = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
+  if (first < 0) first += n;
+  if (first >= 0 && first <= n) {
+    if (tag_of(&range->last) == MRBBC_NIL) end = n;
+    else {
+      end = int_of(&range->last);
+      if (end < 0) end += n;
+      if (end >= n) end = n;
+      else if (!range->exclude) end++;
+    }
+    if (end < first) end = first;
+    if (tag_of(&roots[0]) == MRBBC_STR) roots[2] = new_str_value(str_of(&roots[0])->p + first, (long)(end - first));
+    else {
+      roots[2] = new_ary_value((long)(end - first));
+      for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
+    }
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   MV r;
   r = nil_value();
@@ -3196,6 +3285,10 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
     *dst = k < 0 ? r : h->vals[k];
+    return;
+  }
+  if ((tag_of(recv) == MRBBC_STR || tag_of(recv) == MRBBC_ARY) && tag_of(idx) == MRBBC_RANGE) {
+    range_slice(dst, recv, idx);
     return;
   }
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
@@ -3320,7 +3413,7 @@ static MClass *basic_object_cls(void) {
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
-                                               "Regexp",  "MatchData"};
+                                               "Regexp",  "MatchData", "Range"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3354,6 +3447,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_BLK: return builtin_cls(BC_PROC);
     case MRBBC_REGEXP: return builtin_cls(BC_REGEXP);
     case MRBBC_MATCH: return builtin_cls(BC_MATCH);
+    case MRBBC_RANGE: return builtin_cls(BC_RANGE);
     default: return NULL;
   }
 }
@@ -3361,6 +3455,15 @@ static MClass *class_of_value(const MV *v) {
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
   MV r;
   switch (m) {
+    case MRBBC_M_RANGE_BEGIN:
+    case MRBBC_M_RANGE_END:
+    case MRBBC_M_RANGE_EXCLUDE: {
+      const MRange *range;
+      if (tag_of(recv) != MRBBC_RANGE) no_method(m == MRBBC_M_RANGE_BEGIN ? "begin" : m == MRBBC_M_RANGE_END ? "end" : "exclude_end?", recv);
+      range = (const MRange *)ptr_of(recv);
+      r = m == MRBBC_M_RANGE_BEGIN ? range->first : m == MRBBC_M_RANGE_END ? range->last : bool_value(range->exclude);
+      break;
+    }
     case MRBBC_M_NAME:
       /* this mruby (4.0) defines no Module#name, so every receiver raises NoMethodError, as it does */
       no_method("name", recv);
@@ -4735,6 +4838,9 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
       else if (strcmp(name, "b") == 0) method = MRBBC_M_BINARY;
+      else if (strcmp(name, "begin") == 0) method = MRBBC_M_RANGE_BEGIN;
+      else if (strcmp(name, "end") == 0) method = MRBBC_M_RANGE_END;
+      else if (strcmp(name, "exclude_end?") == 0) method = MRBBC_M_RANGE_EXCLUDE;
       else if (strcmp(name, "max") == 0) method = MRBBC_M_MAX;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;
@@ -5393,7 +5499,8 @@ static void mark_value(const MV *v) {
     case MRBBC_BLK:
     case MRBBC_REGEXP:
     case MRBBC_MATCH:
-    case MRBBC_FOREIGN: mark_obj(ptr_of(v)); break;
+    case MRBBC_FOREIGN:
+    case MRBBC_RANGE: mark_obj(ptr_of(v)); break;
 #if MRBBC_VALUE != 16
     case MRBBC_INT:
       if (!(v->w & 1)) mark_obj(ptr_of(v)); /* a boxed integer */
@@ -5407,6 +5514,12 @@ static void mark_value(const MV *v) {
 /* The fields of one object, by its kind. */
 static void traverse(const void *p) {
   switch (HDR(p)->kind) {
+    case GC_RANGE: {
+      const MRange *range = p;
+      mark_value(&range->first);
+      mark_value(&range->last);
+      break;
+    }
     case GC_ARY: {
       const MAry *a = p;
       long k;
