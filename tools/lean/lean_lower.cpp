@@ -90,6 +90,10 @@ struct Parser {
     if (eof() || t[p].k != Tok::Atom) fail("lcnf: expected an atom");
     return t[p++].v;
   }
+  std::string str() {
+    if (eof() || t[p].k != Tok::Str) fail("lcnf: expected a string");
+    return t[p++].v;
+  }
 };
 
 long parse_long(const std::string &s) {
@@ -132,6 +136,7 @@ namespace {
 // any if/switch/loop arm needs argv/uargv space too).
 void max_call_args(const std::vector<Op> &ops, const std::vector<Fun> &all, std::size_t &max_args,
                    std::size_t &max_uargs, bool &any_ub_callee) {
+  auto need_argv = [&](std::size_t n) { max_args = std::max(max_args, n); };
   for (const Op &o : ops) {
     if (o.kind == Op::Kind::Call) {
       if ((std::size_t)o.a >= all.size())
@@ -145,6 +150,9 @@ void max_call_args(const std::vector<Op> &ops, const std::vector<Fun> &all, std:
         any_ub_callee = true;
         max_uargs = std::max(max_uargs, std::max<std::size_t>(o.args.size(), 1));
       }
+    } else if (o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern) {
+      // Unknown-function application and extern calls also stage args in argv.
+      need_argv(o.args.size() > 0 ? o.args.size() : 1);
     } else if (o.kind == Op::Kind::If) {
       max_call_args(o.then_ops, all, max_args, max_uargs, any_ub_callee);
       max_call_args(o.else_ops, all, max_args, max_uargs, any_ub_callee);
@@ -250,6 +258,45 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         check_slot(o.dst);
         for (const long v : o.args) check_slot(v);
         if (o.a < 0) fail("lcnf: negative callee in fun " + f.name);
+      } else if (op == "pap") {
+        o.kind = Op::Kind::Pap;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        o.b = parse_long(ps.atom());  // arity of F
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+        if (o.a < 0) fail("lcnf: negative pap target in fun " + f.name);
+      } else if (op == "apply") {
+        o.kind = Op::Kind::Apply;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());  // closure slot
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        check_slot(o.a);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "extern") {
+        o.kind = Op::Kind::Extern;
+        o.dst = parse_long(ps.atom());
+        // NAME is a quoted string, not an atom.
+        o.ext = ps.str();
+        for (const char c : o.ext) {
+          if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+            fail("lcnf: bad extern name in fun " + f.name);
+        }
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "world") {
+        o.kind = Op::Kind::World;
+        o.dst = parse_long(ps.atom());
+        check_slot(o.dst);
+      } else if (op == "tagof") {
+        o.kind = Op::Kind::Tagof;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        check_slot(o.dst);
+        check_slot(o.a);
       } else if (op == "return") {
         o.kind = Op::Kind::Return;
         o.dst = parse_long(ps.atom());
@@ -519,6 +566,11 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       out << "  (return (const int 1))\n";
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
+    } else if (o.kind == Op::Kind::Pap || o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern ||
+               o.kind == Op::Kind::World || o.kind == Op::Kind::Tagof) {
+      // Heap/runtime shapes have no unboxed form: bail to the boxed path,
+      // which handles them with the runtime helpers.
+      out << "  (goto \"bail\")\n";
     } else if (o.kind == Op::Kind::If) {
       std::string c = sload(o.a), cb = reg();
       out << "  (let " << cb << " bool (ne long " << c << " (const long 0)))\n";
@@ -934,6 +986,94 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (return)\n";
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
+    } else if (o.kind == Op::Kind::Pap) {
+      // Closure creation: allocate + capture each arg with an RC inc.
+      if ((std::size_t)o.a >= all.size())
+        refuse("pap of leanf_" + std::to_string(o.a) + " not lowered yet (only module functions)");
+      const Fun &tgt = all[(std::size_t)o.a];
+      if (o.args.size() > tgt.params.size())
+        refuse("pap of " + tgt.name + " with more captures than parameters not lowered yet");
+      std::string dst = reg();
+      locp(o.dst, dst);
+      out << "  (eval (call void &\"leanrt_closure\" " << dst << " (const long " << o.a << ") (const long "
+          << tgt.params.size() << ") (const long " << o.args.size() << ")))\n";
+      for (std::size_t i = 0; i < o.args.size(); ++i) {
+        std::string si = reg();
+        locp(o.args[i], si);
+        out << "  (eval (call void &\"leanrt_capture\" " << dst << " (const long " << i << ") " << si << "))\n";
+      }
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Apply) {
+      // Unknown-function application through the per-module apply switch.
+      std::string dst = reg(), fnp = reg(), argp = reg();
+      locp(o.dst, dst);
+      locp(o.a, fnp);
+      if (o.args.empty()) {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+      } else {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string di = reg(), si = reg();
+          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          locp(o.args[i], si);
+          out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+        }
+      }
+      out << "  (eval (call void &\"leanrt_apply\" " << dst << " " << fnp << " (const long " << o.args.size() << ") "
+          << argp << "))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Extern) {
+      // Direct extern call with the runtime-helper convention NAME(dst, args...).
+      std::string dst = reg(), argp = reg();
+      locp(o.dst, dst);
+      if (o.args.empty()) {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+      } else {
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string di = reg(), si = reg();
+          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+          locp(o.args[i], si);
+          out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+        }
+      }
+      out << "  (eval (call void &\"" << o.ext << "\" " << dst << " " << argp << "))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::World) {
+      // The World token: unique per token value, never small.
+      std::string p = reg(), t = reg(), a = reg(), b = reg();
+      locp(o.dst, p);
+      field(p, 0, t);
+      field(p, 8, a);
+      field(p, 16, b);
+      std::string tok = reg(), one = reg();
+      out << "  (let " << tok << " long (call long &\"leanrt_world_token\"))\n";
+      out << "  (let " << one << " long (const long 1))\n";
+      out << "  (store long " << t << " (const long 8))\n";
+      out << "  (store long " << a << " " << tok << ")\n";
+      out << "  (store long " << b << " (const long 0))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Tagof) {
+      std::string sp = reg(), tp = reg(), tv = reg(), dp = reg();
+      locp(o.a, sp);
+      locp(o.dst, dp);
+      out << "  (let " << tp << " (ptr long) (offset " << sp << " 0))\n";
+      out << "  (let " << tv << " long (load long " << tp << "))\n";
+      std::string t = reg(), a = reg(), b = reg();
+      field(dp, 0, t);
+      field(dp, 8, a);
+      field(dp, 16, b);
+      out << "  (store long " << t << " (const long 1))\n";
+      out << "  (store long " << a << " " << tv << ")\n";
+      out << "  (store long " << b << " (const long 0))\n";
+      if (o.dst < nloc) {
+        small[(std::size_t)o.dst] = 1;
+        if (use_lloc) {
+          std::string lp = reg();
+          llocp(o.dst, lp);
+          out << "  (store long " << lp << " " << tv << ")\n";
+        }
+      }
     } else if (o.kind == Op::Kind::If) {
       // Condition: nonzero payload means true. Non-small conditions trap via
       // unreachable (subset boundary, documented): only 0/1 small-Nats flow here.
@@ -1061,6 +1201,22 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
     out << "\n" << lower_fun(mod.fns[k], (int)k, mod.fns, k == 0) << "\n";
     if (mod.fns[k].unboxed) out << "\n" << lower_fun_ub(mod.fns[k], (int)k, mod.fns) << "\n";
+  }
+  // The per-module apply switch: leanrt_apply unpacks a closure and tail-calls
+  // here with (fn_id, dst, argv). Unknown ids are unreachable by construction
+  // (the runtime checks the range against NFUNS).
+  {
+    std::ostringstream apply;
+    apply << "(function \"leanf_apply\" (ret void) (params (param %0 \"fid\" long) (param %1 \"ret\" (ptr (struct \"LO\"))) (param %2 \"argv\" (ptr (struct \"LO\"))))\n";
+    apply << "  (switch %0 (body";
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      // Each arm ends with (break): unlike user switches (C fallthrough), the
+      // dispatcher must not fall through to the next callee.
+      apply << " (case (const long " << k << ")) (eval (call void &\"leanf_" << k << "\" %1 %2)) (break)";
+    }
+    // Closes: default, body, switch; then the function itself.
+    apply << " (default (unreachable))))\n)\n";
+    out << "\n" << apply.str() << "\n";
   }
   return out.str();
 }

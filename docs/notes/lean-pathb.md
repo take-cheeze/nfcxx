@@ -93,6 +93,28 @@ Measured (same 2M-call chain): boxed generic 75ns/call, unboxed 27ns/call (~2.8x
 matching Lean AOT's 33ns/call on the loop-variant bench. ub + tier are
 complementary: ub for statically-small shapes, the C-tier for dynamically-hot ones.
 
+## Closures, RC, IO (2026-11-30)
+
+- **Closures/pap/apply**: uniform function values. `(pap DST F ARITY CAP...)`
+  allocates a heap `{rc, fn_id, arity, ncaps, caps[]}` (`CLOSURE` tag) and
+  `(capture ...)` fills it (inc on capture); `(apply DST FN ARGS...)` unpacks
+  and tail-calls the per-module `leanf_apply` switch (each arm ends in `break`;
+  unknown ids are `unreachable`, range-checked by the runtime). Saturated
+  `.const` refs stay direct calls; partial ones and unknown `.fvar` applications
+  (`applyTwice f x`) go through apply. Arity mismatch panics, like Lean.
+  Verified: `applyTwice(mkAdder 10,5)+useAdder+papTest` from real LCNF = 46.
+- **RC**: refcount field + inc on capture. No dec yet: values leak (like mpy's
+  "no GC yet: kept"); precise decrements need LCNF liveness.
+- **IO**: World token (`(world)`, unique per call) + `RESULT_OK/ERROR` payload
+  copying + `leanrt_io_monomsnow` + `(tagof)` for casing + `(extern ...)` direct
+  runtime calls. Mechanism proven by a hand-written test (`ioclock`: tag the
+  Result, switch on it). General IO (bind via instances, strings, println)
+  refuses by name (`IO action (...) needs World threading and bind`); `cases`
+  dispatches on arm names so `decide`-coerced `Bool` with a `Nat` type still maps.
+- **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
+  (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
+  `world`/`tagof` bail the ub body to the boxed path.
+
 ## Unboxed chaining + leaf inlining (2026-11-30)
 
 Two call-overhead removals on top of plain ub calls:
@@ -129,7 +151,8 @@ the `strdup` when the same string constant re-registers.
 
 ## Not yet
 
-The real `LCNF.Decl` walk in `lean/LeanPathB/Export.lean` (needs `lake`; dump fixtures
-stand in), `cases`/`jp`/`loop` ops, closures/pap (`leanrt_closure/capture/apply` stubbed),
-RC `inc`/`dec`, `IO`, unboxing of multi-field ctors, `implemented_by` fast paths.
-Recursion depth is limited by the C stack, not by Lean's stack.
+IO bind via typeclass instances, strings/println, general ctors beyond
+Nat.zero/succ and Bool.false/true, precise RC decrements (needs LCNF liveness),
+`.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
+fast paths, exhaustive-`default` removal for non-Bool switches. Recursion depth
+is limited by the C stack, not by Lean's stack.

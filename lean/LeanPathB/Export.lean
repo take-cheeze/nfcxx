@@ -142,6 +142,13 @@ private def natOpNames : Std.HashSet Name :=
     |>.insert ``instAddNat |>.insert ``instMulNat |>.insert ``instSubNat
     |>.insert ``Nat.instDiv |>.insert ``Nat.instMod |>.insert ``instDecidableEqNat
 
+/-- IO actions (needs World threading + EStateM bind; refused with a named reason). -/
+private def isIOAction (n : Name) : Bool :=
+  n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
+  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``EStateM.bind ||
+  n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftTOfMonadLift ||
+  n == ``instMonadLiftT || n == ``liftM
+
 mutual
 
 /-- Emit one `let` value; returns the dump lines for it. `calls` resolves a
@@ -167,7 +174,14 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     else
-      throwError "refused: partial application or closure call not lowered yet"
+      -- Unknown-function application through the runtime apply switch.
+      let mut slots := #[]
+      for a in valueArgs args do
+        slots := slots.push (← useSlot a "apply argument")
+      let fn ← useSlot f "applied function"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(apply {d} {fn} {" ".intercalate (slots.toList.map toString)})"]
 
 /-- Emit a `.const` let value. -/
 private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
@@ -269,19 +283,29 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     else
       throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
   else
-    -- A call: resolved by the driver (unknown = extern = refused there).
+    -- A call or partial application: resolved by the driver (unknown = extern = refused there).
     match calls n with
     | some (idx, arity) =>
       let mut slots := #[]
       for a in fvarArgs do
         slots := slots.push (← useSlot a "call argument")
-      if slots.size != arity then
-        throwError s!"refused: partial application of {n} ({slots.size} of {arity} args) not lowered yet"
-      let d ← slotOf fvar
-      -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
-      -- with unbox-or-bail, so usage-based inference stays sound.
-      return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
-    | none => throwError s!"refused: reference to {n} is not a compiled unit function"
+      if slots.size == arity then
+        let d ← slotOf fvar
+        -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
+        -- with unbox-or-bail, so usage-based inference stays sound.
+        return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
+      else if slots.size < arity then
+        -- Partial application: capture the given args into a closure object.
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
+      else
+        throwError s!"refused: over-application of {n} ({slots.size} of {arity} args) not lowered yet"
+    | none =>
+      if isIOAction n then
+        throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
+      else
+        throwError s!"refused: reference to {n} is not a compiled unit function"
 
 /-- Emit a `Code` tree to dump lines. `calls` resolves unit references. -/
 private partial def emitCode (calls : Name → Option (Nat × Nat)) : Code → ExportM (Array String) :=
@@ -337,11 +361,18 @@ where
     return #[s!"(return {s})"]
   | .unreach _ => throwError "refused: unreachable code not lowered yet"
 
-/-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. -/
+/-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. Dispatches on the
+arm constructor names (the scrutinee type is unreliable after erasure: a
+`decide`-coerced Bool can carry type `Nat`). -/
 private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases) :
     ExportM (Array String) := do
   let d ← useSlot c.discr "scrutinee"
-  if c.typeName == ``Nat then
+  let ctorNames := c.alts.toList.map fun
+    | .alt n _ _ => some n
+    | .default _ => none
+  let isNat := ctorNames.all (fun | some n => n == ``Nat.zero || n == ``Nat.succ | none => true)
+  let isBool := ctorNames.all (fun | some n => n == ``Bool.false || n == ``Bool.true | none => true)
+  if isNat && !isBool then
     let mut zeroOps : Option (Array String) := none
     let mut succArm : Option (Nat × Array String) := none
     for alt in c.alts do
@@ -367,7 +398,7 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
       let head := #[s!"(switch {d} (case 0"] ++ z ++ #[s!") (default", s!"(const {one} 1)", s!"(sub {ps} {d} {one})"] ++ s ++ #[s!"))"]
       return head
     | _, _ => throwError "refused: Nat cases without zero and succ not lowered yet"
-  else if c.typeName == ``Bool then
+  else if isBool && !isNat then
     let mut fOps : Option (Array String) := none
     let mut tOps : Option (Array String) := none
     let mut dOps : Option (Array String) := none
@@ -394,7 +425,7 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
     | _, _, _ => throwError "refused: non-exhaustive Bool cases without default not lowered yet"
   else
     notNat
-    throwError s!"refused: cases on {c.typeName} not lowered yet (want Nat or Bool)"
+    throwError s!"refused: cases ({ctorNames.map (fun | some n => n.toString | none => "default")}) not lowered yet (want Nat.zero/succ or Bool.false/true)"
 
 end
 
@@ -433,6 +464,10 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
   let mut todo := names.toList
   let mut seen : Std.HashSet Name := {}
   -- Worklist: compile each batch, collect unknown const references, repeat.
+  -- IO actions are refused upfront (no World threading / EStateM bind yet).
+  for n in names do
+    if isIOAction n then
+      throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
   while !todo.isEmpty do
     let batch := todo.toArray
     todo := []
@@ -453,6 +488,8 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
           decls := unit.decls.insert d.name d }
     for d in decls do
       for r in codeRefs d.value do
+        if isIOAction r then
+          throwError s!"refused: IO action ({r}) needs World threading and bind (EStateM) not lowered yet"
         if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
           todo := r :: todo
   -- Emit in discovery order.
