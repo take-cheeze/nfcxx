@@ -93,6 +93,21 @@ Measured (same 2M-call chain): boxed generic 75ns/call, unboxed 27ns/call (~2.8x
 matching Lean AOT's 33ns/call on the loop-variant bench. ub + tier are
 complementary: ub for statically-small shapes, the C-tier for dynamically-hot ones.
 
+## General constructors (2026-11-30)
+
+- `(ctor DST TAG F...)` allocates a heap `{rc, tag, nfields, fields...}` (`CTOR`
+  tag); `(cstore ...)`/`(cfield ...)` write/read fields by index; `(ctag ...)`
+  reads the heap tag as a small int. RC field set, no dec (same leak policy).
+- The exporter resolves constructor tags via `env.find?` (`cidx`, `numFields`):
+  nullary ctors become small payload consts (enums stay unboxed); fieldful ones
+  become heap objects. `cases` dispatches on arm constructor names (robust to
+  the erased scrutinee type showing `Nat` for `Bool`), binds fields with
+  synthesized `(proj ...)`, and requires totality (`numCtors` check) or an
+  explicit default. `.proj` is a flat field load.
+- Verified end to end against real 4.14.0 LCNF and Lean's own outputs:
+  `describe` (enum switch), `area` (`point`/`rect` with field projection and
+  `mul`), `mkShapes` (nested construction): 0/12/12.
+
 ## Closures, RC, IO (2026-11-30)
 
 - **Closures/pap/apply**: uniform function values. `(pap DST F ARITY CAP...)`

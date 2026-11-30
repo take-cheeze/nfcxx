@@ -291,6 +291,26 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.kind = Op::Kind::World;
         o.dst = parse_long(ps.atom());
         check_slot(o.dst);
+      } else if (op == "ctor") {
+        o.kind = Op::Kind::Ctor;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());  // ctor tag
+        while (ps.peek().k == Tok::Atom) o.args.push_back(parse_long(ps.atom()));
+        check_slot(o.dst);
+        for (const long v : o.args) check_slot(v);
+      } else if (op == "proj") {
+        o.kind = Op::Kind::Proj;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        o.b = parse_long(ps.atom());  // field index
+        check_slot(o.dst);
+        check_slot(o.a);
+      } else if (op == "ctag") {
+        o.kind = Op::Kind::Ctag;
+        o.dst = parse_long(ps.atom());
+        o.a = parse_long(ps.atom());
+        check_slot(o.dst);
+        check_slot(o.a);
       } else if (op == "tagof") {
         o.kind = Op::Kind::Tagof;
         o.dst = parse_long(ps.atom());
@@ -317,11 +337,37 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
         o.kind = Op::Kind::Switch;
         o.a = parse_long(ps.atom());
         check_slot(o.a);
+        // Arms live in a (body ...) wrapper, mirroring the IR text form; the
+        // wrapper may be omitted (hand-written dumps).
+        bool wrapped = false;
+        std::size_t save = 0;
+        if (ps.peek().k == Tok::LPar) {
+          save = ps.p;
+          ps.expect_lpar();
+          if (ps.peek().k == Tok::Atom && ps.peek().v == "body") {
+            ps.atom();
+            wrapped = true;
+          } else {
+            ps.p = save;
+          }
+        }
+        // Arms nest their bodies: (case VAL OPS...) / (default OPS...),
+        // mirroring the IR text form.
         while (ps.peek().k == Tok::LPar) {
           ps.expect_lpar();
           std::string arm = ps.atom();
           if (arm == "case") {
-            long kv = parse_long(ps.atom());
+            // Case value: a bare integer or a (const TYPE V) form.
+            long kv = 0;
+            if (ps.peek().k == Tok::LPar) {
+              ps.expect_lpar();
+              if (ps.atom() != "const") fail("lcnf: bad case value in fun " + f.name);
+              ps.atom();  // type; the value must fit long
+              kv = parse_long(ps.atom());
+              ps.expect_rpar();
+            } else {
+              kv = parse_long(ps.atom());
+            }
             o.cases.push_back({kv, parse_ops()});
           } else if (arm == "default") {
             if (!o.default_ops.empty()) fail("lcnf: two defaults in fun " + f.name);
@@ -331,6 +377,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
           }
           ps.expect_rpar();
         }
+        if (wrapped) ps.expect_rpar();
         if (o.cases.empty() && o.default_ops.empty()) refuse("switch without arms not lowered yet");
       } else if (op == "loop") {
         o.kind = Op::Kind::Loop;
@@ -567,7 +614,8 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
     } else if (o.kind == Op::Kind::Unreachable) {
       out << "  (unreachable)\n";
     } else if (o.kind == Op::Kind::Pap || o.kind == Op::Kind::Apply || o.kind == Op::Kind::Extern ||
-               o.kind == Op::Kind::World || o.kind == Op::Kind::Tagof) {
+               o.kind == Op::Kind::World || o.kind == Op::Kind::Tagof || o.kind == Op::Kind::Ctor ||
+               o.kind == Op::Kind::Proj || o.kind == Op::Kind::Ctag) {
       // Heap/runtime shapes have no unboxed form: bail to the boxed path,
       // which handles them with the runtime helpers.
       out << "  (goto \"bail\")\n";
@@ -1039,6 +1087,42 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       out << "  (eval (call void &\"" << o.ext << "\" " << dst << " " << argp << "))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Ctor) {
+      // Heap constructor: {rc, tag, nfields, fields...}; the LO holds the pointer
+      // (CTOR tag). RC: fresh (rc=1), no dec yet (documented leak).
+      std::string dst = reg();
+      locp(o.dst, dst);
+      out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
+          << o.args.size() << ")))\n";
+      for (std::size_t i = 0; i < o.args.size(); ++i) {
+        std::string si = reg();
+        locp(o.args[i], si);
+        out << "  (eval (call void &\"leanrt_cstore\" " << dst << " (const long " << i << ") " << si << "))\n";
+      }
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Proj) {
+      // Field load: dst = fields[I] of the heap object in slot A.
+      std::string dst = reg(), src = reg();
+      locp(o.dst, dst);
+      locp(o.a, src);
+      out << "  (eval (call void &\"leanrt_cfield\" " << dst << " " << src << " (const long " << o.b << ")))\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Ctag) {
+      // Heap ctor index: dst = small(heap_tag(src)). Non-closure heap object.
+      std::string dst = reg(), src = reg();
+      locp(o.dst, dst);
+      locp(o.a, src);
+      out << "  (eval (call void &\"leanrt_ctag\" " << dst << " " << src << "))\n";
+      if (o.dst < nloc) {
+        small[(std::size_t)o.dst] = 1;
+        if (use_lloc) {
+          std::string lp = reg(), ap = reg(), lv = reg();
+          llocp(o.dst, lp);
+          out << "  (let " << ap << " (ptr long) (offset " << dst << " 8))\n";
+          out << "  (let " << lv << " long (load long " << ap << "))\n";
+          out << "  (store long " << lp << " " << lv << ")\n";
+        }
+      }
     } else if (o.kind == Op::Kind::World) {
       // The World token: unique per token value, never small.
       std::string p = reg(), t = reg(), a = reg(), b = reg();

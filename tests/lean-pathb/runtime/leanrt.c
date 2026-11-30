@@ -95,6 +95,56 @@ void leanrt_io_monomsnow(LO *dst, LO *world) {
   dst->b = 0;
 }
 
+/* Heap constructors for general inductives. Layout mirrors closures: a header
+ * plus a flexible field array. Field stores inc (no dec: leak, documented). */
+typedef struct Ctor {
+  int64_t rc;
+  int64_t tag;
+  int64_t nfields;
+  LO fields[];
+} Ctor;
+
+void leanrt_ctor(LO *dst, long tag, long nfields) {
+  if (nfields < 0) leanrt_panic("bad constructor arity");
+  Ctor *c = malloc(sizeof(Ctor) + (size_t)(nfields > 0 ? nfields : 1) * sizeof(LO));
+  if (!c) leanrt_panic("out of memory");
+  c->rc = 1;
+  c->tag = tag;
+  c->nfields = nfields;
+  for (long i = 0; i < nfields; i++) {
+    c->fields[i].tag = LEANRT_UNBOUND;
+    c->fields[i].a = 0;
+    c->fields[i].b = 0;
+  }
+  dst->tag = LEANRT_CTOR;
+  dst->a = (int64_t)c;
+  dst->b = 0;
+}
+
+static Ctor *as_ctor(const LO *o, const char *what) {
+  if (o->tag != LEANRT_CTOR || o->a == 0) leanrt_panic(what);
+  return (Ctor *)o->a;
+}
+
+void leanrt_cstore(LO *dst, long i, LO *v) {
+  Ctor *c = as_ctor(dst, "store into a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  c->fields[i] = *v;
+}
+
+void leanrt_cfield(LO *dst, LO *src, long i) {
+  Ctor *c = as_ctor(src, "projection of a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  *dst = c->fields[i];
+}
+
+void leanrt_ctag(LO *dst, LO *src) {
+  Ctor *c = as_ctor(src, "tag of a non-constructor");
+  dst->tag = LEANRT_SMALL_NAT;
+  dst->a = c->tag;
+  dst->b = 0;
+}
+
 /* Small Nat: 63-bit non-negative payload in a. */
 #define LEANRT_SMALL_MAX ((int64_t)0x7FFFFFFFFFFFFFFFLL)
 

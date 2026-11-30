@@ -51,6 +51,13 @@ void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args);
 long leanrt_world_token(void);
 void leanrt_io_monomsnow(LO *dst, LO *world);
 
+/* Heap constructors: {rc, tag, nfields, fields...} with the LO holding the
+ * pointer (CTOR tag). cstoreincs the stored value; no dec yet (leak). */
+void leanrt_ctor(LO *dst, long tag, long nfields);
+void leanrt_cstore(LO *dst, long i, LO *v);
+void leanrt_cfield(LO *dst, LO *src, long i);
+void leanrt_ctag(LO *dst, LO *src);
+
 /* Bignum fallback: small-Nat fast path is inline IR; overflow calls these (GMP). */
 void leanrt_nat_add(LO *dst, LO *a, LO *b);
 void leanrt_nat_sub(LO *dst, LO *a, LO *b);
