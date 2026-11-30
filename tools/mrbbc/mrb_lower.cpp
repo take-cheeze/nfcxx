@@ -1244,7 +1244,8 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, string_method in its range, <<, round and new): the candidates of a dynamic name that are not program methods.
+// reflection_method, string_method in its range, <<, round, join with a separator, and new): the candidates of a dynamic
+// name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && zero_arg_method(name, code)) return true;
@@ -1253,6 +1254,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   unsigned slo = 0, shi = 0;
   if (string_method(name, scode, slo, shi) && n >= slo && n <= shi) return true;
   if (name == "round" && n <= 1) return true;
+  if (name == "join" && n <= 1) return true;
   return name == "new" && n < 15;
 }
 
@@ -1298,6 +1300,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
   // in R[a+1..] (rest arguments are the call's own); the runtime raises for a non-String receiver or argument
   const bool str_fn = !has_blk && k == 0 && string_method(name, str_which, str_lo, str_hi) && n >= str_lo && n <= str_hi;
+  // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
+  const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
@@ -1309,7 +1313,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !str_fn && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
+      !pattern_str && !str_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !const_get)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1342,6 +1347,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (code == kMJoin) emit_unwind_check(c);
+  } else if (join_sep) {
+    // Array#join with the separator in R[a+1] (mrbbc_join): a block is passed and not used, as mruby's ignores one
+    // given. The element to_s calls may run the program, so the unwind check follows it, as the zero-argument join's
+    c.line("(eval (call void &\"mrbbc_join\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    emit_unwind_check(c);
   } else if (append) {
     c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (push) {

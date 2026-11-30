@@ -699,7 +699,10 @@ Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_wit
 `rstrip`, `bytesize`, `ord` (the first byte, `ArgumentError` for an empty string), `valid_encoding?` (the bytes walked as
 UTF-8, as the encoding gem's `str_valid_enc_p` gives), `bytes`, `index` and `rindex` (a String and an optional Integer
 offset, byte-based), `byteslice` (one or two Integers), `partition` (one String), `getbyte` (one Integer) and `casecmp`
-(one String, nil for any other). The receiver must be a String (NoMethodError otherwise); a non-String argument is
+(one String, nil for any other). Also lowered: `Array#join` with a separator (`mrbbc_join`; nil, or a String, as
+`mrb_get_args "|S!"` gives, between every element past the first at every level, as `join_ary` does; a block is ignored,
+as mruby's does). An Array receiver is required (NoMethodError otherwise); a non-String separator is
+`X cannot be converted to String` (TypeError). A String receiver is required (NoMethodError otherwise); a non-String argument is
 `X cannot be converted to String` (TypeError) and a non-Integer index `X cannot be converted to Integer`, while a Float
 index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
 these paths, including a program-defined name (the explicit call still takes the builtin) and dynamic `send` names.
