@@ -295,12 +295,16 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_EACH_OBJ };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
 void mrbbc_push(MV *dst, const MV *recv, const MV *value);
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
+/* each_with_object (extra is the object) yields the element with the object per loop and gives the object. The receiver
+ * must be an Array and the block a block (a Symbol block would call the name with two arguments, which the Symbol path
+ * does not lower); without a block it is an Enumerator, which is refused at lowering. */
+void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method);
 /* The Hash and Array accessor builtins (enum mrbbc_access): Hash#fetch (a key and an optional default; a missing key
  * without one is KeyError "Key not found: ...", as the hash-ext fetch gives) and Hash#delete (the value, nil when
  * missing; a frozen hash cannot be modified, as hash_modify gives), each without a block; Array#fetch (an index and

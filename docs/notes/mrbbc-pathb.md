@@ -369,6 +369,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
+| `each_with_object` (one argument, explicit block) | array iteration yielding the element with the object; gives the object (a Symbol block, or none, is refused, as the two-argument Symbol path has no lowering) |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
 | `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
 | `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
