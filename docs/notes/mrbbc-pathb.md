@@ -297,6 +297,21 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Installed sanitizer CLI
+
+`ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize` builds
+`build/mrbbc-scripts/nfcxx-sanitize` from the shared `nfcxx-sanitize-core.rb` validator and its native CLI entry.
+`scripts/nfcxx-sanitize` selects a fresh installed executable and otherwise runs the Ruby entry during bootstrap.
+`NFCXX_SANITIZE_BACKEND=auto|ruby|mrbbc` selects the backend; forced mrbbc reports an error for a missing or stale
+binary. Validator, entry, build-helper, emitter and runtime changes invalidate the installed executable.
+
+The Ruby library/CLI API remains in `nfcxx-sanitize.rb`, which requires the unchanged validator body from its core
+file. The native CLI preserves stdout/stderr and statuses 0 (accepted), 2 (unsupported sanitizer/host combination),
+and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes with the original Bash validation;
+`tests/bc2cpp/mrbbc_sanitize_launcher.rb` checks installed status/diagnostic parity and isolated bootstrap,
+selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
+Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
+
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
 The layouts come from `src/dump.c` (writer) and `src/load.c` (reader). Corrections to the first brief, found from the
