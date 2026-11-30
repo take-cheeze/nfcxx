@@ -29,7 +29,13 @@ for be in $backends; do
              -L"$godir" -lnfcgo "-Wl,-rpath,$godir" -o "$tmp/host-$be" 2>&1); then
     echo "FAIL $be asan go (host build)"; grep -v prelinker <<<"$out" | head -30; fail=1; continue
   fi
-  out=$(ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$(realpath tests/poly/lsan.supp):print_suppressions=0" "$tmp/host-$be" 2>&1); rc=$?
+  # libasan (gcc 13) can die inside ThreadRegistry::CreateThread ("CHECK failed: sanitizer_thread_registry.cpp ... ThreadStatusInvalid")
+  # when cgo starts a thread: a race in the sanitizer runtime, not in the code under test. Only that signature is retried.
+  for attempt in 1 2 3; do
+    out=$(ASAN_OPTIONS=detect_leaks=1 LSAN_OPTIONS="suppressions=$(realpath tests/poly/lsan.supp):print_suppressions=0" "$tmp/host-$be" 2>&1); rc=$?
+    grep -q 'CHECK failed: sanitizer_thread_registry.cpp' <<<"$out" || break
+    echo "retry $be asan go: libasan thread-registry race (attempt $attempt)"
+  done
   if grep -q 'LeakSanitizer has encountered a fatal error\|LeakSanitizer does not work under ptrace' <<<"$out"; then
     echo "SKIP $be asan go: LeakSanitizer cannot run here (ptrace is blocked)"; continue
   fi
