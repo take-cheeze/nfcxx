@@ -4826,9 +4826,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   mrbbc_gc_leave(&frame);
 }
 
-/* each_with_object (extra is the object) yields the element with the object per loop and gives the object. The receiver
- * must be an Array and the block a block (a Symbol block would call the name with two arguments, which the Symbol path
- * does not lower); without a block it is an Enumerator, which is refused at lowering. */
+/* each_with_object yields the element with extra and returns extra. Array receivers and lowered closure blocks are
+ * supported; Symbol blocks and blockless enumeration remain unsupported. */
 void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method) {
   MV roots[9];
   MrbbcGCFrame frame;
@@ -4845,7 +4844,10 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
       mrbbc_raise("TypeError", message);
     }
   }
-  if (tag_of(recv) != MRBBC_ARY) no_method("each_with_object", recv);
+  if (tag_of(recv) != MRBBC_ARY) {
+    if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+    no_method("each_with_object", recv);
+  }
   mrbbc_gc_enter(&frame, roots, 9);
   roots[0] = *recv;
   roots[1] = *blk;

@@ -403,7 +403,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
-| `each_with_object` (one argument, explicit block) | array iteration yielding the element with the object; gives the object (a Symbol block, or none, is refused, as the two-argument Symbol path has no lowering) |
+| `each_with_object` (one argument, explicit block) | array iteration yielding the element with the object; gives the object (Symbol blocks and blockless enumeration remain unsupported) |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
 | `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
 | `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
@@ -422,6 +422,12 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `strip!`, `lstrip!`, `rstrip!`, `downcase!`, `upcase!`, `capitalize!`, `swapcase!` (no argument) | the same in place (a FrozenError, as the non-bang check runs first), or nil with no change |
 | `byteslice` (one or two arguments), `index`, `rindex` (one or two arguments) | the 1-byte or clamped substring (nil past the end; `byteslice(3)` of length 3 is nil, `byteslice(3, 1)` is `""`), or the start offset (nil past the end; a negative offset wraps, still negative finds nothing; `rindex` searches at or before the offset, clamped to the end) |
 | `setbyte` (two arguments) | writes the value (an Integer truncated to a byte) into the string at the index and gives the written byte (past the end is an IndexError) |
+
+`tests/bc2cpp/mrbbc_each_with_object.rb` compares mutable/frozen receivers, Array/Hash/nil/false/Integer memos,
+object identity, receiver growth/shrinkage, ignored block results, overrides, break and nonlocal return across
+all layouts with normal/stress GC. It also checks invalid blocks, explicit nil/Symbol blocks, frozen-memo mutation,
+receiver errors and refused argument counts/blockless enumeration. Hash receivers and Symbol blocks remain
+explicitly unsupported. Iterator IDs keep the existing String `each_byte` code unchanged.
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,

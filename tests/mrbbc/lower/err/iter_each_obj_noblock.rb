@@ -1,1 +1,1 @@
-[1].each_with_object
+[1].each_with_object([])
