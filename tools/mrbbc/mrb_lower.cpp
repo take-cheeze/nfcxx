@@ -55,8 +55,8 @@ constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe =
               kOpNeq = 9, kOpPow = 10;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
-    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMSource = 13, kMCaptures = 14, kMPreMatch = 15,
-    kMPostMatch = 16, kMAbs = 17, kMFreeze = 18, kMNilP = 19, kMEmptyP = 20, kMToSym = 21, kMIntern = 22;
+    kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
+    kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMNilP = 20, kMEmptyP = 21, kMToSym = 22, kMIntern = 23;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -71,6 +71,10 @@ constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, 
                 kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
 // byteslice, index and rindex (enum mrbbc_str_idx).
 constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
+// The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
+constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
+// The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
+constexpr int kModMethodDefined = 0, kModConstDefined = 1;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, and respond_to?.
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -587,6 +591,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "intern") code = kMIntern;
   else if (name == "to_i") code = kMToI;
   else if (name == "ord") code = kMOrd;
+  else if (name == "object_id") code = kMObjectId;
   else if (name == "source") code = kMSource;
   else if (name == "captures") code = kMCaptures;
   else if (name == "pre_match") code = kMPreMatch;
@@ -646,11 +651,31 @@ bool str_mut_method(const std::string &name, int &which) {
   return true;
 }
 
+// The metaprogramming declarations of a self call in the main program or a class body (mrbbc_metadef, by its code):
+// alias_method (exactly two arguments), module_function (any number) and private_class_method (at least one). False for
+// any other name.
+bool metadef_method(const std::string &name, int &which) {
+  if (name == "alias_method") which = kMetaAlias;
+  else if (name == "module_function") which = kMetaModuleFunc;
+  else if (name == "private_class_method") which = kMetaPrivateClass;
+  else return false;
+  return true;
+}
+
 // byteslice, index and rindex (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
 bool str_idx_method(const std::string &name, int &which) {
   if (name == "byteslice") which = kStrByteslice;
   else if (name == "index") which = kStrIndex;
   else if (name == "rindex") which = kStrRindex;
+  else return false;
+  return true;
+}
+
+// The one-argument reflection builtins of a class or module (mrbbc_mod_query, by its code): method_defined? and
+// const_defined? (one or two arguments for the latter). False for any other name.
+bool mod_query_method(const std::string &name, int &which) {
+  if (name == "method_defined?") which = kModMethodDefined;
+  else if (name == "const_defined?") which = kModConstDefined;
   else return false;
   return true;
 }
@@ -904,6 +929,53 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
   return names;
 }
 
+// alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
+// whether R[a+1] and R[a+2] are those, and the names when they are.
+bool is_jump_op(int op);
+bool alias_method_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::string &fresh,
+                        std::string &old) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND || sym_at(irep, in.args[1], in.pc) != "alias_method") return false;
+  std::string names[2];
+  for (int k = 0; k < 2; k++) {
+    unsigned reg = in.args[0] + 1 + static_cast<unsigned>(k);
+    std::size_t j = i;
+    bool found = false;
+    while (j-- > 0) {
+      const mrb::Insn &w = insns[j];
+      if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty()) continue;
+      if (w.args[0] == reg) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) return false;
+    const mrb::Insn &ld = insns[j];
+    if (ld.op == mrb::OP_LOADSYM) {
+      names[k] = sym_at(irep, ld.args.at(1), ld.pc);
+    } else if (ld.op == mrb::OP_SYMBOL) {
+      const mrb::Pool &pool = pool_at(irep, ld.args.at(1), ld.pc);
+      if (pool.kind != mrb::Pool::Kind::Str) return false;
+      names[k] = pool.s;
+    } else if (ld.op == mrb::OP_STRING || ld.op == mrb::OP_FSTRING) {
+      const mrb::Pool &pool = pool_at(irep, ld.args.at(1), ld.pc);
+      if (pool.kind != mrb::Pool::Kind::Str) return false;
+      names[k] = pool.s;
+    } else {
+      return false;
+    }
+    for (std::size_t t = j + 1; t < i; ++t) {
+      const mrb::Insn &m = insns[t];
+      if (is_jump_op(m.op)) return false;
+      if (ext_prefix(m) || m.args.empty()) continue;
+      if (m.args[0] <= reg) return false;
+    }
+  }
+  fresh = names[0];
+  old = names[1];
+  return true;
+}
+
 // Finds the functions of the module: every TDEF's body is a method and every BLOCK's body a block, each numbered in the
 // order found (the main program first, then the children in order), and the names the program defines are recorded.
 // `kind` is what irep lowers to, and `home_main` says that its home (the function a `return` from it leaves; for a block)
@@ -947,6 +1019,18 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       sh.defined.insert(name);
       if (kind == Kind::Main) sh.top.insert(name);
       else sh.in_class.insert(name);
+    }
+    // alias_method with two literal names is the same declaration as ALIAS with static names: later calls of the new
+    // name dispatch to the source's bodies, while the runtime copies the definition visible when it executes
+    if ((kind == Kind::Main || kind == Kind::Class) && in.op == mrb::OP_SSEND &&
+        (in.args[2] & 0x0f) == 2 && ((in.args[2] >> 4) & 0x0f) == 0 && sym_at(irep, in.args[1], in.pc) == "alias_method") {
+      std::string fresh, old;
+      if (alias_method_names(irep, insns, i, fresh, old)) {
+        sh.aliases.emplace_back(fresh, old);
+        sh.defined.insert(fresh);
+        if (kind == Kind::Main) sh.top.insert(fresh);
+        else sh.in_class.insert(fresh);
+      }
     }
     if (kind == Kind::Class && in.op == mrb::OP_SSEND) {
       const std::string call = sym_at(irep, in.args[1], in.pc);
@@ -1247,16 +1331,20 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, str1_method, <<, round, new, start_with? and end_with?): the candidates of a dynamic name that are
-// not program methods.
+// reflection_method, mod_query_method, str1_method, <<, round, new, start_with? and end_with?): the candidates of a dynamic
+// name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
-  if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || str1_method(name, which) || name == "<<")) return true;
+  if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || mod_query_method(name, which) ||
+                 str1_method(name, which) || name == "<<"))
+    return true;
   if (name == "round" && n <= 1) return true;
   if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
-  if (name == "setbyte" && n == 2) return true;
+  if (n == 2 && name == "setbyte") return true;
+  if (n == 2 && name == "const_defined?") return true;
+  if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
   return name == "new" && n < 15;
 }
@@ -1304,6 +1392,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
   // setbyte takes the index and the value (mrbbc_str_setbyte)
   const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
+  // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
+  const bool mod_query = !has_blk && k == 0 && mod_query_method(name, which) &&
+                         (n == 1 || (n == 2 && name == "const_defined?"));
+  // tap takes no arguments and yields the receiver to its block (mrbbc_tap; without a block it is LocalJumpError)
+  const bool tap = n == 0 && k == 0 && name == "tap";
   // mruby 4.0's respond_to? includes private methods even without include_all, so both arities use the same lookup.
   const bool reflect2 = !has_blk && n == 2 && k == 0 && name == "respond_to?";
   int rx_which = 0;
@@ -1324,7 +1417,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get && !str1 && !str_any &&
-      !str_chomp && !str_mut && !str_idx && !str_setbyte)
+      !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1398,6 +1491,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // setbyte writes R[a+2] into R[a] at R[a+1] and gives the written byte
     c.line("(eval (call void &\"mrbbc_str_setbyte\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(a + 2) + "))");
+  } else if (mod_query) {
+    // method_defined? and const_defined? of the class or module R[a], with the name R[a+1] (and the inherit flag R[a+2]
+    // for const_defined? with two arguments; R[a] itself stands in without one, as round's digits do)
+    c.line("(eval (call void &\"mrbbc_mod_query\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
+           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
+  } else if (tap) {
+    // tap yields R[a] to its block and gives R[a] (without a block it is LocalJumpError, as a yield without one is)
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "tapnil" + pc);
+    c.line("(eval (call void &\"mrbbc_tap\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
@@ -1472,11 +1575,12 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
-                        "to_i", "ord", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
+                        "to_i", "ord", "object_id", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
-                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte"}) {
+                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte",
+                        "method_defined?", "const_defined?", "tap"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -1495,8 +1599,8 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
 }
 
 // Whether a self call of name with n arguments is lowered as an explicit call on self (a send of the family, an
-// instance variable or const_get builtin, or a one-argument String builtin); the caller copies self into the call's
-// receiver register first.
+// instance variable, const_get or tap builtin, the reflection builtins, or a one-argument or index String builtin); the
+// caller copies self into the call's receiver register first.
 bool self_builtin(const std::string &name, unsigned n) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
@@ -1509,6 +1613,8 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (str_mut_method(name, which)) return n == 0;
   if (str_idx_method(name, which)) return n == 1 || n == 2;
   if (name == "setbyte") return n == 2;
+  if (mod_query_method(name, which)) return n == 1 || (n == 2 && name == "const_defined?");
+  if (name == "tap") return n == 0;
   return (name == "start_with?" || name == "end_with?");
 }
 
@@ -2232,8 +2338,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // the top level (an Object), so the same calls answer there.
         int code = 0, which = 0;
         const bool self_zero = n == 0 && (name == "class" || name == "frozen?" || name == "freeze" || name == "nil?" ||
-                                              name == "empty?" || name == "to_sym" || name == "intern" || name == "ord") &&
-                               zero_arg_method(name, code);
+                                              name == "empty?" || name == "to_sym" || name == "intern" || name == "ord" ||
+                                              name == "object_id") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
         const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
@@ -2281,6 +2387,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "equal?" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
+        // alias_method, module_function and private_class_method of a self call the program does not define, in the main
+        // program or a class body (a metaprogramming declaration on self's class or module): the names go in a vector of
+        // their own, self first (as a call's does). alias_method takes exactly two, module_function any number (none is a
+        // no-op, as mruby leaves the mode unimplemented), private_class_method at least one.
+        int meta_which = 0;
+        if (sh.defined.count(name) == 0 && metadef_method(name, meta_which)) {
+          if (kind != Kind::Main && kind != Kind::Class)
+            refuse_method(name, "without names outside the main program or a class body is not lowered yet");
+          if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
+          if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
+          if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
+          if ((name == "alias_method" && n != 2) || (name == "private_class_method" && n < 1))
+            refuse_method(name, "with the wrong number of arguments is not lowered yet");
+          const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+                 " (const int " + num(meta_which) + ")))");
           break;
         }
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:

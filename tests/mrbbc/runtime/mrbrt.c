@@ -108,6 +108,8 @@ static void buf_release(Buf *b) {
 
 static void inspect_value(Buf *b, const MV *v);
 static MV to_s_string(const MV *v);
+static void not_a_name(const MV *v);
+static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
@@ -3226,6 +3228,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         mrbbc_raise("NotImplementedError", msg);
       }
       break;
+    case MRBBC_M_OBJECT_ID:
+      /* every value's identity word (integers by value, heap objects by address): stable for the same object */
+      r = int_value((int64_t)mrbbc_obj_identity(recv));
+      break;
     case MRBBC_M_JOIN:
       join_value(dst, recv);
       return;
@@ -3543,6 +3549,177 @@ void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which) {
   *dst = bool_value(0);
 }
 
+/* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
+ * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
+ * constant is a NameError). */
+void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
+  const char *name;
+  char held[256];
+  MClass *c;
+  if (tag_of(recv) != MRBBC_CLS) {
+    no_method(which == MRBBC_S_METHOD_DEFINED ? "method_defined?" : "const_defined?", recv);
+  }
+  c = cls_of(recv);
+  if (tag_of(arg) == MRBBC_SYM) name = sym_of(arg);
+  else if (tag_of(arg) == MRBBC_STR) name = name_cstr(arg, held, sizeof held);
+  else not_a_name(arg);
+  if (which == MRBBC_S_METHOD_DEFINED) {
+    *dst = bool_value(find_chain(c, name, NULL) != NULL);
+    return;
+  }
+  if (!(name[0] >= 'A' && name[0] <= 'Z')) {
+    char message[300];
+    snprintf(message, sizeof message, "wrong constant name %s", name);
+    mrbbc_raise("NameError", message);
+    return;
+  }
+  for (const char *p = name + 1; *p; p++) {
+    if (!(*p == '_' || (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))) {
+      char message[300];
+      snprintf(message, sizeof message, "wrong constant name %s", name);
+      mrbbc_raise("NameError", message);
+      return;
+    }
+  }
+  {
+    int inherit = n == 1 || (tag_of(second) != MRBBC_NIL && tag_of(second) != MRBBC_FALSE);
+    MClass *at;
+    for (at = c; at != NULL; at = super_cls(at)) {
+      MConst *e;
+      for (e = at->consts; e != NULL; e = e->next) {
+        if (strcmp(e->name, name) == 0) {
+          *dst = bool_value(1);
+          return;
+        }
+      }
+      {
+        /* a nested class or module of this name (a full name of OUTER::NAME) */
+        MClass *k;
+        size_t outer = strlen(at->name);
+        for (k = class_registry; k != NULL; k = k->next) {
+          if (strncmp(k->name, at->name, outer) == 0 && k->name[outer] == ':' && k->name[outer + 1] == ':' &&
+              strcmp(k->name + outer + 2, name) == 0) {
+            *dst = bool_value(1);
+            return;
+          }
+        }
+      }
+      if (!inherit) break;
+    }
+    *dst = bool_value(0);
+    return;
+  }
+}
+
+/* tap (lower_send's tap): yields the receiver to the block and gives the receiver (without a block it is LocalJumpError,
+ * as a yield without one is). */
+void mrbbc_tap(MV *dst, const MV *recv, const MV *blk) {
+  MV argv[2], ignored;
+  int mark;
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "unexpected yield");
+  *dst = *recv;
+  argv[1] = *recv;
+  mark = gc_protect(&argv[1]);
+  mrbbc_yield(&ignored, blk, argv, 1);
+  gc_unprotect(mark);
+}
+
+/* alias_method, module_function and private_class_method (lowering's metadef): the declarations of a self call in the
+ * main program or a class body, with the names in argv[1..argc-1] (argv[0] is the receiver's class or module).
+ * alias_method copies the visible program method (a missing one is a NameError); module_function only runs on a module
+ * (a class is a NoMethodError, as mruby undefines it there) and copies each named instance method to a singleton one;
+ * private_class_method makes each named method private (an inherited one is copied locally first, as named visibility
+ * declarations do). The class or module is the value. */
+void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which) {
+  MClass *c;
+  long k;
+  if (tag_of(recv) != MRBBC_CLS) {
+    no_method(which == MRBBC_S_META_ALIAS ? "alias_method" :
+              which == MRBBC_S_META_MODULE_FUNC ? "module_function" : "private_class_method", recv);
+  }
+  c = cls_of(recv);
+  if (which == MRBBC_S_META_MODULE_FUNC) {
+    if (!c->is_module) no_method("module_function", recv);
+    check_mutable(recv);
+  }
+  if (which == MRBBC_S_META_PRIVATE_CLASS) {
+    MV owner = *recv;
+    check_mutable(&owner);
+  }
+  if (which == MRBBC_S_META_ALIAS) {
+    const char *old, *new_name;
+    char held[256], held_old[256];
+    if (argc != 2) {
+      char message[128];
+      snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 2)", argc);
+      mrbbc_raise("ArgumentError", message);
+    }
+    if (tag_of(&argv[1]) == MRBBC_SYM) new_name = sym_of(&argv[1]);
+    else if (tag_of(&argv[1]) == MRBBC_STR) new_name = name_cstr(&argv[1], held, sizeof held);
+    else not_a_name(&argv[1]);
+    if (tag_of(&argv[2]) == MRBBC_SYM) old = sym_of(&argv[2]);
+    else if (tag_of(&argv[2]) == MRBBC_STR) old = name_cstr(&argv[2], held_old, sizeof held_old);
+    else not_a_name(&argv[2]);
+    mrbbc_alias(recv, new_name, old);
+    *dst = *recv;
+    return;
+  }
+  for (k = 1; k <= argc; k++) {
+    if (which == MRBBC_S_META_MODULE_FUNC) {
+      const char *name;
+      MDef *d;
+      if (tag_of(&argv[k]) != MRBBC_SYM) {
+        char message[160];
+        snprintf(message, sizeof message, "wrong argument type %s (expected Symbol)", type_text(&argv[k]));
+        mrbbc_raise("TypeError", message);
+      }
+      name = sym_of(&argv[k]);
+      d = find_chain(c, name, NULL);
+      if (d == NULL) {
+        char message[512];
+        snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
+        mrbbc_raise("NameError", message);
+      }
+      {
+        int id = d->id, flags = d->kd | (d->fast ? 2 : 0);
+        add_def(&c->sdefs, name, id, d->min, d->max, flags);
+      }
+      continue;
+    }
+    /* private_class_method works on the singleton methods (the class methods): an inherited one is copied locally */
+    {
+      const char *name;
+      char held[256];
+      MDef *d, saved;
+      MClass *where = NULL;
+      if (tag_of(&argv[k]) == MRBBC_SYM) name = sym_of(&argv[k]);
+      else if (tag_of(&argv[k]) == MRBBC_STR) name = name_cstr(&argv[k], held, sizeof held);
+      else not_a_name(&argv[k]);
+      d = find_def(c->sdefs, name);
+      if (d == NULL) {
+        for (MClass *sup = c->super; sup != NULL; sup = sup->super) {
+          d = find_def(sup->sdefs, name);
+          if (d != NULL) {
+            where = sup;
+            break;
+          }
+        }
+        if (d == NULL) {
+          char message[512];
+          snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
+          mrbbc_raise("NameError", message);
+        }
+        saved = *d;
+        add_def(&c->sdefs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+        d = find_def(c->sdefs, name);
+        d->alias_owner = where == c ? saved.alias_owner : c;
+      }
+      d->visibility = 1;
+    }
+  }
+  *dst = *recv;
+}
+
 /* chomp, chomp!, chop and chop! (lower_send's str_chomp): chomp removes one trailing record separator (the argument when
  * n is 1, a String, else a TypeError; none with 0), chop removes the last byte (\r\n counting as one). The bang forms
  * mutate the receiver (a FrozenError, even with nothing to remove) and give nil with no change; the others copy. */
@@ -3841,8 +4018,6 @@ static int builtin_name(const char *name) {
   return bsearch(&key, mrbbc_builtin_names, sizeof mrbbc_builtin_names / sizeof mrbbc_builtin_names[0],
                  sizeof mrbbc_builtin_names[0], cmp_builtin_name) != NULL;
 }
-
-static void not_a_name(const MV *v) __attribute__((noreturn));
 
 static void not_a_name(const MV *v) {
   /* mruby's TypeError for a method name that is neither a Symbol nor a String */
@@ -4968,6 +5143,11 @@ const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 /* a value's identity word: equal for the same object (and for the same immediate value) */
 uintptr_t mrbbc_obj_identity(const MV *v) {
 #if MRBBC_VALUE == 16
+  /* the int64 of nil, false and true is never written (a tag-only store), so only the tag identifies them, as the
+   * word layout's words do */
+  if (tag_of(v) == MRBBC_NIL) return 0;
+  if (tag_of(v) == MRBBC_FALSE) return 4;
+  if (tag_of(v) == MRBBC_TRUE) return 12;
   return (uintptr_t)v->i ^ ((uintptr_t)v->tag << 56);
 #else
   return (uintptr_t)v->w;

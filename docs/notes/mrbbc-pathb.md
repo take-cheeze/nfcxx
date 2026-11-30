@@ -306,6 +306,18 @@ A self call (`SSEND0`, `SSEND` and `SSENDB`) the program does not define also lo
 no keywords; the call is nil), `raise` and `fail` (see "Explicit errors"), and the zero- and one-argument reflection
 builtins on self (see "Methods").
 
+A self call the program does not define also lowers `tap` (no arguments; without a block it is LocalJumpError, as a
+yield without one is), `object_id` (no arguments; the identity word, stable for the same object), `method_defined?` and
+`const_defined?` (one argument, or two for the latter with the inherit flag; the name must be a Symbol or a String, and a
+constant name must start uppercase, as mruby checks them), and the metaprogramming declarations `alias_method` (exactly
+two names), `module_function` (any number, copying each named instance method to a singleton one; none is a no-op, as mruby
+leaves the mode unimplemented) and `private_class_method` (at least one name), in the main program or a class body. The
+declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
+runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
+class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
+answer dynamic `send` calls of a literal name; `define_method`, `instance_method`, `singleton_class` and
+`private_constant` are refused (blocks as values, singleton objects and caller-scoped constant checks are not lowered yet).
+
 ### Method visibility
 
 `private`, `public` and `protected` on self accept zero arguments in the main program or a class/module body, or Symbol
