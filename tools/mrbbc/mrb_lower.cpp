@@ -61,6 +61,10 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
 constexpr int kRIsA = 0, kRRespondTo = 1;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
 constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
+// The String predicate, affix, trim, size, index and split builtins (enum mrbbc_string).
+constexpr int kSInclude = 0, kSStartWith = 1, kSEndWith = 2, kSDelPrefix = 3, kSDelSuffix = 4, kSChomp = 5,
+              kSStrip = 6, kSLstrip = 7, kSRstrip = 8, kSBytesize = 9, kSOrd = 10, kSValidEnc = 11, kSBytes = 12,
+              kSIndex = 13, kSRindex = 14, kSByteslice = 15, kSPartition = 16, kSGetbyte = 17, kSCasecmp = 18;
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -596,6 +600,73 @@ bool regex_method(const std::string &name, int &which) {
   else if (name == "match?") which = kRxMatchP;
   else if (name == "match") which = kRxMatch;
   else return false;
+  return true;
+}
+
+// The String builtin (mrbbc_str_fn, enum mrbbc_string) of a SEND, by its name, with its code and its argument range
+// (lo..hi positional arguments); false for any other name. start_with? and end_with? take any count of arguments
+// (a rest parameter, so up to 14 explicit ones); a splat call (n = 15) is refused by the caller, as are keywords.
+bool string_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) {
+  if (name == "include?") {
+    code = kSInclude;
+    lo = hi = 1;
+  } else if (name == "start_with?") {
+    code = kSStartWith;
+    lo = 0, hi = 14;
+  } else if (name == "end_with?") {
+    code = kSEndWith;
+    lo = 0, hi = 14;
+  } else if (name == "delete_prefix") {
+    code = kSDelPrefix;
+    lo = hi = 1;
+  } else if (name == "delete_suffix") {
+    code = kSDelSuffix;
+    lo = hi = 1;
+  } else if (name == "chomp") {
+    code = kSChomp;
+    lo = 0, hi = 1;
+  } else if (name == "strip") {
+    code = kSStrip;
+    lo = hi = 0;
+  } else if (name == "lstrip") {
+    code = kSLstrip;
+    lo = hi = 0;
+  } else if (name == "rstrip") {
+    code = kSRstrip;
+    lo = hi = 0;
+  } else if (name == "bytesize") {
+    code = kSBytesize;
+    lo = hi = 0;
+  } else if (name == "ord") {
+    code = kSOrd;
+    lo = hi = 0;
+  } else if (name == "valid_encoding?") {
+    code = kSValidEnc;
+    lo = hi = 0;
+  } else if (name == "bytes") {
+    code = kSBytes;
+    lo = hi = 0;
+  } else if (name == "index") {
+    code = kSIndex;
+    lo = 1, hi = 2;
+  } else if (name == "rindex") {
+    code = kSRindex;
+    lo = 1, hi = 2;
+  } else if (name == "byteslice") {
+    code = kSByteslice;
+    lo = 1, hi = 2;
+  } else if (name == "partition") {
+    code = kSPartition;
+    lo = hi = 1;
+  } else if (name == "getbyte") {
+    code = kSGetbyte;
+    lo = hi = 1;
+  } else if (name == "casecmp") {
+    code = kSCasecmp;
+    lo = hi = 1;
+  } else {
+    return false;
+  }
   return true;
 }
 
@@ -1173,11 +1244,14 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 }
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
-// reflection_method, <<, round and new): the candidates of a dynamic name that are not program methods.
+// reflection_method, string_method in its range, <<, round and new): the candidates of a dynamic name that are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && zero_arg_method(name, code)) return true;
   if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || name == "<<")) return true;
+  int scode = 0;
+  unsigned slo = 0, shi = 0;
+  if (string_method(name, scode, slo, shi) && n >= slo && n <= shi) return true;
   if (name == "round" && n <= 1) return true;
   return name == "new" && n < 15;
 }
@@ -1219,6 +1293,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // replacement is refused, and the split of a limit or of no pattern
   const bool pattern_str = !has_blk && k == 0 &&
       ((n == 2 && (name == "sub" || name == "gsub")) || (n == 1 && (name == "scan" || name == "split")));
+  int str_which = 0;
+  unsigned str_lo = 0, str_hi = 0;
+  // the String predicate, affix, trim, size, index and split builtins (mrbbc_str_fn): the receiver in R[a], the arguments
+  // in R[a+1..] (rest arguments are the call's own); the runtime raises for a non-String receiver or argument
+  const bool str_fn = !has_blk && k == 0 && string_method(name, str_which, str_lo, str_hi) && n >= str_lo && n <= str_hi;
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
@@ -1230,7 +1309,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
+      !pattern_str && !str_fn && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def && !const_get)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1283,6 +1362,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(rx_which) + ")))");
     emit_unwind_check(c);
+  } else if (str_fn) {
+    // the String builtin of R[a] with R[a+1..R[a+n] (mrbbc_str_fn); a zero-argument call passes R[a] (not read). No
+    // program code runs in these, so no unwind check
+    c.line("(eval (call void &\"mrbbc_str_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(str_which) + ")))");
   } else if (pattern_str) {
     // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
     if (name == "scan") {
@@ -1352,7 +1436,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
-                        "respond_to?", "round", "new"}) {
+                        "respond_to?", "round", "new", "include?", "start_with?", "end_with?", "delete_prefix",
+                        "delete_suffix", "chomp", "strip", "lstrip", "rstrip", "bytesize", "ord", "valid_encoding?",
+                        "bytes", "index", "rindex", "byteslice", "partition", "getbyte", "casecmp"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;

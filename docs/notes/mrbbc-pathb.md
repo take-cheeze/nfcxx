@@ -694,7 +694,18 @@ an Integer index, `captures`, `pre_match`, `post_match`, `source`; and `sub`, `g
 replacement with `\0`..`\9` and `\\`), `scan` and `split` (no limit). Positions are byte offsets, and an empty match steps
 over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
 
-Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), `$~` and `$1` (a global the lowering keeps
+Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_with?` (any count of String arguments),
+`delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and
+`rstrip`, `bytesize`, `ord` (the first byte, `ArgumentError` for an empty string), `valid_encoding?` (the bytes walked as
+UTF-8, as the encoding gem's `str_valid_enc_p` gives), `bytes`, `index` and `rindex` (a String and an optional Integer
+offset, byte-based), `byteslice` (one or two Integers), `partition` (one String), `getbyte` (one Integer) and `casecmp`
+(one String, nil for any other). The receiver must be a String (NoMethodError otherwise); a non-String argument is
+`X cannot be converted to String` (TypeError) and a non-Integer index `X cannot be converted to Integer`, while a Float
+index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
+these paths, including a program-defined name (the explicit call still takes the builtin) and dynamic `send` names.
+
+Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
+`strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
 nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).

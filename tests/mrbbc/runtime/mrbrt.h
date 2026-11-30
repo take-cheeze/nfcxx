@@ -252,6 +252,23 @@ enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_M
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
  * receiver with a Regexp argument for =~, match and match?. Any other receiver of === is == (or kind_of? for a class). */
 void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
+/* The String predicate, affix, trim, size, index and split builtins (enum mrbbc_string): include?, start_with? and
+ * end_with? (any count of String arguments), delete_prefix and delete_suffix (one String), chomp (an optional String
+ * separator), strip, lstrip and rstrip, bytesize, ord, valid_encoding?, bytes, index and rindex (a String and an
+ * optional Integer offset), byteslice (one or two Integers, a Range is not lowered), partition (one String), getbyte
+ * (one Integer) and casecmp (one String, nil for any other). The receiver must be a String (NoMethodError otherwise);
+ * a non-String argument is a TypeError, a non-Integer index one ("X cannot be converted to ...", as mruby's ensure
+ * gives), a Float index truncates (RangeError out of range for NaN, infinite and huge ones, as mrb_float_to_integer and
+ * flo_to_i give). Strings are byte strings (no UTF-8 handling, as size counts bytes): ord is the first byte (ArgumentError
+ * "empty string" for one), index and rindex are byte-based, valid_encoding? validates the bytes as UTF-8 (every ASCII
+ * string is valid, as the encoding gem's str_valid_enc_p gives for these). The bang mutators (chomp!, strip!, delete_!)
+ * are not lowered. No program code runs in these. */
+enum mrbbc_string {
+  MRBBC_S_INCLUDE, MRBBC_S_START_WITH, MRBBC_S_END_WITH, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_CHOMP,
+  MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_BYTESIZE, MRBBC_S_ORD, MRBBC_S_VALID_ENC, MRBBC_S_BYTES,
+  MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_BYTESLICE, MRBBC_S_PARTITION, MRBBC_S_GETBYTE, MRBBC_S_CASECMP
+};
+void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
 /* String#sub and #gsub (global 1) of recv with a pattern (a Regexp, or a String matched literally) and a String repl, #scan
  * and #split (no limit) of recv with a pattern. A block or a Hash replacement is not lowered. */
 void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int global);
