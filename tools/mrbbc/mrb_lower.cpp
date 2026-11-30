@@ -1380,6 +1380,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
+  if ((name == "Integer" || name == "Array" || name == "Float") && (n == 1 || n == 2)) return true;
   return name == "new" && n < 15;
 }
 
@@ -1458,6 +1459,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           name == "flat_map" || name == "filter_map" || name == "each_byte");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
+  // Kernel conversions Integer/Array/Float (1-2 args) lower to mrbbc_convert (no block, keywords or splat)
+  const bool convert = !has_blk && k == 0 && n != 15 && (n == 1 || n == 2) &&
+                       (name == "Integer" || name == "Array" || name == "Float");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1467,7 +1471,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !convert && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1607,6 +1611,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
            " (const int " + num(8) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (convert) {
+    // Kernel#Integer/Array/Float of R[a+1] (and R[a+2] as the base for Integer): program classes are not coerced, so no
+    // program code runs and no method table is consulted (mrbbc_convert)
+    c.line("(eval (call void &\"mrbbc_convert\" " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(n == 2 ? a + 2 : a + 1) +
+           " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
+    emit_unwind_check(c);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1665,7 +1675,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
-                        "[]"}) {
+                        "[]", "Integer", "Array", "Float"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -2490,6 +2500,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(meta_which) + ")))");
+          break;
+        }
+        // Kernel conversions of a self call the program does not define (Integer/Array/Float take the value and,
+        // for Integer, the base): the value is explicit, so self is never read and the runtime coerces directly
+        if (sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB &&
+            (name == "Integer" || name == "Array" || name == "Float")) {
+          if (n == 2 && name != "Integer") refuse_method(name, "with the wrong number of arguments is not lowered yet");
+          const CallArgs ca = emit_call_args(c, "convargv" + std::to_string(in.pc), c.reg(x[0] + 1), x[0] + 1, n - 1, k);
+          c.line("(eval (call void &\"mrbbc_convert\" " + c.reg(x[0]) + " " + ca.argv + " (const long " + num(n) + ") @\"" +
+                 symbol_data(sh, name) + "\"))");
+          emit_unwind_check(c);
           break;
         }
         // tap, then, yield_self and loop of a self call the program does not define run on any self, including the
