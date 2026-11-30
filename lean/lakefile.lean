@@ -8,5 +8,11 @@ package nfcxx_lean where
 lean_lib NfcxxIR where
   roots := #[`NfcxxIR]
 
+lean_lib LeanPathB where
+  roots := #[`LeanPathB.Export]
+
 lean_exe nfcxx_ir where
   root := `Main
+
+lean_exe lean_pathb where
+  root := `LeanPathB.Main
