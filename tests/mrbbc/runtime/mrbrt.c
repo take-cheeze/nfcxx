@@ -4193,7 +4193,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : method == MRBBC_I_REJECT ? "reject" : "map!";
+  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" : "filter";
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4212,7 +4212,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   roots[1] = *blk;
   original_len = ary_of(&roots[0])->len;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
-  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT) roots[2] = new_ary_value(ary_of(&roots[0])->len);
+  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT || method == MRBBC_I_FILTER)
+    roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < (method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     roots[3] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
@@ -4224,6 +4225,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       mrbbc_setidx(&roots[0], &roots[5], &roots[4]);
     }
     if (method == MRBBC_I_REJECT && (tag_of(&roots[4]) == MRBBC_NIL || tag_of(&roots[4]) == MRBBC_FALSE))
+      mrbbc_ary_push(&roots[2], &roots[3]);
+    if (method == MRBBC_I_FILTER && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE)
       mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
       roots[2] = roots[3];

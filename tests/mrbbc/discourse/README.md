@@ -51,3 +51,23 @@ follows the pinned mruby's initial-length loop: appended elements are not visite
 returned unchanged. The mutation fixture's `.want` was recorded with the pinned mruby interpreter; these cases
 are deliberately not compared with MRI's different mutation semantics. `String.new` remains explicitly refused
 at runtime, as does subclassing core String; exposing the constant must not create incorrectly tagged objects.
+
+## Authentication-Results header parsing
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb` covers the unchanged `initialize`, `results` and private
+`parse_header` methods from the pinned `email/authentication_results.rb`. The Ruby reference loads the complete
+original file. Cases include RFC 8601-style examples, comments, versions, quoted server IDs/reasons/properties,
+several methods/properties, empty/multiple headers and exact trusted-server filtering. The entry mutates its input
+after first use and repeats `results` to verify caching. A length-prefixed serializer compares every parsed field
+and distinguishes nil from an empty string without relying on interpreter-specific Hash inspection formatting.
+
+The native fixture receives headers as an Array; a narrow Kernel `Array` identity adapter does not test general
+coercions. SiteSetting is an explicit configured service-ID fixture. Native service IDs use an ASCII blank/equality
+facade rather than reopening String with ActiveSupport methods. Regex constants are expanded by CRuby from the
+actual upstream definitions, retaining source and option bits, then supplied as native Regexp bindings. Thus
+native Regexp interpolation/constant construction is not covered. Immutable aliases bridge lexical constant
+lookup, as in the URL fixtures. Parsing bodies, result filtering and cache logic remain unchanged.
+
+This exercises parsing and service-ID selection, not `calc_verdict`, DMARC decisions, message acceptance, live
+mail ingestion or Discourse boot. The supporting block-form `Array#filter` tests include truthiness, original
+elements, empty/frozen arrays, receiver growth, symbol blocks, break/return, overrides and invalid forms.

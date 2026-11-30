@@ -1,0 +1,183 @@
+#!/usr/bin/env ruby
+# Actual pinned AuthenticationResults parsing and header filtering, with explicit input/configuration adapters.
+require 'digest'
+require 'json'
+require 'open3'
+require 'prism'
+require 'rbconfig'
+require 'tmpdir'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+
+root = File.expand_path('../..', __dir__)
+snapshot = File.join(root, 'tests/mrbbc/discourse/upstream/authentication_results.rb')
+manifest = JSON.parse(File.read(File.join(File.dirname(snapshot), 'manifest.json')))
+raise 'Discourse pin changed' unless manifest.fetch('pin') == File.read(File.join(root, 'worlds/discourse/PIN')).strip
+raise 'authentication snapshot changed' unless Digest::SHA256.file(snapshot).hexdigest == manifest.fetch('files').fetch(File.basename(snapshot))
+if ENV['DISCOURSE_CHECKOUT']
+  original = File.join(ENV.fetch('DISCOURSE_CHECKOUT'), 'lib/email/authentication_results.rb')
+  raise 'upstream authentication source differs' unless File.binread(original) == File.binread(snapshot)
+end
+source = File.read(snapshot)
+parsed = Prism.parse(source)
+raise 'authentication source did not parse' unless parsed.success?
+definitions = {}
+queue = [parsed.value]
+until queue.empty?
+  node = queue.shift
+  definitions[node.name] = node.location.slice if node.is_a?(Prism::DefNode)
+  queue.concat(node.compact_child_nodes)
+end
+# Expand interpolated regex bindings with the reference interpreter; native Regexp interpolation is not claimed.
+isolated = Module.new
+isolated.module_eval(source, snapshot)
+klass = isolated.const_get(:Email).const_get(:AuthenticationResults)
+names = %i[CFWS VALUE VERSION KEYWORD NO_RESULT PAYLOAD METHODSPEC REASONSPEC RESINFO PROPSPEC]
+native = "module Email\nclass AuthenticationResults\n"
+names.each do |name|
+  regexp = klass.const_get(name)
+  native << "#{name} = Regexp.new(#{regexp.source.dump}, #{regexp.options & 7})\n"
+end
+%i[initialize results parse_header].each { |name| native << definitions.fetch(name) << "\n" }
+native << "end\nend\n"
+names.each { |name| native << "#{name} = Email::AuthenticationResults::#{name}\n" }
+reference_support = <<~'RUBY'
+  class String
+    def blank?
+      empty? || /\A[[:space:]]*\z/.match?(self)
+    end
+  end
+  class SiteSetting
+    def self.email_in_authserv_id
+      $fixture_authserv_id
+    end
+  end
+RUBY
+native_support = <<~'RUBY'
+  # Entry headers are already Arrays; general Kernel#Array coercion is not exercised.
+  def Array(headers)
+    headers
+  end
+  class FixtureAuthservId
+    def initialize(value)
+      @value = value
+    end
+    def blank?
+      @value.strip.empty?
+    end
+    def ==(value)
+      @value == value
+    end
+  end
+  class SiteSetting
+    def self.email_in_authserv_id
+      FixtureAuthservId.new($fixture_authserv_id)
+    end
+  end
+RUBY
+entry = <<~'RUBY'
+  def auth_field(value)
+    $stdout.write(value.nil? ? "n;" : "s#{value.bytesize}:#{value};")
+  end
+  def emit_auth_results(rows)
+    auth_field(rows.size.to_s)
+    rows.each do |row|
+      auth_field(row[:authserv_id])
+      auth_field(row[:resinfo].size.to_s)
+      row[:resinfo].each do |info|
+        auth_field(info[:method])
+        auth_field(info[:result])
+        auth_field(info[:reason])
+        auth_field(info[:props].size.to_s)
+        info[:props].each do |prop|
+          auth_field(prop[:ptype])
+          auth_field(prop[:property])
+          auth_field(prop[:pvalue])
+        end
+      end
+    end
+  end
+  $fixture_authserv_id = ARGV[0]
+  headers = []
+  i = 1
+  while i < ARGV.size
+    headers << ARGV[i]
+    i += 1
+  end
+  parser = Email::AuthenticationResults.new(headers)
+  emit_auth_results(parser.results)
+  headers << "later.example; spf=fail smtp.mailfrom=later.example"
+  $stdout.write("|again|")
+  emit_auth_results(parser.results)
+  0
+RUBY
+headers = [
+  ' example.org 1; none',
+  "example.com;\n spf=pass smtp.mailfrom=example.net\n",
+  'example.com; auth=pass (cram-md5) smtp.auth=sender@example.net; spf=pass smtp.mailfrom=example.net',
+  'example.com; iprev=pass policy.iprev=192.0.2.200',
+  'example.com; dkim=pass (good signature) header.d=example.com',
+  'example.com; dkim=pass reason="good signature" header.i=@mail-router.example.net; dkim=fail reason="bad signature" header.i=@newyork.example.com',
+  'foo.example.net (foobar) 1 (baz); dkim (Because I like it) / 1 (One yay) = (wait for it) fail policy (A dot can go here) . (like that) expired (this surprised me) = (as I was not expecting it) 1362471462',
+  '"mx.google.com"; dkim=pass header.i=@email.example.com header.s=20111006 header.b="URn9MW+F" (comment); spf=pass smtp.mailfrom=foo@example.com; dmarc=pass header.from=email.example.com',
+  'example.com; dmarc=fail reason=policy header.from="example.net"',
+  'example.com; dkim=pass header.i="user@example.com" header.s="s1"',
+  'example.com; none',
+  'example.com; spf=fail smtp.mailfrom=bad.example; spf=pass smtp.mailfrom=good.example',
+  'example.com; dkim=pass reason="a;b" header.d="example.com"',
+  'example.com; dkim=pass header."d"="example.com"',
+  'example.com; dkim=pass reason="" header.d=example.com',
+  'example.com; dkim=pass header.""=""'
+]
+cases = headers.flat_map { |header| [['', header], ['example.com', header], ['untrusted.example', header]] }
+cases.concat([[''], ['example.com'], ['', headers[0], headers[1], headers[7]], ['example.com', headers[0], headers[1], headers[7]], [" \t", headers[1]]])
+cases << ['EXAMPLE.COM', headers[1]]
+checks = 0
+iterator_checks = 0
+Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
+  reference = File.join(dir, 'reference.rb')
+  File.write(reference, reference_support + "require #{snapshot.dump}\n" + entry)
+  program = File.join(dir, 'native.rb')
+  File.write(program, native_support + native + entry)
+  expected = cases.map do |args|
+    out, err, status = Open3.capture3(RbConfig.ruby, reference, *args)
+    raise "authentication reference failed: #{err}" unless status.success? && err.empty?
+    out.b
+  end
+  %w[8 4 16].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [program], output: File.join(dir, "auth-#{value}"), return_status: true, value: value)
+    [nil, '1'].each do |threshold|
+      cases.each_with_index do |args, index|
+        out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, *args)
+        raise "authentication #{index} layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == expected[index]
+        checks += 1
+      end
+    end
+  end
+  source = File.join(root, 'tests/mrbbc/lower/array_filter.rb')
+  lines = File.readlines(source)
+  printable = File.join(dir, 'filter.rb')
+  File.write(printable, lines[0...-1].join + "$stdout.write((#{lines.last.strip}).inspect)\n0\n")
+  expected, err, status = Open3.capture3(RbConfig.ruby, printable)
+  raise "filter reference failed: #{err}" unless status.success? && err.empty?
+  %w[8 4 16].each do |value|
+    exe = ScriptWorldMrbbcBuild.build(sources: [printable], output: File.join(dir, "filter-#{value}"), return_status: true, value: value)
+    [nil, '1'].each do |threshold|
+      out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe)
+      raise "filter layout=#{value} GC=#{threshold.inspect}: #{out} #{err}" unless status.success? && err.empty? && out.b == expected.b
+      iterator_checks += 1
+    end
+    %w[array_filter_no_block array_filter_arity].each do |name|
+      env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
+      out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+                                      '--backend=mrbbc', "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))
+      raise "#{name} must refuse: #{out} #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
+      iterator_checks += 1
+    end
+    exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, 'tests/mrbbc/lower/rterr/array_filter_block.rb')], output: File.join(dir, "filter-error-#{value}"), value: value)
+    out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+    raise "invalid filter block did not fail: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?('(TypeError)')
+    iterator_checks += 1
+  end
+end
+puts "Discourse AuthenticationResults: #{cases.size} cases, #{checks} differential checks passed"
+puts "Array#filter: #{iterator_checks} differential/error/refusal checks passed"

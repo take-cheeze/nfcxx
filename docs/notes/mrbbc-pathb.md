@@ -147,6 +147,12 @@ NotImplementedError. `map!` uses the pinned mruby's cached initial length (inclu
 so mutation cases use a pinned-interpreter oracle rather than MRI. Non-ASCII address obfuscation remains outside
 the coverage because the runtime indexes String bytes; UTF-8 alias cleanup is covered.
 
+`tests/bc2cpp/mrbbc_discourse_auth.rb` covers the pinned AuthenticationResults header parser, service-ID filtering
+and results memoization. It compares every field through a length-prefixed serializer, including nil/empty
+distinctions, and adds block-form `Array#filter` support. It uses explicit Array/configuration facades and
+reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
+established. Verdict calculation, mail handling and Discourse boot remain outside this fixture's scope.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see
