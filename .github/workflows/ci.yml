@@ -982,6 +982,7 @@ jobs:
           scripts/setup-qbe.sh
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_with_object.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb

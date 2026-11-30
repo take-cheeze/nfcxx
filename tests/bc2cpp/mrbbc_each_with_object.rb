@@ -22,7 +22,6 @@ Dir.mktmpdir('mrbbc-each-object') do |dir|
       'nil_block' => ['[].each_with_object([], &nil)', 'NotImplementedError'],
       'symbol' => ['[1].each_with_object(1, &:to_s)', 'NotImplementedError'],
       'receiver' => ['1.each_with_object([]) { 0 }', 'NoMethodError'],
-      'hash' => ['{}.each_with_object([]) { 0 }', 'NotImplementedError'],
       'frozen' => ['[1].each_with_object([].freeze) { |item, memo| memo << item }', 'FrozenError'] }.each do |name, (body, error)|
       source = File.join(dir, "#{name}.rb")
       File.write(source, body + "\n")

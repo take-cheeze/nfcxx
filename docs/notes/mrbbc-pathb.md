@@ -418,7 +418,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
-| `each_with_object` (one argument, explicit block) | array iteration yielding the element with the object; gives the object (Symbol blocks and blockless enumeration remain unsupported) |
+| `each_with_object` (one argument, explicit block) | Array/Hash iteration yielding the element/pair with the object; gives the object (Symbol blocks and blockless enumeration remain unsupported) |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
 | `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
 | `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
@@ -441,8 +441,18 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 `tests/bc2cpp/mrbbc_each_with_object.rb` compares mutable/frozen receivers, Array/Hash/nil/false/Integer memos,
 object identity, receiver growth/shrinkage, ignored block results, overrides, break and nonlocal return across
 all layouts with normal/stress GC. It also checks invalid blocks, explicit nil/Symbol blocks, frozen-memo mutation,
-receiver errors and refused argument counts/blockless enumeration. Hash receivers and Symbol blocks remain
-explicitly unsupported. Iterator IDs keep the existing String `each_byte` code unchanged.
+receiver errors and refused argument counts/blockless enumeration. Symbol blocks remain unsupported for
+`each_with_object`. Iterator IDs keep the existing String `each_byte` code unchanged.
+
+`Hash#each` yields one `[key, value]` pair (destructured for two block parameters), and returns its receiver.
+`Hash#each_with_object` yields the pair and memo and returns the original memo. Both walk a shallow pair snapshot,
+as the pinned mruby does: additions, deletions and value replacement during a block do not change the current pass.
+This differs from CRuby's mutation behavior. `hash_iter_mutation.want` records the pinned interpreter's output;
+`tests/bc2cpp/mrbbc_hash_iteration.rb` uses it for mutations and CRuby for compatible ordinary cases in all layouts
+and GC modes. String keys are frozen snapshots of mutable keys, or retain an already-frozen key's identity.
+Frozen receivers, key immutability, nested traversal, break/nonlocal return, memo identity and invalid blocks are
+covered. Other Hash iterators and blockless enumeration remain unsupported.
+
 
 Append preserves aliases of strings and arrays. Hash insertion snapshots String keys, so appending to a key's original
 alias does not rename the stored entry. Iterators read the array's current length each turn, preserve destructuring,
@@ -923,7 +933,7 @@ NotImplementedError at run time (mruby compiles the String as a Regexp there, wh
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same.
 - **Collection forms.** Iterator results without an explicit block (Enumerators), custom block `to_proc` conversion,
-  Hash iteration, optional `find` defaults and `join` separators are not lowered. `Integer#<<` raises
+  Other Hash iterators, optional `find` defaults and `join` separators are not lowered. `Integer#<<` raises
   `NotImplementedError`; the lowered `<<` builtin covers Array and String receivers. String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
