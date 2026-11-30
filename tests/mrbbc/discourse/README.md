@@ -78,3 +78,26 @@ lookup, as in the URL fixtures. Parsing bodies, result filtering and cache logic
 This exercises parsing and service-ID selection, not `calc_verdict`, DMARC decisions, message acceptance, live
 mail ingestion or Discourse boot. The supporting block-form `Array#filter` tests include truthiness, original
 elements, empty/frozen arrays, receiver growth, symbol blocks, break/return, overrides and invalid forms.
+
+## Referrer assembly and UTF-8 truncation
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_referrer.rb` compares the unchanged pinned `normalize_referrer`,
+`filter_query` and `normalized_path` bodies against CRuby. Its 39 cases run in three value layouts and both GC modes
+(234 comparisons), covering absent parsed URIs/hosts, trailing slashes, tracking-query removal, retained encoding,
+and ASCII/UTF-8 boundaries at the 2,000-byte limit. Each possible cut inside a two-, three- or four-byte UTF-8
+character is exercised in both the path and query; the truncated incomplete suffix must be removed.
+
+The reference and native programs receive the same explicit parsed-URI and normalized-host fixtures. `parse_uri`
+and `normalize_host` are replaced at that boundary; Addressable parsing, punycode, host normalization and their
+rescue paths are outside this test. The host facade supplies blankness and string conversion; the query facade
+and membership-only Set adapter are the same narrow dependencies used by the existing URL helper suite. The
+immutable `MAX_LENGTH`/tracking aliases retain the existing lexical-constant limitation.
+
+`bundle exec ruby tests/bc2cpp/mrbbc_scrub.rb` tests native `String#scrub` independently against CRuby because the
+pinned mruby build has no scrub method. It treats native byte strings as UTF-8 and supports a default/nil U+FFFD
+replacement or a valid UTF-8 String replacement, including empty strings. Valid receivers bypass replacement
+validation; invalid receivers reject non-String/invalid replacements. The corpus includes all non-NUL single
+bytes, deterministic malformed byte sequences, overlong forms, surrogates, out-of-range codepoints and truncated
+prefixes. Literal cases cover NUL, input preservation, fresh unfrozen copies, dynamic dispatch and user overrides.
+Block, bang and extra-argument forms are refused; program-defined `to_str` coercion raises NotImplementedError.
+Encoding tags, transcoding and non-UTF-8 encodings remain unsupported.

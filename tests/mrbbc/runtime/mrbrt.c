@@ -2864,6 +2864,69 @@ static long utf8_step(const char *p, const char *e) {
   return n;
 }
 
+/* Strict UTF-8: positive length for a character, negative length for a maximal invalid prefix. Restrict the second
+ * byte to reject overlong forms, surrogates and codepoints above U+10FFFF; a truncated valid prefix is one error. */
+static long utf8_span(const char *p, long len) {
+  unsigned char lead = (unsigned char)p[0];
+  long need, i;
+  if (lead < 0x80) return 1;
+  if (lead >= 0xc2 && lead <= 0xdf) need = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) need = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) need = 4;
+  else return -1;
+  for (i = 1; i < need; i++) {
+    unsigned char c;
+    if (i >= len) return -i;
+    c = (unsigned char)p[i];
+    if (c < 0x80 || c > 0xbf) return -i;
+    if (i == 1 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c > 0x9f) ||
+                   (lead == 0xf0 && c < 0x90) || (lead == 0xf4 && c > 0x8f))) return -1;
+  }
+  return need;
+}
+
+/* String values have bytes rather than encoding tags: this operation explicitly interprets them as UTF-8.
+ * Replacement validation is lazy, as CRuby's scrub is: an already-valid receiver never uses the replacement. */
+void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
+  Buf out = BUF_INIT;
+  const MStr *s;
+  const char *repl = "\xef\xbf\xbd";
+  long repl_len = 3, i = 0;
+  int checked = 0;
+  if (tag_of(recv) != MRBBC_STR) no_method("scrub", recv);
+  s = str_of(recv);
+  while (i < s->len) {
+    long span = utf8_span(s->p + i, s->len - i);
+    if (span > 0) {
+      buf_put(&out, s->p + i, (size_t)span);
+      i += span;
+    } else {
+      if (!checked && n == 1 && tag_of(replacement) != MRBBC_NIL) {
+        long j;
+        if (tag_of(replacement) != MRBBC_STR) {
+          char msg[160];
+          if (user_method(replacement, "to_str", 0) >= 0)
+            mrbbc_raise("NotImplementedError", "scrub to_str coercion is not lowered yet");
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(replacement));
+          mrbbc_raise("TypeError", msg);
+        }
+        repl = str_of(replacement)->p;
+        repl_len = str_of(replacement)->len;
+        for (j = 0; j < repl_len;) {
+          long part = utf8_span(repl + j, repl_len - j);
+          if (part < 0) mrbbc_raise("ArgumentError", "scrub replacement must be valid UTF-8");
+          j += part;
+        }
+      }
+      checked = 1;
+      buf_put(&out, repl, (size_t)repl_len);
+      i -= span;
+    }
+  }
+  *dst = new_str_value(out.p ? out.p : "", (long)out.n);
+  buf_release(&out);
+}
+
 /* The pattern a String stands for, escaped for Onigmo (the metacharacters are backslashed); the caller frees it. */
 static char *escape_literal(const MStr *s, long *n) {
   char *out = alloc((size_t)s->len * 2 + 1);

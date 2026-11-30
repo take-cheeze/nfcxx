@@ -1370,7 +1370,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   int acode = 0;
   unsigned alo = 0, ahi = 0;
   if (acc_method(name, acode, alo, ahi) && n >= alo && n <= ahi) return true;
-  if (name == "round" && n <= 1) return true;
+  if ((name == "round" || name == "scrub") && n <= 1) return true;
   if (name == "join" && n <= 1) return true;
   if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
@@ -1422,6 +1422,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_mut = !has_blk && n == 0 && k == 0 && str_mut_method(name, which);
   // byteslice, index and rindex take one or two arguments (mrbbc_str_idx, by its code)
   const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
+  // scrub interprets UTF-8 bytes, with the default replacement or one explicit String/nil replacement
+  const bool str_scrub = !has_blk && k == 0 && n <= 1 && name == "scrub";
   // setbyte takes the index and the value (mrbbc_str_setbyte)
   const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
   // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
@@ -1460,7 +1462,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_setbyte && !mod_query && !tap &&
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
@@ -1536,6 +1538,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // byteslice, index and rindex of R[a] (one or two arguments; the second is R[a] itself when absent, as round's is)
     c.line("(eval (call void &\"mrbbc_str_idx\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
+  } else if (str_scrub) {
+    c.line("(eval (call void &\"mrbbc_str_scrub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ")))");
   } else if (str_setbyte) {
     // setbyte writes R[a+2] into R[a] at R[a+1] and gives the written byte
     c.line("(eval (call void &\"mrbbc_str_setbyte\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
@@ -1646,7 +1651,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
-                        "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
+                        "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
                         "[]"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
