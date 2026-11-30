@@ -266,7 +266,7 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_string {
   MRBBC_S_INCLUDE, MRBBC_S_START_WITH, MRBBC_S_END_WITH, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_CHOMP,
   MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_BYTESIZE, MRBBC_S_ORD, MRBBC_S_VALID_ENC, MRBBC_S_BYTES,
-  MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_BYTESLICE, MRBBC_S_PARTITION, MRBBC_S_GETBYTE, MRBBC_S_CASECMP
+  MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_BYTESLICE, MRBBC_S_PARTITION, MRBBC_S_GETBYTE, MRBBC_S_CASECMP, MRBBC_S_RPARTITION
 };
 void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
 /* String#sub and #gsub (global 1) of recv with a pattern (a Regexp, or a String matched literally) and a String repl, #scan
@@ -277,7 +277,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */

@@ -1,0 +1,2 @@
+class CustomString < String
+end

@@ -901,6 +901,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("TypeError", msg);
     }
     sup = cls_of(super);
+    if (sup == builtin_cls(BC_STRING))
+      mrbbc_raise("NotImplementedError", "subclassing core String is not lowered yet");
   }
   if (tag_of(cbase) == MRBBC_CLS) {
     outer = cls_of(cbase);
@@ -954,8 +956,9 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
-/* The core classes the program names but does not define (Regexp, MatchData): the builtin ones, NULL for any other name. */
+/* Exposed core classes: the String type guard and the Regexp/MatchData runtime, NULL for any other name. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
   if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
   return NULL;
@@ -1030,6 +1033,8 @@ void mrbbc_regexp_compile_check(const MV *cls) {
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_STRING))
+    mrbbc_raise("NotImplementedError", "constructing core Strings is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_REGEXP)) {
     /* a Regexp is compiled by its initialize, regex_init (mrbbc_find_init) */
     set_obj(dst, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
@@ -2767,7 +2772,7 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   } else if (which == MRBBC_RX_EQQ) {
     /* Object#=== for the other receivers: a class tests its instances, and any other value is ==. */
     if (tag_of(recv) == MRBBC_CLS) {
-      mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
+      mrbbc_reflect(dst, arg, recv, MRBBC_R_IS_A);
       return;
     }
     mrbbc_binop(MRBBC_OP_EQ, dst, recv, arg);
@@ -3176,7 +3181,7 @@ void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     static const char *const names[] = {
       "include?", "start_with?", "end_with?", "delete_prefix", "delete_suffix", "chomp", "strip", "lstrip",
       "rstrip", "bytesize", "ord", "valid_encoding?", "bytes", "index", "rindex", "byteslice", "partition",
-      "getbyte", "casecmp"};
+      "getbyte", "casecmp", "rpartition"};
     no_method(names[which], recv);
   }
   switch (which) {
@@ -3365,21 +3370,17 @@ void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       *dst = new_str_value(s->p + beg, len);
       return;
     }
-    case MRBBC_S_PARTITION: {
+    case MRBBC_S_PARTITION:
+    case MRBBC_S_RPARTITION: {
       const MStr *s = str_of(recv), *sep = str_arg(&args[0]);
-      long at;
+      int reverse = which == MRBBC_S_RPARTITION;
+      long at = reverse ? str_rfind(s->p, s->len, sep->p, sep->len, s->len)
+                        : str_find(s->p, s->len, sep->p, sep->len, 0);
       mark = gc_protect(&result);
       result = new_ary_value(3);
       gc_protect(&result);
       gc_protect(&out);
-      if (sep->len == 0) {
-        out = new_str_value("", 0);
-        mrbbc_ary_push(&result, &out);
-        out = new_str_value("", 0);
-        mrbbc_ary_push(&result, &out);
-        out = new_str_value(s->p, s->len);
-        mrbbc_ary_push(&result, &out);
-      } else if ((at = str_find(s->p, s->len, sep->p, sep->len, 0)) >= 0) {
+      if (at >= 0) {
         out = new_str_value(s->p, at);
         mrbbc_ary_push(&result, &out);
         out = new_str_value(sep->p, sep->len);
@@ -3387,11 +3388,11 @@ void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
         out = new_str_value(s->p + at + sep->len, s->len - at - sep->len);
         mrbbc_ary_push(&result, &out);
       } else {
-        out = new_str_value(s->p, s->len);
+        out = new_str_value(reverse ? "" : s->p, reverse ? 0 : s->len);
         mrbbc_ary_push(&result, &out);
         out = new_str_value("", 0);
         mrbbc_ary_push(&result, &out);
-        out = new_str_value("", 0);
+        out = new_str_value(reverse ? s->p : "", reverse ? s->len : 0);
         mrbbc_ary_push(&result, &out);
       }
       gc_unprotect(mark);
@@ -4191,8 +4192,8 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
-  long i;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : "reject";
+  long i, original_len;
+  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : method == MRBBC_I_REJECT ? "reject" : "map!";
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4209,14 +4210,19 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   mrbbc_gc_enter(&frame, roots, 7);
   roots[0] = *recv;
   roots[1] = *blk;
+  original_len = ary_of(&roots[0])->len;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
   if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT) roots[2] = new_ary_value(ary_of(&roots[0])->len);
-  for (i = 0; i < ary_of(&roots[0])->len; i++) {
-    roots[3] = ary_of(&roots[0])->items[i];
+  for (i = 0; i < (method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
+    roots[3] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
     if (method == MRBBC_I_MAP) mrbbc_ary_push(&roots[2], &roots[4]);
+    if (method == MRBBC_I_MAP_BANG) {
+      roots[5] = int_value(i);
+      mrbbc_setidx(&roots[0], &roots[5], &roots[4]);
+    }
     if (method == MRBBC_I_REJECT && (tag_of(&roots[4]) == MRBBC_NIL || tag_of(&roots[4]) == MRBBC_FALSE))
       mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
@@ -4224,7 +4230,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       break;
     }
   }
-  *dst = method == MRBBC_I_EACH ? roots[0] : roots[2];
+  *dst = method == MRBBC_I_EACH || method == MRBBC_I_MAP_BANG ? roots[0] : roots[2];
   mrbbc_gc_leave(&frame);
 }
 
@@ -5063,7 +5069,7 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v) {
 /* whether a constant of this name is defined (a program class or a host constant), without raising */
 int mrbbc_const_defined(const char *name) {
   MV probe;
-  if (find_class(name) != NULL) return 1;
+  if (find_class(name) != NULL || core_class(name) != NULL) return 1;
   return host_constant(&probe, name);
 }
 

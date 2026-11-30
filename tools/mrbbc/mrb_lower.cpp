@@ -64,7 +64,7 @@ constexpr int kRxMatchOp = 0, kRxEqq = 1, kRxMatchP = 2, kRxMatch = 3;
 // The String predicate, affix, trim, size, index and split builtins (enum mrbbc_string).
 constexpr int kSInclude = 0, kSStartWith = 1, kSEndWith = 2, kSDelPrefix = 3, kSDelSuffix = 4, kSChomp = 5,
               kSStrip = 6, kSLstrip = 7, kSRstrip = 8, kSBytesize = 9, kSOrd = 10, kSValidEnc = 11, kSBytes = 12,
-              kSIndex = 13, kSRindex = 14, kSByteslice = 15, kSPartition = 16, kSGetbyte = 17, kSCasecmp = 18;
+              kSIndex = 13, kSRindex = 14, kSByteslice = 15, kSPartition = 16, kSGetbyte = 17, kSCasecmp = 18, kSRpartition = 19;
 
 // What a function lowers: the main program, a method body (its argv and blk parameters) or a block body (its argv, argc
 // and the frame it was made in).
@@ -658,6 +658,9 @@ bool string_method(const std::string &name, int &code, unsigned &lo, unsigned &h
     lo = 1, hi = 2;
   } else if (name == "partition") {
     code = kSPartition;
+    lo = hi = 1;
+  } else if (name == "rpartition") {
+    code = kSRpartition;
     lo = hi = 1;
   } else if (name == "getbyte") {
     code = kSGetbyte;
@@ -1334,7 +1337,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // join with a separator (mrbbc_join; a block is ignored, as mruby's does): the separator in R[a+1]
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
-  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject");
+  const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1430,7 +1433,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
   } else if (iterate) {
-    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : 3;
+    const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : 4;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1490,7 +1493,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "to_i", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "include?", "start_with?", "end_with?", "delete_prefix",
                         "delete_suffix", "chomp", "strip", "lstrip", "rstrip", "bytesize", "ord", "valid_encoding?",
-                        "bytes", "index", "rindex", "byteslice", "partition", "getbyte", "casecmp", "fetch", "delete",
+                        "bytes", "index", "rindex", "byteslice", "partition", "rpartition", "getbyte", "casecmp", "fetch", "delete",
                         "[]"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
