@@ -8,7 +8,12 @@
 //     (const C VAL) ...          small-Nat/bool/unit constants bound to slot C
 //     (add DST A B)              DST = A + B, small-Nat inline, GMP fallback via leanrt_nat_add
 //     (sub|mul|div|mod DST A B)  same shape as add (Nat div/mod panic on zero, sub saturates)
+//     (eq|lt DST A B)            DST = (A==B)/(A<B) as 0/1 small-Nat, inline + leanrt_nat_cmp fallback
 //     (call DST F A...)          DST = leanf_F(params A...); F is a module function index
+//     (if C (then T...) [(else E...)])   if slot C != 0 run T ops else E ops
+//     (switch V (case K OPS...)... [(default OPS...)])  C fallthrough arms
+//     (loop (body B...) (step S...))     with (break)/(continue)
+//     (goto L) (label L)         join points (jp target first, then fall-through)
 //     (return C)                 copy slot C to %0 (the ret out-param), return
 //     )
 // Operands A/B/C are local slot indices. Anything else is refused with a named reason.
@@ -28,12 +33,17 @@ namespace lean {
 
 // One LCNF-level operation inside a Fun body.
 struct Op {
-  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return } kind = Kind::Const;
-  long dst = 0;              // Const/Add/Sub/Mul/Div/Mod/Call: destination slot
-  long a = 0, b = 0;         // Add/Sub/Mul/Div/Mod: operand slots; Call: callee index in a
+  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return, Eq, Lt, If, Switch, Loop, Goto, Label, Break, Continue, Unreachable } kind = Kind::Const;
+  long dst = 0;              // Const/Add/Sub/Mul/Div/Mod/Call/Eq/Lt: destination slot
+  long a = 0, b = 0;         // Add/Sub/Mul/Div/Mod/Eq/Lt: operand slots; Call: callee index in a
   std::vector<long> args;    // Call: argument slots
   long value = 0;            // Const: the small integer value
   int value_kind = 1;        // Const: LO tag (1 small-Nat, 2 bool, 3 unit)
+  // If: cond slot in a; then/else op lists. Switch: scrutinee in a; cases.
+  // Loop: body/step op lists. Goto/Label: label id in a.
+  std::vector<Op> then_ops, else_ops;
+  std::vector<std::pair<long, std::vector<Op>>> cases;  // (const value, ops)
+  std::vector<Op> default_ops, body_ops, step_ops;
 };
 
 // A decoded LCNF compilation unit: one entry per monomorphized FunDecl (mirrors cpy::Code).
