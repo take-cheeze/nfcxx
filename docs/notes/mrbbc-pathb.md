@@ -211,6 +211,25 @@ unsupported (the program's own globals are lowered). This is a host I/O foundati
 `bundle exec ruby tests/bc2cpp/mrbbc_uv.rb` compares the actual state-library scenario and stream operations against Ruby
 in byte mode, for all three layouts with GC stress; it also checks I/O errors and refusal without the optional adapter.
 
+### Native driver tokenizer method world
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_driver_tokens` runs the unchanged
+`split_response_text` from `scripts/response-file.rb` and `split_wp_fields` from `scripts/driver-options.rb` as
+native methods. Prism extracts the exact definitions and response-tokenizer constants from this checkout; the
+same generated source is the CRuby oracle. The complete response fixture-file contents plus quoting, comma,
+whitespace, UTF-8, NUL and all-byte inputs give 33 cases and 198 comparisons across layouts 8/4/16 with
+normal/stress GC. The native world is mandatory in `worlds-mrbbc.list`; failures cannot become skips.
+
+This adds `String#b` as a fresh unfrozen byte copy and block-form `String#each_byte`, including live receiver
+mutation, symbol blocks, original-receiver return, break and nonlocal return. The byte primitive suite also checks
+copy identity/freeze state, invalid blocks/receivers, and refused arities/blockless enumeration. Native strings
+still have no encoding tags: `b` supplies byte-copy semantics for these tokenizers, not general encoding support.
+This is method-level migration; recursive response-file expansion, file I/O/rescue behavior, Struct-based option
+state and the complete driver CLIs remain outside this world. The existing C++ response/option worlds remain.
+
+The allocation-under-iteration regression also covers `dup`/`clone` dispatch: after installing their copy in the
+destination, that path returns immediately instead of overwriting it with an uninitialized temporary value.
+
 ### Compiled driver state-record CLI
 
 The state-record writer now has a standalone executable build. The Ruby loader (`scripts/nfcxx-state-records.rb`)
