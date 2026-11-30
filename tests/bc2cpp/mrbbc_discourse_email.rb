@@ -26,27 +26,34 @@ until queue.empty?
   definitions[node.name] = node.location.slice if node.is_a?(Prism::DefNode)
   queue.concat(node.compact_child_nodes)
 end
-methods = %i[is_valid? obfuscate obfuscate_part cleanup_alias]
+methods = %i[is_valid? downcase obfuscate obfuscate_part cleanup_alias]
 native = "# frozen_string_literal: true\nmodule Email\n" + methods.map { |name| definitions.fetch(name) }.join("\n") + "\nend\n"
 support = <<~'RUBY'
   class EmailAddressValidator
     def self.valid_value?(email)
+      $fixture_email_seen = true
       $fixture_email_valid
     end
   end
 RUBY
 entry = <<~'RUBY'
   $fixture_email_valid = ARGV[3] != "invalid"
+  $fixture_email_seen = false
   input = if ARGV[1] == "nil"
     nil
   elsif ARGV[1] == "integer"
     7
   elsif ARGV[1] == "false"
     false
+  elsif ARGV[1] == "true"
+    true
   else
     ARGV[2]
   end
-  result = if ARGV[0] == "obfuscate"
+  input.freeze if ARGV[4] == "frozen"
+  result = if ARGV[0] == "downcase"
+    Email.downcase(input)
+  elsif ARGV[0] == "obfuscate"
     Email.obfuscate(input)
   elsif ARGV[0] == "cleanup"
     Email.cleanup_alias(input)
@@ -54,6 +61,11 @@ entry = <<~'RUBY'
     Email.obfuscate_part(input)
   end
   $stdout.write(result.nil? ? "<nil>" : result.to_s)
+  if ARGV[0] == "downcase"
+    # Observe the result type, original input and validation guard as well as the converted text.
+    $stdout.write("\0" + result.class.to_s + "\0" + (input.nil? ? "<nil>" : input.to_s))
+    $stdout.write($fixture_email_seen ? "\0validated" : "\0guarded")
+  end
   0
 RUBY
 cases = ['', 'a', 'ab', 'abc', 'abcd', 'abcde', 'abcdefghi'].map { |part| ['part', 'string', part] }
@@ -66,6 +78,17 @@ cases << ['cleanup', 'nil']
   cases << ['obfuscate', 'string', email, 'invalid']
 end
 cases.concat([['obfuscate', 'nil'], ['obfuscate', 'integer'], ['obfuscate', 'false'], ['obfuscate', 'string', 'not-an-email', 'invalid']])
+['', 'ALICE@EXAMPLE.COM', 'Alice+Tag@Sub.Example.COM', 'already@lower.example',
+ 'NOT-AN-ADDRESS', " A@B.EXAMPLE\t", '日本語@EXAMPLE.COM', '"Quoted.Name"@EXAMPLE.COM'].each do |email|
+  %w[valid invalid].each do |validity|
+    %w[mutable frozen].each do |state|
+      cases << ['downcase', 'string', email, validity, state]
+    end
+  end
+end
+%w[nil integer false true].each do |type|
+  %w[valid invalid].each { |validity| cases << ['downcase', type, '', validity] }
+end
 checks = 0
 primitive_checks = 0
 Dir.mktmpdir('mrbbc-discourse-email') do |dir|

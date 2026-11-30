@@ -34,16 +34,23 @@ cannot be mistaken for compiling the complete upstream files or booting Discours
 
 ## Email text helpers
 
-`bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb` tests the unchanged `Email.is_valid?`, `obfuscate`,
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb` tests the unchanged `Email.is_valid?`, `downcase`, `obfuscate`,
 `obfuscate_part` and `cleanup_alias` methods extracted from the pinned `email.rb` snapshot. The reference loads
 the original complete file; the unused `mail` require is satisfied by an empty fixture because no parsing methods
 are called. `EmailAddressValidator.valid_value?` is a controlled validity flag on both sides. This tests the real
 String type guard, obfuscation and alias-cleanup behavior, not email-address validity or MIME parsing.
 
-The 30 cases run in all layouts and GC modes (180 comparisons): masking lengths, multiple domain components,
+The 70 cases run in all layouts and GC modes (420 comparisons): masking lengths, multiple domain components,
 preserved top-level domains, rejected addresses, non-String inputs and alias punctuation/Unicode. Obfuscation
 inputs are ASCII; the runtime's byte-based String indexing is not equivalent to CRuby character indexing for
 internationalized addresses. Alias cleanup includes UTF-8 text because it does not index or count characters.
+
+The 40 `downcase` cases cover mixed/already-lowercase addresses, empty strings, punctuation/whitespace, frozen
+inputs, controlled validation rejection and nil/Integer/boolean inputs. They compare result type and text, verify
+that conversion leaves the original input unchanged, and record whether the validator was called so the non-String
+guard is observable. Japanese text with ASCII domain letters checks preservation of uncased UTF-8 bytes. Case
+conversion is ASCII-only in the native runtime; Unicode case mappings are outside this coverage. Address validity
+continues to be a fixture flag, including deliberately accepted malformed strings.
 
 The supporting primitive tests check rightmost String partition, in-place Array mapping and String/Class type
 checks, plus mutation, frozen receivers, invalid types/arities and unsupported construction/enumeration. `map!`
