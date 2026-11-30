@@ -1,0 +1,14 @@
+(lcnf test)
+(fun main (params p) (locals 2)
+  (const 0 7)
+  (call 1 1 0)
+  (return 1))
+(fun absdiff (params x) (locals 4) (unboxed)
+  (const 1 10)
+  (lt 2 0 1)
+  (if 2 (then
+    (sub 3 1 0)
+  ) (else
+    (sub 3 0 1)
+  ))
+  (return 3))

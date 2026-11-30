@@ -47,6 +47,10 @@ void leanrt_nat_mul(LO *dst, LO *a, LO *b);
 void leanrt_nat_div(LO *dst, LO *a, LO *b);
 void leanrt_nat_mod(LO *dst, LO *a, LO *b);
 
+/* Comparisons to a 0/1 small-Nat (inline fast path when both args are small). */
+void leanrt_nat_eq(LO *dst, LO *a, LO *b);
+void leanrt_nat_lt(LO *dst, LO *a, LO *b);
+
 /* Tier dispatch (mirrors lib/ast tier_dispatch): calls go through leanrt_note_call +
  * leanrt_tier_try; a hot function is specialized to C (small-Nat fast path, entry tag
  * guards), compiled to a cached .so and dlopen'ed. Guard miss -> 0 -> generic runs.

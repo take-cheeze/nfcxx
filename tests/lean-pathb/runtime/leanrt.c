@@ -190,6 +190,36 @@ void leanrt_nat_div(LO *dst, LO *a, LO *b) { nat_binop(dst, a, b, '/'); }
 
 void leanrt_nat_mod(LO *dst, LO *a, LO *b) { nat_binop(dst, a, b, '%'); }
 
+/* Set dst to the 0/1 small-Nat of (a OP b). Bignums compare by value (GMP);
+ * anything non-numeric panics, like Lean. */
+static void nat_cmp(LO *dst, const LO *a, const LO *b, char op) {
+  int64_t x, y;
+  int r;
+  if (small_nat(a, &x) && small_nat(b, &y)) {
+    r = op == '=' ? (x == y) : (x < y);
+  } else {
+#ifdef LEANRT_HAVE_GMP
+    mpz_t gx, gy;
+    mpz_inits(gx, gy, NULL);
+    if (a->tag == LEANRT_SMALL_NAT || a->tag == LEANRT_BIGNUM) to_mpz(gx, a);
+    else leanrt_panic("comparison on a non-Nat value");
+    if (b->tag == LEANRT_SMALL_NAT || b->tag == LEANRT_BIGNUM) to_mpz(gy, b);
+    else leanrt_panic("comparison on a non-Nat value");
+    int c = mpz_cmp(gx, gy);
+    r = op == '=' ? (c == 0) : (c < 0);
+    mpz_clears(gx, gy, NULL);
+#else
+    leanrt_panic("bignum comparison without GMP");
+    r = 0;
+#endif
+  }
+  set_small(dst, r ? 1 : 0);
+}
+
+void leanrt_nat_eq(LO *dst, LO *a, LO *b) { nat_cmp(dst, a, b, '='); }
+
+void leanrt_nat_lt(LO *dst, LO *a, LO *b) { nat_cmp(dst, a, b, '<'); }
+
 void leanrt_panic(const char *msg) {
   fprintf(stderr, "panic: %s\n", msg);
   exit(1);
