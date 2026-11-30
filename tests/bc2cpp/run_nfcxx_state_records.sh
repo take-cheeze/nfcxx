@@ -7,7 +7,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 ruby_bin=${BC2CPP_RUBY:-ruby}
 "$ruby_bin" - "$work" <<'RUBY'
-require 'base64'
 require 'json'
 work = ARGV.fetch(0)
 sep = "\x1e"
@@ -17,7 +16,7 @@ cases = [["only"], [sep, sep], ["only", sep], ["tmp", "a", sep, "tmp", sep],
          ["many", *Array.new(512) { |i| "value #{i}\n" }, sep]]
 File.open(File.join(work, 'cases'), 'wb') do |file|
   file.puts JSON.generate([])
-  cases.each { |args| file.puts JSON.generate(args.map { |arg| Base64.strict_encode64(arg) }) }
+  cases.each { |args| file.puts JSON.generate(args.map { |arg| [arg].pack('m0') }) }
 end
 RUBY
 "$ruby_bin" bc2cpp/tools/script_world/compiled_run.rb --backend mrbbc \

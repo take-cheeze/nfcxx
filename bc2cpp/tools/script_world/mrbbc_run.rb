@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 require_relative 'mrbbc_build'
-require 'base64'
 require 'json'
 
 # The mrbbc script-world route uses the existing shell-word case format and exact CRuby parity.
@@ -16,7 +15,7 @@ module ScriptWorldMrbbcRun
       if options[:cases_format] == 'base64-json'
         args = JSON.parse(line)
         raise ArgumentError, 'a base64-json case must be an array of base64 argument strings' unless args.is_a?(Array) && args.all? { |arg| arg.is_a?(String) }
-        [args.map { |arg| Base64.strict_decode64(arg) }, false]
+        [args.map { |arg| arg.unpack1('m0') }, false]
       else
         uncaught = line.start_with?('!')
         [Shellwords.split(uncaught ? line[1..] : line), uncaught]

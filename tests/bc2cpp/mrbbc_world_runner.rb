@@ -4,7 +4,6 @@ require 'fileutils'
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
-require 'base64'
 require 'json'
 
 root = File.expand_path('../..', __dir__)
@@ -33,7 +32,7 @@ Dir.mktmpdir('mrbbc-world-runner') do |dir|
   out, err, status = Open3.capture3(*args)
   check.call("binary stdin/status parity: #{out}#{err}", status.success? && out.include?('cases: 2/2'))
   encoded = File.join(dir, 'binary-cases')
-  File.write(encoded, ["<literal-argument", "\xff\n".b].map { |arg| JSON.generate([Base64.strict_encode64(arg)]) }.join("\n"))
+  File.write(encoded, ["<literal-argument", "\xff\n".b].map { |arg| JSON.generate([[arg].pack('m0')]) }.join("\n"))
   binary_args = args.dup
   binary_args[binary_args.index('--cases') + 1] = encoded
   out, err, status = Open3.capture3(*binary_args, '--cases-format', 'base64-json')
