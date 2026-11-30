@@ -1,0 +1,54 @@
+// The LCNF dump reader and the LCNF-to-Path-B lowering (see docs/notes/lean-pathb.md).
+// Contract mirrors tools/cpython/cpy_lower.hpp: load_lcnf parses, lower_module lowers,
+// refuse() throws "refused: <reason>" (exit 3); anything else is a hard error (exit 1).
+//
+// Dump format (written by lean/LeanPathB/Export.lean, one S-expr per line):
+//   (lcnf TOOLCHAIN)
+//   (fun NAME (params P...) (locals N)
+//     (const C VAL) ...          small-Nat/bool/unit constants bound to slot C
+//     (add DST A B)              DST = A + B, small-Nat inline, GMP fallback via leanrt_nat_add
+//     (sub|mul|div|mod DST A B)  same shape as add (Nat div/mod panic on zero, sub saturates)
+//     (call DST F A...)          DST = leanf_F(params A...); F is a module function index
+//     (return C)                 copy slot C to %0 (the ret out-param), return
+//     )
+// Operands A/B/C are local slot indices. Anything else is refused with a named reason.
+#ifndef NFCXX_LEAN_LEAN_LOWER_HPP
+#define NFCXX_LEAN_LEAN_LOWER_HPP
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace lean {
+
+// One LCNF-level operation inside a Fun body.
+struct Op {
+  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return } kind = Kind::Const;
+  long dst = 0;              // Const/Add/Sub/Mul/Div/Mod/Call: destination slot
+  long a = 0, b = 0;         // Add/Sub/Mul/Div/Mod: operand slots; Call: callee index in a
+  std::vector<long> args;    // Call: argument slots
+  long value = 0;            // Const: the small integer value
+  int value_kind = 1;        // Const: LO tag (1 small-Nat, 2 bool, 3 unit)
+};
+
+// A decoded LCNF compilation unit: one entry per monomorphized FunDecl (mirrors cpy::Code).
+struct Fun {
+  std::string name;
+  std::vector<std::string> params;
+  long nlocals = 0;
+  std::vector<Op> ops;
+};
+
+struct Lcnf {
+  std::string producer;  // "lean-lcnf-<toolchain>"
+  std::vector<Fun> fns;
+};
+
+Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes);
+std::string lower_module(const Lcnf &mod, const std::string &source_name);
+
+[[noreturn]] void refuse(const std::string &what);
+
+}  // namespace lean
+
+#endif  // NFCXX_LEAN_LEAN_LOWER_HPP
