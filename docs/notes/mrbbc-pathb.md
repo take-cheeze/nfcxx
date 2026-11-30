@@ -704,6 +704,16 @@ offset, byte-based), `byteslice` (one or two Integers), `partition` (one String)
 index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
 these paths, including a program-defined name (the explicit call still takes the builtin) and dynamic `send` names.
 
+Lowered Hash and Array accessors (`mrbbc_acc_fn`): `Hash#fetch` (a key and an optional default; a missing key without one
+is `Key not found: ...` (KeyError), as the hash-ext fetch gives) and `Hash#delete` (the value, nil when missing; a frozen
+hash cannot be modified, as `hash_modify` gives), each without a block; `Array#fetch` (an index and an optional default,
+`index %i outside of array bounds: %i...%i` (IndexError) without one, as `__fetch` gives) and `Array#delete` (the last `==`
+element, nil when none; no frozen check, as `mrb_ary_delete` gives), each without a block; and two-argument `Array#[]`
+(beg and len, as `mrb_ary_aget` gives). A block form of fetch and delete would run it, so the lowering refuses one; a
+block given to `[]` is ignored, as mruby's does. A Hash or Array receiver is required (NoMethodError otherwise); a
+non-Integer slice index is `X cannot be converted to Integer` (TypeError) and a Float one truncates (RangeError out of
+range). `acc_*.rb` and their `rterr`/`err` cases check these paths.
+
 Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
 `strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
 nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), a split with a limit, and
