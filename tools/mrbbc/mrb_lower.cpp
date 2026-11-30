@@ -1362,7 +1362,8 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
 // reflection_method, mod_query_method, str1_method, str_chomp_method, str_idx_method, acc_method in their ranges, <<,
-// round, join with a separator, and new): the candidates of a dynamic name that are not program methods.
+// round, join with a separator, format/sprintf with 1-14 arguments, and new): the candidates of a dynamic name that
+// are not program methods.
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
@@ -1380,6 +1381,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
+  if ((name == "format" || name == "sprintf") && n >= 1 && n <= 14) return true;
   return name == "new" && n < 15;
 }
 
@@ -1458,6 +1460,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           name == "flat_map" || name == "filter_map" || name == "each_byte");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
+  // format and sprintf take the format string and up to 13 arguments (mrbbc_format)
+  const bool format = !has_blk && k == 0 && n >= 1 && n <= 14 && (name == "format" || name == "sprintf");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1467,7 +1471,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !format && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1607,6 +1611,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
            " (const int " + num(8) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (format) {
+    // format/sprintf takes the format first and the values after it. For a self call (SSEND) the n arguments are the
+    // format plus the values, so the runtime counts n - 1 values after it; for an explicit receiver's call the n
+    // arguments are the values and the receiver is the format, so the count is n
+    const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+    const CallArgs ca = emit_call_args(c, "fmtargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_format\" " + c.reg(a) + " " + ca.argv + " (const long " +
+           num(self_call ? n - 1 : n) + ")))");
+    emit_unwind_check(c);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1665,7 +1678,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
-                        "[]"}) {
+                        "[]", "format", "sprintf"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -2490,6 +2503,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(meta_which) + ")))");
+          break;
+        }
+        // format and sprintf of a self call the program does not define: the format string is explicit (a value), so
+        // self is not a receiver and never read; explicit calls lower through lower_send's format branch
+        if (sh.defined.count(name) == 0 && k == 0 && n >= 1 && n <= 14 && (name == "format" || name == "sprintf") &&
+            in.op != mrb::OP_SSENDB) {
+          const CallArgs fca = emit_call_args(c, "fmtargv" + std::to_string(in.pc), c.reg(x[0] + 1), x[0] + 1, n - 1, k);
+          c.line("(eval (call void &\"mrbbc_format\" " + c.reg(x[0]) + " " + fca.argv + " (const long " + num(n - 1) + ")))");
+          emit_unwind_check(c);
           break;
         }
         // tap, then, yield_self and loop of a self call the program does not define run on any self, including the

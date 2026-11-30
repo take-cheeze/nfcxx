@@ -270,6 +270,12 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
+/* format/sprintf of args[1..argc] with args[0] as the format (argc counts the values after the format; rest
+ * arguments are the call's own): %d %i %u %x %X %o %b %c %s %p %f %e %g with width/precision/flags, %% and
+ * positional $/%<> forms; extra arguments are ignored, missing ones are ArgumentError, bad specs are ArgumentError,
+ * and coercions follow the pinned mruby's messages. No program code runs in these (a program to_s runs for %s/%p,
+ * so the unwind check follows the call). */
+void mrbbc_format(MV *dst, const MV *argv, long argc);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
 enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED };

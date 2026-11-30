@@ -110,6 +110,7 @@ static void inspect_value(Buf *b, const MV *v);
 static MV to_s_string(const MV *v);
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
+static const char *persist_name(const char *s);
 static void join_value(MV *dst, const MV *recv);
 /* An Integer argument (mrb_as_int), defined with the String builtins below. */
 static int64_t int_arg(const MV *v);
@@ -4408,6 +4409,667 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
   check_mutable(recv);
   str_of(recv)->p[(long)idx] = (char)(byte & 0xFF);
   *dst = int_value(byte & 0xFF);
+}
+
+/* format/sprintf (lower_send's format): args[0] is the format, args[1..argc] the values. The supported conversions are
+ * %d %i %u (an Integer, a Float truncated, a String parsed as mruby's mrb_cint_parse with base 0; nil is
+ * "nil cannot be converted to Integer", other types "X cannot be converted to Integer"; a bad string is
+ * 'invalid string for number("...")'), %x %X %o %b (the same, printed in that base; negative values print with mruby's
+ * ".." two's-complement form), %c (an Integer codepoint, or a one-character String; else 'invalid character'
+ * ArgumentError), %s (nil as "", else the value's to_s), %p (inspect), %f %e %g (a Float, or an Integer as a double;
+ * a String is "String cannot be converted to Float", nil "can't convert nil into Float"), and %% (a literal %).
+ * Width, left-adjust (-), zero-pad (0), sign (+/space), alternate (#) and precision (.N, truncating %s and rounding %f)
+ * apply as C's printf does; %* takes the width from the next argument (an Integer; a negative one left-adjusts, as
+ * mruby's does), %N$ reuses an argument, and %<name>s / %{name} read a trailing Hash (Symbol and String keys both
+ * answer). Extra arguments are ignored; a missing argument is "too few arguments" (ArgumentError); a bad conversion is
+ * "malformed format string - ..." (ArgumentError); a splat call (n = 15) and keywords are refused at lowering. */
+static int64_t fmt_parse_digits(const char **pp, const char *end) {
+  int64_t n = 0;
+  while (*pp < end && **pp >= '0' && **pp <= '9') {
+    n = n * 10 + (**pp - '0');
+    (*pp)++;
+  }
+  return n;
+}
+
+static void fmt_pad(Buf *b, char fill, long width, int left, long len) {
+  long k;
+  if (width <= len) return;
+  if (left) {
+    for (k = 0; k < width - len; k++) buf_char(b, fill == '0' ? ' ' : fill);
+  } else {
+    for (k = 0; k < width - len; k++) buf_char(b, fill);
+  }
+}
+
+static void fmt_put_padded(Buf *b, const char *s, long slen, int left, char fill, long width) {
+  if (left) {
+    buf_put(b, s, (size_t)slen);
+    fmt_pad(b, fill, width, 1, slen);
+  } else {
+    fmt_pad(b, fill, width, 0, slen);
+    buf_put(b, s, (size_t)slen);
+  }
+}
+
+static int fmt_is_digit(char c) { return c >= '0' && c <= '9'; }
+
+/* The integer value of v for a %d/%i/%u/%x/%X/%o/%b conversion, with mruby's error messages. */
+static long long fmt_to_int(const MV *v, const MStr *fmt, long fpos) {
+  (void)fmt;
+  (void)fpos;
+  if (tag_of(v) == MRBBC_INT) return (long long)int_of(v);
+  if (tag_of(v) == MRBBC_FLT) {
+    double f = flt_of(v);
+    if (isnan(f)) mrbbc_raise("RangeError", "float NaN out of range");
+    if (isinf(f)) mrbbc_raise("RangeError", f > 0 ? "float Infinity out of range" : "float -Infinity out of range");
+    if (!(f > -9223372036854775808.0 && f < 9223372036854775808.0))
+      mrbbc_raise("RangeError", "integer out of range");
+    return (long long)(f > 0.0 ? floor(f) : ceil(f));
+  }
+  if (tag_of(v) == MRBBC_STR) {
+    const MStr *s = str_of(v);
+    const char *p = s->p, *pend = s->p + s->len;
+    const char *q = p;
+    long long n = 0;
+    int sign = 1, base = 10, any = 0;
+    long long limit;
+    while (q < pend && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\v' || *q == '\f' || *q == '\r')) q++;
+    if (q < pend && (*q == '+' || *q == '-')) {
+      if (*q == '-') sign = -1;
+      q++;
+    }
+    if (q + 1 < pend && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+      base = 16;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'b' || q[1] == 'B')) {
+      base = 2;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'o' || q[1] == 'O')) {
+      base = 8;
+      q += 2;
+    } else if (q + 1 < pend && q[0] == '0' && (q[1] == 'd' || q[1] == 'D')) {
+      base = 10;
+      q += 2;
+    } else if (q < pend && q[0] == '0' && q + 1 < pend) {
+      base = 8;
+    }
+    if (base == 8 && q < pend && q[0] == '0') {
+      while (q < pend && q[0] == '0') q++;
+      if (q < pend && (q[0] == '_' && q + 1 < pend && q[1] == '_')) {
+        char message[160];
+        snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+        mrbbc_raise("ArgumentError", message);
+      }
+    }
+    limit = sign > 0 ? 9223372036854775807LL : -9223372036854775807LL - 1;
+    for (; q < pend; q++) {
+      int c;
+      if (*q == '_') {
+        if (q + 1 >= pend || q[1] == '_' || !fmt_is_digit(q[1]) || (base == 16 && !((q[1] >= '0' && q[1] <= '9') || (q[1] >= 'a' && q[1] <= 'f') || (q[1] >= 'A' && q[1] <= 'F'))) ||
+            (base == 8 && (q[1] < '0' || q[1] > '7')))
+          break;
+        continue;
+      }
+      if (*q >= '0' && *q <= '9') c = *q - '0';
+      else if (*q >= 'a' && *q <= 'f') c = *q - 'a' + 10;
+      else if (*q >= 'A' && *q <= 'F') c = *q - 'A' + 10;
+      else break;
+      if (c >= base) break;
+      any = 1;
+      if (n > (limit - c) / base) {
+        char message[160];
+        snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+        mrbbc_raise("ArgumentError", message);
+      }
+      n = n * base + c;
+    }
+    if (!any || (q < pend && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\v' && *q != '\f' && *q != '\r' && *q != '\0')) {
+      /* trailing junk (but a "_" mid-number already broke above): mruby's trailingbad */
+      const char *t = q;
+      while (t < pend && (*t == ' ' || *t == '\t' || *t == '\n' || *t == '\v' || *t == '\f' || *t == '\r')) t++;
+      if (t < pend || !any) {
+        char message[160];
+        snprintf(message, sizeof message, "invalid string for number(\"%.*s\")", (int)s->len, s->p);
+        mrbbc_raise("ArgumentError", message);
+      }
+    }
+    return sign > 0 ? n : -n;
+  }
+  if (tag_of(v) == MRBBC_NIL || tag_of(v) == MRBBC_TRUE || tag_of(v) == MRBBC_FALSE) {
+    char message[160];
+    snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(v));
+    mrbbc_raise("TypeError", message);
+  }
+  {
+    char message[160];
+    snprintf(message, sizeof message, "%s cannot be converted to Integer", type_text(v));
+    mrbbc_raise("TypeError", message);
+  }
+  return 0;
+}
+
+/* The float value of v for a %f/%e/%g conversion: an Integer as a double, a Float itself; a String is
+ * "String cannot be converted to Float" and nil "can't convert nil into Float" (TypeError), as mruby's give. */
+static double fmt_to_float(const MV *v) {
+  if (tag_of(v) == MRBBC_FLT) return flt_of(v);
+  if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
+  if (tag_of(v) == MRBBC_STR) mrbbc_raise("TypeError", "String cannot be converted to Float");
+  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
+  {
+    char message[160];
+    snprintf(message, sizeof message, "%s cannot be converted to Float", type_text(v));
+    mrbbc_raise("TypeError", message);
+  }
+  return 0;
+}
+
+/* The character of v for %c: an Integer codepoint as one byte (mruby's single-byte %c; multibyte codepoints are out of
+ * scope), or a one-character String; else 'invalid character' (ArgumentError). */
+static char fmt_to_char(const MV *v) {
+  if (tag_of(v) == MRBBC_INT) {
+    int64_t c = int_of(v);
+    if (c < 0 || c > 255) mrbbc_raise("ArgumentError", "invalid character");
+    return (char)c;
+  }
+  if (tag_of(v) == MRBBC_STR && str_of(v)->len == 1) return str_of(v)->p[0];
+  mrbbc_raise("ArgumentError", "invalid character");
+  return 0;
+}
+
+/* The digits of the unsigned value n in the base, longest-first (mruby's ".." prefix for negatives is added by the
+ * caller). */
+static void fmt_digits(Buf *b, unsigned long long n, int base, int upper) {
+  char h[65];
+  int len = 0;
+  if (n == 0) {
+    buf_char(b, '0');
+    return;
+  }
+  while (n > 0) {
+    unsigned d = (unsigned)(n % (unsigned)base);
+    h[len++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+    n /= (unsigned)base;
+  }
+  while (len > 0) buf_char(b, h[--len]);
+}
+
+/* The %s string of v: nil as "", else the value's to_s (a program to_s that gives no string is NotImplementedError,
+ * as to_s_string gives). */
+static MV fmt_to_s(const MV *v) {
+  MV r;
+  if (tag_of(v) == MRBBC_NIL) return new_str_value("", 0);
+  r = to_s_string(v);
+  return r;
+}
+
+/* The %p string of v: its inspect. */
+static void fmt_inspect(Buf *b, const MV *v) {
+  MV r = nil_value();
+  int mark = gc_protect(&r);
+  r = to_s_string(v);
+  if (tag_of(v) != MRBBC_STR) {
+    /* to_s is not inspect: rebuild from inspect_value for non-strings */
+    inspect_value(b, v);
+  } else {
+    inspect_bytes(b, str_of(&r)->p, str_of(&r)->len);
+  }
+  gc_unprotect(mark);
+}
+
+/* A hash lookup for a %<name>s / %{name} key: a Symbol key first, then the String of the name (as mruby's hash lookup
+ * tries both). Missing is a KeyError naming the key. The trailing hash itself stays protected by the caller's arg_mark
+ * on argv[argc]; temporary key protections are released before returning. */
+static const MV *fmt_hash_arg(const MV *hash, const char *name, long len) {
+  MV key;
+  const MHash *h;
+  long k;
+  MStr *sn;
+  int km;
+  if (tag_of(hash) != MRBBC_HASH) mrbbc_raise("ArgumentError", "one hash required");
+  h = hash_of(hash);
+  sn = new_str_storage(len);
+  memcpy(sn->p, name, (size_t)len);
+  sn->p[len] = '\0';
+  key = sym_value(intern(persist_name(sn->p)));
+  km = gc_protect(&key);
+  for (k = 0; k < h->len; k++) {
+    if (tag_of(&h->keys[k]) == MRBBC_SYM && sym_of(&h->keys[k]) == sym_of(&key)) {
+      gc_unprotect(km);
+      return &h->vals[k];
+    }
+  }
+  {
+    MV skey = new_str_value(name, len);
+    int sm = gc_protect(&skey);
+    for (k = 0; k < h->len; k++) {
+      if (tag_of(&h->keys[k]) == MRBBC_STR && str_of(&h->keys[k])->len == len &&
+          memcmp(str_of(&h->keys[k])->p, name, (size_t)len) == 0) {
+        gc_unprotect(sm);
+        gc_unprotect(km);
+        return &h->vals[k];
+      }
+    }
+    gc_unprotect(sm);
+  }
+  gc_unprotect(km);
+  {
+    char message[160];
+    snprintf(message, sizeof message, "key{%.*s} not found", (int)len, name);
+    mrbbc_raise("KeyError", message);
+  }
+  return NULL;
+}
+
+/* format/sprintf (lower_send's format): args[0] is the format, args[1..argc] the values (argc counts values after
+ * the format; rest arguments are the call's own). The supported conversions are %d %i %u %x %X %o %b %c %s %p %f %e %g, width and
+ * left-adjustment with - (a negative %* width left-adjusts, as mruby's does), zero-padding with 0, a sign with + or a
+ * space, base prefixes with #, precision with .N (truncate %s after N bytes, %f rounding with C's printf), argument
+ * reuse with %N$, and named arguments with %<name>s and %{name} (the last value must be a Hash; Symbol and String keys
+ * both answer, else KeyError). Extra arguments are ignored; a missing argument is 'too few arguments' (ArgumentError);
+ * a bad conversion or flag is 'malformed format string - ...' (ArgumentError); a %s of nil is "", of any other value
+ * its to_s. */
+static void fmt_malformed(const MStr *fmt, const char *at) {
+  char message[160];
+  snprintf(message, sizeof message, "malformed format string - %.*s", (int)(fmt->len - (at - fmt->p) > 20 ? 20 : fmt->len - (at - fmt->p)), at);
+  mrbbc_raise("ArgumentError", message);
+}
+
+static void fmt_pad_sign(Buf *b, long long n, int base, int upper, int alt, int plus, int space, int left, char fill,
+                         long width, long prec, int is_float, const char *float_text) {
+  char digits[65];
+  int len = 0, neg = 0;
+  unsigned long long u;
+  if (is_float) {
+    long flen = float_text ? (long)strlen(float_text) : 0;
+    if (n < 0 && !is_float) {
+      neg = 1;
+    }
+    if (left) {
+      buf_put(b, float_text ? float_text : "", (size_t)flen);
+      fmt_pad(b, ' ', width, 1, flen);
+    } else if (fill == '0') {
+      buf_put(b, float_text ? float_text : "", (size_t)flen);
+      fmt_pad(b, fill, width, 0, flen);
+    } else {
+      fmt_pad(b, fill, width, 0, flen);
+      buf_put(b, float_text ? float_text : "", (size_t)flen);
+    }
+    (void)neg;
+    (void)digits;
+    (void)len;
+    (void)u;
+    (void)base;
+    (void)upper;
+    (void)alt;
+    (void)plus;
+    (void)space;
+    (void)prec;
+    return;
+  }
+  if (n < 0 && (base == 10)) {
+    neg = 1;
+    u = (unsigned long long)(-(n + 1)) + 1;
+  } else if (n < 0) {
+    /* mruby's ".." two's-complement rendering for negative non-decimal values */
+    unsigned long long v = (unsigned long long)(int64_t)n;
+    buf_str(b, "..");
+    fmt_digits(b, v, base, upper);
+    return;
+  } else {
+    u = (unsigned long long)n;
+  }
+  if (u == 0) {
+    digits[len++] = '0';
+  } else {
+    while (u > 0) {
+      unsigned d = (unsigned)(u % (unsigned)base);
+      digits[len++] = (char)(d < 10 ? '0' + d : (upper ? 'A' : 'a') + d - 10);
+      u /= (unsigned)base;
+    }
+  }
+  {
+    long dlen = len + neg + (plus || space ? 1 : 0) + (alt && base == 16 ? 2 : 0) + (alt && base == 8 && digits[len - 1] != '0' ? 1 : 0);
+    long pad = width > dlen ? width - dlen : 0;
+    long k;
+    if (!left && fill != '0') {
+      for (k = 0; k < pad; k++) buf_char(b, ' ');
+    }
+    if (neg) buf_char(b, '-');
+    else if (plus) buf_char(b, '+');
+    else if (space) buf_char(b, ' ');
+    if (alt && base == 16) buf_str(b, upper ? "0X" : "0x");
+    if (alt && base == 8 && digits[len - 1] != '0') buf_char(b, '0');
+    if (!left && fill == '0') {
+      for (k = 0; k < pad; k++) buf_char(b, '0');
+    }
+    while (len > 0) buf_char(b, digits[--len]);
+    if (left) {
+      for (k = 0; k < pad; k++) buf_char(b, ' ');
+    }
+  }
+}
+
+void mrbbc_format(MV *dst, const MV *argv, long argc) {
+  Buf out = BUF_INIT;
+  const MStr *fmt;
+  long fpos = 0, apos = 1, used = 1;
+  int arg_mark[16] = {0};
+  MV held[16];
+  int i;
+  if (tag_of(&argv[0]) != MRBBC_STR) {
+    if (tag_of(&argv[0]) == MRBBC_SYM) {
+      /* a Symbol format is its name, as mruby converts it */
+      MV tmp = new_str_value(sym_of(&argv[0]), (long)strlen(sym_of(&argv[0])));
+      int mark = gc_protect(&tmp);
+      mrbbc_format(dst, &tmp, argc);
+      gc_unprotect(mark);
+      (void)used;
+      return;
+    }
+    {
+      char message[160];
+      snprintf(message, sizeof message, "%s cannot be converted to String", type_text(&argv[0]));
+      mrbbc_raise("TypeError", message);
+    }
+  }
+  fmt = str_of(&argv[0]);
+  for (i = 1; i <= argc && i < 16; i++) {
+    held[i] = argv[i];
+    arg_mark[i] = gc_protect(&held[i]);
+  }
+  while (fpos < fmt->len) {
+    const char *p = fmt->p + fpos;
+    const char *start = p;
+    long width = 0, prec = -1;
+    int left = 0, plus = 0, space = 0, alt = 0, zero = 0;
+    long long ival = 0;
+    double fval = 0;
+    const MV *v = NULL;
+    char conv = 0;
+    if (*p != '%') {
+      const char *q = p;
+      while (q < fmt->p + fmt->len && *q != '%') q++;
+      buf_put(&out, p, (size_t)(q - p));
+      fpos = q - fmt->p;
+      continue;
+    }
+    p++;
+    if (p >= fmt->p + fmt->len) {
+      buf_char(&out, '%');
+      fpos = fmt->len;
+      break;
+    }
+    if (*p == '%') {
+      buf_char(&out, '%');
+      fpos = p + 1 - fmt->p;
+      continue;
+    }
+    /* positional %N$ */
+    {
+      const char *q = p;
+      long long n = fmt_parse_digits(&q, fmt->p + fmt->len);
+      if (q < fmt->p + fmt->len && *q == '$' && n >= 1) {
+        apos = (long)n;
+        used = apos > used ? apos : used;
+        p = q + 1;
+      }
+    }
+    /* flags */
+    for (;;) {
+      if (p < fmt->p + fmt->len && *p == '-') {
+        left = 1;
+        p++;
+      } else if (p < fmt->p + fmt->len && *p == '+') {
+        plus = 1;
+        p++;
+      } else if (p < fmt->p + fmt->len && *p == ' ') {
+        space = 1;
+        p++;
+      } else if (p < fmt->p + fmt->len && *p == '#') {
+        alt = 1;
+        p++;
+      } else if (p < fmt->p + fmt->len && *p == '0') {
+        zero = 1;
+        p++;
+      } else {
+        break;
+      }
+    }
+    /* a * width or precision consumes the next argument first; the conversion below then consumes one more.
+     * Both go through next_arg, which raises 'too few arguments' past argc. */
+    if (p < fmt->p + fmt->len && *p == '*') {
+      long long w;
+      p++;
+      if (apos > argc) mrbbc_raise("ArgumentError", "too few arguments");
+      if (apos < 1 || apos > 15) mrbbc_raise("ArgumentError", "too few arguments");
+      w = fmt_to_int(&argv[apos], fmt, apos);
+      if (w < 0) {
+        left = 1;
+        w = -w;
+      }
+      width = (long)(w > 1000000 ? 1000000 : w);
+      apos++;
+      if (apos > used) used = apos;
+    } else {
+      width = (long)fmt_parse_digits(&p, fmt->p + fmt->len);
+    }
+    /* precision */
+    if (p < fmt->p + fmt->len && *p == '.') {
+      p++;
+      if (p < fmt->p + fmt->len && *p == '*') {
+        long long pr;
+        p++;
+        if (apos > argc) mrbbc_raise("ArgumentError", "too few arguments");
+        pr = fmt_to_int(&argv[apos], fmt, apos);
+        apos++;
+        if (apos > used) used = apos;
+        prec = pr < 0 ? 0 : (long)(pr > 1000000 ? 1000000 : pr);
+      } else {
+        prec = (long)fmt_parse_digits(&p, fmt->p + fmt->len);
+      }
+    }
+    if (p >= fmt->p + fmt->len) {
+      fmt_malformed(fmt, start);
+    }
+    conv = *p;
+    /* named forms: %<name>s and %{name} (name runs to > or }) */
+    if (conv == '<' || conv == '{') {
+      char closer = conv == '<' ? '>' : '}';
+      const char *ns = p + 1, *ne = ns;
+      while (ne < fmt->p + fmt->len && *ne != closer) ne++;
+      if (ne >= fmt->p + fmt->len) fmt_malformed(fmt, start);
+      /* %{name} interpolates; %<name>X converts the named value with X. The trailing hash stays protected by
+       * arg_mark (it is argv[argc]); fmt_hash_arg's slot protection is released before returning. */
+      v = fmt_hash_arg(&argv[argc], ns, ne - ns);
+      if (conv == '{') {
+        MV s = fmt_to_s(v);
+        int sm = gc_protect(&s);
+        buf_put(&out, str_of(&s)->p, (size_t)str_of(&s)->len);
+        gc_unprotect(sm);
+        fpos = ne + 1 - fmt->p;
+        continue;
+      }
+      /* %<name>s: the conversion is the char after > */
+      p = ne + 1;
+      if (p >= fmt->p + fmt->len) fmt_malformed(fmt, start);
+      conv = *p;
+      {
+        /* the named value is the conversion's argument */
+        MV named = *v;
+        int nm = gc_protect(&named);
+        /* process below with v = named; fall through by handling here */
+        if (conv == 's' || conv == 'p') {
+          MV s;
+          if (conv == 's') s = fmt_to_s(&named);
+          else {
+            Buf ib = BUF_INIT;
+            fmt_inspect(&ib, &named);
+            s = new_str_value(ib.p ? ib.p : "", (long)ib.n);
+            buf_release(&ib);
+          }
+          {
+            int sm = gc_protect(&s);
+            const MStr *ss = str_of(&s);
+            long slen = prec >= 0 && prec < ss->len ? prec : ss->len;
+            fmt_put_padded(&out, ss->p, slen, left, zero && !left ? '0' : ' ', width);
+            gc_unprotect(sm);
+          }
+          gc_unprotect(nm);
+          fpos = p + 1 - fmt->p;
+          continue;
+        }
+        if (conv == 'd' || conv == 'i' || conv == 'u') {
+          ival = fmt_to_int(&named, fmt, apos);
+          gc_unprotect(nm);
+          goto int_conv;
+        }
+        if (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b') {
+          ival = fmt_to_int(&named, fmt, apos);
+          gc_unprotect(nm);
+          goto base_conv;
+        }
+        if (conv == 'c') {
+          char ch = fmt_to_char(&named);
+          gc_unprotect(nm);
+          if (left) {
+            buf_char(&out, ch);
+            fmt_pad(&out, ' ', width, 1, 1);
+          } else {
+            fmt_pad(&out, ' ', width, 0, 1);
+            buf_char(&out, ch);
+          }
+          fpos = p + 1 - fmt->p;
+          continue;
+        }
+        if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' || conv == 'G') {
+          fval = fmt_to_float(&named);
+          gc_unprotect(nm);
+          goto float_conv;
+        }
+        gc_unprotect(nm);
+        fmt_malformed(fmt, start);
+      }
+    }
+    /* the conversion takes argv[apos] (a * width or precision above already consumed one first) */
+    if (conv == 's' || conv == 'p' || conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' ||
+        conv == 'o' || conv == 'c' || conv == 'b' || conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' ||
+        conv == 'G') {
+      if (apos > argc) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &argv[apos];
+      apos++;
+      if (apos - 1 > used) used = apos - 1;
+    }
+    if (conv == 'd' || conv == 'i' || conv == 'u') {
+      ival = fmt_to_int(v, fmt, apos - 1);
+    int_conv: {
+        char fill = (zero && !left) ? '0' : ' ';
+        fmt_pad_sign(&out, ival, 10, 0, 0, plus, space, left, fill, width, prec, 0, NULL);
+        fpos = p + 1 - fmt->p;
+        continue;
+      }
+    }
+    if (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b') {
+      int base = conv == 'x' || conv == 'X' ? 16 : conv == 'o' ? 8 : 2;
+      ival = fmt_to_int(v, fmt, apos - 1);
+    base_conv:
+      if (ival < 0 && (conv == 'x' || conv == 'X' || conv == 'o' || conv == 'b')) {
+        unsigned long long uv = (unsigned long long)(int64_t)ival;
+        Buf db = BUF_INIT;
+        buf_str(&db, "..");
+        fmt_digits(&db, uv, base, conv == 'X');
+        {
+          MV ds = new_str_value(db.p ? db.p : "", (long)db.n);
+          int dm = gc_protect(&ds);
+          fmt_put_padded(&out, str_of(&ds)->p, str_of(&ds)->len, left, ' ', width);
+          gc_unprotect(dm);
+        }
+        buf_release(&db);
+        fpos = p + 1 - fmt->p;
+        continue;
+      }
+      {
+        char fill = (zero && !left) ? '0' : ' ';
+        fmt_pad_sign(&out, ival, base, conv == 'X', alt, 0, 0, left, fill, width, prec, 0, NULL);
+        fpos = p + 1 - fmt->p;
+        continue;
+      }
+    }
+    if (conv == 'c') {
+      char ch = fmt_to_char(v);
+      if (left) {
+        buf_char(&out, ch);
+        fmt_pad(&out, ' ', width, 1, 1);
+      } else {
+        fmt_pad(&out, ' ', width, 0, 1);
+        buf_char(&out, ch);
+      }
+      fpos = p + 1 - fmt->p;
+      continue;
+    }
+    if (conv == 's') {
+      MV s = fmt_to_s(v);
+      int sm = gc_protect(&s);
+      const MStr *ss = str_of(&s);
+      long slen = prec >= 0 && prec < ss->len ? prec : ss->len;
+      fmt_put_padded(&out, ss->p, slen, left, zero && !left ? '0' : ' ', width);
+      gc_unprotect(sm);
+      fpos = p + 1 - fmt->p;
+      continue;
+    }
+    if (conv == 'p') {
+      Buf ib = BUF_INIT;
+      fmt_inspect(&ib, v);
+      {
+        MV s = new_str_value(ib.p ? ib.p : "", (long)ib.n);
+        int sm = gc_protect(&s);
+        const MStr *ss = str_of(&s);
+        long slen = prec >= 0 && prec < ss->len ? prec : ss->len;
+        fmt_put_padded(&out, ss->p, slen, left, zero && !left ? '0' : ' ', width);
+        gc_unprotect(sm);
+      }
+      buf_release(&ib);
+      fpos = p + 1 - fmt->p;
+      continue;
+    }
+    if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' || conv == 'G') {
+      fval = fmt_to_float(v);
+    float_conv: {
+        char fmtbuf[32], h[128];
+        int flen;
+        if (prec < 0) prec = 6;
+        if (conv == 'f' || conv == 'F') snprintf(fmtbuf, sizeof fmtbuf, "%%.%ldf", prec);
+        else if (conv == 'e') snprintf(fmtbuf, sizeof fmtbuf, "%%.%lde", prec);
+        else if (conv == 'E') snprintf(fmtbuf, sizeof fmtbuf, "%%.%ldE", prec);
+        else if (conv == 'g') snprintf(fmtbuf, sizeof fmtbuf, "%%.%ldg", prec);
+        else snprintf(fmtbuf, sizeof fmtbuf, "%%.%ldG", prec);
+        snprintf(h, sizeof h, fmtbuf, fval);
+        flen = (long)strlen(h);
+        {
+          char fill = (zero && !left) ? '0' : ' ';
+          if (left) {
+            buf_put(&out, h, (size_t)flen);
+            fmt_pad(&out, ' ', width, 1, flen);
+          } else if (fill == '0' && (h[0] == '-' || h[0] == '+')) {
+            buf_char(&out, h[0]);
+            fmt_pad(&out, '0', width, 0, flen);
+            buf_put(&out, h + 1, (size_t)(flen - 1));
+          } else {
+            fmt_pad(&out, fill, width, 0, flen);
+            buf_put(&out, h, (size_t)flen);
+          }
+        }
+        fpos = p + 1 - fmt->p;
+        continue;
+      }
+    }
+    fmt_malformed(fmt, start);
+  }
+  /* Unprotect in reverse: each mark restores the stack to itself, so forward order would re-raise it. The argument
+   * protections come first (arg_mark), then per-conversion temporaries; unwinding to the first mark releases all. */
+  if (argc >= 1) gc_unprotect(arg_mark[1]);
+  *dst = new_str_value(out.p ? out.p : "", (long)out.n);
+  buf_release(&out);
 }
 
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.
