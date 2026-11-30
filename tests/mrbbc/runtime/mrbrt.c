@@ -924,6 +924,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("TypeError", msg);
     }
     sup = cls_of(super);
+    if (sup == builtin_cls(BC_ARRAY))
+      mrbbc_raise("NotImplementedError", "subclassing core Array is not lowered yet");
     if (sup == builtin_cls(BC_RANGE))
       mrbbc_raise("NotImplementedError", "subclassing core Range is not lowered yet");
     if (sup == builtin_cls(BC_STRING))
@@ -981,8 +983,9 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
-/* Exposed core classes for String/Range type guards and Regexp/MatchData, NULL for any other name. */
+/* Exposed core classes for Array/String/Range type guards and Regexp/MatchData, NULL for any other name. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
@@ -1059,6 +1062,8 @@ void mrbbc_regexp_compile_check(const MV *cls) {
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_ARRAY))
+    mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
   if (cls_of(cls) == builtin_cls(BC_STRING))
@@ -3616,6 +3621,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       }
       break;
     }
+    case MRBBC_M_LAST:
+      if (tag_of(recv) != MRBBC_ARY) no_method("last", recv);
+      r = ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value();
+      break;
     case MRBBC_M_POP:
       if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
       check_mutable(recv);
@@ -4838,6 +4847,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
       else if (strcmp(name, "b") == 0) method = MRBBC_M_BINARY;
+      else if (strcmp(name, "last") == 0) method = MRBBC_M_LAST;
       else if (strcmp(name, "begin") == 0) method = MRBBC_M_RANGE_BEGIN;
       else if (strcmp(name, "end") == 0) method = MRBBC_M_RANGE_END;
       else if (strcmp(name, "exclude_end?") == 0) method = MRBBC_M_RANGE_EXCLUDE;
