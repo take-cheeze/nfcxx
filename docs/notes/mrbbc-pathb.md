@@ -156,6 +156,13 @@ and blockless `Array#max` support. Verdict/action memoization is checked after a
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
 
+`tests/bc2cpp/mrbbc_discourse_referrer.rb` adds 234 comparisons of referrer assembly/query filtering and the
+2,000-byte UTF-8 boundary. Parsed URIs and normalized hosts are explicit fixtures; Addressable, punycode and host
+normalization are outside this test. Native `String#scrub` removes incomplete UTF-8 suffixes after byte slicing.
+`tests/bc2cpp/mrbbc_scrub.rb` compares default/nil and String replacement forms with CRuby across all layouts and
+GC modes, including malformed sequences and validation/error paths. Strings are interpreted as UTF-8 bytes;
+encoding tags, block/bang forms and `to_str` coercion are not implemented.
+
 ### Optional libuv host runtime
 
 For language-independent boxed argument frames and explicit typed integer exports, see
