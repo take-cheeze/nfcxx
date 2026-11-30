@@ -59,6 +59,24 @@ returned unchanged. The mutation fixture's `.want` was recorded with the pinned 
 are deliberately not compared with MRI's different mutation semantics. `String.new` remains explicitly refused
 at runtime, as does subclassing core String; exposing the constant must not create incorrectly tagged objects.
 
+## Email part selection
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_parts.rb` tests the unchanged pinned `Email.extract_parts` body.
+Its 54 cases run in three layouts with default/stress GC (324 comparisons). They cover multipart text/HTML parts,
+missing parts, nil decoded values, single-part content types, exact case-sensitive `text/html` substring matching,
+charset suffixes, UTF-8 text and embedded NUL bytes. Typed, length-prefixed output distinguishes nil, false,
+Integers and empty strings. A call trace also compares multipart/type checks, part selection and decoding order.
+
+The reference loads the original complete email file; an empty `mail` require and explicit Mail/decoded-part
+fixtures supply the dependency boundary. `Mail.new(raw)` selects a controlled fixture rather than parsing MIME.
+This establishes selection and safe-navigation behavior, not MIME parsing, charset decoding, transfer-encoding
+handling or mail delivery.
+
+Native String-pattern `String#[]` now returns a fresh, unfrozen copy of the matched pattern or nil, including
+empty matches, frozen receivers/patterns, embedded NUL and valid UTF-8 text. Its focused fixture also checks dynamic
+`__send__` dispatch and copy identity in every layout/GC mode. Integer indexing remains byte-based; Regexp/Range
+indices, coercion and encoding-tag semantics remain outside this increment.
+
 ## Authentication-Results parsing and verdicts
 
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb` covers the unchanged `initialize`, `results`, `verdict`,

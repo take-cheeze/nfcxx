@@ -3139,6 +3139,21 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     *dst = r;
     return;
   }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_STR) {
+    const MStr *s = str_of(recv), *pattern = str_of(idx);
+    long i;
+    if (pattern->len <= s->len) {
+      for (i = 0; i <= s->len - pattern->len; i++) {
+        if (memcmp(s->p + i, pattern->p, (size_t)pattern->len) == 0) {
+          /* String#[] returns a fresh, unfrozen copy, including an empty pattern or frozen receiver/pattern. */
+          r = new_str_value(pattern->p, pattern->len);
+          break;
+        }
+      }
+    }
+    *dst = r;
+    return;
+  }
   if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
     const MStr *s = str_of(recv);
     long i = (long)int_of(idx);
