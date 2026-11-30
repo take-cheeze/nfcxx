@@ -246,7 +246,7 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -266,6 +266,8 @@ enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
 void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
+/* UTF-8 scrub with the default replacement (n=0) or a String/nil replacement (n=1); no block/coercion. */
+void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
@@ -295,7 +297,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_EACH_OBJ };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_OBJ };
 /* Builtin Array/String append, and Array iteration with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */

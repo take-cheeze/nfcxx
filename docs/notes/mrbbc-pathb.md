@@ -139,19 +139,34 @@ blockless enumeration and argument forms remain refused. The test supplies expli
 facades and immutable constant aliases; it does not establish Rails or Discourse boot coverage. The precise
 adapter boundaries and provenance are documented in `tests/mrbbc/discourse/README.md`.
 
-`tests/bc2cpp/mrbbc_discourse_email.rb` adds 180 comparisons for the pinned email type guard, ASCII-address
-obfuscation and alias cleanup. Address validity is an explicit test input; MIME parsing, mail delivery and Rails
-boot are not exercised. The additional primitives are String `rpartition` with a String separator, block-form
+`tests/bc2cpp/mrbbc_discourse_email.rb` adds 420 comparisons for the pinned email type guard, ASCII-address
+obfuscation, guarded downcasing and alias cleanup. Downcasing checks frozen inputs, non-String guards, controlled
+validation rejection and preservation of the original input; Unicode case mappings remain outside its coverage.
+Address validity is an explicit test input; MIME parsing, mail delivery and Rails boot are not exercised. The additional primitives are String `rpartition` with a String separator, block-form
 Array `map!`, and the `String` class constant for `===`/`is_a?` checks. Core String construction still raises
 NotImplementedError. `map!` uses the pinned mruby's cached initial length (including its empty/frozen behavior),
 so mutation cases use a pinned-interpreter oracle rather than MRI. Non-ASCII address obfuscation remains outside
 the coverage because the runtime indexes String bytes; UTF-8 alias cleanup is covered.
 
-`tests/bc2cpp/mrbbc_discourse_auth.rb` covers the pinned AuthenticationResults header parser, service-ID filtering
-and results memoization. It compares every field through a length-prefixed serializer, including nil/empty
-distinctions, and adds block-form `Array#filter` support. It uses explicit Array/configuration facades and
-reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
-established. Verdict calculation, mail handling and Discourse boot remain outside this fixture's scope.
+`tests/bc2cpp/mrbbc_discourse_parts.rb` adds 324 comparisons of the pinned email part-selection method with
+explicit Mail/decoded-part fixtures. It checks multipart/single-part branches, safe navigation, typed output and
+decoding call order. String-pattern `String#[]` supports the method's content-type check and returns a fresh,
+unfrozen matched string or nil. MIME parsing, charset decoding and actual mail delivery are outside this test.
+
+`tests/bc2cpp/mrbbc_discourse_auth.rb` covers the pinned AuthenticationResults header parser, service-ID filtering,
+results memoization, DMARC severity verdicts and accept/enqueue actions. It compares every field through a
+length-prefixed serializer, including nil/empty
+distinctions, and adds block-form `Array#filter`, `flat_map` and `filter_map`, argument-form `Array#index`,
+and blockless `Array#max` support. Verdict/action memoization is checked after a conflicting parsed result is appended.
+It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
+established. Mail handling and Discourse boot remain outside this fixture's scope.
+
+`tests/bc2cpp/mrbbc_discourse_referrer.rb` adds 234 comparisons of referrer assembly/query filtering and the
+2,000-byte UTF-8 boundary. Parsed URIs and normalized hosts are explicit fixtures; Addressable, punycode and host
+normalization are outside this test. Native `String#scrub` removes incomplete UTF-8 suffixes after byte slicing.
+`tests/bc2cpp/mrbbc_scrub.rb` compares default/nil and String replacement forms with CRuby across all layouts and
+GC modes, including malformed sequences and validation/error paths. Strings are interpreted as UTF-8 bytes;
+encoding tags, block/bang forms and `to_str` coercion are not implemented.
 
 ### Optional libuv host runtime
 

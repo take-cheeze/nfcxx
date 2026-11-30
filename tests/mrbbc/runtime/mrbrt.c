@@ -2192,6 +2192,10 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
   MV out = nil_value(), result = nil_value();
   int mark;
   static const char *const names[] = {"fetch", "delete", "[]"};
+  if (which == MRBBC_A_SLICE && argc == 1) {
+    mrbbc_getidx(dst, recv, &args[0]);
+    return;
+  }
   if (which == MRBBC_A_SLICE ? tag_of(recv) != MRBBC_ARY
                              : (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_ARY)) {
     no_method(names[which], recv);
@@ -2864,6 +2868,69 @@ static long utf8_step(const char *p, const char *e) {
   return n;
 }
 
+/* Strict UTF-8: positive length for a character, negative length for a maximal invalid prefix. Restrict the second
+ * byte to reject overlong forms, surrogates and codepoints above U+10FFFF; a truncated valid prefix is one error. */
+static long utf8_span(const char *p, long len) {
+  unsigned char lead = (unsigned char)p[0];
+  long need, i;
+  if (lead < 0x80) return 1;
+  if (lead >= 0xc2 && lead <= 0xdf) need = 2;
+  else if (lead >= 0xe0 && lead <= 0xef) need = 3;
+  else if (lead >= 0xf0 && lead <= 0xf4) need = 4;
+  else return -1;
+  for (i = 1; i < need; i++) {
+    unsigned char c;
+    if (i >= len) return -i;
+    c = (unsigned char)p[i];
+    if (c < 0x80 || c > 0xbf) return -i;
+    if (i == 1 && ((lead == 0xe0 && c < 0xa0) || (lead == 0xed && c > 0x9f) ||
+                   (lead == 0xf0 && c < 0x90) || (lead == 0xf4 && c > 0x8f))) return -1;
+  }
+  return need;
+}
+
+/* String values have bytes rather than encoding tags: this operation explicitly interprets them as UTF-8.
+ * Replacement validation is lazy, as CRuby's scrub is: an already-valid receiver never uses the replacement. */
+void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
+  Buf out = BUF_INIT;
+  const MStr *s;
+  const char *repl = "\xef\xbf\xbd";
+  long repl_len = 3, i = 0;
+  int checked = 0;
+  if (tag_of(recv) != MRBBC_STR) no_method("scrub", recv);
+  s = str_of(recv);
+  while (i < s->len) {
+    long span = utf8_span(s->p + i, s->len - i);
+    if (span > 0) {
+      buf_put(&out, s->p + i, (size_t)span);
+      i += span;
+    } else {
+      if (!checked && n == 1 && tag_of(replacement) != MRBBC_NIL) {
+        long j;
+        if (tag_of(replacement) != MRBBC_STR) {
+          char msg[160];
+          if (user_method(replacement, "to_str", 0) >= 0)
+            mrbbc_raise("NotImplementedError", "scrub to_str coercion is not lowered yet");
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(replacement));
+          mrbbc_raise("TypeError", msg);
+        }
+        repl = str_of(replacement)->p;
+        repl_len = str_of(replacement)->len;
+        for (j = 0; j < repl_len;) {
+          long part = utf8_span(repl + j, repl_len - j);
+          if (part < 0) mrbbc_raise("ArgumentError", "scrub replacement must be valid UTF-8");
+          j += part;
+        }
+      }
+      checked = 1;
+      buf_put(&out, repl, (size_t)repl_len);
+      i -= span;
+    }
+  }
+  *dst = new_str_value(out.p ? out.p : "", (long)out.n);
+  buf_release(&out);
+}
+
 /* The pattern a String stands for, escaped for Onigmo (the metacharacters are backslashed); the caller frees it. */
 static char *escape_literal(const MStr *s, long *n) {
   char *out = alloc((size_t)s->len * 2 + 1);
@@ -3132,6 +3199,21 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     const MAry *a = ary_of(recv);
     long i;
     if (ary_index(a, (long)int_of(idx), &i) && i < a->len) r = a->items[i];
+    *dst = r;
+    return;
+  }
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_STR) {
+    const MStr *s = str_of(recv), *pattern = str_of(idx);
+    long i;
+    if (pattern->len <= s->len) {
+      for (i = 0; i <= s->len - pattern->len; i++) {
+        if (memcmp(s->p + i, pattern->p, (size_t)pattern->len) == 0) {
+          /* String#[] returns a fresh, unfrozen copy, including an empty pattern or frozen receiver/pattern. */
+          r = new_str_value(pattern->p, pattern->len);
+          break;
+        }
+      }
+    }
     *dst = r;
     return;
   }
@@ -3404,6 +3486,25 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (str_of(recv)->len == 0) mrbbc_raise("ArgumentError", "empty string");
       r = int_value((unsigned char)str_of(recv)->p[0]);
       break;
+    case MRBBC_M_MAX: {
+      long i;
+      if (tag_of(recv) != MRBBC_ARY) no_method("max", recv);
+      r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
+      for (i = 1; i < ary_of(recv)->len; i++) {
+        const MV *item = &ary_of(recv)->items[i];
+        int greater;
+        if (tag_of(item) == MRBBC_INT && tag_of(&r) == MRBBC_INT) greater = int_of(item) > int_of(&r);
+        else if (is_num(item) && is_num(&r)) {
+          double x = num_double(item), y = num_double(&r);
+          if (isnan(x) || isnan(y)) mrbbc_raise("ArgumentError", "comparison of Float with Float failed");
+          greater = x > y;
+        } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) greater = str_order(item, &r) > 0;
+        else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) greater = strcmp(sym_of(item), sym_of(&r)) > 0;
+        else mrbbc_raise("NotImplementedError", "Array#max comparison of these values is not lowered yet");
+        if (greater) r = *item;
+      }
+      break;
+    }
     case MRBBC_M_POP:
       if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
       check_mutable(recv);
@@ -4186,9 +4287,35 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
   }
 }
 
+/* Array#index with an argument shares the index lowering, but compares values instead of String bytes. */
+static void array_index(MV *dst, const MV *recv, const MV *arg) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *arg;
+  *dst = nil_value();
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[2] = ary_of(&roots[0])->items[i];
+    int equal = value_eq(&roots[2], &roots[1]);
+    if (mrbbc_unwinding()) break;
+    if (equal) {
+      *dst = int_value(i);
+      break;
+    }
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 /* byteslice, index and rindex (lower_send's str_idx): the first argument is the index or pattern, the second (when n is
  * 2) the length or offset. A non-String pattern is a TypeError; an index converts as mrb_as_int does. */
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which) {
+  if (tag_of(recv) == MRBBC_ARY && which == MRBBC_S_INDEX) {
+    if (n != 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 2, expected 0..1)");
+    array_index(dst, recv, first);
+    return;
+  }
   const char *p;
   long len;
   if (tag_of(recv) != MRBBC_STR) {
@@ -4598,6 +4725,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
+      else if (strcmp(name, "max") == 0) method = MRBBC_M_MAX;
       else if (strcmp(name, "length") == 0) method = MRBBC_M_LENGTH;
       else if (strcmp(name, "to_s") == 0) method = MRBBC_M_TO_S;
       else if (strcmp(name, "inspect") == 0) method = MRBBC_M_INSPECT;
@@ -4627,7 +4755,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" : method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" : "filter";
+  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
+                     method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
+                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : "filter_map";
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4646,14 +4776,30 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   roots[1] = *blk;
   original_len = ary_of(&roots[0])->len;
   /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
-  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT || method == MRBBC_I_FILTER)
+  if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT || method == MRBBC_I_FILTER ||
+      method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < (method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     roots[3] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
-    if (method == MRBBC_I_MAP) mrbbc_ary_push(&roots[2], &roots[4]);
+    if (method == MRBBC_I_MAP ||
+        (method == MRBBC_I_FILTER_MAP && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE))
+      mrbbc_ary_push(&roots[2], &roots[4]);
+    if (method == MRBBC_I_FLAT_MAP) {
+      if (tag_of(&roots[4]) == MRBBC_ARY) {
+        long j;
+        for (j = 0; j < ary_of(&roots[4])->len; j++) {
+          roots[5] = ary_of(&roots[4])->items[j];
+          mrbbc_ary_push(&roots[2], &roots[5]);
+        }
+      } else {
+        if (user_method(&roots[4], "to_ary", 0) >= 0)
+          mrbbc_raise("NotImplementedError", "flat_map to_ary coercion is not lowered yet");
+        mrbbc_ary_push(&roots[2], &roots[4]);
+      }
+    }
     if (method == MRBBC_I_MAP_BANG) {
       roots[5] = int_value(i);
       mrbbc_setidx(&roots[0], &roots[5], &roots[4]);

@@ -1,0 +1,6 @@
+(lcnf test)
+(fun main (params) (locals 3)
+  (const 0 1)
+  (const 1 0)
+  (div 2 0 1)
+  (return 2))
