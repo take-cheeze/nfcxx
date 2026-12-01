@@ -156,6 +156,7 @@ static inline RClass *nfcx_class_of_value(MV v) {
 }
 
 /* the interpreter state. Builtin classes are RClass values with no program value. */
+static inline void nfcx_native_install(mrb_state *M);  /* mruby_native.h: the hook that runs native methods */
 static inline void nfcx_state_init(mrb_state *M) {
   M->object_class = nfcx_class_named("Object", 1);
   M->string_class = nfcx_class_named("String", 1);
@@ -166,6 +167,7 @@ static inline void nfcx_state_init(mrb_state *M) {
   M->nil_class = nfcx_class_named("NilClass", 1);
   M->true_class = nfcx_class_named("TrueClass", 1);
   M->false_class = nfcx_class_named("FalseClass", 1);
+  nfcx_native_install(M);
 }
 
 /* the value of a class: a program class is looked up once (a missing one raises NameError, as mrbbc_getconst does) */
@@ -335,7 +337,7 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
   }
 }
 
-/* the function type of a method (mruby's mrb_func_t); the registration is a no-op here, see mrb_define_module_function */
+/* the function type of a method (mruby's mrb_func_t): the registration and the calls are in mruby_native.h */
 typedef mrb_value (*mrb_func_t)(mrb_state *M, mrb_value self);
 /* GC protection: the runtime's collector scans its own frames, so a value held in C needs no registration here */
 static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v; }
@@ -344,10 +346,18 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
 #define MRB_INT_MAX INT64_MAX
-#define MRB_ARGS_REQ(n) ((n) & 0x1f)
-#define MRB_ARGS_ARG(r, o) (((r) & 0x1f) | (((o) & 0x1f) << 5))
-#define MRB_ARGS_ANY() (0x1f << 10)
-#define MRB_ARGS_NONE() 0
+/* the aspec of a method (mruby 4.0's bits: a block 0, a block not taken 23, keywords 1-6, rest 12, post 7-11, optional 13-17,
+ * required 18-22), so a native gem's MRB_ARGS_* arguments mean what they mean in mruby */
+typedef uint32_t mrb_aspec;
+#define MRB_ARGS_REQ(n) ((mrb_aspec)((n) & 0x1f) << 18)
+#define MRB_ARGS_OPT(n) ((mrb_aspec)((n) & 0x1f) << 13)
+#define MRB_ARGS_ARG(n1, n2) (MRB_ARGS_REQ(n1) | MRB_ARGS_OPT(n2))
+#define MRB_ARGS_REST() ((mrb_aspec)(1 << 12))
+#define MRB_ARGS_POST(n) ((mrb_aspec)((n) & 0x1f) << 7)
+#define MRB_ARGS_BLOCK() ((mrb_aspec)1)
+#define MRB_ARGS_NOBLOCK() ((mrb_aspec)(1 << 23))
+#define MRB_ARGS_ANY() MRB_ARGS_REST()
+#define MRB_ARGS_NONE() ((mrb_aspec)0)
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {
@@ -389,8 +399,6 @@ static inline void mrb_ary_set(mrb_state *M, mrb_value ary, mrb_int i, mrb_value
   else mrbbc_ary_set(&ary, (long)i, &v);
 }
 /* module and constant definitions belong to a gem's init, which this layer does not run: they name the class and do nothing */
-static inline RClass *mrb_define_module(mrb_state *M, const char *name) { (void)M; return nfcx_class_named(name, 0); }
-template <class F> static inline void mrb_define_module_function(mrb_state *M, RClass *c, const char *name, F func, int aspec) { (void)M; (void)c; (void)name; (void)func; (void)aspec; }
 /* host constants (a gem's own constants, such as Marshal::MAJOR_VERSION): kept by name in one table. The table has no module
  * namespace yet: two constants of the same name in different modules collide. */
 struct nfcx_host_const { const char *name; MV v; };
@@ -405,7 +413,14 @@ static inline int nfcx_host_const_find(const char *name, MV *out) {
 }
 static inline void mrb_define_const(mrb_state *M, RClass *c, const char *name, mrb_value v) {
   int i;
-  (void)M; (void)c;
+  (void)M;
+  /* a class or module the program or a gem makes holds the constant; Object's constants are top-level ones; any other name
+   * (a host constant without a class here) goes to the table below */
+  if (c != NULL) {
+    mrb_value cv = mrb_obj_value(c);
+    if (mrbbc_tag(&cv) == MRBBC_CLS) { mrbbc_setconst(&cv, name, &v); return; }
+    if (c == M->object_class) { mrbbc_setconst_object(name, &v); return; }
+  }
   for (i = 0; i < nfcx_host_count; i++) {
     if (strcmp(nfcx_host_table[i].name, name) == 0) { nfcx_host_table[i].v = v; return; }
   }
@@ -463,33 +478,35 @@ static inline double mrb_float(mrb_value v) { (void)v; mrbbc_raise("NotImplement
 static inline mrb_value mrb_bint_new_int64(mrb_state *M, int64_t i) { return mrb_fixnum_value((mrb_int)i); (void)M; }
 /* the argument parser and string builders are not here yet: they raise when called */
 /* the argument parser: the module functions that take arguments are not run through it yet, so this raises */
-static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) { (void)M; (void)fmt; mrbbc_raise("NotImplementedError", "mrb_get_args is not in the compatibility layer yet"); return 0; }
 static inline void mrb_str_buf_cat(mrb_state *M, mrb_value s, const char *p, size_t n) { (void)M; mrbbc_str_append(&s, p, (long)n); }
 static inline void mrb_str_resize(mrb_state *M, mrb_value s, mrb_int n) { (void)M; mrbbc_str_resize(&s, (long)n); }
 
 /* calls: a program method of a program object is run through the runtime's dispatch (mrbbc_find_send gives its number,
  * mrbbc_user_call runs it). A method the program does not define is NoMethodError for now: builtin dispatch is milestone 2. */
-static inline mrb_value mrb_funcall_argv(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv) {
+/* a call with a block (blk: a block value, or a Symbol as &:name gives, or nil for none) */
+static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
   const char *name = mrbbc_sym_name((long)sym);
   mrb_value ret;
   mrb_value *vec = (mrb_value *)malloc(sizeof(mrb_value) * (size_t)(argc + 1));
   int id;
-  (void)M;
   vec[0] = recv;
   for (mrb_int i = 0; i < argc; i++) vec[i + 1] = argv[i];
-  id = mrbbc_find_send(&recv, name, (long)argc, 0);
+  /* send's lookup, as mruby's funcall: visibility is not checked (initialize is private, and a C caller may call it) */
+  id = mrbbc_find_any(&recv, name, (long)argc, 0);
   if (id < 0) {
     mrb_value out;
     free(vec);
     if (nfcx_builtin(M, recv, name, argc, argv, &out)) return out;
+    /* mruby's Object#initialize takes no arguments and does nothing */
+    if (strcmp(name, "initialize") == 0 && argc == 0) return mrb_nil_value();
     mrbbc_no_method(&recv, name);
   }
-  {
-    MV blk = mrb_nil_value();  /* no block: the runtime passes a nil block, as call_user does */
-    mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
-  }
+  mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
   free(vec);
   return ret;
+}
+static inline mrb_value mrb_funcall_argv(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv) {
+  return mrb_funcall_with_block(M, recv, sym, argc, argv, mrb_nil_value());
 }
 static inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   mrb_value args[16];
@@ -550,6 +567,9 @@ static inline void mrb_gc_arena_restore(mrb_state *M, int idx) { (void)M; (void)
 static inline int mrb_obj_equal(mrb_state *M, mrb_value a, mrb_value b) { (void)M; return memcmp(&a, &b, sizeof a) == 0; }
 static inline int mrb_obj_eq(mrb_state *M, mrb_value a, mrb_value b) { return mrb_obj_equal(M, a, b); }
 static inline mrb_int mrb_obj_id(mrb_value v) { return (mrb_int)(intptr_t)mrbbc_obj_identity(&v); }
+
+/* native mrbgems: method registration, mrb_get_args, yield, C data (see mruby_native.h) */
+#include "mruby_native.h"
 
 #endif
 

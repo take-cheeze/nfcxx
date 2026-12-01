@@ -112,6 +112,39 @@
       "template": "mrb_str_new_cstr($m, $0)",
       "caveat": "the encoding argument is dropped: mruby strings carry no encoding, so the bytes are kept and the result is not tagged (as rb_enc_str_new)"
     },
+    "rb_enc_asciicompat": {
+      "kind": "template",
+      "arity": 1,
+      "ignored_args": [0],
+      "template": "1",
+      "caveat": "always true: the fork's encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible; the encoding argument is a lookup with no effect, so it is dropped"
+    },
+    "rb_enc_name": {
+      "kind": "template",
+      "arity": 1,
+      "needs_mrb": false,
+      "template": "(($0)->name)",
+      "caveat": "the fork's rb_encoding is a struct whose name is the CRuby name (encoding.h: ASCII-8BIT, UTF-8 or US-ASCII); the encoding is not NULL (rb_enc_get returns one)"
+    },
+    "rb_enc_str_coderange": {
+      "kind": "template",
+      "arity": 1,
+      "needs_mrb": false,
+      "template": "nfcx_enc_coderange($0)",
+      "caveat": "CRuby's coderange by byte scan (nfcx_enc.h): UTF-8 is checked per RFC 3629, ASCII-8BIT is valid, US-ASCII with a high byte is broken; the coderange is recomputed on each call (CRuby caches it)"
+    },
+    "ENC_CODERANGE_UNKNOWN": {"kind": "expr", "mruby": "0", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h)"},
+    "ENC_CODERANGE_7BIT": {"kind": "expr", "mruby": "(1 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h): all bytes ASCII"},
+    "ENC_CODERANGE_VALID": {"kind": "expr", "mruby": "(2 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h): valid in its encoding"},
+    "ENC_CODERANGE_BROKEN": {"kind": "expr", "mruby": "(3 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h): an invalid byte sequence in its encoding"},
+    "T_FILE": {"kind": "expr", "mruby": "MRB_TT_FILE", "type_check": "exact", "caveat": "mruby-io's IO objects are MRB_TT_FILE (include/mruby/value.h)"},
+    "rb_ary_includes": {"kind": "template", "arity": 2, "needs_mrb": true, "template": "mrb_funcall_argv($m, $0, mrb_intern_cstr($m, \"include?\"), 1, (mrb_value[]){$1})", "caveat": "Array#include? by ==, as CRuby's rb_ary_includes (Qtrue or Qfalse)"},
+    "rb_io_flush": {"kind": "template", "arity": 1, "needs_mrb": true, "template": "mrb_funcall_argv($m, $0, mrb_intern_cstr($m, \"flush\"), 0, NULL)", "caveat": "calls flush on the IO (mruby-io); the result is the IO, as in CRuby"},
+    "rb_io_close": {"kind": "template", "arity": 1, "needs_mrb": true, "template": "mrb_funcall_argv($m, $0, mrb_intern_cstr($m, \"close\"), 0, NULL)", "caveat": "calls close on the IO (mruby-io), as rb_io_close"},
+    "rb_io_getbyte": {"kind": "template", "arity": 1, "needs_mrb": true, "template": "mrb_funcall_argv($m, $0, mrb_intern_cstr($m, \"getbyte\"), 0, NULL)", "caveat": "calls getbyte on the IO (mruby-io): an Integer or nil"},
+    "rb_io_get_write_io": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "($0)", "caveat": "the fork has one object per IO (mrb_io keeps fd2 for a separate write descriptor): the IO is its own write IO"},
+    "rb_io_descriptor": {"kind": "template", "arity": 1, "needs_mrb": true, "template": "mrb_io_fileno($m, $0)", "caveat": "the IO's descriptor (mrb_io_fileno in mruby-io/src/io.c); an IO that is closed raises as mruby-io does"},
+    "rb_syserr_fail": {"kind": "template", "arity": 2, "needs_mrb": true, "ignored_args": [0], "template": "mrb_sys_fail($m, $1)", "caveat": "mruby raises SystemCallError from the current errno (mrb_sys_fail); the errno argument is not passed, so the caller must have set errno as the CRuby call expects"},
     "rb_external_str_new_with_enc": {
       "kind": "template",
       "arity": 3,

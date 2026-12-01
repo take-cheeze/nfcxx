@@ -4894,6 +4894,16 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
 }
 
 /* A block is either a closure of the module or a Symbol as vm.c's SENDB accepts (&:first, for example). */
+/* Native methods: the hook of the gem that registered them (see mrbrt.h). */
+static MrbbcNativeHook native_hook = NULL;
+void mrbbc_set_native_hook(MrbbcNativeHook hook) { native_hook = hook; }
+void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
+  if (id < MRBBC_NATIVE_ID_BASE) return;
+  if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
+    mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
+}
+
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   MV roots[1];
   MrbbcGCFrame frame;

@@ -702,6 +702,7 @@ jobs:
             - "tools/mrbbc/**"
             - "tests/mrbbc/**"
             - "bc2cpp/tools/mrbc_rb/**"
+            - "bc2cpp/tools/bc2cpp/backend.rb"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-qbe-emit.rb"
@@ -743,6 +744,7 @@ jobs:
               tests/mrbbc/overlay/run.sh
               ruby tests/mrbbc/discovery/run.rb
               bundle exec tests/mrbbc/lower/run.sh
+              tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: lowering under GC stress (value 8)
             run: MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
           - name: runtime and lowering (value 4)
