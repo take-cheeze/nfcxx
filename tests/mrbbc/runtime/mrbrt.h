@@ -252,7 +252,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
-                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG };
+                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG,
+                  MRBBC_S_ANYBITS, MRBBC_S_ALLBITS, MRBBC_S_NOBITS };
 /* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
  * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
