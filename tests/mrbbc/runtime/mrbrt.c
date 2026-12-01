@@ -4920,10 +4920,11 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  int bytes = method == MRBBC_I_EACH_BYTE;
+  int chars = method == MRBBC_I_EACH_CHAR;
+  int bytes = method == MRBBC_I_EACH_BYTE || chars;
   const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
-                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : "each_byte";
+                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : chars ? "each_char" : "each_byte";
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4950,7 +4951,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
-    roots[3] = bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
+    /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
+    roots[3] = chars ? new_str_value(str_of(&roots[0])->p + i, 1) :
+               bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
                i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);

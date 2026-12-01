@@ -1463,7 +1463,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "flat_map" || name == "filter_map" || name == "each_byte");
+                          name == "flat_map" || name == "filter_map" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
@@ -1606,7 +1606,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
-                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : 8;
+                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : 10;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
