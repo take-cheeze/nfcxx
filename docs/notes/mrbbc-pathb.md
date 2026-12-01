@@ -184,6 +184,16 @@ and blockless `Array#max` support. Verdict/action memoization is checked after a
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
 
+`tests/bc2cpp/mrbbc_rescue.rb` covers method-level rescue (mrb_lower.cpp, the protected region). A method whose catch table is
+one `rescue` handler runs its protected range as a function run by `mrbbc_protect`, sharing the frame. A return inside
+the region, a fall-through and a jump out are status words the outer function dispatches on. EXCEPT, RESCUE and RAISEIF
+use the runtime's recorded error. The test compares four shapes with CRuby (24 cases, 144 checks). `ensure`, several
+handlers, and a jump into the region are refused.
+
+`tests/bc2cpp/mrbbc_discourse_host.rb` compiles the pinned `normalize_host` and `parse_uri`, which rescue Addressable's
+`InvalidURIError`, against a deterministic Addressable fixture (19 cases, 114 checks). With it the URL helpers are all
+covered, except the overlay's class-variable guard.
+
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
 predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
 204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
@@ -385,8 +395,9 @@ and refusal cases in all layouts with normal/stress GC; its nine positive messag
 against the pinned interpreter.
 
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. Rescue and the rescued exception objects came later (see the section below); the
-wider exception API remains unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+coercion are explicitly refused. A method's single `rescue` clause is lowered as a protected region (see the rescue paragraph below); catch tables
+for ensure, several handlers, and blocks or class bodies remain refused, as do exception instances and the wider exception
+API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -1104,6 +1115,18 @@ Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), t
 nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
+
+### Main-program rescue, exception objects, Struct and File.open
+
+A single `rescue` clause in the main program lowers as a protected region too (the same mechanism as a method's). The
+rescued value is an exception object of the rescued class, whose `mesg` instance variable holds the message, so
+`e.message` works and `raise e` re-raises it. `Struct.new` of literal member names, `File.open(path[, mode]) { |io| ... }`
+with `io.read`, and the Array/Hash primitives `reverse`, `reverse_each`, `each_with_index`, `key?` and `Hash.new { }` with a
+closed default proc are lowered here too. A block call's fall-through out of a protected region goes through the region's
+exit trampoline, as every other exit does.
+
+Still refused: nested rescue clauses (a rescue inside another rescue's region, or a `break` out of a region in a loop),
+`ensure`, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ## Deviations from mruby
 

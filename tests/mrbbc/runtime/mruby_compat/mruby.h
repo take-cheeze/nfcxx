@@ -30,6 +30,7 @@ struct RClass {
   MV v;
   const char *name;
   int builtin;
+  int singleton;  /* the singleton class of a value (mrb_singleton_class_ptr): its methods are singleton methods */
   struct RClass *next;
   /* iclass fields (mruby's ancestry walk): a class is not an iclass, and has no super here */
   int tt;
@@ -528,7 +529,11 @@ static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va
   for (const char *f = fmt; *f && k < sizeof buf - 1; f++) {
     if (*f != '%') { buf[k++] = *f; continue; }
     f++;
-    if (*f == 'S') {
+    if (*f == 'C') {
+      RClass *cls = va_arg(ap, RClass *);
+      const char *t = cls != NULL ? cls->name : "?";
+      while (*t && k < sizeof buf - 1) buf[k++] = *t++;
+    } else if (*f == 'S') {
       mrb_value v = va_arg(ap, mrb_value);
       char tmp[64];
       const char *t = "?";

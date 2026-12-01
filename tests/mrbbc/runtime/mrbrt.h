@@ -81,6 +81,12 @@ long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
 typedef struct MrbbcCallError { char kind[96], message[256]; } MrbbcCallError;
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
+/* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
+ * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
+ * non-class is no match); RAISEIF raises the recorded error again. */
+void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
+void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
+void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
 int mrbbc_tag(const MV *v);
@@ -99,11 +105,7 @@ typedef struct MrbbcGCFrame {
   long n;
   void *pin;
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
-  void *handler;     /* the innermost exception handler when the frame was entered (restored by mrbbc_gc_leave) */
 } MrbbcGCFrame;
-/* The record of a rescue region's exception handler (mrbrt.c, MrbbcHandler): the lowering allocas this many bytes for each
- * region of a function, once, in its prologue (the lowered code calls _setjmp on it). */
-#define MRBBC_HANDLER_BYTES 512
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
@@ -260,8 +262,8 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST, MRBBC_M_REVERSE,
-                    MRBBC_M_MESSAGE,
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
+                    MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
@@ -323,13 +325,6 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method);
 /* each_with_object yields the element/pair with extra and returns extra. Lowered closure blocks are supported;
  * Symbol blocks and blockless enumeration remain unsupported. */
 void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int method);
-/* Array#reverse_each and Array#each_with_index with a closed or Symbol block; dst = recv (a Hash receiver is refused). */
-void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
-void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
-/* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
-void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
-/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class). */
-void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* The Hash and Array accessor builtins (enum mrbbc_access): Hash#fetch (a key and an optional default; a missing key
  * without one is KeyError "Key not found: ...", as the hash-ext fetch gives) and Hash#delete (the value, nil when
  * missing; a frozen hash cannot be modified, as hash_modify gives), each without a block; Array#fetch (an index and
@@ -477,4 +472,16 @@ void mrbbc_str_append(MV *s, const char *p, long n);
 }
 #endif
 
+/* Array#reverse_each and Array#each_with_index with a closed or Symbol block; dst = recv (a Hash receiver is refused). */
+void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
+/* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
+void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
+/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class). */
+void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
+void mrbbc_struct_new(MV *dst);
+void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
+/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). */
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
 #endif /* MRBBC_MRBRT_H */

@@ -19,6 +19,8 @@
 typedef bool mrb_bool;
 
 /* the frame of the native call in progress (the innermost one is the top of nfcx_frames) */
+/* File-scope state is inline (one copy for the whole program, as C++17 variables): a gem's translation units register into and
+ * read the same method registry, frames and data domain. */
 typedef struct nfcx_frame {
   mrb_value self;
   mrb_int argc;            /* the arguments, not counting self */
@@ -26,9 +28,9 @@ typedef struct nfcx_frame {
   mrb_value blk;           /* the block, or nil */
 } nfcx_frame;
 
-static nfcx_frame *nfcx_frames = NULL;
-static int nfcx_frame_n = 0, nfcx_frame_cap = 0;
-static mrb_state *nfcx_M = NULL;
+inline nfcx_frame *nfcx_frames = NULL;
+inline int nfcx_frame_n = 0, nfcx_frame_cap = 0;
+inline mrb_state *nfcx_M = NULL;
 
 static inline nfcx_frame *nfcx_top_frame(void) {
   if (nfcx_frame_n == 0) mrbbc_raise("RuntimeError", "a native method's argument is read outside a native method");
@@ -41,8 +43,8 @@ typedef struct nfcx_native {
   mrb_aspec aspec;
 } nfcx_native;
 
-static nfcx_native *nfcx_natives = NULL;
-static int nfcx_native_n = 0, nfcx_native_cap = 0;
+inline nfcx_native *nfcx_natives = NULL;
+inline int nfcx_native_n = 0, nfcx_native_cap = 0;
 
 static inline int nfcx_native_add(mrb_func_t fn, mrb_aspec aspec) {
   if (nfcx_native_n == nfcx_native_cap) {
@@ -183,6 +185,23 @@ static inline void mrb_define_class_method(mrb_state *M, RClass *c, const char *
 /* a module function is a singleton method here; mruby's private instance copy is not made */
 static inline void mrb_define_module_function(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) {
   mrb_define_class_method(M, c, name, fn, aspec);
+}
+
+/* ---- method tables: rows of a static table, as the fork's ROM method tables (MRB_MT_ENTRY) are ----
+ * A row names its method in Ruby spelling ("fill_rect", "width=", "empty?"), where the fork's row names a presym id; the
+ * fork's presym list is its build's, so a gem's rows are written with the names. nfcx_mt_define registers each row. */
+typedef struct nfcx_mt_row {
+  mrb_func_t fn;
+  const char *name;
+  mrb_aspec aspec;
+} nfcx_mt_row;
+#define NFCX_MT_ENTRY(fn, name, aspec) { (fn), (name), (aspec) },
+
+static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *rows, size_t n, int singleton) {
+  mrb_value t = nfcx_method_target(c);
+  size_t i;
+  (void)M;
+  for (i = 0; i < n; i++) nfcx_define(&t, singleton, rows[i].name, rows[i].fn, rows[i].aspec);
 }
 
 /* ---- the argument parser: mrb_get_args ----
@@ -351,7 +370,7 @@ typedef struct nfcx_data_box {
   const mrb_data_type *t;
 } nfcx_data_box;
 
-static const char nfcx_data_domain_tag = 0;
+inline const char nfcx_data_domain_tag = 0;
 static const char nfcx_data_ivar[] = "__nfcx_data";
 
 static inline void nfcx_data_release(void *box_v) {
@@ -428,5 +447,52 @@ static inline mrb_value mrb_hash_fetch(mrb_state *M, mrb_value h, mrb_value key,
 static inline mrb_sym mrb_intern_static(mrb_state *M, const char *s, size_t n) { return mrb_intern(M, s, n); }
 static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return mrbbc_sym_name((long)s); }
 static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { return mrb_obj_respond_to_sym(M, v, s) != 0; }
+
+/* ---- the fork's ROM method tables (class.h's MRB_MT_ENTRY / MRB_MT_INIT_ROM), with names for the presyms ----
+ * The fork's MRB_SYM(x) is a presym id from its build. Here the same spelling is the name: MRB_SYM(x) is "x", and the
+ * suffix forms are "x!", "x?" and "x=". A table source compiles unchanged; its rows are the mrb_mt_entry rows of this layer. */
+#define MRB_SYM(n) #n
+#define MRB_SYM_B(n) #n "!"
+#define MRB_SYM_Q(n) #n "?"
+#define MRB_SYM_E(n) #n "="
+#define MRB_GVSYM(n) "$" #n
+#define MRB_IVSYM(n) "@" #n
+#define MRB_CVSYM(n) "@@" #n
+#define MRB_ERROR_SYM(n) #n
+#define MRB_MT_PRIVATE (1u << 25)
+#define MRB_MT_FUNC (1u << 24)
+#define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
+typedef struct mrb_mt_entry {
+  mrb_func_t fn;
+  const char *key;   /* the method's name */
+  uint32_t flags;    /* the aspec, with MRB_MT_PRIVATE (visibility is not kept yet: a private row is public here) */
+} mrb_mt_entry;
+#define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },
+#define MRB_MT_INIT_ROM(mrb, cls, entries) nfcx_mt_init_rom((mrb), (cls), (entries), sizeof(entries) / sizeof((entries)[0]))
+
+/* the singleton class of a value: the same class, whose method definitions are singleton methods */
+static inline RClass *mrb_singleton_class_ptr(mrb_state *M, mrb_value v) {
+  RClass *c = nfcx_class_of_value(v);
+  RClass *s = (RClass *)calloc(1, sizeof *s);
+  (void)M;
+  if (s == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  *s = *c;
+  s->next = NULL;
+  s->singleton = 1;
+  return s;
+}
+
+static inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) {
+  mrb_value t = nfcx_method_target(c);
+  size_t i;
+  (void)M;
+  for (i = 0; i < n; i++)
+    nfcx_define(&t, c->singleton, rows[i].key, rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
+}
+
+static inline mrb_value mrb_bool_value(mrb_bool b) { return b ? mrb_true_value() : mrb_false_value(); }
+
+/* an exception class by its name (MRB_ERROR_SYM): for raising with mrb_raise and mrb_raisef */
+static inline RClass *mrb_exc_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 
 #endif
