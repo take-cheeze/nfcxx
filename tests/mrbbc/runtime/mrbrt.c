@@ -128,6 +128,7 @@ typedef struct MAry {
 typedef struct MHash {
   long len, cap;
   MV *keys, *vals;
+  MV dflt; /* the default proc of Hash.new { }: a BLK value, or nil when there is none */
 } MHash;
 static MHash *hash_of(const MV *v);
 
@@ -170,6 +171,10 @@ typedef struct MClass {
   struct MClass *next;
   int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  int anon;             /* a Struct class not yet named by a constant */
+  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
+  long nsmembers;
 } MClass;
 
 typedef struct MObj {
@@ -182,7 +187,7 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_COUNT };
+       BC_TYPE_ERROR, BC_STRUCT, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -857,6 +862,18 @@ void mrbbc_super_nil(MV *dst) {
   *dst = nil_value();
 }
 
+/* new of a Struct class with no initialize of its own: the arguments are the members, in order (missing ones are nil) */
+static void struct_init(const MV *obj, long argc, long kw) {
+  MClass *c = obj_of(obj)->cls;
+  long i;
+  if (kw == 1) mrbbc_raise("NotImplementedError", "keyword arguments to a Struct are not lowered yet");
+  if (argc > c->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
+  for (i = 0; i < c->nsmembers; i++) {
+    MV v = i < argc ? obj[1 + i] : nil_value();
+    mrbbc_setiv(obj, c->smembers[i], &v);
+  }
+}
+
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
   if (tag_of(obj) == MRBBC_REGEXP) {
@@ -866,6 +883,10 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
   }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL) return check_arity(d, argc, kw);
+  if (obj_of(obj)->cls->is_struct) {
+    struct_init(obj, argc, kw);
+    return -1;
+  }
   if (argc + (kw == 1) != 0) {
     char msg[128];
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc + (kw == 1));
@@ -990,12 +1011,14 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "ArgumentError") == 0) return builtin_cls(BC_ARGUMENT_ERROR);
   if (strcmp(name, "TypeError") == 0) return builtin_cls(BC_TYPE_ERROR);
   if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
+  if (strcmp(name, "Hash") == 0) return builtin_cls(BC_HASH);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
@@ -1036,6 +1059,10 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     c->consts = e;
   }
   e->val = *val;
+  if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
+    cls_of(val)->name = name;
+    cls_of(val)->anon = 0;
+  }
 }
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
@@ -1083,6 +1110,9 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_ARRAY))
     mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
+  /* Hash.new without a block (a default value or capacity argument) is not lowered; Hash.new { } is mrbbc_hash_new_blk */
+  if (cls_of(cls) == builtin_cls(BC_HASH))
+    mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
   if (cls_of(cls) == builtin_cls(BC_STRING))
@@ -1093,6 +1123,8 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_MATCH)) mrbbc_raise("NoMethodError", "undefined method 'new' for class MatchData");
+  if (cls_of(cls) == builtin_cls(BC_STRUCT))
+    mrbbc_raise("NotImplementedError", "Struct.new with member names the program computes is not lowered yet");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -2186,6 +2218,7 @@ void mrbbc_hash_new(MV *dst, long cap) {
   MHash *h = gc_alloc(GC_HASH, sizeof *h);
   MV v;
   h->len = 0;
+  h->dflt = nil_value();
   h->cap = cap > 0 ? cap : 0;
   h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
   h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
@@ -3326,12 +3359,32 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
   mrbbc_gc_leave(&frame);
 }
 
+/* A missing key of a Hash with a default proc (Hash.new { |h, k| }): the proc is yielded the hash and the key, and its value
+ * is the [] result. The proc is closed (mrb_lower.cpp, hash_default_closed), so it reads no frame of its creator. */
+static void hash_default(MV *dst, const MV *recv, const MV *key) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *key;
+  roots[2] = hash_of(&roots[0])->dflt;
+  roots[5] = roots[0]; /* argv[1] the hash, argv[2] the key; argv[0] (roots[4]) is the block's self */
+  roots[6] = roots[1];
+  mrbbc_yield(&roots[3], &roots[2], &roots[4], 2);
+  *dst = roots[3];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   MV r;
   r = nil_value();
   if (tag_of(recv) == MRBBC_HASH) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
+    if (k < 0 && tag_of(&h->dflt) == MRBBC_BLK) {
+      hash_default(dst, recv, idx);
+      return;
+    }
     *dst = k < 0 ? r : h->vals[k];
     return;
   }
@@ -3461,7 +3514,7 @@ static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError"};
+                                               "TypeError", "Struct"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3606,6 +3659,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
       else no_method("bytesize", recv);
       break;
+    case MRBBC_M_MESSAGE:
+      if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
+      mrbbc_getiv(dst, recv, "mesg");
+      return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
@@ -3685,6 +3742,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       }
       break;
     }
+    case MRBBC_M_REVERSE: {
+      /* Array#reverse: a new Array of the elements from the last, unfrozen; String#reverse is not lowered */
+      int mark;
+      long k;
+      if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#reverse is not lowered yet");
+      if (tag_of(recv) != MRBBC_ARY) no_method("reverse", recv);
+      r = new_ary_value(ary_of(recv)->len);
+      mark = gc_protect(&r);
+      for (k = ary_of(recv)->len - 1; k >= 0; k--) mrbbc_ary_push(&r, &ary_of(recv)->items[k]);
+      gc_unprotect(mark);
+      break;
+    }
     case MRBBC_M_LAST:
       if (tag_of(recv) != MRBBC_ARY) no_method("last", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value();
@@ -3739,6 +3808,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         long k;
         n = gc_alloc(GC_HASH, sizeof *n);
         n->len = h->len;
+        n->dflt = h->dflt;
         n->cap = h->len;
         n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
         n->vals = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
@@ -5105,6 +5175,86 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
   mrbbc_gc_leave(&frame);
 }
 
+/* The block of an Array iteration with a block of one or two arguments (the checks of mrbbc_iter and mrbbc_iter2). */
+static void iter_block_check(const MV *blk) {
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
+    char message[128];
+    if (tag_of(blk) == MRBBC_OBJ && user_method(blk, "to_proc", 0) >= 0)
+      mrbbc_raise("NotImplementedError", "block to_proc coercion is not lowered yet");
+    snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
+    mrbbc_raise("TypeError", message);
+  }
+}
+
+/* Array#reverse_each with a block: the block gets each element from the last to the first, reading the live array
+ * (an index past its end is nil), and the value is the receiver (mruby's Enumerable version, which calls to_a: the Array
+ * itself). A Hash receiver is refused. */
+void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) != MRBBC_ARY) no_method("reverse_each", recv);
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  for (i = ary_of(&roots[0])->len - 1; i >= 0; i--) {
+    /* roots[3] is argv[0] (the self, set by the yield), roots[4] the element */
+    roots[4] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
+    mrbbc_yield(&roots[2], &roots[1], &roots[3], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#each_with_index with a block: the block gets each element and its index, reading the live array as each does,
+ * and the value is the receiver. A Hash receiver is refused. */
+void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) != MRBBC_ARY) no_method("each_with_index", recv);
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    /* roots[4] is argv[0] (the self), roots[5] the element and roots[6] the index */
+    roots[5] = ary_of(&roots[0])->items[i];
+    roots[6] = int_value(i);
+    mrbbc_yield(&roots[2], &roots[1], &roots[4], 2);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* recv.key?(key) of a Hash; any other receiver has no key?, so it is a NoMethodError. */
+void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key) {
+  if (tag_of(recv) != MRBBC_HASH) no_method("key?", recv);
+  *dst = bool_value(hash_index(hash_of(recv), key) >= 0);
+}
+
+/* Hash.new with a block: a new empty Hash whose default proc is the block. The receiver must be the builtin Hash class;
+ * the lowering passes only a closed block (hash_default_closed in mrb_lower.cpp). */
+void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) != builtin_cls(BC_HASH)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Hash.new with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *blk;
+  mrbbc_hash_new(&roots[1], 0);
+  hash_of(&roots[1])->dflt = roots[0];
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 static void str_reserve(MStr *s, size_t need) {
   size_t cap = s->cap;
   char *p;
@@ -5365,6 +5515,87 @@ static void host_write(MV *dst, int fd, const MV *data, int owned) {
 }
 #endif
 
+/* ---- Struct: the classes of Struct.new with literal member names (the lowering gives each accessor its method number) ---- */
+void mrbbc_struct_new(MV *dst) {
+  MClass *c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = "Struct";
+  c->super = builtin_cls(BC_STRUCT);
+  c->is_struct = 1;
+  c->anon = 1;
+  set_obj(dst, MRBBC_CLS, c);
+}
+
+/* One member: its reader and writer (defined as the lowered accessors of their ids), and its ivar key, which is the order
+ * of the positional arguments of new */
+void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id) {
+  MClass *c = cls_of(cls);
+  const char **m;
+  mrbbc_def_in(cls, name, (int)get_id, 0, 0, 2);
+  mrbbc_def_in(cls, setter, (int)set_id, 1, 1, 2);
+  m = realloc(c->smembers, (size_t)(c->nsmembers + 1) * sizeof *m);
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  c->smembers = m;
+  c->smembers[c->nsmembers++] = ivar;
+}
+
+#if MRBBC_LIBUV
+/* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
+ * content (io.read, once: a second read is ""). The block's value is the result. The IO is closed when the block returns, so a
+ * read after it raises IOError, as CRuby does. */
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  const char *path;
+  MObj *o;
+  MV closed;
+  int fd;
+  if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method("open", recv);
+  if (n < 1 || n > 2) mrbbc_raise("NotImplementedError", "this File.open form is not lowered yet");
+  if (n == 2) {
+    const MStr *m = tag_of(&args[1]) == MRBBC_STR ? str_of(&args[1]) : NULL;
+    if (m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b')))
+      mrbbc_raise("NotImplementedError", "File.open with this mode is not lowered yet");
+  }
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
+  path = host_string(&args[0], 1);
+  fd = mrbbc_uv_open(path, 0);
+  if (fd < 0) host_error(fd);
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[1] = *blk;
+  host_read(&roots[2], fd, 1);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[3], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  /* the yield's argument vector: argv[0] is the block's self (mrbbc_blk_args), the argument is argv[1] */
+  roots[4] = nil_value();
+  roots[5] = roots[3];
+  mrbbc_yield(dst, &roots[1], &roots[4], 1);
+  closed = bool_value(1);
+  mrbbc_setiv(&roots[3], "file_closed", &closed);
+  mrbbc_gc_leave(&frame);
+}
+
+/* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
+static void host_file_read(MV *dst, const MV *io, const char *name, long argc) {
+  MV data, empty, closed;
+  if (strcmp(name, "read") != 0 || argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
+  mrbbc_getiv(&closed, io, "file_closed");
+  if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+  mrbbc_getiv(&data, io, "file_data");
+  *dst = new_str_value(str_of(&data)->p, str_of(&data)->len);
+  empty = new_str_value("", 0);
+  mrbbc_setiv(io, "file_data", &empty);
+}
+#else
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
+  (void)dst; (void)recv; (void)args; (void)n; (void)blk;
+  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+}
+#endif
+
 void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const char *name) {
 #if MRBBC_LIBUV
   MV roots[3];
@@ -5392,6 +5623,8 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
                (is_file && (strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 || strcmp(name, "executable?") == 0)))) {
       *dst = bool_value(mrbbc_uv_test(path, is_file ? name : "directory?"));
     } else no_method(name, &roots[0]);
+  } else if (tag_of(&roots[0]) == MRBBC_OBJ && ivar_defined(&roots[0], "file_data")) {
+    host_file_read(dst, &roots[0], name, argc);
   } else {
     for (i = 0; i < 3; i++) {
       if (tag_of(&host_streams[i]) != MRBBC_NIL && same_value(&roots[0], &host_streams[i])) fd = i;
@@ -5475,19 +5708,36 @@ void mrbbc_method_frame(MrbbcGCFrame *f) {
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
  * (A::B) by its full name, any other by the constant (a core class, or a class of the program). */
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
+  MV klass, msg;
+  MObj *o;
   MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : NULL;
   if (c != NULL) {
-    set_obj(dst, MRBBC_CLS, c);
-    return;
+    set_obj(&klass, MRBBC_CLS, c);
+  } else {
+    mrbbc_getconst(&klass, error->kind);
   }
-  mrbbc_getconst(dst, error->kind);
+  /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = cls_of(&klass);
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(dst, MRBBC_OBJ, o);
+  /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
+   * unrooted across that allocation. Storing into the existing ivar does not allocate. */
+  msg = nil_value();
+  mrbbc_setiv(dst, "mesg", &msg);
+  mrbbc_str_new(&msg, error->message, (long)strlen(error->message));
+  mrbbc_setiv(dst, "mesg", &msg);
 }
 
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
   int hit = 0;
-  if (tag_of(exc_class) == MRBBC_CLS && tag_of(klass) == MRBBC_CLS) {
+  MClass *from = NULL;
+  if (tag_of(exc_class) == MRBBC_OBJ) from = obj_of(exc_class)->cls;
+  else if (tag_of(exc_class) == MRBBC_CLS) from = cls_of(exc_class);
+  if (from != NULL && tag_of(klass) == MRBBC_CLS) {
     MClass *want = cls_of(klass), *c;
-    for (c = cls_of(exc_class); c != NULL && !hit; c = c->super) hit = c == want;
+    for (c = from; c != NULL && !hit; c = c->super) hit = c == want;
   }
   mrbbc_set_bool(dst, hit);
 }
@@ -5650,6 +5900,7 @@ static void traverse(const void *p) {
     case GC_HASH: {
       const MHash *h = p;
       long k;
+      mark_value(&h->dflt);
       for (k = 0; k < h->len; k++) {
         mark_value(&h->keys[k]);
         mark_value(&h->vals[k]);

@@ -117,7 +117,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   %w[array_drop_select exception_hierarchy iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
      symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
      visibility_named visibility_reopen visibility_conditional visibility_inline
-     str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return num_pred num_pred_chain bits_int bits_flags].each do |fixture|
+     str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return num_pred num_pred_chain bits_int bits_flags
+     array_reverse array_reverse_each array_each_with_index hash_key hash_default hash_default_value].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
     # Pinned mruby reads each_char's live String length; CRuby snapshots it during mutation.
     reference = fixture == 'iter_each_char' ? File.binread(path.sub(/\.rb\z/, '.want')) :

@@ -434,6 +434,40 @@ uses normal return for strict method procs. Native method ireps now do the same,
 nonlocal-block-return flag. `method_loop_return.rb` checks while/until/nested loops, recursive methods, instance
 and singleton methods, nil/false/zero returns, and continued execution in callers/blocks. Block ireps retain their
 existing home-return behavior; class/main `RETURN_BLK` contexts remain refused.
+### Native SSA dominators
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_dominators` compiles the unchanged `dominators` and
+`dominates?` methods from `scripts/pathb-ssa-structurize.rb` (Cooper, Harvey and Kennedy's iteration, with the
+`Hash.new { |h, k| h[k] = [] }` predecessor table). A driver reads a graph from stdin as comma-separated directives (`root`,
+`edge`, `query`), gives `dominators` a callable object as its successor function, and prints the immediate dominators and
+the `dominates?` answers. The 79 cases are 19 hand-written graphs (an empty graph, a chain, a diamond, natural and
+irreducible loops, self loops, duplicate edges, negative and large node ids, unreachable nodes and predecessors, a root
+missing from the edges, blank input, and three malformed inputs) plus 60 seeded random graphs of 1 to 9 nodes. Each case
+runs on all three value layouts with normal and stress GC and must match CRuby's stdout and exit status (474 comparisons).
+Uncaught errors are compared by their message and status; the receiver of a NoMethodError is not compared, since CRuby
+says "for nil" and the pinned mruby "for NilClass".
+
+The world needed five primitives, each added narrowly:
+
+- `Array#reverse` (a new Array; String#reverse stays refused at run time).
+- `Array#reverse_each` and `Array#each_with_index` with a block. Each yields the elements live and returns the receiver,
+  as mruby's versions do (the pinned mruby's reverse_each reads the same Array, so an index past a shrunk end is nil).
+- `Hash#key?`.
+- `Hash.new { }`, and a missing key of such a Hash yields the hash and the key to the block, whose value is the `[]`
+  result. The default proc is stored in the hash and marked with it. `Hash` is now a core constant; `Hash.new` without a
+  block (a default value or capacity) remains refused at run time.
+
+A default proc outlives the call that makes it, but a block is a closure of the frame that made it (mrbbc_block), so the
+lowering passes `Hash.new` a block only when it is closed: its body reads and writes no local of the enclosing frame
+(GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK), and leaves by no RETURN_BLK or BREAK. A refused
+block is reported as `refused: SENDB of method 'new' with a block is not lowered yet` (`lower/err/hash_default_upvar.rb`).
+A closed block never reads its creator's frame, and its unwind checks run only while an unwind is pending, which only a
+block that returns or breaks can start, so the stale frame address is never read after the creator returns.
+
+The value programs `lower/array_reverse*.rb`, `lower/array_each_with_index.rb`, `lower/hash_key.rb` and
+`lower/hash_default*.rb` check the primitives against the pinned mruby, and `rterr/hash_default_raise.rb` and
+`rterr/array_key.rb` check the errors.
+
 ### Installed sanitizer CLI
 
 `ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize` builds
@@ -448,6 +482,34 @@ and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes 
 `tests/bc2cpp/mrbbc_sanitize_launcher.rb` checks installed status/diagnostic parity and isolated bootstrap,
 selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
 Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
+
+### Rescue, exception objects, Struct and File.open
+
+`begin`/`rescue` regions of a method or the main program lower (catch table entries of type 0). Each region has a handler
+record: the function allocas it once in its prologue, and the region is entered by `mrbbc_handler_enter` and a `_setjmp` on
+the record (the lowered code's `_setjmp` is a returns-twice call, so the emitter keeps the frame in memory). A raise with a
+handler active builds an exception object and longjmps to the innermost one, restoring what mrbbc_protect also restores. A
+region's exits (fallthrough, jumps out, JMPUW for `break` and `retry`) unlink its record on the edge, and a return restores
+the handler chain saved in the function's GC frame. EXCEPT, RESCUE and RAISEIF are lowered; the uncaught protocol is
+unchanged when no handler is active.
+
+An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
+name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
+and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
+Refused: `ensure`, a rescue in a block or a class body, a jump into a region from outside it, `Exception.new` and custom
+exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
+inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
+
+`Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
+numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
+many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
+inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+`read` returns the content once; after the block, `read` raises IOError. Other modes and a blockless open are refused.
+
+`tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
+layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
+branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. Not done: ensure, retry inside a block, exception `inspect`,
+backtraces, the `Exception` API beyond `message`, and Struct beyond the above.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -1053,6 +1115,18 @@ Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), t
 nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
+
+### Main-program rescue, exception objects, Struct and File.open
+
+A single `rescue` clause in the main program lowers as a protected region too (the same mechanism as a method's). The
+rescued value is an exception object of the rescued class, whose `mesg` instance variable holds the message, so
+`e.message` works and `raise e` re-raises it. `Struct.new` of literal member names, `File.open(path[, mode]) { |io| ... }`
+with `io.read`, and the Array/Hash primitives `reverse`, `reverse_each`, `each_with_index`, `key?` and `Hash.new { }` with a
+closed default proc are lowered here too. A block call's fall-through out of a protected region goes through the region's
+exit trampoline, as every other exit does.
+
+Still refused: nested rescue clauses (a rescue inside another rescue's region, or a `break` out of a region in a loop),
+`ensure`, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ## Deviations from mruby
 
