@@ -152,6 +152,38 @@ void leanrt_string_lit(LO *dst, const char *bytes, long len) {
   dst->b = len;
 }
 
+/* String.push s c: append the UTF-8 encoding of the codepoint c (a small Nat holding a
+ * Char's UInt32 value). Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a
+ * Char and panic. */
+void leanrt_string_push(LO *dst, LO *argv) {
+  LO *a = &argv[0], *c = &argv[1];
+  if (a->tag != LEANRT_STRING) leanrt_panic("push onto a non-String value");
+  if (c->tag != LEANRT_SMALL_NAT || c->a < 0 || c->a > 0x10FFFF || (c->a >= 0xD800 && c->a <= 0xDFFF))
+    leanrt_panic("push of a non-Char value");
+  unsigned long cp = (unsigned long)c->a;
+  char enc[4];
+  int n;
+  if (cp < 0x80) { enc[0] = (char)cp; n = 1; }
+  else if (cp < 0x800) { enc[0] = (char)(0xC0 | (cp >> 6)); enc[1] = (char)(0x80 | (cp & 0x3F)); n = 2; }
+  else if (cp < 0x10000) {
+    enc[0] = (char)(0xE0 | (cp >> 12)); enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    enc[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
+  } else {
+    enc[0] = (char)(0xF0 | (cp >> 18)); enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); enc[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
+  }
+  long la = a->b;
+  StrHead *h = malloc(sizeof(StrHead) + (size_t)(la + n) + 1);
+  if (!h) leanrt_panic("out of memory");
+  h->rc = 1;
+  memcpy(h->chars, str_chars(a), (size_t)la);
+  memcpy(h->chars + la, enc, (size_t)n);
+  h->chars[la + n] = 0;
+  dst->tag = LEANRT_STRING;
+  dst->a = (int64_t)h->chars;
+  dst->b = la + n;
+}
+
 void leanrt_string_append(LO *dst, LO *argv) {
   LO *a = &argv[0], *b = &argv[1];
   if (a->tag != LEANRT_STRING || b->tag != LEANRT_STRING) leanrt_panic("append of a non-String value");

@@ -73,6 +73,7 @@ void leanrt_nat_mod(LO *dst, LO *a, LO *b);
  * Extern convention: (dst, argv) with argv[0..] the borrowed args. */
 void leanrt_string_lit(LO *dst, const char *bytes, long len);
 void leanrt_string_append(LO *dst, LO *argv);
+void leanrt_string_push(LO *dst, LO *argv);
 
 /* Bignum payload access for the driver: the mpz behind a BIGNUM LO (rc lives
  * in a header the driver must not touch). NULL when GMP is off or tag mismatches. */

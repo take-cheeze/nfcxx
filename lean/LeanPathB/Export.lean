@@ -170,7 +170,7 @@ private def isIOAction (n : Name) : Bool :=
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
-  n == ``String.append || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``inferInstanceAs
 
@@ -416,6 +416,15 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
   -- `inferInstanceAs x` is the identity (used to shuffle instances): alias it.
   -- `liftM` aliasing was removed (see above), so this only fires for direct
   -- shuffles, which are sound.
+  -- `Char.ofNatAux n h` (char literals): a Char is its UInt32 codepoint, so this is the
+  -- identity on the small Nat `n`; the validity proof is erased. Aliased, like inferInstanceAs.
+  else if n == ``Char.ofNatAux then
+    match fvarArgs with
+    | #[a] =>
+      let s ← useSlot a "Char.ofNatAux argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed Char.ofNatAux application not lowered yet"
   else if n == ``inferInstanceAs then
     match fvarArgs with
     | #[a] =>
@@ -437,6 +446,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
     | _ => throwError "refused: malformed HAppend application not lowered yet"
+  -- `String.push s c` (Char as its UInt32 codepoint): UTF-8 encoded by the runtime.
+  else if n == ``String.push then
+    match fvarArgs with
+    | #[a, c] =>
+      let sa ← useSlot a "string push target"
+      let sc ← useSlot c "string push char"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_push\" {sa} {sc})"]
+    | _ => throwError "refused: malformed String.push application not lowered yet"
   -- `String.append` direct calls (same shape minus the instance wrapper).
   else if n == ``String.append then
     match fvarArgs with
