@@ -209,6 +209,7 @@ static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *ro
  * takes the length), & (block, nil if none), * (the rest of the arguments, as a pointer and a count, last). '|' starts the
  * optional arguments; '!' and '?' are accepted and ignored. A missing optional argument leaves its variable as it was.
  * Keywords (':') and floats are not supported yet. */
+static inline double mrb_as_float(mrb_state *M, mrb_value v);  /* below, with the API batch */
 static inline int nfcx_spec_takes(char c) { return c == 's' ? 2 : 1; }
 
 static inline char *nfcx_cstr_copy(mrb_value s) {
@@ -237,7 +238,7 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
-    else if (strchr("oSAHibnzs", *p) != NULL) {
+    else if (strchr("oSAHibnzsf", *p) != NULL) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
       if (seen_opt) opt++;
       else req++;
@@ -298,6 +299,7 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
           *va_arg(ap, mrb_int *) = mrb_fixnum(v);
           break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
+        case 'f': *va_arg(ap, double *) = mrb_as_float(M, v); break;
         case 'n':
           if (mrb_type(v) != MRB_TT_SYMBOL) nfcx_type_error(v, "Symbol");
           *va_arg(ap, mrb_sym *) = mrb_symbol(v);
@@ -530,6 +532,7 @@ static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mr
 /* ---- strings, arrays, hashes, symbols ---- */
 
 static inline mrb_value mrb_str_new_cstr(mrb_state *M, const char *s) { return mrb_str_new(M, s, (mrb_int)strlen(s)); }
+static inline mrb_value mrb_str_new_capa(mrb_state *M, mrb_int capa) { (void)capa; return mrb_str_new(M, "", 0); }  /* the capacity is a hint: strings grow */
 static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) { return mrb_str_new(M, s, (mrb_int)n); }
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
@@ -815,6 +818,8 @@ static inline mrb_value mrb_obj_dup(mrb_state *M, mrb_value v) { return mrb_func
 static inline RClass *mrb_module_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) { return mrb_class_get_under_id(M, outer, sym); }
 static inline mrb_bool mrb_float_p(mrb_value v) { return mrb_type(v) == MRB_TT_FLOAT; }
 static inline double mrb_as_float(mrb_state *M, mrb_value v) {
+  if (mrb_type(v) == MRB_TT_INTEGER) return (double)mrb_fixnum(v);
+  if (mrb_type(v) != MRB_TT_FLOAT) nfcx_type_error(v, "Float");
   (void)M;
   return mrb_float(v);
 }
