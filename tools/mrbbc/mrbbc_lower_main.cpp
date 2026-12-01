@@ -32,6 +32,8 @@ int main(int argc, char **argv) {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
       options.i64_exports.push_back(arg.substr(13));
+    } else if (arg.compare(0, 16, "--native-method=") == 0) {
+      options.native_methods.push_back(arg.substr(16));
     } else if (path == nullptr && arg.compare(0, 2, "--") != 0) {
       path = argv[i];
     } else {
@@ -39,7 +41,7 @@ int main(int argc, char **argv) {
     }
   }
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--export-i64=NAME ...] [--report-all] program.rite\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--export-i64=NAME ...] [--native-method=NAME ...] [--report-all] program.rite\n", argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);

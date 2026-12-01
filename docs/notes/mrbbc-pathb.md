@@ -91,6 +91,29 @@ Emit and link this IR with the same QBE/runtime commands above. The harness exer
 `get`, shared value arrays, and NUL-delimited `records`; CI compares these with Ruby in all three layouts under GC stress.
 The full nfcxx command-line driver still needs modules, general constants, requires, and further host APIs.
 
+### Native mrbgem methods (mruby_compat)
+
+A C++ gem written against mruby's C API can run on this runtime through `tests/mrbbc/runtime/mruby_compat`. It defines
+its classes, modules, constants and methods with `mrb_define_class`, `mrb_define_module`, `mrb_define_const`,
+`mrb_define_method`, `mrb_define_class_method` and `mrb_define_module_function`; reads arguments with `mrb_get_args`
+(`o S A H i b n z s & *`, optional arguments after `|`); yields to a block with `mrb_yield`; and keeps C data in an object
+with `mrb_data_object_alloc` and `DATA_PTR`. A native method is a runtime method with an id from
+`MRBBC_NATIVE_ID_BASE` (16384), so a program has fewer methods than that.
+
+A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
+for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
+when `initialize` is listed. A send of a listed name with keyword arguments is refused. The embedding defines the class
+before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
+program calls a native class, and its output is checked.
+
+Not supported yet, and refused or raised as NotImplementedError: keyword arguments of a native method, floats, methods of
+core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
+reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
+variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
+
+Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
+`NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
