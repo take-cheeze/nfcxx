@@ -1155,6 +1155,53 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   *dst = out;
 }
 
+/* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
+ * it, so it never clashes with an instance variable). The scope is self, which must be a class: a method of a class reads
+ * and writes its own class's variables and its superclasses' (the lowering takes self as the scope; a method of a subclass
+ * therefore names the subclass where CRuby names the defining class). */
+static MClass *cvar_scope(const MV *self) {
+  if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class is not lowered yet");
+  return cls_of(self);
+}
+
+static MIvar *cvar_node(MClass *c, const char *name) {
+  for (; c != NULL; c = c->super) {
+    MIvar *v;
+    for (v = c->ivars; v != NULL; v = v->next) {
+      if (strcmp(v->name, name) == 0) return v;
+    }
+  }
+  return NULL;
+}
+
+void mrbbc_getcv(MV *dst, const MV *self, const char *name) {
+  MIvar *v = cvar_node(cvar_scope(self), name);
+  if (v == NULL) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "uninitialized class variable %s in %s", name, cls_of(self)->name);
+    mrbbc_raise("NameError", msg);
+  }
+  *dst = v->val;
+}
+
+void mrbbc_setcv(const MV *self, const char *name, const MV *val) {
+  MIvar *v = cvar_node(cvar_scope(self), name);
+  if (v != NULL) {
+    v->val = *val;
+    return;
+  }
+  mrbbc_setiv(self, name, val);  /* a new class variable is defined on the class itself */
+}
+
+void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name) {
+  MClass *c;
+  int found;
+  if (tag_of(name) != MRBBC_SYM) mrbbc_raise("TypeError", "class_variable_defined? takes a Symbol");
+  c = cvar_scope(scope);
+  found = cvar_node(c, sym_of(name)) != NULL;
+  mrbbc_set_bool(dst, found);
+}
+
 /* The program's globals ($name): a list of MIvar nodes keyed by the name (the lowering's C string), rooted by mark_roots. A
  * global that is not set reads as nil. */
 static MIvar *gvar_head = NULL;
@@ -5708,14 +5755,17 @@ void mrbbc_method_frame(MrbbcGCFrame *f) {
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
  * (A::B) by its full name, any other by the constant (a core class, or a class of the program). */
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
+  /* A kind with no class object (NameError, for one) gives nil, which no RESCUE matches: mruby's `@@x ||= v` is a
+   * handler that takes every error, and must not fail on an error class the runtime does not have. */
   MV klass, msg;
   MObj *o;
-  MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : NULL;
-  if (c != NULL) {
-    set_obj(&klass, MRBBC_CLS, c);
-  } else {
-    mrbbc_getconst(&klass, error->kind);
+  MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : find_class(error->kind);
+  if (c == NULL) c = core_class(error->kind);
+  if (c == NULL) {
+    *dst = nil_value();
+    return;
   }
+  set_obj(&klass, MRBBC_CLS, c);
   /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = cls_of(&klass);
