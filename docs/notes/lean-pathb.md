@@ -230,3 +230,47 @@ safety net). Recursion depth is limited by the C stack, not by Lean's stack: the
 module on a 512 MiB thread stack (lazily committed), giving about 2.8M boxed and 6.7M
 unboxed non-tail frames (was ~43k / ~105k on the 8 MiB main stack). Frame size is the
 remaining lever (boxed frames are ~190 bytes: all slots live on the stack).
+
+## Runtime speed-ups (2026-12-01)
+
+Profiled with `valgrind --tool=callgrind` (no `perf` here) on three scaled-up fixtures, generic path
+(`LEANTIER=0`): boxed `fib 30` (every call through `leanrt_note_call`/`leanrt_tier_try`), a 5M-iteration
+`(ctor)` loop (`rcmem` with a larger count), and a 3M-iteration Nat-add loop in `main`.
+Before the change, `leanrt_dec` was 39% of `fib` (its tag switch saved four callee registers before every
+small-value dec), `nat_binop` 13%, `leanrt_init_frame` 7%; the alloc loop was dominated by `dec`, `nat_binop`,
+`cstore` and `malloc`/`free`.
+
+What changed, all in `tests/lean-pathb/runtime/leanrt.c` (the generated IR is unchanged):
+
+- `leanrt_inc`/`leanrt_dec` test the heap tag and pointer inline; the counting is a non-inlined slow path.
+- `leanrt_nat_add/sub/mul/div/mod/eq/lt` have a small-operand fast path that writes `dst` after reading both
+  operands (dst may alias an argument). Overflow, bignum, zero-divisor and panic cases still go to `nat_binop`
+  and `nat_cmp`, which are now `noinline`.
+- Constructor and closure cells with up to 4 slots come from per-size free lists (`cell_alloc`/`cell_free`).
+  The module runs on one thread, so the lists are unlocked. Freed cells are kept for reuse, not returned to
+  malloc. `valgrind --leak-check` reports them as still reachable, not as lost.
+- `leanrt_init_frame` is a `memset` (UNBOUND is all zero).
+- `leanrt_tier_try` returns for a cold function before the enable check.
+- The no-GMP build compiles again: `BigNum` and `leanrt_bignum_mpz` no longer name `mpz_t` without GMP.
+  Before this, `run.sh` failed on machines without `gmp.h`, though it advertises the wrap fallback.
+
+Interleaved A/B, original `leanrt.c` from `HEAD` vs new, same IR, best of 9 wall-clock:
+
+| workload | before | after |
+| --- | --- | --- |
+| boxed `fib 30` (generic) | 101 ms | 90 ms |
+| 5M ctor allocations | 149 ms | 94 ms |
+| 3M Nat adds in a loop | 24 ms | 12 ms |
+
+Outputs are unchanged (832040, 35000000, 4499998500000). `tests/lean-pathb/lower/run.sh`: 35 programs
+match. Memcheck is clean on the closure, ctor, ctorfield and rcmem fixtures.
+
+Remaining levers, not done here:
+
+- `scripts/pathb-qbe-emit.rb` lowers each 24-byte `LO` copy (`copy`/`blit`) to a `memmove` call, and emits an
+  out-of-line `leanrt_dec` per frame slot on exit. `fib` spends about 9% in `memmove`. The emitter is shared
+  by mrbbc, mpy and squirrel, so a 3-word load/store form for constant sizes needs those suites too.
+- Per-call dispatch (`leanrt_note_call` + `leanrt_tier_try`) is still two out-of-line calls per boxed call.
+  Merging them into one entry point would remove one.
+- Frame size is still the main cost of a boxed call (all slots live on the stack); fixing it needs the
+  lowering to reuse slots.
