@@ -1391,6 +1391,12 @@ else
   echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
 fi
 
+# 2l. --replace OLD=>NEW: an OLD with '=' (a C assignment) is replaced; the argument splits at the '=>'
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_replace_arrow --replace 'x = NUM2INT(v) + 1;=>x = NUM2INT(v) + 2;' tools/cext2mrbgem/fixtures/api_replace_arrow/ext/api_replace_arrow "$work/api_replace_arrow" > "$work/api_replace_arrow.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check grep -qF 'x = ((int)mrb_int(mrb, v)) + 2;' "$work/api_replace_arrow/src/api_replace_arrow.c"
+check test "$(grep -c ' + 1;' "$work/api_replace_arrow/src/api_replace_arrow.c")" -eq 0
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
