@@ -21,6 +21,7 @@
 #define MRBBC_MRBRT_H
 
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -87,6 +88,8 @@ void mrbbc_int_new(MV *dst, long long i);
 void mrbbc_flt_new(MV *dst, long long bits);
 /* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
 long long mrbbc_flt_bits(const MV *v);
+/* the live and ever-allocated object counts of each mrb_vtype (13 entries, mruby's order), from the collector */
+void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */

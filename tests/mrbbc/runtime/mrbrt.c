@@ -5871,6 +5871,10 @@ static void set_remove(const void *p) {
 
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
+/* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
+#define GC_KIND_LIMIT 16
+static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
+
 static void *gc_alloc(uint8_t kind, size_t size) {
   size_t need = sizeof(GCHdr) + size;
   unsigned block;
@@ -5889,6 +5893,10 @@ static void *gc_alloc(uint8_t kind, size_t size) {
   set_insert(h + 1);
 #endif
   gc_count++;
+  if (kind < GC_KIND_LIMIT) {
+    kind_live[kind]++;
+    kind_allocs[kind]++;
+  }
   gc_allocated += need;
   gc_total += need;
   if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
@@ -6131,10 +6139,28 @@ static void sweep(void) {
       pp = &h->next;
     } else {
       *pp = h->next;
+      if (h->kind < GC_KIND_LIMIT) kind_live[h->kind]--;
       free_object(h);
     }
   }
   gc_live = live;
+}
+
+/* The live and ever-allocated counts per mrb_vtype (mruby's order: false, true, symbol, integer, string, array, hash, object,
+ * class, module, proc, data, float). Kinds with no mruby type (ivar records, method records, the Regexp and Range internals)
+ * are not counted. */
+void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
+  size_t i;
+  for (i = 0; i < 13; i++) live[i] = allocs[i] = 0;
+  live[3] = kind_live[GC_INT]; allocs[3] = kind_allocs[GC_INT];
+  live[4] = kind_live[GC_STR]; allocs[4] = kind_allocs[GC_STR];
+  live[5] = kind_live[GC_ARY]; allocs[5] = kind_allocs[GC_ARY];
+  live[6] = kind_live[GC_HASH]; allocs[6] = kind_allocs[GC_HASH];
+  live[7] = kind_live[GC_OBJ]; allocs[7] = kind_allocs[GC_OBJ];
+  live[8] = kind_live[GC_CLS]; allocs[8] = kind_allocs[GC_CLS];
+  live[10] = kind_live[GC_CLO]; allocs[10] = kind_allocs[GC_CLO];
+  live[11] = kind_live[GC_FOREIGN]; allocs[11] = kind_allocs[GC_FOREIGN];
+  live[12] = kind_live[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
 static size_t auto_threshold(void) { return gc_live * 2 > GC_MIN_THRESHOLD ? gc_live * 2 : GC_MIN_THRESHOLD; }

@@ -259,6 +259,24 @@ static void entry(MV *ret) {
     check(mrb_float(mrb_float_value(&M, -0.5)) == -0.5, "a Float's value round-trips through the runtime");
   }
 
+  /* the collector's type counts: allocations grow with new strings, and a collection frees the garbage */
+  {
+    size_t live0[MRB_TT_MAXDEFINE], allocs0[MRB_TT_MAXDEFINE], live1[MRB_TT_MAXDEFINE], allocs1[MRB_TT_MAXDEFINE];
+    mrb_gc_type_counts(&M, live0, allocs0);
+    for (int i = 0; i < 1000; i++) mrb_str_new_cstr(&M, "counted garbage");
+    mrb_gc_type_counts(&M, live1, allocs1);
+    check(allocs1[MRB_TT_STRING] >= allocs0[MRB_TT_STRING] + 1000, "the string allocation count grows by the strings made");
+    mrbbc_gc_collect();
+    mrb_gc_type_counts(&M, live1, allocs1);
+    check(live1[MRB_TT_STRING] < live0[MRB_TT_STRING] + 1000, "a collection frees the garbage strings from the live count");
+#if MRBBC_VALUE == 16
+    /* the 16-byte layout holds a Float inline, not on the heap: the collector does not count it */
+    check(allocs1[MRB_TT_FLOAT] == 0, "a Float is inline (not counted) in the 16-byte layout");
+#else
+    check(allocs1[MRB_TT_FLOAT] > 0, "Floats made earlier in the run are counted by type");
+#endif
+  }
+
   /* a class method, a module function, a constant */
   check(RSTRING_LEN(mrb_funcall(&M, mrb_obj_value(counter_cls), "version", 0)) == 3, "Counter.version (class method)");
   u = mrb_funcall(&M, mrb_obj_value(util_mod), "twice", 1, mrb_fixnum_value(21));
