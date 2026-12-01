@@ -1,0 +1,20 @@
+(lcnf test)
+(fun main (params) (locals 2)
+  (const 0 100)
+  (call 1 1 0)
+  (return 1))
+(fun loopsum (params n) (locals 6)
+  (const 1 0)
+  (const 2 0)
+  (const 5 1)
+  (loop (body
+    (lt 3 2 0)
+    (if 3 (then) (else
+      (break)
+    ))
+    (add 4 1 2)
+    (copy 1 4)
+    (add 2 2 5)
+  ) (step
+  ))
+  (return 1))
