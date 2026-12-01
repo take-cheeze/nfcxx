@@ -621,7 +621,20 @@ void leanrt_check_unbound(LO *g, const char *name) {
 
 /* UNBOUND is 0, so an all-zero frame is an unbound frame. */
 void leanrt_init_frame(LO *loc, long n) {
-  if (n > 0) memset(loc, 0, (size_t)n * sizeof(LO));
+  /* Small frames (the common case): unrolled stores, no libc call. */
+  switch (n) {
+    case 8: loc[7] = 0; /* fall through */
+    case 7: loc[6] = 0; /* fall through */
+    case 6: loc[5] = 0; /* fall through */
+    case 5: loc[4] = 0; /* fall through */
+    case 4: loc[3] = 0; /* fall through */
+    case 3: loc[2] = 0; /* fall through */
+    case 2: loc[1] = 0; /* fall through */
+    case 1: loc[0] = 0; return;
+    case 0: return;
+    default:
+      if (n > 0) memset(loc, 0, (size_t)n * sizeof(LO));
+  }
 }
 
 /* Tier: specialize a hot fun to C with inlined small-Nat fast paths.

@@ -1098,15 +1098,47 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // lloc. Params are NOT trusted here (boxed callers are untrusted); the ub call
   // sites below check LO tags at run time, so soundness never depends on tracking.
   std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
-  // Copy params from args[0..P), taking ownership (inc each): the frame owns
-  // its slots (argv borrows from the caller, valid for the whole call), so the
-  // exit decs below balance these.
+  // Borrowed parameters: the caller keeps each argument alive until the call returns (its argv copy is
+  // released only after the call), so a parameter that no self tail call overwrites needs no entry inc and
+  // no release here. A body with a self tail call writes its parameters, so there every parameter is owned.
+  std::function<bool(const std::vector<Op> &)> has_self_tail = [&](const std::vector<Op> &ops) -> bool {
+    for (std::size_t idx = 0; idx < ops.size(); ++idx) {
+      const Op &o = ops[idx];
+      if (o.kind == Op::Kind::Call && o.a == k && o.args.size() == f.params.size() && idx + 1 < ops.size() &&
+          ops[idx + 1].kind == Op::Kind::Return && ops[idx + 1].dst == o.dst)
+        return true;
+      if (has_self_tail(o.then_ops) || has_self_tail(o.else_ops) || has_self_tail(o.default_ops) ||
+          has_self_tail(o.body_ops) || has_self_tail(o.step_ops))
+        return true;
+      for (const auto &c : o.cases)
+        if (has_self_tail(c.second)) return true;
+    }
+    return false;
+  };
+  std::function<bool(const std::vector<Op> &)> writes_param = [&](const std::vector<Op> &ops) -> bool {
+    for (const Op &o : ops) {
+      SlotSet d;
+      op_defs(o, d);
+      for (long sl : d)
+        if (sl >= 0 && sl < (long)f.params.size()) return true;
+      if (writes_param(o.then_ops) || writes_param(o.else_ops) || writes_param(o.default_ops) ||
+          writes_param(o.body_ops) || writes_param(o.step_ops))
+        return true;
+      for (const auto &c : o.cases)
+        if (writes_param(c.second)) return true;
+    }
+    return false;
+  };
+  const bool params_borrowed = !has_self_tail(f.ops) && !writes_param(f.ops);
+  auto is_borrowed = [&](long sl) { return params_borrowed && sl >= 0 && sl < (long)f.params.size(); };
+  // Copy params from args[0..P), taking ownership (inc each) unless borrowed: the frame owns its slots
+  // (argv borrows from the caller, valid for the whole call), so the exit decs below balance these.
   for (std::size_t i = 0; i < f.params.size(); ++i) {
     std::string dst = reg(), src = reg();
     out << "  (let " << dst << " (ptr (struct \"LO\")) (offset %2 " << i * kLoBytes << "))\n";
     out << "  (let " << src << " (ptr (struct \"LO\")) (offset %1 " << i * kLoBytes << "))\n";
     out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
-    emit_rc(out, dst, true, reg);
+    if (!is_borrowed((long)i)) emit_rc(out, dst, true, reg);
   }
   // Release a slot's old reference before overwriting it (UNBOUND/small are
   // no-ops). Skipped when dst aliases a source (e.g. call args): the old value
@@ -1143,6 +1175,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
   auto release_slot = [&](long sl) {
     if (sl < 0 || sl >= nloc) return;
+    if (is_borrowed(sl)) return;  // the caller owns this value for the whole call
     if (small[(std::size_t)sl]) return;  // known small on every path here: nothing to release
     std::string p = reg(), t = reg();
     locp(sl, p);
@@ -1536,7 +1569,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (rc_live) {
         release_slot(o.dst);  // every other slot was released where it died
       } else {
-        for (long s = 0; s < nloc; ++s) dec_slot(s);
+        for (long s = 0; s < nloc; ++s)
+        if (!is_borrowed(s)) dec_slot(s);
       }
       out << "  (return)\n";
     } else if (o.kind == Op::Kind::Unreachable) {
