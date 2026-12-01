@@ -1073,6 +1073,33 @@ void mrbbc_setconst_object(const char *name, const MV *val) {
 
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 
+/* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
+ * the top level (mrbbc_getconst). A scope that names no class is skipped. */
+void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
+  char path[512];
+  size_t n = strlen(scope);
+  if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
+  memcpy(path, scope, n + 1);
+  while (n > 0) {
+    MClass *c = find_full(path);
+    MConst *k = c != NULL ? const_find(c, name) : NULL;
+    if (k != NULL) {
+      *dst = k->val;
+      return;
+    }
+    {
+      char *cut = strrchr(path, ':');
+      if (cut == NULL) break;
+      /* drop "::inner": the path ends where the segment before the last :: ends */
+      cut--;
+      if (cut < path || *cut != ':') break;
+      cut[0] = '\0';
+      n = strlen(path);
+    }
+  }
+  mrbbc_getconst(dst, name);
+}
+
 void mrbbc_getconst(MV *dst, const char *name) {
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) { *dst = top->val; return; }

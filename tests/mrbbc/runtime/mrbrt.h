@@ -173,6 +173,8 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
+/* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
+void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
 void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
 void mrbbc_regexp_compile_check(const MV *cls);

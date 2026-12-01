@@ -104,6 +104,9 @@ struct Shared {
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
+  // A body's lexical class scope (cref), as "Outer::Inner" ("" at the top level): a class body's own name, and the scope
+  // its methods and blocks are defined in. An unqualified constant reads the scopes innermost first (mrbbc_getconst_lex).
+  std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
@@ -1090,9 +1093,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     child_kind[child] = std::make_pair(Kind::Method, false);
   };
+  // the class or module name each register was given by a CLASS or MODULE in this body, for the EXEC that runs its body
+  std::map<std::uint32_t, std::string> pending_cls;
+  std::map<std::uint32_t, std::string> child_name;  // child index -> the class name its body runs under
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
+    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
     if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
@@ -1175,6 +1182,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       child_kind[in.args[1]] = std::make_pair(Kind::Block, child_home_main);
     } else if (in.op == mrb::OP_EXEC) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
+      if (pending_cls.count(in.args[0]) != 0) child_name[in.args[1]] = pending_cls[in.args[0]];
       if (sh.class_ids.count(body) == 0) {
         sh.class_ids[body] = static_cast<int>(sh.classes.size());
         sh.classes.push_back(body);
@@ -1182,7 +1190,12 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       child_kind[in.args[1]] = std::make_pair(Kind::Class, false);
     }
   }
+  // the lexical scope of each child: a class body runs under its own name, and a method or block under its creator's scope
+  const std::string own_scope = sh.lexical.count(&irep) != 0 ? sh.lexical.at(&irep) : std::string();
   for (std::size_t i = 0; i < irep.reps.size(); ++i) {
+    std::string scope = own_scope;
+    if (child_name.count(i) != 0) scope = own_scope.empty() ? child_name[i] : own_scope + "::" + child_name[i];
+    sh.lexical[&irep.reps[i]] = scope;
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
     collect(sh, irep.reps[i], ck, child_kind[i].second, child_prog[i], cm);
@@ -2829,11 +2842,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = ::Object (the class a literal such as /re/ names its constant under)
         c.line("(eval (call void &\"mrbbc_object_class\" " + c.reg(x[0]) + "))");
         break;
-      case mrb::OP_GETCONST:
-        // R[a] = the class Syms[b] (a constant that names a class the program defines; mrbbc_getconst)
-        c.line("(eval (call void &\"mrbbc_getconst\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) +
-               "\"))");
+      case mrb::OP_GETCONST: {
+        // R[a] = the constant Syms[b]: read in the lexical scopes of the body (innermost first; mrbbc_getconst_lex), then as
+        // mrbbc_getconst does for the top level
+        const auto scope = sh.lexical.find(&irep);
+        const std::string name = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        if (scope == sh.lexical.end() || scope->second.empty()) {
+          c.line("(eval (call void &\"mrbbc_getconst\" " + c.reg(x[0]) + " " + name + "))");
+        } else {
+          c.line("(eval (call void &\"mrbbc_getconst_lex\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, scope->second) + "\" " + name + "))");
+        }
         break;
+      }
       case mrb::OP_GETMCNST:
         // R[a] = R[a]::Syms[b]: a constant of the class (or module) R[a] names, else a class of the full name (mrbbc_getmcnst)
         c.line("(eval (call void &\"mrbbc_getmcnst\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
