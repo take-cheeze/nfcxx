@@ -920,15 +920,28 @@ static bool terminal_block(const std::vector<Op> &ops) {
 // heap value (tags CTOR..STRING, 4..7) with a non-null pointer. Scalars, unit, bool, world, result and
 // UNBOUND cost one unsigned range check. The layout is the 24-byte LO: tag at offset 0, pointer at 8.
 static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const std::function<std::string()> &reg) {
-  // Heap value: a non-zero word whose low bit is clear (leanrt.h). Scalars and UNBOUND cost this test only.
-  std::string t = reg(), nz = reg(), low = reg(), ev = reg(), h = reg();
+  // Nested branches, not a materialized conjunction: a scalar costs one test and one branch.
+  // The count is updated inline (the word is the header pointer, rc is its first field); the runtime is
+  // called only to free an object whose count reached zero.
+  std::string t = reg(), low = reg(), odd = reg(), nz = reg(), tp = reg(), rc = reg(), nrc = reg(), z = reg();
   o << "  (let " << t << " long (load long " << p << "))\n";
-  o << "  (let " << nz << " bool (ne long " << t << " (const long 0)))\n";
   o << "  (let " << low << " long (and long " << t << " (const long 1)))\n";
-  o << "  (let " << ev << " bool (eq long " << low << " (const long 0)))\n";
-  o << "  (let " << h << " bool (and bool " << nz << " " << ev << "))\n";
-  o << "  (if " << h << " (then (eval (call void &\"" << (inc ? "leanrt_inc_heap" : "leanrt_dec_heap") << "\" " << p
-    << "))))\n";
+  o << "  (let " << odd << " bool (ne long " << low << " (const long 0)))\n";
+  o << "  (if " << odd << " (then) (else\n";
+  o << "    (let " << nz << " bool (ne long " << t << " (const long 0)))\n";
+  o << "    (if " << nz << " (then\n";
+  o << "      (let " << tp << " (ptr long) (i2p (ptr long) " << t << "))\n";
+  o << "      (let " << rc << " long (load long " << tp << "))\n";
+  if (inc) {
+    o << "      (let " << nrc << " long (wadd long " << rc << " (const long 1)))\n";
+    o << "      (store long " << tp << " " << nrc << ")\n";
+  } else {
+    o << "      (let " << nrc << " long (wsub long " << rc << " (const long 1)))\n";
+    o << "      (store long " << tp << " " << nrc << ")\n";
+    o << "      (let " << z << " bool (eq long " << nrc << " (const long 0)))\n";
+    o << "      (if " << z << " (then (eval (call void &\"leanrt_free_heap\" " << p << "))))\n";
+  }
+  o << "    ))))\n";
 }
 
 // Frame slot reuse. A structured function's locals get colors so that locals with disjoint live ranges share a
@@ -1172,6 +1185,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   };
   const bool rc_live = rc_structured(f.ops) && terminal_block(f.ops);
   const SlotSet body_in = rc_live ? live_block(f.ops, SlotSet{}) : SlotSet{};
+  // Arguments in consecutive caller slots (none erased): the callee can read them in place, so no argv copy.
+  // The callee's entry copies its params out of args before it writes its result, and the caller's frame
+  // outlives the call, so the in-place pointer is as valid as argv (see the call emission).
+  auto consecutive_args = [](const Op &o) {
+    if (o.args.empty()) return false;
+    for (std::size_t i = 0; i < o.args.size(); ++i)
+      if (o.args[i] < 0 || o.args[i] != o.args[0] + (long)i) return false;
+    return true;
+  };
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
   auto release_slot = [&](long sl) {
     if (sl < 0 || sl >= nloc) return;
@@ -1410,6 +1432,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           if (o.args.empty()) {
             // Zero-arg callee: pass the frame base (unused), like the direct path.
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 0))";
+          } else if (consecutive_args(o)) {
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 " << o.args[0] * kLoBytes << "))";
           } else {
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1532,6 +1556,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (o.args.empty()) {
           // Zero-arg callee: pass the frame base (unused).
           out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+        } else if (consecutive_args(o)) {
+          out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 " << o.args[0] * kLoBytes << "))\n";
         } else {
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1660,12 +1686,25 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       dec_before_write(o.dst, o.args);
       std::string dst = reg();
       locp(o.dst, dst);
-      out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
-          << o.args.size() << ")))\n";
-      for (std::size_t i = 0; i < o.args.size(); ++i) {
-        std::string si = reg();
-        locp(o.args[i], si);
-        out << "  (eval (call void &\"leanrt_cinit\" " << dst << " (const long " << i << ") " << si << "))\n";
+      if (o.args.size() >= 1 && o.args.size() <= 4) {
+        // One call for the whole constructor (leanrt_ctorN): the field slots are passed by address.
+        std::ostringstream call;
+        call << "  (eval (call void &\"leanrt_ctor" << o.args.size() << "\" " << dst << " (const long " << o.a << ")";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string si = reg();
+          locp(o.args[i], si);
+          call << " " << si;
+        }
+        call << "))\n";
+        out << call.str();
+      } else {
+        out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
+            << o.args.size() << ")))\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string si = reg();
+          locp(o.args[i], si);
+          out << "  (eval (call void &\"leanrt_cinit\" " << dst << " (const long " << i << ") " << si << "))\n";
+        }
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Proj) {
