@@ -165,6 +165,15 @@ byte of a multi-byte input; the native runtime always treats input as UTF-8.
 It runs 25 `normalize_site_path` cases and 9 `Email.site_title` cases, 204 comparisons over three layouts with
 default/stress GC.
 
-Not covered: `normalize_host` and `parse_uri` (both use `rescue`, which mrbbc refuses; `Addressable` parsing is outside
-the fixture), and the `SiteSetting` service itself.
+Not covered: the `SiteSetting` service itself. `normalize_host` and `parse_uri` are covered by
+`mrbbc_discourse_host.rb` (below), which uses a deterministic Addressable fixture rather than Addressable itself.
+
+## Host parsing with Addressable's boundary
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb` compiles the pinned `normalize_host` and `parse_uri`, which
+`rescue Addressable::URI::InvalidURIError`. The fixture (`host_fixture.rb`) parses deterministically: a space or the word
+`invalid` raises; otherwise it splits scheme, host, path and query. The CRuby reference loads the full snapshot.
+Native adaptation: ActiveSupport `blank?` becomes `fixture_blank?` (each replacement must match once). 19 cases, 114
+comparisons over three layouts with default/stress GC. The `rescue` runs through the protected region of
+`mrbbc_rescue.rb`.
 
