@@ -567,18 +567,18 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
   out << "  (slot \"tmp\" (struct \"LO\") " << kLoBytes << " 8)\n";
   // Join-safe slots: every slot lives in lslots memory (loaded per use, stored
   // per def), so if/switch/loop arms cannot diverge the map. QBE promotes these.
-  out << "  (slot \"lslots\" long " << std::max<long>(nloc, 1) * 8 << " 8)\n";
+  for (long i = 0; i < std::max<long>(nloc, 1); ++i) out << "  (slot \"ls" << i << "\" long 8 8)\n";
   int next_reg = 2;
   auto reg = [&]() { return "%" + std::to_string(next_reg++); };
   auto sload = [&](long slot) -> std::string {
     std::string p = reg(), r = reg();
-    out << "  (let " << p << " (ptr long) (offset $\"lslots\" " << slot * 8 << "))\n";
+    out << "  (let " << p << " (ptr long) $\"ls" << slot << "\")\n";
     out << "  (let " << r << " long (load long " << p << "))\n";
     return r;
   };
   auto sstore = [&](long slot, const std::string &v) {
     std::string p = reg();
-    out << "  (let " << p << " (ptr long) (offset $\"lslots\" " << slot * 8 << "))\n";
+    out << "  (let " << p << " (ptr long) $\"ls" << slot << "\")\n";
     out << "  (store long " << p << " " << v << ")\n";
   };
   for (std::size_t i = 0; i < f.params.size(); ++i) {
@@ -678,7 +678,7 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
           out << "  (store long " << di << " " << v << ")\n";
         }
         std::string rp = reg(), ok = reg(), okb = reg();
-        out << "  (let " << rp << " (ptr long) (offset $\"lslots\" " << o.dst * 8 << "))\n";
+        out << "  (let " << rp << " (ptr long) $\"ls" << o.dst << "\")\n";
         out << "  (let " << ok << " int (call int &\"leanf_" << o.a << "_ub\" " << rp << " " << argp << "))\n";
         out << "  (let " << okb << " bool (ne int " << ok << " (const int 0)))\n";
         out << "  (if " << okb << " (then) (else (goto \"bail\")))\n";
@@ -1071,17 +1071,16 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   std::ostringstream out;
   long nloc = f.nlocals;
   out << "(function \"leanf_" << k << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"LO\"))) (param %1 \"args\" (ptr (struct \"LO\"))))\n";
-  out << "  (slot \"loc\" (struct \"LO\") " << std::max<long>(nloc, 1) * kLoBytes << " 8)\n";
+  for (long i = 0; i < std::max<long>(nloc, 1); ++i) out << "  (slot \"s" << i << "\" long 8 8)\n";
   if (max_args > 0)
     out << "  (slot \"argv\" (struct \"LO\") " << max_args * kLoBytes << " 8)\n";
   // Scratch for dummy values (erased pap captures).
   out << "  (slot \"tmp\" (struct \"LO\") " << kLoBytes << " 8)\n";
   bool use_lloc = f.unboxed || any_ub_callee;
   if (use_lloc)
-    out << "  (slot \"lloc\" long " << std::max<long>(nloc, 1) * 8 << " 8)\n";
+    for (long i = 0; i < std::max<long>(nloc, 1); ++i) out << "  (slot \"lr" << i << "\" long 8 8)\n";
   if (max_uargs > 0)
     out << "  (slot \"uargv\" long " << max_uargs * 8 << " 8)\n";
-  out << "  (let %2 (ptr (struct \"LO\")) $\"loc\")\n";
   if (is_entry) {
     // Fun 0 runs first: hand every fun's ops to the runtime for the tier compiler.
     for (std::size_t i = 0; i < all.size(); ++i) {
@@ -1092,11 +1091,10 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   auto reg = [&]() { return "%" + std::to_string(next_reg++); };
   // Parameter slots are overwritten by the param copies below before anything reads them, so only the
   // other slots need the UNBOUND zeroing (a dec_before_write reads the old value of any local slot).
-  if ((std::size_t)nloc > f.params.size()) {
-    const std::string fp = reg();
-    out << "  (let " << fp << " (ptr (struct \"LO\")) (offset %2 " << f.params.size() * kLoBytes << "))\n";
-    out << "  (eval (call void &\"leanrt_init_frame\" " << fp << " (const long " << (nloc - (long)f.params.size())
-        << ")))\n";
+  for (long i = (long)f.params.size(); i < nloc; ++i) {
+    const std::string zp = reg();
+    out << "  (let " << zp << " (ptr long) $\"s" << i << "\")\n";
+    out << "  (store long " << zp << " (const long 0))\n";
   }
   std::function<bool(const std::vector<Op> &)> has_self_tail = [&](const std::vector<Op> &ops) -> bool {
     for (std::size_t idx = 0; idx < ops.size(); ++idx) {
@@ -1132,7 +1130,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // slot in the frame. Parameter slots are never written when they are borrowed (writes_param), so this is the
   // only place their location is decided.
   auto slot_ptr = [&](long slot) -> std::string {
-    return std::string("(offset ") + (is_borrowed(slot) ? "%1 " : "%2 ") + std::to_string(slot * kLoBytes) + ")";
+    if (is_borrowed(slot)) return std::string("(offset %1 ") + std::to_string(slot * kLoBytes) + ")";
+    return "$\"s" + std::to_string(slot) + "\"";
   };
   auto locp = [&](long slot, const std::string &r) {
     out << "  (let " << r << " (ptr (struct \"LO\")) " << slot_ptr(slot) << ")\n";
@@ -1141,7 +1140,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     out << "  (let " << r << " (ptr long) (offset " << p << " " << off << "))\n";
   };
   auto llocp = [&](long slot, const std::string &r) {
-    out << "  (let " << r << " (ptr long) (offset $\"lloc\" " << slot * 8 << "))\n";
+    out << "  (let " << r << " (ptr long) $\"lr" << slot << "\")\n";
   };
   // Unboxed-ness per slot: small consts are small; unboxed call results land in
   // lloc. Params are NOT trusted here (boxed callers are untrusted); the ub call
@@ -1155,7 +1154,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   for (std::size_t i = 0; i < f.params.size(); ++i) {
     std::string dst = reg(), src = reg();
     if (is_borrowed((long)i)) continue;  // read in place from args (slot_ptr)
-    out << "  (let " << dst << " (ptr (struct \"LO\")) (offset %2 " << i * kLoBytes << "))\n";
+    out << "  (let " << dst << " (ptr (struct \"LO\")) $\"s" << i << "\")\n";
     out << "  (let " << src << " (ptr (struct \"LO\")) (offset %1 " << i * kLoBytes << "))\n";
     out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
     emit_rc(out, dst, true, reg);
@@ -1441,7 +1440,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           std::string argp2 = reg();
           if (o.args.empty()) {
             // Zero-arg callee: pass the frame base (unused), like the direct path.
-            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 0))";
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"s0\")";
           } else if (consecutive_args(o)) {
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) " << slot_ptr(o.args[0]) << ")";
           } else {
@@ -1565,7 +1564,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         if (o.args.empty()) {
           // Zero-arg callee: pass the frame base (unused).
-          out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+          out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
         } else if (consecutive_args(o)) {
           out << "  (let " << argp << " (ptr (struct \"LO\")) " << slot_ptr(o.args[0]) << ")\n";
         } else {
@@ -1645,7 +1644,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       locp(o.dst, dst);
       locp(o.a, fnp);
       if (o.args.empty()) {
-        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1672,7 +1671,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string dst = reg(), argp = reg();
       locp(o.dst, dst);
       if (o.args.empty()) {
-        out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+        out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
