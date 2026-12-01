@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <set>
 #include <sstream>
@@ -930,6 +931,125 @@ static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const
     << "))))\n";
 }
 
+// Frame slot reuse. A structured function's locals get colors so that locals with disjoint live ranges share a
+// frame slot. Interference comes from the same live sets the release scheme uses: two locals conflict when both
+// are live at a point, and a def conflicts with everything live after it and with the operands it reads (sharing
+// with an operand that dies at the def would overwrite it before its release). Params keep colors 0..P-1, since
+// the prologue copies args[i] into slot i; params are all live at entry, so they conflict pairwise. The
+// rewritten Fun is what both lowerings see; the dump's tier ops are untouched.
+struct SlotGraph {
+  long n;
+  std::vector<std::vector<char>> adj;
+  explicit SlotGraph(long count) : n(count), adj((std::size_t)count, std::vector<char>((std::size_t)count, 0)) {}
+  void edge(long a, long b) {
+    if (a >= 0 && b >= 0 && a < n && b < n && a != b) adj[(std::size_t)a][(std::size_t)b] = adj[(std::size_t)b][(std::size_t)a] = 1;
+  }
+  void clique(const SlotSet &set) {
+    for (long a : set)
+      for (long b : set) edge(a, b);
+  }
+};
+
+static void slot_interference(const std::vector<Op> &ops, const SlotSet &after, SlotGraph &g) {
+  std::vector<SlotSet> lin(ops.size() + 1);
+  lin[ops.size()] = after;
+  for (std::size_t i = ops.size(); i-- > 0;) lin[i] = live_op(ops[i], lin[i + 1]);
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    const Op &o = ops[i];
+    SlotSet defs, uses;
+    op_defs(o, defs);
+    op_uses(o, uses);
+    g.clique(lin[i]);
+    g.clique(lin[i + 1]);
+    for (long d : defs) {
+      for (long sl : lin[i + 1]) g.edge(d, sl);
+      for (long sl : uses) g.edge(d, sl);
+    }
+    if (o.kind == Op::Kind::If) {
+      slot_interference(o.then_ops, lin[i + 1], g);
+      slot_interference(o.else_ops, lin[i + 1], g);
+    } else if (o.kind == Op::Kind::Switch) {
+      for (const auto &c : o.cases) slot_interference(c.second, lin[i + 1], g);
+      slot_interference(o.default_ops, lin[i + 1], g);
+    }
+  }
+}
+
+// Rewrites every slot operand of ops through color. Callee indices, constructor tags, field indices and
+// constants are not slots and are left alone.
+static void remap_slots(std::vector<Op> &ops, const std::vector<long> &color) {
+  auto M = [&](long &sl) {
+    if (sl >= 0 && sl < (long)color.size()) sl = color[(std::size_t)sl];
+  };
+  for (Op &o : ops) {
+    switch (o.kind) {
+      case Op::Kind::Const: case Op::Kind::World: case Op::Kind::Str: case Op::Kind::Return:
+        M(o.dst);
+        break;
+      case Op::Kind::Add: case Op::Kind::Sub: case Op::Kind::Mul: case Op::Kind::Div: case Op::Kind::Mod:
+      case Op::Kind::Eq: case Op::Kind::Lt:
+        M(o.dst);
+        M(o.a);
+        M(o.b);
+        break;
+      case Op::Kind::Call: case Op::Kind::Pap: case Op::Kind::Extern: case Op::Kind::Ctor:
+        M(o.dst);
+        for (long &a : o.args) M(a);
+        break;
+      case Op::Kind::Apply:
+        M(o.dst);
+        M(o.a);
+        for (long &a : o.args) M(a);
+        break;
+      case Op::Kind::Proj: case Op::Kind::Ctag: case Op::Kind::Tagof: case Op::Kind::Copy:
+        M(o.dst);
+        M(o.a);
+        break;
+      case Op::Kind::If: case Op::Kind::Switch:
+        M(o.a);
+        break;
+      default:
+        break;
+    }
+    remap_slots(o.then_ops, color);
+    remap_slots(o.else_ops, color);
+    for (auto &c : o.cases) remap_slots(c.second, color);
+    remap_slots(o.default_ops, color);
+    remap_slots(o.body_ops, color);
+    remap_slots(o.step_ops, color);
+  }
+}
+
+// The fun with its slots colored, or the fun itself when the liveness scheme does not apply to it.
+static Fun color_fun(const Fun &f) {
+  if (!rc_structured(f.ops) || !terminal_block(f.ops)) return f;
+  long P = (long)f.params.size();
+  long n = std::max<long>(f.nlocals, P);
+  SlotGraph g(n);
+  slot_interference(f.ops, SlotSet{}, g);
+  SlotSet params;
+  for (long i = 0; i < P; ++i) params.insert(i);
+  g.clique(params);
+  std::vector<long> color((std::size_t)n, -1);
+  for (long i = 0; i < P; ++i) color[(std::size_t)i] = i;
+  long ncolors = P;
+  for (long v = P; v < n; ++v) {
+    std::set<long> used;
+    for (long u = 0; u < n; ++u)
+      if (g.adj[(std::size_t)v][(std::size_t)u] && color[(std::size_t)u] >= 0) used.insert(color[(std::size_t)u]);
+    long c = 0;
+    while (used.count(c)) ++c;
+    color[(std::size_t)v] = c;
+    ncolors = std::max(ncolors, c + 1);
+  }
+  Fun out = f;
+  out.nlocals = ncolors;
+  remap_slots(out.ops, color);
+  if (std::getenv("LEAN_PATHB_SLOT_STATS"))
+    std::cerr << "slots " << f.name << ": " << f.nlocals << " -> " << ncolors << "\n";
+  return out;
+}
+
 static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, bool is_entry,
                                const std::map<std::string, std::size_t> &str_index) {
   std::size_t max_args = 0, max_uargs = 0;
@@ -1775,8 +1895,9 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
         << ir_escape(strings[k]) << "\\000\"))\n";
   }
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
-    out << "\n" << lower_fun(mod.fns[k], (int)k, mod.fns, k == 0, str_index) << "\n";
-    if (mod.fns[k].unboxed) out << "\n" << lower_fun_ub(mod.fns[k], (int)k, mod.fns) << "\n";
+    const Fun colored = color_fun(mod.fns[k]);
+    out << "\n" << lower_fun(colored, (int)k, mod.fns, k == 0, str_index) << "\n";
+    if (colored.unboxed) out << "\n" << lower_fun_ub(colored, (int)k, mod.fns) << "\n";
   }
   // The per-module apply switch: leanrt_apply unpacks a closure and tail-calls
   // here with (fn_id, dst, argv). Unknown ids are unreachable by construction
