@@ -131,3 +131,18 @@ bytes, deterministic malformed byte sequences, overlong forms, surrogates, out-o
 prefixes. Literal cases cover NUL, input preservation, fresh unfrozen copies, dynamic dispatch and user overrides.
 Block, bang and extra-argument forms are refused; program-defined `to_str` coercion raises NotImplementedError.
 Encoding tags, transcoding and non-UTF-8 encodings remain unsupported.
+
+## Production mode (overlay applied)
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder as a production
+discovery build has it: the pinned `lib/middleware/anonymous_cache.rb` fixture with `worlds/discourse/overlay/0002` applied
+by `patch`. The method `__compiled_key_builder` is extracted from the patched file with Prism and compiled unchanged,
+then compared with CRuby's `build_cache_key`, which generates the same builder from `eval` in the pristine fixture.
+The 8 cases use the 12 `key_*` values (`production/key_helper.rb`), including nil, booleans, Unicode and the
+key/segment punctuation `=`, `|`, and `,`. They run in three layouts with default/stress GC (48 comparisons).
+
+Not covered: the patched file's class-variable guard (`compile_key_builder`, `build_cache_key`, `@@compiled`,
+`@@cache_key_segments`). mrbbc does not lower class variables (`SETCV`, `defined?(@@x)`), so those methods are refused.
+The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
+it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
+are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.

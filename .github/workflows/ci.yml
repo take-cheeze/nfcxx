@@ -998,6 +998,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_email.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_parts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
           bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
           bundle exec ruby scripts/setup-mrbbc-scripts.rb
