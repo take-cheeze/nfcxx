@@ -34,7 +34,7 @@ cc -std=c99 -Wall -Wextra -pthread $gmp_cflags -c -o "$work/driver.o" "$root/tes
 build() {
   local lcnf=$1 base=$2
   "$work/lean_lower" "$lcnf" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
-  ruby "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
+  ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$root/3rd/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # -rdynamic: the tier .so (dlopen RTLD_LOCAL) resolves leanrt_nat_*/leanrt_panic against the main binary.
