@@ -5986,6 +5986,33 @@ use_problem = lambda do |name, use|
 
   # a VALUE funcall as the condition of ?: (date's f_ge_p(n, 69) ? 19 : 20): CRuby tests the word, and a boolean result is
   # exact under mrb_test (nil and false are false). Same funcall criteria as value_truth_call_pass; the call ends at the ?.
+  # The fields of the fork's struct mrb_io (mrbgems/mruby-io/include/mruby/ext/io.h). CRuby's rb_io_t has more (pathv, mode, ...):
+  # an access to one of those through an rb_io_t variable is a stuck point, not a converted field.
+  IO_FIELDS = %w[fd fd2 pid readable writable sync is_socket].freeze
+
+  # whether the variable at pos is an rb_io_t * (a local declaration in scope, or a parameter of the enclosing function)
+  def io_struct_var?(rel, pos, var)
+    t = local_decl_type_at(rel, pos, var)
+    return t.match?(/\brb_io_t\b/) if t
+    fn = enclosing_func(rel, pos)
+    return false unless fn
+    (fn['params'].to_s.split(',').any? { |p| p.match?(/\brb_io_t\s*\*\s*#{Regexp.escape(var)}\s*\z/) })
+  end
+
+  def io_field_stuck_pass
+    @files.each_key do |rel|
+      masked = @files[rel]['masked']
+      masked.to_enum(:scan, /(?<![\w$.>])([A-Za-z_]\w*)[ \t\n]*->[ \t\n]*([A-Za-z_]\w*)/).each do
+        m = Regexp.last_match
+        var, field = m[1], m[2]
+        next if IO_FIELDS.include?(field)
+        next unless io_struct_var?(rel, m.begin(1), var)
+        next if in_dead_init(rel, m.begin(1))
+        refuse(rel, m.begin(1), "#{var}->#{field}", "stuck point (IO field): #{var}->#{field} reads a field of CRuby's rb_io_t, which the fork's IO (struct mrb_io) does not have (its fields are #{IO_FIELDS.join(', ')})")
+      end
+    end
+  end
+
   # `v ? a : b` with a VALUE condition (a local, parameter or struct member, as json's `state->indent ? state->indent : ...`): CRuby
   # tests the word, which the fork's VALUE (a struct, include/mruby/boxing_no.h) has no form for. Refused, not converted. Only a
   # condition that starts its expression (after ( , = ! & | : ? or return) is judged: the condition is then the whole operand.
@@ -7564,7 +7591,7 @@ end
     masked = @files[rel]['masked']
     base = fn['brace']
     out = []
-    re = /((?:(?:const|volatile|static|unsigned|signed|register)\s+)*[A-Za-z_]\w*(?:\s*\*)*)\s+#{Regexp.escape(name)}(?![#{WC}])\s*(?=[;=,)\[])/
+    re = /((?:(?:const|volatile|static|unsigned|signed|register)\s+)*[A-Za-z_]\w*(?:\s*\*)*)(?:\s+|\s*\*\s*)(?<![#{WC}])#{Regexp.escape(name)}(?![#{WC}])\s*(?=[;=,)\[])/
     masked[base...fn['body_end']].to_enum(:scan, re).each do
       m = Regexp.last_match
       type = m[1].strip.gsub(/\s+/, ' ')
@@ -7584,6 +7611,8 @@ end
       comma = base + m.begin(0)
       st = comma
       st -= 1 while st > base && !";{}(".include?(masked[st - 1])
+      # a comma inside a call's argument list (f(io, fptr)) is not a declarator list: the head would be an argument
+      next if st > base && masked[st - 1] == '('
       head = masked[st...comma].to_s.strip
       hm = head.match(/\A((?:(?:const|volatile|static|unsigned|signed|register)\s+)*[A-Za-z_]\w*)/)
       next unless hm
@@ -10286,6 +10315,7 @@ end
     value_cast_integer_stuck_pass
     value_cast_int_param_stuck_pass
     value_ternary_operand_pass
+    io_field_stuck_pass
     value_cast_zero_pass
     value_zero_init_pass
     onig_engine_stuck_pass
