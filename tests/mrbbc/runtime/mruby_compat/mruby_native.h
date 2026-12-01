@@ -856,4 +856,34 @@ static inline RString *mrb_str_ptr(mrb_value v) {
 typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
 static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
 
+/* ---- the collector's type counts and the value-type names (profiler.cxx) ----
+ * mrb_gc_type_counts gives each mrb_vtype its live and ever-allocated counts, from the runtime's collector. The table of names
+ * is in mruby's order, so MRB_VTYPE_FOREACH lists them as the profiler expects. */
+#define MRB_TT_MAXDEFINE 13
+#define MRB_VTYPE_FOREACH(f)                  \
+  f(MRB_TT_FALSE, FALSE_T, "FalseClass")      \
+  f(MRB_TT_TRUE, TRUE_T, "TrueClass")         \
+  f(MRB_TT_SYMBOL, SYMBOL_T, "Symbol")        \
+  f(MRB_TT_INTEGER, INTEGER_T, "Integer")     \
+  f(MRB_TT_STRING, STRING_T, "String")        \
+  f(MRB_TT_ARRAY, ARRAY_T, "Array")           \
+  f(MRB_TT_HASH, HASH_T, "Hash")              \
+  f(MRB_TT_OBJECT, OBJECT_T, "Object")        \
+  f(MRB_TT_CLASS, CLASS_T, "Class")           \
+  f(MRB_TT_MODULE, MODULE_T, "Module")        \
+  f(MRB_TT_PROC, PROC_T, "Proc")              \
+  f(MRB_TT_DATA, DATA_T, "Data")              \
+  f(MRB_TT_FLOAT, FLOAT_T, "Float")
+void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
+static inline void mrb_gc_type_counts(mrb_state *M, size_t live[MRB_TT_MAXDEFINE], size_t allocs[MRB_TT_MAXDEFINE]) {
+  (void)M;
+  mrbbc_gc_type_counts(live, allocs);
+}
+/* the string's bytes as a C string: the caller copies at once (this layer does not free it) */
+static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
+  if (mrb_type(*v) != MRB_TT_STRING) nfcx_type_error(*v, "String");
+  (void)M;
+  return nfcx_cstr_copy(*v);
+}
+
 #endif
