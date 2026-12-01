@@ -205,6 +205,20 @@ void leanrt_io_println(LO *dst, LO *argv) {
   make_ok(dst, &unit, world);
 }
 
+/* IO.sleep: sleep ms milliseconds (UInt32 payload, small-compatible), then
+ * return `ok ((), world)`. Uses nanosleep; EINTR retries. */
+void leanrt_io_sleep(LO *dst, LO *argv) {
+  LO *ms = &argv[0], *world = &argv[1];
+  if (ms->tag != LEANRT_SMALL_NAT || ms->a < 0) leanrt_panic("sleep of a non-Nat value not lowered yet");
+  struct timespec ts;
+  ts.tv_sec = (time_t)(ms->a / 1000);
+  ts.tv_nsec = (long)((ms->a % 1000) * 1000000L);
+  while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+  }
+  LO unit = {LEANRT_UNIT, 0, 0};
+  make_ok(dst, &unit, world);
+}
+
 /* IO.getEnv: lookup (no liftM — the wrapper produces an IO action directly).
  * Returns `ok (some lit)` or `ok none` (small 0), threading the world. */
 void leanrt_io_getenv(LO *dst, LO *argv) {

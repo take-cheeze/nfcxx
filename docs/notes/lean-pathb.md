@@ -162,9 +162,12 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   buffers (shared, freed at zero). `println`/`print` return `Result.ok ((), world)`,
   threading the world through `bind`. Verified end to end against real 4.14.0 LCNF
   (`greet "world"`: prints `hello, world`; `hi`: prints without newline).
-  Monad instances compile or erase; `liftM` (monad-lift machinery) and other IO
-  actions (sleep/getStdout/streams/...) refuse by name; `println`/`print` of
-  non-Strings panic at runtime.
+  Monad instances compile or erase; `liftM`/composed lifts refuse by name
+  (projected bind closures need Lean's typeclass-method representation), as do
+  `getStdout`/streams and other actions; `println`/`print` of non-Strings panic
+  at runtime. `IO.sleep ms` (saturated direct extern or unsaturated pap of
+  `leanrt_io_sleep`, nanosleep with EINTR retry) works; verified by
+  `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
   `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —
@@ -219,7 +222,7 @@ the `strdup` when the same string constant re-registers.
 
 ## Not yet
 
-Other IO actions (print/getEnv/sleep/...) beyond bind/println/strings, general
+Other IO actions (getStdout/streams/...) beyond bind/println/strings/getEnv/sleep, general
 ctors beyond Nat.zero/succ and Bool.false/true,
 `.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
 fast paths. Exhaustive switches with explicit dead defaults drop the default

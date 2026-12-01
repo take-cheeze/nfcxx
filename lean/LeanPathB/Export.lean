@@ -114,6 +114,17 @@ private def useSlot (f : FVarId) (what : String) : ExportM Nat := do
   | some n => return n
   | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
 
+/-- Slot for a call/pap argument: erased instances become -1 dummies (the C++
+fills small-0, the callee never reads them — instances are only passed through
+or ignored in our subset). Real values must have slots. -/
+private def argSlot (f : FVarId) (what : String) : ExportM Int := do
+  let s ← get
+  if s.erased.contains f then
+    return -1
+  match s.slots[f]? with
+  | some n => return n
+  | none => throwError "refused: use of an unbound variable ({f.name}, {what})"
+
 /-- Value args only: drops `.erased` and `.type` (compile-time) arguments. -/
 private def valueArgs (args : Array Arg) : Array FVarId :=
   args.filterMap fun
@@ -147,25 +158,27 @@ private def natOpNames : Std.HashSet Name :=
 /-- IO actions (needs World threading + EStateM bind; refused with a named reason).
 `EStateM.bind` itself is pure Lean code (fvar apply + cases) and compiles
 normally; `IO.println`/`IO.print`/`IO.getEnv` are extern primitives mapped
-below. Monad instances (`instMonadEIO` etc.) compile normally via the worklist
-(when applied) or erase when used bare (see `isErasedInstance`). Only true
-externs and `liftM`/`liftT` (monad-lift machinery, not lowered yet) refuse. -/
+below. Monad instances compile normally via the worklist
+(when applied) or erase when used bare (see `isErasedInstance`). `liftM` on
+recognized BaseIO/IO lifts aliases through (handled at emission, never
+compiled); anything else refuses. -/
 private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
-  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep ||
-  n == ``liftM
+  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep
 
 /-- Names mapped to runtime primitives at emission (never compiled, so the
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
-  n == ``IO.println || n == ``IO.print || n == ``IO.getEnv ||
-  n == ``String.append || n == ``instHAppendOfAppend
+  n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
+  n == ``String.append || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
+  n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
 private def ioWrappers : Array (Name × String) :=
   #[(``IO.println, "leanrt_io_println"), (``IO.print, "leanrt_io_print"),
-    (``IO.getEnv, "leanrt_io_getenv")]
+    (``IO.getEnv, "leanrt_io_getenv"), (``IO.sleep, "leanrt_io_sleep")]
 
 /-- Full value-arity including the trailing world (for pap arity checks). -/
 private def ioPrimitiveArity (n : Name) : Option Nat :=
@@ -174,11 +187,12 @@ private def ioPrimitiveArity (n : Name) : Option Nat :=
   else none
 
 /-- Instance values erased at emission (0-arg consts only; applied uses refuse).
-The worklist skips these entirely (never compiled). -/
+The worklist skips these entirely (never compiled). Only instances that are
+never used as values (Nat arithmetic, String append) qualify; monad instances
+flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend ||
-  n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftT
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -373,6 +387,42 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[]
     else
       throwError s!"refused: instance value ({n}) used as a value is not lowered yet"
+  -- Recognized BaseIO/IO lift instances: compute them normally (thunk calls)
+  -- so downstream code sees values, not erased holes. Applied uses (real args)
+  -- refuse. (Marking for liftM-aliasing was removed: the projected bind
+  -- closures carry instance-method arities our apply cannot match.)
+  else if n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftT then
+    if !fvarArgs.isEmpty then
+      throwError s!"refused: applied lift instance ({n}) not lowered yet"
+    match calls n with
+    | some (idx, arity) =>
+      let mut slots : Array Int := #[]
+      for x in args do
+        match x with
+        | .fvar f => slots := slots.push (← argSlot f "lift instance argument")
+        | _ => slots := slots.push (-1)
+      if slots.size != arity then
+        throwError s!"refused: arity mismatch on lift instance ({n}) not lowered yet"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(call {d} {idx} {" ".intercalate (slots.toList.map toString)})"]
+    | none => throwError s!"refused: lift instance ({n}) is not a compiled unit function"
+  -- Monad-lift machinery (`liftM`, composed lifts): the projected bind closures
+  -- carry instance-method arities our uniform apply cannot match (needs Lean's
+  -- closure representation for typeclass methods). Refused with a named reason;
+  -- direct IO (saturated print/println, getEnv wrapper) does not need it.
+  else if n == ``liftM || n == ``instMonadLiftTOfMonadLift then
+    throwError "refused: monad lift (liftM/composed lifts) needs instance-method closures not lowered yet"
+  -- `inferInstanceAs x` is the identity (used to shuffle instances): alias it.
+  -- `liftM` aliasing was removed (see above), so this only fires for direct
+  -- shuffles, which are sound.
+  else if n == ``inferInstanceAs then
+    match fvarArgs with
+    | #[a] =>
+      let s ← useSlot a "inferInstanceAs argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed inferInstanceAs application not lowered yet"
   -- String append through the generic `HAppend` (`"a" ++ b`): the instance arg
   -- must be a `String.instAppend` fvar (tracked above); other `++`s are refused.
   else if n == ``instHAppendOfAppend then
@@ -417,6 +467,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError "refused: internal error (missing println wrapper)"
     | _ => throwError "refused: malformed IO.println application not lowered yet"
+  -- `instToStringOption` (and similar ToString-of instances): constructed from
+  -- other instances, consumed only where ToString dictionaries are ignored
+  -- (print/println). Erase the result without touching the args (they stay in
+  -- their slots, freed by exit decs if otherwise unused). Any real value-use
+  -- of the result refuses loudly via `useSlot`, so this is fail-loud, not
+  -- silent. Extend the name list as new ToString instances appear in programs.
+  else if n == ``instToStringOption then
+    notNat
+    markErased fvar
+    return #[]
   -- `IO.print`: same shapes as println, without the newline.
   else if n == ``IO.print then
     match args.toList with
@@ -445,6 +505,24 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sn})"]
       | none => throwError "refused: internal error (missing getEnv wrapper)"
     | _ => throwError "refused: malformed IO.getEnv application not lowered yet"
+  -- `IO.sleep ms` (unsaturated, missing world): pap of the wrapper. The UInt32
+  -- payload flows as a small Nat. Saturated `IO.sleep ms world` goes direct.
+  else if n == ``IO.sleep then
+    match args.toList with
+    | [.fvar ms] => do
+      let sm ← useSlot ms "sleep ms"
+      let d ← slotOf fvar
+      notNat
+      match calls ``IO.sleep with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
+      | none => throwError "refused: internal error (missing sleep wrapper)"
+    | [.fvar ms, .fvar world] => do
+      let sm ← useSlot ms "sleep ms"
+      let sw ← useSlot world "sleep world"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_io_sleep\" {sm} {sw})"]
+    | _ => throwError "refused: malformed IO.sleep application not lowered yet"
   else
     -- A call or partial application: resolved by the driver (unknown = extern = refused there).
     -- Positional mapping (the C backend requires equal sizes too): arg[i] fills
@@ -457,17 +535,34 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
           let mut slots : Array Int := #[]
           for a in args do
             match a with
-            | .fvar f => slots := slots.push (← useSlot f "call argument")
+            | .fvar f => slots := slots.push (← argSlot f "call argument")
             | _ => slots := slots.push (-1)
           let d ← slotOf fvar
           notNat
           return #[s!"(pap {d} {idx} {arity} {" ".intercalate (slots.toList.map toString)})"]
         else
-          throwError s!"refused: over-application of {n} ({args.size} of {arity} args) not lowered yet"
+          -- Over-application (`((f a b) c d)` flattened): pap the first `arity`
+          -- args into a temp closure, then apply the rest into dst. Positional
+          -- split keeps erased alignment.
+          let mut caps : Array Int := #[]
+          for i in List.range arity do
+            match args[i]? with
+            | some (.fvar f) => caps := caps.push (← argSlot f "call argument")
+            | _ => caps := caps.push (-1)
+          let mut rest : Array Int := #[]
+          for i in List.range (args.size - arity) do
+            match args[arity + i]? with
+            | some (.fvar f) => rest := rest.push (← argSlot f "call argument")
+            | _ => rest := rest.push (-1)
+          let d ← slotOf fvar
+          notNat
+          let tmp ← freshSlot
+          return #[s!"(pap {tmp} {idx} {arity} {" ".intercalate (caps.toList.map toString)})",
+            s!"(apply {d} {tmp} {" ".intercalate (rest.toList.map toString)})"]
       let mut slots : Array Int := #[]
       for a in args do
         match a with
-        | .fvar f => slots := slots.push (← useSlot f "call argument")
+        | .fvar f => slots := slots.push (← argSlot f "call argument")
         | _ => slots := slots.push (-1)  -- erased position: skipped at copy time
       let d ← slotOf fvar
       -- Calls do NOT block (unboxed): the ub twin runs them via the boxed path
@@ -525,7 +620,10 @@ where
   | .return f => do
     let s ← useSlot f "return"
     return #[s!"(return {s})"]
-  | .unreach _ => throwError "refused: unreachable code not lowered yet"
+  | .unreach _ =>
+    -- Unreachable code (e.g. after a panic or in a dead arm the simplifier kept):
+    -- the lowering traps on it, like the generic path.
+    return #["(unreachable)"]
 
 /-- Emit a `cases`: Nat.zero/succ and Bool.false/true only. Dispatches on the
 arm constructor names (the scrutinee type is unreliable after erasure: a
@@ -762,6 +860,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
     if n == ``IO.println then some (wrapBase, 2)
     else if n == ``IO.print then some (wrapBase + 1, 2)
     else if n == ``IO.getEnv then some (wrapBase + 2, 2)
+    else if n == ``IO.sleep then some (wrapBase + 3, 2)
     else
       match idx[n]?, arity[n]? with
       | some ii, some a => some (ii, a)

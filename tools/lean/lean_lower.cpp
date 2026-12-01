@@ -1024,7 +1024,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         auto boxedPath = [&](const std::string &pad) {
           std::ostringstream b;
           std::string argp2 = reg();
-          b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
+          if (o.args.empty()) {
+            // Zero-arg callee: pass the frame base (unused), like the direct path.
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 0))";
+          } else {
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
             // Erased positions (-1) get a small-0 dummy (entry incs/exit decs
             // touch every slot, so garbage is unsound).
@@ -1044,6 +1048,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             b << pad << "(let " << si << " (ptr (struct \"LO\")) (offset %2 " << o.args[i] * kLoBytes << "))";
             b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")";
           }
+          }  // end else (non-empty args; empty uses the frame base above)
           b << pad << "(eval (call void &\"leanrt_note_call\" (const long " << o.a << ")))";
           std::string handled = reg(), hbool = reg();
           b << pad << "(let " << handled << " int (call int &\"leanrt_tier_try\" (const long " << o.a << ") " << dst
