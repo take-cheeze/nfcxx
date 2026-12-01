@@ -14,8 +14,11 @@ root="$(cd ../../.. && pwd)"
 work=${TMPDIR:-/tmp}/lean-pathb-$$
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work" || exit 1
-if ! command -v ruby >/dev/null 2>&1 || [ ! -x "$root/3rd/qbe/qbe" ]; then
-  echo "SKIP tests/lean-pathb: need ruby and 3rd/qbe/qbe (git submodule update --init 3rd/qbe && make -C 3rd/qbe)"
+# QBE: QBE=... wins, then build/qbe/qbe (scripts/setup-qbe.sh, what CI builds), then the submodule's own build.
+qbe=${QBE:-}
+[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+if ! command -v ruby >/dev/null 2>&1 || [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb: need ruby and QBE (scripts/setup-qbe.sh, or QBE=path)"
   exit 77
 fi
 if ! c++ -std=c++17 -Wall -Wextra -o "$work/lean_lower" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"; then
@@ -23,7 +26,8 @@ if ! c++ -std=c++17 -Wall -Wextra -o "$work/lean_lower" "$root/tools/lean/lean_l
 fi
 # GMP when the headers are there (like BIGNUM=gmp in docs/notes/astro.md), else wrap.
 gmp_cflags=""; gmp_ld=""
-if echo '#include <gmp.h>
+# LEANPATHB_GMP=0 forces the wrap build (no bignums), to check that configuration.
+if [ "${LEANPATHB_GMP:-1}" != 0 ] && echo '#include <gmp.h>
 int main(void){return 0;}' | cc -E - -o /dev/null 2>/dev/null; then
   gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"
 fi
@@ -36,15 +40,18 @@ build() {
   "$work/lean_lower" "$lcnf" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
   ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
-  "$root/3rd/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
+  "$qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # -rdynamic: the tier .so (dlopen RTLD_LOCAL) resolves leanrt_nat_*/leanrt_panic against the main binary.
   cc -rdynamic -o "$work/$base.bin" "$work/$base.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread || { echo "link"; return 1; }
 }
 
 fail=0
 n=0
+# A fixture with a .needs_gmp marker checks a bignum result: skipped in the wrap build (no GMP).
+skip_wrap() { [ -z "$gmp_cflags" ] && [ -e "$1" ]; }
 for lcnf in ./*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
+  if skip_wrap "$base.needs_gmp"; then echo "skip $base (needs GMP)"; continue; fi
   if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
   got=$("$work/$base.bin" 2>&1); gs=$?
   want=$(cat "$base.want" 2>/dev/null || echo "")
@@ -82,6 +89,7 @@ done
 if [ -n "$(ls tier/*.lcnf 2>/dev/null)" ]; then
   for lcnf in tier/*.lcnf; do
     base=$(basename "$lcnf" .lcnf)
+    if skip_wrap "tier/$base.needs_gmp"; then echo "skip tier/$base (needs GMP)"; continue; fi
     if ! msg=$(build "$lcnf" "tier_$base"); then echo "FAIL tier/$base: $msg"; fail=1; continue; fi
     want=$(cat "tier/$base.want" 2>/dev/null || echo "")
     rm -rf "${TMPDIR:-/tmp}/lean-tier-$(id -u)"
