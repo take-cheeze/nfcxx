@@ -1,0 +1,19 @@
+(lcnf test)
+(fun main (params) (locals 7)
+  (const 0 0)
+  (const 1 0)
+  (const 2 100000)
+  (const 5 1)
+  (loop (body
+    (lt 3 1 2)
+    (if 3 (then) (else
+      (break)
+    ))
+    (const 4 7)
+    (ctor 6 9 4 4)
+    (proj 4 6 0)
+    (add 0 0 4)
+    (add 1 1 5)
+  ) (step
+  ))
+  (return 0))

@@ -11,8 +11,10 @@ static LO result;
 
 int main(void) {
   LO args;
-  args.tag = LEANRT_UNIT;
-  args.a = 0;
+  // The initial World token: IO mains take it as their world parameter;
+  // pure mains take no params and never read this.
+  args.tag = LEANRT_WORLD;
+  args.a = leanrt_world_token();
   args.b = 0;
   leanf_0(&result, &args);
   if (result.tag == LEANRT_SMALL_NAT) {
@@ -23,8 +25,13 @@ int main(void) {
     printf("()\n");
 #ifdef LEANRT_HAVE_GMP
   } else if (result.tag == LEANRT_BIGNUM) {
-    mpz_out_str(stdout, 10, *(mpz_t *)result.a);
-    printf("\n");
+    const void *z = leanrt_bignum_mpz(&result);
+    if (!z) {
+      printf("<bad bignum>\n");
+    } else {
+      mpz_out_str(stdout, 10, (const __mpz_struct *)z);
+      printf("\n");
+    }
 #endif
   } else {
     printf("<value tag=%lld>\n", (long long)result.tag);
