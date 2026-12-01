@@ -311,6 +311,7 @@ length during iteration. The backend fixture checks this difference under GC str
 SSA parser world now also calls the unchanged digit predicate for every flattened atom.
 
 ### Native SSA block queries and Array drop/select
+### Uncaught exception class raises
 
 The mandatory `pathb_ssa_blocks` world compiles the unchanged `SsaFn#phis_of` and `#terminator` methods from
 `scripts/pathb-ssa-structurize.rb`. A small synthetic constructor supplies block storage; this is method coverage,
@@ -342,6 +343,20 @@ constructor still needs Array uniq/concat support.
 
 ### Uncaught exception class raises
 
+`Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
+`raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
+message, preserving nested class names and empty-message output. The collector roots builtin exception classes
+and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks class messages, nested/inherited classes
+and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
+against the pinned interpreter.
+
+Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
+coercion are explicitly refused. Catch tables/rescue, exception instances and the wider exception API remain
+unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+
+### Native SSA parser and malformed-input errors
+
+The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
 `Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
 `raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
 message, preserving nested class names and empty-message output. The collector roots builtin exception classes
