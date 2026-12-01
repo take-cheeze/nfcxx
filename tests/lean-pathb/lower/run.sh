@@ -26,7 +26,8 @@ if ! c++ -std=c++17 -Wall -Wextra -o "$work/lean_lower" "$root/tools/lean/lean_l
 fi
 # GMP when the headers are there (like BIGNUM=gmp in docs/notes/astro.md), else wrap.
 gmp_cflags=""; gmp_ld=""
-if echo '#include <gmp.h>
+# LEANPATHB_GMP=0 forces the wrap build (no bignums), to check that configuration.
+if [ "${LEANPATHB_GMP:-1}" != 0 ] && echo '#include <gmp.h>
 int main(void){return 0;}' | cc -E - -o /dev/null 2>/dev/null; then
   gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"
 fi
@@ -46,8 +47,11 @@ build() {
 
 fail=0
 n=0
+# A fixture with a .needs_gmp marker checks a bignum result: skipped in the wrap build (no GMP).
+skip_wrap() { [ -z "$gmp_cflags" ] && [ -e "$1" ]; }
 for lcnf in ./*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
+  if skip_wrap "$base.needs_gmp"; then echo "skip $base (needs GMP)"; continue; fi
   if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
   got=$("$work/$base.bin" 2>&1); gs=$?
   want=$(cat "$base.want" 2>/dev/null || echo "")
@@ -85,6 +89,7 @@ done
 if [ -n "$(ls tier/*.lcnf 2>/dev/null)" ]; then
   for lcnf in tier/*.lcnf; do
     base=$(basename "$lcnf" .lcnf)
+    if skip_wrap "tier/$base.needs_gmp"; then echo "skip tier/$base (needs GMP)"; continue; fi
     if ! msg=$(build "$lcnf" "tier_$base"); then echo "FAIL tier/$base: $msg"; fail=1; continue; fi
     want=$(cat "tier/$base.want" 2>/dev/null || echo "")
     rm -rf "${TMPDIR:-/tmp}/lean-tier-$(id -u)"

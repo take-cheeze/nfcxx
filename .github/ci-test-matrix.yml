@@ -168,3 +168,7 @@
     sudo apt-get install -y -q libgmp-dev
     scripts/setup-qbe.sh
     tests/lean-pathb/lower/run.sh
+- name: "lean-pathb without GMP (wrap build; bignum-only fixtures skipped)"
+  run: |
+    scripts/setup-qbe.sh
+    LEANPATHB_GMP=0 tests/lean-pathb/lower/run.sh
