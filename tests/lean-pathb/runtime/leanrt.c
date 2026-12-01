@@ -335,6 +335,59 @@ void leanrt_ctor(LO *dst, long tag, long nfields) {
   *dst = (LO)(uintptr_t)c;
 }
 
+/* Fixed-arity constructors (1-4 fields): one call allocates the cell, stores each field and takes its reference.
+ * Replaces leanrt_ctor plus one leanrt_cinit per field. The field slots are only read, and they are read before
+ * dst is written, so dst may be one of them. The cell is new, so no check is needed: the kind, the bounds and the
+ * previous contents are all known here. */
+static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n) {
+  Ctor *c = cell_alloc(g_free_ctor, sizeof(Ctor) + (size_t)n * sizeof(LO), (size_t)n);
+  if (!c) leanrt_panic("out of memory");
+  c->h.rc = 1;
+  c->h.kind = LEANRT_CTOR;
+  c->tag = tag;
+  c->nfields = n;
+  return c;
+}
+
+static inline __attribute__((always_inline)) void fresh_set(Ctor *c, long i, LO v) {
+  c->fields[i] = v;
+  leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
+}
+
+void leanrt_ctor1(LO *dst, long tag, LO *a) {
+  LO va = *a;
+  Ctor *c = fresh_ctor(tag, 1);
+  fresh_set(c, 0, va);
+  *dst = (LO)(uintptr_t)c;
+}
+
+void leanrt_ctor2(LO *dst, long tag, LO *a, LO *b) {
+  LO va = *a, vb = *b;
+  Ctor *c = fresh_ctor(tag, 2);
+  fresh_set(c, 0, va);
+  fresh_set(c, 1, vb);
+  *dst = (LO)(uintptr_t)c;
+}
+
+void leanrt_ctor3(LO *dst, long tag, LO *a, LO *b, LO *d) {
+  LO va = *a, vb = *b, vd = *d;
+  Ctor *c = fresh_ctor(tag, 3);
+  fresh_set(c, 0, va);
+  fresh_set(c, 1, vb);
+  fresh_set(c, 2, vd);
+  *dst = (LO)(uintptr_t)c;
+}
+
+void leanrt_ctor4(LO *dst, long tag, LO *a, LO *b, LO *d, LO *e) {
+  LO va = *a, vb = *b, vd = *d, ve = *e;
+  Ctor *c = fresh_ctor(tag, 4);
+  fresh_set(c, 0, va);
+  fresh_set(c, 1, vb);
+  fresh_set(c, 2, vd);
+  fresh_set(c, 3, ve);
+  *dst = (LO)(uintptr_t)c;
+}
+
 static Ctor *as_ctor(LO w, const char *what) {
   if (!is_kind(w, LEANRT_CTOR)) leanrt_panic(what);
   return (Ctor *)(uintptr_t)w;
@@ -1227,12 +1280,13 @@ static int tier_compile(long fn_id) {
 }
 
 /* Registers the stats line once, on the first tier entry (hot or cold). */
+/* Arms the stats line and caches the threshold, once. g_tier_armed is what leanrt_call_try tests per call. */
+static int g_tier_armed = 0;
 static void tier_arm_stats(void) {
-  static int atexit_set = 0;
-  if (!atexit_set) {
-    atexit_set = 1;
-    atexit(tier_stats);
-  }
+  if (g_tier_armed) return;
+  g_tier_armed = 1;
+  atexit(tier_stats);
+  tier_threshold();  // fills g_tier_threshold_cache, which leanrt_call_try reads directly
 }
 
 int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
@@ -1260,11 +1314,11 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
 /* One call per boxed call from the lowered IR: count it, then try the tier. Same result as
  * leanrt_note_call followed by leanrt_tier_try, with one call crossing into the runtime. */
 int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
-  tier_arm_stats();
-  if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
-  g_tier[fn_id].calls++;
-  /* Cold function (no version, below the threshold): the common case, decided here without a second call. */
-  if (g_tier[fn_id].nvers == 0 && (g_tier[fn_id].calls < tier_threshold() || g_tier[fn_id].rejects >= 3))
-    return 0;  /* dead functions (three rejections, kMaxRejects) are refused in tier_try too */
+  if (__builtin_expect(!g_tier_armed, 0)) tier_arm_stats();
+  if ((unsigned long)fn_id >= LEAN_TIER_MAXFNS) return 0;
+  if (++g_tier[fn_id].calls < g_tier_threshold_cache && g_tier[fn_id].nvers == 0) return 0;  /* cold: one compare */
+  /* Dead functions (three rejections, kMaxRejects) are refused in tier_try too; the check is kept here so a
+   * dead function that is past the threshold does not reach the tier. */
+  if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].rejects >= 3) return 0;
   return leanrt_tier_try(fn_id, dst, argv);
 }
