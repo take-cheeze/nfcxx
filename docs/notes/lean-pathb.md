@@ -154,12 +154,17 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   runtime calls + `(str ...)` literals via the module string table. General IO now
   works: `EStateM.bind` compiles normally (fvar apply + cases on `Result`);
   `String.append`/`++` (via `instHAppendOfAppend` with a tracked
-  `String.instAppend` instance; other `++`s refuse by name) and `IO.println`
-  map to `leanrt_string_append`/`leanrt_io_println` externs. Strings are
-  immutable rc-headed buffers (shared, freed at zero). `println` returns
-  `Result.ok ((), world)`, threading the world through `bind`. Verified end to
-  end against real 4.14.0 LCNF (`greet "world"`: prints `hello, world`). Still
-  refused: other IO actions by name, `println` of non-Strings (runtime panic).
+  `String.instAppend` instance; other `++`s refuse by name), `IO.println`/
+  `IO.print` (saturated direct extern, or unsaturated via pap of synthetic
+  `__io_*` wrappers taking `[payload, world]`), and `IO.getEnv` (pap of wrapper;
+  `getenv` → `ok (some lit)` / `ok none`) map to `leanrt_string_append`/
+  `leanrt_io_print*`/`leanrt_io_getenv` externs. Strings are immutable rc-headed
+  buffers (shared, freed at zero). `println`/`print` return `Result.ok ((), world)`,
+  threading the world through `bind`. Verified end to end against real 4.14.0 LCNF
+  (`greet "world"`: prints `hello, world`; `hi`: prints without newline).
+  Monad instances compile or erase; `liftM` (monad-lift machinery) and other IO
+  actions (sleep/getStdout/streams/...) refuse by name; `println`/`print` of
+  non-Strings panic at runtime.
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
   `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —
@@ -217,5 +222,7 @@ the `strdup` when the same string constant re-registers.
 Other IO actions (print/getEnv/sleep/...) beyond bind/println/strings, general
 ctors beyond Nat.zero/succ and Bool.false/true,
 `.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
-fast paths, exhaustive-`default` removal for non-Bool switches. Recursion depth
-is limited by the C stack, not by Lean's stack.
+fast paths. Exhaustive switches with explicit dead defaults drop the default
+(synthesized unreachable when missing); `.fun` cannot occur (the pipeline runs
+lambda lifting before `saveMono`, verified on real output — the refusal is a
+safety net). Recursion depth is limited by the C stack, not by Lean's stack.

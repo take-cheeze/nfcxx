@@ -78,10 +78,12 @@ void leanrt_string_append(LO *dst, LO *argv);
  * in a header the driver must not touch). NULL when GMP is off or tag mismatches. */
 const void *leanrt_bignum_mpz(const LO *o);
 
-/* IO.println for String messages: prints + newline, returns
- * `EStateM.Result.ok ((), world)` so `bind` threads the world through.
- * Extern convention: (dst, argv) with argv = [msg, world]. */
+/* IO.print/println for String messages + IO.getEnv: extern convention
+ * (dst, argv). print/println return `Result.ok ((), world)`; getEnv returns
+ * `Result.ok (some lit | none)`, threading the world for `bind`. */
+void leanrt_io_print(LO *dst, LO *argv);
 void leanrt_io_println(LO *dst, LO *argv);
+void leanrt_io_getenv(LO *dst, LO *argv);
 
 /* Comparisons to a 0/1 small-Nat (inline fast path when both args are small). */
 void leanrt_nat_eq(LO *dst, LO *a, LO *b);

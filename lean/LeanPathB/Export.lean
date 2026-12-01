@@ -146,23 +146,39 @@ private def natOpNames : Std.HashSet Name :=
 
 /-- IO actions (needs World threading + EStateM bind; refused with a named reason).
 `EStateM.bind` itself is pure Lean code (fvar apply + cases) and compiles
-normally; `IO.println` is an extern primitive mapped below. -/
+normally; `IO.println`/`IO.print`/`IO.getEnv` are extern primitives mapped
+below. Monad instances (`instMonadEIO` etc.) compile normally via the worklist
+(when applied) or erase when used bare (see `isErasedInstance`). Only true
+externs and `liftM`/`liftT` (monad-lift machinery, not lowered yet) refuse. -/
 private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
   n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep ||
-  n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftTOfMonadLift ||
-  n == ``instMonadLiftT || n == ``liftM
+  n == ``liftM
 
 /-- Names mapped to runtime primitives at emission (never compiled, so the
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
-  n == ``IO.println || n == ``String.append || n == ``instHAppendOfAppend
+  n == ``IO.println || n == ``IO.print || n == ``IO.getEnv ||
+  n == ``String.append || n == ``instHAppendOfAppend
+
+/-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
+Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
+private def ioWrappers : Array (Name × String) :=
+  #[(``IO.println, "leanrt_io_println"), (``IO.print, "leanrt_io_print"),
+    (``IO.getEnv, "leanrt_io_getenv")]
+
+/-- Full value-arity including the trailing world (for pap arity checks). -/
+private def ioPrimitiveArity (n : Name) : Option Nat :=
+  if n == ``IO.println || n == ``IO.print then some 2  -- [msg, world] (instance erased)
+  else if n == ``IO.getEnv then some 2  -- [name, world]
+  else none
 
 /-- Instance values erased at emission (0-arg consts only; applied uses refuse).
 The worklist skips these entirely (never compiled). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend ||
+  n == ``instMonadEIO || n == ``instMonadLiftBaseIOEIO || n == ``instMonadLiftT
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -381,8 +397,10 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
     | _ => throwError "refused: malformed String.append application not lowered yet"
-  -- `IO.println msg world`: the ToString instance is ignored (String messages
-  -- only); the runtime builds an `EStateM.Result.ok` around the same world.
+  -- `IO.println msg world` (saturated): the ToString instance is ignored
+  -- (String messages only); the runtime builds an `EStateM.Result.ok`.
+  -- Unsaturated (`IO.println msg`, missing world) becomes a pap of the
+  -- synthetic `__io_println` wrapper (same for print/getEnv below).
   else if n == ``IO.println then
     match args.toList with
     | [.erased, .fvar _, .fvar msg, .fvar world] => do
@@ -391,7 +409,42 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       notNat
       return #[s!"(extern {d} \"leanrt_io_println\" {sm} {sw})"]
+    | [.erased, .fvar _, .fvar msg] => do
+      let sm ← useSlot msg "println message"
+      let d ← slotOf fvar
+      notNat
+      match calls ``IO.println with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
+      | none => throwError "refused: internal error (missing println wrapper)"
     | _ => throwError "refused: malformed IO.println application not lowered yet"
+  -- `IO.print`: same shapes as println, without the newline.
+  else if n == ``IO.print then
+    match args.toList with
+    | [.erased, .fvar _, .fvar msg, .fvar world] => do
+      let sm ← useSlot msg "print message"
+      let sw ← useSlot world "print world"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_io_print\" {sm} {sw})"]
+    | [.erased, .fvar _, .fvar msg] => do
+      let sm ← useSlot msg "print message"
+      let d ← slotOf fvar
+      notNat
+      match calls ``IO.print with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
+      | none => throwError "refused: internal error (missing print wrapper)"
+    | _ => throwError "refused: malformed IO.print application not lowered yet"
+  -- `IO.getEnv name` (unsaturated, missing world): pap of the wrapper.
+  else if n == ``IO.getEnv then
+    match args.toList with
+    | [.fvar name] => do
+      let sn ← useSlot name "getEnv var"
+      let d ← slotOf fvar
+      notNat
+      match calls ``IO.getEnv with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sn})"]
+      | none => throwError "refused: internal error (missing getEnv wrapper)"
+    | _ => throwError "refused: malformed IO.getEnv application not lowered yet"
   else
     -- A call or partial application: resolved by the driver (unknown = extern = refused there).
     -- Positional mapping (the C backend requires equal sizes too): arg[i] fills
@@ -435,6 +488,9 @@ where
     let here ← emitLet calls decl.fvarId decl.value
     return here ++ (← go k)
   | .fun d _ =>
+    -- Local functions cannot survive here: the LCNF pipeline runs lambda lifting
+    -- before `saveMono` (verified: no `.fun` in real `LCNF.compile` output), so
+    -- this is an unreachable safety net, not a supported shape.
     throwError s!"refused: local function ({d.binderName}) is a closure, not lowered yet"
   | .jp d k => do
     let lab ← freshLabel
@@ -601,7 +657,10 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
         out := out ++ ops
         out := out.push ")"
     match dflt with
-    | some dd => out := out.push "(default" ++ dd ++ #[")"]
+    | some dd =>
+      -- Exhaustive arms make an explicit default dead: drop it (the C++ switch
+      -- falls through, which is unreachable by exhaustiveness). Otherwise emit it.
+      if exhaustive then pure () else out := out.push "(default" ++ dd ++ #[")"]
     | none =>
       if exhaustive then
         out := out.push "(default (unreachable))"
@@ -612,19 +671,15 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
 
 end
 
-/-- Lower one compiled `Decl` to a `(fun ...)` form. `arity` maps unit names to
-their parameter counts; `idx` maps them to dump indices. -/
-private def emitFun (arity idx : Std.HashMap Name Nat) (d : Decl) : ExportM String := do
+/-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
+references (including synthetic IO wrappers) to dump indices and arities. -/
+private def emitFun (calls : Name → Option (Nat × Nat)) (d : Decl) : ExportM String := do
   -- Params take slots 0..P-1 in order, INCLUDING erased ones: LCNF call args
   -- align 1:1 with params (the C backend requires equal sizes too), and erased
   -- positions simply never get meaningful values. Value arguments therefore map
   -- positionally: arg[i] fills slot[i] when it is a `.fvar`.
   for p in d.params do
     let _ ← slotOf p.fvarId
-  let calls (n : Name) : Option (Nat × Nat) :=
-    match idx[n]?, arity[n]? with
-    | some i, some a => some (i, a)
-    | _, _ => none
   let ops ← emitCode calls d.value
   let s ← get
   let nslots := s.nextSlot
@@ -677,7 +732,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
           decls := unit.decls.insert d.name d }
     for d in decls do
       for r in codeRefs d.value do
-        if isIOAction r && !isMappedPrimitive r then
+        if isIOAction r && !isMappedPrimitive r && !isErasedInstance r then
           throwError s!"refused: IO action ({r}) needs World threading and bind (EStateM) not lowered yet"
         -- Constructors are data, not compiled code: the lowering resolves them
         -- by cidx at emission time. Mapped primitives are emitted, not compiled;
@@ -689,22 +744,41 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
             pure ()
           else if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
             todo := r :: todo
-  -- Emit in discovery order.
+  -- Emit in discovery order. Synthetic IO wrappers are appended after all real
+  -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
+  -- targets resolve without a pre-scan (three tiny dead functions when unused).
+  let wrapBase := unit.order.size
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0
   for m in unit.order do
     idx := idx.insert m i
     i := i + 1
+  let mut arity := unit.arity
+  for w in ioWrappers do
+    arity := arity.insert w.1 2
+  -- Resolve wrapper pap targets: the `calls` map only knows real funs, so pass
+  -- a resolver that maps wrapper names to their reserved indices.
+  let calls (n : Name) : Option (Nat × Nat) :=
+    if n == ``IO.println then some (wrapBase, 2)
+    else if n == ``IO.print then some (wrapBase + 1, 2)
+    else if n == ``IO.getEnv then some (wrapBase + 2, 2)
+    else
+      match idx[n]?, arity[n]? with
+      | some ii, some a => some (ii, a)
+      | _, _ => none
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in unit.order do
     match unit.decls[m]? with
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>
       try
-        let r ← (emitFun unit.arity idx d).run {}
+        let r ← (emitFun calls d).run {}
         forms := forms.push r.1
       catch e =>
         throwError "in {m}: {e.toMessageData}"
+  -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
+  for w in ioWrappers do
+    forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 
 end Export

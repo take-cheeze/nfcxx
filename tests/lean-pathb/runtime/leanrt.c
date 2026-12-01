@@ -167,6 +167,31 @@ void leanrt_string_append(LO *dst, LO *argv) {
   dst->b = la + lb;
 }
 
+/* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
+static void make_ok(LO *dst, LO *val, LO *world) {
+  Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
+  if (!c) leanrt_panic("out of memory");
+  c->rc = 1;
+  c->tag = 0;  // EStateM.Result.ok
+  c->nfields = 2;
+  c->fields[0] = *val;
+  leanrt_inc(&c->fields[0]);
+  c->fields[1] = *world;
+  leanrt_inc(&c->fields[1]);
+  dst->tag = LEANRT_CTOR;
+  dst->a = (int64_t)c;
+  dst->b = 0;
+}
+
+/* IO.print for String messages: prints (no newline), returns ok. */
+void leanrt_io_print(LO *dst, LO *argv) {
+  LO *msg = &argv[0], *world = &argv[1];
+  if (msg->tag != LEANRT_STRING) leanrt_panic("print of a non-String value not lowered yet");
+  fputs(str_chars(msg), stdout);
+  LO unit = {LEANRT_UNIT, 0, 0};
+  make_ok(dst, &unit, world);
+}
+
 /* IO.println for String messages: prints + newline, returns
  * `EStateM.Result.ok ((), world)` (cidx 0, fields [value, world]) so `bind`
  * sees success and threads the same world token through. Non-String messages
@@ -176,19 +201,36 @@ void leanrt_io_println(LO *dst, LO *argv) {
   if (msg->tag != LEANRT_STRING) leanrt_panic("println of a non-String value not lowered yet");
   fputs(str_chars(msg), stdout);
   fputc('\n', stdout);
-  Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
-  if (!c) leanrt_panic("out of memory");
-  c->rc = 1;
-  c->tag = 0;  // EStateM.Result.ok
-  c->nfields = 2;
-  c->fields[0].tag = LEANRT_UNIT;
-  c->fields[0].a = 0;
-  c->fields[0].b = 0;
-  c->fields[1] = *world;
-  leanrt_inc(&c->fields[1]);  // the Result owns the world now
-  dst->tag = LEANRT_CTOR;
-  dst->a = (int64_t)c;
-  dst->b = 0;
+  LO unit = {LEANRT_UNIT, 0, 0};
+  make_ok(dst, &unit, world);
+}
+
+/* IO.getEnv: lookup (no liftM — the wrapper produces an IO action directly).
+ * Returns `ok (some lit)` or `ok none` (small 0), threading the world. */
+void leanrt_io_getenv(LO *dst, LO *argv) {
+  LO *name = &argv[0], *world = &argv[1];
+  if (name->tag != LEANRT_STRING) leanrt_panic("getEnv of a non-String value not lowered yet");
+  const char *v = getenv(str_chars(name));
+  LO opt;
+  if (!v) {
+    opt.tag = LEANRT_SMALL_NAT;
+    opt.a = 0;  // Option.none (nullary cidx 0)
+    opt.b = 0;
+  } else {
+    LO lit;
+    leanrt_string_lit(&lit, v, (long)strlen(v));
+    Ctor *c = malloc(sizeof(Ctor) + sizeof(LO));
+    if (!c) leanrt_panic("out of memory");
+    c->rc = 1;
+    c->tag = 1;  // Option.some
+    c->nfields = 1;
+    c->fields[0] = lit;
+    opt.tag = LEANRT_CTOR;
+    opt.a = (int64_t)c;
+    opt.b = 0;
+  }
+  make_ok(dst, &opt, world);
+  leanrt_dec(&opt);  // make_ok inc'd; drop our reference
 }
 
 /* Closures: heap objects with a refcount (inc on capture, above).
