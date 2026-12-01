@@ -598,6 +598,12 @@ check grep -qF 'h.cbs->on_null(ctx)' "$work/api_tbl_names/src/api_tbl_names.c"
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_fnptr_typedef tools/cext2mrbgem/fixtures/api_fnptr_typedef/ext/api_fnptr_typedef "$work/api_fnptr_typedef" > "$work/api_fnptr_typedef.log" 2>&1 || rc=$?
 check test "$rc" -eq 0
 check grep -qF 'if (h.dump == ftd_attrs) {' "$work/api_fnptr_typedef/src/api_fnptr_typedef.c"
+
+# a helper in a table of a function-pointer typedef, called with no state: the typedef is not threaded, so the helper is refused
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_fnptr_table_refused tools/cext2mrbgem/fixtures/api_fnptr_table_refused/ext/api_fnptr_table_refused "$work/api_fnptr_table_refused" > "$work/api_fnptr_table_refused.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'conv_str  helper needs the mruby state threaded in, but its address is in a file-scope table of a function-pointer typedef' "$work/api_fnptr_table_refused/REFUSALS.txt"
+check test -e "$work/api_fnptr_table_refused/NOT_BUILDABLE"
 # 2zzz95. RB_OBJ_WRITE with a call as its value and a field address: mrb_write_field takes each argument once, in order.
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_obj_write tools/cext2mrbgem/fixtures/api_obj_write/ext/api_obj_write "$work/api_obj_write" > "$work/api_obj_write.log" 2>&1 || rc=$?
 check test "$rc" -eq 0

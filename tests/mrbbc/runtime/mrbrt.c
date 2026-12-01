@@ -180,7 +180,7 @@ typedef struct MObj {
 static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_COUNT };
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -924,6 +924,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("TypeError", msg);
     }
     sup = cls_of(super);
+    if (sup == builtin_cls(BC_ARRAY))
+      mrbbc_raise("NotImplementedError", "subclassing core Array is not lowered yet");
     if (sup == builtin_cls(BC_RANGE))
       mrbbc_raise("NotImplementedError", "subclassing core Range is not lowered yet");
     if (sup == builtin_cls(BC_STRING))
@@ -981,8 +983,12 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
-/* Exposed core classes for String/Range type guards and Regexp/MatchData, NULL for any other name. */
+/* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
+  if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
+  if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
+  if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
@@ -1056,9 +1062,20 @@ void mrbbc_regexp_compile_check(const MV *cls) {
   if (tag_of(cls) != MRBBC_CLS || cls_of(cls) != builtin_cls(BC_REGEXP)) mrbbc_no_method(cls, "compile");
 }
 
+/* Exception classes are available for type hierarchy and uncaught class raises only. */
+static int exception_class(MClass *c) {
+  MClass *base = builtin_cls(BC_EXCEPTION);
+  for (; c != NULL; c = c->super) if (c == base) return 1;
+  return 0;
+}
+
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (exception_class(cls_of(cls)))
+    mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
+  if (cls_of(cls) == builtin_cls(BC_ARRAY))
+    mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
   if (cls_of(cls) == builtin_cls(BC_STRING))
@@ -1435,12 +1452,8 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
 
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
 
-/* raise and fail of a self call (mrbbc_raise_call in the lowering): an uncaught exception, which always leaves the
- * program, as every error of the runtime does (there is no rescue yet, and no exception objects). A String raises
- * RuntimeError with its bytes; a class raises "exception object expected", as mrb_make_exception gives for a class that
- * is no exception (no class of the program can be one: there is no Exception in the world). The .new is still checked:
- * the instance is made and its initialize counted, but never run, so a wrong count is mruby's ArgumentError. Any other
- * first argument is a TypeError, as mrb_make_exception gives it. */
+/* Uncaught class raises support the default exception protocol only. Custom construction and
+ * formatting hooks must not be silently skipped; exception objects and rescue remain unsupported. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) mrbbc_raise("RuntimeError", "");
   if (tag_of(first) == MRBBC_STR) {
@@ -1449,6 +1462,16 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
+  if (exception_class(cls_of(first))) {
+    MClass *c = cls_of(first);
+    if (find_sdef_chain(c, "exception") != NULL || find_sdef_chain(c, "new") != NULL ||
+        find_chain(c, "initialize", NULL) != NULL || find_chain(c, "exception", NULL) != NULL ||
+        find_chain(c, "to_s", NULL) != NULL || find_chain(c, "message", NULL) != NULL)
+      mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
+    if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : "");
+  }
   MV tmp;
   mrbbc_alloc(&tmp, first);
   mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
@@ -3395,9 +3418,8 @@ void mrbbc_strcat(MV *dst, const MV *src) {
 }
 
 /* The builtin classes of the values that are not program objects or classes, and BasicObject. They are made on first use
- * and rooted by the collector (mark_roots). They are not constants: the constant lookup does not reach them, so a program
- * that names one is refused there. Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module <
- * Object; Object's superclass is BasicObject (super_cls). */
+ * and rooted by the collector (mark_roots). core_class exposes only the supported subset as constants.
+ * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
 static MClass *basic_cls;
 
@@ -3413,10 +3435,12 @@ static MClass *basic_object_cls(void) {
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
-                                               "Regexp",  "MatchData", "Range"};
+                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
+  if (k == BC_RUNTIME_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
@@ -3635,6 +3659,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       }
       break;
     }
+    case MRBBC_M_LAST:
+      if (tag_of(recv) != MRBBC_ARY) no_method("last", recv);
+      r = ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value();
+      break;
     case MRBBC_M_POP:
       if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
       check_mutable(recv);
@@ -3886,6 +3914,17 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
       }
     }
     *dst = bool_value(0);
+    return;
+  }
+  if (which >= MRBBC_S_ANYBITS) {
+    /* Integer#anybits?, allbits? and nobits? of an Integer mask; a Float or other mask is not lowered (mruby converts it) */
+    const char *name = which == MRBBC_S_ANYBITS ? "anybits?" : which == MRBBC_S_ALLBITS ? "allbits?" : "nobits?";
+    int64_t a, b;
+    if (tag_of(recv) != MRBBC_INT) no_method(name, recv);
+    if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "a non-Integer mask of an Integer bit test is not lowered yet");
+    a = int_of(recv);
+    b = int_of(arg);
+    *dst = bool_value(which == MRBBC_S_ANYBITS ? (a & b) != 0 : which == MRBBC_S_ALLBITS ? (a & b) == b : (a & b) == 0);
     return;
   }
   if (tag_of(recv) != MRBBC_STR) {
@@ -4857,6 +4896,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
       else if (strcmp(name, "b") == 0) method = MRBBC_M_BINARY;
+      else if (strcmp(name, "last") == 0) method = MRBBC_M_LAST;
       else if (strcmp(name, "begin") == 0) method = MRBBC_M_RANGE_BEGIN;
       else if (strcmp(name, "end") == 0) method = MRBBC_M_RANGE_END;
       else if (strcmp(name, "exclude_end?") == 0) method = MRBBC_M_RANGE_EXCLUDE;
@@ -4918,10 +4958,11 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  int bytes = method == MRBBC_I_EACH_BYTE;
+  int chars = method == MRBBC_I_EACH_CHAR;
+  int bytes = method == MRBBC_I_EACH_BYTE || chars;
   const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
-                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : "each_byte";
+                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : chars ? "each_char" : "each_byte";
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4948,7 +4989,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
-    roots[3] = bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
+    /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
+    roots[3] = chars ? new_str_value(str_of(&roots[0])->p + i, 1) :
+               bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
                i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);

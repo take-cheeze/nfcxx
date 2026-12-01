@@ -15,9 +15,12 @@
 //     (extern DST NAME ARG...)   DST = NAME(DST, ARGS...) direct runtime helper call
 //     (world DST)                DST = the World token (for IO actions)
 //     (tagof DST SRC)            DST = small-Nat tag of SRC (for casing runtime sums)
-//     (ctor DST TAG F...)        DST = heap object {tag, fields...} (TAG = ctor index)
-//     (proj DST SRC I)           DST = field I of heap object SRC (0-based)
-//     (ctag DST SRC)             DST = small-Nat ctor index of heap object SRC
+//     (ctor DST TAG F...)          DST = heap object {tag, fields...} (TAG = ctor index)
+//     (proj DST SRC I)         DST = field I of heap object SRC (0-based; incs the field)
+//     (ctag DST SRC)           DST = small-Nat ctor index of heap object SRC
+//     (str DST "TEXT")         DST = heap String (C-escaped bytes via module table)
+//     (copy DST SRC)           DST = SRC as an owned reference (struct copy + inc)
+//     (inc S) / (dec S)        explicit RC ops: share / release slot S
 //     (if C (then T...) [(else E...)])   if slot C != 0 run T ops else E ops
 //     (switch V (case K OPS...)... [(default OPS...)])  C fallthrough arms
 //     (loop (body B...) (step S...))     with (break)/(continue)
@@ -41,11 +44,12 @@ namespace lean {
 
 // One LCNF-level operation inside a Fun body.
 struct Op {
-  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return, Eq, Lt, If, Switch, Loop, Goto, Label, Break, Continue, Unreachable, Pap, Apply, Extern, World, Tagof, Ctor, Proj, Ctag } kind = Kind::Const;
+  enum class Kind { Const, Add, Sub, Mul, Div, Mod, Call, Return, Eq, Lt, If, Switch, Loop, Goto, Label, Break, Continue, Unreachable, Pap, Apply, Extern, World, Tagof, Ctor, Proj, Ctag, Copy, Inc, Dec, Str } kind = Kind::Const;
   long dst = 0;              // Const/Add/Sub/Mul/Div/Mod/Call/Eq/Lt: destination slot
   long a = 0, b = 0;         // Add/Sub/Mul/Div/Mod/Eq/Lt: operand slots; Call: callee index in a
   std::vector<long> args;    // Call: argument slots
   std::string ext;           // Extern: the runtime helper name
+  std::string str;           // Str: the decoded literal bytes
   long value = 0;            // Const: the small integer value
   int value_kind = 1;        // Const: LO tag (1 small-Nat, 2 bool, 3 unit)
   // If: cond slot in a; then/else op lists. Switch: scrutinee in a; cases.

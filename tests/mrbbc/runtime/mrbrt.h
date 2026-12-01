@@ -168,7 +168,8 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
 /* raise and fail of a self call (0-2 positional arguments): an uncaught exception of RuntimeError for a String first
- * argument, "exception object expected" for a class (no program class can be an exception), and a TypeError otherwise. */
+ * argument or the default protocol of an exposed exception class/subclass. Custom hooks/objects are refused;
+ * a non-exception class retains "exception object expected", and other first arguments give TypeError. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second);
 
 /* The parameters of a method (strict) or a block (not strict), as vm.c's ENTER binds them. R(1) is r1: the required (m1),
@@ -247,12 +248,13 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE,
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
-                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG };
+                  MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG,
+                  MRBBC_S_ANYBITS, MRBBC_S_ALLBITS, MRBBC_S_NOBITS };
 /* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
  * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
@@ -299,8 +301,8 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ };
-/* Builtin Array/String append, Array/Hash iteration, and String each_byte with an explicit block. dst may alias recv. */
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR };
+/* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
 void mrbbc_push(MV *dst, const MV *recv, const MV *value);

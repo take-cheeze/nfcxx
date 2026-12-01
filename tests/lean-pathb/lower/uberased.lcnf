@@ -1,0 +1,8 @@
+(lcnf test)
+(fun main (params) (locals 2)
+  (const 0 5)
+  (call 1 1 -1 0)
+  (return 1))
+(fun g (params 0 1) (locals 2) (unboxed)
+  (add 1 1 1)
+  (return 1))

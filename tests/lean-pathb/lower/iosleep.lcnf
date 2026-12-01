@@ -1,0 +1,7 @@
+(lcnf test)
+(fun main (params) (locals 4)
+  (world 0)
+  (const 1 50)
+  (extern 2 "leanrt_io_sleep" 1 0)
+  (const 3 42)
+  (return 3))

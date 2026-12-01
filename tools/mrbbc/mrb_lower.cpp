@@ -58,12 +58,12 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMPositiveP = 33, kMNegativeP = 34, kMNonzeroP = 35;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMPositiveP = 34, kMNegativeP = 35, kMNonzeroP = 36;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
                 kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
-                kStrDelSuffixBang = 10;
+                kStrDelSuffixBang = 10, kStrAnybits = 11, kStrAllbits = 12, kStrNobits = 13;
 // The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
 constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
 // The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
@@ -588,6 +588,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "!") code = kMNot;
   else if (name == "inspect") code = kMInspect;
   else if (name == "first") code = kMFirst;
+  else if (name == "last") code = kMLast;
   else if (name == "join") code = kMJoin;
   else if (name == "name") code = kMName;
   else if (name == "superclass") code = kMSuperclass;
@@ -631,6 +632,9 @@ bool str1_method(const std::string &name, int &which) {
   else if (name == "getbyte") which = kStrGetbyte;
   else if (name == "delete_prefix!") which = kStrDelPrefixBang;
   else if (name == "delete_suffix!") which = kStrDelSuffixBang;
+  else if (name == "anybits?") which = kStrAnybits;
+  else if (name == "allbits?") which = kStrAllbits;
+  else if (name == "nobits?") which = kStrNobits;
   else return false;
   return true;
 }
@@ -1462,7 +1466,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "flat_map" || name == "filter_map" || name == "each_byte");
+                          name == "flat_map" || name == "filter_map" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
@@ -1605,7 +1609,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
-                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : 8;
+                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : 10;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1667,7 +1671,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
-                        "to_i", "ord", "object_id", "pop", "max", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
+                        "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",

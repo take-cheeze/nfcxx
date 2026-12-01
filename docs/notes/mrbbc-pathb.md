@@ -297,6 +297,48 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Byte-oriented String character iteration
+
+String#each_char with an explicit block now yields fresh one-byte Strings and returns the receiver, matching the
+pinned mruby build without UTF-8 mode. It supports binary bytes, frozen receivers, live receiver growth/shrinkage,
+block next/break/method return, and user-method overrides. Blockless enumeration and extra arguments remain refused.
+The iterator roots its receiver, closure and yielded String while the block allocates.
+
+`tests/bc2cpp/mrbbc_each_char.rb` compares 90 unchanged binary inputs and the SSA `all_digits?` method with CRuby
+(ASCII-8BIT input) in all layouts with normal/stress GC, plus wrong-block/receiver and refusal cases. Mutation
+semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads live length, whereas CRuby snapshots
+length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
+SSA parser world now also calls the unchanged digit predicate for every flattened atom.
+
+### Uncaught exception class raises
+
+`Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
+`raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
+message, preserving nested class names and empty-message output. The collector roots builtin exception classes
+and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks class messages, nested/inherited classes
+and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
+against the pinned interpreter.
+
+Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
+coercion are explicitly refused. Catch tables/rescue, exception instances and the wider exception API remain
+unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+
+### Native SSA parser and malformed-input errors
+
+The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
+`value_name?` and `all_digits?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
+serialization, flattened atoms, value-name predicates and form heads for 158 binary inputs (138 valid and 20 malformed), including three
+real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (948 comparisons).
+Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
+
+Zero-argument `Array#last` now returns nil for an empty array and the final item by identity otherwise, including
+frozen arrays and Symbol blocks. `Array` is exposed for type reflection; core Array construction/subclassing remains
+explicitly refused. Backend fixtures also check user-method overrides and false/nil/zero elements.
+
+The native world now defines `BadSSA < StandardError` and compares unbalanced-parenthesis exit status and exception
+message with CRuby, without filtering malformed input. This establishes parsing and tree operations, including
+uncaught malformed-input errors; rescue tables, structuring passes and the complete CLI remain future work.
+
 ### Native SSA tokenizer and integer Range slices
 
 `bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_tokenizer` compiles the unchanged
