@@ -146,3 +146,25 @@ Not covered: the patched file's class-variable guard (`compile_key_builder`, `bu
 The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
 it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
 are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.
+
+## Site path and site title
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_site.rb` covers two more pinned methods that have no Rails dependency:
+
+- `BrowserPageviewEventUrlNormalizer.normalize_site_path`: scheme and host checks, the path fallbacks, byte-limit truncation
+  with UTF-8 scrubbing, and the 2-, 3- and 4-byte boundaries. The CRuby reference loads the complete snapshot, with
+  `parse_uri` as an explicit fixture (a `scheme|host|path|query` token). Its ActiveSupport `present?`, `blank?` and
+  `presence` are replaced in the native body by the named helpers `fixture_present?`, `fixture_blank?` and
+  `fixture_presence`. Each replacement must match exactly once.
+- `Email.site_title`: the `SiteSetting.email_site_title.presence || SiteSetting.title` fallback, with a `SiteSetting`
+  fixture. The reference loads the complete `email.rb` with an empty `mail` stub on the load path.
+
+The references pin `LANG=C.UTF-8`. Under another locale, CRuby reads ARGV as US-ASCII, and `scrub` then replaces every
+byte of a multi-byte input; the native runtime always treats input as UTF-8.
+
+It runs 25 `normalize_site_path` cases and 9 `Email.site_title` cases, 204 comparisons over three layouts with
+default/stress GC.
+
+Not covered: `normalize_host` and `parse_uri` (both use `rescue`, which mrbbc refuses; `Addressable` parsing is outside
+the fixture), and the `SiteSetting` service itself.
+

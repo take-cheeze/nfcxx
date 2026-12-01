@@ -161,6 +161,11 @@ and blockless `Array#max` support. Verdict/action memoization is checked after a
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
 
+`tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
+predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
+204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
+`tests/mrbbc/discourse/README.md`.
+
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
 upstream builder: 8 cases, 48 comparisons. The patched class-variable guard is not compiled, since mrbbc does not lower
