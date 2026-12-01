@@ -1370,6 +1370,15 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext
 check test "$rc" -eq 2
 check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
 
+# 2j. a VALUE as a C truth value (RB_UNLIKELY(VALUE), a ?: condition on a VALUE) is refused, since the fork's VALUE is a struct;
+# an integer condition converts; memcpy gets string.h (CRuby's ruby.h declared it in the original)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_value_truth tools/cext2mrbgem/fixtures/api_value_truth/ext/api_value_truth "$work/api_value_truth" > "$work/api_value_truth.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_value_truth.c:17  RB_UNLIKELY  stuck point (VALUE truth test): RB_UNLIKELY(st.name)' "$work/api_value_truth/REFUSALS.txt"
+check grep -q 'the condition st.name of ?: is a VALUE' "$work/api_value_truth/REFUSALS.txt"
+check test "$(grep -c 'RB_UNLIKELY(st.count)' "$work/api_value_truth/REFUSALS.txt")" -eq 0
+check grep -qF '#include <string.h>' "$work/api_value_truth/src/api_value_truth.c"
+
 # 2i. GetOpenFile and rb_io_t (nio4r's fptr->fd): converted to nfcx_io_fptr, which the fork's IO data type backs. The generated
 # code is checked by a syntax-only compile against the fork's headers (when the fork is present; SKIP otherwise)
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_fptr tools/cext2mrbgem/fixtures/api_io_fptr/ext/api_io_fptr "$work/api_io_fptr" > "$work/api_io_fptr.log" 2>&1 || rc=$?

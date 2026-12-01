@@ -5986,6 +5986,29 @@ use_problem = lambda do |name, use|
 
   # a VALUE funcall as the condition of ?: (date's f_ge_p(n, 69) ? 19 : 20): CRuby tests the word, and a boolean result is
   # exact under mrb_test (nil and false are false). Same funcall criteria as value_truth_call_pass; the call ends at the ?.
+  # `v ? a : b` with a VALUE condition (a local, parameter or struct member, as json's `state->indent ? state->indent : ...`): CRuby
+  # tests the word, which the fork's VALUE (a struct, include/mruby/boxing_no.h) has no form for. Refused, not converted. Only a
+  # condition that starts its expression (after ( , = ! & | : ? or return) is judged: the condition is then the whole operand.
+  def value_ternary_operand_pass
+    vfields = value_field_names
+    @files.each_key do |rel|
+      masked = @files[rel]['masked']
+      masked.to_enum(:scan, /(?<![\w$.>])((?:[A-Za-z_]\w*)(?:[ \t\n]*(?:->|\.)[ \t\n]*[A-Za-z_]\w*)*)[ \t\n]*\?(?!\?)/).each do
+        m = Regexp.last_match
+        cond = m[1]
+        pos = m.begin(1)
+        next if in_dead_init(rel, pos) || cond.match?(/\A(?:if|while|return|sizeof)\z/)
+        pre = masked[[pos - 12, 0].max...pos].to_s.rstrip
+        next unless pre.empty? || pre.end_with?('return') || pre[-1].match?(/[(,=!&|:?]/)
+        fn = enclosing_func(rel, pos)
+        names = (fn ? value_names_of(fn) : Set.new) | file_scope_value_names(rel)
+        next unless value_operand?(cond, names, vfields, rel, pos)
+        next if @edits[rel].overlapping(pos, pos + cond.length).any?
+        refuse(rel, pos, cond, "stuck point (VALUE truth test): the condition #{cond.strip} of ?: is a VALUE, a struct in the fork (include/mruby/boxing_no.h), and the C test of its word has no mruby form")
+      end
+    end
+  end
+
   def value_ternary_truth_pass
     @files.each_key do |rel|
       masked = @files[rel]['masked']
@@ -8381,6 +8404,20 @@ end
         refuse(rel, s, name, 'used without a call; cannot map it')
         return
       end
+      # the hint's argument is a C truth test: a VALUE (a local, parameter or struct member) is a struct in the fork, so !!(x)
+      # does not compile (json's RB_UNLIKELY(state->array_nl)); refused, not converted
+      vmasked = @files[rel]['masked']
+      vopen = vmasked.index('(', e) || -1
+      vclose = vopen >= 0 ? match_close(vmasked, vopen) : -1
+      if name.match?(/\ARB_(?:UN)?LIKELY\z/) && vopen >= 0 && vclose > vopen
+        varg = vmasked[(vopen + 1)...vclose]
+        vfn = enclosing_func(rel, s)
+        vnames = (vfn ? value_names_of(vfn) : Set.new) | file_scope_value_names(rel)
+        if value_operand?(varg, vnames, value_field_names, rel, s)
+          refuse(rel, s, name, "stuck point (VALUE truth test): #{name}(#{varg.strip}) tests a VALUE, a struct in the fork (include/mruby/boxing_no.h), and the C test of its word has no mruby form")
+          return
+        end
+      end
       ed.add(s, e, entry['mruby'])
       rewrite(rel, s, name, entry['mruby'], entry['caveat'])
     when 'expr'
@@ -10049,6 +10086,13 @@ end
     # the encoding API (rb_encoding, rb_enc_*, rb_str_conv_enc, rb_usascii_encoding, ...) is declared by the fork's mruby/encoding.h:
     # a source or header that uses its names includes it, and needs mruby-encoding on the build path. Without the declaration C takes the call
     # as implicit int, which is the 'incompatible type' error in the compile check.
+    # CRuby's ruby.h declared the C string functions a file calls (memcpy, strlen, ...): a file, source or header, that calls one
+    # and does not include string.h gets it (json's vendor header jeaiii-ltoa.h calls memcpy and includes no system header)
+    outputs.keys.each do |rel|
+      next if outputs[rel].to_s.match?(/#\s*include\s*[<"]string\.h[">]/)
+      next unless outputs[rel].to_s.match?(/(?<![\w$.>])(?:memcpy|memmove|memset|memcmp|strlen|strcmp|strncmp|strchr|strrchr|strstr|strcpy|strncpy|strcat|strncat)\s*\(/)
+      outputs[rel] = "#include <string.h>\n" + outputs[rel]
+    end
     enc_names = /(?<![\w$])(?:rb_enc\w*|rb_encoding|rb_utf8_\w+|rb_usascii_\w+|rb_ascii8bit_\w+|rb_str_conv_enc|rb_str_export_to_enc|rb_default_\w*_encoding)(?![\w$])/
     @files.each do |rel, f|
       next if outputs[rel].to_s.match?(/#\s*include\s*[<"]mruby\/encoding\.h[>"]/)
@@ -10241,6 +10285,7 @@ end
     value_struct_pointer_cast_pass
     value_cast_integer_stuck_pass
     value_cast_int_param_stuck_pass
+    value_ternary_operand_pass
     value_cast_zero_pass
     value_zero_init_pass
     onig_engine_stuck_pass

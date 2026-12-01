@@ -87,9 +87,11 @@ What differs from the regex scan, and why:
   (not compiled as sources), so a file the build compiles separately needs its own entry. Test: `include_flag_c`.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
-- `RB_LIKELY(x)` and `RB_UNLIKELY(x)` become `!!(x)` in general; for a VALUE operand (json's `RB_UNLIKELY(state->array_nl)`)
-  that does not compile on the fork (VALUE is a struct). This is a known gap, not refused: the converter does not yet
-  recognise a VALUE operand of the hint macros.
+- A VALUE as a C truth value is refused: `RB_LIKELY(x)` / `RB_UNLIKELY(x)` with a VALUE operand (a local, parameter or struct
+  member, by `value_operand?`), and `v ? a : b` with a VALUE condition (`value_ternary_operand_pass`). CRuby tests the word; the
+  fork's VALUE is a struct, so `!!(x)` does not compile. Integer operands still convert. Fixture `api_value_truth`.
+- A file that calls a C string function (memcpy, strlen, ...) without `string.h` gets the include: CRuby's ruby.h declared it.
+  This is a change to the output of every gem that calls one without including it (msgpack, oj and redcarpet, in the corpus).
 - `ruby/io.h` is no longer refused. `rb_io_t` is the fork's `struct mrb_io`, and `GetOpenFile(obj, fptr)` calls
   `nfcx_io_fptr`, which reads the object through the fork's `mrb_io_type` (mrbgems/mruby-io). `nfcx_io.h` is written for a gem
   that uses either name, and it declares the fork's data type and errno. The fork's struct has `fd`, `fd2`, `pid` and the
