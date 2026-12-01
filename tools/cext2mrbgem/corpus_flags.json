@@ -48,7 +48,11 @@
     "--undefine",
     "RUBY_DEBUG",
     "--header",
-    "../json.h"
+    "../json.h",
+    "--header",
+    "../fbuffer/fbuffer.h",
+    "--header",
+    "../vendor/jeaiii-ltoa.h"
   ],
   "json-parser": [
     "--define",
