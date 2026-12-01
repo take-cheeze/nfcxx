@@ -1584,6 +1584,12 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
     mrbbc_raise("RuntimeError", str_of(first)->p);
   }
+  /* raise of a rescued exception object (rescue => e; raise e): raised again with its class and its message */
+  if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
+    MV message;
+    mrbbc_getiv(&message, first, "mesg");
+    mrbbc_raise(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "");
+  }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
   if (exception_class(cls_of(first))) {
