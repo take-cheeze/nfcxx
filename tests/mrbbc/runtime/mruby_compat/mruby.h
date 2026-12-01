@@ -54,7 +54,9 @@ static inline RObject *nfcx_robject(MV v) {
 typedef struct mrb_state {
   RClass *object_class, *string_class, *array_class, *hash_class, *integer_class, *symbol_class,
          *nil_class, *true_class, *false_class;
+  struct mrb_context *c;  /* the VM's context: this layer has no frames (mruby_native.h) */
 } mrb_state;
+static inline struct mrb_context *nfcx_context_none(void);
 
 /* the value tags of mrbrt, under mruby's names where they differ */
 
@@ -168,6 +170,7 @@ static inline void nfcx_state_init(mrb_state *M) {
   M->nil_class = nfcx_class_named("NilClass", 1);
   M->true_class = nfcx_class_named("TrueClass", 1);
   M->false_class = nfcx_class_named("FalseClass", 1);
+  M->c = nfcx_context_none();
   nfcx_native_install(M);
 }
 
@@ -206,15 +209,13 @@ static inline RClass *mrb_obj_class(mrb_state *M, mrb_value v) { return mrb_clas
 static inline RClass *mrb_class_real(RClass *c) { return c; }
 
 /* instance variables: an object's ivars by symbol */
-static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) {
-  mrb_value out;
-  (void)M;
-  mrbbc_getiv(&out, &obj, mrbbc_sym_name((long)sym));
-  return out;
-}
+/* an instance variable by name: a slot of C data when the object's data type describes it (mruby_native.h), else the
+ * object's own variable */
+static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name);
+static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v);
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, mrbbc_sym_name((long)sym)); }
 static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
-  (void)M;
-  mrbbc_setiv(&obj, mrbbc_sym_name((long)sym), &v);
+  nfcx_iv_set(M, obj, mrbbc_sym_name((long)sym), v);
 }
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
