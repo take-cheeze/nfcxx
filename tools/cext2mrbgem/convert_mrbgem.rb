@@ -10363,7 +10363,10 @@ def main(argv)
     elsif opt == '--header' && !args.empty?
       ($extra_headers ||= []) << args.shift
     elsif opt == '--replace' && !args.empty? && args.first.include?('=')
-      ($replaces ||= []) << args.shift.split('=', 2).map { |t| t.gsub('\\n', "\n") }
+      # OLD=NEW splits at the first '='; OLD=>NEW splits at the first '=>' (for an OLD that has '=', as a C assignment does)
+      arg = args.shift
+      pair = arg.include?('=>') ? arg.split('=>', 2) : arg.split('=', 2)
+      ($replaces ||= []) << pair.map { |t| t.gsub('\\n', "\n") }
     elsif opt == '--thread-sync'
       $thread_sync = true
     elsif opt == '--rename' && !args.empty? && args.first.include?('=')

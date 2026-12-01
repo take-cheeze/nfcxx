@@ -85,6 +85,15 @@ What differs from the regex scan, and why:
   includes by that path (json's `../vendor/fpconv.c`, libev's `../libev/ev.c`). A C file that a read file includes by its bare
   name (libev's `ev_vars.h` from `ev.c`) is read when it is named by a `--header` flag too. The files are converted as headers
   (not compiled as sources), so a file the build compiles separately needs its own entry. Test: `include_flag_c`.
+- `--replace OLD=>NEW`: when the argument has `=>`, it splits there, so OLD may contain `=` (a C assignment). The `OLD=NEW`
+  form (split at the first `=`) is unchanged. nio4r's `add_interest` and `remove_interest` use it to keep the integer bitmask in
+  its own local, not in the VALUE parameter `interest` (fixture `api_replace_arrow`).
+- nio4r's platform and configuration includes (`config.h` under EV_STANDALONE, `ev_win32.c`, `ev_iocp.c`, `ev_port.c`,
+  `ev_kqueue.c`, `ev_linuxaio.c`, `ev_iouring.c`) are replaced by comments in corpus_flags.json: each is inside an `#if` the
+  configuration does not select. nio4r's output now has 19 refusals and compiles except for `uv.h` (mruby-uv, which the gem
+  depends on) and the NOT BUILDABLE marker. The remaining refusals: the `NIO_Selector_*_synchronized` helpers (function
+  pointers passed to `NIO_Selector_synchronize`, which the non-retaining check cannot prove), `rb_thread_call_without_gvl` at
+  file scope, `rb_ensure`, `rb_class_new_instance`, `rb_ivar_set`'s value and `rb_io_set_nonblock`.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
 - A VALUE as a C truth value is refused: `RB_LIKELY(x)` / `RB_UNLIKELY(x)` with a VALUE operand (a local, parameter or struct
