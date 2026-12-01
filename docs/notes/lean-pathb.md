@@ -223,8 +223,7 @@ the `strdup` when the same string constant re-registers.
 ## Not yet
 
 Other IO actions (getStdout/streams/...) beyond bind/println/strings/getEnv/sleep,
-`.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
-fast paths. Exhaustive switches with explicit dead defaults drop the default
+`.fun` leftovers that survive lambda lifting (refused by name). Exhaustive switches with explicit dead defaults drop the default
 (synthesized unreachable when missing); `.fun` cannot occur (the pipeline runs
 lambda lifting before `saveMono`, verified on real output — the refusal is a
 safety net). Recursion depth is limited by the C stack, not by Lean's stack.
