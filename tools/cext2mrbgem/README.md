@@ -73,6 +73,15 @@ What differs from the regex scan, and why:
 - `(VALUE)n` of an integer parameter `n` (st_data_t, uintptr_t, long, ...) is refused: CRuby's st_foreach callbacks carry a VALUE's
   word that way, and the fork's VALUE is a struct, so the cast has no form. Before this change the output had such a cast
   (`(mrb_value)arg`), which does not compile; the control fixture is `api_st_foreach_mrb`.
+- `rb_enc_str_coderange` is computed by `nfcx_enc.h` (written only for a gem that uses it): CRuby's coderange codes on the fork's
+  three encodings, with UTF-8 checked per RFC 3629. `rb_enc_name` reads the fork's `rb_encoding` name. The harness
+  `tests/cext2mrbgem/nfcx_enc_test.c` runs the converted code against the built fork (fixture `api_enc_coderange`).
+- Mapped to the fork's IO and error API (mruby-io, mrb_sys_fail): `T_FILE` (MRB_TT_FILE), `rb_io_descriptor` (mrb_io_fileno),
+  `rb_io_flush`, `rb_io_close`, `rb_io_getbyte` (calls of the Ruby methods), `rb_io_get_write_io` (the IO itself, as the fork
+  has one object per IO), `rb_syserr_fail` (mrb_sys_fail: the errno argument is not passed), `rb_ary_includes`.
+  `rb_io_t` (the CRuby struct, field access through `GetOpenFile`) stays refused: the fork's `struct mrb_io` has no `pathv`.
+- `--header ../DIR/NAME.h` reads a header of a sibling directory of the extension (json's `../fbuffer/fbuffer.h` and
+  `../vendor/jeaiii-ltoa.h`). A `.c` include outside the extension (json's `../vendor/fpconv.c`) is still refused.
 - `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.
   `rb_enc_name` and `rb_enc_str_coderange` (the broken-byte check) stay refused: the fork's encoding header is not in this
   tree (`3rd/mruby` is a submodule), so their mappings cannot be checked here.

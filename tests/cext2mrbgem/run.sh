@@ -1336,6 +1336,31 @@ check grep -qF 'st_foreach(t, mrb_test(sel) ? collect : collect_all, 0);' "$work
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_st_foreach_mrb tools/cext2mrbgem/fixtures/api_st_foreach_mrb/ext/api_st_foreach_mrb "$work/api_st_foreach_mrb" > "$work/api_st_foreach_mrb.log" 2>&1 || rc=$?
 check test "$rc" -eq 2
 check grep -q 'arg  stuck point (integer as VALUE): arg is an integer parameter' "$work/api_st_foreach_mrb/REFUSALS.txt"
+# 2g. rb_enc_str_coderange and rb_enc_name (rinku's encoding calls): the converted gem's coderange agrees with the UTF-8,
+# ASCII-8BIT and US-ASCII rules, checked by running the converted code against the fork's libmruby (nfcx_enc_test.c). The
+# run is SKIPped when the fork is not built (3rd/mruby/build/host/lib/libmruby.a).
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_enc_coderange tools/cext2mrbgem/fixtures/api_enc_coderange/ext/api_enc_coderange "$work/api_enc_coderange" > "$work/api_enc_coderange.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_enc_coderange/include/nfcx_enc.h"
+check grep -qF 'return nfcx_enc_coderange(str) == (3 << 20)' "$work/api_enc_coderange/src/api_enc_coderange.c"
+enc_mr=${MRUBY_BUILD:-$root/3rd/mruby}
+if [ -f "$enc_mr/build/host/lib/libmruby.a" ]; then
+  eb=$work/enc_harness; rm -rf "$eb"; mkdir -p "$eb"
+  einc="-I $work/api_enc_coderange/include -I $enc_mr/include -I $enc_mr/mrbgems/mruby-encoding/include -I $enc_mr/mrbgems/mruby-bigint/include"
+  eok=1
+  for c in "$work"/api_enc_coderange/src/*.c; do
+    gcc -std=gnu99 -c -w -DMRB_USE_BIGINT -DGEM_INIT=mrb_api_enc_coderange_gem_init $einc "$c" -o "$eb/$(basename "$c" .c).o" || eok=0
+  done
+  gcc -std=gnu99 -c -w -DMRB_USE_BIGINT -DGEM_INIT=mrb_api_enc_coderange_gem_init $einc tests/cext2mrbgem/nfcx_enc_test.c -o "$eb/harness.o" || eok=0
+  if [ "$eok" -eq 1 ] && gcc -o "$eb/harness" "$eb"/*.o "$enc_mr/build/host/lib/libmruby.a" -lm 2> "$eb/link.err"; then
+    check "$eb/harness"
+  else
+    check sh -c "echo 'enc harness did not build' >&2; cat $eb/link.err >&2 2>/dev/null; false"
+  fi
+else
+  echo "SKIP [$leg] enc coderange harness: no built fork at $enc_mr"
+fi
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -2335,7 +2360,7 @@ check test "$rc" -ne 0
 check grep -qF 'no such file beside the extension directory' "$work/include_flag_missing.log"
 rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag --header ../../hdr_flag.h tools/cext2mrbgem/fixtures/include_flag/ext/include_flag "$work/include_flag_deep" > "$work/include_flag_deep.log" 2>&1 || rc=$?
 check test "$rc" -ne 0
-check grep -qF 'only a header directly one level up' "$work/include_flag_deep.log"
+check grep -qF 'only a header one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
 
 # 2c-overlap. a helper whose name is a CRuby API (rb_hash_bulk_insert: json's TruffleRuby fallback under #ifndef) needs the mruby state,
 # and the API mapping rewrites the whole call: the two edits overlap, so the call is refused with a reason (no crash, REFUSALS.txt). With
