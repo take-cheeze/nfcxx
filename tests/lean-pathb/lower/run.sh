@@ -58,6 +58,12 @@ for lcnf in ./*.lcnf; do
   if [ "$gs" -ne 0 ] || [ "$got" != "$want" ]; then
     echo "FAIL $base: got [$got] (status $gs), want [$want]"; fail=1; continue
   fi
+  # Memory: valgrind memcheck with leak checking (a leak or an invalid access exits 9). LEANPATHB_MEMCHECK=0 skips it.
+  if [ "${LEANPATHB_MEMCHECK:-1}" != 0 ] && command -v valgrind >/dev/null 2>&1; then
+    if ! valgrind -q --leak-check=full --error-exitcode=9 "$work/$base.bin" >/dev/null 2>"$work/$base.vg"; then
+      echo "FAIL $base: memcheck: $(grep -m1 -E 'definitely lost|Invalid|uninitialised' "$work/$base.vg")"; fail=1; continue
+    fi
+  fi
   n=$((n + 1))
 done
 
