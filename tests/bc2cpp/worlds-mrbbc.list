@@ -8,3 +8,4 @@ pathb_quote_scan    1
 pathb_ssa_tokenizer 1
 pathb_ssa_parser    1
 pathb_ssa_types     1
+pathb_ssa_blocks    1

@@ -300,7 +300,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -317,7 +317,7 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
  * and two-argument Array#[] (mrb_ary_aget: beg and len, Integer-coerced). The receiver must be a Hash or an Array
  * (NoMethodError otherwise); a non-Integer slice index is "X cannot be converted to Integer" (TypeError) and a Float
  * one truncates (RangeError out of range, as mrb_as_int gives). No program code runs in these. */
-enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE };
+enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE, MRBBC_A_DROP };
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
 /* Array#join of recv with the separator sep (nil for none, else a String, as mrb_get_args "|S!" gives). */
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep);

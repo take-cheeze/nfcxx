@@ -114,7 +114,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call("real nfcxx-state runtime differs for layout #{value}",
                build_and_run.call(output, value, "state#{value}") == expected)
   end
-  %w[exception_hierarchy iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
+  %w[array_drop_select exception_hierarchy iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
      symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
      visibility_named visibility_reopen visibility_conditional visibility_inline
      str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return bits_int bits_flags].each do |fixture|
