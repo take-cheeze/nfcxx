@@ -77,7 +77,7 @@ static int64_t str_len(LO w) { return ((Str *)(uintptr_t)w)->len; }
 typedef struct FreeCell {
   struct FreeCell *next;
 } FreeCell;
-static FreeCell *g_free_ctor[CELL_MAX_SLOTS + 1];
+FreeCell *leanrt_pool_ctor[CELL_MAX_SLOTS + 1];  /* exported: the lowered code pops cells from it inline */
 static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
 
 static void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
@@ -133,7 +133,7 @@ static void free_obj(LO w) {
   if (h->kind == LEANRT_CTOR) {
     Ctor *c = (Ctor *)h;
     for (long i = 0; i < c->nfields; i++) leanrt_dec(&c->fields[i]);
-    cell_free(g_free_ctor, c, c->nfields > 0 ? (size_t)c->nfields : 1);
+    cell_free(leanrt_pool_ctor, c, c->nfields > 0 ? (size_t)c->nfields : 1);
   } else if (h->kind == LEANRT_CLOSURE) {
     Clo *c = (Clo *)h;
     for (long i = 0; i < c->ncaps; i++) leanrt_dec(&c->caps[i]);
@@ -331,7 +331,7 @@ void leanrt_io_monomsnow(LO *dst, LO *world) {
 void leanrt_ctor(LO *dst, long tag, long nfields) {
   if (nfields < 0) leanrt_panic("bad constructor arity");
   size_t slots = nfields > 0 ? (size_t)nfields : 1;
-  Ctor *c = cell_alloc(g_free_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
+  Ctor *c = cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
@@ -346,7 +346,7 @@ void leanrt_ctor(LO *dst, long tag, long nfields) {
  * dst is written, so dst may be one of them. The cell is new, so no check is needed: the kind, the bounds and the
  * previous contents are all known here. */
 static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n) {
-  Ctor *c = cell_alloc(g_free_ctor, sizeof(Ctor) + (size_t)n * sizeof(LO), (size_t)n);
+  Ctor *c = cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + (size_t)n * sizeof(LO), (size_t)n);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
