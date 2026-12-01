@@ -297,6 +297,22 @@ as the state-record launcher. `NFCXX_EMIT_HIP_BACKEND=auto|mrbbc|ruby` selects t
 stderr and status against Ruby for valid and invalid calls, binary/newline arguments, empty options and larger lists,
 in all three value layouts with and without GC stress. It also reports build time, executable size and CLI runtime.
 
+### Native SSA parser on valid input
+
+The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms` and
+`value_name?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
+serialization, flattened atoms, value-name predicates and form heads for 138 valid binary inputs, including three
+real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (828 comparisons).
+Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
+
+Zero-argument `Array#last` now returns nil for an empty array and the final item by identity otherwise, including
+frozen arrays and Symbol blocks. `Array` is exposed for type reflection; core Array construction/subclassing remains
+explicitly refused. Backend fixtures also check user-method overrides and false/nil/zero elements.
+
+Malformed parentheses are filtered by a CRuby oracle using the script's `BadSSA` definition. Native exception
+classes/rescue, `all_digits?`'s String#each_char block, the structuring passes and the complete CLI remain future work.
+This world establishes valid-input parsing and tree operations, not malformed-input exception parity.
+
 ### Native SSA tokenizer and integer Range slices
 
 `bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_tokenizer` compiles the unchanged
