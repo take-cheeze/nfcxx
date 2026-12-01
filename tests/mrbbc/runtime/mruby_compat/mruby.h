@@ -23,6 +23,37 @@ extern "C" {
 
 typedef int64_t mrb_int;
 typedef long mrb_sym;
+
+/* Symbols are ids (mrb_sym). The generated table (nfcx_presym.h, gen_presym.rb) names the presym ids; other names are interned
+ * after it, at run time. A runtime symbol (an MV of the mrbbc runtime) is made from a name and read back to one. */
+#include "nfcx_presym.h"
+static char **nfcx_dyn_names = NULL;
+static size_t nfcx_dyn_n = 0, nfcx_dyn_cap = 0;
+static inline const char *nfcx_sym_name(mrb_sym s) {
+  if (s > 0 && s <= NFCX_PRESYM_COUNT) return nfcx_presym_names[s];
+  if (s > NFCX_PRESYM_COUNT && (size_t)(s - NFCX_PRESYM_COUNT - 1) < nfcx_dyn_n)
+    return nfcx_dyn_names[s - NFCX_PRESYM_COUNT - 1];
+  mrbbc_raise("RuntimeError", "an unknown symbol id");
+  return NULL;
+}
+static inline mrb_sym nfcx_intern(const char *name) {
+  size_t i;
+  for (i = 1; i <= NFCX_PRESYM_COUNT; i++)
+    if (strcmp(nfcx_presym_names[i], name) == 0) return (mrb_sym)i;
+  for (i = 0; i < nfcx_dyn_n; i++)
+    if (strcmp(nfcx_dyn_names[i], name) == 0) return (mrb_sym)(NFCX_PRESYM_COUNT + 1 + i);
+  if (nfcx_dyn_n == nfcx_dyn_cap) {
+    size_t cap = nfcx_dyn_cap ? nfcx_dyn_cap * 2 : 64;
+    char **p = (char **)realloc(nfcx_dyn_names, cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    nfcx_dyn_names = p;
+    nfcx_dyn_cap = cap;
+  }
+  nfcx_dyn_names[nfcx_dyn_n] = (char *)malloc(strlen(name) + 1);
+  if (nfcx_dyn_names[nfcx_dyn_n] == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  strcpy(nfcx_dyn_names[nfcx_dyn_n], name);
+  return (mrb_sym)(NFCX_PRESYM_COUNT + 1 + nfcx_dyn_n++);
+}
 typedef MV mrb_value;
 /* A class, module or object: the value (an MV, nil until it is looked up) and, for a class, its name. The builtin classes
  * (String, Array, ...) have no program value: their RClass has a nil value and only a name. */
@@ -41,7 +72,7 @@ typedef struct RClass RClass;
 /* an object's common header: its value. RObject is the object mrb_obj_alloc makes. */
 /* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
 typedef struct RBasic { MV v; RClass *c; } RBasic;
-typedef struct RData { MV v; } RObject;  /* the object header; RData is the same type under its own tag */
+typedef struct RData { MV v; void *data; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
 /* an RObject for a value: the object mrb_obj_ptr and mrb_iv_get take (its value is the one it was made with) */
 static inline RObject *nfcx_robject(MV v) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
@@ -84,16 +115,16 @@ static inline int mrb_nil_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_NIL; }
 static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRBBC_NIL && t != MRBBC_FALSE; }
 static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return v; }
 static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
-static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym_from_index(&v, (long)s); return v; }
-static inline mrb_sym mrb_symbol(mrb_value v) { return (mrb_sym)mrbbc_sym_index(&v); }
+static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
+static inline mrb_sym mrb_symbol(mrb_value v) { return nfcx_intern(mrbbc_sym_name(mrbbc_sym_index(&v))); }
 static inline int mrb_symbol_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_SYM; }
 static inline const char *mrb_sym2name_len(mrb_state *mrb, mrb_sym s, mrb_int *len) {
-  const char *n = mrbbc_sym_name((long)s);
+  const char *n = nfcx_sym_name(s);
   (void)mrb;
   if (len) *len = (mrb_int)strlen(n);
   return n;
 }
-static inline mrb_sym mrb_intern_cstr(mrb_state *mrb, const char *name) { mrb_value v; (void)mrb; mrbbc_sym(&v, name); return (mrb_sym)mrbbc_sym_index(&v); }
+static inline mrb_sym mrb_intern_cstr(mrb_state *mrb, const char *name) { (void)mrb; return nfcx_intern(name); }
 #define mrb_intern_lit(mrb, lit) mrb_intern_cstr((mrb), (lit))
 
 /* the mruby type tag of a value: nil and false are MRB_TT_FALSE, true MRB_TT_TRUE */
@@ -224,9 +255,9 @@ static inline RClass *mrb_class_real(RClass *c) { return c; }
  * object's own variable */
 static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name);
 static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v);
-static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, mrbbc_sym_name((long)sym)); }
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, nfcx_sym_name(sym)); }
 static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
-  nfcx_iv_set(M, obj, mrbbc_sym_name((long)sym), v);
+  nfcx_iv_set(M, obj, nfcx_sym_name(sym), v);
 }
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
@@ -250,7 +281,7 @@ static inline int nfcx_cmp(mrb_value a, mrb_value b) {
     return x < y ? -1 : x > y;
   }
   if (mrb_type(a) == MRB_TT_SYMBOL && mrb_type(b) == MRB_TT_SYMBOL)
-    return strcmp(mrbbc_sym_name((long)mrb_symbol(a)), mrbbc_sym_name((long)mrb_symbol(b)));
+    return strcmp(nfcx_sym_name(mrb_symbol(a)), nfcx_sym_name(mrb_symbol(b)));
   if (mrb_type(a) == MRB_TT_STRING && mrb_type(b) == MRB_TT_STRING) {
     mrb_int n = RSTRING_LEN(a) < RSTRING_LEN(b) ? RSTRING_LEN(a) : RSTRING_LEN(b);
     int c = memcmp(RSTRING_PTR(a), RSTRING_PTR(b), (size_t)n);
@@ -283,7 +314,7 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
     return true;
   }
   if (strcmp(name, "respond_to?") == 0 && argc == 1 && mrb_symbol_p(argv[0])) {
-    *out = mrbbc_responds_value(recv, mrbbc_sym_name((long)mrb_symbol(argv[0])));
+    *out = mrbbc_responds_value(recv, nfcx_sym_name(mrb_symbol(argv[0])));
     return true;
   }
   switch (t) {
@@ -319,7 +350,7 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
       return false;
     case MRB_TT_SYMBOL:
       if (strcmp(name, "to_s") == 0 || strcmp(name, "name") == 0) {
-        const char *s = mrbbc_sym_name((long)mrb_symbol(recv));
+        const char *s = nfcx_sym_name(mrb_symbol(recv));
         *out = mrb_str_new(M, s, (mrb_int)strlen(s));
         return true;
       }
@@ -387,7 +418,7 @@ static inline mrb_value mrb_obj_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym)
 static inline mrb_value mrb_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { return mrb_iv_get(M, obj->v, sym); }
 static inline mrb_value mrb_obj_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { return mrb_iv_get(M, obj->v, sym); }
 static inline mrb_value mrb_obj_value(const RObject *o) { return o->v; }
-static inline int mrb_obj_respond_to_sym(mrb_state *M, mrb_value obj, mrb_sym sym) { (void)M; return mrbbc_responds(&obj, mrbbc_sym_name((long)sym)); }
+static inline int mrb_obj_respond_to_sym(mrb_state *M, mrb_value obj, mrb_sym sym) { (void)M; return mrbbc_responds(&obj, nfcx_sym_name(sym)); }
 static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) { (void)M; (void)c; (void)sym; return 0; }
 static inline mrb_value mrb_class_path(mrb_state *M, RClass *c) { return mrb_str_new(M, c->name, (mrb_int)strlen(c->name)); }
 static inline void mrb_check_type(mrb_state *M, mrb_value v, int t) {
@@ -446,14 +477,14 @@ static inline void mrb_define_const(mrb_state *M, RClass *c, const char *name, m
 static inline mrb_value mrb_cv_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
   (void)M; (void)mod;
-  if (nfcx_host_const_find(mrbbc_sym_name((long)sym), &v)) return v;
-  mrbbc_getconst(&v, mrbbc_sym_name((long)sym));
+  if (nfcx_host_const_find(nfcx_sym_name(sym), &v)) return v;
+  mrbbc_getconst(&v, nfcx_sym_name(sym));
   return v;
 }
 static inline int mrb_cv_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
   (void)M; (void)mod;
-  return nfcx_host_const_find(mrbbc_sym_name((long)sym), &v) || mrbbc_const_defined(mrbbc_sym_name((long)sym));
+  return nfcx_host_const_find(nfcx_sym_name(sym), &v) || mrbbc_const_defined(nfcx_sym_name(sym));
 }
 static inline int mrb_class_defined(mrb_state *M, const char *name) { (void)M; return mrbbc_const_defined(name); }
 /* hashes: new, keys, and the value of a key (equal keys by value: integers, strings, symbols, nil, booleans) */
@@ -498,7 +529,7 @@ static inline void mrb_str_resize(mrb_state *M, mrb_value s, mrb_int n) { (void)
  * mrbbc_user_call runs it). A method the program does not define is NoMethodError for now: builtin dispatch is milestone 2. */
 /* a call with a block (blk: a block value, or a Symbol as &:name gives, or nil for none) */
 static inline mrb_value mrb_funcall_with_block(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
-  const char *name = mrbbc_sym_name((long)sym);
+  const char *name = nfcx_sym_name(sym);
   mrb_value ret;
   mrb_value *vec = (mrb_value *)malloc(sizeof(mrb_value) * (size_t)(argc + 1));
   int id;
@@ -551,7 +582,7 @@ static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va
       const char *t = "?";
       if (mrb_type(v) == MRB_TT_STRING) t = RSTRING_PTR(v);
       else if (mrb_type(v) == MRB_TT_INTEGER) { snprintf(tmp, sizeof tmp, "%lld", (long long)mrb_fixnum(v)); t = tmp; }
-      else if (mrb_type(v) == MRB_TT_SYMBOL) t = mrbbc_sym_name((long)mrb_symbol(v));
+      else if (mrb_type(v) == MRB_TT_SYMBOL) t = nfcx_sym_name(mrb_symbol(v));
       while (*t && k < sizeof buf - 1) buf[k++] = *t++;
     } else if (*f == 's') {
       const char *t = va_arg(ap, const char *);

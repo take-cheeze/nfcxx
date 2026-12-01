@@ -374,7 +374,7 @@ struct mrb_data_int_or_nil {
   mrb_int value;
 };
 struct mrb_data_ivar {
-  const char *sym;     /* "@name" */
+  mrb_sym sym;         /* the "@name" symbol (MRB_IVSYM) */
   uint16_t offset;
   uint8_t kind;        /* enum mrb_data_ivar_kind */
 };
@@ -433,6 +433,7 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
 static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
   RObject *o = mrb_obj_alloc(M, MRB_TT_DATA, c);
   mrb_data_init(o->v, p, t);
+  o->data = p;
   return o;
 }
 
@@ -470,7 +471,7 @@ static inline const struct mrb_data_ivar *nfcx_data_slot(const mrb_data_type *t,
   size_t i;
   if (t == NULL || t->ivars == NULL) return NULL;
   for (i = 0; i < t->ivar_count; i++)
-    if (strcmp(t->ivars[i].sym, name) == 0) return &t->ivars[i];
+    if (strcmp(nfcx_sym_name(t->ivars[i].sym), name) == 0) return &t->ivars[i];
   return NULL;
 }
 
@@ -558,26 +559,19 @@ static inline mrb_value mrb_hash_fetch(mrb_state *M, mrb_value h, mrb_value key,
   return def;
 }
 static inline mrb_sym mrb_intern_static(mrb_state *M, const char *s, size_t n) { return mrb_intern(M, s, n); }
-static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return mrbbc_sym_name((long)s); }
+static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return nfcx_sym_name(s); }
 static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { return mrb_obj_respond_to_sym(M, v, s) != 0; }
 
 /* ---- the fork's ROM method tables (class.h's MRB_MT_ENTRY / MRB_MT_INIT_ROM), with names for the presyms ----
- * The fork's MRB_SYM(x) is a presym id from its build. Here the same spelling is the name: MRB_SYM(x) is "x", and the
+ * The fork's symbol macros name a presym id from its build. Here the same spellings are ids from the generated table, and the
  * suffix forms are "x!", "x?" and "x=". A table source compiles unchanged; its rows are the mrb_mt_entry rows of this layer. */
-#define MRB_SYM(n) #n
-#define MRB_SYM_B(n) #n "!"
-#define MRB_SYM_Q(n) #n "?"
-#define MRB_SYM_E(n) #n "="
-#define MRB_GVSYM(n) "$" #n
-#define MRB_IVSYM(n) "@" #n
-#define MRB_CVSYM(n) "@@" #n
 #define MRB_ERROR_SYM(n) #n
 #define MRB_MT_PRIVATE (1u << 25)
 #define MRB_MT_FUNC (1u << 24)
 #define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
 typedef struct mrb_mt_entry {
   mrb_func_t fn;
-  const char *key;   /* the method's name */
+  mrb_sym key;       /* the method's name, as a symbol (MRB_SYM) */
   uint32_t flags;    /* the aspec, with MRB_MT_PRIVATE (visibility is not kept yet: a private row is public here) */
 } mrb_mt_entry;
 #define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },
@@ -600,16 +594,17 @@ static inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry 
   size_t i;
   (void)M;
   for (i = 0; i < n; i++)
-    nfcx_define(&t, c->singleton, rows[i].key, rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
+    nfcx_define(&t, c->singleton, nfcx_sym_name(rows[i].key), rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
 }
 
 static inline mrb_value mrb_bool_value(mrb_bool b) { return b ? mrb_true_value() : mrb_false_value(); }
 
 /* an exception class by its name (MRB_ERROR_SYM): for raising with mrb_raise and mrb_raisef */
 static inline RClass *mrb_exc_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
+static inline RClass *mrb_exc_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
 
 /* ---- API batch 1 (the names lib.cxx uses most, see the RGSS build's undeclared list) ----
- * A symbol macro (MRB_SYM, MRB_IVSYM, ...) is its name as a string, so a table row and a value both take it: the functions
+ * The functions
  * that take an mrb_sym have a const char* overload that interns the name. */
 static inline mrb_value mrb_symbol_value(const char *name) { return mrb_symbol_value(mrb_intern_cstr(nfcx_M, name)); }
 static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, const char *name) { return nfcx_iv_get(M, obj, name); }
@@ -647,22 +642,22 @@ static inline void mrb_full_gc(mrb_state *M) { (void)M; mrbbc_gc_collect(); }
 static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value out;
   (void)M;
-  mrbbc_getmcnst(&out, &mod, mrbbc_sym_name((long)sym));
+  mrbbc_getmcnst(&out, &mod, nfcx_sym_name(sym));
   return out;
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_value v) {
   (void)M;
-  mrbbc_setconst(&mod, mrbbc_sym_name((long)sym), &v);
+  mrbbc_setconst(&mod, nfcx_sym_name(sym), &v);
 }
 static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
   (void)M; (void)mod;
-  return mrbbc_const_defined(mrbbc_sym_name((long)sym)) != 0;
+  return mrbbc_const_defined(nfcx_sym_name(sym)) != 0;
 }
 /* a class or module by its name as a symbol, and under an outer scope */
-static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, mrbbc_sym_name((long)sym)); }
+static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
   (void)M; (void)outer;
-  return mrb_class_get(M, mrbbc_sym_name((long)sym));
+  return mrb_class_get(M, nfcx_sym_name(sym));
 }
 
 /* a call by symbol, with its arguments as an array */
@@ -748,6 +743,13 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
+static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass **c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
 static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_method_t m;
   (void)M; (void)c; (void)sym;
@@ -770,16 +772,7 @@ static inline mrb_method_t mrb_method_search(mrb_state *M, RClass *c, mrb_sym sy
   return m;
 }
 #define MRB_SET_INSTANCE_TT(c, tt) ((void)(c), (void)(tt))
-/* operator names as symbols (MRB_OPSYM(eq) is "=="), for the operators a gem names */
-#define MRB_OPSYM(n) nfcx_opsym_##n()
-static inline const char *nfcx_opsym_eq(void) { return "=="; }
-static inline const char *nfcx_opsym_cmp(void) { return "<=>"; }
-static inline const char *nfcx_opsym_plus(void) { return "+"; }
-static inline const char *nfcx_opsym_minus(void) { return "-"; }
-static inline const char *nfcx_opsym_lt(void) { return "<"; }
-static inline const char *nfcx_opsym_aref(void) { return "[]"; }
-static inline const char *nfcx_opsym_aset(void) { return "[]="; }
-static inline const char *nfcx_opsym_gt(void) { return ">"; }
+/* operator symbols come from the generated table (an operator's name is its method name, e.g. "==") */
 static inline mrb_value mrb_undef_value(void) { return mrb_nil_value(); }
 #ifndef FALSE
 #define FALSE 0
@@ -802,12 +795,12 @@ static inline mrb_value mrb_format(mrb_state *M, const char *fmt, ...) {
   return mrb_str_new_cstr(M, buf);
 }
 /* the position a backtrace line would name: none in this layer (no debug info) */
-static inline int mrb_debug_get_position(mrb_state *M, uint32_t *line, const char **file) {
-  (void)M; (void)line; (void)file;
+static inline int mrb_debug_get_position(mrb_state *M, const mrb_irep *irep, uint32_t idx, int32_t *line, const char **file) {
+  (void)M; (void)irep; (void)idx; (void)line; (void)file;
   return 0;
 }
 #define MRB_METHOD_UNDEF_P(m) (((m).flags & 0x2u) != 0)
-static inline const char *mrb_sym_name(mrb_state *M, mrb_sym sym) { (void)M; return mrbbc_sym_name((long)sym); }
+static inline const char *mrb_sym_name(mrb_state *M, mrb_sym sym) { (void)M; return nfcx_sym_name(sym); }
 static inline void *mrb_ptr(mrb_value v) { return mrb_cptr(v); }
 static inline const char *mrb_obj_classname(mrb_state *M, mrb_value v) { return mrb_class(M, v)->name; }
 static inline mrb_value mrb_obj_as_string(mrb_state *M, mrb_value v) {

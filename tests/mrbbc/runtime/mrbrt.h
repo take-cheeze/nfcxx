@@ -47,10 +47,18 @@ enum mrbbc_tag {
 #ifndef MRBBC_VALUE
 #define MRBBC_VALUE 8
 #endif
+#ifdef __cplusplus
+/* the truth of a value (mrb_test): not nil and not false (mrbrt.c) */
+int mrbbc_truthy_ptr(const void *v);
+#define MRBBC_MV_TRUTH explicit operator bool() const { return mrbbc_truthy_ptr(this) != 0; }
+#else
+#define MRBBC_MV_TRUTH
+#endif
 #if MRBBC_VALUE == 16
 typedef struct MV {
   uint8_t tag;
   int64_t i;
+  MRBBC_MV_TRUTH
 } MV;
 #elif MRBBC_VALUE == 8 || MRBBC_VALUE == 4
 #if MRBBC_VALUE == 8
@@ -62,6 +70,7 @@ typedef struct MV {
 #endif
 typedef struct MV {
   MRBBC_WORD w;
+  MRBBC_MV_TRUTH
 } MV;
 #define MRBBC_W_NIL 0u
 #define MRBBC_W_FALSE 4u
