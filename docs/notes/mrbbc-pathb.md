@@ -161,6 +161,11 @@ and blockless `Array#max` support. Verdict/action memoization is checked after a
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
 
+`tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
+applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
+upstream builder: 8 cases, 48 comparisons. The patched class-variable guard is not compiled, since mrbbc does not lower
+class variables; see `tests/mrbbc/discourse/README.md`.
+
 `tests/bc2cpp/mrbbc_discourse_referrer.rb` adds 234 comparisons of referrer assembly/query filtering and the
 2,000-byte UTF-8 boundary. Parsed URIs and normalized hosts are explicit fixtures; Addressable, punycode and host
 normalization are outside this test. Native `String#scrub` removes incomplete UTF-8 suffixes after byte slicing.
