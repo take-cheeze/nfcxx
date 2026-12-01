@@ -939,7 +939,7 @@ static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const
     o << "      (let " << nrc << " long (wsub long " << rc << " (const long 1)))\n";
     o << "      (store long " << tp << " " << nrc << ")\n";
     o << "      (let " << z << " bool (eq long " << nrc << " (const long 0)))\n";
-    o << "      (if " << z << " (then (eval (call void &\"leanrt_free_heap\" " << p << "))))\n";
+    o << "      (if " << z << " (then (eval (call void &\"leanrt_free_heap_v\" " << t << "))))\n";
   }
   o << "    ))))\n";
 }
@@ -1282,7 +1282,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (if " << r << " (then (store long " << dst << " (const long 3))) (else (store long " << dst << " (const long 1))))\n";
         out << "  ) (else";
         const char *hfn = o.kind == Op::Kind::Eq ? "leanrt_nat_eq" : "leanrt_nat_lt";
-        out << " (eval (call void &\"" << hfn << "\" " << dst << " " << la << " " << lb << "))";
+        {
+          const std::string wa = reg(), wb = reg(), wr = reg();
+          out << " (let " << wa << " long (load long " << la << ")) (let " << wb << " long (load long " << lb
+              << ")) (let " << wr << " long (call long &\"" << hfn << "_v\" " << wa << " " << wb << ")) (store long "
+              << dst << " " << wr << ")";
+        }
         out << "))\n";
         // Both paths produce a 0/1 scalar: usable as an if condition or ub arg.
         if (o.dst < nloc) {
@@ -1306,7 +1311,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
                        : o.kind == Op::Kind::Mul ? "leanrt_nat_mul"
                        : o.kind == Op::Kind::Div ? "leanrt_nat_div"
                                                 : "leanrt_nat_mod";
-      out << "  (eval (call void &\"" << fn << "\" " << dst << " " << lhs << " " << rhs << "))\n";
+      {
+        const std::string wa = reg(), wb = reg(), wr = reg();
+        out << "  (let " << wa << " long (load long " << lhs << "))\n";
+        out << "  (let " << wb << " long (load long " << rhs << "))\n";
+        out << "  (let " << wr << " long (call long &\"" << fn << "_v\" " << wa << " " << wb << "))\n";
+        out << "  (store long " << dst << " " << wr << ")\n";
+      }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Call && self_tail_call(o, ops)) {
       // Self tail call (the call's result is returned at once): stage the new arguments in argv, each
@@ -1696,16 +1707,20 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string dst = reg();
       locp(o.dst, dst);
       if (o.args.size() >= 1 && o.args.size() <= 4) {
-        // One call for the whole constructor (leanrt_ctorN): the field slots are passed by address.
+        // One by-value call for the whole constructor (leanrt_ctorN_v): the field words are loaded from their
+        // slots, the new object's word is stored back to dst. The slots are never passed by address.
         std::ostringstream call;
-        call << "  (eval (call void &\"leanrt_ctor" << o.args.size() << "\" " << dst << " (const long " << o.a << ")";
+        const std::string rr = reg();
+        call << "  (let " << rr << " long (call long &\"leanrt_ctor" << o.args.size() << "_v\" (const long " << o.a << ")";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          std::string si = reg();
+          std::string si = reg(), fw = reg();
           locp(o.args[i], si);
-          call << " " << si;
+          out << "  (let " << fw << " long (load long " << si << "))\n";
+          call << " " << fw;
         }
         call << "))\n";
         out << call.str();
+        out << "  (store long " << dst << " " << rr << ")\n";
       } else {
         out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
             << o.args.size() << ")))\n";
@@ -1723,7 +1738,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string dst = reg(), src = reg();
       locp(o.dst, dst);
       locp(o.a, src);
-      out << "  (eval (call void &\"leanrt_cfield\" " << dst << " " << src << " (const long " << o.b << ")))\n";
+      {
+        const std::string sw = reg(), rw = reg();
+        out << "  (let " << sw << " long (load long " << src << "))\n";
+        out << "  (let " << rw << " long (call long &\"leanrt_cfield_v\" " << sw << " (const long " << o.b << ")))\n";
+        out << "  (store long " << dst << " " << rw << ")\n";
+      }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Ctag) {
       // Heap ctor index: dst = small(heap_tag(src)). Fresh small, no RC.
@@ -1731,7 +1751,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string dst = reg(), src = reg();
       locp(o.dst, dst);
       locp(o.a, src);
-      out << "  (eval (call void &\"leanrt_ctag\" " << dst << " " << src << "))\n";
+      {
+        const std::string sw = reg(), rw = reg();
+        out << "  (let " << sw << " long (load long " << src << "))\n";
+        out << "  (let " << rw << " long (call long &\"leanrt_ctag_v\" " << sw << "))\n";
+        out << "  (store long " << dst << " " << rw << ")\n";
+      }
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
         if (use_lloc) {
@@ -1769,7 +1794,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string sp = reg(), dp = reg();
       locp(o.a, sp);
       locp(o.dst, dp);
-      out << "  (eval (call void &\"leanrt_ctag\" " << dp << " " << sp << "))\n";
+      {
+        const std::string sw = reg(), rw = reg();
+        out << "  (let " << sw << " long (load long " << sp << "))\n";
+        out << "  (let " << rw << " long (call long &\"leanrt_ctag_v\" " << sw << "))\n";
+        out << "  (store long " << dp << " " << rw << ")\n";
+      }
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
         if (use_lloc) {

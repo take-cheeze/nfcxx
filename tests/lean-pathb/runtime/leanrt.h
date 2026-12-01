@@ -109,4 +109,20 @@ void leanrt_panic(const char *msg);
 void leanrt_check_unbound(LO *g, const char *name);
 void leanrt_init_frame(LO *loc, long n);
 
+/* By-value forms for the lowering (leanrt.c, end): a value is one word in and out. */
+LO leanrt_nat_add_v(LO a, LO b);
+LO leanrt_nat_sub_v(LO a, LO b);
+LO leanrt_nat_mul_v(LO a, LO b);
+LO leanrt_nat_div_v(LO a, LO b);
+LO leanrt_nat_mod_v(LO a, LO b);
+LO leanrt_nat_eq_v(LO a, LO b);
+LO leanrt_nat_lt_v(LO a, LO b);
+LO leanrt_ctor1_v(long tag, LO a);
+LO leanrt_ctor2_v(long tag, LO a, LO b);
+LO leanrt_ctor3_v(long tag, LO a, LO b, LO c);
+LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e);
+LO leanrt_cfield_v(LO src, long i);
+LO leanrt_ctag_v(LO src);
+void leanrt_free_heap_v(LO v);
+
 #endif /* NFCXX_LEAN_LEANRT_H */
