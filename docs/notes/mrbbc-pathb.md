@@ -310,8 +310,40 @@ semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads
 length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
 SSA parser world now also calls the unchanged digit predicate for every flattened atom.
 
+### Native SSA block queries and Array drop/select
 ### Uncaught exception class raises
 
+The mandatory `pathb_ssa_blocks` world compiles the unchanged `SsaFn#phis_of` and `#terminator` methods from
+`scripts/pathb-ssa-structurize.rb`. A small synthetic constructor supplies block storage; this is method coverage,
+not native compilation of `SsaFn#initialize`. The 73 inputs include empty blocks, phi/let mixtures, nested non-phi
+forms, branch/return/switch terminators and 64 generated statement sequences (438 comparisons across all layouts
+with normal/stress GC). It also checks Array#drop on the parsed statement lists.
+
+Array#drop with one Integer/Float count returns a fresh shallow array, including frozen receivers, zero/past-end
+counts and large positive bounds. Negative counts raise ArgumentError; the minimum signed-64 count raises
+RangeError as pinned mruby does. Custom to_int coercion and block/other arity forms remain refused.
+Array#select with an explicit block uses the existing filter iterator, preserving truthy/nil/false decisions,
+block control flow and user-method overrides. Backend fixtures cover copy identity, frozen state, float counts,
+empty selections, overrides and block next/break under GC stress in all layouts. Runtime-error fixtures check
+negative/minimum/wrong-type drop counts, unsupported coercion and invalid select blocks.
+
+### Native SSA type-zero helpers
+
+The mandatory `pathb_ssa_types` world compiles the unchanged `strip_const` and `zero_of` helpers with the
+SSA tokenizer/parser and `INT_TYPES` source declaration from `scripts/pathb-ssa-structurize.rb`. It compares
+stripped types, emitted zero forms, stdout before an error, exit status and uncaught `Refused` messages with
+CRuby: 74 cases / 444 comparisons across layouts 4/8/16 with normal and stress GC.
+
+Coverage includes every source-listed scalar with zero, one and two const wrappers, pointers to scalar/const/
+aggregate/pointer types, 64-level const recursion, unsupported void/aggregate/array/function/vector/unknown
+forms and malformed type shapes. Batched inputs check repeated calls and partial output before refusal. This
+extends native coverage of the actual type helpers without changing their type rules or runtime behavior.
+`SsaFn` construction, graph algorithms, structuring passes and the full CLI remain future work; the function
+constructor still needs Array uniq/concat support.
+
+### Native SSA parser and malformed-input errors
+
+The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
 `Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
 `raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
 message, preserving nested class names and empty-message output. The collector roots builtin exception classes
@@ -322,22 +354,6 @@ against the pinned interpreter.
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
 coercion are explicitly refused. Catch tables/rescue, exception instances and the wider exception API remain
 unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
-
-### Native SSA parser and malformed-input errors
-
-The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
-`value_name?` and `all_digits?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
-serialization, flattened atoms, value-name predicates and form heads for 158 binary inputs (138 valid and 20 malformed), including three
-real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (948 comparisons).
-Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
-
-Zero-argument `Array#last` now returns nil for an empty array and the final item by identity otherwise, including
-frozen arrays and Symbol blocks. `Array` is exposed for type reflection; core Array construction/subclassing remains
-explicitly refused. Backend fixtures also check user-method overrides and false/nil/zero elements.
-
-The native world now defines `BadSSA < StandardError` and compares unbalanced-parenthesis exit status and exception
-message with CRuby, without filtering malformed input. This establishes parsing and tree operations, including
-uncaught malformed-input errors; rescue tables, structuring passes and the complete CLI remain future work.
 
 ### Native SSA tokenizer and integer Range slices
 
