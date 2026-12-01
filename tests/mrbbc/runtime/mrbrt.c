@@ -3878,6 +3878,17 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     *dst = bool_value(0);
     return;
   }
+  if (which >= MRBBC_S_ANYBITS) {
+    /* Integer#anybits?, allbits? and nobits? of an Integer mask; a Float or other mask is not lowered (mruby converts it) */
+    const char *name = which == MRBBC_S_ANYBITS ? "anybits?" : which == MRBBC_S_ALLBITS ? "allbits?" : "nobits?";
+    int64_t a, b;
+    if (tag_of(recv) != MRBBC_INT) no_method(name, recv);
+    if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "a non-Integer mask of an Integer bit test is not lowered yet");
+    a = int_of(recv);
+    b = int_of(arg);
+    *dst = bool_value(which == MRBBC_S_ANYBITS ? (a & b) != 0 : which == MRBBC_S_ALLBITS ? (a & b) == b : (a & b) == 0);
+    return;
+  }
   if (tag_of(recv) != MRBBC_STR) {
     no_method(which == MRBBC_S_INCLUDE ? "include?" :
               which == MRBBC_S_DEL_PREFIX ? "delete_prefix" :
