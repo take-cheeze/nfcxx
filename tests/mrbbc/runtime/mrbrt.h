@@ -85,6 +85,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 void mrbbc_int_new(MV *dst, long long i);
 /* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
 void mrbbc_flt_new(MV *dst, long long bits);
+/* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */

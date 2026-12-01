@@ -516,8 +516,21 @@ static inline mrb_value mrb_hash_get(mrb_state *M, mrb_value h, mrb_value key) {
   return mrb_nil_value();
 }
 /* floats are not in mrbrt: these exist so the code compiles, and raise when they run */
-static inline mrb_value mrb_float_value(mrb_state *M, double d) { (void)M; (void)d; mrbbc_raise("NotImplementedError", "Float is not in the mrbbc runtime"); return mrb_nil_value(); }
-static inline double mrb_float(mrb_value v) { (void)v; mrbbc_raise("NotImplementedError", "Float is not in the mrbbc runtime"); return 0.0; }
+/* a Float: the runtime's boxed double (its bits are the value's) */
+static inline mrb_value mrb_float_value(mrb_state *M, double d) {
+  mrb_value v;
+  long long bits;
+  (void)M;
+  memcpy(&bits, &d, sizeof bits);
+  mrbbc_flt_new(&v, bits);
+  return v;
+}
+static inline double mrb_float(mrb_value v) {
+  long long bits = mrbbc_flt_bits(&v);
+  double d;
+  memcpy(&d, &bits, sizeof d);
+  return d;
+}
 /* a Bignum of the 64-bit range: mrbrt integers are exact to 64 bits, so the value is an Integer (the reader's bignum case) */
 static inline mrb_value mrb_bint_new_int64(mrb_state *M, int64_t i) { return mrb_fixnum_value((mrb_int)i); (void)M; }
 /* the argument parser and string builders are not here yet: they raise when called */

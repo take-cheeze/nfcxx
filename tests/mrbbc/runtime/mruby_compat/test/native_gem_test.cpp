@@ -71,6 +71,14 @@ static mrb_value counter_label(mrb_state *m, mrb_value self) {
   return out;
 }
 
+/* Counter#scale(x): x times two, read as a Float ("f" takes an Integer too), returned as a Float */
+static mrb_value counter_scale(mrb_state *m, mrb_value self) {
+  double x = 0.0;
+  (void)self;
+  mrb_get_args(m, "f", &x);
+  return mrb_float_value(m, x * 2.0);
+}
+
 /* Counter#sum(*xs): the sum of the Integer arguments (a rest parameter) */
 static mrb_value counter_sum(mrb_state *m, mrb_value self) {
   mrb_value *xs = nullptr;
@@ -166,6 +174,7 @@ static void define_natives(void) {
   mrb_define_method(&M, counter_cls, "each", counter_each, MRB_ARGS_BLOCK());
   mrb_define_method(&M, counter_cls, "label", counter_label, MRB_ARGS_REQ(1));
   mrb_define_method(&M, counter_cls, "sum", counter_sum, MRB_ARGS_ANY());
+  mrb_define_method(&M, counter_cls, "scale", counter_scale, MRB_ARGS_REQ(1));
   mrb_define_class_method(&M, counter_cls, "version", counter_version, MRB_ARGS_NONE());
   mrb_define_const(&M, counter_cls, "VERSION", mrb_str_new_cstr(&M, "1.0"));
 
@@ -239,6 +248,15 @@ static void entry(MV *ret) {
           "a VALUE slot survives a collection (the type's mark keeps it)");
     mrb_iv_set(&M, sl, "@other", mrb_fixnum_value(5));
     check(mrb_fixnum(mrb_iv_get(&M, sl, "@other")) == 5, "an ivar the type does not name is an ordinary ivar");
+  }
+
+  /* Floats: "f" reads a Float or an Integer, and a Float comes back as one */
+  {
+    mrb_value f1 = mrb_funcall(&M, c, "scale", 1, mrb_float_value(&M, 1.25));
+    check(mrb_type(f1) == MRB_TT_FLOAT && mrb_float(f1) == 2.5, "scale(1.25) is the Float 2.5");
+    mrb_value f2 = mrb_funcall(&M, c, "scale", 1, mrb_fixnum_value(3));
+    check(mrb_type(f2) == MRB_TT_FLOAT && mrb_float(f2) == 6.0, "scale(3) reads an Integer as a Float: 6.0");
+    check(mrb_float(mrb_float_value(&M, -0.5)) == -0.5, "a Float's value round-trips through the runtime");
   }
 
   /* a class method, a module function, a constant */

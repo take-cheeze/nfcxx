@@ -444,6 +444,13 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
 }
+/* the bits (IEEE 754 binary64) of the Float v: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v) {
+  double d = flt_of(v);
+  int64_t i;
+  memcpy(&i, &d, sizeof i);
+  return (long long)i;
+}
 
 /* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
 static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
