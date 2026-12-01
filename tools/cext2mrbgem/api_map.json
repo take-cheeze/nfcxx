@@ -112,6 +112,13 @@
       "template": "mrb_str_new_cstr($m, $0)",
       "caveat": "the encoding argument is dropped: mruby strings carry no encoding, so the bytes are kept and the result is not tagged (as rb_enc_str_new)"
     },
+    "rb_enc_asciicompat": {
+      "kind": "template",
+      "arity": 1,
+      "ignored_args": [0],
+      "template": "1",
+      "caveat": "always true: the fork's encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible; the encoding argument is a lookup with no effect, so it is dropped"
+    },
     "rb_external_str_new_with_enc": {
       "kind": "template",
       "arity": 3,
