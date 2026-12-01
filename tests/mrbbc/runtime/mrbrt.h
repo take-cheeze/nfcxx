@@ -350,6 +350,9 @@ void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));
 void *mrbbc_foreign_data(const MV *value, const void *domain);
+/* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
+void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
+void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);

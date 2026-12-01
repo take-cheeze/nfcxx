@@ -45,7 +45,8 @@ typedef struct GCHdr {
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH, GC_RANGE };
-typedef struct MForeign { const void *domain; void *data; void (*release)(void *); } MForeign;
+/* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
+typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
 /* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
  * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
@@ -526,8 +527,11 @@ int mrbbc_str_view(const MV *value, const char **data, long *size) {
   *data = str_of(value)->p; *size = str_of(value)->len; return 1;
 }
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *)) {
+  mrbbc_foreign_new_marked(dst, domain, data, release, NULL);
+}
+void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *)) {
   MForeign *value = gc_alloc(GC_FOREIGN, sizeof *value);
-  value->domain = domain; value->data = data; value->release = release;
+  value->domain = domain; value->data = data; value->release = release; value->mark = mark;
   *dst = ptr_value(MRBBC_FOREIGN, value);
 }
 void *mrbbc_foreign_data(const MV *value, const void *domain) {
@@ -5684,6 +5688,11 @@ static void traverse(const void *p) {
       break;
     }
     case GC_CLO: mark_value(&((const Clo *)p)->self); break;
+    case GC_FOREIGN: {
+      const MForeign *f = p;
+      if (f->mark != NULL) f->mark(f->data);
+      break;
+    }
     case GC_MATCH: mark_value(&((const MMatch *)p)->str); break;
     default: break;  /* a string, a Regexp or a boxed integer: its bytes are all of it */
   }
@@ -5742,6 +5751,8 @@ static void scan_frames(void) {
   for (i = 0; i < protect_n; i++) mark_value(protected[i]);
 }
 #endif
+
+void mrbbc_gc_mark(const MV *v) { mark_value(v); }
 
 static void mark_roots(void) {
   size_t i;

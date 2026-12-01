@@ -41,7 +41,7 @@ typedef struct RClass RClass;
 /* an object's common header: its value. RObject is the object mrb_obj_alloc makes. */
 /* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
 typedef struct RBasic { MV v; RClass *c; } RBasic;
-typedef struct RObject { MV v; } RObject;
+typedef struct RData { MV v; } RObject;  /* the object header; RData is the same type under its own tag */
 /* an RObject for a value: the object mrb_obj_ptr and mrb_iv_get take (its value is the one it was made with) */
 static inline RObject *nfcx_robject(MV v) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
@@ -54,7 +54,20 @@ static inline RObject *nfcx_robject(MV v) {
 typedef struct mrb_state {
   RClass *object_class, *string_class, *array_class, *hash_class, *integer_class, *symbol_class,
          *nil_class, *true_class, *false_class;
+  struct mrb_context *c;  /* the VM's context: this layer has no frames (mruby_native.h) */
+  /* the allocator's accounting, which a profiler reads: this layer keeps no heap counts */
+  struct {
+    int state;
+    size_t live;
+    int disabled;
+    int iterating;
+  } gc;
+  RClass *nomem_err;
 } mrb_state;
+#define MRB_GC_STATE_ROOT 0
+#define MRB_GC_STATE_MARK 1
+#define MRB_GC_STATE_SWEEP 2
+static inline struct mrb_context *nfcx_context_none(void);
 
 /* the value tags of mrbrt, under mruby's names where they differ */
 
@@ -168,6 +181,7 @@ static inline void nfcx_state_init(mrb_state *M) {
   M->nil_class = nfcx_class_named("NilClass", 1);
   M->true_class = nfcx_class_named("TrueClass", 1);
   M->false_class = nfcx_class_named("FalseClass", 1);
+  M->c = nfcx_context_none();
   nfcx_native_install(M);
 }
 
@@ -206,15 +220,13 @@ static inline RClass *mrb_obj_class(mrb_state *M, mrb_value v) { return mrb_clas
 static inline RClass *mrb_class_real(RClass *c) { return c; }
 
 /* instance variables: an object's ivars by symbol */
-static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) {
-  mrb_value out;
-  (void)M;
-  mrbbc_getiv(&out, &obj, mrbbc_sym_name((long)sym));
-  return out;
-}
+/* an instance variable by name: a slot of C data when the object's data type describes it (mruby_native.h), else the
+ * object's own variable */
+static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name);
+static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v);
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, mrbbc_sym_name((long)sym)); }
 static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
-  (void)M;
-  mrbbc_setiv(&obj, mrbbc_sym_name((long)sym), &v);
+  nfcx_iv_set(M, obj, mrbbc_sym_name((long)sym), v);
 }
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
