@@ -450,6 +450,10 @@ static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == M
 static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
+int mrbbc_truthy_ptr(const void *v) {
+  int t = tag_of((const MV *)v);
+  return t != MRBBC_NIL && t != MRBBC_FALSE;
+}
 
 /* Symbols are interned by name: a value holds the index, and the names are the module's static strings. */
 static const char **sym_names;
