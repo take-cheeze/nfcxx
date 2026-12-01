@@ -495,4 +495,119 @@ static inline mrb_value mrb_bool_value(mrb_bool b) { return b ? mrb_true_value()
 /* an exception class by its name (MRB_ERROR_SYM): for raising with mrb_raise and mrb_raisef */
 static inline RClass *mrb_exc_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 
+/* ---- API batch 1 (the names lib.cxx uses most, see the RGSS build's undeclared list) ----
+ * A symbol macro (MRB_SYM, MRB_IVSYM, ...) is its name as a string, so a table row and a value both take it: the functions
+ * that take an mrb_sym have a const char* overload that interns the name. */
+static inline mrb_value mrb_symbol_value(const char *name) { return mrb_symbol_value(mrb_intern_cstr(nfcx_M, name)); }
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, const char *name) {
+  mrb_value out;
+  (void)M;
+  mrbbc_getiv(&out, &obj, name);
+  return out;
+}
+static inline void mrb_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) {
+  (void)M;
+  mrbbc_setiv(&obj, name, &v);
+}
+static inline mrb_value mrb_obj_iv_get(mrb_state *M, mrb_value obj, const char *name) { return mrb_iv_get(M, obj, name); }
+static inline void mrb_obj_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) { mrb_iv_set(M, obj, name, v); }
+
+/* numbers and types */
+static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
+  mrb_int i;
+  (void)M;
+  if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
+  i = mrb_fixnum(v);
+  return i;
+}
+static inline mrb_value mrb_int_value(mrb_state *M, mrb_int i) { (void)M; return mrb_fixnum_value(i); }
+static inline mrb_bool mrb_integer_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
+static inline mrb_bool mrb_array_p(mrb_value v) { return mrb_type(v) == MRB_TT_ARRAY; }
+static inline mrb_bool mrb_hash_p(mrb_value v) { return mrb_type(v) == MRB_TT_HASH; }
+static inline mrb_bool mrb_data_p(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL) != NULL; }
+static inline mrb_int mrb_get_argc(mrb_state *M) { (void)M; return nfcx_top_frame()->argc; }
+
+/* memory: the C heap (a gem's own buffers) */
+static inline void *mrb_malloc(mrb_state *M, size_t n) {
+  void *p;
+  (void)M;
+  p = malloc(n);
+  if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  return p;
+}
+static inline void mrb_free(mrb_state *M, void *p) { (void)M; free(p); }
+static inline void mrb_full_gc(mrb_state *M) { (void)M; mrbbc_gc_collect(); }
+
+/* constants of a module, by name (a symbol or a name) */
+static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
+  mrb_value out;
+  (void)M;
+  mrbbc_getmcnst(&out, &mod, mrbbc_sym_name((long)sym));
+  return out;
+}
+static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_value v) {
+  (void)M;
+  mrbbc_setconst(&mod, mrbbc_sym_name((long)sym), &v);
+}
+static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
+  (void)M; (void)mod;
+  return mrbbc_const_defined(mrbbc_sym_name((long)sym)) != 0;
+}
+/* a class or module by its name as a symbol, and under an outer scope */
+static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, mrbbc_sym_name((long)sym)); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
+  (void)M; (void)outer;
+  return mrb_class_get(M, mrbbc_sym_name((long)sym));
+}
+
+/* a call by symbol, with its arguments as an array */
+static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, ...) {
+  mrb_value args[16];
+  va_list ap;
+  mrb_int i;
+  if (argc > 16) mrbbc_raise("ArgumentError", "too many arguments for the compatibility layer");
+  va_start(ap, argc);
+  for (i = 0; i < argc; i++) args[i] = va_arg(ap, mrb_value);
+  va_end(ap);
+  return mrb_funcall_argv(M, recv, sym, argc, args);
+}
+
+/* name overloads of the symbol functions above (a symbol macro is its name) */
+static inline RClass *mrb_module_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name) {
+  (void)M; (void)outer;
+  return mrb_class_get(M, name);
+}
+static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
+  mrb_value out;
+  (void)M;
+  mrbbc_getmcnst(&out, &mod, name);
+  return out;
+}
+static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
+  (void)M;
+  mrbbc_setconst(&mod, name, &v);
+}
+static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char *name) {
+  (void)M; (void)mod;
+  return mrbbc_const_defined(name) != 0;
+}
+static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
+  mrb_value args[16];
+  va_list ap;
+  mrb_int i;
+  if (argc > 16) mrbbc_raise("ArgumentError", "too many arguments for the compatibility layer");
+  va_start(ap, argc);
+  for (i = 0; i < argc; i++) args[i] = va_arg(ap, mrb_value);
+  va_end(ap);
+  return mrb_funcall_argv(M, recv, mrb_intern_cstr(M, name), argc, args);
+}
+
+/* exceptions: a class (or a name) is raised; exception objects are not in the runtime yet */
+static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
+  (void)M;
+  if (mrb_type(exc) == MRB_TT_STRING) mrbbc_raise("RuntimeError", RSTRING_PTR(exc));
+  mrbbc_raise("RuntimeError", "exception objects are not in the mrbbc runtime yet");
+}
+
 #endif
