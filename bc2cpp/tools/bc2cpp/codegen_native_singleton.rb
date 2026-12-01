@@ -32,16 +32,51 @@ require_relative 'native_singletons'
 module NativeSingletonCall
   ENV_SWITCH = 'BC2CPP_NATIVE_SINGLETON'
 
+  # NATIVE_SINGLETON_DIRECT: frame-free bodies for proven singleton calls. A body takes the arguments as mrb_values
+  # and needs no VM frame (no mrb_get_args, no backtrace entry), so the site calls it directly. It runs only when
+  # every argument has the type the registered function's format accepts ('S' a String, 'i' a Integer); any other
+  # call keeps the by-name send, which raises what it always did. The registered C function parses its arguments
+  # and calls the same body, so the two cannot drift.
+  NATIVE_SINGLETON_DIRECT = {
+    ['LCF', 'event_count'] => { body: 'lcf_direct_event_count', args: 'SS' },
+    ['LCF', 'event_code'] => { body: 'lcf_direct_event_code', args: 'SSi' },
+    ['LCF', 'event_indent'] => { body: 'lcf_direct_event_indent', args: 'SSi' },
+    ['LCF', 'event_string'] => { body: 'lcf_direct_event_string', args: 'SSi' },
+    ['LCF', 'event_params'] => { body: 'lcf_direct_event_params', args: 'SSi' },
+    ['LCF', 'event_param_count'] => { body: 'lcf_direct_event_param_count', args: 'SSi' },
+    ['LCF', 'event_param'] => { body: 'lcf_direct_event_param', args: 'SSii' }
+  }.freeze
+
   # The code for `Const.name(*argv)`, or nil when only the ordinary send is proven.
   def native_singleton_call_code(name, n, d, recv, argv, irep, idx, reg, lexical_owner, constant_owner)
     const_path, refusal = native_singleton_target(name, n, argv, irep, idx, reg, lexical_owner, constant_owner)
     warn "[NATIVE_SINGLETON_CALL] #{name}/#{n} at #{lexical_owner}: #{const_path || refusal}" if ENV['BC2CPP_NSC_DEBUG']
     return nil unless const_path
 
+    if (entry = NATIVE_SINGLETON_DIRECT[[const_path, name]]) && entry[:args].size == n && argv.size == n
+      return native_singleton_direct_code(name, n, d, recv, argv, const_path, entry)
+    end
     args = argv.empty? ? '' : ", #{argv.join(', ')}"
     "  // NATIVE_SINGLETON_CALL :#{name} -> #{const_path}.singleton (stable constant, one native C registration, " \
       "nothing can precede it), method cached per site, called without lookup.\n" \
       "  r#{d} = bc2cpp_native_singleton_named(M, #{recv}, \"#{name}\", #{n}#{args});\n"
+  end
+
+  # The frame-free call: the arguments are evaluated once into a local array, the body's prototype is block-scope
+  # (C++ allows it, so no header is needed), and the by-name send stays as the else arm.
+  def native_singleton_direct_code(name, n, d, recv, argv, const_path, entry)
+    guards = entry[:args].chars.each_with_index.map do |t, k|
+      t == 'S' ? "mrb_string_p(a[#{k}])" : "mrb_fixnum_p(a[#{k}])"
+    end
+    proto = "mrb_value #{entry[:body]}(#{(['mrb_state*'] + ['mrb_value'] * n).join(', ')});"
+    call_args = (0...n).map { |k| "a[#{k}]" }.join(', ')
+    "  // NATIVE_SINGLETON_CALL :#{name} -> #{const_path}.singleton, frame-free body #{entry[:body]} when the " \
+      "arguments have their types, else the by-name send.\n" \
+      "  { mrb_value a[#{n}] = {#{argv.join(', ')}};\n" \
+      "    #{proto}\n" \
+      "    r#{d} = (#{guards.join(' && ')}) ? #{entry[:body]}(M, #{call_args})\n" \
+      "      : bc2cpp_native_singleton_named(M, #{recv}, \"#{name}\", #{n}, #{call_args});\n" \
+      "  }\n"
   end
 
   # [constant path, nil] when `Const.name` is proven to reach the one native registration, else [nil, why].
