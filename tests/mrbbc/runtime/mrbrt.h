@@ -81,6 +81,12 @@ long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
 typedef struct MrbbcCallError { char kind[96], message[256]; } MrbbcCallError;
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
+/* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
+ * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
+ * non-class is no match); RAISEIF raises the recorded error again. */
+void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
+void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
+void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
 int mrbbc_tag(const MV *v);

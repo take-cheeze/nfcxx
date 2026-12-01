@@ -180,7 +180,8 @@ typedef struct MObj {
 static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_COUNT };
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
+       BC_TYPE_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -988,6 +989,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
+  if (strcmp(name, "ArgumentError") == 0) return builtin_cls(BC_ARGUMENT_ERROR);
+  if (strcmp(name, "TypeError") == 0) return builtin_cls(BC_TYPE_ERROR);
   if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
@@ -3453,12 +3456,13 @@ static MClass *basic_object_cls(void) {
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
-                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError"};
+                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
+                                               "TypeError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
-  if (k == BC_RUNTIME_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
@@ -5463,6 +5467,28 @@ void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
 }
+
+/* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
+ * (A::B) by its full name, any other by the constant (a core class, or a class of the program). */
+void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
+  MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : NULL;
+  if (c != NULL) {
+    set_obj(dst, MRBBC_CLS, c);
+    return;
+  }
+  mrbbc_getconst(dst, error->kind);
+}
+
+void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
+  int hit = 0;
+  if (tag_of(exc_class) == MRBBC_CLS && tag_of(klass) == MRBBC_CLS) {
+    MClass *want = cls_of(klass), *c;
+    for (c = cls_of(exc_class); c != NULL && !hit; c = c->super) hit = c == want;
+  }
+  mrbbc_set_bool(dst, hit);
+}
+
+void mrbbc_reraise(const MrbbcCallError *error) { mrbbc_raise(error->kind, error->message); }
 
 #if MRBBC_GC_CONSERVATIVE
 /* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
