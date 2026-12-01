@@ -99,7 +99,11 @@ typedef struct MrbbcGCFrame {
   long n;
   void *pin;
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
+  void *handler;     /* the innermost exception handler when the frame was entered (restored by mrbbc_gc_leave) */
 } MrbbcGCFrame;
+/* The record of a rescue region's exception handler (mrbrt.c, MrbbcHandler): the lowering allocas this many bytes for each
+ * region of a function, once, in its prologue (the lowered code calls _setjmp on it). */
+#define MRBBC_HANDLER_BYTES 512
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
@@ -248,7 +252,8 @@ enum mrbbc_op {
 enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRBBC_M_INSPECT,
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
-                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST, MRBBC_M_REVERSE };
+                    MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST, MRBBC_M_REVERSE,
+                    MRBBC_M_MESSAGE };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,

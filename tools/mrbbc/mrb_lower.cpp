@@ -58,7 +58,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -108,6 +108,8 @@ struct Shared {
   // (the class body and the pc), as (name, number, writer).
   std::map<int, std::pair<std::string, bool>> accessors;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, bool>>> attr_sites;
+  // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
@@ -140,7 +142,9 @@ constexpr int kFirstReg = 6;
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 40;
+constexpr std::size_t kGcFrameBytes = 48;
+// The bytes of a rescue region's handler record (MRBBC_HANDLER_BYTES in mrbrt.h): one alloca per region in the prologue.
+constexpr long kHandlerBytes = 512;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 
@@ -591,6 +595,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "last") code = kMLast;
   else if (name == "reverse") code = kMReverse;
   else if (name == "join") code = kMJoin;
+  else if (name == "message") code = kMMessage;
   else if (name == "name") code = kMName;
   else if (name == "superclass") code = kMSuperclass;
   else if (name == "class") code = kMClass;
@@ -931,6 +936,80 @@ const mrb::Insn *wide_def(const std::vector<mrb::Insn> &insns, std::size_t i) {
   return &insns[j];
 }
 
+// Whether a method's or the main program's catch table is the rescue form this lowering runs: every entry is a rescue (type 0).
+// A JMPUW (a break or a retry out of a region) is a jump, with the region exits and entries of the edge (see lower_irep).
+bool rescue_regions_ok(const mrb::Irep &irep, Kind kind) {
+  if (kind != Kind::Method && kind != Kind::Main) return false;
+  for (const mrb::Catch &k : irep.catches) {
+    if (k.type != 0) return false;
+  }
+  return true;
+}
+
+// A rescue region [from, to) of a method or the main program: a raise in its body goes to target. jb is the name of the
+// region's jump record, an alloca of the function's prologue (see lower_irep).
+struct RescueRegion {
+  std::size_t from, to, target;
+  std::string jb;
+};
+
+// The destination of a jump instruction; false for any other instruction.
+bool jump_dest(const mrb::Insn &in, std::size_t &dest) {
+  switch (in.op) {
+    case mrb::OP_JMP:
+    case mrb::OP_JMPUW: dest = jump_target(in, s16(in.args[0])); return true;
+    case mrb::OP_JMPIF:
+    case mrb::OP_JMPNOT:
+    case mrb::OP_JMPNIL: dest = jump_target(in, s16(in.args[1])); return true;
+    default: return false;
+  }
+}
+
+// Whether an instruction's code can fall through to the next one (the others end in a return or an unconditional jump).
+bool falls_through(int op) {
+  switch (op) {
+    case mrb::OP_JMP:
+    case mrb::OP_JMPUW:
+    case mrb::OP_RETURN:
+    case mrb::OP_RETURN_BLK:
+    case mrb::OP_RETSELF:
+    case mrb::OP_RETNIL:
+    case mrb::OP_RETFALSE:
+    case mrb::OP_RETTRUE:
+    case mrb::OP_STOP:
+    case mrb::OP_BREAK: return false;
+    default: return true;
+  }
+}
+
+// The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
+// the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
+std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND || sym_at(irep, in.args[1], in.pc) != "new") return {};
+  const unsigned n = in.args[2] & 0x0f;
+  if ((in.args[2] >> 4) != 0 || n == 0 || n == 15) return {};
+  std::vector<std::string> names(n);
+  std::size_t j = i;
+  for (unsigned k = n; k > 0; --k) {
+    if (j == 0) return {};
+    const mrb::Insn &ld = insns[--j];
+    if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
+    if (ld.op == mrb::OP_SYMBOL) {
+      const mrb::Pool &pool = pool_at(irep, ld.args[1], ld.pc);
+      if (pool.kind != mrb::Pool::Kind::Str) return {};
+      names[k - 1] = pool.s;
+    } else {
+      names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+    }
+    if (!plain_symbol(names[k - 1])) return {};
+  }
+  if (j == 0) return {};
+  const mrb::Insn &recv = insns[--j];
+  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  return names;
+}
+
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
 // R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. An argument
 // may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
@@ -1087,6 +1166,27 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
+    }
+    // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
+    // (the call defines them, see lower_send)
+    if (in.op == mrb::OP_SEND) {
+      const std::vector<std::string> members = struct_names(irep, insns, i);
+      if (!members.empty()) {
+        auto &site = sh.struct_sites[{&irep, in.pc}];
+        for (const std::string &m : members) {
+          const int get = static_cast<int>(sh.methods.size());
+          sh.methods.push_back(nullptr);
+          sh.accessors[get] = {"@" + m, false};
+          const int set = static_cast<int>(sh.methods.size());
+          sh.methods.push_back(nullptr);
+          sh.accessors[set] = {"@" + m, true};
+          site.emplace_back(m, get, set);
+          sh.defined.insert(m);
+          sh.defined.insert(m + "=");
+          sh.in_class.insert(m);
+          sh.in_class.insert(m + "=");
+        }
+      }
     }
     if (in.op == mrb::OP_TDEF) {
       add_def(in.args[2], in.args[1], in.pc, false);
@@ -1502,11 +1602,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
   const bool ivar_def = !has_blk && n == 1 && k == 0 && name == "instance_variable_defined?";
   const bool const_get = !has_blk && n == 1 && k == 0 && name == "const_get";
+  // File.open of one or two arguments with a block (mrbbc_file_open): the block gets an IO of the file's content
+  const bool file_open = has_blk && k == 0 && (n == 1 || n == 2) && name == "open";
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
@@ -1537,7 +1639,18 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   if (is_new) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
-    emit_new(c, sh, a, n, k, pc);
+    const auto site = sh.struct_sites.find({&c.irep, in.pc});
+    if (site != sh.struct_sites.end() && !has_blk && k == 0 && site->second.size() == n) {
+      // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
+      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
+      for (const auto &m : site->second) {
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
+               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
+               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+      }
+    } else {
+      emit_new(c, sh, a, n, k, pc);
+    }
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (code == kMJoin) emit_unwind_check(c);
@@ -1654,6 +1767,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (hash_new_blk) {
     c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (file_open) {
+    c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
+           num(n) + ") " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1834,7 +1951,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body) {
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
-  if (!irep.catches.empty()) {
+  if (!irep.catches.empty() && !rescue_regions_ok(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
     refuse_or_record(fname, mname, std::string("refused: ") + what + " has a catch table");
   }
@@ -1858,6 +1975,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   for (const mrb::Insn &in : insns) starts.insert(in.pc);
   std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
   ends.insert(irep.iseq.size());
+  // The rescue regions of the catch table (rescue_regions_ok). An empty body protects nothing. A jump into a region from outside
+  // it is not lowered: a region is entered at its first instruction.
+  std::vector<RescueRegion> regions;
+  for (const mrb::Catch &k : irep.catches) {
+    if (k.begin < k.end) regions.push_back({k.begin, k.end, k.target, ""});
+  }
+  bool region_jump = false;
+  for (const RescueRegion &r : regions) {
+    for (const mrb::Insn &in : insns) {
+      std::size_t dest = 0;
+      if (jump_dest(in, dest) && r.from < dest && dest < r.to && !(r.from <= in.pc && in.pc < r.to)) region_jump = true;
+    }
+  }
+  if (region_jump) {
+    refuse_or_record(fname, mname, "refused: a jump into a rescue region is not lowered yet");
+    regions.clear();
+  }
 
   // The frame: the irep's registers, and the register a TDEF writes (mruby's VM has room past nregs for it, as the class
   // bodies that define methods show, where TDEF writes R(1) with nregs 1).
@@ -1875,6 +2009,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   Ctx c(sh, irep, kind, frame_regs);
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
+  }
+  // the jump record of each rescue region: an alloca of the prologue, made once (the lowered code calls _setjmp on it)
+  for (RescueRegion &r : regions) {
+    r.jb = c.fresh();
+    c.line("(let " + r.jb + " (ptr unsigned_char) (alloca (const long " + std::to_string(kHandlerBytes) + ")))");
   }
   if (pr.kd != 0) c.kdict = static_cast<unsigned>(len + 1);
   if (kind == Kind::Method || kind == Kind::Block) {
@@ -1911,6 +2050,35 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.add_slot("visibility", kV());
     if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
   }
+  // The handlers entered at pc (the outer region first): each links its record and sets the jump point, whose return of 1 is
+  // a raise to the handler at its target.
+  auto push_at = [&](std::size_t pc) {
+    std::vector<const RescueRegion *> at;
+    for (const RescueRegion &r : regions) {
+      if (r.from == pc) at.push_back(&r);
+    }
+    std::sort(at.begin(), at.end(), [](const RescueRegion *a, const RescueRegion *b) { return a->to > b->to; });
+    for (const RescueRegion *r : at) {
+      const std::string s = c.fresh(), nz = c.fresh();
+      c.line("(eval (call void &\"mrbbc_handler_enter\" " + r->jb + "))");
+      c.line("(let " + s + " int (call int &\"_setjmp\" " + r->jb + "))");
+      c.line("(let " + nz + " bool (ne int " + s + " (const int 0)))");
+      c.line("(if " + nz + " (then (goto " + lbl(r->target) + ")))");
+    }
+  };
+  // The handlers a jump or a fallthrough from `from` to `to` leaves, innermost first
+  auto exits = [&](std::size_t from, std::size_t to) {
+    std::vector<const RescueRegion *> out;
+    for (const RescueRegion &r : regions) {
+      if (r.from <= from && from < r.to && !(r.from <= to && to < r.to)) out.push_back(&r);
+    }
+    std::sort(out.begin(), out.end(), [](const RescueRegion *a, const RescueRegion *b) {
+      return a->from != b->from ? a->from > b->from : a->to < b->to;
+    });
+    std::string code;
+    for (const RescueRegion *r : out) code += "(eval (call void &\"mrbbc_handler_leave\" " + r->jb + ")) ";
+    return code;
+  };
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     c.pc = in.pc;
@@ -1920,6 +2088,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
+    push_at(in.pc);
     if (ext_prefix(in)) continue;
     const std::vector<std::uint32_t> &x = in.args;
     auto jump_to = [&](std::size_t target) {
@@ -2711,20 +2880,39 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(return)");
         break;
       case mrb::OP_JMP:
-      case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
-        c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
-        break;
-      case mrb::OP_JMPIF:
-        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
-        break;
-      case mrb::OP_JMPNOT:
-        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
-        break;
-      case mrb::OP_JMPNIL: {
-        std::string isnil = is_nil(c, c.reg(x[0]));
-        c.line("(if " + isnil + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
+      case mrb::OP_JMPUW: {  // JMPUW unwinds to the same place when the irep has no catch table (rescue_regions_ok), as JMP
+        const std::size_t dest = jump_target(in, s16(x[0]));
+        c.line(exits(in.pc, dest) + "(goto " + jump_to(dest) + ")");
         break;
       }
+      case mrb::OP_JMPIF: {
+        const std::size_t dest = jump_target(in, s16(x[1]));
+        c.line("(if " + truthy(c, c.reg(x[0])) + " (then " + exits(in.pc, dest) + "(goto " + jump_to(dest) + ")))");
+        break;
+      }
+      case mrb::OP_JMPNOT: {
+        const std::size_t dest = jump_target(in, s16(x[1]));
+        c.line("(if " + falsy(c, c.reg(x[0])) + " (then " + exits(in.pc, dest) + "(goto " + jump_to(dest) + ")))");
+        break;
+      }
+      case mrb::OP_JMPNIL: {
+        const std::size_t dest = jump_target(in, s16(x[1]));
+        std::string isnil = is_nil(c, c.reg(x[0]));
+        c.line("(if " + isnil + " (then " + exits(in.pc, dest) + "(goto " + jump_to(dest) + ")))");
+        break;
+      }
+      case mrb::OP_EXCEPT:
+        // R[a] = the exception being handled (mrbbc_except), at the start of a rescue clause
+        c.line("(eval (call void &\"mrbbc_except\" " + c.reg(x[0]) + "))");
+        break;
+      case mrb::OP_RESCUE:
+        // R[b] = R[a].is_a?(R[b]) for the class of a rescue clause (mrbbc_rescue; R[b] is the register it reads)
+        c.line("(eval (call void &\"mrbbc_rescue\" " + c.reg(x[1]) + " " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
+        break;
+      case mrb::OP_RAISEIF:
+        // no rescue clause took R[a]: it is raised again (mrbbc_raise_exc)
+        c.line("(eval (call void &\"mrbbc_raise_exc\" " + c.reg(x[0]) + "))");
+        break;
       case mrb::OP_RETURN:
         // a block's RETURN is local to the block (next); the return out of a block is RETURN_BLK
         c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
@@ -2774,6 +2962,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
     }
+      if (falls_through(in.op)) {
+        const std::string pops = exits(in.pc, in.pc + in.len);
+        if (!pops.empty()) c.line(pops);
+      }
     } catch (const Refused &e) {
       // in report mode the instruction's IR is dropped and the scan goes on (no IR is written then)
       if (g_report == nullptr) throw;

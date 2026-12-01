@@ -320,8 +320,8 @@ and refusal cases in all layouts with normal/stress GC; its nine positive messag
 against the pinned interpreter.
 
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. Catch tables/rescue, exception instances and the wider exception API remain
-unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+coercion are explicitly refused. Rescue and the rescued exception objects came later (see the section below); the
+wider exception API remains unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
 
 ### Native SSA parser and malformed-input errors
 
@@ -422,6 +422,34 @@ and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes 
 `tests/bc2cpp/mrbbc_sanitize_launcher.rb` checks installed status/diagnostic parity and isolated bootstrap,
 selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
 Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
+
+### Rescue, exception objects, Struct and File.open
+
+`begin`/`rescue` regions of a method or the main program lower (catch table entries of type 0). Each region has a handler
+record: the function allocas it once in its prologue, and the region is entered by `mrbbc_handler_enter` and a `_setjmp` on
+the record (the lowered code's `_setjmp` is a returns-twice call, so the emitter keeps the frame in memory). A raise with a
+handler active builds an exception object and longjmps to the innermost one, restoring what mrbbc_protect also restores. A
+region's exits (fallthrough, jumps out, JMPUW for `break` and `retry`) unlink its record on the edge, and a return restores
+the handler chain saved in the function's GC frame. EXCEPT, RESCUE and RAISEIF are lowered; the uncaught protocol is
+unchanged when no handler is active.
+
+An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
+name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
+and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
+Refused: `ensure`, a rescue in a block or a class body, a jump into a region from outside it, `Exception.new` and custom
+exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
+inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
+
+`Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
+numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
+many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
+inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+`read` returns the content once; after the block, `read` raises IOError. Other modes and a blockless open are refused.
+
+`tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
+layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
+branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. Not done: ensure, retry inside a block, exception `inspect`,
+backtraces, the `Exception` API beyond `message`, and Struct beyond the above.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
