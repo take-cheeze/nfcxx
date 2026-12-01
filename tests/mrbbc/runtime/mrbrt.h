@@ -141,6 +141,14 @@ void mrbbc_no_super(void) __attribute__((noreturn));
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
  * class), with argc arguments in argv[1..argc]. The lowered module defines it: one branch per method, as a self call has. */
 void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
+ * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
+ * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
+ * lowerer refuses one that does not). */
+#define MRBBC_NATIVE_ID_BASE 16384
+typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
+void mrbbc_set_native_hook(MrbbcNativeHook hook);
+void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
@@ -253,7 +261,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST, MRBBC_M_REVERSE,
-                    MRBBC_M_MESSAGE };
+                    MRBBC_M_MESSAGE,
+                    MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -305,7 +314,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -329,7 +338,7 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
  * and two-argument Array#[] (mrb_ary_aget: beg and len, Integer-coerced). The receiver must be a Hash or an Array
  * (NoMethodError otherwise); a non-Integer slice index is "X cannot be converted to Integer" (TypeError) and a Float
  * one truncates (RangeError out of range, as mrb_as_int gives). No program code runs in these. */
-enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE };
+enum mrbbc_access { MRBBC_A_FETCH, MRBBC_A_DELETE, MRBBC_A_SLICE, MRBBC_A_DROP };
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which);
 /* Array#join of recv with the separator sep (nil for none, else a String, as mrb_get_args "|S!" gives). */
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep);

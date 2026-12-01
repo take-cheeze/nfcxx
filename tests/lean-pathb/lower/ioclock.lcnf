@@ -3,7 +3,7 @@
   (world 0)
   (extern 1 "leanrt_io_monomsnow" 0)
   (tagof 2 1)
-  (const 3 9)
+  (const 3 0)
   (eq 4 2 3)
   (if 4 (then
     (const 5 42)

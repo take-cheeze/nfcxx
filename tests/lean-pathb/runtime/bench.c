@@ -21,11 +21,9 @@ int main(int argc, char **argv) {
   long long acc = 0;
   long t0 = now_ms();
   for (long i = 0; i < n; i++) {
-    args.tag = LEANRT_SMALL_NAT;
-    args.a = i;
-    args.b = 0;
+    args = LEANRT_BOX(i);
     leanf_0(&ret, &args);
-    acc += ret.a;
+    acc += LEANRT_UNBOX(ret);
   }
   long t1 = now_ms();
   printf("calls=%ld ms=%ld ns_per_call=%ld acc=%lld\n", n, t1 - t0, n ? (t1 - t0) * 1000000L / n : 0, acc);

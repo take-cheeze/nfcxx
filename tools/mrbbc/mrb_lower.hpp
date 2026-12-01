@@ -21,6 +21,10 @@ struct Refused : std::runtime_error {
 struct LowerOptions {
   int value_bytes = 8;
   std::vector<std::string> i64_exports;
+  // Methods a native mrbgem provides (mrb_define_method in the embedding, see tests/mrbbc/runtime/mruby_compat): a send of one
+  // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
+  // "initialize" is one too: a `new` of a class calls its native initialize only when it is listed here.
+  std::vector<std::string> native_methods;
 };
 
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.

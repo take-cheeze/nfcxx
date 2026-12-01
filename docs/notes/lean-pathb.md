@@ -168,6 +168,11 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   at runtime. `IO.sleep ms` (saturated direct extern or unsaturated pap of
   `leanrt_io_sleep`, nanosleep with EINTR retry) works; verified by
   `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
+- **Chars and String.push**: a Char is its UInt32 codepoint (small Nat). `Char.ofNatAux n h`
+  (char literals) aliases to `n`; `String.push s c` maps to `leanrt_string_push`, which
+  UTF-8 encodes the codepoint (fixtures `strpush`, `strpush_utf8`). Known gap: `Char.ofNat`'s
+  invalid-codepoint branch still builds a heap ctor (refused at runtime by push; valid
+  literals never reach it).
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
   `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —
@@ -230,3 +235,109 @@ safety net). Recursion depth is limited by the C stack, not by Lean's stack: the
 module on a 512 MiB thread stack (lazily committed), giving about 2.8M boxed and 6.7M
 unboxed non-tail frames (was ~43k / ~105k on the 8 MiB main stack). Frame size is the
 remaining lever (boxed frames are ~190 bytes: all slots live on the stack).
+
+## Runtime speed-ups (2026-12-01)
+
+Profiled with `valgrind --tool=callgrind` (no `perf` here) on three scaled-up fixtures, generic path
+(`LEANTIER=0`): boxed `fib 30` (every call through `leanrt_note_call`/`leanrt_tier_try`), a 5M-iteration
+`(ctor)` loop (`rcmem` with a larger count), and a 3M-iteration Nat-add loop in `main`.
+Before the change, `leanrt_dec` was 39% of `fib` (its tag switch saved four callee registers before every
+small-value dec), `nat_binop` 13%, `leanrt_init_frame` 7%; the alloc loop was dominated by `dec`, `nat_binop`,
+`cstore` and `malloc`/`free`.
+
+What changed, all in `tests/lean-pathb/runtime/leanrt.c` (the generated IR is unchanged):
+
+- `leanrt_inc`/`leanrt_dec` test the heap tag and pointer inline; the counting is a non-inlined slow path.
+- `leanrt_nat_add/sub/mul/div/mod/eq/lt` have a small-operand fast path that writes `dst` after reading both
+  operands (dst may alias an argument). Overflow, bignum, zero-divisor and panic cases still go to `nat_binop`
+  and `nat_cmp`, which are now `noinline`.
+- Constructor and closure cells with up to 4 slots come from per-size free lists (`cell_alloc`/`cell_free`).
+  The module runs on one thread, so the lists are unlocked. Freed cells are kept for reuse, not returned to
+  malloc. `valgrind --leak-check` reports them as still reachable, not as lost.
+- `leanrt_init_frame` is a `memset` (UNBOUND is all zero).
+- `leanrt_tier_try` returns for a cold function before the enable check.
+- The no-GMP build compiles again: `BigNum` and `leanrt_bignum_mpz` no longer name `mpz_t` without GMP.
+  Before this, `run.sh` failed on machines without `gmp.h`, though it advertises the wrap fallback.
+
+Interleaved A/B, original `leanrt.c` from `HEAD` vs new, same IR, best of 9 wall-clock:
+
+| workload | before | after |
+| --- | --- | --- |
+| boxed `fib 30` (generic) | 101 ms | 90 ms |
+| 5M ctor allocations | 149 ms | 94 ms |
+| 3M Nat adds in a loop | 24 ms | 12 ms |
+
+Outputs are unchanged (832040, 35000000, 4499998500000). `tests/lean-pathb/lower/run.sh`: 35 programs
+match. Memcheck is clean on the closure, ctor, ctorfield and rcmem fixtures.
+
+Second round (same day): the two per-call dispatch calls (`leanrt_note_call` + `leanrt_tier_try`) are one
+`leanrt_call_try` from the lowered IR, and `scripts/pathb-qbe-emit.rb` `s_copy` turns a constant copy of 8 to
+32 bytes (a 24-byte `LO`) into word loads then word stores, all loads before the first store, so an overlapping
+copy still moves like `memmove`. The emitter is shared with mrbbc, mpy and squirrelbc; their suites skip here
+(no mruby, mpy-cross or Squirrel build), and `tests/pathb/run.sh` passes. Combined A/B against the first-round
+runtime and emitter, same IR shape, best of 9:
+
+| workload | original | now |
+| --- | --- | --- |
+| boxed `fib 30` (generic) | 106 ms | 74 ms (−30%) |
+| 5M ctor allocations | 149 ms | 92 ms |
+| 3M Nat adds | 24 ms | 13 ms |
+
+Remaining cost, from callgrind on `fib`: `leanf_1` 44% (frame setup, a `dec` per slot on every return, argument
+copies), `leanrt_dec` 20% (26 out-of-line call sites), the frame `memset` 7%.
+
+Not done, and why:
+
+- Frame slot reuse. Every return decs all frame slots, so the cost grows with the number of LCNF locals, not with
+  the live ones. Reusing slots needs liveness over the LCNF body (and a dec at each last use), which is a
+  lowering rewrite of its own. Skipping only the slots no op writes is cheap but helps little on `fib`.
+- Inlining the `leanrt_dec` tag test into the IR. A small value would save a few instructions out of about
+  fourteen per call, too little to justify the extra IR at every dec site.
+
+## Lean AOT comparison, tail calls, liveness (2026-12-01, third round)
+
+Reference: Lean 4.14.0 (the pinned toolchain) compiled through its own C backend, `lean -c` plus
+`cc -O2`. Workloads are real Lean sources (`fib 32`, a 3M-step tail loop, 5M constructor allocations
+through `@[noinline]` helpers); the LCNF dumps come from `LeanPathB.Export.exportLeanPathB` (run with
+`#eval` from a file that imports `LeanPathB`). Times are best of 9, wall clock, including process start.
+
+| workload | Lean AOT | this runtime |
+| --- | --- | --- |
+| `fib 32` | 65 ms | 19 ms |
+| 3M tail loop (`loopSum`, unboxed) | 65 ms | 5 ms |
+| 5M ctor allocations (boxed) | 65 ms | 300–330 ms |
+
+Outputs match AOT on all three. The fib and loop rows use the unboxed twin, where the native
+integer code wins; the allocation row runs the boxed path with calls and heap cells, where we are
+about 5x slower. That row is the open gap.
+
+What changed to get there:
+
+- **The exporter never marked Bool cases unboxed.** `emitCases` called `notNat` on every Bool switch, so
+  `if n < 2 then ...` kept the whole function on the boxed path. The switch is on a small 0/1 from
+  `lt`/`eq`, so the mark is dropped; Bool constants and returned Bools still set it. Before this, real
+  programs never reached the unboxed twin, and the earlier unboxed numbers came from hand-written fixtures.
+- **Self tail calls are jumps.** A call to the same fun whose result is returned at once becomes a
+  `goto` to a label after the parameter copies. The boxed path stages the new arguments in `argv` with
+  their own references, releases the old parameters, moves the staged values in, and jumps; the unboxed
+  twin reads all arguments before storing (a parallel assignment). Before this, the allocation loop
+  recursed 5M boxed frames, about 950 MB against the 512 MB driver stack, and crashed.
+- **Liveness-based release (boxed path).** `live_op`/`live_block` compute live sets over the structured
+  body. A value is released where it dies (after its last read, or right after a write nobody reads), each
+  If/Switch arm releases what it does not use on entry, and a return releases only its own slot instead of
+  every frame slot. A release clears the tag so a later overwrite or tail reset cannot release twice, and
+  known-small slots are skipped. Functions with loop, goto/label, break/continue, or explicit inc/dec keep
+  the old scheme (the analysis is not defined for them). Effect on the measured workloads is within noise
+  (fib 19–20 ms, alloc 300–330 ms): the frame is still one slot per LCNF local, so slot reuse (coloring
+  the live ranges) is the part that would shrink frames, and it is not done.
+
+Verification: `tests/lean-pathb/lower/run.sh` passes 38 programs, including three new fixtures generated
+from Lean (`exp_tail`, `exp_pick`, `exp_arms`) with AOT output as the expected value. valgrind memcheck with
+leak checking is clean on the closure, ctor, ctorfield, rcmem and the three new fixtures.
+
+Open gaps, in order of cost:
+
+- Boxed call and allocation path (5x on the allocation row): per-call frame setup, `leanrt_call_try`,
+  `malloc` cells beyond the 4-slot pools, and `dec` calls on every small value.
+- Frame slot reuse (coloring the liveness ranges), which shrinks boxed frames and the init.
+- `scripts/pathb-qbe-emit.rb` still lowers `(copy)` of other sizes through `memmove`.

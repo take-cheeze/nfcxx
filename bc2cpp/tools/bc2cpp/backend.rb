@@ -86,7 +86,10 @@ module Bc2cppBackend
     FileUtils.mkdir_p(out_dir)
     run_mrbc(sources, symbol, out_dir)
 
+    # BC2CPP_MRBBC_NATIVE=name,name: methods a native mrbgem provides (the lowerer's --native-method)
+    natives = ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?)
     output, errors, status = Open3.capture3(lower, "--value=#{value}", *exports.map { |name| "--export-i64=#{name}" },
+                                          *natives.map { |name| "--native-method=#{name}" },
                                           File.join(out_dir, "#{symbol}.mrb"))
     $stderr.write(errors)
     return status.exitstatus || 128 + status.termsig unless status.success?

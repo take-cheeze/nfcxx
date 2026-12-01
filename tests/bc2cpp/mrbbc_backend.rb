@@ -114,10 +114,10 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call("real nfcxx-state runtime differs for layout #{value}",
                build_and_run.call(output, value, "state#{value}") == expected)
   end
-  %w[exception_hierarchy iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
+  %w[array_drop_select exception_hierarchy iter_each_char array_last array_collections append_alias collection_override sup_array_each_block
      symbol_pool symbol_intern_gc predicate_empty predicate_override predicate_symbol_blocks
      visibility_named visibility_reopen visibility_conditional visibility_inline
-     str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return bits_int bits_flags
+     str_pred meta_alias tap_simple tap_then iter_each_obj method_loop_return num_pred num_pred_chain bits_int bits_flags
      array_reverse array_reverse_each array_each_with_index hash_key hash_default hash_default_value].each do |fixture|
     path = File.join(root, "tests/mrbbc/lower/#{fixture}.rb")
     # Pinned mruby reads each_char's live String length; CRuby snapshots it during mutation.

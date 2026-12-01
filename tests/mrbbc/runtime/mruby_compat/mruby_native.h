@@ -1,0 +1,432 @@
+/* Native methods of the mrbbc compatibility layer (included from mruby.h): what a native mrbgem calls to make its classes,
+ * modules, constants and methods, to read its arguments and yield to its block, and to keep its C data in Ruby objects.
+ *
+ * A registered method is a method of the runtime (an MDef) whose id is at least MRBBC_NATIVE_ID_BASE. A call of it goes to
+ * mrbbc_native_user_call, then to nfcx_native_hook: the hook makes the call's frame (self, arguments, block) for mrb_get_args,
+ * mrb_yield and mrb_block_given_p, roots the arguments and the block while the C function runs, and stores its result.
+ *
+ * Not here: keyword arguments, floats, methods of core classes other than Object, and arguments after a rest parameter. The
+ * registration raises NotImplementedError for those (or the call does), so a gem fails loudly rather than silently. */
+#ifndef NFCX_MRUBY_NATIVE_H
+#define NFCX_MRUBY_NATIVE_H
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+typedef bool mrb_bool;
+
+/* the frame of the native call in progress (the innermost one is the top of nfcx_frames) */
+typedef struct nfcx_frame {
+  mrb_value self;
+  mrb_int argc;            /* the arguments, not counting self */
+  const mrb_value *argv;   /* argv[0] is the first argument (self is the runtime's argv[-1]) */
+  mrb_value blk;           /* the block, or nil */
+} nfcx_frame;
+
+static nfcx_frame *nfcx_frames = NULL;
+static int nfcx_frame_n = 0, nfcx_frame_cap = 0;
+static mrb_state *nfcx_M = NULL;
+
+static inline nfcx_frame *nfcx_top_frame(void) {
+  if (nfcx_frame_n == 0) mrbbc_raise("RuntimeError", "a native method's argument is read outside a native method");
+  return &nfcx_frames[nfcx_frame_n - 1];
+}
+
+/* the registry of native methods: the id of an entry is MRBBC_NATIVE_ID_BASE plus its index */
+typedef struct nfcx_native {
+  mrb_func_t fn;
+  mrb_aspec aspec;
+} nfcx_native;
+
+static nfcx_native *nfcx_natives = NULL;
+static int nfcx_native_n = 0, nfcx_native_cap = 0;
+
+static inline int nfcx_native_add(mrb_func_t fn, mrb_aspec aspec) {
+  if (nfcx_native_n == nfcx_native_cap) {
+    int cap = nfcx_native_cap ? nfcx_native_cap * 2 : 64;
+    nfcx_native *p = (nfcx_native *)realloc(nfcx_natives, sizeof *p * (size_t)cap);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    nfcx_natives = p;
+    nfcx_native_cap = cap;
+  }
+  nfcx_natives[nfcx_native_n].fn = fn;
+  nfcx_natives[nfcx_native_n].aspec = aspec;
+  return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
+}
+
+/* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
+static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  int k = id - MRBBC_NATIVE_ID_BASE;
+  nfcx_frame f;
+  MV *buf;
+  MrbbcGCFrame gc;
+  mrb_value r;
+  if (k < 0 || k >= nfcx_native_n) return 0;
+  if (nfcx_frame_n == nfcx_frame_cap) {
+    int cap = nfcx_frame_cap ? nfcx_frame_cap * 2 : 16;
+    nfcx_frame *p = (nfcx_frame *)realloc(nfcx_frames, sizeof *p * (size_t)cap);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    nfcx_frames = p;
+    nfcx_frame_cap = cap;
+  }
+  /* the call's values live in a buffer the collector scans while the method runs: self, the arguments, then the block. The
+   * buffer is filled after mrbbc_gc_enter, which clears the slots it roots. */
+  buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
+  if (buf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  mrbbc_gc_enter(&gc, buf, argc + 2);
+  for (long j = 0; j <= argc; j++) buf[j] = argv[j];
+  buf[argc + 1] = *blk;
+  f.self = buf[0];
+  f.argc = argc;
+  f.argv = buf + 1;
+  f.blk = buf[argc + 1];
+  nfcx_frames[nfcx_frame_n++] = f;
+  r = nfcx_natives[k].fn(nfcx_M, f.self);
+  nfcx_frame_n--;
+  mrbbc_gc_leave(&gc);
+  free(buf);
+  *ret = r;
+  return 1;
+}
+
+/* installed by nfcx_state_init: the hook of the mrbbc runtime, and the state the C functions get */
+static inline void nfcx_native_install(mrb_state *M) {
+  nfcx_M = M;
+  mrbbc_set_native_hook(nfcx_native_hook);
+}
+
+/* the arity of an aspec, as the runtime's registration takes it (min, max; max -1 with a rest parameter) */
+static inline void nfcx_arity(mrb_aspec aspec, long *min, long *max) {
+  long req = (aspec >> 18) & 0x1f, opt = (aspec >> 13) & 0x1f, post = (aspec >> 7) & 0x1f;
+  int rest = (int)((aspec >> 12) & 1);
+  if (aspec & 0x7e) mrbbc_raise("NotImplementedError", "keyword arguments of a native method are not supported yet");
+  *min = req + post;
+  *max = rest ? -1 : req + opt + post;
+}
+
+/* a class or module as a runtime value (a superclass, an outer scope, a constant's owner). A core class is looked up by its
+ * name when the runtime has it as a constant (StandardError, Object); String and Array are not subclassed here (the runtime
+ * refuses that). */
+static inline mrb_value nfcx_class_value(RClass *c) {
+  mrb_value v = mrb_obj_value(c);
+  if (mrbbc_tag(&v) == MRBBC_CLS) return v;
+  if (c->builtin && strcmp(c->name, "Object") == 0) {
+    mrbbc_object_class(&v);
+    return v;
+  }
+  if (c->builtin && mrbbc_const_defined(c->name)) {
+    mrbbc_getconst(&v, c->name);
+    return v;
+  }
+  mrbbc_raise("NotImplementedError", "this core class is not available as a value in the mrbbc runtime");
+  return v;
+}
+
+/* the class a method is defined on: a program or gem class, or Object (a top-level method). Methods of other core classes
+ * would be ignored by the runtime's dispatch, so they are refused. */
+static inline mrb_value nfcx_method_target(RClass *c) {
+  if (c->builtin && strcmp(c->name, "Object") != 0)
+    mrbbc_raise("NotImplementedError", "native methods of a core class are not supported yet");
+  return nfcx_class_value(c);
+}
+
+static inline void nfcx_define(mrb_value *target, int singleton, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+  long min = 0, max = 0;
+  int id;
+  nfcx_arity(aspec, &min, &max);
+  id = nfcx_native_add(fn, aspec);
+  if (singleton) mrbbc_def_singleton(target, name, id, min, max, 0);
+  else mrbbc_def_in(target, name, id, min, max, 0);
+}
+
+/* ---- classes and modules, methods, constants ---- */
+
+static inline RClass *nfcx_define_type(RClass *outer, const char *name, RClass *super, int is_module) {
+  mrb_value cbase = mrb_nil_value(), sup = mrb_nil_value(), dst = mrb_nil_value(), target = mrb_nil_value();
+  if (outer != NULL) cbase = nfcx_class_value(outer);
+  if (is_module) {
+    mrbbc_module(&dst, &cbase, name, &target);
+  } else {
+    if (super == NULL) super = nfcx_M->object_class;
+    sup = nfcx_class_value(super);
+    mrbbc_class(&dst, &cbase, &sup, name, &target);
+  }
+  return nfcx_class_of_value(dst);
+}
+
+static inline RClass *mrb_define_class(mrb_state *M, const char *name, RClass *super) { (void)M; return nfcx_define_type(NULL, name, super, 0); }
+static inline RClass *mrb_define_class_under(mrb_state *M, RClass *outer, const char *name, RClass *super) {
+  (void)M;
+  return nfcx_define_type(outer, name, super, 0);
+}
+static inline RClass *mrb_define_module(mrb_state *M, const char *name) { (void)M; return nfcx_define_type(NULL, name, NULL, 1); }
+static inline RClass *mrb_define_module_under(mrb_state *M, RClass *outer, const char *name) {
+  (void)M;
+  return nfcx_define_type(outer, name, NULL, 1);
+}
+
+static inline void mrb_define_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+  mrb_value t;
+  (void)M;
+  t = nfcx_method_target(c);
+  nfcx_define(&t, 0, name, fn, aspec);
+}
+static inline void mrb_define_class_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+  mrb_value t;
+  (void)M;
+  t = nfcx_method_target(c);
+  nfcx_define(&t, 1, name, fn, aspec);
+}
+/* a module function is a singleton method here; mruby's private instance copy is not made */
+static inline void mrb_define_module_function(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+  mrb_define_class_method(M, c, name, fn, aspec);
+}
+
+/* ---- the argument parser: mrb_get_args ----
+ * Specifiers: o (value), S (String), A (Array), H (Hash), i (Integer), b (truthiness), n (Symbol), z and s (C string; s also
+ * takes the length), & (block, nil if none), * (the rest of the arguments, as a pointer and a count, last). '|' starts the
+ * optional arguments; '!' and '?' are accepted and ignored. A missing optional argument leaves its variable as it was.
+ * Keywords (':') and floats are not supported yet. */
+static inline int nfcx_spec_takes(char c) { return c == 's' ? 2 : 1; }
+
+static inline char *nfcx_cstr_copy(mrb_value s) {
+  mrb_int n = RSTRING_LEN(s);
+  char *out = (char *)malloc((size_t)n + 1);
+  if (out == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memcpy(out, RSTRING_PTR(s), (size_t)n);
+  out[n] = 0;
+  return out;
+}
+
+static inline void nfcx_type_error(mrb_value v, const char *want) {
+  char msg[160];
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into %s", mrb_class(nfcx_M, v)->name, want);
+  mrbbc_raise("TypeError", msg);
+}
+
+static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
+  nfcx_frame *f = nfcx_top_frame();
+  va_list ap;
+  const char *p;
+  mrb_int req = 0, opt = 0, i = 0, argc = f->argc;
+  int seen_opt = 0, rest = 0;
+  (void)M;
+  for (p = fmt; *p; p++) {
+    if (*p == '|') seen_opt = 1;
+    else if (*p == '*') rest = 1;
+    else if (*p == '&' || *p == '!' || *p == '?') continue;
+    else if (strchr("oSAHibnzs", *p) != NULL) {
+      if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
+      if (seen_opt) opt++;
+      else req++;
+    } else {
+      char msg[96];
+      snprintf(msg, sizeof msg, "mrb_get_args: specifier '%c' is not supported yet", *p);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (argc < req || (!rest && argc > req + opt)) {
+    char msg[160], expected[48];
+    if (rest) snprintf(expected, sizeof expected, "%ld+", (long)req);
+    else if (opt > 0) snprintf(expected, sizeof expected, "%ld..%ld", (long)req, (long)(req + opt));
+    else snprintf(expected, sizeof expected, "%ld", (long)req);
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %s)", (long)argc, expected);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  va_start(ap, fmt);
+  for (p = fmt; *p; p++) {
+    char c = *p;
+    if (c == '|' || c == '!' || c == '?') continue;
+    if (c == '&') {
+      mrb_value *out = va_arg(ap, mrb_value *);
+      *out = f->blk;
+      continue;
+    }
+    if (c == '*') {
+      mrb_value **out = va_arg(ap, mrb_value **);
+      mrb_int *n = va_arg(ap, mrb_int *);
+      mrb_int m = argc > i ? argc - i : 0;
+      *out = (mrb_value *)(f->argv + i);
+      *n = m;
+      i += m;
+      continue;
+    }
+    if (i >= argc) {  /* a missing optional argument: skip its pointers, keep the caller's values */
+      for (int k = 0; k < nfcx_spec_takes(c); k++) (void)va_arg(ap, void *);
+      continue;
+    }
+    {
+      mrb_value v = f->argv[i++];
+      switch (c) {
+        case 'o': *va_arg(ap, mrb_value *) = v; break;
+        case 'S':
+          if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
+          *va_arg(ap, mrb_value *) = v;
+          break;
+        case 'A':
+          if (mrb_type(v) != MRB_TT_ARRAY) nfcx_type_error(v, "Array");
+          *va_arg(ap, mrb_value *) = v;
+          break;
+        case 'H':
+          if (mrb_type(v) != MRB_TT_HASH) nfcx_type_error(v, "Hash");
+          *va_arg(ap, mrb_value *) = v;
+          break;
+        case 'i':
+          if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
+          *va_arg(ap, mrb_int *) = mrb_fixnum(v);
+          break;
+        case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
+        case 'n':
+          if (mrb_type(v) != MRB_TT_SYMBOL) nfcx_type_error(v, "Symbol");
+          *va_arg(ap, mrb_sym *) = mrb_symbol(v);
+          break;
+        case 'z':
+        case 's': {
+          const char **out;
+          mrb_int *len = NULL;
+          if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
+          out = va_arg(ap, const char **);
+          if (c == 's') len = va_arg(ap, mrb_int *);
+          *out = nfcx_cstr_copy(v);  /* a copy: the runtime's string is not NUL-terminated; the copy is not freed */
+          if (len != NULL) *len = RSTRING_LEN(v);
+          break;
+        }
+        default: break;
+      }
+    }
+  }
+  va_end(ap);
+  return argc;
+}
+
+/* ---- blocks and yield ---- */
+
+static inline mrb_bool mrb_block_given_p(mrb_state *M) {
+  (void)M;
+  return !mrb_nil_p(nfcx_top_frame()->blk);
+}
+
+static inline mrb_value mrb_yield_argv(mrb_state *M, mrb_value blk, mrb_int argc, const mrb_value *argv) {
+  MV *vec;
+  mrb_value ret;
+  mrb_int k;
+  (void)M;
+  if (mrb_nil_p(blk)) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  vec = (MV *)malloc(sizeof(MV) * (size_t)(argc + 1));
+  if (vec == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  vec[0] = mrb_nil_value();
+  for (k = 0; k < argc; k++) vec[k + 1] = argv[k];
+  mrbbc_yield(&ret, &blk, vec, (long)argc);
+  free(vec);
+  return ret;
+}
+static inline mrb_value mrb_yield(mrb_state *M, mrb_value blk, mrb_value arg) { return mrb_yield_argv(M, blk, 1, &arg); }
+
+/* ---- objects, instances and C data ---- */
+
+static inline mrb_value mrb_obj_new(mrb_state *M, RClass *c, mrb_int argc, const mrb_value *argv) {
+  RObject *o = mrb_obj_alloc(M, MRB_TT_OBJECT, c);
+  mrb_value v = o->v;
+  mrb_funcall_argv(M, v, mrb_intern_cstr(M, "initialize"), argc, argv);
+  return v;
+}
+static inline int mrb_obj_is_instance_of(mrb_state *M, mrb_value v, RClass *c) {
+  return strcmp(mrb_class(M, v)->name, c->name) == 0;
+}
+
+/* C data: an object of its class with a hidden instance variable that holds the pointer (a foreign value of this layer). The
+ * object's instance_variables lists that variable too. DATA_PTR reads the pointer; a write to it is not supported. */
+typedef void (*mrb_dfree_fn)(mrb_state *mrb, void *);
+typedef struct mrb_data_type {
+  const char *struct_name;
+  mrb_dfree_fn dfree;
+} mrb_data_type;
+typedef RObject RData;
+
+typedef struct nfcx_data_box {
+  void *p;
+  const mrb_data_type *t;
+} nfcx_data_box;
+
+static const char nfcx_data_domain_tag = 0;
+static const char nfcx_data_ivar[] = "__nfcx_data";
+
+static inline void nfcx_data_release(void *box_v) {
+  nfcx_data_box *b = (nfcx_data_box *)box_v;
+  if (b->t != NULL && b->t->dfree != NULL && b->p != NULL) b->t->dfree(nfcx_M, b->p);
+  free(b);
+}
+
+static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
+  nfcx_data_box *b = (nfcx_data_box *)malloc(sizeof *b);
+  mrb_value box;
+  if (b == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  b->p = p;
+  b->t = t;
+  mrbbc_foreign_new(&box, &nfcx_data_domain_tag, b, nfcx_data_release);
+  mrbbc_setiv(&v, nfcx_data_ivar, &box);
+}
+
+static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
+  RObject *o = mrb_obj_alloc(M, MRB_TT_DATA, c);
+  mrb_data_init(o->v, p, t);
+  return o;
+}
+
+static inline void *mrb_data_check_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t) {
+  mrb_value box;
+  nfcx_data_box *b;
+  (void)M;
+  mrbbc_getiv(&box, &v, nfcx_data_ivar);
+  b = (nfcx_data_box *)mrbbc_foreign_data(&box, &nfcx_data_domain_tag);
+  if (b == NULL || (t != NULL && b->t != t)) return NULL;
+  return b->p;
+}
+static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t) {
+  void *p = mrb_data_check_get_ptr(M, v, t);
+  if (p == NULL) mrbbc_raise("TypeError", "wrong argument type (not this C data)");
+  return p;
+}
+static inline void *nfcx_data_ptr(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL); }
+static inline void *nfcx_data_ptr(RObject *o) { return nfcx_data_ptr(o->v); }
+#define DATA_PTR(d) nfcx_data_ptr(d)
+
+/* ---- strings, arrays, hashes, symbols ---- */
+
+static inline mrb_value mrb_str_new_cstr(mrb_state *M, const char *s) { return mrb_str_new(M, s, (mrb_int)strlen(s)); }
+static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) { return mrb_str_new(M, s, (mrb_int)n); }
+static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
+static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
+static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {
+  (void)M;
+  if (mrb_type(s) != MRB_TT_STRING) nfcx_type_error(s, "String");
+  return nfcx_cstr_copy(s);
+}
+static inline mrb_value mrb_ary_entry(mrb_value ary, mrb_int i) {
+  mrb_int n = RARRAY_LEN(ary);
+  if (i < 0) i += n;
+  if (i < 0 || i >= n) return mrb_nil_value();
+  return mrb_ary_ref(NULL, ary, i);
+}
+static inline mrb_value mrb_hash_fetch(mrb_state *M, mrb_value h, mrb_value key, mrb_value def) {
+  long n = mrbbc_hash_size(&h), i;
+  (void)M;
+  for (i = 0; i < n; i++) {
+    mrb_value k;
+    mrbbc_hash_key(&k, &h, i);
+    if (nfcx_eq(k, key)) {
+      mrb_value v;
+      mrbbc_hash_val(&v, &h, i);
+      return v;
+    }
+  }
+  return def;
+}
+static inline mrb_sym mrb_intern_static(mrb_state *M, const char *s, size_t n) { return mrb_intern(M, s, n); }
+static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return mrbbc_sym_name((long)s); }
+static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { return mrb_obj_respond_to_sym(M, v, s) != 0; }
+
+#endif

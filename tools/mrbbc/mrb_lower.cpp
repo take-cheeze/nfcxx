@@ -58,7 +58,8 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
+    kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -96,6 +97,7 @@ std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
+  std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
@@ -615,6 +617,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
   else if (name == "abs") code = kMAbs;
+  else if (name == "positive?") code = kMPositiveP;
+  else if (name == "negative?") code = kMNegativeP;
+  else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -725,9 +730,12 @@ bool regex_method(const std::string &name, int &which) {
 // argument range (lo..hi positional arguments); false for any other name. fetch takes an optional default, delete one
 // key, and [] one index or a beg/len pair (a block form of fetch and delete runs the block, so the caller refuses one;
 // a block given to [] is ignored, as mruby's does). A splat call (n = 15) is refused by the caller, as are keywords.
-constexpr int kAFetch = 0, kADelete = 1, kASlice = 2;
+constexpr int kAFetch = 0, kADelete = 1, kASlice = 2, kADrop = 3;
 bool acc_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) {
-  if (name == "fetch") {
+  if (name == "drop") {
+    code = kADrop;
+    lo = hi = 1;
+  } else if (name == "fetch") {
     code = kAFetch;
     lo = 1, hi = 2;
   } else if (name == "delete") {
@@ -1393,8 +1401,12 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
   const std::string kw = kw_flag(c, k, a + n + 1);
   std::string id = c.fresh();
   c.line("(let " + id + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw + "))");
-  emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nil_block(c, "newnil" + tag),
-                       "(const long " + num(n) + ")", kw);
+  const std::string nb = nil_block(c, "newnil" + tag);
+  emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw);
+  // a native initialize is not a program method: the hook runs it (the program's branches ignore its id)
+  if (sh.native_names.count("initialize") != 0)
+    c.line("(eval (call void &\"mrbbc_native_user_call\" " + id + " " + c.reg(a) + " $\"" + argv + "\" " + nb + " (const long " +
+           num(n) + ")))");
   emit_unwind_check(c);
   c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
 }
@@ -1526,7 +1538,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
-  const bool dispatch = sh.defined.count(name) != 0;
+  const bool native = sh.native_names.count(name) != 0;
+  const bool dispatch = sh.defined.count(name) != 0 || native;
   int code = 0, op = 0;
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
@@ -1587,7 +1600,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "flat_map" || name == "filter_map" || name == "each_byte" || name == "each_char");
+                          name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // reverse_each and each_with_index of an Array take a block and return the receiver (mrbbc_reverse_each, mrbbc_each_with_index)
@@ -1613,6 +1626,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
+  if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
   if (n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
   if (is_new && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1628,6 +1642,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " " + ca.kw + "))");
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
     emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+    // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
+    if (native)
+      c.line("(eval (call void &\"mrbbc_native_user_call\" " + id + " " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + "))");
     if (has_blk) {
       emit_block_site(c, c.reg(a), in.pc + in.len);
     } else {
@@ -1750,7 +1767,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
-                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : 10;
+                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1825,7 +1842,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
-                        "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
+                        "respond_to?", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
@@ -3086,6 +3103,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   } reset;
   g_report = &out;
   Shared sh;
+  sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
@@ -3112,6 +3130,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   const mrb::Irep &root = module.root;
   Shared sh;
+  sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   collect(sh, root, Kind::Main, true, true, nullptr);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = static_cast<int>(m);
@@ -3158,11 +3177,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "(function \"mrbbc_user_call\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
+    // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
+    if (sh.methods.size() > 16384)
+      throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
     for (std::size_t m = 0; m < sh.methods.size(); ++m) {
       const std::string hit = "%" + std::to_string(5 + 2 * m);
       uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
       uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 (const long 0)))))\n";
     }
+    uc << "  (eval (call void &\"mrbbc_native_user_call\" %0 %1 %2 %3 %4))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
   }

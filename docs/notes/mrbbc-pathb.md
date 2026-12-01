@@ -91,6 +91,29 @@ Emit and link this IR with the same QBE/runtime commands above. The harness exer
 `get`, shared value arrays, and NUL-delimited `records`; CI compares these with Ruby in all three layouts under GC stress.
 The full nfcxx command-line driver still needs modules, general constants, requires, and further host APIs.
 
+### Native mrbgem methods (mruby_compat)
+
+A C++ gem written against mruby's C API can run on this runtime through `tests/mrbbc/runtime/mruby_compat`. It defines
+its classes, modules, constants and methods with `mrb_define_class`, `mrb_define_module`, `mrb_define_const`,
+`mrb_define_method`, `mrb_define_class_method` and `mrb_define_module_function`; reads arguments with `mrb_get_args`
+(`o S A H i b n z s & *`, optional arguments after `|`); yields to a block with `mrb_yield`; and keeps C data in an object
+with `mrb_data_object_alloc` and `DATA_PTR`. A native method is a runtime method with an id from
+`MRBBC_NATIVE_ID_BASE` (16384), so a program has fewer methods than that.
+
+A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
+for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
+when `initialize` is listed. A send of a listed name with keyword arguments is refused. The embedding defines the class
+before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
+program calls a native class, and its output is checked.
+
+Not supported yet, and refused or raised as NotImplementedError: keyword arguments of a native method, floats, methods of
+core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
+reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
+variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
+
+Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
+`NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -160,6 +183,16 @@ distinctions, and adds block-form `Array#filter`, `flat_map` and `filter_map`, a
 and blockless `Array#max` support. Verdict/action memoization is checked after a conflicting parsed result is appended.
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
+
+`tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
+predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
+204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
+`tests/mrbbc/discourse/README.md`.
+
+`tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
+applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
+upstream builder: 8 cases, 48 comparisons. The patched class-variable guard is not compiled, since mrbbc does not lower
+class variables; see `tests/mrbbc/discourse/README.md`.
 
 `tests/bc2cpp/mrbbc_discourse_referrer.rb` adds 234 comparisons of referrer assembly/query filtering and the
 2,000-byte UTF-8 boundary. Parsed URIs and normalized hosts are explicit fixtures; Addressable, punycode and host
@@ -310,8 +343,40 @@ semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads
 length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
 SSA parser world now also calls the unchanged digit predicate for every flattened atom.
 
+### Native SSA block queries and Array drop/select
 ### Uncaught exception class raises
 
+The mandatory `pathb_ssa_blocks` world compiles the unchanged `SsaFn#phis_of` and `#terminator` methods from
+`scripts/pathb-ssa-structurize.rb`. A small synthetic constructor supplies block storage; this is method coverage,
+not native compilation of `SsaFn#initialize`. The 73 inputs include empty blocks, phi/let mixtures, nested non-phi
+forms, branch/return/switch terminators and 64 generated statement sequences (438 comparisons across all layouts
+with normal/stress GC). It also checks Array#drop on the parsed statement lists.
+
+Array#drop with one Integer/Float count returns a fresh shallow array, including frozen receivers, zero/past-end
+counts and large positive bounds. Negative counts raise ArgumentError; the minimum signed-64 count raises
+RangeError as pinned mruby does. Custom to_int coercion and block/other arity forms remain refused.
+Array#select with an explicit block uses the existing filter iterator, preserving truthy/nil/false decisions,
+block control flow and user-method overrides. Backend fixtures cover copy identity, frozen state, float counts,
+empty selections, overrides and block next/break under GC stress in all layouts. Runtime-error fixtures check
+negative/minimum/wrong-type drop counts, unsupported coercion and invalid select blocks.
+
+### Native SSA type-zero helpers
+
+The mandatory `pathb_ssa_types` world compiles the unchanged `strip_const` and `zero_of` helpers with the
+SSA tokenizer/parser and `INT_TYPES` source declaration from `scripts/pathb-ssa-structurize.rb`. It compares
+stripped types, emitted zero forms, stdout before an error, exit status and uncaught `Refused` messages with
+CRuby: 74 cases / 444 comparisons across layouts 4/8/16 with normal and stress GC.
+
+Coverage includes every source-listed scalar with zero, one and two const wrappers, pointers to scalar/const/
+aggregate/pointer types, 64-level const recursion, unsupported void/aggregate/array/function/vector/unknown
+forms and malformed type shapes. Batched inputs check repeated calls and partial output before refusal. This
+extends native coverage of the actual type helpers without changing their type rules or runtime behavior.
+`SsaFn` construction, graph algorithms, structuring passes and the full CLI remain future work; the function
+constructor still needs Array uniq/concat support.
+
+### Native SSA parser and malformed-input errors
+
+The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
 `Exception`, `StandardError` and `RuntimeError` are available for class inheritance/reflection. Uncaught
 `raise`/`fail` of these classes or user subclasses supports the default protocol with a String/nil message or no
 message, preserving nested class names and empty-message output. The collector roots builtin exception classes
@@ -322,22 +387,6 @@ against the pinned interpreter.
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
 coercion are explicitly refused. Rescue and the rescued exception objects came later (see the section below); the
 wider exception API remains unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
-
-### Native SSA parser and malformed-input errors
-
-The mandatory `pathb_ssa_parser` world compiles the unchanged `parse_tokens`, `head`, `show`, `atoms`,
-`value_name?` and `all_digits?` methods together with the tokenizer from `scripts/pathb-ssa-structurize.rb`. It compares tree
-serialization, flattened atoms, value-name predicates and form heads for 158 binary inputs (138 valid and 20 malformed), including three
-real IR files and 64 generated nested trees. All three value layouts run with normal and stress GC (948 comparisons).
-Length-prefixed head/atom output avoids differences in CRuby and mruby binary-string inspection.
-
-Zero-argument `Array#last` now returns nil for an empty array and the final item by identity otherwise, including
-frozen arrays and Symbol blocks. `Array` is exposed for type reflection; core Array construction/subclassing remains
-explicitly refused. Backend fixtures also check user-method overrides and false/nil/zero elements.
-
-The native world now defines `BadSSA < StandardError` and compares unbalanced-parenthesis exit status and exception
-message with CRuby, without filtering malformed input. This establishes parsing and tree operations, including
-uncaught malformed-input errors; rescue tables, structuring passes and the complete CLI remain future work.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -1133,7 +1182,7 @@ the zsuper of a block that a method makes, the variables and the implicit block 
 and `SUPER` outside a method (a NoMethodError at run time; see "Super" and "Blocks"). Round 8 lowers rest, post and keyword
 parameters of methods and blocks (see "Parameters"), keyword arguments of calls (`SEND`, `SSEND`, `SENDB`, `SSENDB`, `SUPER`,
 `new`), splats of arguments (`f(*a)`, `super(*a)`, `[*a]`, `ARYCAT`, `ARYSPLAT`), and `HASH`. Round 9 lowers `**`
-parameters and `&nil` of methods, and the `**h` splat of calls (`HASHCAT`, `HASHADD`; see "Parameters"). Still refused: `RETURN_BLK` from a
+parameters and `&nil` of methods, and the `**h` splat of calls (`HASHCAT`, `HASHADD`; see "Parameters"). Round 10 lowers `positive?`, `negative?` and `nonzero?` of an Integer or a Float (`num_pred*.rb`; other receivers raise NoMethodError, and `nonzero?` gives the receiver or nil). Still refused: `RETURN_BLK` from a
 block of a class body, yields and variables more than two levels out (a block in a block in a block), `SENDB` of a builtin
 method that takes a block, `ASET`, `APOST`, the quoted symbols, a zsuper in a block of depth 3, a block nested more than 16 deep, `yield` in a block
 of depth 3 or more, the block parameter `&b` where the body reads it (a closure would outlive its frame if the block were

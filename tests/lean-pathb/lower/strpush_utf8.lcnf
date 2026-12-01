@@ -1,0 +1,8 @@
+(lcnf test)
+(fun main (params) (locals 6)
+  (world 0)
+  (str 1 "ab")
+  (const 2 233)
+  (extern 3 "leanrt_string_push" 1 2)
+  (extern 4 "leanrt_io_println" 3 0)
+  (return 4))

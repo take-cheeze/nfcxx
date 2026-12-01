@@ -1,0 +1,204 @@
+/* Native mrbgem methods on the mrbbc runtime, through the compatibility layer's mruby names. A "gem" here is C++ written against
+ * mruby's API: it makes a class Counter, a module Util, a data class Box, and calls them with mrb_funcall, mrb_funcall_with_block
+ * and mrb_obj_new. The runtime reaches the native methods through mrbbc_user_call, as the lowered program's dispatcher does: the
+ * stub below is that dispatcher with no program branches. Errors that raise end the process, so this checks success paths only. */
+#include <stdio.h>
+#include "../mruby.h"
+
+extern "C" void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  mrbbc_native_user_call(id, ret, argv, blk, argc);
+}
+/* the lowered block dispatcher: a Symbol block (as &:name gives) does not reach it, so this test has no program blocks */
+extern "C" void mrbbc_user_yield(MV *, const MV *, MV *, long) { abort(); }
+
+static mrb_state M;
+
+/* NATIVE_GC_STRESS set to a non-empty value (run_native_gem.sh passes it as 1 or nothing) */
+static bool gc_stress(void) {
+  const char *g = getenv("NATIVE_GC_STRESS");
+  return g != NULL && *g != 0;
+}
+static int failures = 0;
+static RClass *counter_cls, *util_mod, *box_cls;
+static int box_releases = 0;
+
+static void check(bool ok, const char *what) {
+  printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+  if (!ok) failures++;
+}
+
+static mrb_sym sym(const char *name) { return mrb_intern_cstr(&M, name); }
+
+/* Counter#initialize(start, step = 1) */
+static mrb_value counter_init(mrb_state *m, mrb_value self) {
+  mrb_int start = 0, step = 1;
+  mrb_get_args(m, "i|i", &start, &step);
+  mrb_iv_set(m, self, sym("@value"), mrb_fixnum_value(start));
+  mrb_iv_set(m, self, sym("@step"), mrb_fixnum_value(step));
+  return mrb_nil_value();
+}
+
+/* Counter#add(n): @value += n * @step; returns self */
+static mrb_value counter_add(mrb_state *m, mrb_value self) {
+  mrb_int n = 0;
+  mrb_get_args(m, "i", &n);
+  mrb_int v = mrb_fixnum(mrb_iv_get(m, self, sym("@value")));
+  mrb_int s = mrb_fixnum(mrb_iv_get(m, self, sym("@step")));
+  mrb_iv_set(m, self, sym("@value"), mrb_fixnum_value(v + n * s));
+  return self;
+}
+
+/* Counter#value */
+static mrb_value counter_value(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@value")); }
+
+/* Counter#each(&blk): yields self three times and returns the array of the results; without a block it returns self */
+static mrb_value counter_each(mrb_state *m, mrb_value self) {
+  mrb_value blk;
+  mrb_get_args(m, "&", &blk);
+  if (mrb_nil_p(blk)) return self;
+  mrb_value out = mrb_ary_new(m);
+  for (int i = 0; i < 3; i++) mrb_ary_push(m, out, mrb_yield(m, blk, self));
+  return out;
+}
+
+/* Counter#label(s): "label:" followed by the String */
+static mrb_value counter_label(mrb_state *m, mrb_value self) {
+  mrb_value s;
+  (void)self;
+  mrb_get_args(m, "S", &s);
+  mrb_value out = mrb_str_new_cstr(m, "label:");
+  mrb_str_cat(m, out, RSTRING_PTR(s), RSTRING_LEN(s));
+  return out;
+}
+
+/* Counter#sum(*xs): the sum of the Integer arguments (a rest parameter) */
+static mrb_value counter_sum(mrb_state *m, mrb_value self) {
+  mrb_value *xs = nullptr;
+  mrb_int n = 0;
+  (void)self;
+  mrb_get_args(m, "*", &xs, &n);
+  mrb_int total = 0;
+  for (mrb_int i = 0; i < n; i++) total += mrb_fixnum(xs[i]);
+  return mrb_fixnum_value(total);
+}
+
+/* Counter.version: the class's VERSION constant */
+static mrb_value counter_version(mrb_state *m, mrb_value self) {
+  (void)self;
+  return mrb_str_new_cstr(m, "1.0");
+}
+
+/* Util.twice(n) (a module function) */
+static mrb_value util_twice(mrb_state *m, mrb_value self) {
+  mrb_int n = 0;
+  (void)self;
+  mrb_get_args(m, "i", &n);
+  return mrb_fixnum_value(2 * n);
+}
+
+/* Box: the C data of a Box is an int, released with the object by box_free */
+static const mrb_data_type box_type = {"Box", [](mrb_state *, void *p) { box_releases++; free(p); }};
+
+/* Box.make(n): a Box holding n */
+static mrb_value box_make(mrb_state *m, mrb_value self) {
+  mrb_int n = 0;
+  (void)self;
+  mrb_get_args(m, "i", &n);
+  int *p = (int *)malloc(sizeof(int));
+  *p = (int)n;
+  return mrb_obj_value(mrb_data_object_alloc(m, box_cls, p, &box_type));
+}
+
+/* Box#payload: the int the Box holds */
+static mrb_value box_payload(mrb_state *m, mrb_value self) {
+  int *p = (int *)mrb_data_get_ptr(m, self, &box_type);
+  return mrb_fixnum_value(*p);
+}
+
+static void define_natives(void) {
+  counter_cls = mrb_define_class(&M, "Counter", M.object_class);
+  mrb_define_method(&M, counter_cls, "initialize", counter_init, MRB_ARGS_ARG(1, 1));
+  mrb_define_method(&M, counter_cls, "add", counter_add, MRB_ARGS_REQ(1));
+  mrb_define_method(&M, counter_cls, "value", counter_value, MRB_ARGS_NONE());
+  mrb_define_method(&M, counter_cls, "each", counter_each, MRB_ARGS_BLOCK());
+  mrb_define_method(&M, counter_cls, "label", counter_label, MRB_ARGS_REQ(1));
+  mrb_define_method(&M, counter_cls, "sum", counter_sum, MRB_ARGS_ANY());
+  mrb_define_class_method(&M, counter_cls, "version", counter_version, MRB_ARGS_NONE());
+  mrb_define_const(&M, counter_cls, "VERSION", mrb_str_new_cstr(&M, "1.0"));
+
+  util_mod = mrb_define_module(&M, "Util");
+  mrb_define_module_function(&M, util_mod, "twice", util_twice, MRB_ARGS_REQ(1));
+
+  box_cls = mrb_define_class(&M, "Box", M.object_class);
+  mrb_define_class_method(&M, box_cls, "make", box_make, MRB_ARGS_REQ(1));
+  mrb_define_method(&M, box_cls, "payload", box_payload, MRB_ARGS_NONE());
+}
+
+static void entry(MV *ret) {
+  mrb_value c, c2, out, u, s, sum, box, third;
+  /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
+  if (gc_stress()) mrbbc_gc_set_threshold(1);
+  nfcx_state_init(&M);
+  define_natives();
+
+  /* a native class and its methods, with optional arguments */
+  mrb_value init2[2] = {mrb_fixnum_value(5), mrb_fixnum_value(2)};
+  c = mrb_obj_new(&M, counter_cls, 2, init2);
+  check(mrb_fixnum(mrb_funcall(&M, c, "value", 0)) == 5, "Counter.new(5, 2): value is 5");
+  mrb_funcall(&M, c, "add", 1, mrb_fixnum_value(3));
+  check(mrb_fixnum(mrb_funcall(&M, c, "value", 0)) == 11, "add(3) with step 2: value is 11");
+  mrb_value init1[1] = {mrb_fixnum_value(7)};
+  c2 = mrb_obj_new(&M, counter_cls, 1, init1);
+  check(mrb_fixnum(mrb_funcall(&M, c2, "value", 0)) == 7, "optional step defaults to 1 when omitted");
+  check(mrb_obj_is_instance_of(&M, c, counter_cls), "mrb_obj_new makes an instance of the native class");
+  check(mrb_class(&M, c) == counter_cls, "mrb_class of the native instance is Counter");
+
+  /* a block through mrb_yield: each with a Symbol block calls :value on each yielded Counter */
+  out = mrb_funcall_with_block(&M, c, sym("each"), 0, nullptr, mrb_symbol_value(sym("value")));
+  check(mrb_type(out) == MRB_TT_ARRAY && RARRAY_LEN(out) == 3, "each with a block yields three times");
+  check(mrb_fixnum(mrb_ary_ref(&M, out, 2)) == 11, "each's yielded results are the Counter's value (11)");
+  check(mrb_obj_equal(&M, mrb_funcall(&M, c, "each", 0), c), "each without a block returns self (mrb_block_given_p is false)");
+
+  /* mrb_get_args with a String, and with a rest parameter */
+  s = mrb_funcall(&M, c, "label", 1, mrb_str_new_cstr(&M, "hi"));
+  check(RSTRING_LEN(s) == 8 && memcmp(RSTRING_PTR(s), "label:hi", 8) == 0, "label(\"hi\") is \"label:hi\" (S)");
+  sum = mrb_funcall(&M, c, "sum", 3, mrb_fixnum_value(1), mrb_fixnum_value(2), mrb_fixnum_value(3));
+  check(mrb_fixnum(sum) == 6, "sum(1, 2, 3) is 6 (rest parameter)");
+  sum = mrb_funcall(&M, c, "sum", 0);
+  check(mrb_fixnum(sum) == 0, "sum() with no arguments is 0");
+
+  /* a class method, a module function, a constant */
+  check(RSTRING_LEN(mrb_funcall(&M, mrb_obj_value(counter_cls), "version", 0)) == 3, "Counter.version (class method)");
+  u = mrb_funcall(&M, mrb_obj_value(util_mod), "twice", 1, mrb_fixnum_value(21));
+  check(mrb_fixnum(u) == 42, "Util.twice(21) is 42 (module function)");
+  {
+    MV cv, cls = mrb_obj_value(counter_cls);
+    mrbbc_getmcnst(&cv, &cls, "VERSION");
+    check(mrb_type(cv) == MRB_TT_STRING && RSTRING_LEN(cv) == 3, "Counter::VERSION is defined by mrb_define_const");
+  }
+
+  /* C data: a Box owns an int through mrb_data_object_alloc; DATA_PTR and mrb_data_get_ptr read it back */
+  box = mrb_funcall(&M, mrb_obj_value(box_cls), "make", 1, mrb_fixnum_value(9));
+  check(mrb_type(box) == MRB_TT_OBJECT, "Box.make(9) is an object of the native class");
+  check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
+  check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
+  check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  check(box_releases == 0, "no Box is released while live");
+
+  third = mrb_ary_entry(out, -1);
+  check(mrb_fixnum(third) == 11, "mrb_ary_entry with a negative index reads the last element");
+  check(mrb_fixnum(mrb_hash_fetch(&M, mrb_hash_new(&M), mrb_fixnum_value(1), mrb_fixnum_value(4))) == 4,
+        "mrb_hash_fetch returns the default for a missing key");
+
+  *ret = mrb_nil_value();
+}
+
+int main(int argc, char **argv) {
+  MV ret = {0};
+  (void)argc;
+  mrbbc_progname = argv[0];
+  mrbbc_run(entry, &ret);
+  if (gc_stress()) printf("collections during the run: %ld\n", mrbbc_gc_count());
+  printf(failures ? "native gem milestone FAILED\n" : "native gem milestone OK\n");
+  return failures ? 1 : 0;
+}

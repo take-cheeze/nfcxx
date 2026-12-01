@@ -131,3 +131,40 @@ bytes, deterministic malformed byte sequences, overlong forms, surrogates, out-o
 prefixes. Literal cases cover NUL, input preservation, fresh unfrozen copies, dynamic dispatch and user overrides.
 Block, bang and extra-argument forms are refused; program-defined `to_str` coercion raises NotImplementedError.
 Encoding tags, transcoding and non-UTF-8 encodings remain unsupported.
+
+## Production mode (overlay applied)
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder as a production
+discovery build has it: the pinned `lib/middleware/anonymous_cache.rb` fixture with `worlds/discourse/overlay/0002` applied
+by `patch`. The method `__compiled_key_builder` is extracted from the patched file with Prism and compiled unchanged,
+then compared with CRuby's `build_cache_key`, which generates the same builder from `eval` in the pristine fixture.
+The 8 cases use the 12 `key_*` values (`production/key_helper.rb`), including nil, booleans, Unicode and the
+key/segment punctuation `=`, `|`, and `,`. They run in three layouts with default/stress GC (48 comparisons).
+
+Not covered: the patched file's class-variable guard (`compile_key_builder`, `build_cache_key`, `@@compiled`,
+`@@cache_key_segments`). mrbbc does not lower class variables (`SETCV`, `defined?(@@x)`), so those methods are refused.
+The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
+it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
+are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.
+
+## Site path and site title
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_site.rb` covers two more pinned methods that have no Rails dependency:
+
+- `BrowserPageviewEventUrlNormalizer.normalize_site_path`: scheme and host checks, the path fallbacks, byte-limit truncation
+  with UTF-8 scrubbing, and the 2-, 3- and 4-byte boundaries. The CRuby reference loads the complete snapshot, with
+  `parse_uri` as an explicit fixture (a `scheme|host|path|query` token). Its ActiveSupport `present?`, `blank?` and
+  `presence` are replaced in the native body by the named helpers `fixture_present?`, `fixture_blank?` and
+  `fixture_presence`. Each replacement must match exactly once.
+- `Email.site_title`: the `SiteSetting.email_site_title.presence || SiteSetting.title` fallback, with a `SiteSetting`
+  fixture. The reference loads the complete `email.rb` with an empty `mail` stub on the load path.
+
+The references pin `LANG=C.UTF-8`. Under another locale, CRuby reads ARGV as US-ASCII, and `scrub` then replaces every
+byte of a multi-byte input; the native runtime always treats input as UTF-8.
+
+It runs 25 `normalize_site_path` cases and 9 `Email.site_title` cases, 204 comparisons over three layouts with
+default/stress GC.
+
+Not covered: `normalize_host` and `parse_uri` (both use `rescue`, which mrbbc refuses; `Addressable` parsing is outside
+the fixture), and the `SiteSetting` service itself.
+

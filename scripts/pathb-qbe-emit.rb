@@ -1960,6 +1960,7 @@ end
 # return (__nfcxx_sp_leave), the defined globals and strings by a constructor of the module (__nfcxx_sp_globals). Each
 # registered object gets one byte of padding, so the address one past its end is never another object's start.
 $safe = false
+$inline_copies = false
 SP_LEAVE = "#sp-leave"
 
 # A load or store at a slot or a global needs no check: the address is the object's own, the type its own.
@@ -2497,6 +2498,29 @@ def s_copy(fn, x)
   if $safe
     sp_check(fn, dst.t, n)
     sp_check(fn, src.t, n)
+  end
+  if $inline_copies && n.is_a?(Integer) && n <= 32 && n % 8 == 0
+    # A short constant copy (an LO is 24 bytes) is word loads then word stores: no libc call. Every
+    # word is loaded before the first store, so an overlapping source and destination copy like memmove.
+    words = (0...(n / 8)).map do |i|
+      addr = src.t
+      if i > 0
+        addr = fn.tmp
+        fn.emit("#{addr} =l add #{src.t}, #{8 * i}")
+      end
+      v = fn.tmp
+      fn.emit("#{v} =l loadl #{addr}")
+      v
+    end
+    words.each_with_index do |v, i|
+      addr = dst.t
+      if i > 0
+        addr = fn.tmp
+        fn.emit("#{addr} =l add #{dst.t}, #{8 * i}")
+      end
+      fn.emit("storel #{v}, #{addr}")
+    end
+    return
   end
   fn.emit("call $memmove(l #{dst.t}, l #{src.t}, l #{n})")
 end
@@ -3959,6 +3983,12 @@ def main(argv)
   end
   if !args.empty? && args[0] == "--long-double=trap"
     ld_trap = true
+    args = args.drop(1)
+  end
+  if !args.empty? && args[0] == "--inline-copies"
+    # Constant 8-to-32-byte copies as word loads and stores (see s_copy). Opt-in: the default output of every
+    # other back end stays byte-identical (tests/mruby/oracle keeps the frozen emitter for that comparison).
+    $inline_copies = true
     args = args.drop(1)
   end
   if !args.empty? && args[0] == "--extern-data-got"

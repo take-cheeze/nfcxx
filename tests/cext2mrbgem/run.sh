@@ -1313,6 +1313,54 @@ check test "$rc" -eq 2
 check grep -q "st_init_numhashtab  no entry in api_map.json" "$work/lowercase_api_refused/REFUSALS.txt"
 check grep -q "ruby_xmalloc2_unmapped  no entry in api_map.json" "$work/lowercase_api_refused/REFUSALS.txt"
 
+# 2e. a callback passed as `c ? f : NULL` to a callee that only calls or tests it is converted (rinku's autolink shape);
+# the same argument kept by the callee is refused
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_ternary tools/cext2mrbgem/fixtures/api_cb_ternary/ext/api_cb_ternary "$work/api_cb_ternary" > "$work/api_cb_ternary.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_cb_ternary/NOT_BUILDABLE"
+check grep -qF 'static void run_each(const char *text, cb_fn_t cb, void *payload)' "$work/api_cb_ternary/src/api_cb_ternary.c"
+check grep -qF 'run_each(mrb_string_value_cstr(mrb, &text), mrb_test(blk) ? notify : NULL, &data);' "$work/api_cb_ternary/src/api_cb_ternary.c"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_ternary_kept tools/cext2mrbgem/fixtures/api_cb_ternary_kept/ext/api_cb_ternary_kept "$work/api_cb_ternary_kept" > "$work/api_cb_ternary_kept.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check test -e "$work/api_cb_ternary_kept/NOT_BUILDABLE"
+check grep -q '^api_cb_ternary_kept.c:21  notify  helper needs the mruby state threaded in, but is used outside a direct call (not supported): the pointer is passed to remember, which may keep it' "$work/api_cb_ternary_kept/REFUSALS.txt"
+
+# 2f. st_foreach calls its callback synchronously, so a helper that needs the mruby state is on the global path even when it is
+# one arm of a conditional (raindrops' st_foreach(t, c ? st_to_hash : st_AND_hash, rv)); the array is a file-scope VALUE here
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_st_foreach tools/cext2mrbgem/fixtures/api_cb_st_foreach/ext/api_cb_st_foreach "$work/api_cb_st_foreach" > "$work/api_cb_st_foreach.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_cb_st_foreach/NOT_BUILDABLE"
+check grep -qF 'mrb_funcall_argv(api_cb_st_foreach_bc2_mrb, sink, mrb_intern_cstr(api_cb_st_foreach_bc2_mrb, "push"), 1, (mrb_value[]){mrb_str_new_cstr(api_cb_st_foreach_bc2_mrb, "x")});' "$work/api_cb_st_foreach/src/api_cb_st_foreach.c"
+check grep -qF 'st_foreach(t, mrb_test(sel) ? collect : collect_all, 0);' "$work/api_cb_st_foreach/src/api_cb_st_foreach.c"
+# a VALUE passed through st_data_t and cast back is refused (the control fixture below)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_st_foreach_mrb tools/cext2mrbgem/fixtures/api_st_foreach_mrb/ext/api_st_foreach_mrb "$work/api_st_foreach_mrb" > "$work/api_st_foreach_mrb.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'arg  stuck point (integer as VALUE): arg is an integer parameter' "$work/api_st_foreach_mrb/REFUSALS.txt"
+# 2g. rb_enc_str_coderange and rb_enc_name (rinku's encoding calls): the converted gem's coderange agrees with the UTF-8,
+# ASCII-8BIT and US-ASCII rules, checked by running the converted code against the fork's libmruby (nfcx_enc_test.c). The
+# run is SKIPped when the fork is not built (3rd/mruby/build/host/lib/libmruby.a).
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_enc_coderange tools/cext2mrbgem/fixtures/api_enc_coderange/ext/api_enc_coderange "$work/api_enc_coderange" > "$work/api_enc_coderange.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_enc_coderange/include/nfcx_enc.h"
+check grep -qF 'return nfcx_enc_coderange(str) == (3 << 20)' "$work/api_enc_coderange/src/api_enc_coderange.c"
+enc_mr=${MRUBY_BUILD:-$root/3rd/mruby}
+if [ -f "$enc_mr/build/host/lib/libmruby.a" ]; then
+  eb=$work/enc_harness; rm -rf "$eb"; mkdir -p "$eb"
+  einc="-I $work/api_enc_coderange/include -I $enc_mr/include -I $enc_mr/mrbgems/mruby-encoding/include -I $enc_mr/mrbgems/mruby-bigint/include"
+  eok=1
+  for c in "$work"/api_enc_coderange/src/*.c; do
+    gcc -std=gnu99 -c -w -DMRB_USE_BIGINT -DGEM_INIT=mrb_api_enc_coderange_gem_init $einc "$c" -o "$eb/$(basename "$c" .c).o" || eok=0
+  done
+  gcc -std=gnu99 -c -w -DMRB_USE_BIGINT -DGEM_INIT=mrb_api_enc_coderange_gem_init $einc tests/cext2mrbgem/nfcx_enc_test.c -o "$eb/harness.o" || eok=0
+  if [ "$eok" -eq 1 ] && gcc -o "$eb/harness" "$eb"/*.o "$enc_mr/build/host/lib/libmruby.a" -lm 2> "$eb/link.err"; then
+    check "$eb/harness"
+  else
+    check sh -c "echo 'enc harness did not build' >&2; cat $eb/link.err >&2 2>/dev/null; false"
+  fi
+else
+  echo "SKIP [$leg] enc coderange harness: no built fork at $enc_mr"
+fi
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -1341,6 +1389,21 @@ check grep -q 'nfcx_thread_call_without_gvl' "$work/bcrypt/src/bcrypt_ext.c"
 check grep -q "spec.add_dependency 'mruby-uv'" "$work/bcrypt/mrbgem.rake"
 check grep -q '#if 0' "$work/bcrypt/src/crypt.c"
 check test "$(grep -c '^warning' "$work/bcrypt.log")" -eq 2
+
+# 3b. ed25519 (a production gem of Discourse, through the ed25519 dependency), the gem as published (a pinned .gem, checked by SHA-256):
+# its reference-10 C sources convert with no refusals
+ed_sha=16e97f5198689a154247169f3453ef4cfd3f7a47481fde0ae33206cdfdcac506
+ed_gem=$root_work/ed25519-1.4.0.gem
+if [ ! -f "$ed_gem" ]; then
+  curl -sSfL -o "$ed_gem" https://rubygems.org/downloads/ed25519-1.4.0.gem
+fi
+echo "$ed_sha  $ed_gem" | sha256sum -c --quiet
+ed_src=$root_work/ed25519-1.4.0
+rm -rf "$ed_src"; mkdir -p "$ed_src"; tar -xf "$ed_gem" -C "$ed_src"; tar -xzf "$ed_src/data.tar.gz" -C "$ed_src"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name ed25519 "$ed_src/ext/ed25519_ref10" "$work/ed25519" > "$work/ed25519.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/ed25519/NOT_BUILDABLE"
+check test ! -s "$work/ed25519/REFUSALS.txt" -o "$(grep -c '^[^ ]*:[0-9]' "$work/ed25519/REFUSALS.txt")" -eq 0
 
 # 4. api_map.json batch A1 (rb_hash_lookup2, rb_str_buf_cat, rb_usascii_str_new*, rb_ll2inum, NUM2UINT, NUM2SIZET,
 # FIX2ULONG, OBJ_FREEZE): each name maps with no refusal, the hash mapping adds mruby/hash.h, and caveats are logged
@@ -1827,9 +1890,6 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name api_hash_foreach_st_delete tools
 check test "$rc" -eq 2
 check grep -qF 'returns ST_DELETE or ST_CHECK: mrb_hash_foreach stops' "$work/api_hash_foreach_st_delete/REFUSALS.txt"
 # the control: an st_foreach callback that needs the mruby state is still refused (state threading is not part of the st table)
-rc=0; "$rb" "$conv" --scanner "$scanner" --name api_st_foreach_mrb tools/cext2mrbgem/fixtures/api_st_foreach_mrb/ext/api_st_foreach_mrb "$work/api_st_foreach_mrb" > "$work/api_st_foreach_mrb.log" 2>&1 || rc=$?
-check test "$rc" -eq 2
-check grep -qF 'helper needs mruby state; threading refused' "$work/api_st_foreach_mrb/REFUSALS.txt"
 # a gem that does not use st_* gets no support files (the tiny fixture)
 check test ! -e "$work/tiny/src/nfcx_st.c"
 check test ! -e "$work/tiny/include/nfcx_st.h"
@@ -2300,7 +2360,7 @@ check test "$rc" -ne 0
 check grep -qF 'no such file beside the extension directory' "$work/include_flag_missing.log"
 rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag --header ../../hdr_flag.h tools/cext2mrbgem/fixtures/include_flag/ext/include_flag "$work/include_flag_deep" > "$work/include_flag_deep.log" 2>&1 || rc=$?
 check test "$rc" -ne 0
-check grep -qF 'only a header directly one level up' "$work/include_flag_deep.log"
+check grep -qF 'only a header one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
 
 # 2c-overlap. a helper whose name is a CRuby API (rb_hash_bulk_insert: json's TruffleRuby fallback under #ifndef) needs the mruby state,
 # and the API mapping rewrites the whole call: the two edits overlap, so the call is refused with a reason (no crash, REFUSALS.txt). With
