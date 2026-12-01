@@ -28,7 +28,7 @@ int main(void){return 0;}' | cc -E - -o /dev/null 2>/dev/null; then
   gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"
 fi
 cc -std=c99 -Wall -Wextra $gmp_cflags -c -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c" || exit 1
-cc -std=c99 -Wall -Wextra $gmp_cflags -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" || exit 1
+cc -std=c99 -Wall -Wextra -pthread $gmp_cflags -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" || exit 1
 
 # build LCNF NAME: the program's binary in $work/NAME, or a failure message on stdout (status 1).
 build() {
@@ -38,7 +38,7 @@ build() {
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$root/3rd/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # -rdynamic: the tier .so (dlopen RTLD_LOCAL) resolves leanrt_nat_*/leanrt_panic against the main binary.
-  cc -rdynamic -o "$work/$base.bin" "$work/$base.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl || { echo "link"; return 1; }
+  cc -rdynamic -o "$work/$base.bin" "$work/$base.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread || { echo "link"; return 1; }
 }
 
 fail=0
