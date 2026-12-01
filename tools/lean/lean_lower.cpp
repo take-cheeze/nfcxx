@@ -1763,18 +1763,49 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (o.args.size() >= 1 && o.args.size() <= 4) {
         // One by-value call for the whole constructor (leanrt_ctorN_v): the field words are loaded from their
         // slots, the new object's word is stored back to dst. The slots are never passed by address.
-        std::ostringstream call;
-        const std::string rr = reg();
-        call << "  (let " << rr << " long (call long &\"leanrt_ctor" << o.args.size() << "_v\" (const long " << o.a << ")";
-        for (std::size_t i = 0; i < o.args.size(); ++i) {
+        // Inline allocation: pop a cell from the constructor's free list (leanrt_pool_ctor[n]); the cell's first
+        // word is the next link. A popped cell gets the header (rc 1, kind CTOR), tag, field count and fields, and
+        // each field's count is raised (fresh_set in leanrt.c). An empty list takes the runtime helper.
+        const std::size_t n = o.args.size();
+        std::vector<std::string> fws;
+        for (std::size_t i = 0; i < n; ++i) {
           std::string si = reg(), fw = reg();
           locp(o.args[i], si);
           out << "  (let " << fw << " long (load long " << si << "))\n";
-          call << " " << fw;
+          fws.push_back(fw);
         }
-        call << "))\n";
-        out << call.str();
-        out << "  (store long " << dst << " " << rr << ")\n";
+        const std::string hp = reg(), head = reg(), has = reg(), hn = reg();
+        out << "  (let " << hp << " (ptr long) (offset @\"leanrt_pool_ctor\" " << n * 8 << "))\n";
+        out << "  (let " << head << " long (load long " << hp << "))\n";
+        out << "  (let " << has << " bool (ne long " << head << " (const long 0)))\n";
+        std::ostringstream pop, miss;
+        const std::string np = reg(), next = reg(), cell = reg();
+        pop << "  (let " << np << " (ptr long) (i2p (ptr long) " << head << "))\n";
+        pop << "  (let " << next << " long (load long " << np << "))\n";
+        pop << "  (store long " << hp << " " << next << ")\n";
+        pop << "  (let " << cell << " (ptr long) (i2p (ptr long) " << head << "))\n";
+        pop << "  (store long " << cell << " (const long 1))\n";  // rc
+        const std::string kp = reg(), tp = reg(), nfp = reg();
+        pop << "  (let " << kp << " (ptr long) (offset " << cell << " 8))\n";
+        pop << "  (store long " << kp << " (const long " << kLeanrtCtorKind << "))\n";
+        pop << "  (let " << tp << " (ptr long) (offset " << cell << " 16))\n";
+        pop << "  (store long " << tp << " (const long " << o.a << "))\n";
+        pop << "  (let " << nfp << " (ptr long) (offset " << cell << " 24))\n";
+        pop << "  (store long " << nfp << " (const long " << n << "))\n";
+        for (std::size_t i = 0; i < n; ++i) {
+          const std::string fp = reg();
+          pop << "  (let " << fp << " (ptr long) (offset " << cell << " " << 32 + 8 * i << "))\n";
+          pop << "  (store long " << fp << " " << fws[i] << ")\n";
+          std::ostringstream rcs;
+          emit_rc(rcs, fp, true, reg);
+          pop << rcs.str();
+        }
+        pop << "  (store long " << dst << " " << head << ")\n";
+        miss << "  (let " << hn << " long (call long &\"leanrt_ctor" << n << "_v\" (const long " << o.a << ")";
+        for (const std::string &fw : fws) miss << " " << fw;
+        miss << "))\n";
+        miss << "  (store long " << dst << " " << hn << ")\n";
+        out << "  (if " << has << " (then\n" << pop.str() << "  ) (else\n" << miss.str() << "  ))\n";
       } else {
         out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
             << o.args.size() << ")))\n";
@@ -2055,6 +2086,7 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
   // lowered call sites read and update them inline (dispatch below).
   out << "(global \"leanrt_tier_calls\" long 2048 8 (extern))\n";
   out << "(global \"leanrt_tier_hot_at\" long 2048 8 (extern))\n";
+  out << "(global \"leanrt_pool_ctor\" long 40 8 (extern))\n";  // the constructor free lists (leanrt.c), by field count
   // The tier source: each fun's ops as a string constant, registered by fun 0's
   // prologue so the runtime tier compiler can specialize hot functions.
   std::vector<std::string> ops_text;
