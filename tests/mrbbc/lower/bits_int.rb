@@ -1,0 +1,1 @@
+[6.anybits?(2), 6.allbits?(6), 6.nobits?(1), 0.nobits?(0), -1.allbits?(255), 5.anybits?(0), 6.allbits?(0), 6.anybits?(-2), 6.allbits?(-8), 255.nobits?(256), 0x7fffffffffffffff.allbits?(0x7fff_ffff_ffff_0000)]
