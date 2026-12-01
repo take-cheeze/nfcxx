@@ -80,8 +80,18 @@ What differs from the regex scan, and why:
   `rb_io_flush`, `rb_io_close`, `rb_io_getbyte` (calls of the Ruby methods), `rb_io_get_write_io` (the IO itself, as the fork
   has one object per IO), `rb_syserr_fail` (mrb_sys_fail: the errno argument is not passed), `rb_ary_includes`.
   `rb_io_t` (the CRuby struct, field access through `GetOpenFile`) stays refused: the fork's `struct mrb_io` has no `pathv`.
-- `--header ../DIR/NAME.h` reads a header of a sibling directory of the extension (json's `../fbuffer/fbuffer.h` and
-  `../vendor/jeaiii-ltoa.h`). A `.c` include outside the extension (json's `../vendor/fpconv.c`) is still refused.
+- `--header ../DIR/NAME.h` reads a header of a sibling directory of the extension (json's `../fbuffer/fbuffer.h`,
+  `../vendor/jeaiii-ltoa.h`, `../simd/simd.h`). `--header ../DIR/NAME.c` reads a C file the same way: a file the extension
+  includes by that path (json's `../vendor/fpconv.c`, libev's `../libev/ev.c`). A C file that a read file includes by its bare
+  name (libev's `ev_vars.h` from `ev.c`) is read when it is named by a `--header` flag too. The files are converted as headers
+  (not compiled as sources), so a file the build compiles separately needs its own entry. Test: `include_flag_c`.
+- The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
+  under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
+- `RB_LIKELY(x)` and `RB_UNLIKELY(x)` become `!!(x)` in general; for a VALUE operand (json's `RB_UNLIKELY(state->array_nl)`)
+  that does not compile on the fork (VALUE is a struct). This is a known gap, not refused: the converter does not yet
+  recognise a VALUE operand of the hint macros.
+- Mapped with the fork's API: `RB_ENC_CODERANGE` (nfcx_enc.h), `RUBY_ENC_CODERANGE_*`, `RB_ENCODING_GET_INLINED`
+  (rb_enc_get_index), `RB_SPECIAL_CONST_P` (mrb_immediate_p), `rb_convert_type` (mrb_convert_type).
 - `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.
   `rb_enc_name` and `rb_enc_str_coderange` (the broken-byte check) stay refused: the fork's encoding header is not in this
   tree (`3rd/mruby` is a submodule), so their mappings cannot be checked here.
