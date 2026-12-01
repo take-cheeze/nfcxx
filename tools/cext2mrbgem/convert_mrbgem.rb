@@ -4013,7 +4013,7 @@ use_problem = lambda do |name, use|
   rel, s, direct, fn = use
   # a name that a local shadows in this function, used without a call, is that local (not the helper): no use
   next nil if fn && !direct && shadowed.call(name, fn)
-  next nil if !direct && (@fnptr_assign_pos || Set.new).include?([rel, s])
+  next nil if !direct && (@fnptr_assign_pos || Set.new).include?([rel, s]) && fnptr_assign_applied?(rel, s, cands)
   next nil if !direct && @dtype_cb_pos.include?([rel, s])
   next nil if !direct && (@hash_cb_pos || Set.new).include?([rel, s])
   next nil if !direct && (@onig_cb_pos || Set.new).include?([rel, s])
@@ -4195,7 +4195,12 @@ use_problem = lambda do |name, use|
         # where the global state is set (the same state the method's own helpers use)
         # Init sets the global state too (and every method restores it on return), so once the gem's Init has run the state is
         # valid wherever the table's entries run: a table used from any function is accepted when there is an Init
-        if !direct && (tbl = file_scope_table_at(rel, s)) && (init_first || table_used_in_methods?(tbl, rel, s))
+        if !direct && (tbl = file_scope_table_at(rel, s)) && fnptr_typed_table?(tbl)
+          # a table whose elements have a function-pointer typedef: the typedef is not threaded with mrb (only struct fields
+          # and parameters are), so a threaded helper stored in it would not match its element type (a compile error)
+          'helper needs the mruby state threaded in, but its address is in a file-scope table of a function-pointer typedef, ' \
+          'which is not threaded (not supported)'
+        elsif !direct && (tbl = file_scope_table_at(rel, s)) && (init_first || table_used_in_methods?(tbl, rel, s))
           nil
         elsif direct && macro && (init_first || macro_expansions_ok(macro, with_state | members))
           nil
@@ -7158,6 +7163,34 @@ end
     fn = enclosing_func(rel, s)
     return nil if fn
     hit[0]
+  end
+
+  # true when a function-pointer record with an assignment at [rel, s] is threaded under the candidate set: every assigned
+  # helper and every call of the record is a candidate (or a registered method), the same predicate as fnptr_param_text and
+  # edit_fnptr_fields. A record that is not threaded (a call from a function without the state) leaves its assigned helper
+  # with the plain type, so the use is a value use that cannot take mrb.
+  def fnptr_assign_applied?(rel, s, cands)
+    regs = @valid_reg_names || Set.new
+    (@fnptr_recs || []).any? do |r|
+      r[:ok] && r[:assigns].any? { |_, fr, hp| fr == rel && hp == s } &&
+        r[:assigns].all? { |h, _, _| cands.include?(h) } &&
+        r[:calls].all? { |_, fn, _| fn && (cands.include?(fn) || regs.include?(fn)) }
+    end
+  end
+
+  # The table's declared element type is a function-pointer typedef (`typedef void (*T)(...)` in any file of the extension,
+  # as oj's `static DumpFunc custom_funcs[] = {...}`): true when the table is declared with such a type.
+  def fnptr_typed_table?(tbl)
+    @fnptr_typedef_names ||= begin
+      names = Set.new
+      @files.each_value { |f| f['masked'].scan(/typedef\b[^;{}]*\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(/) { names << Regexp.last_match(1) } }
+      names
+    end
+    @fnptr_table_cache ||= {}
+    @fnptr_table_cache[tbl] ||= begin
+      decl = /\b([A-Za-z_]\w*)[ \t\n]+\*?[ \t\n]*#{Regexp.escape(tbl)}[ \t\n]*(?:\[[^\]\n]*\])?[ \t\n]*=[ \t\n]*\{/
+      @files.values.any? { |f| f['masked'].scan(decl).any? { |(t)| @fnptr_typedef_names.include?(t) } }
+    end
   end
 
   # every use of the table is inside its own initializer or in a registered method or Init function
