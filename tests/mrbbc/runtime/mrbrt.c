@@ -96,6 +96,29 @@ typedef struct RuntimeGuard {
 } RuntimeGuard;
 static RuntimeGuard *runtime_guard;
 
+/* Exception handlers of the rescue regions (the lowering's catch tables). A region's record lives in an alloca of its
+ * function, and the function calls _setjmp on it when the region is entered (mrbbc_handler_enter links it as the innermost
+ * handler). A raise to a handler restores what the record saved (the collector's frame, protections, inspection depth and
+ * alias owner, as mrbbc_protect does) and jumps to it; mrbbc_handler_leave unlinks it at the region's exits. The record of
+ * a function's entry is restored when the function leaves (mrbbc_gc_leave), so a return needs no unlink. */
+typedef struct MrbbcHandler {
+  jmp_buf jump;               /* the first field: the lowered code's _setjmp target */
+  struct MrbbcHandler *prev;
+  MrbbcGCFrame *gc;
+  int protect_n, inspect_depth;
+  struct MClass *alias_owner;
+  void *guard;                /* runtime_guard when the region was entered */
+} MrbbcHandler;
+static MrbbcHandler *handler_top = NULL;
+/* The exception raised to a handler: a root while pending_live is set (EXCEPT moves it into the rescuing register). */
+static MV pending_exc;
+static int pending_live = 0;
+static struct MClass *builtin_exc(const char *name);
+void mrbbc_setiv(const MV *self, const char *name, const MV *val);
+static int handler_active(void) { return handler_top != NULL && handler_top->guard == (void *)runtime_guard; }
+static int inspect_depth;   /* the nesting of inspect calls in progress (the inspection stack, below) */
+static void raise_new(struct MClass *c, const char *cname, const char *message, const MV *message_mv);
+
 static void buf_release(Buf *b) {
   if (b->guard) {
     Buf **at = &b->guard->buffers;
@@ -169,6 +192,10 @@ typedef struct MClass {
   struct MClass *next;
   int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  int anon;             /* a Struct class not yet named by a constant */
+  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
+  long nsmembers;
 } MClass;
 
 typedef struct MObj {
@@ -180,7 +207,7 @@ typedef struct MObj {
 static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_COUNT };
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_STRUCT, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -219,6 +246,7 @@ static void set_owner(int id, MClass *c, int kind) {
 }
 
 void mrbbc_raise(const char *cls, const char *message) {
+  if (handler_active()) raise_new(NULL, cls, message, NULL);
   if (runtime_guard) {
     snprintf(runtime_guard->error->kind, sizeof runtime_guard->error->kind, "%s", cls);
     snprintf(runtime_guard->error->message, sizeof runtime_guard->error->message, "%s", message);
@@ -852,6 +880,18 @@ void mrbbc_super_nil(MV *dst) {
   *dst = nil_value();
 }
 
+/* new of a Struct class with no initialize of its own: the arguments are the members, in order (missing ones are nil) */
+static void struct_init(const MV *obj, long argc, long kw) {
+  MClass *c = obj_of(obj)->cls;
+  long i;
+  if (kw == 1) mrbbc_raise("NotImplementedError", "keyword arguments to a Struct are not lowered yet");
+  if (argc > c->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
+  for (i = 0; i < c->nsmembers; i++) {
+    MV v = i < argc ? obj[1 + i] : nil_value();
+    mrbbc_setiv(obj, c->smembers[i], &v);
+  }
+}
+
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
   if (tag_of(obj) == MRBBC_REGEXP) {
@@ -861,6 +901,10 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
   }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL) return check_arity(d, argc, kw);
+  if (obj_of(obj)->cls->is_struct) {
+    struct_init(obj, argc, kw);
+    return -1;
+  }
   if (argc + (kw == 1) != 0) {
     char msg[128];
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc + (kw == 1));
@@ -985,6 +1029,9 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
+  MClass *e;
+  if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
+  if ((e = builtin_exc(name)) != NULL) return e;
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
@@ -1029,6 +1076,10 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     c->consts = e;
   }
   e->val = *val;
+  if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
+    cls_of(val)->name = name;
+    cls_of(val)->anon = 0;
+  }
 }
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
@@ -1086,6 +1137,8 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_MATCH)) mrbbc_raise("NoMethodError", "undefined method 'new' for class MatchData");
+  if (cls_of(cls) == builtin_cls(BC_STRUCT))
+    mrbbc_raise("NotImplementedError", "Struct.new with member names the program computes is not lowered yet");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -1454,8 +1507,174 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
 
 /* Uncaught class raises support the default exception protocol only. Custom construction and
  * formatting hooks must not be silently skipped; exception objects and rescue remain unsupported. */
+/* ---- exceptions: rescue regions and exception objects ----
+ * An exception object is an instance of its class with the message in the hidden ivar "mesg": a String, or nil when there is
+ * none (Exception#message is then the class name). With a handler active a raise makes one and jumps to the innermost
+ * handler; without one the uncaught protocol prints it and exits, as before. The core classes below are made on first use
+ * and kept in exc_cls (they are not in the class registry, so a program's `class X` still refuses to reopen one). */
+static const struct { const char *name, *super; } exc_table[] = {
+  {"NoMemoryError", "Exception"}, {"ScriptError", "Exception"}, {"NotImplementedError", "ScriptError"},
+  {"ArgumentError", "StandardError"}, {"IOError", "StandardError"}, {"EOFError", "IOError"},
+  {"IndexError", "StandardError"}, {"KeyError", "IndexError"}, {"LocalJumpError", "StandardError"},
+  {"NameError", "StandardError"}, {"NoMethodError", "NameError"}, {"RangeError", "StandardError"},
+  {"FloatDomainError", "RangeError"}, {"RegexpError", "StandardError"}, {"FrozenError", "RuntimeError"},
+  {"TypeError", "StandardError"}, {"ZeroDivisionError", "StandardError"}, {"SystemCallError", "StandardError"},
+};
+#define EXC_TABLE_N (sizeof exc_table / sizeof exc_table[0])
+static MClass *exc_cls[EXC_TABLE_N];
+
+/* The class of a core exception name (Exception, StandardError, RuntimeError and the table), or NULL for another name. */
+static MClass *builtin_exc(const char *name) {
+  size_t i;
+  MClass *c, *sup;
+  if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
+  if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
+  if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
+  for (i = 0; i < EXC_TABLE_N && strcmp(exc_table[i].name, name) != 0; i++) {
+  }
+  if (i == EXC_TABLE_N) return NULL;
+  if (exc_cls[i] != NULL) return exc_cls[i];
+  sup = builtin_exc(exc_table[i].super);
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = exc_table[i].name;
+  c->super = sup;
+  exc_cls[i] = c;
+  return c;
+}
+
+/* An Errno class (Errno::ENOENT, ...): a SystemCallError with its name, made for the raise (not cached: a program names them
+ * only through a constant the lowering refuses). */
+static MClass *errno_class(const char *name) {
+  size_t n = strlen(name) + 1;
+  MClass *c = gc_alloc(GC_CLS, sizeof *c);
+  char *full = alloc(n);
+  memcpy(full, name, n);
+  c->key = c->name = full;
+  c->owned_name = full;
+  gc_grow(c, n);
+  c->super = builtin_exc("SystemCallError");
+  return c;
+}
+
+/* The exception class a runtime error names: a core one, an Errno one, or a program's exception class by its full name. */
+static MClass *raise_class(const char *name) {
+  MClass *c = builtin_exc(name);
+  if (c != NULL) return c;
+  if (strncmp(name, "Errno::", 7) == 0) return errno_class(name);
+  c = find_full(name);
+  if (c != NULL && exception_class(c)) return c;
+  return builtin_cls(BC_RUNTIME_ERROR);
+}
+
+static int is_exc_object(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && exception_class(obj_of(v)->cls);
+}
+
+/* Jumps to the innermost handler, which unlinks itself and restores the state it saved. Never returns. */
+static void raise_to_handler(void) {
+  MrbbcHandler *h = handler_top;
+  handler_top = h->prev;
+  gc_top = h->gc;
+  protect_n = h->protect_n;
+  inspect_depth = h->inspect_depth;
+  pending_alias_owner = h->alias_owner;
+  longjmp(h->jump, 1);
+}
+
+/* Makes an exception of class c (or of the class named cname when c is NULL) and raises it to the innermost handler. Its
+ * message is the C string message, else the value message_mv, else nil. The class, the message and the object are rooted
+ * while they are made. */
+static void raise_new(MClass *c, const char *cname, const char *message, const MV *message_mv) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, roots, 3);
+  if (message != NULL) roots[1] = new_str_value(message, (long)strlen(message));
+  else if (message_mv != NULL) roots[1] = *message_mv;
+  if (c == NULL) c = raise_class(cname);
+  set_obj(&roots[0], MRBBC_CLS, c);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = c;
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[2], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[2], "mesg", &roots[1]);
+  pending_exc = roots[2];
+  pending_live = 1;
+  mrbbc_gc_leave(&frame);
+  raise_to_handler();
+}
+
+/* raise of an exception object: to the handler, or the uncaught protocol with the message it carries */
+static void raise_exception_value(const MV *exc) {
+  MIvar *v;
+  MClass *c = obj_of(exc)->cls;
+  if (handler_active()) {
+    pending_exc = *exc;
+    pending_live = 1;
+    raise_to_handler();
+  }
+  for (v = obj_of(exc)->ivars; v != NULL && strcmp(v->name, "mesg") != 0; v = v->next) {
+  }
+  if (v != NULL && tag_of(&v->val) == MRBBC_STR) mrbbc_raise(c->name, str_of(&v->val)->p);
+  mrbbc_raise(c->name, "");
+}
+
+/* Exception#message: the message, or the class name when there is none */
+static MV exception_message(const MV *exc) {
+  MIvar *v;
+  for (v = obj_of(exc)->ivars; v != NULL && strcmp(v->name, "mesg") != 0; v = v->next) {
+  }
+  if (v != NULL && tag_of(&v->val) == MRBBC_STR) return v->val;
+  return new_str_value(obj_of(exc)->cls->name, (long)strlen(obj_of(exc)->cls->name));
+}
+
+/* The lowering's region entry (_setjmp is called on h right after it): links h as the innermost handler unless it is one
+ * already (a jump inside the region), and records what a raise restores. */
+void mrbbc_handler_enter(MrbbcHandler *h) {
+  if (handler_top == h) return;
+  h->prev = handler_top;
+  h->gc = gc_top;
+  h->protect_n = protect_n;
+  h->inspect_depth = inspect_depth;
+  h->alias_owner = pending_alias_owner;
+  h->guard = runtime_guard;
+  handler_top = h;
+}
+
+/* The region's exits (fallthrough, jumps out): unlinks h when it is the innermost handler */
+void mrbbc_handler_leave(MrbbcHandler *h) {
+  if (handler_top == h) handler_top = h->prev;
+}
+
+/* EXCEPT: the pending exception goes to the rescuing register (nil when none is pending) */
+void mrbbc_except(MV *dst) {
+  if (pending_live) *dst = pending_exc;
+  else *dst = nil_value();
+  pending_live = 0;
+}
+
+/* RESCUE: dst = exc is_a cls, for the class the clause names; dst may be the clause's class register */
+void mrbbc_rescue(MV *dst, const MV *exc, const MV *cls) {
+  MClass *want, *c;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_raise("TypeError", "class or module required for rescue clause");
+  want = cls_of(cls);
+  if (want->is_module) mrbbc_raise("NotImplementedError", "rescue of a module is not lowered yet");
+  c = is_exc_object(exc) ? obj_of(exc)->cls : NULL;
+  for (; c != NULL && c != want; c = c->super) {
+  }
+  *dst = bool_value(c != NULL);
+}
+
+/* RAISEIF: the exception a rescue clause did not take is raised again */
+void mrbbc_raise_exc(const MV *exc) {
+  if (!is_exc_object(exc)) mrbbc_raise("TypeError", "exception class/object expected");
+  raise_exception_value(exc);
+}
+
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) mrbbc_raise("RuntimeError", "");
+  if (n == 1 && is_exc_object(first)) raise_exception_value(first);
   if (tag_of(first) == MRBBC_STR) {
     if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
     mrbbc_raise("RuntimeError", str_of(first)->p);
@@ -1470,6 +1689,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    if (handler_active()) raise_new(c, NULL, NULL, n == 2 ? second : NULL);
     mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : "");
   }
   MV tmp;
@@ -3435,7 +3655,8 @@ static MClass *basic_object_cls(void) {
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
-                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError"};
+                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError",
+                                               "Struct"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3488,6 +3709,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = m == MRBBC_M_RANGE_BEGIN ? range->first : m == MRBBC_M_RANGE_END ? range->last : bool_value(range->exclude);
       break;
     }
+    case MRBBC_M_MESSAGE:
+      if (!is_exc_object(recv)) no_method("message", recv);
+      r = exception_message(recv);
+      break;
     case MRBBC_M_NAME:
       /* this mruby (4.0) defines no Module#name, so every receiver raises NoMethodError, as it does */
       no_method("name", recv);
@@ -5309,6 +5534,87 @@ static void host_write(MV *dst, int fd, const MV *data, int owned) {
 }
 #endif
 
+/* ---- Struct: the classes of Struct.new with literal member names (the lowering gives each accessor its method number) ---- */
+void mrbbc_struct_new(MV *dst) {
+  MClass *c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = "Struct";
+  c->super = builtin_cls(BC_STRUCT);
+  c->is_struct = 1;
+  c->anon = 1;
+  set_obj(dst, MRBBC_CLS, c);
+}
+
+/* One member: its reader and writer (defined as the lowered accessors of their ids), and its ivar key, which is the order
+ * of the positional arguments of new */
+void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id) {
+  MClass *c = cls_of(cls);
+  const char **m;
+  mrbbc_def_in(cls, name, (int)get_id, 0, 0, 2);
+  mrbbc_def_in(cls, setter, (int)set_id, 1, 1, 2);
+  m = realloc(c->smembers, (size_t)(c->nsmembers + 1) * sizeof *m);
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  c->smembers = m;
+  c->smembers[c->nsmembers++] = ivar;
+}
+
+#if MRBBC_LIBUV
+/* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
+ * content (io.read, once: a second read is ""). The block's value is the result. The IO is closed when the block returns, so a
+ * read after it raises IOError, as CRuby does. */
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  const char *path;
+  MObj *o;
+  MV closed;
+  int fd;
+  if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method("open", recv);
+  if (n < 1 || n > 2) mrbbc_raise("NotImplementedError", "this File.open form is not lowered yet");
+  if (n == 2) {
+    const MStr *m = tag_of(&args[1]) == MRBBC_STR ? str_of(&args[1]) : NULL;
+    if (m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b')))
+      mrbbc_raise("NotImplementedError", "File.open with this mode is not lowered yet");
+  }
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
+  path = host_string(&args[0], 1);
+  fd = mrbbc_uv_open(path, 0);
+  if (fd < 0) host_error(fd);
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[1] = *blk;
+  host_read(&roots[2], fd, 1);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = host_class("File");   /* the block's File: its class is File (its reads are the ivar file_data's, see host_file_read) */
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[3], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  /* the yield's argument vector: argv[0] is the block's self (mrbbc_blk_args), the argument is argv[1] */
+  roots[4] = nil_value();
+  roots[5] = roots[3];
+  mrbbc_yield(dst, &roots[1], &roots[4], 1);
+  closed = bool_value(1);
+  mrbbc_setiv(&roots[3], "file_closed", &closed);
+  mrbbc_gc_leave(&frame);
+}
+
+/* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
+static void host_file_read(MV *dst, const MV *io, const char *name, long argc) {
+  MV data, empty, closed;
+  if (strcmp(name, "read") != 0 || argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
+  mrbbc_getiv(&closed, io, "file_closed");
+  if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+  mrbbc_getiv(&data, io, "file_data");
+  *dst = new_str_value(str_of(&data)->p, str_of(&data)->len);
+  empty = new_str_value("", 0);
+  mrbbc_setiv(io, "file_data", &empty);
+}
+#else
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk) {
+  (void)dst; (void)recv; (void)args; (void)n; (void)blk;
+  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+}
+#endif
+
 void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const char *name) {
 #if MRBBC_LIBUV
   MV roots[3];
@@ -5336,6 +5642,8 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
                (is_file && (strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 || strcmp(name, "executable?") == 0)))) {
       *dst = bool_value(mrbbc_uv_test(path, is_file ? name : "directory?"));
     } else no_method(name, &roots[0]);
+  } else if (tag_of(&roots[0]) == MRBBC_OBJ && ivar_defined(&roots[0], "file_data")) {
+    host_file_read(dst, &roots[0], name, argc);
   } else {
     for (i = 0; i < 3; i++) {
       if (tag_of(&host_streams[i]) != MRBBC_NIL && same_value(&roots[0], &host_streams[i])) fd = i;
@@ -5407,10 +5715,14 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->n = n;
   f->pin = NULL;
   f->alias_owner = NULL;
+  f->handler = handler_top;
   gc_top = f;
 }
 
-void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
+void mrbbc_gc_leave(MrbbcGCFrame *f) {
+  gc_top = f->prev;
+  handler_top = f->handler;
+}
 void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
@@ -5681,6 +5993,8 @@ static void mark_roots(void) {
   mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
+  if (pending_live) mark_value(&pending_exc);
+  for (i = 0; i < EXC_TABLE_N; i++) mark_obj(exc_cls[i]);
   mark_value(&host_args);
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
@@ -5792,6 +6106,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   MV saved_value;
   MClass *previous_alias_owner = pending_alias_owner;
   int previous_protect = protect_n, previous_inspect = inspect_depth;
+  MrbbcHandler *previous_handler = handler_top;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
   int failed;
@@ -5813,6 +6128,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   pending_alias_owner = previous_alias_owner;
   protect_n = previous_protect;
   inspect_depth = previous_inspect;
+  handler_top = previous_handler;
   unwind_pending = previous_pending;
   unwind_break = previous_break;
   unwind_home = previous_home;

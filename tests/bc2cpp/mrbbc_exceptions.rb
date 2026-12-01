@@ -1,5 +1,6 @@
 #!/usr/bin/env ruby
-# Uncaught native class raises; catch tables and exception objects remain unsupported.
+# Uncaught native class raises, and the exception constructions that stay refused. Rescue and rescued exception objects are in
+# mrbbc_rescue.rb.
 require 'open3'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
