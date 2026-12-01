@@ -222,10 +222,11 @@ the `strdup` when the same string constant re-registers.
 
 ## Not yet
 
-Other IO actions (getStdout/streams/...) beyond bind/println/strings/getEnv/sleep, general
-ctors beyond Nat.zero/succ and Bool.false/true,
-`.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
-fast paths. Exhaustive switches with explicit dead defaults drop the default
+Other IO actions (getStdout/streams/...) beyond bind/println/strings/getEnv/sleep,
+`.fun` leftovers that survive lambda lifting (refused by name). Exhaustive switches with explicit dead defaults drop the default
 (synthesized unreachable when missing); `.fun` cannot occur (the pipeline runs
 lambda lifting before `saveMono`, verified on real output — the refusal is a
-safety net). Recursion depth is limited by the C stack, not by Lean's stack.
+safety net). Recursion depth is limited by the C stack, not by Lean's stack: the driver runs the
+module on a 512 MiB thread stack (lazily committed), giving about 2.8M boxed and 6.7M
+unboxed non-tail frames (was ~43k / ~105k on the 8 MiB main stack). Frame size is the
+remaining lever (boxed frames are ~190 bytes: all slots live on the stack).
