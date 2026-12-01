@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Native mrbgem methods on the mrbbc runtime: builds mrbrt.c and native_gem_test.cpp (C++ written against the compatibility
+# layer), runs it, and expects every check to pass. The test drives native methods through the runtime's dispatch with the
+# lowered dispatcher's stub, so it needs no QBE and no program build. Needs the Onigmo library (tests/mrbbc/runtime/onigmo.sh).
+# MRBBC_VALUE=8|4|16 picks the value layout; NATIVE_GC_STRESS=1 collects at every allocation (see the test).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../../.." && pwd)
+rt=$root/tests/mrbbc/runtime
+onig_out=$("$rt/onigmo.sh") || exit 1
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+work=${TMPDIR:-/tmp}/native-gem.$$
+mkdir -p "$work"
+trap 'rm -rf "$work"' EXIT
+cc=${CC:-gcc}
+cxx=${CXX:-g++}
+v=${MRBBC_VALUE:-8}
+"$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
+  -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+  -I"$rt/mruby_compat" -I"$onig_inc" -o "$work/native_gem_test" "$here/native_gem_test.cpp" "$work/mrbrt.o" "$onig_lib" -lm
+"$work/native_gem_test" > "$work/out.txt"  # NATIVE_GC_STRESS is read by the test itself
+cat "$work/out.txt"
+grep -q "native gem milestone OK" "$work/out.txt"

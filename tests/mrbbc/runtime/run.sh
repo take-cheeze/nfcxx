@@ -29,6 +29,17 @@ for th in "" 1; do
   echo "gc_test (threshold $label): $got"
 done
 
+# The native mrbgem methods (mruby_compat): the C++ test in this value layout, and under forced collection
+for stress in "" 1; do
+  if ! MRBBC_VALUE="${MRBBC_VALUE:-8}" NATIVE_GC_STRESS=$stress "$rt/mruby_compat/test/run_native_gem.sh" > "$work/native.txt" 2>&1; then
+    echo "FAIL native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}):"
+    cat "$work/native.txt"
+    fail=1
+  else
+    echo "native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}): $(tail -1 "$work/native.txt")"
+  fi
+done
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-runtime: FAILED"
   exit 1

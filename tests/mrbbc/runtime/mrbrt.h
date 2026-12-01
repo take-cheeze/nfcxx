@@ -137,6 +137,14 @@ void mrbbc_no_super(void) __attribute__((noreturn));
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
  * class), with argc arguments in argv[1..argc]. The lowered module defines it: one branch per method, as a self call has. */
 void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
+ * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
+ * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
+ * lowerer refuses one that does not). */
+#define MRBBC_NATIVE_ID_BASE 16384
+typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
+void mrbbc_set_native_hook(MrbbcNativeHook hook);
+void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
