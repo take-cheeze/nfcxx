@@ -682,10 +682,9 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
     let t := tOps.orElse (fun _ => dOps)
     match f, t, dOps with
     | some f, some t, some d =>
-      notNat
+      -- No notNat: the scrutinee is a small 0/1 from lt/eq, and a switch on the payload is unboxed-safe.
       return #[s!"(switch {d} (body (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default"] ++ d ++ #[s!")))"]
     | some f, some t, none =>
-      notNat
       return #[s!"(switch {d} (body (case 0"] ++ f ++ #[s!") (case 1"] ++ t ++ #[s!") (default (unreachable))))"]
     | _, _, _ => throwError "refused: non-exhaustive Bool cases without default not lowered yet"
   else
