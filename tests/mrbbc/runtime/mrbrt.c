@@ -5156,6 +5156,25 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     hash_iter(dst, recv, blk, NULL);
     return;
   }
+  if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_MAP) {
+    /* Hash#map: the block gets each [key, value] pair, as Hash#each gives them, and the value is an Array of the block's
+     * results. The pairs are made first (rooted here), then mapped as an Array. */
+    MV pairs[3];
+    MrbbcGCFrame pframe;
+    long i;
+    mrbbc_gc_enter(&pframe, pairs, 3);
+    pairs[0] = *recv;
+    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    for (i = 0; i < hash_of(&pairs[0])->len; i++) {
+      pairs[2] = new_ary_value(2);
+      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
+      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
+      mrbbc_ary_push(&pairs[1], &pairs[2]);
+    }
+    mrbbc_iter(dst, &pairs[1], blk, MRBBC_I_MAP);
+    mrbbc_gc_leave(&pframe);
+    return;
+  }
   if (bytes ? tag_of(recv) != MRBBC_STR : tag_of(recv) != MRBBC_ARY) {
     if (!bytes && tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
     no_method(name, recv);
