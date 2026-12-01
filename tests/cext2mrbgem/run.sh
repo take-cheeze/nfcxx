@@ -1313,6 +1313,18 @@ check test "$rc" -eq 2
 check grep -q "st_init_numhashtab  no entry in api_map.json" "$work/lowercase_api_refused/REFUSALS.txt"
 check grep -q "ruby_xmalloc2_unmapped  no entry in api_map.json" "$work/lowercase_api_refused/REFUSALS.txt"
 
+# 2e. a callback passed as `c ? f : NULL` to a callee that only calls or tests it is converted (rinku's autolink shape);
+# the same argument kept by the callee is refused
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_ternary tools/cext2mrbgem/fixtures/api_cb_ternary/ext/api_cb_ternary "$work/api_cb_ternary" > "$work/api_cb_ternary.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_cb_ternary/NOT_BUILDABLE"
+check grep -qF 'static void run_each(const char *text, cb_fn_t cb, void *payload)' "$work/api_cb_ternary/src/api_cb_ternary.c"
+check grep -qF 'run_each(mrb_string_value_cstr(mrb, &text), mrb_test(blk) ? notify : NULL, &data);' "$work/api_cb_ternary/src/api_cb_ternary.c"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_ternary_kept tools/cext2mrbgem/fixtures/api_cb_ternary_kept/ext/api_cb_ternary_kept "$work/api_cb_ternary_kept" > "$work/api_cb_ternary_kept.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check test -e "$work/api_cb_ternary_kept/NOT_BUILDABLE"
+check grep -q '^api_cb_ternary_kept.c:21  notify  helper needs the mruby state threaded in, but is used outside a direct call (not supported): the pointer is passed to remember, which may keep it' "$work/api_cb_ternary_kept/REFUSALS.txt"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -1341,6 +1353,21 @@ check grep -q 'nfcx_thread_call_without_gvl' "$work/bcrypt/src/bcrypt_ext.c"
 check grep -q "spec.add_dependency 'mruby-uv'" "$work/bcrypt/mrbgem.rake"
 check grep -q '#if 0' "$work/bcrypt/src/crypt.c"
 check test "$(grep -c '^warning' "$work/bcrypt.log")" -eq 2
+
+# 3b. ed25519 (a production gem of Discourse, through the ed25519 dependency), the gem as published (a pinned .gem, checked by SHA-256):
+# its reference-10 C sources convert with no refusals
+ed_sha=16e97f5198689a154247169f3453ef4cfd3f7a47481fde0ae33206cdfdcac506
+ed_gem=$root_work/ed25519-1.4.0.gem
+if [ ! -f "$ed_gem" ]; then
+  curl -sSfL -o "$ed_gem" https://rubygems.org/downloads/ed25519-1.4.0.gem
+fi
+echo "$ed_sha  $ed_gem" | sha256sum -c --quiet
+ed_src=$root_work/ed25519-1.4.0
+rm -rf "$ed_src"; mkdir -p "$ed_src"; tar -xf "$ed_gem" -C "$ed_src"; tar -xzf "$ed_src/data.tar.gz" -C "$ed_src"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name ed25519 "$ed_src/ext/ed25519_ref10" "$work/ed25519" > "$work/ed25519.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/ed25519/NOT_BUILDABLE"
+check test ! -s "$work/ed25519/REFUSALS.txt" -o "$(grep -c '^[^ ]*:[0-9]' "$work/ed25519/REFUSALS.txt")" -eq 0
 
 # 4. api_map.json batch A1 (rb_hash_lookup2, rb_str_buf_cat, rb_usascii_str_new*, rb_ll2inum, NUM2UINT, NUM2SIZET,
 # FIX2ULONG, OBJ_FREEZE): each name maps with no refusal, the hash mapping adds mruby/hash.h, and caveats are logged

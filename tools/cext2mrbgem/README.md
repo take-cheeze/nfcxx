@@ -62,6 +62,14 @@ What differs from the regex scan, and why:
   `REFUSALS.txt`. Exit status 2 means refusals were recorded.
 - Some mappings are lossy. Those carry a `caveat`, logged with each rewrite (for example
   `StringValuePtr` assumes an existing String).
+- A function address passed as `c ? &f : NULL` (rinku's `RTEST(block) ? &autolink_callback : NULL`) is a plain argument
+  of its call, and a pointer tested in a condition (`if (cb)`) is not kept. Either way the callee decides, as for `&f`
+  alone: a callee that only calls or tests the pointer lets a helper that needs the mruby state use the file-scope state
+  (the global path); a callee that keeps it is still refused. Fixtures: `api_cb_ternary` (converted) and
+  `api_cb_ternary_kept` (refused).
+- `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.
+  `rb_enc_name` and `rb_enc_str_coderange` (the broken-byte check) stay refused: the fork's encoding header is not in this
+  tree (`3rd/mruby` is a submodule), so their mappings cannot be checked here.
 - `rb_ext_ractor_safe` and the `ruby/util.h` include are dropped with a warning
   (`WARNINGS.txt`, printed to stderr). Dropped items never make the output buildable by
   themselves.

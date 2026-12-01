@@ -3992,9 +3992,13 @@ end
       open, callee = innermost_open(masked, s)
       before = prev_nonspace(masked, s - 1)
       after = next_nonspace(masked, s + name.length)
+      # `cond ? &f : NULL` as an argument: the pointer is the call's callback or nothing, so the arm is a plain argument
+      # (rinku's `RTEST(block) ? &autolink_callback : NULL`); the callee's parameter is judged as for `&f` alone
+      null_arm = masked[[s - 200, 0].max...s].to_s =~ /\?[ \t\n]*&?[ \t\n]*\z/ &&
+                 masked[(s + name.length)..(s + name.length + 80)].to_s =~ /\A[ \t\n]*:[ \t\n]*(?:NULL|0)[ \t\n]*(?=[,)])/
       if open != '(' || callee.nil?
         'its address is assigned or stored, so the pointer may escape the method context'
-      elsif !(before >= 0 && '(,'.include?(masked[before])) || after < 0 || !')'.include?(masked[after]) && masked[after] != ','
+      elsif !null_arm && (!(before >= 0 && '(,'.include?(masked[before])) || after < 0 || !')'.include?(masked[after]) && masked[after] != ',')
         'the pointer is part of an expression, not a plain argument'
       elsif macro_arg_nonretaining?(rel, s, callee)
         nil
@@ -4219,6 +4223,9 @@ use_problem = lambda do |name, use|
         'helper needs the mruby state threaded in, but its name is shadowed in the calling function (not supported)'
       elsif !(init_first || with_state.include?(fn['name']) || members.include?(fn['name']))
         CTX_REASON
+      elsif !direct && (ec = enclosing_call(@files[rel]['masked'], s)) && @defs.key?(ec[2]) && global_arg_nonretaining?(rel, s, name, ec)
+        nil # the address is passed as a plain argument (or as the non-NULL arm of `c ? &f : NULL`) of a defined function that does
+            # not keep it: the callee's parameter keeps its C type, and the helper reads the global while the call runs
       elsif !direct
         why = value_problem.call(rel, s, name)
         why && "helper needs the mruby state threaded in, but is used outside a direct call (not supported): #{why}"
@@ -4537,6 +4544,8 @@ use_problem = lambda do |name, use|
           next if cl >= 0 && masked[cl] == ')' && (nn = next_nonspace(masked, cl + 1)) >= 0 && masked[nn] == '('
         end
       end
+      # a test of the pointer (if (cb), cb != NULL): the callee does not keep it
+      next if condition_context?(rel, q)
       ec = enclosing_call(masked, q)
       return false if ec.nil?
       open_pos, close_pos, g, idx = ec
@@ -4574,6 +4583,20 @@ use_problem = lambda do |name, use|
         e['mruby'].match?(/\Amrb_exc_get\(mrb, "[^"]+"\)\z/) || e['mruby'].match?(/\Amrb_module_get\(mrb, "[^"]+"\)\z/) ||
         e['mruby'].match?(/\AE_[A-Z][A-Z0-9_]*\z/) # mruby.h's exception-class macros: (mrb_exc_get(mrb, "RuntimeError"))
     end
+  end
+
+  # the global-state path's test for a function address passed to a defined function: the address is a plain argument (or the
+  # non-NULL arm of `c ? &f : NULL`), and the callee's parameter does not keep it (non_retaining?). Unlike non_retaining_use?,
+  # the callee's parameter type is not changed, so no threaded callback record is needed.
+  def global_arg_nonretaining?(rel, s, name, ec)
+    masked = @files[rel]['masked']
+    _o, _c, g, idx = ec
+    before = prev_nonspace(masked, s - 1)
+    after = next_nonspace(masked, s + name.length)
+    plain = before >= 0 && '(,'.include?(masked[before]) && after >= 0 && ',)'.include?(masked[after])
+    null_arm = masked[[s - 200, 0].max...s].to_s =~ /\?[ \t\n]*&?[ \t\n]*\z/ &&
+               masked[(s + name.length)..(s + name.length + 80)].to_s =~ /\A[ \t\n]*:[ \t\n]*(?:NULL|0)[ \t\n]*(?=[,)])/
+    (plain || null_arm) && non_retaining?(g, idx)
   end
 
   # a helper name used as an argument of a defined function whose parameter does not keep it (see non_retaining?)
