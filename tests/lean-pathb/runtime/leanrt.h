@@ -62,6 +62,7 @@ void leanrt_io_monomsnow(LO *dst, LO *world);
  * value); freeing cascades to fields. cfield copies a field and incs it. */
 void leanrt_ctor(LO *dst, long tag, long nfields);
 void leanrt_cstore(LO *dst, long i, LO *v);
+void leanrt_cinit(LO *dst, long i, LO *v); /* fresh field only: right after leanrt_ctor */
 void leanrt_cfield(LO *dst, LO *src, long i);
 void leanrt_ctag(LO *dst, LO *src);
 

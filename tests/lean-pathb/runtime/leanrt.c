@@ -410,6 +410,16 @@ void leanrt_cstore(LO *dst, long i, LO *v) {
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
 
+/* Store into a field that is still UNBOUND: leanrt_ctor leaves every field UNBOUND, so the release of the
+ * previous value that leanrt_cstore does is a no-op here. Only the lowering's constructor emission calls this,
+ * right after leanrt_ctor. */
+void leanrt_cinit(LO *dst, long i, LO *v) {
+  Ctor *c = as_ctor(dst, "store into a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  c->fields[i] = *v;
+  leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
+}
+
 void leanrt_cfield(LO *dst, LO *src, long i) {
   Ctor *c = as_ctor(src, "projection of a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");

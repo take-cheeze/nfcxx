@@ -1546,7 +1546,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         std::string si = reg();
         locp(o.args[i], si);
-        out << "  (eval (call void &\"leanrt_cstore\" " << dst << " (const long " << i << ") " << si << "))\n";
+        out << "  (eval (call void &\"leanrt_cinit\" " << dst << " (const long " << i << ") " << si << "))\n";
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Proj) {
