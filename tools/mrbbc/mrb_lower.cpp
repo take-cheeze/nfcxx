@@ -58,7 +58,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -589,6 +589,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "inspect") code = kMInspect;
   else if (name == "first") code = kMFirst;
   else if (name == "last") code = kMLast;
+  else if (name == "reverse") code = kMReverse;
   else if (name == "join") code = kMJoin;
   else if (name == "name") code = kMName;
   else if (name == "superclass") code = kMSuperclass;
@@ -1375,7 +1376,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
   if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || mod_query_method(name, which) ||
-                 str1_method(name, which) || name == "<<"))
+                 str1_method(name, which) || name == "<<" || name == "key?"))
     return true;
   int acode = 0;
   unsigned alo = 0, ahi = 0;
@@ -1391,12 +1392,35 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   return name == "new" && n < 15;
 }
 
+// A Hash default proc (Hash.new { }) outlives the call that makes it, while its block is a closure of the frame that made it
+// (mrbbc_block). The block is closed when its body needs no such frame: it reads and writes no local of that frame
+// (GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK) and leaves by no RETURN_BLK or BREAK. Its unwind
+// checks compare the frame's address only (mrbbc_unwind_take), so a stale address is never read.
+bool hash_default_closed(const mrb::Irep &body) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR || in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_BLOCK ||
+        in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK)
+      return false;
+  }
+  return true;
+}
+
+// Whether the block of the SENDB at insns[idx] is closed (hash_default_closed): the nearest BLOCK before it that writes R[blk].
+// A block that is not made by a BLOCK before the call (a block passed from a yield) is not closed.
+bool send_block_closed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned blk) {
+  for (std::size_t j = idx; j-- > 0;) {
+    const mrb::Insn &p = insns[j];
+    if (p.op == mrb::OP_BLOCK && !p.args.empty() && p.args[0] == blk) return hash_default_closed(child_at(irep, p.args[1], p.pc));
+  }
+  return false;
+}
+
 // R[a] = R[a].name(R[a+1] .. R[a+n]) with an explicit receiver (SEND0, SEND, and SENDB with the block in R[a+n+1]). The
 // program's methods of the name are looked up on the receiver's class (mrbbc_find_send), one branch per method of the name; when the
 // receiver has none of them, the builtin of the name runs (new, and the SEND0 and binary methods), or else NoMethodError.
 // Lookup enforces visibility for explicit receiver calls, including the program's top-level methods.
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
-                bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "") {
+                bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
@@ -1466,6 +1490,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           name == "flat_map" || name == "filter_map" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
+  // reverse_each and each_with_index of an Array take a block and return the receiver (mrbbc_reverse_each, mrbbc_each_with_index)
+  const bool reverse_each = has_blk && n == 0 && k == 0 && name == "reverse_each";
+  const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index";
+  // key? of a Hash with its key (mrbbc_hash_has_key)
+  const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
+  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
+  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new" && closed_blk;
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1477,7 +1508,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -1615,6 +1646,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
            " (const int " + num(9) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (reverse_each || each_with_index) {
+    c.line("(eval (call void &\"" + std::string(reverse_each ? "mrbbc_reverse_each" : "mrbbc_each_with_index") + "\" " +
+           c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (has_key) {
+    c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (hash_new_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1673,7 +1712,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
-                        "[]"}) {
+                        "[]", "reverse", "key?"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -2560,7 +2599,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (send_family(name, mode) && sh.defined.count(name) == 0) {
           lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, in.op == mrb::OP_SENDB);
         } else {
-          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB);
+          const bool closed = in.op == mrb::OP_SENDB && name == "new" && n == 0 && k == 0 &&
+                              send_block_closed(irep, insns, idx, block_reg(x[0], n, k));
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB, SendMode::kDirect, "", closed);
         }
         break;
       }

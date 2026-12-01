@@ -127,6 +127,7 @@ typedef struct MAry {
 typedef struct MHash {
   long len, cap;
   MV *keys, *vals;
+  MV dflt; /* the default proc of Hash.new { }: a BLK value, or nil when there is none */
 } MHash;
 static MHash *hash_of(const MV *v);
 
@@ -989,6 +990,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
+  if (strcmp(name, "Hash") == 0) return builtin_cls(BC_HASH);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
@@ -1076,6 +1078,9 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_ARRAY))
     mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
+  /* Hash.new without a block (a default value or capacity argument) is not lowered; Hash.new { } is mrbbc_hash_new_blk */
+  if (cls_of(cls) == builtin_cls(BC_HASH))
+    mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
   if (cls_of(cls) == builtin_cls(BC_STRING))
@@ -2179,6 +2184,7 @@ void mrbbc_hash_new(MV *dst, long cap) {
   MHash *h = gc_alloc(GC_HASH, sizeof *h);
   MV v;
   h->len = 0;
+  h->dflt = nil_value();
   h->cap = cap > 0 ? cap : 0;
   h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
   h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
@@ -3301,12 +3307,32 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
   mrbbc_gc_leave(&frame);
 }
 
+/* A missing key of a Hash with a default proc (Hash.new { |h, k| }): the proc is yielded the hash and the key, and its value
+ * is the [] result. The proc is closed (mrb_lower.cpp, hash_default_closed), so it reads no frame of its creator. */
+static void hash_default(MV *dst, const MV *recv, const MV *key) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *key;
+  roots[2] = hash_of(&roots[0])->dflt;
+  roots[5] = roots[0]; /* argv[1] the hash, argv[2] the key; argv[0] (roots[4]) is the block's self */
+  roots[6] = roots[1];
+  mrbbc_yield(&roots[3], &roots[2], &roots[4], 2);
+  *dst = roots[3];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   MV r;
   r = nil_value();
   if (tag_of(recv) == MRBBC_HASH) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
+    if (k < 0 && tag_of(&h->dflt) == MRBBC_BLK) {
+      hash_default(dst, recv, idx);
+      return;
+    }
     *dst = k < 0 ? r : h->vals[k];
     return;
   }
@@ -3640,6 +3666,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       }
       break;
     }
+    case MRBBC_M_REVERSE: {
+      /* Array#reverse: a new Array of the elements from the last, unfrozen; String#reverse is not lowered */
+      int mark;
+      long k;
+      if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#reverse is not lowered yet");
+      if (tag_of(recv) != MRBBC_ARY) no_method("reverse", recv);
+      r = new_ary_value(ary_of(recv)->len);
+      mark = gc_protect(&r);
+      for (k = ary_of(recv)->len - 1; k >= 0; k--) mrbbc_ary_push(&r, &ary_of(recv)->items[k]);
+      gc_unprotect(mark);
+      break;
+    }
     case MRBBC_M_LAST:
       if (tag_of(recv) != MRBBC_ARY) no_method("last", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value();
@@ -3694,6 +3732,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         long k;
         n = gc_alloc(GC_HASH, sizeof *n);
         n->len = h->len;
+        n->dflt = h->dflt;
         n->cap = h->len;
         n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
         n->vals = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
@@ -5049,6 +5088,86 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
   mrbbc_gc_leave(&frame);
 }
 
+/* The block of an Array iteration with a block of one or two arguments (the checks of mrbbc_iter and mrbbc_iter2). */
+static void iter_block_check(const MV *blk) {
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
+    char message[128];
+    if (tag_of(blk) == MRBBC_OBJ && user_method(blk, "to_proc", 0) >= 0)
+      mrbbc_raise("NotImplementedError", "block to_proc coercion is not lowered yet");
+    snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
+    mrbbc_raise("TypeError", message);
+  }
+}
+
+/* Array#reverse_each with a block: the block gets each element from the last to the first, reading the live array
+ * (an index past its end is nil), and the value is the receiver (mruby's Enumerable version, which calls to_a: the Array
+ * itself). A Hash receiver is refused. */
+void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) != MRBBC_ARY) no_method("reverse_each", recv);
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  for (i = ary_of(&roots[0])->len - 1; i >= 0; i--) {
+    /* roots[3] is argv[0] (the self, set by the yield), roots[4] the element */
+    roots[4] = i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
+    mrbbc_yield(&roots[2], &roots[1], &roots[3], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#each_with_index with a block: the block gets each element and its index, reading the live array as each does,
+ * and the value is the receiver. A Hash receiver is refused. */
+void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) != MRBBC_ARY) no_method("each_with_index", recv);
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    /* roots[4] is argv[0] (the self), roots[5] the element and roots[6] the index */
+    roots[5] = ary_of(&roots[0])->items[i];
+    roots[6] = int_value(i);
+    mrbbc_yield(&roots[2], &roots[1], &roots[4], 2);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* recv.key?(key) of a Hash; any other receiver has no key?, so it is a NoMethodError. */
+void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key) {
+  if (tag_of(recv) != MRBBC_HASH) no_method("key?", recv);
+  *dst = bool_value(hash_index(hash_of(recv), key) >= 0);
+}
+
+/* Hash.new with a block: a new empty Hash whose default proc is the block. The receiver must be the builtin Hash class;
+ * the lowering passes only a closed block (hash_default_closed in mrb_lower.cpp). */
+void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) != builtin_cls(BC_HASH)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Hash.new with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *blk;
+  mrbbc_hash_new(&roots[1], 0);
+  hash_of(&roots[1])->dflt = roots[0];
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 static void str_reserve(MStr *s, size_t need) {
   size_t cap = s->cap;
   char *p;
@@ -5572,6 +5691,7 @@ static void traverse(const void *p) {
     case GC_HASH: {
       const MHash *h = p;
       long k;
+      mark_value(&h->dflt);
       for (k = 0; k < h->len; k++) {
         mark_value(&h->keys[k]);
         mark_value(&h->vals[k]);

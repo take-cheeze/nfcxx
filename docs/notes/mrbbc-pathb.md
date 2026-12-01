@@ -374,6 +374,40 @@ uses normal return for strict method procs. Native method ireps now do the same,
 nonlocal-block-return flag. `method_loop_return.rb` checks while/until/nested loops, recursive methods, instance
 and singleton methods, nil/false/zero returns, and continued execution in callers/blocks. Block ireps retain their
 existing home-return behavior; class/main `RETURN_BLK` contexts remain refused.
+### Native SSA dominators
+
+`bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc pathb_ssa_dominators` compiles the unchanged `dominators` and
+`dominates?` methods from `scripts/pathb-ssa-structurize.rb` (Cooper, Harvey and Kennedy's iteration, with the
+`Hash.new { |h, k| h[k] = [] }` predecessor table). A driver reads a graph from stdin as comma-separated directives (`root`,
+`edge`, `query`), gives `dominators` a callable object as its successor function, and prints the immediate dominators and
+the `dominates?` answers. The 79 cases are 19 hand-written graphs (an empty graph, a chain, a diamond, natural and
+irreducible loops, self loops, duplicate edges, negative and large node ids, unreachable nodes and predecessors, a root
+missing from the edges, blank input, and three malformed inputs) plus 60 seeded random graphs of 1 to 9 nodes. Each case
+runs on all three value layouts with normal and stress GC and must match CRuby's stdout and exit status (474 comparisons).
+Uncaught errors are compared by their message and status; the receiver of a NoMethodError is not compared, since CRuby
+says "for nil" and the pinned mruby "for NilClass".
+
+The world needed five primitives, each added narrowly:
+
+- `Array#reverse` (a new Array; String#reverse stays refused at run time).
+- `Array#reverse_each` and `Array#each_with_index` with a block. Each yields the elements live and returns the receiver,
+  as mruby's versions do (the pinned mruby's reverse_each reads the same Array, so an index past a shrunk end is nil).
+- `Hash#key?`.
+- `Hash.new { }`, and a missing key of such a Hash yields the hash and the key to the block, whose value is the `[]`
+  result. The default proc is stored in the hash and marked with it. `Hash` is now a core constant; `Hash.new` without a
+  block (a default value or capacity) remains refused at run time.
+
+A default proc outlives the call that makes it, but a block is a closure of the frame that made it (mrbbc_block), so the
+lowering passes `Hash.new` a block only when it is closed: its body reads and writes no local of the enclosing frame
+(GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK), and leaves by no RETURN_BLK or BREAK. A refused
+block is reported as `refused: SENDB of method 'new' with a block is not lowered yet` (`lower/err/hash_default_upvar.rb`).
+A closed block never reads its creator's frame, and its unwind checks run only while an unwind is pending, which only a
+block that returns or breaks can start, so the stale frame address is never read after the creator returns.
+
+The value programs `lower/array_reverse*.rb`, `lower/array_each_with_index.rb`, `lower/hash_key.rb` and
+`lower/hash_default*.rb` check the primitives against the pinned mruby, and `rterr/hash_default_raise.rb` and
+`rterr/array_key.rb` check the errors.
+
 ### Installed sanitizer CLI
 
 `ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize` builds
