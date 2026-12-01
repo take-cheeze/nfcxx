@@ -67,6 +67,12 @@ What differs from the regex scan, and why:
   alone: a callee that only calls or tests the pointer lets a helper that needs the mruby state use the file-scope state
   (the global path); a callee that keeps it is still refused. Fixtures: `api_cb_ternary` (converted) and
   `api_cb_ternary_kept` (refused).
+- A function address in either arm of a conditional argument (`c ? f : g`, raindrops' `st_foreach(t, c ? st_to_hash : st_AND_hash, rv)`)
+  is judged as a plain argument. `st_foreach` calls its callback synchronously and does not keep it, so a callback that needs the
+  mruby state reads the file-scope state through the global path (fixture `api_cb_st_foreach`).
+- `(VALUE)n` of an integer parameter `n` (st_data_t, uintptr_t, long, ...) is refused: CRuby's st_foreach callbacks carry a VALUE's
+  word that way, and the fork's VALUE is a struct, so the cast has no form. Before this change the output had such a cast
+  (`(mrb_value)arg`), which does not compile; the control fixture is `api_st_foreach_mrb`.
 - `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.
   `rb_enc_name` and `rb_enc_str_coderange` (the broken-byte check) stay refused: the fork's encoding header is not in this
   tree (`3rd/mruby` is a submodule), so their mappings cannot be checked here.

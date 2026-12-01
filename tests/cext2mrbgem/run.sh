@@ -1325,6 +1325,17 @@ check test "$rc" -eq 2
 check test -e "$work/api_cb_ternary_kept/NOT_BUILDABLE"
 check grep -q '^api_cb_ternary_kept.c:21  notify  helper needs the mruby state threaded in, but is used outside a direct call (not supported): the pointer is passed to remember, which may keep it' "$work/api_cb_ternary_kept/REFUSALS.txt"
 
+# 2f. st_foreach calls its callback synchronously, so a helper that needs the mruby state is on the global path even when it is
+# one arm of a conditional (raindrops' st_foreach(t, c ? st_to_hash : st_AND_hash, rv)); the array is a file-scope VALUE here
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_cb_st_foreach tools/cext2mrbgem/fixtures/api_cb_st_foreach/ext/api_cb_st_foreach "$work/api_cb_st_foreach" > "$work/api_cb_st_foreach.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_cb_st_foreach/NOT_BUILDABLE"
+check grep -qF 'mrb_funcall_argv(api_cb_st_foreach_bc2_mrb, sink, mrb_intern_cstr(api_cb_st_foreach_bc2_mrb, "push"), 1, (mrb_value[]){mrb_str_new_cstr(api_cb_st_foreach_bc2_mrb, "x")});' "$work/api_cb_st_foreach/src/api_cb_st_foreach.c"
+check grep -qF 'st_foreach(t, mrb_test(sel) ? collect : collect_all, 0);' "$work/api_cb_st_foreach/src/api_cb_st_foreach.c"
+# a VALUE passed through st_data_t and cast back is refused (the control fixture below)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_st_foreach_mrb tools/cext2mrbgem/fixtures/api_st_foreach_mrb/ext/api_st_foreach_mrb "$work/api_st_foreach_mrb" > "$work/api_st_foreach_mrb.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'arg  stuck point (integer as VALUE): arg is an integer parameter' "$work/api_st_foreach_mrb/REFUSALS.txt"
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -1854,9 +1865,6 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name api_hash_foreach_st_delete tools
 check test "$rc" -eq 2
 check grep -qF 'returns ST_DELETE or ST_CHECK: mrb_hash_foreach stops' "$work/api_hash_foreach_st_delete/REFUSALS.txt"
 # the control: an st_foreach callback that needs the mruby state is still refused (state threading is not part of the st table)
-rc=0; "$rb" "$conv" --scanner "$scanner" --name api_st_foreach_mrb tools/cext2mrbgem/fixtures/api_st_foreach_mrb/ext/api_st_foreach_mrb "$work/api_st_foreach_mrb" > "$work/api_st_foreach_mrb.log" 2>&1 || rc=$?
-check test "$rc" -eq 2
-check grep -qF 'helper needs mruby state; threading refused' "$work/api_st_foreach_mrb/REFUSALS.txt"
 # a gem that does not use st_* gets no support files (the tiny fixture)
 check test ! -e "$work/tiny/src/nfcx_st.c"
 check test ! -e "$work/tiny/include/nfcx_st.h"

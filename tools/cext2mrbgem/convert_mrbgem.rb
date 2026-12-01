@@ -3992,10 +3992,10 @@ end
       open, callee = innermost_open(masked, s)
       before = prev_nonspace(masked, s - 1)
       after = next_nonspace(masked, s + name.length)
-      # `cond ? &f : NULL` as an argument: the pointer is the call's callback or nothing, so the arm is a plain argument
-      # (rinku's `RTEST(block) ? &autolink_callback : NULL`); the callee's parameter is judged as for `&f` alone
-      null_arm = masked[[s - 200, 0].max...s].to_s =~ /\?[ \t\n]*&?[ \t\n]*\z/ &&
-                 masked[(s + name.length)..(s + name.length + 80)].to_s =~ /\A[ \t\n]*:[ \t\n]*(?:NULL|0)[ \t\n]*(?=[,)])/
+      # `cond ? &f : NULL` (or `cond ? f : g`) as an argument: the pointer is the call's callback or the other arm, so the arm
+      # is a plain argument (rinku's `RTEST(block) ? &autolink_callback : NULL`; raindrops' `? st_to_hash : st_AND_hash`); the
+      # callee's parameter is judged as for `&f` alone
+      null_arm = arm_of_ternary?(masked, s, name)
       if open != '(' || callee.nil?
         'its address is assigned or stored, so the pointer may escape the method context'
       elsif !null_arm && (!(before >= 0 && '(,'.include?(masked[before])) || after < 0 || !')'.include?(masked[after]) && masked[after] != ',')
@@ -4223,7 +4223,7 @@ use_problem = lambda do |name, use|
         'helper needs the mruby state threaded in, but its name is shadowed in the calling function (not supported)'
       elsif !(init_first || with_state.include?(fn['name']) || members.include?(fn['name']))
         CTX_REASON
-      elsif !direct && (ec = enclosing_call(@files[rel]['masked'], s)) && @defs.key?(ec[2]) && global_arg_nonretaining?(rel, s, name, ec)
+      elsif !direct && (ec = enclosing_call(@files[rel]['masked'], s)) && (@defs.key?(ec[2]) || SYNC_CALLBACK_APIS.include?(ec[2])) && global_arg_nonretaining?(rel, s, name, ec)
         nil # the address is passed as a plain argument (or as the non-NULL arm of `c ? &f : NULL`) of a defined function that does
             # not keep it: the callee's parameter keeps its C type, and the helper reads the global while the call runs
       elsif !direct
@@ -4588,16 +4588,28 @@ use_problem = lambda do |name, use|
   # the global-state path's test for a function address passed to a defined function: the address is a plain argument (or the
   # non-NULL arm of `c ? &f : NULL`), and the callee's parameter does not keep it (non_retaining?). Unlike non_retaining_use?,
   # the callee's parameter type is not changed, so no threaded callback record is needed.
+  # the address is an arm of a conditional that is a call argument: `c ? &f : NULL` or `c ? f : g` (the first arm, followed by
+  # NULL, 0 or a name; or the second arm, after `? x :`, followed by the argument's end)
+  def arm_of_ternary?(masked, s, name)
+    after = masked[(s + name.length)..(s + name.length + 80)].to_s
+    before = masked[[s - 200, 0].max...s].to_s
+    return true if before =~ /\?[ \t\n]*&?[ \t\n]*\z/ && after =~ /\A[ \t\n]*:[ \t\n]*(?:NULL|0|[A-Za-z_]\w*)[ \t\n]*(?=[,)])/
+    before =~ /\?[^?:;()]*:[ \t\n]*&?[ \t\n]*\z/ && after =~ /\A[ \t\n]*(?=[,)])/ ? true : false
+  end
+
   def global_arg_nonretaining?(rel, s, name, ec)
     masked = @files[rel]['masked']
     _o, _c, g, idx = ec
     before = prev_nonspace(masked, s - 1)
     after = next_nonspace(masked, s + name.length)
     plain = before >= 0 && '(,'.include?(masked[before]) && after >= 0 && ',)'.include?(masked[after])
-    null_arm = masked[[s - 200, 0].max...s].to_s =~ /\?[ \t\n]*&?[ \t\n]*\z/ &&
-               masked[(s + name.length)..(s + name.length + 80)].to_s =~ /\A[ \t\n]*:[ \t\n]*(?:NULL|0)[ \t\n]*(?=[,)])/
-    (plain || null_arm) && non_retaining?(g, idx)
+    null_arm = arm_of_ternary?(masked, s, name)
+    return false unless plain || null_arm
+    # a C API that calls its callback synchronously and does not keep it (the nfcx_st.h table's st_foreach, see api_map.json)
+    return true if SYNC_CALLBACK_APIS.include?(g) && !@defs.key?(g)
+    @defs.key?(g) && non_retaining?(g, idx)
   end
+  SYNC_CALLBACK_APIS = %w[st_foreach].freeze
 
   # a helper name used as an argument of a defined function whose parameter does not keep it (see non_retaining?)
   def non_retaining_use?(rel, pos)
@@ -5347,6 +5359,29 @@ use_problem = lambda do |name, use|
           end
           refuse(rel, m.begin(0), arr, "stuck point (VALUE as integer): #{arr} is an integer array (st_index_t), and #{m[1]} returns a VALUE, a struct in the fork (include/mruby/boxing_no.h); the word has no integer form here")
         end
+      end
+    end
+  end
+
+  # (VALUE)n of an integer parameter n of the enclosing function: CRuby's st_data_t (and uintptr_t, long, ...) argument carries a
+  # VALUE's word (raindrops' st_foreach callbacks, the st_table idiom), and the cast back is a value. The fork's VALUE is a struct
+  # (include/mruby/boxing_no.h), which an integer cannot be cast to, so the output would not compile. Refused, not converted.
+  INT_PARAM_RE = /\b(?:st_data_t|st_index_t|uintptr_t|intptr_t|size_t|ID|long|int|unsigned\s+long|unsigned\s+int)\s+([A-Za-z_]\w*)\s*\z/
+  def int_param_names_of(fn)
+    (fn['params'] || '').to_s.split(',').map { |p| p.strip[INT_PARAM_RE, 1] }.compact.to_set
+  end
+
+  def value_cast_int_param_stuck_pass
+    @files.each_key do |rel|
+      mv = @files[rel]['masked']
+      mv.to_enum(:scan, /\(\s*VALUE\s*\)\s*([A-Za-z_]\w*)(?![\w(\[])/).each do
+        m = Regexp.last_match
+        nm = m[1]
+        fl = enclosing_func(rel, m.begin(0))
+        next unless fl && int_param_names_of(fl).include?(nm)
+        next if local_decl_type_at(rel, m.begin(0), nm)
+        next if in_dead_init(rel, m.begin(0))
+        refuse(rel, m.begin(0), nm, "stuck point (integer as VALUE): #{nm} is an integer parameter, and CRuby's word of a VALUE passed as it (st_data_t) is cast back to VALUE; the fork's VALUE is a struct (include/mruby/boxing_no.h), which an integer cannot be cast to")
       end
     end
   end
@@ -10120,6 +10155,7 @@ end
     value_identity_cast_pass
     value_struct_pointer_cast_pass
     value_cast_integer_stuck_pass
+    value_cast_int_param_stuck_pass
     value_cast_zero_pass
     value_zero_init_pass
     onig_engine_stuck_pass
