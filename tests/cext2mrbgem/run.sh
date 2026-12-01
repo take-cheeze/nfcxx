@@ -1397,6 +1397,14 @@ check test "$rc" -eq 0
 check grep -qF 'x = ((int)mrb_int(mrb, v)) + 2;' "$work/api_replace_arrow/src/api_replace_arrow.c"
 check test "$(grep -c ' + 1;' "$work/api_replace_arrow/src/api_replace_arrow.c")" -eq 0
 
+# 2k. a field of CRuby's rb_io_t that the fork's IO struct lacks (pathv) is refused; the fields it has (fd) convert. A pointer
+# declaration without a space before the name (rb_io_t *fptr) is found, and a call's argument list is not a declarator list.
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_field tools/cext2mrbgem/fixtures/api_io_field/ext/api_io_field "$work/api_io_field" > "$work/api_io_field.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_io_field.c:8  fptr->pathv  stuck point (IO field): fptr->pathv reads a field of CRuby' "$work/api_io_field/REFUSALS.txt"
+check test "$(grep -c 'IO field' "$work/api_io_field/REFUSALS.txt")" -eq 1
+check grep -qF 'mrb_fixnum_value(fptr->fd)' "$work/api_io_field/src/api_io_field.c"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
