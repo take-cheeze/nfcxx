@@ -1185,6 +1185,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   };
   const bool rc_live = rc_structured(f.ops) && terminal_block(f.ops);
   const SlotSet body_in = rc_live ? live_block(f.ops, SlotSet{}) : SlotSet{};
+  // Arguments in consecutive caller slots (none erased): the callee can read them in place, so no argv copy.
+  // The callee's entry copies its params out of args before it writes its result, and the caller's frame
+  // outlives the call, so the in-place pointer is as valid as argv (see the call emission).
+  auto consecutive_args = [](const Op &o) {
+    if (o.args.empty()) return false;
+    for (std::size_t i = 0; i < o.args.size(); ++i)
+      if (o.args[i] < 0 || o.args[i] != o.args[0] + (long)i) return false;
+    return true;
+  };
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
   auto release_slot = [&](long sl) {
     if (sl < 0 || sl >= nloc) return;
@@ -1423,6 +1432,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           if (o.args.empty()) {
             // Zero-arg callee: pass the frame base (unused), like the direct path.
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 0))";
+          } else if (consecutive_args(o)) {
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) (offset %2 " << o.args[0] * kLoBytes << "))";
           } else {
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1545,6 +1556,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (o.args.empty()) {
           // Zero-arg callee: pass the frame base (unused).
           out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 0))\n";
+        } else if (consecutive_args(o)) {
+          out << "  (let " << argp << " (ptr (struct \"LO\")) (offset %2 " << o.args[0] * kLoBytes << "))\n";
         } else {
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
