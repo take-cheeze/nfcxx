@@ -185,6 +185,23 @@ static inline void mrb_define_module_function(mrb_state *M, RClass *c, const cha
   mrb_define_class_method(M, c, name, fn, aspec);
 }
 
+/* ---- method tables: rows of a static table, as the fork's ROM method tables (MRB_MT_ENTRY) are ----
+ * A row names its method in Ruby spelling ("fill_rect", "width=", "empty?"), where the fork's row names a presym id; the
+ * fork's presym list is its build's, so a gem's rows are written with the names. nfcx_mt_define registers each row. */
+typedef struct nfcx_mt_row {
+  mrb_func_t fn;
+  const char *name;
+  mrb_aspec aspec;
+} nfcx_mt_row;
+#define NFCX_MT_ENTRY(fn, name, aspec) { (fn), (name), (aspec) },
+
+static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *rows, size_t n, int singleton) {
+  mrb_value t = nfcx_method_target(c);
+  size_t i;
+  (void)M;
+  for (i = 0; i < n; i++) nfcx_define(&t, singleton, rows[i].name, rows[i].fn, rows[i].aspec);
+}
+
 /* ---- the argument parser: mrb_get_args ----
  * Specifiers: o (value), S (String), A (Array), H (Hash), i (Integer), b (truthiness), n (Symbol), z and s (C string; s also
  * takes the length), & (block, nil if none), * (the rest of the arguments, as a pointer and a count, last). '|' starts the
