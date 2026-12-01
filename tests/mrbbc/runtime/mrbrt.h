@@ -87,6 +87,10 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
 void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
+/* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
+void mrbbc_getcv(MV *dst, const MV *self, const char *name);
+void mrbbc_setcv(const MV *self, const char *name, const MV *val);
+void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name);
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
 int mrbbc_tag(const MV *v);
