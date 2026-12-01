@@ -184,6 +184,16 @@ and blockless `Array#max` support. Verdict/action memoization is checked after a
 It uses explicit Array/configuration facades and reference-expanded regex constants; native regex interpolation and general lexical constant lookup are not
 established. Mail handling and Discourse boot remain outside this fixture's scope.
 
+`tests/bc2cpp/mrbbc_rescue.rb` covers method-level rescue (mrb_lower.cpp, the protected region). A method whose catch table is
+one `rescue` handler runs its protected range as a function run by `mrbbc_protect`, sharing the frame. A return inside
+the region, a fall-through and a jump out are status words the outer function dispatches on. EXCEPT, RESCUE and RAISEIF
+use the runtime's recorded error. The test compares four shapes with CRuby (24 cases, 144 checks). `ensure`, several
+handlers, and a jump into the region are refused.
+
+`tests/bc2cpp/mrbbc_discourse_host.rb` compiles the pinned `normalize_host` and `parse_uri`, which rescue Addressable's
+`InvalidURIError`, against a deterministic Addressable fixture (19 cases, 114 checks). With it the URL helpers are all
+covered, except the overlay's class-variable guard.
+
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
 predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
 204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
@@ -385,8 +395,9 @@ and refusal cases in all layouts with normal/stress GC; its nine positive messag
 against the pinned interpreter.
 
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. Catch tables/rescue, exception instances and the wider exception API remain
-unsupported. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+coercion are explicitly refused. A method's single `rescue` clause is lowered as a protected region (see the rescue paragraph below); catch tables
+for ensure, several handlers, and blocks or class bodies remain refused, as do exception instances and the wider exception
+API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
 
 ### Native SSA tokenizer and integer Range slices
 
