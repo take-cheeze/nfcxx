@@ -707,8 +707,12 @@ void leanrt_init_frame(LO *loc, long n) {
 
 typedef int (*tier_fn_t)(LO *dst, LO *argv);
 
+/* Per-function call counts and the hot threshold, shared with the lowered code: a boxed call increments its count
+ * inline and takes the cold path (a direct call) while it is below leanrt_tier_hot_at. */
+long leanrt_tier_calls[LEAN_TIER_MAXFNS];
+long leanrt_tier_hot_at[LEAN_TIER_MAXFNS];  /* per function; 0 until armed (every call is then hot), MAX when never hot */
+
 static struct {
-  long calls;
   const char *ops;     // "NPARAM NLOCAL\n" + dump S-expr lines (owned copy)
   tier_fn_t vers[LEAN_TIER_MAXVERS];
   void *handles[LEAN_TIER_MAXVERS];
@@ -760,7 +764,7 @@ void leanrt_register_ops(long fn_id, const char *ops) {
 
 void leanrt_note_call(long fn_id) {
   if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return;
-  g_tier[fn_id].calls++;
+  leanrt_tier_calls[fn_id]++;
 }
 
 /* FNV-1a x2, like nfceval build::hash_hex. */
@@ -1291,6 +1295,8 @@ static int g_tier_armed = 0;
 static void tier_arm_stats(void) {
   if (g_tier_armed) return;
   g_tier_armed = 1;
+  for (int i = 0; i < LEAN_TIER_MAXFNS; i++)
+    leanrt_tier_hot_at[i] = tier_enabled() ? tier_threshold() : (long)0x7fffffffffffffffLL;
   atexit(tier_stats);
   tier_threshold();  // fills g_tier_threshold_cache, which leanrt_call_try reads directly
 }
@@ -1299,13 +1305,14 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
   tier_arm_stats();
   if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
   /* Common case on every boxed call: no version yet and not hot. Test that before the enable check. */
-  if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].calls < tier_threshold()) return 0;
+  if (g_tier[fn_id].nvers == 0 && leanrt_tier_calls[fn_id] < tier_threshold()) return 0;
   if (!tier_enabled()) return 0;
   if (g_tier[fn_id].nvers == 0) {
     if (g_tier[fn_id].rejects >= 3) return 0;  // dead, mirrors kMaxRejects
     if (tier_compile(fn_id) != 0) {
       g_tier[fn_id].rejects++;
-      g_tier[fn_id].calls = 0;
+      leanrt_tier_calls[fn_id] = 0;
+      if (g_tier[fn_id].rejects >= 3) leanrt_tier_hot_at[fn_id] = (long)0x7fffffffffffffffLL;  /* dead: never hot again */
       return 0;
     }
   }
@@ -1317,12 +1324,20 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
   return 0;
 }
 
+/* A boxed call whose inline count reached the threshold: arm the threshold, then try the tier (no count here). */
+int leanrt_hot_try(long fn_id, LO *dst, LO *argv) {
+  if (__builtin_expect(!g_tier_armed, 0)) tier_arm_stats();
+  if ((unsigned long)fn_id >= LEAN_TIER_MAXFNS) return 0;
+  if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].rejects >= 3) return 0;
+  return leanrt_tier_try(fn_id, dst, argv);
+}
+
 /* One call per boxed call from the lowered IR: count it, then try the tier. Same result as
  * leanrt_note_call followed by leanrt_tier_try, with one call crossing into the runtime. */
 int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
   if (__builtin_expect(!g_tier_armed, 0)) tier_arm_stats();
   if ((unsigned long)fn_id >= LEAN_TIER_MAXFNS) return 0;
-  if (++g_tier[fn_id].calls < g_tier_threshold_cache && g_tier[fn_id].nvers == 0) return 0;  /* cold: one compare */
+  if (++leanrt_tier_calls[fn_id] < g_tier_threshold_cache && g_tier[fn_id].nvers == 0) return 0;  /* cold: one compare */
   /* Dead functions (three rejections, kMaxRejects) are refused in tier_try too; the check is kept here so a
    * dead function that is past the threshold does not reach the tier. */
   if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].rejects >= 3) return 0;
