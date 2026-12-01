@@ -1405,6 +1405,33 @@ check grep -q 'api_io_field.c:8  fptr->pathv  stuck point (IO field): fptr->path
 check test "$(grep -c 'IO field' "$work/api_io_field/REFUSALS.txt")" -eq 1
 check grep -qF 'mrb_fixnum_value(fptr->fd)' "$work/api_io_field/src/api_io_field.c"
 
+# 2m. rb_ensure with a callback that is a function-pointer parameter (nio4r's NIO_Selector_synchronize): converted to
+# nfcx_rb_ensure_x, which takes each callback in the shape it has (nfcx_ensure.h). The mixed case (one callback threaded, one
+# not) converts too. The success case is run against the fork's libmruby (nfcx_ensure_test.c) when it is built.
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_ensure_param tools/cext2mrbgem/fixtures/api_ensure_param/ext/api_ensure_param "$work/api_ensure_param" > "$work/api_ensure_param.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_ensure_param/include/nfcx_ensure.h"
+check grep -qF 'return nfcx_rb_ensure_x(mrb, 0, func, arg, unlock_cb, 0, self);' "$work/api_ensure_param/src/api_ensure_param.c"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_ensure_mixed tools/cext2mrbgem/fixtures/api_ensure_mixed/ext/api_ensure_mixed "$work/api_ensure_mixed" > "$work/api_ensure_mixed.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check grep -qF 'nfcx_rb_ensure_x(mrb, 0, func, arg, unlock_cb, 0, self)' "$work/api_ensure_mixed/src/api_ensure_mixed.c"
+if [ -f "$enc_mr/build/host/lib/libmruby.a" ]; then
+  eb2=$work/ensure_harness; rm -rf "$eb2"; mkdir -p "$eb2"
+  einc2="-I $work/api_ensure_param/include -I $enc_mr/include -I $enc_mr/mrbgems/mruby-encoding/include -I $enc_mr/mrbgems/mruby-io/include"
+  eok2=1
+  for c in "$work"/api_ensure_param/src/*.c; do
+    gcc -std=gnu99 -c -w -DMRB_USE_BIGINT $einc2 "$c" -o "$eb2/$(basename "$c" .c).o" || eok2=0
+  done
+  gcc -std=gnu99 -c -w -DMRB_USE_BIGINT -DGEM_INIT=mrb_api_ensure_param_gem_init -I "$enc_mr/include" -I "$enc_mr/build/host/include" tests/cext2mrbgem/nfcx_ensure_test.c -o "$eb2/harness.o" || eok2=0
+  if [ "$eok2" -eq 1 ] && gcc -o "$eb2/harness" "$eb2"/*.o "$enc_mr/build/host/lib/libmruby.a" -lm 2> "$eb2/link.err"; then
+    check "$eb2/harness"
+  else
+    check sh -c "echo 'ensure harness did not build' >&2; cat $eb2/link.err >&2 2>/dev/null; false"
+  fi
+else
+  echo "SKIP [$leg] ensure harness: no built fork at $enc_mr"
+fi
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then

@@ -88,6 +88,20 @@ What differs from the regex scan, and why:
 - `--replace OLD=>NEW`: when the argument has `=>`, it splits there, so OLD may contain `=` (a C assignment). The `OLD=NEW`
   form (split at the first `=`) is unchanged. nio4r's `add_interest` and `remove_interest` use it to keep the integer bitmask in
   its own local, not in the VALUE parameter `interest` (fixture `api_replace_arrow`).
+- A function address passed to rb_ensure as a parameter, or as a file-scope function that needs no state, runs through
+  `rb_ensure` as C-shaped callbacks (nio4r's NIO_Selector_synchronize passes its callback). `rb_ensure` runs its body and
+  ensure callback synchronously and keeps neither, so `non_retaining?` accepts rb_ensure's arguments 0 and 2, and a
+  helper that needs the state reaches it through the global state path. The converted call is `nfcx_rb_ensure_x(mrb,
+  body_c, body_m, body_arg, ensure_c, ensure_m, ensure_arg)` (nfcx_ensure.h, written for a gem that uses it): each callback
+  goes in the slot of the shape it has after conversion, C `VALUE f(VALUE)` or threaded `mrb_value f(mrb_state *, mrb_value)`,
+  and the other slot is 0. The frame lives on the caller's stack for the call, and mrb_ensure runs the ensure callback
+  before an exception is re-raised. A defined callback must be `static` (as the static ensure path requires), a data argument
+  must be a VALUE (a plain name in scope, an identity `(VALUE)name`, or a Q constant), and anything else is still refused.
+  Fixtures: `api_ensure_param` (both callbacks C-shaped) and `api_ensure_mixed` (one threaded, one C-shaped); the
+  `api_ensure_param` harness (`tests/cext2mrbgem/nfcx_ensure_test.c`) runs against the fork's libmruby when it is built.
+  nio4r: 19 -> 8 refusals with the global-path non-retaining rule and this path together; what remains is libev retaining the
+  monitor callback (`ev_io_init`, correctly refused), `rb_thread_call_without_gvl` at file scope, `RUBY_UBF_IO`,
+  `rb_io_set_nonblock`, `rb_ivar_set`'s return value, `xrealloc` and `rb_class_new_instance`.
 - nio4r's platform and configuration includes (`config.h` under EV_STANDALONE, `ev_win32.c`, `ev_iocp.c`, `ev_port.c`,
   `ev_kqueue.c`, `ev_linuxaio.c`, `ev_iouring.c`) are replaced by comments in corpus_flags.json: each is inside an `#if` the
   configuration does not select. nio4r's output now has 19 refusals and compiles except for `uv.h` (mruby-uv, which the gem
