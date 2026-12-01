@@ -936,7 +936,6 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   if (max_uargs > 0)
     out << "  (slot \"uargv\" long " << max_uargs * 8 << " 8)\n";
   out << "  (let %2 (ptr (struct \"LO\")) $\"loc\")\n";
-  out << "  (eval (call void &\"leanrt_init_frame\" %2 (const long " << nloc << ")))\n";
   if (is_entry) {
     // Fun 0 runs first: hand every fun's ops to the runtime for the tier compiler.
     for (std::size_t i = 0; i < all.size(); ++i) {
@@ -945,6 +944,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   }
   int next_reg = 3;
   auto reg = [&]() { return "%" + std::to_string(next_reg++); };
+  // Parameter slots are overwritten by the param copies below before anything reads them, so only the
+  // other slots need the UNBOUND zeroing (a dec_before_write reads the old value of any local slot).
+  if ((std::size_t)nloc > f.params.size()) {
+    const std::string fp = reg();
+    out << "  (let " << fp << " (ptr (struct \"LO\")) (offset %2 " << f.params.size() * kLoBytes << "))\n";
+    out << "  (eval (call void &\"leanrt_init_frame\" " << fp << " (const long " << (nloc - (long)f.params.size())
+        << ")))\n";
+  }
   auto locp = [&](long slot, const std::string &r) {
     out << "  (let " << r << " (ptr (struct \"LO\")) (offset %2 " << slot * kLoBytes << "))\n";
   };

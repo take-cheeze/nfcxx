@@ -1286,12 +1286,17 @@ static int tier_compile(long fn_id) {
   return 0;
 }
 
-int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
+/* Registers the stats line once, on the first tier entry (hot or cold). */
+static void tier_arm_stats(void) {
   static int atexit_set = 0;
   if (!atexit_set) {
     atexit_set = 1;
     atexit(tier_stats);
   }
+}
+
+int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
+  tier_arm_stats();
   if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
   /* Common case on every boxed call: no version yet and not hot. Test that before the enable check. */
   if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].calls < tier_threshold()) return 0;
@@ -1315,6 +1320,11 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
 /* One call per boxed call from the lowered IR: count it, then try the tier. Same result as
  * leanrt_note_call followed by leanrt_tier_try, with one call crossing into the runtime. */
 int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
-  if (fn_id >= 0 && fn_id < LEAN_TIER_MAXFNS) g_tier[fn_id].calls++;
+  tier_arm_stats();
+  if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
+  g_tier[fn_id].calls++;
+  /* Cold function (no version, below the threshold): the common case, decided here without a second call. */
+  if (g_tier[fn_id].nvers == 0 && (g_tier[fn_id].calls < tier_threshold() || g_tier[fn_id].rejects >= 3))
+    return 0;  /* dead functions (three rejections, kMaxRejects) are refused in tier_try too */
   return leanrt_tier_try(fn_id, dst, argv);
 }
