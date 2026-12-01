@@ -183,6 +183,7 @@ static std::string emit_is_scalar(std::ostream &out, const RegFn &reg, const std
   return b;
 }
 constexpr int kTagSmallNat = 1;
+constexpr int kLeanrtCtorKind = 4;  // LEANRT_CTOR in leanrt.h (heap kind word of a constructor)
 
 }  // namespace
 
@@ -1183,7 +1184,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   std::function<void(const std::vector<Op> &, const SlotSet &)> emit_ops;
   // A call to this fun with one argument per parameter (none erased), whose result the next op returns.
   auto self_tail_call = [&](const Op &o, const std::vector<Op> &ops) {
-    if (o.a != k || o.args.size() != f.params.size()) return false;
+    // A Call only: for other ops `a` is an operand slot, which may equal this fun's index by accident.
+    if (o.kind != Op::Kind::Call || o.a != k || o.args.size() != f.params.size()) return false;
     for (long a : o.args)
       if (a < 0) return false;
     std::size_t idx = (std::size_t)(&o - ops.data());
@@ -1777,10 +1779,37 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       locp(o.dst, dst);
       locp(o.a, src);
       {
-        const std::string sw = reg(), rw = reg();
+        // Inline when the source is a heap constructor: the header is 16 bytes, then the tag and the field count,
+        // then the fields (Ctor in leanrt.c). The field is copied and its count raised here. Any other source takes
+        // the runtime helper, which checks the shape and panics as before (it incs the field itself, so the
+        // inline path incs and the helper path must not).
+        const std::string sw = reg(), sl = reg(), even = reg(), nz = reg(), okh = reg();
         out << "  (let " << sw << " long (load long " << src << "))\n";
-        out << "  (let " << rw << " long (call long &\"leanrt_cfield_v\" " << sw << " (const long " << o.b << ")))\n";
-        out << "  (store long " << dst << " " << rw << ")\n";
+        out << "  (let " << sl << " long (and long " << sw << " (const long 1)))\n";
+        out << "  (let " << even << " bool (eq long " << sl << " (const long 0)))\n";
+        out << "  (let " << nz << " bool (ne long " << sw << " (const long 0)))\n";
+        out << "  (let " << okh << " bool (and bool " << even << " " << nz << "))\n";
+        std::ostringstream fast, slow;
+        const std::string pp = reg(), kp = reg(), kd = reg(), okc = reg(), fp = reg(), fw = reg();
+        fast << "  (let " << pp << " (ptr long) (i2p (ptr long) " << sw << "))\n";
+        fast << "  (let " << kp << " (ptr long) (offset " << pp << " 8))\n";
+        fast << "  (let " << kd << " long (load long " << kp << "))\n";
+        fast << "  (let " << okc << " bool (eq long " << kd << " (const long " << kLeanrtCtorKind << ")))\n";
+        std::ostringstream inl;
+        inl << "  (let " << fp << " (ptr long) (offset " << pp << " " << 32 + 8 * o.b << "))\n";
+        inl << "  (let " << fw << " long (load long " << fp << "))\n";
+        inl << "  (store long " << dst << " " << fw << ")\n";
+        emit_rc(inl, dst, true, reg);
+        // The helper call is emitted in both fall-back branches, each with its own register names.
+        auto callText = [&]() {
+          std::ostringstream c;
+          const std::string rw = reg();
+          c << "  (let " << rw << " long (call long &\"leanrt_cfield_v\" " << sw << " (const long " << o.b << ")))\n";
+          c << "  (store long " << dst << " " << rw << ")\n";
+          return c.str();
+        };
+        out << "  (if " << okh << " (then\n" << fast.str() << "  (if " << okc << " (then\n" << inl.str()
+            << "  ) (else\n" << callText() << "  ))\n  ) (else\n" << callText() << "  ))\n";
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Ctag) {

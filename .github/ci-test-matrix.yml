@@ -165,10 +165,11 @@
   run: tests/pathb-egraph/run.sh
 - name: "lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
   run: |
-    sudo apt-get install -y -q libgmp-dev
+    sudo apt-get install -y -q libgmp-dev valgrind
     scripts/setup-qbe.sh
     tests/lean-pathb/lower/run.sh
 - name: "lean-pathb without GMP (wrap build; bignum-only fixtures skipped)"
   run: |
+    sudo apt-get install -y -q valgrind
     scripts/setup-qbe.sh
     LEANPATHB_GMP=0 tests/lean-pathb/lower/run.sh
