@@ -115,7 +115,27 @@ static mrb_value box_payload(mrb_state *m, mrb_value self) {
   return mrb_fixnum_value(*p);
 }
 
+/* a method table (the shape of the fork's MRB_MT_ENTRY rows): Gauge#width, Gauge#width=, Gauge#full? */
+static mrb_value gauge_width(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@width")); }
+static mrb_value gauge_set_width(mrb_state *m, mrb_value self) {
+  mrb_value w;
+  mrb_get_args(m, "o", &w);
+  mrb_iv_set(m, self, sym("@width"), w);
+  return w;
+}
+static mrb_value gauge_full(mrb_state *m, mrb_value self) {
+  (void)m;
+  return mrb_fixnum(mrb_iv_get(m, self, sym("@width"))) >= 10 ? mrb_true_value() : mrb_false_value();
+}
+static const nfcx_mt_row gauge_rows[] = {
+  NFCX_MT_ENTRY(gauge_width, "width", MRB_ARGS_NONE())
+  NFCX_MT_ENTRY(gauge_set_width, "width=", MRB_ARGS_REQ(1))
+  NFCX_MT_ENTRY(gauge_full, "full?", MRB_ARGS_NONE())
+};
+
 static void define_natives(void) {
+  RClass *gauge = mrb_define_class(&M, "Gauge", M.object_class);
+  nfcx_mt_define(&M, gauge, gauge_rows, sizeof gauge_rows / sizeof gauge_rows[0], 0);
   counter_cls = mrb_define_class(&M, "Counter", M.object_class);
   mrb_define_method(&M, counter_cls, "initialize", counter_init, MRB_ARGS_ARG(1, 1));
   mrb_define_method(&M, counter_cls, "add", counter_add, MRB_ARGS_REQ(1));
@@ -166,6 +186,14 @@ static void entry(MV *ret) {
   check(mrb_fixnum(sum) == 6, "sum(1, 2, 3) is 6 (rest parameter)");
   sum = mrb_funcall(&M, c, "sum", 0);
   check(mrb_fixnum(sum) == 0, "sum() with no arguments is 0");
+
+  /* a method table: rows name the methods, and a setter takes its argument */
+  {
+    mrb_value g = mrb_obj_new(&M, mrb_class_get(&M, "Gauge"), 0, nullptr);
+    mrb_funcall(&M, g, "width=", 1, mrb_fixnum_value(12));
+    check(mrb_fixnum(mrb_funcall(&M, g, "width", 0)) == 12, "table row width= then width reads 12");
+    check(mrb_type(mrb_funcall(&M, g, "full?", 0)) == MRB_TT_TRUE, "table row full? is true at width 12");
+  }
 
   /* a class method, a module function, a constant */
   check(RSTRING_LEN(mrb_funcall(&M, mrb_obj_value(counter_cls), "version", 0)) == 3, "Counter.version (class method)");
