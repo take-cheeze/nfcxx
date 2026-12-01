@@ -2251,13 +2251,31 @@ long mrbbc_kw_flag(const MV *h) {
 }
 
 /* The Hash and Array accessor builtins (mrbrt.h, enum mrbbc_access). The receiver is a Hash (fetch and delete) or an
- * Array (fetch, delete and the two-argument []); any other receiver is NoMethodError of the method's name. No program
+ * Array (fetch, delete, drop and the two-argument []); any other receiver is NoMethodError of the method's name. No program
  * code runs in these (fetch and delete take no block; a to_s of an element never runs). Roots: the receiver and the
  * arguments are the frame's registers already; the slices built below are protected while they grow. */
 void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
-  static const char *const names[] = {"fetch", "delete", "[]"};
+  static const char *const names[] = {"fetch", "delete", "[]", "drop"};
+  if (which == MRBBC_A_DROP) {
+    int64_t count;
+    long k, start, len;
+    if (tag_of(recv) != MRBBC_ARY) no_method("drop", recv);
+    if (tag_of(&args[0]) == MRBBC_OBJ && user_method(&args[0], "to_int", 0) >= 0)
+      mrbbc_raise("NotImplementedError", "drop to_int coercion is not lowered yet");
+    count = int_arg(&args[0]);
+    if (count == INT64_MIN) mrbbc_raise("RangeError", "integer out of range");
+    if (count < 0) mrbbc_raise("ArgumentError", "attempt to drop negative size");
+    len = ary_of(recv)->len;
+    start = count > len ? len : (long)count;
+    mark = gc_protect(&result);
+    result = new_ary_value(len - start);
+    for (k = start; k < len; k++) mrbbc_ary_push(&result, &ary_of(recv)->items[k]);
+    gc_unprotect(mark);
+    *dst = result;
+    return;
+  }
   if (which == MRBBC_A_SLICE && argc == 1) {
     mrbbc_getidx(dst, recv, &args[0]);
     return;
@@ -4930,9 +4948,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   long i, original_len;
   int chars = method == MRBBC_I_EACH_CHAR;
   int bytes = method == MRBBC_I_EACH_BYTE || chars;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
+  const char *name = method == MRBBC_I_SELECT ? "select" : method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : chars ? "each_char" : "each_byte";
+  if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];

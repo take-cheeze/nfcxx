@@ -310,6 +310,22 @@ semantics use the pinned interpreter's `iter_each_char.want`: pinned mruby reads
 length during iteration. The backend fixture checks this difference under GC stress in all layouts. The mandatory
 SSA parser world now also calls the unchanged digit predicate for every flattened atom.
 
+### Native SSA block queries and Array drop/select
+
+The mandatory `pathb_ssa_blocks` world compiles the unchanged `SsaFn#phis_of` and `#terminator` methods from
+`scripts/pathb-ssa-structurize.rb`. A small synthetic constructor supplies block storage; this is method coverage,
+not native compilation of `SsaFn#initialize`. The 73 inputs include empty blocks, phi/let mixtures, nested non-phi
+forms, branch/return/switch terminators and 64 generated statement sequences (438 comparisons across all layouts
+with normal/stress GC). It also checks Array#drop on the parsed statement lists.
+
+Array#drop with one Integer/Float count returns a fresh shallow array, including frozen receivers, zero/past-end
+counts and large positive bounds. Negative counts raise ArgumentError; the minimum signed-64 count raises
+RangeError as pinned mruby does. Custom to_int coercion and block/other arity forms remain refused.
+Array#select with an explicit block uses the existing filter iterator, preserving truthy/nil/false decisions,
+block control flow and user-method overrides. Backend fixtures cover copy identity, frozen state, float counts,
+empty selections, overrides and block next/break under GC stress in all layouts. Runtime-error fixtures check
+negative/minimum/wrong-type drop counts, unsupported coercion and invalid select blocks.
+
 ### Native SSA type-zero helpers
 
 The mandatory `pathb_ssa_types` world compiles the unchanged `strip_const` and `zero_of` helpers with the
@@ -322,7 +338,7 @@ aggregate/pointer types, 64-level const recursion, unsupported void/aggregate/ar
 forms and malformed type shapes. Batched inputs check repeated calls and partial output before refusal. This
 extends native coverage of the actual type helpers without changing their type rules or runtime behavior.
 `SsaFn` construction, graph algorithms, structuring passes and the full CLI remain future work; the function
-constructor still needs Array drop/select/uniq/concat support.
+constructor still needs Array uniq/concat support.
 
 ### Uncaught exception class raises
 

@@ -716,9 +716,12 @@ bool regex_method(const std::string &name, int &which) {
 // argument range (lo..hi positional arguments); false for any other name. fetch takes an optional default, delete one
 // key, and [] one index or a beg/len pair (a block form of fetch and delete runs the block, so the caller refuses one;
 // a block given to [] is ignored, as mruby's does). A splat call (n = 15) is refused by the caller, as are keywords.
-constexpr int kAFetch = 0, kADelete = 1, kASlice = 2;
+constexpr int kAFetch = 0, kADelete = 1, kASlice = 2, kADrop = 3;
 bool acc_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) {
-  if (name == "fetch") {
+  if (name == "drop") {
+    code = kADrop;
+    lo = hi = 1;
+  } else if (name == "fetch") {
     code = kAFetch;
     lo = 1, hi = 2;
   } else if (name == "delete") {
@@ -1460,7 +1463,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "flat_map" || name == "filter_map" || name == "each_byte" || name == "each_char");
+                          name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
@@ -1603,7 +1606,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
-                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : 10;
+                       name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1666,7 +1669,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
   for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
-                        "respond_to?", "round", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
+                        "respond_to?", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
