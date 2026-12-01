@@ -275,6 +275,19 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  /* the object's data field and DATA_PTR are one storage: a write to either is read through the other */
+  {
+    int *p1 = (int *)malloc(sizeof(int)), *p2 = (int *)malloc(sizeof(int));
+    *p1 = 1;
+    *p2 = 2;
+    RData *rd = mrb_data_object_alloc(&M, box_cls, p1, &box_type);
+    mrb_value rv = mrb_obj_value(rd);
+    check(rd->data == DATA_PTR(rv) && (int *)DATA_PTR(rv) == p1, "the data field and DATA_PTR agree on the pointer");
+    rd->data = p2;
+    check((int *)DATA_PTR(rv) == p2, "a write to the data field is read through DATA_PTR");
+    DATA_PTR(rv) = p1;
+    check(rd->data == p1, "a write through DATA_PTR is in the data field");
+  }
   check(box_releases == 0, "no Box is released while live");
 
   third = mrb_ary_entry(out, -1);

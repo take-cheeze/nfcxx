@@ -392,8 +392,11 @@ typedef struct mrb_data_type {
   const char *const *ivar_names;  /* not used here: each ivar carries its name */
 } mrb_data_type;
 
+/* The box's pointer is the C data's: slot is where it lives. For an object of mrb_data_object_alloc that is the object's own
+ * data field, so DATA_PTR and a direct write of the field (RData::data) are one storage. */
 typedef struct nfcx_data_box {
-  void *p;
+  void *own;
+  void **slot;
   const mrb_data_type *t;
 } nfcx_data_box;
 
@@ -402,7 +405,7 @@ static const char nfcx_data_ivar[] = "__nfcx_data";
 
 static inline void nfcx_data_release(void *box_v) {
   nfcx_data_box *b = (nfcx_data_box *)box_v;
-  if (b->t != NULL && b->t->dfree != NULL && b->p != NULL) b->t->dfree(nfcx_M, b->p);
+  if (b->t != NULL && b->t->dfree != NULL && (*b->slot) != NULL) b->t->dfree(nfcx_M, (*b->slot));
   free(b);
 }
 
@@ -413,7 +416,7 @@ static inline void nfcx_data_mark(void *box_v) {
   if (b->t == NULL || b->t->ivars == NULL) return;
   for (i = 0; i < b->t->ivar_count; i++)
     if (b->t->ivars[i].kind == MRB_DATA_IVAR_VALUE)
-      mrbbc_gc_mark((const MV *)((const char *)b->p + b->t->ivars[i].offset));
+      mrbbc_gc_mark((const MV *)((const char *)(*b->slot) + b->t->ivars[i].offset));
 }
 
 static inline nfcx_data_box *nfcx_data_box_of(mrb_value v) {
@@ -426,7 +429,8 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   nfcx_data_box *b = (nfcx_data_box *)malloc(sizeof *b);
   mrb_value box;
   if (b == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  b->p = p;
+  b->own = p;
+  b->slot = &b->own;
   b->t = t;
   mrbbc_foreign_new_marked(&box, &nfcx_data_domain_tag, b, nfcx_data_release, nfcx_data_mark);
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
@@ -434,8 +438,12 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
 
 static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
   RObject *o = mrb_obj_alloc(M, MRB_TT_DATA, c);
+  nfcx_data_box *b;
   mrb_data_init(o->v, p, t);
+  b = nfcx_data_box_of(o->v);
+  b->slot = &o->data;  /* the object's own field is the pointer from now on */
   o->data = p;
+  o->type = t;
   return o;
 }
 
@@ -444,7 +452,7 @@ static inline void *mrb_data_check_get_ptr(mrb_state *M, mrb_value v, const mrb_
   (void)M;
   b = nfcx_data_box_of(v);
   if (b == NULL || (t != NULL && b->t != t)) return NULL;
-  return b->p;
+  return (*b->slot);
 }
 static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t) {
   void *p = mrb_data_check_get_ptr(M, v, t);
@@ -457,7 +465,7 @@ static inline void *nfcx_data_ptr(RObject *o) { return nfcx_data_ptr(o->v); }
 static inline void *&nfcx_data_ptr_ref(mrb_value v) {
   nfcx_data_box *b = nfcx_data_box_of(v);
   if (b == NULL) mrbbc_raise("TypeError", "wrong argument type (not C data)");
-  return b->p;
+  return (*b->slot);
 }
 static inline void *&nfcx_data_ptr_ref(RObject *o) { return nfcx_data_ptr_ref(o->v); }
 #define DATA_PTR(d) nfcx_data_ptr_ref(d)
@@ -487,7 +495,7 @@ static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *nam
     return out;
   }
   {
-    const char *p = (const char *)b->p + s->offset;
+    const char *p = (const char *)(*b->slot) + s->offset;
     switch (s->kind) {
       case MRB_DATA_IVAR_VALUE: return *(const mrb_value *)p;
       case MRB_DATA_IVAR_INT: return mrb_fixnum_value(*(const mrb_int *)p);
@@ -512,7 +520,7 @@ static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mr
     return;
   }
   {
-    char *p = (char *)b->p + s->offset;
+    char *p = (char *)(*b->slot) + s->offset;
     switch (s->kind) {
       case MRB_DATA_IVAR_VALUE: *(mrb_value *)p = v; break;
       case MRB_DATA_IVAR_INT: *(mrb_int *)p = mrb_as_int(M, v); break;
@@ -823,5 +831,29 @@ static inline double mrb_as_float(mrb_state *M, mrb_value v) {
   (void)M;
   return mrb_float(v);
 }
+
+/* ---- the fork's heap and string internals, for the libraries that read them (lcf: mapped files) ----
+ * A string here owns its bytes (mrb_str_new copies them), so no string is NOFREE and nothing refers into a mapped file: the
+ * heap walk calls nothing, and the symbol table is empty. */
+#define MRB_EACH_OBJ_OK 0
+#define MRB_EACH_OBJ_BREAK 1
+typedef struct RString {
+  uint32_t flags;
+  union {
+    struct {
+      char *ptr;
+      mrb_int len;
+    } heap;
+  } as;
+} RString;
+#define RSTR_EMBED_P(s) (((s)->flags & 1u) != 0)
+#define RSTR_NOFREE_P(s) (((s)->flags & 2u) != 0)
+static inline RString *mrb_str_ptr(mrb_value v) {
+  static RString copy_header;  /* flags 0: an owned copy, not NOFREE */
+  (void)v;
+  return &copy_header;
+}
+typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
+static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
 
 #endif
