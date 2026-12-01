@@ -1370,6 +1370,18 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext
 check test "$rc" -eq 2
 check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
 
+# 2i. GetOpenFile and rb_io_t (nio4r's fptr->fd): converted to nfcx_io_fptr, which the fork's IO data type backs. The generated
+# code is checked by a syntax-only compile against the fork's headers (when the fork is present; SKIP otherwise)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_fptr tools/cext2mrbgem/fixtures/api_io_fptr/ext/api_io_fptr "$work/api_io_fptr" > "$work/api_io_fptr.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_io_fptr/include/nfcx_io.h"
+check grep -qF '((fptr) = nfcx_io_fptr(mrb, io), 0);' "$work/api_io_fptr/src/api_io_fptr.c"
+if [ -d "$enc_mr/mrbgems/mruby-io/include" ]; then
+  check gcc -std=gnu99 -fsyntax-only -Werror=implicit-function-declaration -I "$work/api_io_fptr/include" -I "$enc_mr/include" -I "$enc_mr/mrbgems/mruby-io/include" -I "$enc_mr/mrbgems/mruby-encoding/include" "$work/api_io_fptr/src/api_io_fptr.c"
+else
+  echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
+fi
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
