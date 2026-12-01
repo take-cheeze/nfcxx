@@ -1,7 +1,7 @@
 /* Lean LCNF Path B runtime: owns Lean value semantics (see leanrt.h).
- * Small Nat (63-bit, non-negative) is the inline fast path; anything wider goes
- * through GMP when available (LEANRT_HAVE_GMP, like BIGNUM=gmp in docs/notes/astro.md),
- * else wraps (BIGNUM=wrap). */
+ * A value is one word: a scalar (odd) holds a 63-bit Nat, Bool or Unit; an even pointer is a heap object
+ * with a {rc, kind} header. Anything wider than 63 bits goes through GMP when available (LEANRT_HAVE_GMP,
+ * like BIGNUM=gmp in docs/notes/astro.md), else wraps (BIGNUM=wrap). */
 #define _POSIX_C_SOURCE 200809L
 #include <dlfcn.h>
 #include <errno.h>
@@ -22,37 +22,57 @@
 #include <gmp.h>
 #endif
 
-/* Heap layouts (rc first, like Lean). Defined up front: inc/dec/free below
- * need them, and capture/cstore/field need inc. */
-typedef struct Clo {
+/* Heap layouts: every object starts with {rc, kind}, so a pointer value can be counted without a type. */
+typedef struct Hdr {
   int64_t rc;
+  int64_t kind;
+} Hdr;
+
+typedef struct Ctor {
+  Hdr h;
+  int64_t tag;
+  int64_t nfields;
+  LO fields[];
+} Ctor;
+
+typedef struct Clo {
+  Hdr h;
   int64_t fn;
   int64_t arity;
   int64_t ncaps;
   LO caps[];
 } Clo;
 
-typedef struct Ctor {
-  int64_t rc;
-  int64_t tag;
-  int64_t nfields;
-  LO fields[];
-} Ctor;
+/* Strings: header, length, then NUL-terminated chars. Immutable: shared via inc, freed at zero. */
+typedef struct Str {
+  Hdr h;
+  int64_t len;
+  char chars[];
+} Str;
 
-/* RC: every slot holds one owned reference (or UNBOUND); small values need no
- * counting. inc shares (caller keeps its ref, new owner takes one); dec
- * releases, freeing heap objects at zero and cascading to their children.
- * Bignums carry their rc in a header before the mpz (LO has no room for it). */
-typedef struct BigNum {
-  int64_t rc;
+/* Bignums carry their rc in the header before the mpz. */
 #ifdef LEANRT_HAVE_GMP
+typedef struct BigNum {
+  Hdr h;
   mpz_t v;
-#endif
 } BigNum;
+#else
+typedef struct BigNum {
+  Hdr h;
+} BigNum;
+#endif
+
+static Hdr *hdr_of(LO w) { return (Hdr *)(uintptr_t)w; }
+
+static int is_kind(LO w, int64_t kind) { return LEANRT_IS_HEAP(w) && hdr_of(w)->kind == kind; }
+
+static const char *str_chars(LO w) { return ((Str *)(uintptr_t)w)->chars; }
+
+static int64_t str_len(LO w) { return ((Str *)(uintptr_t)w)->len; }
 
 /* Cell pools: constructor and closure cells with up to CELL_MAX_SLOTS LO slots come from per-size free
- * lists instead of malloc/free, which dominated allocation-heavy loops. The module runs on one thread
- * (driver.c), so the lists need no locking. Freed cells keep their memory for reuse. */
+ * lists instead of malloc/free. The module runs on one thread (driver.c), so the lists need no locking.
+ * Freed cells keep their memory for reuse. */
 #define CELL_MAX_SLOTS 4
 typedef struct FreeCell {
   struct FreeCell *next;
@@ -79,126 +99,78 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
   lists[slots] = c;
 }
 
-/* Strings: rc header + NUL-terminated chars; LO holds the char* in a and the
- * length in b. Immutable: shared via inc, freed (chars + header) at zero. */
-typedef struct StrHead {
-  int64_t rc;
-  char chars[];
-} StrHead;
-
-static const char *str_chars(const LO *o) { return (const char *)o->a; }
-
-static StrHead *str_head(const char *p) { return (StrHead *)(p - sizeof(int64_t)); }
-
-/* Heap tags are CTOR..STRING (4..7); everything else (small/unit/bool/world/result, UNBOUND) has no count.
- * The fast paths below only test the tag and the pointer, so a small value costs one compare; the
- * counting itself is out of line (cold for the common small case). */
-#define LEANRT_IS_HEAP_TAG(t) ((uint64_t)((t) - LEANRT_CTOR) <= (uint64_t)(LEANRT_STRING - LEANRT_CTOR))
-
-static void leanrt_inc_heap(LO *o) __attribute__((noinline));
-static void leanrt_dec_heap(LO *o) __attribute__((noinline));
-static void leanrt_free_obj(LO *o);
-
-static void leanrt_inc_heap(LO *o) {
-  switch (o->tag) {
-    case LEANRT_CTOR:
-      ((Ctor *)o->a)->rc++;
-      break;
-    case LEANRT_CLOSURE:
-      ((Clo *)o->a)->rc++;
-      break;
-    case LEANRT_BIGNUM:
-      ((BigNum *)o->a)->rc++;
-      break;
-    case LEANRT_STRING:
-      str_head(str_chars(o))->rc++;
-      break;
-  }
-}
-
+/* RC. inc shares; dec releases and frees at zero, clearing the slot it released. */
 void leanrt_inc(LO *o) {
-  if (LEANRT_IS_HEAP_TAG(o->tag) && o->a) leanrt_inc_heap(o);
+  LO w = *o;
+  if (LEANRT_IS_HEAP(w)) hdr_of(w)->rc++;
 }
 
-static void leanrt_dec_heap(LO *o) {
-  int64_t *rcp;
-  switch (o->tag) {
-    case LEANRT_CTOR:
-      rcp = &((Ctor *)o->a)->rc;
-      break;
-    case LEANRT_CLOSURE:
-      rcp = &((Clo *)o->a)->rc;
-      break;
-    case LEANRT_BIGNUM:
-      rcp = &((BigNum *)o->a)->rc;
-      break;
-    default:  // LEANRT_STRING
-      rcp = &str_head(str_chars(o))->rc;
-      break;
+static void free_obj(LO w);
+
+__attribute__((noinline)) static void dec_heap(LO *o) {
+  Hdr *h = hdr_of(*o);
+  if (--h->rc == 0) {
+    free_obj(*o);
+    *o = 0;
   }
-  if (--(*rcp) == 0) leanrt_free_obj(o);
 }
 
 void leanrt_dec(LO *o) {
-  if (LEANRT_IS_HEAP_TAG(o->tag) && o->a) leanrt_dec_heap(o);
+  if (LEANRT_IS_HEAP(*o)) dec_heap(o);
 }
 
-static void leanrt_free_obj(LO *o) {
-  if (o->tag == LEANRT_CTOR) {
-    Ctor *c = (Ctor *)o->a;
+static void free_obj(LO w) {
+  Hdr *h = hdr_of(w);
+  if (h->kind == LEANRT_CTOR) {
+    Ctor *c = (Ctor *)h;
     for (long i = 0; i < c->nfields; i++) leanrt_dec(&c->fields[i]);
     cell_free(g_free_ctor, c, c->nfields > 0 ? (size_t)c->nfields : 1);
-  } else if (o->tag == LEANRT_CLOSURE) {
-    Clo *c = (Clo *)o->a;
+  } else if (h->kind == LEANRT_CLOSURE) {
+    Clo *c = (Clo *)h;
     for (long i = 0; i < c->ncaps; i++) leanrt_dec(&c->caps[i]);
     cell_free(g_free_clo, c, c->ncaps > 0 ? (size_t)c->ncaps : 1);
-  } else if (o->tag == LEANRT_BIGNUM) {
+  } else if (h->kind == LEANRT_BIGNUM) {
 #ifdef LEANRT_HAVE_GMP
-    BigNum *b = (BigNum *)o->a;
+    BigNum *b = (BigNum *)h;
     mpz_clear(b->v);
     free(b);
 #else
-    (void)o;
+    free(h);
 #endif
-  } else if (o->tag == LEANRT_STRING) {
-    free(str_head(str_chars(o)));
+  } else if (h->kind == LEANRT_STRING) {
+    free(h);
   }
-  o->tag = LEANRT_UNBOUND;
-  o->a = 0;
-  o->b = 0;
 }
 
-int leanrt_is_exclusive(LO *o) {
-  if (o->tag == LEANRT_CTOR && o->a) return ((Ctor *)o->a)->rc <= 1;
-  if (o->tag == LEANRT_CLOSURE && o->a) return ((Clo *)o->a)->rc <= 1;
-  if (o->tag == LEANRT_BIGNUM && o->a) return ((BigNum *)o->a)->rc <= 1;
-  if (o->tag == LEANRT_STRING && o->a) return str_head(str_chars(o))->rc <= 1;
-  return 1;
+int leanrt_is_exclusive(LO *o) { return !LEANRT_IS_HEAP(*o) || hdr_of(*o)->rc <= 1; }
+
+/* Strings: copy bytes into a fresh heap object (immutable, shared). `len` excludes the NUL. */
+static LO new_str(const char *a, long la, const char *b, long lb) {
+  Str *s = malloc(sizeof(Str) + (size_t)(la + lb) + 1);
+  if (!s) leanrt_panic("out of memory");
+  s->h.rc = 1;
+  s->h.kind = LEANRT_STRING;
+  s->len = la + lb;
+  if (la) memcpy(s->chars, a, (size_t)la);
+  if (lb) memcpy(s->chars + la, b, (size_t)lb);
+  s->chars[la + lb] = 0;
+  return (LO)(uintptr_t)s;
 }
 
-/* Strings: copy bytes into a fresh rc-headed buffer (immutable, shared).
- * `len` excludes the NUL; the stored copy is NUL-terminated for C use. */
 void leanrt_string_lit(LO *dst, const char *bytes, long len) {
   if (!bytes || len < 0) leanrt_panic("bad string literal");
-  StrHead *h = malloc(sizeof(StrHead) + (size_t)len + 1);
-  if (!h) leanrt_panic("out of memory");
-  h->rc = 1;
-  memcpy(h->chars, bytes, (size_t)len);
-  h->chars[len] = 0;
-  dst->tag = LEANRT_STRING;
-  dst->a = (int64_t)h->chars;
-  dst->b = len;
+  *dst = new_str(bytes, len, "", 0);
 }
 
-/* String.push s c: append the UTF-8 encoding of the codepoint c (a small Nat holding a
- * Char's UInt32 value). Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a
- * Char and panic. */
+/* String.push s c: append the UTF-8 encoding of the codepoint c (a scalar holding a Char's UInt32 value).
+ * Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a Char and panic. */
 void leanrt_string_push(LO *dst, LO *argv) {
-  LO *a = &argv[0], *c = &argv[1];
-  if (a->tag != LEANRT_STRING) leanrt_panic("push onto a non-String value");
-  if (c->tag != LEANRT_SMALL_NAT || c->a < 0 || c->a > 0x10FFFF || (c->a >= 0xD800 && c->a <= 0xDFFF))
-    leanrt_panic("push of a non-Char value");
-  unsigned long cp = (unsigned long)c->a;
+  LO a = argv[0], c = argv[1];
+  if (!is_kind(a, LEANRT_STRING)) leanrt_panic("push onto a non-String value");
+  if (!LEANRT_IS_SCALAR(c)) leanrt_panic("push of a non-Char value");
+  int64_t cv = LEANRT_UNBOX(c);
+  if (cv < 0 || cv > 0x10FFFF || (cv >= 0xD800 && cv <= 0xDFFF)) leanrt_panic("push of a non-Char value");
+  unsigned long cp = (unsigned long)cv;
   char enc[4];
   int n;
   if (cp < 0x80) { enc[0] = (char)cp; n = 1; }
@@ -210,138 +182,107 @@ void leanrt_string_push(LO *dst, LO *argv) {
     enc[0] = (char)(0xF0 | (cp >> 18)); enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
     enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); enc[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
   }
-  long la = a->b;
-  StrHead *h = malloc(sizeof(StrHead) + (size_t)(la + n) + 1);
-  if (!h) leanrt_panic("out of memory");
-  h->rc = 1;
-  memcpy(h->chars, str_chars(a), (size_t)la);
-  memcpy(h->chars + la, enc, (size_t)n);
-  h->chars[la + n] = 0;
-  dst->tag = LEANRT_STRING;
-  dst->a = (int64_t)h->chars;
-  dst->b = la + n;
+  *dst = new_str(str_chars(a), str_len(a), enc, n);
 }
 
 void leanrt_string_append(LO *dst, LO *argv) {
-  LO *a = &argv[0], *b = &argv[1];
-  if (a->tag != LEANRT_STRING || b->tag != LEANRT_STRING) leanrt_panic("append of a non-String value");
-  long la = a->b, lb = b->b;
-  StrHead *h = malloc(sizeof(StrHead) + (size_t)(la + lb) + 1);
-  if (!h) leanrt_panic("out of memory");
-  h->rc = 1;
-  memcpy(h->chars, str_chars(a), (size_t)la);
-  memcpy(h->chars + la, str_chars(b), (size_t)lb);
-  h->chars[la + lb] = 0;
-  dst->tag = LEANRT_STRING;
-  dst->a = (int64_t)h->chars;
-  dst->b = la + lb;
+  LO a = argv[0], b = argv[1];
+  if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("append of a non-String value");
+  *dst = new_str(str_chars(a), str_len(a), str_chars(b), str_len(b));
 }
 
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
 static void make_ok(LO *dst, LO *val, LO *world) {
   Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
   if (!c) leanrt_panic("out of memory");
-  c->rc = 1;
+  c->h.rc = 1;
+  c->h.kind = LEANRT_CTOR;
   c->tag = 0;  // EStateM.Result.ok
   c->nfields = 2;
   c->fields[0] = *val;
   leanrt_inc(&c->fields[0]);
   c->fields[1] = *world;
   leanrt_inc(&c->fields[1]);
-  dst->tag = LEANRT_CTOR;
-  dst->a = (int64_t)c;
-  dst->b = 0;
+  *dst = (LO)(uintptr_t)c;
 }
 
 /* IO.print for String messages: prints (no newline), returns ok. */
 void leanrt_io_print(LO *dst, LO *argv) {
-  LO *msg = &argv[0], *world = &argv[1];
-  if (msg->tag != LEANRT_STRING) leanrt_panic("print of a non-String value not lowered yet");
-  fputs(str_chars(msg), stdout);
-  LO unit = {LEANRT_UNIT, 0, 0};
-  make_ok(dst, &unit, world);
+  LO msg = argv[0], world = argv[1];
+  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic("print of a non-String value not lowered yet");
+  fwrite(str_chars(msg), 1, (size_t)str_len(msg), stdout);
+  LO unit = LEANRT_BOX(0);
+  make_ok(dst, &unit, &world);
 }
 
-/* IO.println for String messages: prints + newline, returns
- * `EStateM.Result.ok ((), world)` (cidx 0, fields [value, world]) so `bind`
- * sees success and threads the same world token through. Non-String messages
- * are refused loudly (ToString on other types is not lowered yet). */
+/* IO.println for String messages: prints + newline, returns `EStateM.Result.ok ((), world)` so `bind` sees
+ * success and threads the same world token through. Non-String messages are refused loudly. */
 void leanrt_io_println(LO *dst, LO *argv) {
-  LO *msg = &argv[0], *world = &argv[1];
-  if (msg->tag != LEANRT_STRING) leanrt_panic("println of a non-String value not lowered yet");
-  fputs(str_chars(msg), stdout);
+  LO msg = argv[0], world = argv[1];
+  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic("println of a non-String value not lowered yet");
+  fwrite(str_chars(msg), 1, (size_t)str_len(msg), stdout);
   fputc('\n', stdout);
-  LO unit = {LEANRT_UNIT, 0, 0};
-  make_ok(dst, &unit, world);
+  LO unit = LEANRT_BOX(0);
+  make_ok(dst, &unit, &world);
 }
 
-/* IO.sleep: sleep ms milliseconds (UInt32 payload, small-compatible), then
- * return `ok ((), world)`. Uses nanosleep; EINTR retries. */
+/* IO.sleep: sleep ms milliseconds (a scalar), then return `ok ((), world)`. EINTR retries. */
 void leanrt_io_sleep(LO *dst, LO *argv) {
-  LO *ms = &argv[0], *world = &argv[1];
-  if (ms->tag != LEANRT_SMALL_NAT || ms->a < 0) leanrt_panic("sleep of a non-Nat value not lowered yet");
+  LO ms = argv[0], world = argv[1];
+  if (!LEANRT_IS_SCALAR(ms)) leanrt_panic("sleep of a non-Nat value not lowered yet");
+  int64_t v = LEANRT_UNBOX(ms);
   struct timespec ts;
-  ts.tv_sec = (time_t)(ms->a / 1000);
-  ts.tv_nsec = (long)((ms->a % 1000) * 1000000L);
+  ts.tv_sec = (time_t)(v / 1000);
+  ts.tv_nsec = (long)((v % 1000) * 1000000L);
   while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
   }
-  LO unit = {LEANRT_UNIT, 0, 0};
-  make_ok(dst, &unit, world);
+  LO unit = LEANRT_BOX(0);
+  make_ok(dst, &unit, &world);
 }
 
-/* IO.getEnv: lookup (no liftM — the wrapper produces an IO action directly).
- * Returns `ok (some lit)` or `ok none` (small 0), threading the world. */
+/* IO.getEnv: `ok (some lit)` or `ok none` (scalar 0), threading the world. */
 void leanrt_io_getenv(LO *dst, LO *argv) {
-  LO *name = &argv[0], *world = &argv[1];
-  if (name->tag != LEANRT_STRING) leanrt_panic("getEnv of a non-String value not lowered yet");
+  LO name = argv[0], world = argv[1];
+  if (!is_kind(name, LEANRT_STRING)) leanrt_panic("getEnv of a non-String value not lowered yet");
   const char *v = getenv(str_chars(name));
   LO opt;
   if (!v) {
-    opt.tag = LEANRT_SMALL_NAT;
-    opt.a = 0;  // Option.none (nullary cidx 0)
-    opt.b = 0;
+    opt = LEANRT_BOX(0);  // Option.none (nullary cidx 0)
   } else {
     LO lit;
     leanrt_string_lit(&lit, v, (long)strlen(v));
     Ctor *c = malloc(sizeof(Ctor) + sizeof(LO));
     if (!c) leanrt_panic("out of memory");
-    c->rc = 1;
+    c->h.rc = 1;
+    c->h.kind = LEANRT_CTOR;
     c->tag = 1;  // Option.some
     c->nfields = 1;
     c->fields[0] = lit;
-    opt.tag = LEANRT_CTOR;
-    opt.a = (int64_t)c;
-    opt.b = 0;
+    opt = (LO)(uintptr_t)c;
   }
-  make_ok(dst, &opt, world);
+  make_ok(dst, &opt, &world);
   leanrt_dec(&opt);  // make_ok inc'd; drop our reference
 }
 
-/* Closures: heap objects with a refcount (inc on capture, above).
- * leanf_apply is defined by the compiled module (a switch on fn_id emitted
- * by tools/lean/lean_lower). */
+/* Closures: heap objects with a refcount. leanf_apply is defined by the compiled module (a switch on fn_id
+ * emitted by tools/lean/lean_lower). */
 void leanrt_closure(LO *dst, long fn_id, long arity, long ncap) {
   if (ncap < 0 || arity < ncap) leanrt_panic("bad closure arity");
   size_t slots = ncap > 0 ? (size_t)ncap : 1;
   Clo *c = cell_alloc(g_free_clo, sizeof(Clo) + slots * sizeof(LO), slots);
   if (!c) leanrt_panic("out of memory");
-  c->rc = 1;
+  c->h.rc = 1;
+  c->h.kind = LEANRT_CLOSURE;
   c->fn = fn_id;
   c->arity = arity;
   c->ncaps = ncap;
-  for (long i = 0; i < ncap; i++) {
-    c->caps[i].tag = LEANRT_UNBOUND;
-    c->caps[i].a = 0;
-    c->caps[i].b = 0;
-  }
-  dst->tag = LEANRT_CLOSURE;
-  dst->a = (int64_t)c;
-  dst->b = 0;
+  for (long i = 0; i < ncap; i++) c->caps[i] = 0;
+  *dst = (LO)(uintptr_t)c;
 }
 
 void leanrt_capture(LO *dst, long i, LO *v) {
-  if (dst->tag != LEANRT_CLOSURE) leanrt_panic("capture into a non-closure");
-  Clo *c = (Clo *)dst->a;
+  if (!is_kind(*dst, LEANRT_CLOSURE)) leanrt_panic("capture into a non-closure");
+  Clo *c = (Clo *)(uintptr_t)*dst;
   if (i < 0 || i >= c->ncaps) leanrt_panic("capture out of range");
   leanrt_dec(&c->caps[i]);  // release any previous value (UNBOUND is a no-op)
   c->caps[i] = *v;
@@ -351,10 +292,9 @@ void leanrt_capture(LO *dst, long i, LO *v) {
 void leanf_apply(long fn_id, LO *dst, LO *argv);
 
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
-  if (fn->tag != LEANRT_CLOSURE) leanrt_panic("apply of a non-closure value");
-  Clo *c = (Clo *)fn->a;
-  if (c->ncaps + nargs != c->arity)
-    leanrt_panic("arity mismatch in function application");
+  if (!is_kind(*fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
+  Clo *c = (Clo *)(uintptr_t)*fn;
+  if (c->ncaps + nargs != c->arity) leanrt_panic("arity mismatch in function application");
   LO *full = malloc((size_t)c->arity * sizeof(LO));
   if (!full && c->arity > 0) leanrt_panic("out of memory");
   for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
@@ -363,49 +303,42 @@ void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
   free(full);
 }
 
-/* World token: unique per call (a counter). Results carry the payload inline. */
+/* World token: unique per call (a counter). The IR boxes it as a scalar. */
 static long g_world_next = 1;
 
 long leanrt_world_token(void) { return g_world_next++; }
 
+/* IO.monoMsNow: `Result.ok (ms, world)`. */
 void leanrt_io_monomsnow(LO *dst, LO *world) {
-  (void)world;
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-  dst->tag = LEANRT_RESULT_OK;
-  dst->a = ms;
-  dst->b = 0;
+  LO v = LEANRT_BOX(ms);
+  make_ok(dst, &v, world);
 }
 
-/* Heap constructors for general inductives. Layout mirrors closures: a header
- * plus a flexible field array. Field stores take ownership (inc); freeing a
- * constructor decs its fields (cascade in leanrt_free_obj, above). */
+/* Heap constructors for general inductives: a header plus a flexible field array. Field stores take
+ * ownership (inc); freeing a constructor decs its fields (cascade in free_obj). */
 void leanrt_ctor(LO *dst, long tag, long nfields) {
   if (nfields < 0) leanrt_panic("bad constructor arity");
   size_t slots = nfields > 0 ? (size_t)nfields : 1;
   Ctor *c = cell_alloc(g_free_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
   if (!c) leanrt_panic("out of memory");
-  c->rc = 1;
+  c->h.rc = 1;
+  c->h.kind = LEANRT_CTOR;
   c->tag = tag;
   c->nfields = nfields;
-  for (long i = 0; i < nfields; i++) {
-    c->fields[i].tag = LEANRT_UNBOUND;
-    c->fields[i].a = 0;
-    c->fields[i].b = 0;
-  }
-  dst->tag = LEANRT_CTOR;
-  dst->a = (int64_t)c;
-  dst->b = 0;
+  for (long i = 0; i < nfields; i++) c->fields[i] = 0;
+  *dst = (LO)(uintptr_t)c;
 }
 
-static Ctor *as_ctor(const LO *o, const char *what) {
-  if (o->tag != LEANRT_CTOR || o->a == 0) leanrt_panic(what);
-  return (Ctor *)o->a;
+static Ctor *as_ctor(LO w, const char *what) {
+  if (!is_kind(w, LEANRT_CTOR)) leanrt_panic(what);
+  return (Ctor *)(uintptr_t)w;
 }
 
 void leanrt_cstore(LO *dst, long i, LO *v) {
-  Ctor *c = as_ctor(dst, "store into a non-constructor");
+  Ctor *c = as_ctor(*dst, "store into a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
   leanrt_dec(&c->fields[i]);  // release any previous value (UNBOUND is a no-op)
   c->fields[i] = *v;
@@ -413,54 +346,47 @@ void leanrt_cstore(LO *dst, long i, LO *v) {
 }
 
 void leanrt_cfield(LO *dst, LO *src, long i) {
-  Ctor *c = as_ctor(src, "projection of a non-constructor");
+  Ctor *c = as_ctor(*src, "projection of a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
   *dst = c->fields[i];
   leanrt_inc(dst);  // the destination slot owns a reference now
 }
 
 void leanrt_ctag(LO *dst, LO *src) {
-  /* Nullary constructors are small payloads (their cidx); fieldful ones live on
-   * the heap. Either way the result is the constructor index as a small Nat. */
+  /* Nullary constructors are scalars (their cidx); fieldful ones live on the heap. Either way the result
+   * is the constructor index as a scalar Nat. */
   int64_t tag;
-  if (src->tag == LEANRT_CTOR) {
-    if (src->a == 0) leanrt_panic("tag of a null constructor");
-    tag = ((Ctor *)src->a)->tag;
-  } else if (src->tag == LEANRT_SMALL_NAT) {
-    tag = src->a;
+  if (is_kind(*src, LEANRT_CTOR)) {
+    tag = ((Ctor *)(uintptr_t)*src)->tag;
+  } else if (LEANRT_IS_SCALAR(*src)) {
+    tag = LEANRT_UNBOX(*src);
   } else {
     leanrt_panic("tag of a non-constructor");
     tag = -1;
   }
-  dst->tag = LEANRT_SMALL_NAT;
-  dst->a = tag;
-  dst->b = 0;
+  *dst = LEANRT_BOX(tag);
 }
 
-/* Small Nat: 63-bit non-negative payload in a. */
-#define LEANRT_SMALL_MAX ((int64_t)0x7FFFFFFFFFFFFFFFLL)
-
+/* Scalar Nat: 63-bit payload, always non-negative. */
 static int small_nat(const LO *o, int64_t *v) {
-  if (o->tag == LEANRT_SMALL_NAT && o->a >= 0) {
-    *v = o->a;
+  if (LEANRT_IS_SCALAR(*o)) {
+    *v = LEANRT_UNBOX(*o);
     return 1;
   }
   return 0;
 }
 
-static void set_small(LO *dst, int64_t v) {
-  dst->tag = LEANRT_SMALL_NAT;
-  dst->a = v;
-  dst->b = 0;
-}
+static void set_small(LO *dst, int64_t v) { *dst = LEANRT_BOX(v); }
+
+static int __attribute__((unused)) is_bignum(const LO *o) { return is_kind(*o, LEANRT_BIGNUM); }
 
 #ifdef LEANRT_HAVE_GMP
-/* Bignum payload: a BigNum* (rc + mpz) in a, freed by leanrt_dec at zero. */
+/* Bignum payload: a BigNum (rc + mpz) freed by leanrt_dec at zero. */
 static void to_mpz(mpz_t r, const LO *o) {
-  if (o->tag == LEANRT_BIGNUM) {
-    mpz_set(r, ((BigNum *)o->a)->v);
+  if (is_bignum(o)) {
+    mpz_set(r, ((BigNum *)(uintptr_t)*o)->v);
   } else {
-    mpz_set_si(r, o->a);
+    mpz_set_si(r, (long)LEANRT_UNBOX(*o));
   }
 }
 
@@ -471,21 +397,15 @@ static void set_mpz(LO *dst, const mpz_t v) {
   }
   BigNum *b = malloc(sizeof(BigNum));
   if (!b) leanrt_panic("out of memory");
-  b->rc = 1;
+  b->h.rc = 1;
+  b->h.kind = LEANRT_BIGNUM;
   mpz_init_set(b->v, v);
-  dst->tag = LEANRT_BIGNUM;
-  dst->a = (int64_t)b;
-  dst->b = 0;
+  *dst = (LO)(uintptr_t)b;
 }
 
 const void *leanrt_bignum_mpz(const LO *o) {
-#ifdef LEANRT_HAVE_GMP
-  if (o->tag != LEANRT_BIGNUM || o->a == 0) return NULL;
-  return ((const BigNum *)o->a)->v;
-#else
-  (void)o;
-  return NULL;
-#endif
+  if (!is_bignum(o)) return NULL;
+  return ((const BigNum *)(uintptr_t)*o)->v;
 }
 
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
@@ -505,11 +425,15 @@ static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
   set_mpz(dst, r);
   mpz_clears(x, y, r, NULL);
 }
+#else
+const void *leanrt_bignum_mpz(const LO *o) {
+  (void)o;
+  return NULL;
+}
 #endif
 
-/* add/sub/mul with the GMP/div-zero contract of Lean's Nat:
- * both small -> 128-bit checked fast path; else GMP (or wrap without it);
- * Nat subtraction saturates at 0; division/modulo by zero panics. */
+/* add/sub/mul with the GMP/div-zero contract of Lean's Nat: both scalar -> 128-bit checked fast path; else
+ * GMP (or wrap without it); Nat subtraction saturates at 0; division/modulo by zero panics. */
 __attribute__((noinline)) static void nat_binop(LO *dst, const LO *a, const LO *b, char op) {
   int64_t x, y;
   if (small_nat(a, &x) && small_nat(b, &y)) {
@@ -579,9 +503,9 @@ __attribute__((noinline)) static void nat_binop(LO *dst, const LO *a, const LO *
 #endif
 }
 
-/* Exported entry points: both small operands take the inline path (operands are read before dst is
- * written, since dst may alias an argument); anything else goes to nat_binop, which keeps the
- * overflow, bignum and panic rules. */
+/* Exported entry points: both scalar operands take the inline path (operands are read before dst is written,
+ * since dst may alias an argument); anything else goes to nat_binop, which keeps the overflow, bignum and
+ * panic rules. */
 void leanrt_nat_add(LO *dst, LO *a, LO *b) {
   int64_t x, y;
   if (small_nat(a, &x) && small_nat(b, &y) && y <= LEANRT_SMALL_MAX - x) {
@@ -627,8 +551,7 @@ void leanrt_nat_mod(LO *dst, LO *a, LO *b) {
   nat_binop(dst, a, b, '%');
 }
 
-/* Set dst to the 0/1 small-Nat of (a OP b). Bignums compare by value (GMP);
- * anything non-numeric panics, like Lean. */
+/* Set dst to the 0/1 scalar of (a OP b). Bignums compare by value (GMP); anything non-numeric panics. */
 __attribute__((noinline)) static void nat_cmp(LO *dst, const LO *a, const LO *b, char op) {
   int64_t x, y;
   int r;
@@ -638,9 +561,9 @@ __attribute__((noinline)) static void nat_cmp(LO *dst, const LO *a, const LO *b,
 #ifdef LEANRT_HAVE_GMP
     mpz_t gx, gy;
     mpz_inits(gx, gy, NULL);
-    if (a->tag == LEANRT_SMALL_NAT || a->tag == LEANRT_BIGNUM) to_mpz(gx, a);
+    if (LEANRT_IS_SCALAR(*a) || is_bignum(a)) to_mpz(gx, a);
     else leanrt_panic("comparison on a non-Nat value");
-    if (b->tag == LEANRT_SMALL_NAT || b->tag == LEANRT_BIGNUM) to_mpz(gy, b);
+    if (LEANRT_IS_SCALAR(*b) || is_bignum(b)) to_mpz(gy, b);
     else leanrt_panic("comparison on a non-Nat value");
     int c = mpz_cmp(gx, gy);
     r = op == '=' ? (c == 0) : (c < 0);
@@ -677,13 +600,13 @@ void leanrt_panic(const char *msg) {
 }
 
 void leanrt_check_unbound(LO *g, const char *name) {
-  if (g->tag == LEANRT_UNBOUND) {
+  if (*g == 0) {
     fprintf(stderr, "panic: unbound definition '%s'\n", name);
     exit(1);
   }
 }
 
-/* UNBOUND is tag 0 and the payload words are 0, so an all-zero LO is an unbound slot. */
+/* UNBOUND is 0, so an all-zero frame is an unbound frame. */
 void leanrt_init_frame(LO *loc, long n) {
   if (n > 0) memset(loc, 0, (size_t)n * sizeof(LO));
 }
@@ -900,9 +823,9 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       }
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       tier_dec(c, d);
-      if (is_bool) TEMIT(c, "s[%ld].tag=2;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=2;\n", d, d, v, d, d);
-      else if (is_unit) TEMIT(c, "s[%ld].tag=3;s[%ld].a=0;s[%ld].b=0;t[%ld]=3;\n", d, d, d, d);
-      else TEMIT(c, "s[%ld].tag=1;s[%ld].a=%ld;s[%ld].b=0;t[%ld]=1;\n", d, d, v, d, d);
+      if (is_bool) TEMIT(c, "s[%ld]=(((LO)%ld)<<1)|1;t[%ld]=1;\n", d, v, d);
+      else if (is_unit) TEMIT(c, "s[%ld]=1;t[%ld]=1;\n", d, d);
+      else TEMIT(c, "s[%ld]=(((LO)%ld)<<1)|1;t[%ld]=1;\n", d, v, d);
     } else if (!strcmp(op, "add") || !strcmp(op, "sub") || !strcmp(op, "mul") || !strcmp(op, "div") ||
                !strcmp(op, "mod") || !strcmp(op, "eq") || !strcmp(op, "lt")) {
       long d = tier_tok_long(toks, ntok, &pos);
@@ -913,23 +836,22 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       tier_dec(c, d);
       if (!strcmp(op, "eq") || !strcmp(op, "lt")) {
-        TEMIT(c, "{long x=s[%ld].a,y=s[%ld].a;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
-        TEMIT(c, "if(ok){s[%ld].tag=1;s[%ld].a=(x%sy)?1:0;s[%ld].b=0;t[%ld]=1;}\n", d, d,
-              !strcmp(op, "eq") ? "=" : "<", d, d);
-        TEMIT(c, "else{LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(s[%ld].tag==1);}}\n", a, b, op,
+        TEMIT(c, "{long x=(long)(s[%ld]>>1),y=(long)(s[%ld]>>1);int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
+        TEMIT(c, "if(ok){s[%ld]=(((LO)((x%sy)?1:0))<<1)|1;t[%ld]=1;}\n", d,
+              !strcmp(op, "eq") ? "=" : "<", d);
+        TEMIT(c, "else{LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(int)(s[%ld]&1);}}\n", a, b, op,
               d, d, d);
       } else {
-        TEMIT(c, "{__int128 x=s[%ld].a,y=s[%ld].a,r;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
+        TEMIT(c, "{__int128 x=(__int128)(s[%ld]>>1),y=(__int128)(s[%ld]>>1),r;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
         TEMIT(c, "if(ok){");
         if (!strcmp(op, "add")) TEMIT(c, "r=x+y;");
         else if (!strcmp(op, "sub")) TEMIT(c, "r=x-y;if(r<0)r=0;");
         else if (!strcmp(op, "mul")) TEMIT(c, "r=x*y;");
         else if (!strcmp(op, "div")) TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x/y;");
         else TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x%%y;");
-        TEMIT(c, "if(r>=0&&r<=0x7FFFFFFFFFFFFFFFLL){s[%ld].tag=1;s[%ld].a=(long)r;s[%ld].b=0;t[%ld]=1;}\n", d,
-              d, d, d);
+        TEMIT(c, "if(r>=0&&r<=0x7FFFFFFFFFFFFFFFLL){s[%ld]=(((LO)(long)r)<<1)|1;t[%ld]=1;}\n", d, d);
         TEMIT(c, "else ok=0;}\n");
-        TEMIT(c, "if(!ok){LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(s[%ld].tag==1);}}\n", a,
+        TEMIT(c, "if(!ok){LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(int)(s[%ld]&1);}}\n", a,
               b, op, d, d, d);
       }
     } else if (!strcmp(op, "call")) {
@@ -949,18 +871,18 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       /* argv borrows from s[] (valid for the call); callee owns via entry incs. */
       tier_dec(c, d);
-      TEMIT(c, "{LO av[%d];for(long k=0;k<%d;k++){long q;}\n", nargs > 0 ? nargs : 1, nargs);
-      TEMIT(c, "for(long k=0;k<%d;k++)av[k].tag=0,av[k].a=0,av[k].b=0;\n", nargs);
+      TEMIT(c, "{LO av[%d];\n", nargs > 0 ? nargs : 1);
+      TEMIT(c, "for(long k=0;k<%d;k++)av[k]=0;\n", nargs);
       for (int i = 0; i < nargs; i++) {
         if (args[i] < 0) {
-          TEMIT(c, "av[%d].tag=1;av[%d].a=0;av[%d].b=0;\n", i, i, i);
+          TEMIT(c, "av[%d]=1;\n", i);
         } else {
           if (!tier_slot_ok(c, args[i])) return -1;
           TEMIT(c, "av[%d]=s[%ld];\n", i, args[i]);
         }
       }
-      TEMIT(c, "leanrt_note_call(%ld);leanf_%ld(&s[%ld],av);t[%ld]=(s[%ld].tag==1&&s[%ld].a>=0);}\n", f, f,
-            d, d, d, d);
+      TEMIT(c, "leanrt_note_call(%ld);leanf_%ld(&s[%ld],av);t[%ld]=(int)(s[%ld]&1);}\n", f, f,
+            d, d, d);
     } else if (!strcmp(op, "return")) {
       long d = tier_tok_long(toks, ntok, &pos);
       if (d == -2 || !tier_slot_ok(c, d)) return -1;
@@ -995,7 +917,7 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (cond == -2 || !tier_slot_ok(c, cond)) return -1;
       /* (if C (then T...) [(else E...)]). Match generic semantics: trap on
        * non-small conditions (the generic emits an unreachable guard). */
-      TEMIT(c, "{if(s[%ld].tag!=1)leanrt_panic(\"tier: non-small if\");if(s[%ld].a){\n", cond, cond);
+      TEMIT(c, "{if(!(s[%ld]&1))leanrt_panic(\"tier: non-small if\");if(s[%ld]>>1){\n", cond, cond);
       pos = tier_emit_branch(c, toks, ntok, pos, "then");
       if (pos < 0) return -1;
       if (pos < ntok && toks[pos].kind == 0) {
@@ -1018,7 +940,7 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (tier_expect(toks, ntok, &pos, 0) < 0) return -1; /* (body */
       if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, "body")) return -1;
       pos++;
-      TEMIT(c, "{long sv;if(s[%ld].tag!=1)leanrt_panic(\"tier: non-small switch\");sv=s[%ld].a;\n", v, v);
+      TEMIT(c, "{long sv;if(!(s[%ld]&1))leanrt_panic(\"tier: non-small switch\");sv=(long)(s[%ld]>>1);\n", v, v);
       TEMIT(c, "switch(sv){\n");
       c->sw_depth++;
       while (pos < ntok && toks[pos].kind == 0) {
@@ -1160,7 +1082,7 @@ static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
     if (w < 0 || n + (size_t)w >= cap) return -1;                                                             \
     n += (size_t)w;                                                                                           \
   } while (0)
-  EMIT("#include <stdint.h>\ntypedef struct LO{int64_t tag,a,b;}LO;\n");
+  EMIT("#include <stdint.h>\ntypedef uint64_t LO;\n");
   EMIT("extern void leanrt_inc(LO*);extern void leanrt_dec(LO*);\n");
   EMIT("extern void leanrt_nat_add(LO*,LO*,LO*);\nextern void leanrt_nat_sub(LO*,LO*,LO*);\n");
   EMIT("extern void leanrt_nat_mul(LO*,LO*,LO*);\nextern void leanrt_nat_div(LO*,LO*,LO*);\n");
@@ -1174,8 +1096,8 @@ static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
   // Entry guard: all params small-Nat, else miss to generic. This also means
   // entry copies need no incs (smalls); bignums allocated mid-tier are owned
   // by their slots and released by dec-before-write/exit decs.
-  EMIT("for(i=0;i<%ld;i++){if(g[i].tag!=1||g[i].a<0)return 0;s[i]=g[i];t[i]=1;}\n", nparam);
-  EMIT("for(;i<%ld;i++){s[i].tag=0;s[i].a=0;s[i].b=0;t[i]=0;}\n", nlocal);
+  EMIT("for(i=0;i<%ld;i++){if(!(g[i]&1))return 0;s[i]=g[i];t[i]=1;}\n", nparam);
+  EMIT("for(;i<%ld;i++){s[i]=0;t[i]=0;}\n", nlocal);
   TierTok toks[4096];
   int ntok = tier_lex(body, toks, 4096);
   if (ntok < 0) return -1;

@@ -157,7 +157,30 @@ std::string ir_escape(const std::string &s) {
   return out;
 }
 
-constexpr int kLoBytes = 24;
+constexpr int kLoBytes = 8;  // one word per value (leanrt.h): scalar (n << 1) | 1, pointer otherwise, 0 unbound
+
+// Word helpers. The IR sees a slot as one long; a scalar holds (n << 1) | 1.
+// emit_box returns a register holding the word for the Nat v; emit_unbox the payload (63 bits, non-negative);
+// emit_is_scalar a bool register: the word is a scalar.
+using RegFn = std::function<std::string()>;
+static std::string emit_box(std::ostream &out, const RegFn &reg, const std::string &v) {
+  std::string m = reg(), w = reg();
+  out << "  (let " << m << " long (wmul long " << v << " (const long 2)))\n";
+  out << "  (let " << w << " long (or long " << m << " (const long 1)))\n";
+  return w;
+}
+static std::string emit_unbox(std::ostream &out, const RegFn &reg, const std::string &w) {
+  std::string sh = reg(), n = reg();
+  out << "  (let " << sh << " long (cshr long " << w << " (const long 1)))\n";
+  out << "  (let " << n << " long (and long " << sh << " (const long 9223372036854775807)))\n";
+  return n;
+}
+static std::string emit_is_scalar(std::ostream &out, const RegFn &reg, const std::string &w) {
+  std::string t = reg(), b = reg();
+  out << "  (let " << t << " long (and long " << w << " (const long 1)))\n";
+  out << "  (let " << b << " bool (ne long " << t << " (const long 0)))\n";
+  return b;
+}
 constexpr int kTagSmallNat = 1;
 
 }  // namespace
@@ -669,33 +692,25 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          std::string di = reg(), ti = reg(), ai = reg(), bi = reg();
+          std::string di = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
-          out << "  (let " << ti << " (ptr long) (offset " << di << " 0))\n";
-          out << "  (let " << ai << " (ptr long) (offset " << di << " 8))\n";
-          out << "  (let " << bi << " (ptr long) (offset " << di << " 16))\n";
           if (o.args[i] < 0) {
-            out << "  (store long " << ti << " (const long 1))\n";
-            out << "  (store long " << ai << " (const long 0))\n";
-            out << "  (store long " << bi << " (const long 0))\n";
+            out << "  (store long " << di << " (const long 1))\n";  // the scalar 0 dummy
             continue;
           }
           std::string v = sload(o.args[i]);
-          out << "  (store long " << ti << " (const long 1))\n";
-          out << "  (store long " << ai << " " << v << ")\n";
-          out << "  (store long " << bi << " (const long 0))\n";
+          std::string w = emit_box(out, reg, v);
+          out << "  (store long " << di << " " << w << ")\n";
         }
       }
       std::string dlo = reg();
       out << "  (let " << dlo << " (ptr (struct \"LO\")) $\"tmp\")\n";
       out << "  (eval (call void &\"leanf_" << o.a << "\" " << dlo << " " << argp << "))\n";
-      std::string tp = reg(), ap = reg(), tv = reg(), av = reg(), okb = reg();
-      out << "  (let " << tp << " (ptr long) (offset " << dlo << " 0))\n";
-      out << "  (let " << ap << " (ptr long) (offset " << dlo << " 8))\n";
-      out << "  (let " << tv << " long (load long " << tp << "))\n";
-      out << "  (let " << av << " long (load long " << ap << "))\n";
-      out << "  (let " << okb << " bool (eq long " << tv << " (const long 1)))\n";
+      std::string wr = reg();
+      out << "  (let " << wr << " long (load long " << dlo << "))\n";
+      std::string okb = emit_is_scalar(out, reg, wr);
       out << "  (if " << okb << " (then) (else (goto \"bail\")))\n";
+      std::string av = emit_unbox(out, reg, wr);
       if (o.dst < nloc) sstore(o.dst, av);
       }  // else (boxed path)
     } else if (o.kind == Op::Kind::Return) {
@@ -1019,14 +1034,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   if (rc_live && idx > 0 && !self_tail_call(ops[idx - 1], ops)) release_dying(ops[idx - 1], lin[idx]);
     if (o.kind == Op::Kind::Const) {
       dec_before_write(o.dst, {});
-      std::string p = reg(), t = reg(), a = reg(), b = reg();
+      std::string p = reg();
       locp(o.dst, p);
-      field(p, 0, t);
-      field(p, 8, a);
-      field(p, 16, b);
-      out << "  (store long " << t << " (const long " << o.value_kind << "))\n";
-      out << "  (store long " << a << " (const long " << o.value << "))\n";
-      out << "  (store long " << b << " (const long 0))\n";
+      // Scalar word (n << 1) | 1 for Nat, Bool and Unit alike (Unit and false are 0, true is 1).
+      if (o.value < 0 || o.value > (long)((1L << 62) - 1)) refuse("constant wider than 62 bits not lowered yet");
+      out << "  (store long " << p << " (const long " << ((o.value << 1) | 1L) << "))\n";
       if (o.value_kind == 1 && o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
         if (use_lloc) {
@@ -1042,53 +1054,37 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
                o.kind == Op::Kind::Lt) {
       dec_before_write(o.dst, {o.a, o.b});
       if (o.kind == Op::Kind::Eq || o.kind == Op::Kind::Lt) {
-        // Comparison to 0/1 small-Nat: inline payload compare with a tag-guard
-        // fallback to leanrt_nat_cmp (same GMP semantics for bignums).
+        // Comparison to a 0/1 scalar: inline payload compare with a scalar guard, falling back to
+        // leanrt_nat_eq/lt (same GMP semantics for bignums). The result word is box(0) or box(1).
         std::string dst = reg();
         locp(o.dst, dst);
-        std::string la = reg(), lb = reg(), ta = reg(), tb = reg(), aa = reg(), ab = reg();
+        std::string la = reg(), lb = reg();
         locp(o.a, la);
         locp(o.b, lb);
-        field(la, 0, ta);
-        field(lb, 0, tb);
-        field(la, 8, aa);
-        field(lb, 8, ab);
-        std::string va = reg(), vb = reg(), sa = reg(), sb = reg(), both = reg();
-        out << "  (let " << va << " long (load long " << ta << "))\n";
-        out << "  (let " << vb << " long (load long " << tb << "))\n";
-        out << "  (let " << sa << " bool (eq long " << va << " (const long 1)))\n";
-        out << "  (let " << sb << " bool (eq long " << vb << " (const long 1)))\n";
+        std::string wa = reg(), wb = reg();
+        out << "  (let " << wa << " long (load long " << la << "))\n";
+        out << "  (let " << wb << " long (load long " << lb << "))\n";
+        std::string sa = emit_is_scalar(out, reg, wa), sb = emit_is_scalar(out, reg, wb), both = reg();
         out << "  (let " << both << " bool (and bool " << sa << " " << sb << "))\n";
-        out << "  (if " << both << " (then";
-        std::string xa = reg(), xb = reg(), r = reg(), rb = reg();
-        out << " (let " << xa << " long (load long " << aa << "))";
-        out << " (let " << xb << " long (load long " << ab << "))";
+        std::string xa, xb, r = reg();
+        out << "  (if " << both << " (then\n";
+        xa = emit_unbox(out, reg, wa);
+        xb = emit_unbox(out, reg, wb);
         const char *cmp = o.kind == Op::Kind::Eq ? "eq" : "lt.s";
-        out << " (let " << r << " bool (" << cmp << " long " << xa << " " << xb << "))";
-        out << " (let " << rb << " (ptr long) (offset " << dst << " 8))";
-        std::string t = reg(), z = reg();
-        out << " (let " << t << " (ptr long) (offset " << dst << " 0))";
-        out << " (let " << z << " (ptr long) (offset " << dst << " 16))";
-        out << " (store long " << t << " (const long 1))";
-        // bool->long: (if r (then 1) (else 0)) needs a reg; use two stores via if.
-        std::string one = reg();
-        out << " (let " << one << " long (const long 0))";
-        out << " (if " << r << " (then (set " << one << " (const long 1))))";
-        out << " (store long " << rb << " " << one << ")";
-        out << " (store long " << z << " (const long 0))";
-        out << ") (else";
+        out << "  (let " << r << " bool (" << cmp << " long " << xa << " " << xb << "))\n";
+        out << "  (if " << r << " (then (store long " << dst << " (const long 3))) (else (store long " << dst << " (const long 1))))\n";
+        out << "  ) (else";
         const char *hfn = o.kind == Op::Kind::Eq ? "leanrt_nat_eq" : "leanrt_nat_lt";
         out << " (eval (call void &\"" << hfn << "\" " << dst << " " << la << " " << lb << "))";
         out << "))\n";
-        // Both paths produce a 0/1 small-Nat: usable as an if condition or ub arg.
+        // Both paths produce a 0/1 scalar: usable as an if condition or ub arg.
         if (o.dst < nloc) {
           small[(std::size_t)o.dst] = 1;
           if (use_lloc) {
-            std::string lp = reg(), lv = reg(), lap = reg();
+            std::string lp = reg(), wv = reg();
             llocp(o.dst, lp);
-            // Reload the payload from loc (both arms wrote a 0/1 small there).
-            out << "  (let " << lap << " (ptr long) (offset " << dst << " 8))\n";
-            out << "  (let " << lv << " long (load long " << lap << "))\n";
+            out << "  (let " << wv << " long (load long " << dst << "))\n";
+            std::string lv = emit_unbox(out, reg, wv);
             out << "  (store long " << lp << " " << lv << ")\n";
           }
         }
@@ -1211,21 +1207,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             }
             continue;
           }
-          std::string si = reg(), ap = reg(), av = reg();
+          std::string si = reg(), wv = reg(), av;
           locp(o.args[i], si);
-          if (o.args[i] >= 0 && o.args[i] < nloc && small[(std::size_t)o.args[i]]) {
-            out << "  (let " << ap << " (ptr long) (offset " << si << " 8))\n";
-            out << "  (let " << av << " long (load long " << ap << "))\n";
-          } else {
-            std::string tp = reg(), tv = reg(), is1 = reg(), next = reg();
-            out << "  (let " << tp << " (ptr long) (offset " << si << " 0))\n";
-            out << "  (let " << tv << " long (load long " << tp << "))\n";
-            out << "  (let " << is1 << " bool (eq long " << tv << " (const long 1)))\n";
+          out << "  (let " << wv << " long (load long " << si << "))\n";
+          if (!(o.args[i] >= 0 && o.args[i] < nloc && small[(std::size_t)o.args[i]])) {
+            std::string is1 = emit_is_scalar(out, reg, wv), next = reg();
             out << "  (let " << next << " bool (and bool " << allok << " " << is1 << "))\n";
             allok = next;
-            out << "  (let " << ap << " (ptr long) (offset " << si << " 8))\n";
-            out << "  (let " << av << " long (load long " << ap << "))\n";
           }
+          av = emit_unbox(out, reg, wv);
           argvals.push_back(av);
           if (!do_inline) {
             std::string di = reg();
@@ -1253,12 +1243,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             b << pad << "(let " << di << " (ptr (struct \"LO\")) (offset " << argp2 << " " << i * kLoBytes << "))";
             if (o.args[i] < 0) {
               std::string t = reg(), a = reg(), bb = reg();
-              b << pad << "(let " << t << " (ptr long) (offset " << di << " 0))";
-              b << pad << "(let " << a << " (ptr long) (offset " << di << " 8))";
-              b << pad << "(let " << bb << " (ptr long) (offset " << di << " 16))";
-              b << pad << "(store long " << t << " (const long 1))";
-              b << pad << "(store long " << a << " (const long 0))";
-              b << pad << "(store long " << bb << " (const long 0))";
+              b << pad << "(store long " << di << " (const long 1))";
               continue;
             }
             // locp writes with two-space indent; rebuild inline for nesting.
@@ -1277,13 +1262,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         // Materialize helper: loc[dst] = small(uv).
         auto materialize = [&](const std::string &pad, const std::string &uv) {
           std::ostringstream b;
-          std::string t = reg(), a = reg(), bb = reg();
-          b << pad << "(let " << t << " (ptr long) (offset " << dst << " 0))";
-          b << pad << "(let " << a << " (ptr long) (offset " << dst << " 8))";
-          b << pad << "(let " << bb << " (ptr long) (offset " << dst << " 16))";
-          b << pad << "(store long " << t << " (const long 1))";
-          b << pad << "(store long " << a << " " << uv << ")";
-          b << pad << "(store long " << bb << " (const long 0))";
+          std::string w = emit_box(b, reg, uv);
+          b << pad << "(store long " << dst << " " << w << ")\n";
           return b.str();
         };
         if (do_inline) {
@@ -1385,12 +1365,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
             if (o.args[i] < 0) {
               std::string t = reg(), a = reg(), b = reg();
-              out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
-              out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
-              out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
-              out << "  (store long " << t << " (const long 1))\n";
-              out << "  (store long " << a << " (const long 0))\n";
-              out << "  (store long " << b << " (const long 0))\n";
+              out << "  (store long " << di << " (const long 1))\n";
               continue;
             }
             locp(o.args[i], si);
@@ -1441,12 +1416,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (o.args[i] < 0) {
           out << "  (let " << si << " (ptr (struct \"LO\")) $\"tmp\")\n";
           std::string t = reg(), a = reg(), b = reg();
-          out << "  (let " << t << " (ptr long) (offset " << si << " 0))\n";
-          out << "  (let " << a << " (ptr long) (offset " << si << " 8))\n";
-          out << "  (let " << b << " (ptr long) (offset " << si << " 16))\n";
-          out << "  (store long " << t << " (const long 1))\n";
-          out << "  (store long " << a << " (const long 0))\n";
-          out << "  (store long " << b << " (const long 0))\n";
+          out << "  (store long " << si << " (const long 1))\n";
         } else {
           locp(o.args[i], si);
         }
@@ -1471,12 +1441,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
             std::string t = reg(), a = reg(), b = reg();
-            out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
-            out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
-            out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
-            out << "  (store long " << t << " (const long 1))\n";
-            out << "  (store long " << a << " (const long 0))\n";
-            out << "  (store long " << b << " (const long 0))\n";
+            out << "  (store long " << di << " (const long 1))\n";
             continue;
           }
           locp(o.args[i], si);
@@ -1503,12 +1468,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
             std::string t = reg(), a = reg(), b = reg();
-            out << "  (let " << t << " (ptr long) (offset " << di << " 0))\n";
-            out << "  (let " << a << " (ptr long) (offset " << di << " 8))\n";
-            out << "  (let " << b << " (ptr long) (offset " << di << " 16))\n";
-            out << "  (store long " << t << " (const long 1))\n";
-            out << "  (store long " << a << " (const long 0))\n";
-            out << "  (store long " << b << " (const long 0))\n";
+            out << "  (store long " << di << " (const long 1))\n";
             continue;
           }
           locp(o.args[i], si);
@@ -1552,25 +1512,21 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (use_lloc) {
           std::string lp = reg(), ap = reg(), lv = reg();
           llocp(o.dst, lp);
-          out << "  (let " << ap << " (ptr long) (offset " << dst << " 8))\n";
-          out << "  (let " << lv << " long (load long " << ap << "))\n";
-          out << "  (store long " << lp << " " << lv << ")\n";
+          std::string wv = reg();
+          out << "  (let " << wv << " long (load long " << dst << "))\n";
+          std::string lvv = emit_unbox(out, reg, wv);
+          out << "  (store long " << lp << " " << lvv << ")\n";
         }
       }
     } else if (o.kind == Op::Kind::World) {
       // The World token: unique per token value, never small. Fresh, no RC.
       dec_before_write(o.dst, {});
-      std::string p = reg(), t = reg(), a = reg(), b = reg();
+      std::string p = reg();
       locp(o.dst, p);
-      field(p, 0, t);
-      field(p, 8, a);
-      field(p, 16, b);
-      std::string tok = reg(), one = reg();
+      std::string tok = reg();
       out << "  (let " << tok << " long (call long &\"leanrt_world_token\"))\n";
-      out << "  (let " << one << " long (const long 1))\n";
-      out << "  (store long " << t << " (const long 8))\n";
-      out << "  (store long " << a << " " << tok << ")\n";
-      out << "  (store long " << b << " (const long 0))\n";
+      std::string w = emit_box(out, reg, tok);
+      out << "  (store long " << p << " " << w << ")\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Str) {
       // Heap string from the module table blob: fresh owned value.
@@ -1583,39 +1539,31 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           << (long)o.str.size() << ")))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Tagof) {
-      // Fresh small payload; borrows src.
+      // The constructor index of SRC as a scalar (same as ctag: heap constructors, or a scalar's own value).
       dec_before_write(o.dst, {o.a});
-      std::string sp = reg(), tp = reg(), tv = reg(), dp = reg();
+      std::string sp = reg(), dp = reg();
       locp(o.a, sp);
       locp(o.dst, dp);
-      out << "  (let " << tp << " (ptr long) (offset " << sp << " 0))\n";
-      out << "  (let " << tv << " long (load long " << tp << "))\n";
-      std::string t = reg(), a = reg(), b = reg();
-      field(dp, 0, t);
-      field(dp, 8, a);
-      field(dp, 16, b);
-      out << "  (store long " << t << " (const long 1))\n";
-      out << "  (store long " << a << " " << tv << ")\n";
-      out << "  (store long " << b << " (const long 0))\n";
+      out << "  (eval (call void &\"leanrt_ctag\" " << dp << " " << sp << "))\n";
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
         if (use_lloc) {
-          std::string lp = reg();
+          std::string lp = reg(), wv = reg();
           llocp(o.dst, lp);
-          out << "  (store long " << lp << " " << tv << ")\n";
+          out << "  (let " << wv << " long (load long " << dp << "))\n";
+          std::string lv = emit_unbox(out, reg, wv);
+          out << "  (store long " << lp << " " << lv << ")\n";
         }
       }
     } else if (o.kind == Op::Kind::If) {
       // Condition: nonzero payload means true. Non-small conditions trap via
       // unreachable (subset boundary, documented): only 0/1 small-Nats flow here.
-      std::string cp = reg(), tp = reg(), tv = reg(), ap = reg(), av = reg(), cnd = reg();
+      std::string cp = reg(), wv = reg(), cnd = reg();
       locp(o.a, cp);
-      out << "  (let " << tp << " (ptr long) (offset " << cp << " 0))\n";
-      out << "  (let " << tv << " long (load long " << tp << "))\n";
-      out << "  (let " << cnd << " bool (ne long " << tv << " (const long 1)))\n";
-      out << "  (if " << cnd << " (then (unreachable)))\n";
-      out << "  (let " << ap << " (ptr long) (offset " << cp << " 8))\n";
-      out << "  (let " << av << " long (load long " << ap << "))\n";
+      out << "  (let " << wv << " long (load long " << cp << "))\n";
+      std::string sc = emit_is_scalar(out, reg, wv);
+      out << "  (if " << sc << " (then) (else (unreachable)))\n";
+      std::string av = emit_unbox(out, reg, wv);
       std::string cb = reg();
       out << "  (let " << cb << " bool (ne long " << av << " (const long 0)))\n";
       // Flush: nested arms share slots, so drop unboxed knowledge across branches
@@ -1631,14 +1579,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (nloc > 0) std::fill(small.begin(), small.end(), 0);
       // Re-learn consts? No: arms may have overwritten them. Stay invalidated.
     } else if (o.kind == Op::Kind::Switch) {
-      std::string sp = reg(), tp = reg(), tv = reg(), is1 = reg(), ap = reg(), av = reg();
+      std::string sp = reg(), wv = reg();
       locp(o.a, sp);
-      out << "  (let " << tp << " (ptr long) (offset " << sp << " 0))\n";
-      out << "  (let " << tv << " long (load long " << tp << "))\n";
-      out << "  (let " << is1 << " bool (ne long " << tv << " (const long 1)))\n";
-      out << "  (if " << is1 << " (then (unreachable)))\n";
-      out << "  (let " << ap << " (ptr long) (offset " << sp << " 8))\n";
-      out << "  (let " << av << " long (load long " << ap << "))\n";
+      out << "  (let " << wv << " long (load long " << sp << "))\n";
+      std::string sc = emit_is_scalar(out, reg, wv);
+      out << "  (if " << sc << " (then) (else (unreachable)))\n";
+      std::string av = emit_unbox(out, reg, wv);
       out << "  (switch " << av << " (body";
       for (const auto &c : o.cases) {
         out << " (case (const long " << c.first << "))";

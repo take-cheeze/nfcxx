@@ -21,9 +21,7 @@ static void *run_module(void *unused) {
   (void)unused;
   // The initial World token: IO mains take it as their world parameter;
   // pure mains take no params and never read this.
-  args.tag = LEANRT_WORLD;
-  args.a = leanrt_world_token();
-  args.b = 0;
+  args = LEANRT_BOX(leanrt_world_token());
   leanf_0(&result, &args);
   return NULL;
 }
@@ -39,14 +37,11 @@ int main(void) {
   }
   pthread_attr_destroy(&attr);
 
-  if (result.tag == LEANRT_SMALL_NAT) {
-    printf("%lld\n", (long long)result.a);
-  } else if (result.tag == LEANRT_BOOL) {
-    printf("%s\n", result.a ? "true" : "false");
-  } else if (result.tag == LEANRT_UNIT) {
-    printf("()\n");
+  // Scalars (Nat, Bool and Unit alike) print as their number.
+  if (LEANRT_IS_SCALAR(result)) {
+    printf("%lld\n", (long long)LEANRT_UNBOX(result));
 #ifdef LEANRT_HAVE_GMP
-  } else if (result.tag == LEANRT_BIGNUM) {
+  } else if (LEANRT_IS_HEAP(result) && ((const int64_t *)(uintptr_t)result)[1] == LEANRT_BIGNUM) {
     const void *z = leanrt_bignum_mpz(&result);
     if (!z) {
       printf("<bad bignum>\n");
@@ -56,7 +51,7 @@ int main(void) {
     }
 #endif
   } else {
-    printf("<value tag=%lld>\n", (long long)result.tag);
+    printf("<heap kind=%lld>\n", LEANRT_IS_HEAP(result) ? (long long)((const int64_t *)(uintptr_t)result)[1] : -1LL);
   }
   return 0;
 }
