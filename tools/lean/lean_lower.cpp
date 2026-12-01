@@ -1673,12 +1673,25 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       dec_before_write(o.dst, o.args);
       std::string dst = reg();
       locp(o.dst, dst);
-      out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
-          << o.args.size() << ")))\n";
-      for (std::size_t i = 0; i < o.args.size(); ++i) {
-        std::string si = reg();
-        locp(o.args[i], si);
-        out << "  (eval (call void &\"leanrt_cinit\" " << dst << " (const long " << i << ") " << si << "))\n";
+      if (o.args.size() >= 1 && o.args.size() <= 4) {
+        // One call for the whole constructor (leanrt_ctorN): the field slots are passed by address.
+        std::ostringstream call;
+        call << "  (eval (call void &\"leanrt_ctor" << o.args.size() << "\" " << dst << " (const long " << o.a << ")";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string si = reg();
+          locp(o.args[i], si);
+          call << " " << si;
+        }
+        call << "))\n";
+        out << call.str();
+      } else {
+        out << "  (eval (call void &\"leanrt_ctor\" " << dst << " (const long " << o.a << ") (const long "
+            << o.args.size() << ")))\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string si = reg();
+          locp(o.args[i], si);
+          out << "  (eval (call void &\"leanrt_cinit\" " << dst << " (const long " << i << ") " << si << "))\n";
+        }
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Proj) {
