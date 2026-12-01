@@ -16,3 +16,4 @@ lean_exe nfcxx_ir where
 
 lean_exe lean_pathb where
   root := `LeanPathB.Main
+  supportInterpreter := true  -- the exporter runs Lean's LCNF compiler, which interprets Init code
