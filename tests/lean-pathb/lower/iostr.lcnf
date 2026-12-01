@@ -1,0 +1,7 @@
+(lcnf test)
+(fun main (params) (locals 4)
+  (str 0 "hello, ")
+  (str 1 "world")
+  (extern 2 "leanrt_string_append" 0 1)
+  (extern 3 "leanrt_io_println" 2 0)
+  (return 3))

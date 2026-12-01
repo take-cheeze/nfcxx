@@ -37,15 +37,32 @@ pins the toolchain; a dump from another toolchain is refused (version check, exi
   by fun 0's prologue (`leanrt_register_ops`), so the runtime tier compiler can
   specialize without re-reading the dump.
 
-## Tier (general-Lean closures, first shape)
+## Tier (2026-11-30; extended: control flow, calls, RC)
 
 Mirrors `lib/ast/nfcast_tier.cpp`: count (`LEANTIER_THRESHOLD`, default 2000) ->
 compile C to `$TMPDIR/lean-tier-$uid/t-<hash>.so` (`cc -O2 -shared -fPIC`, `0700` cache
 dir semantics: owned, non-group-writable) -> `dlopen` -> entry guards (every param
 small-Nat) -> fallback. Inside the body, `__int128` fast paths bail to the generic
-`leanrt_nat_*` helpers on overflow, so the tier never miscompiles; `call` ops refuse
-a tier version (like `kMaxVersions` giving up). `LEANTIER=0` disables;
-`LEANTIER_STATS=1` prints `compiled/cache_hits/guard_misses/aborts` at exit.
+`leanrt_nat_*` helpers on overflow, so the tier never miscompiles.
+
+The tier compiler (`tier_gen`) now parses the dumped ops as nested S-exprs and
+emits C for the full Nat subset: `const`/`add`/`sub`/`mul`/`div`/`mod`/`eq`/`lt`,
+`call` (to boxed `leanf_F`, counted for tiering), `copy`/`inc`/`dec`,
+`if`/`switch` (C switch with dump-matching fallthrough, tag-guarded) /
+`loop`/`goto`/`label`/`break`/`continue` (goto-based, `continue` runs step first,
+like the generic path), and `return`/`unreachable` (panic). Heap ops
+(`pap`/`apply`/`extern`/`ctor`/`proj`/`ctag`/`str`/`world`/`tagof`) refuse a
+tier version — the C tier cannot provide their RC/heap semantics cheaply, and
+the ub fast path bails identically there. Closures specifically stay out: `apply`
+needs the runtime dispatch switch plus captured-value ownership the tier's flat
+`LO s[]` model does not provide.
+
+RC mirrors the generic path (entry guard keeps params small so no entry incs;
+dec-before-write, exit decs + return inc), so tiered code frees exactly like
+generic code. Verified: `tier/loop` (loop+copy+if) and `tier/fibcall`
+(recursive calls) compile, hit the hash cache on rerun, and match the generic
+path bit-for-bit. `LEANTIER=0` disables; `LEANTIER_STATS=1` prints
+`compiled/cache_hits/guard_misses/aborts` at exit.
 
 ## What is refused (exit 3, "refused: ...")
 
@@ -97,7 +114,7 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
 
 - `(ctor DST TAG F...)` allocates a heap `{rc, tag, nfields, fields...}` (`CTOR`
   tag); `(cstore ...)`/`(cfield ...)` write/read fields by index; `(ctag ...)`
-  reads the heap tag as a small int. RC field set, no dec (same leak policy).
+  reads the heap tag as a small int. RC field with inc/dec and cascade free.
 - The exporter resolves constructor tags via `env.find?` (`cidx`, `numFields`):
   nullary ctors become small payload consts (enums stay unboxed); fieldful ones
   become heap objects. `cases` dispatches on arm constructor names (robust to
@@ -118,17 +135,50 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   `.const` refs stay direct calls; partial ones and unknown `.fvar` applications
   (`applyTwice f x`) go through apply. Arity mismatch panics, like Lean.
   Verified: `applyTwice(mkAdder 10,5)+useAdder+papTest` from real LCNF = 46.
-- **RC**: refcount field + inc on capture. No dec yet: values leak (like mpy's
-  "no GC yet: kept"); precise decrements need LCNF liveness.
-- **IO**: World token (`(world)`, unique per call) + `RESULT_OK/ERROR` payload
+- **RC**: every slot holds one owned reference (or UNBOUND); smalls need no
+  counting. Entry incs params (frame owns its slots; argv borrows from the
+  caller); `(dec S)` before every overwrite releases the old value; `(return S)`
+  incs the result out and decs every frame slot. Heap stores (`cstore`,
+  `capture`) take ownership (inc + dec of any previous value); freeing cascades
+  to fields/caps. Bignums carry their rc in a header (the driver reads the mpz
+  via `leanrt_bignum_mpz`). New `(copy DST SRC)` op is an owned move (struct
+  copy + inc) used for join-point moves (replacing the old add-zero trick, which
+  broke on heap values); `(inc S)`/`(dec S)` are explicit ops for hand dumps.
+  ub bodies skip RC (raw longs only: heap ops bail to boxed). `(call DST F ARGS)`
+  with `DST` aliasing an arg skips the pre-dec (sound; one leaked ref in that
+  rare shape). Verified: `rcmem` loop (100k ctor allocs) holds RSS flat at 10x
+  iterations; real program bit-identical with RC on.
+- **IO**: World token (`(world)`, unique per call; the driver passes the initial
+  world, since IO mains take it as a parameter) + `RESULT_OK/ERROR` payload
   copying + `leanrt_io_monomsnow` + `(tagof)` for casing + `(extern ...)` direct
-  runtime calls. Mechanism proven by a hand-written test (`ioclock`: tag the
-  Result, switch on it). General IO (bind via instances, strings, println)
-  refuses by name (`IO action (...) needs World threading and bind`); `cases`
-  dispatches on arm names so `decide`-coerced `Bool` with a `Nat` type still maps.
+  runtime calls + `(str ...)` literals via the module string table. General IO now
+  works: `EStateM.bind` compiles normally (fvar apply + cases on `Result`);
+  `String.append`/`++` (via `instHAppendOfAppend` with a tracked
+  `String.instAppend` instance; other `++`s refuse by name), `IO.println`/
+  `IO.print` (saturated direct extern, or unsaturated via pap of synthetic
+  `__io_*` wrappers taking `[payload, world]`), and `IO.getEnv` (pap of wrapper;
+  `getenv` → `ok (some lit)` / `ok none`) map to `leanrt_string_append`/
+  `leanrt_io_print*`/`leanrt_io_getenv` externs. Strings are immutable rc-headed
+  buffers (shared, freed at zero). `println`/`print` return `Result.ok ((), world)`,
+  threading the world through `bind`. Verified end to end against real 4.14.0 LCNF
+  (`greet "world"`: prints `hello, world`; `hi`: prints without newline).
+  Monad instances compile or erase; `liftM`/composed lifts refuse by name
+  (projected bind closures need Lean's typeclass-method representation), as do
+  `getStdout`/streams and other actions; `println`/`print` of non-Strings panic
+  at runtime. `IO.sleep ms` (saturated direct extern or unsaturated pap of
+  `leanrt_io_sleep`, nanosleep with EINTR retry) works; verified by
+  `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
-  `world`/`tagof` bail the ub body to the boxed path.
+  `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —
+  these are unreachable in practice (every one sets `notNat` at export, so no
+  `(unboxed)` body contains them; the bails are safety nets). `copy`/`inc`/`dec`
+  lower to plain moves/no-ops on raw longs.
+- **Single-field wrappers need nothing**: LCNF erases newtypes (`unwrapS`/`mkSingle`
+  compile to bare `return`, verified in the dump — no ctor/proj emitted), so they
+  flow as plain values with zero overhead (`unwrap` fixture). Multi-field small
+  tuples (`Pair`, `rect`) stay heap `{rc, tag, fields...}`, matching Lean's own
+  representation (`Option.some` must heap-allocate to distinguish from `none`).
 
 ## Unboxed chaining + leaf inlining (2026-11-30)
 
@@ -136,7 +186,13 @@ Two call-overhead removals on top of plain ub calls:
 - **ub→ub direct calls**: an unboxed body calls an unboxed callee directly on raw
   longs (no LO boxing roundtrip). Sound because `lslots` only ever holds small
   values or the body bailed already; a nested bail propagates via `goto "bail"`.
-  On fib(33) (recursive): boxed 200ms → ub→ub 25ms (~8x), vs Lean AOT 19ms.
+  Erased (`-1`) positions pass dummy 0s (never read, small by construction), so
+  ub→ub works across erased params (`uberased2`). On fib(33) (recursive):
+  boxed 200ms → ub→ub 25ms (~8x), vs Lean AOT 19ms.
+- **Boxed callers stay boxed on erased args**: taking ub for an erased-arg call
+  adds a layer (ub body + boxed rerun) with no Nat work to amortize it —
+  measured 2x slower on getD-style forwarders — so `take_ub` stays false there
+  and the cheaper direct boxed call runs (`uberased`).
 - **Leaf inlining**: unboxed, straight-line callees (≤32 ops, no calls/control
   flow, single trailing return) are pasted at the call site on raw regs, with
   overflow checks jumping to the boxed path like a ub bail.
@@ -166,8 +222,10 @@ the `strdup` when the same string constant re-registers.
 
 ## Not yet
 
-IO bind via typeclass instances, strings/println, general ctors beyond
-Nat.zero/succ and Bool.false/true, precise RC decrements (needs LCNF liveness),
+Other IO actions (getStdout/streams/...) beyond bind/println/strings/getEnv/sleep, general
+ctors beyond Nat.zero/succ and Bool.false/true,
 `.fun` leftovers that survive lambda lifting (refused by name), `implemented_by`
-fast paths, exhaustive-`default` removal for non-Bool switches. Recursion depth
-is limited by the C stack, not by Lean's stack.
+fast paths. Exhaustive switches with explicit dead defaults drop the default
+(synthesized unreachable when missing); `.fun` cannot occur (the pipeline runs
+lambda lifting before `saveMono`, verified on real output — the refusal is a
+safety net). Recursion depth is limited by the C stack, not by Lean's stack.

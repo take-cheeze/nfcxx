@@ -32,8 +32,10 @@ enum {
  * Declared by the driver; defined by the compiled IR, not by leanrt.c. */
 void leanf_0(LO *ret, LO *args);
 
-/* RC: refcount field on heap objects; inc on capture. No dec yet: values leak
- * (like mpy's "no GC yet: kept"); precise decrements need LCNF liveness. */
+/* RC: every slot holds one owned reference (or UNBOUND); smalls need no
+ * counting. leanrt_inc shares (caller keeps its ref, new owner takes one);
+ * leanrt_dec releases, freeing heap objects at zero and cascading to their
+ * children. leanrt_is_exclusive reports rc <= 1 for heap objects. */
 void leanrt_inc(LO *o);
 void leanrt_dec(LO *o);
 int leanrt_is_exclusive(LO *o);
@@ -52,7 +54,8 @@ long leanrt_world_token(void);
 void leanrt_io_monomsnow(LO *dst, LO *world);
 
 /* Heap constructors: {rc, tag, nfields, fields...} with the LO holding the
- * pointer (CTOR tag). cstoreincs the stored value; no dec yet (leak). */
+ * pointer (CTOR tag). cstore/capture take ownership (inc + dec of any previous
+ * value); freeing cascades to fields. cfield copies a field and incs it. */
 void leanrt_ctor(LO *dst, long tag, long nfields);
 void leanrt_cstore(LO *dst, long i, LO *v);
 void leanrt_cfield(LO *dst, LO *src, long i);
@@ -64,6 +67,24 @@ void leanrt_nat_sub(LO *dst, LO *a, LO *b);
 void leanrt_nat_mul(LO *dst, LO *a, LO *b);
 void leanrt_nat_div(LO *dst, LO *a, LO *b);
 void leanrt_nat_mod(LO *dst, LO *a, LO *b);
+
+/* Strings: immutable, rc-headed (header before the chars, like bignums).
+ * Literals copy from the module string table; append concatenates.
+ * Extern convention: (dst, argv) with argv[0..] the borrowed args. */
+void leanrt_string_lit(LO *dst, const char *bytes, long len);
+void leanrt_string_append(LO *dst, LO *argv);
+
+/* Bignum payload access for the driver: the mpz behind a BIGNUM LO (rc lives
+ * in a header the driver must not touch). NULL when GMP is off or tag mismatches. */
+const void *leanrt_bignum_mpz(const LO *o);
+
+/* IO.print/println for String messages + IO.getEnv + IO.sleep: extern convention
+ * (dst, argv). print/println/sleep return `Result.ok ((), world)`; getEnv
+ * returns `Result.ok (some lit | none)`, threading the world for `bind`. */
+void leanrt_io_print(LO *dst, LO *argv);
+void leanrt_io_println(LO *dst, LO *argv);
+void leanrt_io_getenv(LO *dst, LO *argv);
+void leanrt_io_sleep(LO *dst, LO *argv);
 
 /* Comparisons to a 0/1 small-Nat (inline fast path when both args are small). */
 void leanrt_nat_eq(LO *dst, LO *a, LO *b);
