@@ -984,6 +984,11 @@ jobs:
           git submodule update --init --depth 1 3rd/mruby-onig-regexp
           scripts/setup-mrbbc.sh
           scripts/setup-qbe.sh
+          bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
+          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
+          bash tests/bc2cpp/run_parallel.sh <<'CMDS'
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
@@ -1009,9 +1014,6 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_lexical_consts.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
           bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
-          bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
           NFCXX_SANITIZE_BACKEND=mrbbc bash tests/driver-sanitize/run.sh
           NFCXX_SANITIZE_BACKEND=ruby bash tests/driver-sanitize/run.sh
           bundle exec ruby tests/bc2cpp/mrbbc_sanitize_launcher.rb
@@ -1019,6 +1021,7 @@ jobs:
           NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
+          CMDS
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
