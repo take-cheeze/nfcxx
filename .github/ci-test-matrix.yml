@@ -163,3 +163,8 @@
 - name: Path B e-graph (goldens, cases, CLI; scripts/pathb-egraph.rb)
   pathb: true
   run: tests/pathb-egraph/run.sh
+- name: "lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
+  run: |
+    sudo apt-get install -y -q libgmp-dev
+    scripts/setup-qbe.sh
+    tests/lean-pathb/lower/run.sh
