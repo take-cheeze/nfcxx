@@ -782,6 +782,28 @@ static std::string lower_fun_ub(const Fun &f, int k, const std::vector<Fun> &all
   return out.str();
 }
 
+// Boxed-call dispatch with the tier counter inline (leanrt.c: leanrt_tier_calls, leanrt_tier_hot_at). The count is
+// taken here, so a cold call is one load, one add, one store, one compare and the direct call to leanf_K. At or
+// past the threshold the runtime decides (leanrt_hot_try: no second count); a miss runs leanf_K.
+static void emit_tier_dispatch(std::ostream &b, const std::string &pad, long k, const std::string &dst,
+                               const std::string &argp, const std::function<std::string()> &reg) {
+  const std::string cp = reg(), c0 = reg(), c = reg(), hp = reg(), hat = reg(), cold = reg();
+  b << pad << "(let " << cp << " (ptr long) (offset @\"leanrt_tier_calls\" " << k * 8 << "))\n";
+  b << pad << "(let " << c0 << " long (load long " << cp << "))\n";
+  b << pad << "(let " << c << " long (wadd long " << c0 << " (const long 1)))\n";
+  b << pad << "(store long " << cp << " " << c << ")\n";
+  b << pad << "(let " << hp << " (ptr long) (offset @\"leanrt_tier_hot_at\" " << k * 8 << "))\n";
+  b << pad << "(let " << hat << " long (load long " << hp << "))\n";
+  b << pad << "(let " << cold << " bool (lt.s long " << c << " " << hat << "))\n";
+  const std::string h = reg(), hb = reg();
+  b << pad << "(if " << cold << " (then (eval (call void &\"leanf_" << k << "\" " << dst << " " << argp << ")))\n";
+  b << pad << " (else (let " << h << " int (call int &\"leanrt_hot_try\" (const long " << k << ") " << dst << " "
+    << argp << "))\n";
+  b << pad << " (let " << hb << " bool (ne int " << h << " (const int 0)))\n";
+  b << pad << " (if " << hb << " (then) (else (eval (call void &\"leanf_" << k << "\" " << dst << " " << argp
+    << "))))))\n";
+}
+
 // One lowered function: leanf_K(ret ptr LO, args ptr LO) with a loc frame plus an
 // argv scratch slot for call arguments (the callee reads args[0..P) contiguously).
 // all validates (call ...) against the module; refuse() on mismatch.
@@ -1511,12 +1533,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")";
           }
           }  // end else (non-empty args; empty uses the frame base above)
-          std::string handled = reg(), hbool = reg();
-          b << pad << "(let " << handled << " int (call int &\"leanrt_call_try\" (const long " << o.a << ") " << dst
-            << " " << argp2 << "))";
-          b << pad << "(let " << hbool << " bool (ne int " << handled << " (const int 0)))";
-          b << pad << "(if " << hbool << " (then) (else (eval (call void &\"leanf_" << o.a << "\" " << dst << " "
-            << argp2 << "))))";
+          std::ostringstream d;
+          emit_tier_dispatch(d, pad, o.a, dst, argp2, reg);
+          b << d.str();
           return b.str();
         };
         // Materialize helper: loc[dst] = small(uv).
@@ -1636,12 +1655,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         }
         // Tier dispatch (mirrors nfcast tier_dispatch): count, try the C-tier version,
         // fall back to the generic leanf_F when it reports a guard miss (0).
-        std::string handled = reg(), hbool = reg();
-        out << "  (let " << handled << " int (call int &\"leanrt_call_try\" (const long " << o.a << ") " << dst << " "
-            << argp << "))\n";
-        out << "  (let " << hbool << " bool (ne int " << handled << " (const int 0)))\n";
-        out << "  (if " << hbool << " (then) (else (eval (call void &\"leanf_" << o.a << "\" " << dst << " " << argp
-            << "))))\n";
+        emit_tier_dispatch(out, "  ", o.a, dst, argp, reg);
         if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
       }
     } else if (o.kind == Op::Kind::Return) {
@@ -2037,6 +2051,10 @@ std::string lower_module(const Lcnf &mod, const std::string &source_name) {
       << " (double 8) (long_double 16)))\n";
   out << "(producer \"" << ir_escape(mod.producer) << "\")\n";
   out << "(abi-type \"LO\" 24 8 (memory))\n";
+  // Runtime counters (leanrt.c): the per-function call counts (LEAN_TIER_MAXFNS = 256) and the hot threshold. The
+  // lowered call sites read and update them inline (dispatch below).
+  out << "(global \"leanrt_tier_calls\" long 2048 8 (extern))\n";
+  out << "(global \"leanrt_tier_hot_at\" long 2048 8 (extern))\n";
   // The tier source: each fun's ops as a string constant, registered by fun 0's
   // prologue so the runtime tier compiler can specialize hot functions.
   std::vector<std::string> ops_text;
