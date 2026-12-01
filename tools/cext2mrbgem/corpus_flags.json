@@ -68,7 +68,9 @@
     "--undefine",
     "RUBY_DEBUG",
     "--header",
-    "../json.h"
+    "../json.h",
+    "--header",
+    "../vendor/fast_float_parser.h"
   ],
   "oj": [
     "--undefine",
