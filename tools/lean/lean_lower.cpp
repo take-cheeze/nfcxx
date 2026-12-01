@@ -899,6 +899,24 @@ static bool terminal_block(const std::vector<Op> &ops) {
   return false;
 }
 
+// Inline reference counting: the tag test runs in the emitted code, and the runtime is called only for a
+// heap value (tags CTOR..STRING, 4..7) with a non-null pointer. Scalars, unit, bool, world, result and
+// UNBOUND cost one unsigned range check. The layout is the 24-byte LO: tag at offset 0, pointer at 8.
+static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const std::function<std::string()> &reg) {
+  std::string tp = reg(), t = reg(), u = reg(), h = reg(), ap = reg(), a = reg(), nz = reg();
+  o << "  (let " << tp << " (ptr long) (offset " << p << " 0))\n";
+  o << "  (let " << t << " long (load long " << tp << "))\n";
+  o << "  (let " << u << " long (wsub long " << t << " (const long 4)))\n";
+  o << "  (let " << h << " bool (lt.u long " << u << " (const long 4)))\n";
+  o << "  (if " << h << " (then\n";
+  o << "    (let " << ap << " (ptr long) (offset " << p << " 8))\n";
+  o << "    (let " << a << " long (load long " << ap << "))\n";
+  o << "    (let " << nz << " bool (ne long " << a << " (const long 0)))\n";
+  o << "    (if " << nz << " (then (eval (call void &\"" << (inc ? "leanrt_inc_heap" : "leanrt_dec_heap") << "\" " << p
+    << "))))\n";
+  o << "  ))\n";
+}
+
 static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, bool is_entry,
                                const std::map<std::string, std::size_t> &str_index) {
   std::size_t max_args = 0, max_uargs = 0;
@@ -948,7 +966,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     out << "  (let " << dst << " (ptr (struct \"LO\")) (offset %2 " << i * kLoBytes << "))\n";
     out << "  (let " << src << " (ptr (struct \"LO\")) (offset %1 " << i * kLoBytes << "))\n";
     out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
-    out << "  (eval (call void &\"leanrt_inc\" " << dst << "))\n";
+    emit_rc(out, dst, true, reg);
   }
   // Release a slot's old reference before overwriting it (UNBOUND/small are
   // no-ops). Skipped when dst aliases a source (e.g. call args): the old value
@@ -961,13 +979,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     if (dst < 0 || dst >= nloc) return;
     std::string dp = reg();
     locp(dst, dp);
-    out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
+    emit_rc(out, dp, false, reg);
   };
   auto dec_slot = [&](long dst) {
     if (dst < 0 || dst >= nloc) return;
     std::string dp = reg();
     locp(dst, dp);
-    out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
+    emit_rc(out, dp, false, reg);
   };
   // Recursive over nested arms (if/switch/loop bodies). Indentation is cosmetic:
   // the emitter tokenizes, so nested emission reuses the same two-space prefix.
@@ -988,7 +1006,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     if (small[(std::size_t)sl]) return;  // known small on every path here: nothing to release
     std::string p = reg(), t = reg();
     locp(sl, p);
-    out << "  (eval (call void &\"leanrt_dec\" " << p << "))\n";
+    emit_rc(out, p, false, reg);
     out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
     out << "  (store long " << t << " (const long 0))\n";
     small[(std::size_t)sl] = 0;
@@ -1117,12 +1135,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         locp(o.args[i], src);
         out << "  (let " << dst << " (ptr (struct \"LO\")) (offset " << av << " " << i * kLoBytes << "))\n";
         out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
-        out << "  (eval (call void &\"leanrt_inc\" " << dst << "))\n";
+        emit_rc(out, dst, true, reg);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         std::string p = reg();
         locp((long)i, p);
-        out << "  (eval (call void &\"leanrt_dec\" " << p << "))\n";
+        emit_rc(out, p, false, reg);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         std::string src = reg(), dst = reg();
@@ -1414,7 +1432,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string src = reg();
       locp(o.dst, src);
       out << "  (copy " << kLoBytes << " %0 " << src << ")\n";
-      out << "  (eval (call void &\"leanrt_inc\" %0))\n";
+      emit_rc(out, "%0", true, reg);
       if (rc_live) {
         release_slot(o.dst);  // every other slot was released where it died
       } else {
@@ -1679,17 +1697,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         locp(o.dst, dst);
         locp(o.a, src);
         out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
-        out << "  (eval (call void &\"leanrt_inc\" " << dst << "))\n";
+        emit_rc(out, dst, true, reg);
         if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
       }
     } else if (o.kind == Op::Kind::Inc) {
       std::string dp = reg();
       locp(o.dst, dp);
-      out << "  (eval (call void &\"leanrt_inc\" " << dp << "))\n";
+      emit_rc(out, dp, true, reg);
     } else if (o.kind == Op::Kind::Dec) {
       std::string dp = reg();
       locp(o.dst, dp);
-      out << "  (eval (call void &\"leanrt_dec\" " << dp << "))\n";
+      emit_rc(out, dp, false, reg);
     }
   }
   };  // emit_ops

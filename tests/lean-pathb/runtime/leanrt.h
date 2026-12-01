@@ -38,6 +38,10 @@ void leanf_0(LO *ret, LO *args);
  * children. leanrt_is_exclusive reports rc <= 1 for heap objects. */
 void leanrt_inc(LO *o);
 void leanrt_dec(LO *o);
+/* Heap-only entry points for the inline tag test the lowering emits: the caller has checked the tag
+ * (CTOR..STRING) and that the pointer is non-null. */
+void leanrt_inc_heap(LO *o);
+void leanrt_dec_heap(LO *o);
 int leanrt_is_exclusive(LO *o);
 
 /* Closures/pap: uniform function values. A closure is a heap object {rc, fn_id,

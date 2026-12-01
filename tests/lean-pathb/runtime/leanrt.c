@@ -95,11 +95,9 @@ static StrHead *str_head(const char *p) { return (StrHead *)(p - sizeof(int64_t)
  * counting itself is out of line (cold for the common small case). */
 #define LEANRT_IS_HEAP_TAG(t) ((uint64_t)((t) - LEANRT_CTOR) <= (uint64_t)(LEANRT_STRING - LEANRT_CTOR))
 
-static void leanrt_inc_heap(LO *o) __attribute__((noinline));
-static void leanrt_dec_heap(LO *o) __attribute__((noinline));
 static void leanrt_free_obj(LO *o);
 
-static void leanrt_inc_heap(LO *o) {
+void leanrt_inc_heap(LO *o) {
   switch (o->tag) {
     case LEANRT_CTOR:
       ((Ctor *)o->a)->rc++;
@@ -120,7 +118,7 @@ void leanrt_inc(LO *o) {
   if (LEANRT_IS_HEAP_TAG(o->tag) && o->a) leanrt_inc_heap(o);
 }
 
-static void leanrt_dec_heap(LO *o) {
+void leanrt_dec_heap(LO *o) {
   int64_t *rcp;
   switch (o->tag) {
     case LEANRT_CTOR:
