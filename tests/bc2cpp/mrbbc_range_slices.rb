@@ -62,16 +62,10 @@ Dir.mktmpdir('mrbbc-range-slices') do |dir|
       'enumeration' => '(1..3).to_a' }.each do |name, body|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")
-      if name == 'enumeration'
-        env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
-        out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                        '--backend=mrbbc', "--mrbbc-value=#{value}", test)
-        raise "Range enumeration must refuse: #{out} #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
-      else
-        exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), value: value)
-        out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
-        raise "Range #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?(name.start_with?('min_') ? '(RangeError)' : '(NotImplementedError)')
-      end
+      # `to_a` compiles for any receiver and dispatches at run time; a Range is not lowered, so (1..3).to_a raises
+      exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), value: value)
+      out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+      raise "Range #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?(name.start_with?('min_') ? '(RangeError)' : '(NotImplementedError)')
       checks += 1
     end
   end

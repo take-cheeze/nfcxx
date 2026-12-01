@@ -3787,6 +3787,30 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else r = bool_value(truth);
       break;
     }
+    case MRBBC_M_TO_A: {
+      /* Array#to_a is the receiver. Hash#to_a is an Array of [key, value] pairs in the hash's order; the roots keep the hash
+       * and the results across the allocations. Any other receiver is not lowered (a Range included). */
+      MV roots[3];
+      MrbbcGCFrame frame;
+      long i;
+      if (tag_of(recv) == MRBBC_ARY) {
+        r = *recv;
+        break;
+      }
+      if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "to_a is lowered for an Array and a Hash only");
+      mrbbc_gc_enter(&frame, roots, 3);
+      roots[0] = *recv;
+      mrbbc_ary_new(&roots[1], hash_of(&roots[0])->len);
+      for (i = 0; i < hash_of(&roots[0])->len; i++) {
+        mrbbc_ary_new(&roots[2], 2);
+        mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->keys[i]);
+        mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->vals[i]);
+        mrbbc_ary_push(&roots[1], &roots[2]);
+      }
+      r = roots[1];
+      mrbbc_gc_leave(&frame);
+      break;
+    }
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();

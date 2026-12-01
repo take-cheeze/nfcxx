@@ -141,9 +141,10 @@ then compared with CRuby's `build_cache_key`, which generates the same builder f
 The 8 cases use the 12 `key_*` values (`production/key_helper.rb`), including nil, booleans, Unicode and the
 key/segment punctuation `=`, `|`, and `,`. They run in three layouts with default/stress GC (48 comparisons).
 
-Not covered: the patched file's class-variable guard (`compile_key_builder`, `build_cache_key`, `@@compiled`,
-`@@cache_key_segments`). Class variables and lexical constants now lower (`mrbbc_classvars.rb`, `mrbbc_lexical_consts.rb`). One blocker remains: `Hash#to_a`
-(`cache_key_segments.to_a`) cannot be lowered without a receiver type. `Hash#map` with a block is lowered (`mrbbc_hash_map.rb`).
+The patched file's class-variable guard now compiles with the rest of the file: class variables, lexical constants,
+`Hash#map` with a block, and `Hash#to_a` are all lowered (`mrbbc_classvars.rb`, `mrbbc_lexical_consts.rb`,
+`mrbbc_hash_map.rb`, `mrbbc_range_slices.rb` for the run-time `to_a` contract). The production test compares the whole
+overlay-patched file's `build_cache_key` with CRuby's.
 The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
 it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
 are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.

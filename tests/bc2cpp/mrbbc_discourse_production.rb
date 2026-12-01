@@ -1,8 +1,7 @@
 #!/usr/bin/env ruby
-# Production-mode coverage: compile the overlay-patched Discourse anonymous cache key builder through mrbbc and compare it
-# with the pristine upstream builder, which CRuby generates with eval. The overlay (worlds/discourse/overlay/0002) is what a
-# production discovery build runs. The method under test is extracted from the patched file with Prism, unchanged. The
-# patched file's class-variable guard (@@compiled, @@cache_key_segments) is outside mrbbc's lowering and is not compiled.
+# Production-mode coverage: the whole overlay-patched Discourse anonymous cache key file (worlds/discourse/overlay/0002, which
+# a production discovery build runs, class-variable guard included) compiled through mrbbc, and its build_cache_key compared
+# with the pristine upstream file under CRuby, which generates the builder with eval.
 require 'open3'
 require 'prism'
 require 'rbconfig'
@@ -58,12 +57,9 @@ Dir.mktmpdir('mrbbc-discourse-production') do |dir|
     out.b
   end
 
-  builder = extract_def(File.read(production), '__compiled_key_builder')
+  # The whole overlay-patched file, as the production build runs it: its class-variable guard and the static builder.
   native_program = File.join(dir, 'native.rb')
-  # The native program calls the overlay's static builder directly; the class-variable entry point is not lowered.
-  native_entry = File.read(entry).sub('build_cache_key(', '__compiled_key_builder(')
-  File.write(native_program, "module Middleware\nclass AnonymousCache\n#{builder}\nend\nend\n" \
-                             "#{File.read(helper_src)}\n#{native_entry}")
+  File.write(native_program, "#{File.read(production)}\n#{File.read(helper_src)}\n#{File.read(entry)}")
   %w[8 4 16].each do |value|
     exe = ScriptWorldMrbbcBuild.build(sources: [native_program], output: File.join(dir, "production-#{value}"),
                                       return_status: true, value: value)
