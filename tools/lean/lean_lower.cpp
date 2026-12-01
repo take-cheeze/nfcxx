@@ -1049,9 +1049,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")";
           }
           }  // end else (non-empty args; empty uses the frame base above)
-          b << pad << "(eval (call void &\"leanrt_note_call\" (const long " << o.a << ")))";
           std::string handled = reg(), hbool = reg();
-          b << pad << "(let " << handled << " int (call int &\"leanrt_tier_try\" (const long " << o.a << ") " << dst
+          b << pad << "(let " << handled << " int (call int &\"leanrt_call_try\" (const long " << o.a << ") " << dst
             << " " << argp2 << "))";
           b << pad << "(let " << hbool << " bool (ne int " << handled << " (const int 0)))";
           b << pad << "(if " << hbool << " (then) (else (eval (call void &\"leanf_" << o.a << "\" " << dst << " "
@@ -1183,9 +1182,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         }
         // Tier dispatch (mirrors nfcast tier_dispatch): count, try the C-tier version,
         // fall back to the generic leanf_F when it reports a guard miss (0).
-        out << "  (eval (call void &\"leanrt_note_call\" (const long " << o.a << ")))\n";
         std::string handled = reg(), hbool = reg();
-        out << "  (let " << handled << " int (call int &\"leanrt_tier_try\" (const long " << o.a << ") " << dst << " "
+        out << "  (let " << handled << " int (call int &\"leanrt_call_try\" (const long " << o.a << ") " << dst << " "
             << argp << "))\n";
         out << "  (let " << hbool << " bool (ne int " << handled << " (const int 0)))\n";
         out << "  (if " << hbool << " (then) (else (eval (call void &\"leanf_" << o.a << "\" " << dst << " " << argp

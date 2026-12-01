@@ -265,12 +265,26 @@ Interleaved A/B, original `leanrt.c` from `HEAD` vs new, same IR, best of 9 wall
 Outputs are unchanged (832040, 35000000, 4499998500000). `tests/lean-pathb/lower/run.sh`: 35 programs
 match. Memcheck is clean on the closure, ctor, ctorfield and rcmem fixtures.
 
-Remaining levers, not done here:
+Second round (same day): the two per-call dispatch calls (`leanrt_note_call` + `leanrt_tier_try`) are one
+`leanrt_call_try` from the lowered IR, and `scripts/pathb-qbe-emit.rb` `s_copy` turns a constant copy of 8 to
+32 bytes (a 24-byte `LO`) into word loads then word stores, all loads before the first store, so an overlapping
+copy still moves like `memmove`. The emitter is shared with mrbbc, mpy and squirrelbc; their suites skip here
+(no mruby, mpy-cross or Squirrel build), and `tests/pathb/run.sh` passes. Combined A/B against the first-round
+runtime and emitter, same IR shape, best of 9:
 
-- `scripts/pathb-qbe-emit.rb` lowers each 24-byte `LO` copy (`copy`/`blit`) to a `memmove` call, and emits an
-  out-of-line `leanrt_dec` per frame slot on exit. `fib` spends about 9% in `memmove`. The emitter is shared
-  by mrbbc, mpy and squirrel, so a 3-word load/store form for constant sizes needs those suites too.
-- Per-call dispatch (`leanrt_note_call` + `leanrt_tier_try`) is still two out-of-line calls per boxed call.
-  Merging them into one entry point would remove one.
-- Frame size is still the main cost of a boxed call (all slots live on the stack); fixing it needs the
-  lowering to reuse slots.
+| workload | original | now |
+| --- | --- | --- |
+| boxed `fib 30` (generic) | 106 ms | 74 ms (−30%) |
+| 5M ctor allocations | 149 ms | 92 ms |
+| 3M Nat adds | 24 ms | 13 ms |
+
+Remaining cost, from callgrind on `fib`: `leanf_1` 44% (frame setup, a `dec` per slot on every return, argument
+copies), `leanrt_dec` 20% (26 out-of-line call sites), the frame `memset` 7%.
+
+Not done, and why:
+
+- Frame slot reuse. Every return decs all frame slots, so the cost grows with the number of LCNF locals, not with
+  the live ones. Reusing slots needs liveness over the LCNF body (and a dec at each last use), which is a
+  lowering rewrite of its own. Skipping only the slots no op writes is cheap but helps little on `fib`.
+- Inlining the `leanrt_dec` tag test into the IR. A small value would save a few instructions out of about
+  fourteen per call, too little to justify the extra IR at every dec site.

@@ -1271,3 +1271,10 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
   g_tier_guard_misses++;
   return 0;
 }
+
+/* One call per boxed call from the lowered IR: count it, then try the tier. Same result as
+ * leanrt_note_call followed by leanrt_tier_try, with one call crossing into the runtime. */
+int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
+  if (fn_id >= 0 && fn_id < LEAN_TIER_MAXFNS) g_tier[fn_id].calls++;
+  return leanrt_tier_try(fn_id, dst, argv);
+}

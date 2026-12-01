@@ -2498,6 +2498,29 @@ def s_copy(fn, x)
     sp_check(fn, dst.t, n)
     sp_check(fn, src.t, n)
   end
+  if n.is_a?(Integer) && n <= 32 && n % 8 == 0
+    # A short constant copy (an LO is 24 bytes) is word loads then word stores: no libc call. Every
+    # word is loaded before the first store, so an overlapping source and destination copy like memmove.
+    words = (0...(n / 8)).map do |i|
+      addr = src.t
+      if i > 0
+        addr = fn.tmp
+        fn.emit("#{addr} =l add #{src.t}, #{8 * i}")
+      end
+      v = fn.tmp
+      fn.emit("#{v} =l loadl #{addr}")
+      v
+    end
+    words.each_with_index do |v, i|
+      addr = dst.t
+      if i > 0
+        addr = fn.tmp
+        fn.emit("#{addr} =l add #{dst.t}, #{8 * i}")
+      end
+      fn.emit("storel #{v}, #{addr}")
+    end
+    return
+  end
   fn.emit("call $memmove(l #{dst.t}, l #{src.t}, l #{n})")
 end
 

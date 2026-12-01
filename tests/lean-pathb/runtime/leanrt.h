@@ -97,6 +97,7 @@ void leanrt_nat_lt(LO *dst, LO *a, LO *b);
  * LEANTIER_STATS=1 prints counters on stderr at exit. */
 void leanrt_note_call(long fn_id);
 int leanrt_tier_try(long fn_id, LO *dst, LO *argv);
+int leanrt_call_try(long fn_id, LO *dst, LO *argv); /* lowered calls: note_call + tier_try in one call */
 void leanrt_register_ops(long fn_id, const char *ops);
 
 /* Panic: prints "panic: <msg>" on stderr and exits with 1, like Lean. */
