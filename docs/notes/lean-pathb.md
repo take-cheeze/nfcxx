@@ -168,6 +168,11 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   at runtime. `IO.sleep ms` (saturated direct extern or unsaturated pap of
   `leanrt_io_sleep`, nanosleep with EINTR retry) works; verified by
   `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
+- **Chars and String.push**: a Char is its UInt32 codepoint (small Nat). `Char.ofNatAux n h`
+  (char literals) aliases to `n`; `String.push s c` maps to `leanrt_string_push`, which
+  UTF-8 encodes the codepoint (fixtures `strpush`, `strpush_utf8`). Known gap: `Char.ofNat`'s
+  invalid-codepoint branch still builds a heap ctor (refused at runtime by push; valid
+  literals never reach it).
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
   `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —
