@@ -23,6 +23,7 @@ extern "C" {
 
 typedef int64_t mrb_int;
 typedef long mrb_sym;
+typedef double mrb_float;  /* the type of a Float (mrb_float(v) is its value) */
 
 /* Symbols are ids (mrb_sym). The generated table (nfcx_presym.h, gen_presym.rb) names the presym ids; other names are interned
  * after it, at run time. A runtime symbol (an MV of the mrbbc runtime) is made from a name and read back to one. */
@@ -71,8 +72,9 @@ struct RClass {
 typedef struct RClass RClass;
 /* an object's common header: its value. RObject is the object mrb_obj_alloc makes. */
 /* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
-typedef struct RBasic { MV v; RClass *c; } RBasic;
-typedef struct RData { MV v; void *data; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
+typedef struct RBasic { MV v; RClass *c; int tt; } RBasic;  /* tt: the object's type tag (mrb_type) */
+struct mrb_data_type;
+typedef struct RData { MV v; void *data; const struct mrb_data_type *type; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
 /* an RObject for a value: the object mrb_obj_ptr and mrb_iv_get take (its value is the one it was made with) */
 static inline RObject *nfcx_robject(MV v) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
@@ -94,6 +96,9 @@ typedef struct mrb_state {
     int iterating;
   } gc;
   RClass *nomem_err;
+  /* the symbol table of the fork: this layer keeps its symbols in the runtime, so the table is empty */
+  mrb_sym symidx;
+  const char *const *symtbl;
 } mrb_state;
 #define MRB_GC_STATE_ROOT 0
 #define MRB_GC_STATE_MARK 1
@@ -525,12 +530,14 @@ static inline mrb_value mrb_float_value(mrb_state *M, double d) {
   mrbbc_flt_new(&v, bits);
   return v;
 }
-static inline double mrb_float(mrb_value v) {
+static inline double nfcx_float_of(mrb_value v) {
   long long bits = mrbbc_flt_bits(&v);
   double d;
   memcpy(&d, &bits, sizeof d);
   return d;
 }
+/* mrb_float is the Float type (typedef below) and, followed by a parenthesis, the value of a Float */
+#define mrb_float(v) nfcx_float_of(v)
 /* a Bignum of the 64-bit range: mrbrt integers are exact to 64 bits, so the value is an Integer (the reader's bignum case) */
 static inline mrb_value mrb_bint_new_int64(mrb_state *M, int64_t i) { return mrb_fixnum_value((mrb_int)i); (void)M; }
 /* the argument parser and string builders are not here yet: they raise when called */
