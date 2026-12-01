@@ -3587,6 +3587,25 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_POSITIVE_P:
+    case MRBBC_M_NEGATIVE_P:
+    case MRBBC_M_NONZERO_P: {
+      /* Integer and Float only (mruby's Numeric methods; NaN is positive? and negative? false, and nonzero? itself) */
+      const char *name = m == MRBBC_M_POSITIVE_P ? "positive?" : m == MRBBC_M_NEGATIVE_P ? "negative?" : "nonzero?";
+      int truth;
+      if (tag_of(recv) == MRBBC_INT) {
+        int64_t i = int_of(recv);
+        truth = m == MRBBC_M_POSITIVE_P ? i > 0 : m == MRBBC_M_NEGATIVE_P ? i < 0 : i != 0;
+      } else if (tag_of(recv) == MRBBC_FLT) {
+        double f = flt_of(recv);
+        truth = m == MRBBC_M_POSITIVE_P ? f > 0 : m == MRBBC_M_NEGATIVE_P ? f < 0 : f != 0;
+      } else {
+        no_method(name, recv);
+      }
+      if (m == MRBBC_M_NONZERO_P) r = truth ? *recv : nil_value();
+      else r = bool_value(truth);
+      break;
+    }
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();

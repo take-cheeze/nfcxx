@@ -58,7 +58,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMPositiveP = 33, kMNegativeP = 34, kMNonzeroP = 35;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -608,6 +608,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "pre_match") code = kMPreMatch;
   else if (name == "post_match") code = kMPostMatch;
   else if (name == "abs") code = kMAbs;
+  else if (name == "positive?") code = kMPositiveP;
+  else if (name == "negative?") code = kMNegativeP;
+  else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;

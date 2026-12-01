@@ -1029,7 +1029,7 @@ the zsuper of a block that a method makes, the variables and the implicit block 
 and `SUPER` outside a method (a NoMethodError at run time; see "Super" and "Blocks"). Round 8 lowers rest, post and keyword
 parameters of methods and blocks (see "Parameters"), keyword arguments of calls (`SEND`, `SSEND`, `SENDB`, `SSENDB`, `SUPER`,
 `new`), splats of arguments (`f(*a)`, `super(*a)`, `[*a]`, `ARYCAT`, `ARYSPLAT`), and `HASH`. Round 9 lowers `**`
-parameters and `&nil` of methods, and the `**h` splat of calls (`HASHCAT`, `HASHADD`; see "Parameters"). Still refused: `RETURN_BLK` from a
+parameters and `&nil` of methods, and the `**h` splat of calls (`HASHCAT`, `HASHADD`; see "Parameters"). Round 10 lowers `positive?`, `negative?` and `nonzero?` of an Integer or a Float (`num_pred*.rb`; other receivers raise NoMethodError, and `nonzero?` gives the receiver or nil). Still refused: `RETURN_BLK` from a
 block of a class body, yields and variables more than two levels out (a block in a block in a block), `SENDB` of a builtin
 method that takes a block, `ASET`, `APOST`, the quoted symbols, a zsuper in a block of depth 3, a block nested more than 16 deep, `yield` in a block
 of depth 3 or more, the block parameter `&b` where the body reads it (a closure would outlive its frame if the block were
