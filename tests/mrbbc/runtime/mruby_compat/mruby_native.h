@@ -389,7 +389,6 @@ typedef struct mrb_data_type {
   size_t ivar_hash_mask;
   const char *const *ivar_names;  /* not used here: each ivar carries its name */
 } mrb_data_type;
-typedef RObject RData;
 
 typedef struct nfcx_data_box {
   void *p;
@@ -451,7 +450,14 @@ static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_t
 }
 static inline void *nfcx_data_ptr(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL); }
 static inline void *nfcx_data_ptr(RObject *o) { return nfcx_data_ptr(o->v); }
-#define DATA_PTR(d) nfcx_data_ptr(d)
+/* DATA_PTR(d) = p works: it is a reference to the pointer the object holds */
+static inline void *&nfcx_data_ptr_ref(mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(v);
+  if (b == NULL) mrbbc_raise("TypeError", "wrong argument type (not C data)");
+  return b->p;
+}
+static inline void *&nfcx_data_ptr_ref(RObject *o) { return nfcx_data_ptr_ref(o->v); }
+#define DATA_PTR(d) nfcx_data_ptr_ref(d)
 static inline const mrb_data_type *nfcx_data_type_of(mrb_value v) {
   nfcx_data_box *b = nfcx_data_box_of(v);
   return b != NULL ? b->t : NULL;
@@ -724,7 +730,7 @@ typedef struct RProc {
 #define MRB_PROC_CFUNC_P(p) ((void)(p), 0)
 typedef struct mrb_callinfo {
   const RProc *proc;
-  const uint8_t *pc;
+  const uint32_t *pc;
   mrb_sym mid;
 } mrb_callinfo;
 static mrb_callinfo nfcx_no_frames[1];
@@ -742,6 +748,20 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
+static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass *c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
+static inline mrb_method_t mrb_method_search(mrb_state *M, RClass **c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
 static inline mrb_method_t mrb_method_search(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_method_t m;
   (void)M; (void)c; (void)sym;
@@ -757,8 +777,36 @@ static inline const char *nfcx_opsym_cmp(void) { return "<=>"; }
 static inline const char *nfcx_opsym_plus(void) { return "+"; }
 static inline const char *nfcx_opsym_minus(void) { return "-"; }
 static inline const char *nfcx_opsym_lt(void) { return "<"; }
+static inline const char *nfcx_opsym_aref(void) { return "[]"; }
+static inline const char *nfcx_opsym_aset(void) { return "[]="; }
 static inline const char *nfcx_opsym_gt(void) { return ">"; }
 static inline mrb_value mrb_undef_value(void) { return mrb_nil_value(); }
+#ifndef FALSE
+#define FALSE 0
+#define TRUE 1
+#endif
+static inline mrb_int mrb_integer(mrb_value v) { return mrb_as_int(nfcx_M, v); }
+static inline mrb_value mrb_cptr_value(mrb_state *M, void *p) {
+  mrb_value v;
+  (void)M;
+  mrbbc_int_new(&v, (long long)(intptr_t)p);
+  return v;
+}
+static inline mrb_value mrb_format(mrb_state *M, const char *fmt, ...) {
+  char buf[512];
+  va_list ap;
+  (void)M;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  return mrb_str_new_cstr(M, buf);
+}
+/* the position a backtrace line would name: none in this layer (no debug info) */
+static inline int mrb_debug_get_position(mrb_state *M, uint32_t *line, const char **file) {
+  (void)M; (void)line; (void)file;
+  return 0;
+}
+#define MRB_METHOD_UNDEF_P(m) (((m).flags & 0x2u) != 0)
 static inline const char *mrb_sym_name(mrb_state *M, mrb_sym sym) { (void)M; return mrbbc_sym_name((long)sym); }
 static inline void *mrb_ptr(mrb_value v) { return mrb_cptr(v); }
 static inline const char *mrb_obj_classname(mrb_state *M, mrb_value v) { return mrb_class(M, v)->name; }

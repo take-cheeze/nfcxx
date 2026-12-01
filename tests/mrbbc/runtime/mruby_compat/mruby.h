@@ -41,7 +41,7 @@ typedef struct RClass RClass;
 /* an object's common header: its value. RObject is the object mrb_obj_alloc makes. */
 /* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
 typedef struct RBasic { MV v; RClass *c; } RBasic;
-typedef struct RObject { MV v; } RObject;
+typedef struct RData { MV v; } RObject;  /* the object header; RData is the same type under its own tag */
 /* an RObject for a value: the object mrb_obj_ptr and mrb_iv_get take (its value is the one it was made with) */
 static inline RObject *nfcx_robject(MV v) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
@@ -55,7 +55,18 @@ typedef struct mrb_state {
   RClass *object_class, *string_class, *array_class, *hash_class, *integer_class, *symbol_class,
          *nil_class, *true_class, *false_class;
   struct mrb_context *c;  /* the VM's context: this layer has no frames (mruby_native.h) */
+  /* the allocator's accounting, which a profiler reads: this layer keeps no heap counts */
+  struct {
+    int state;
+    size_t live;
+    int disabled;
+    int iterating;
+  } gc;
+  RClass *nomem_err;
 } mrb_state;
+#define MRB_GC_STATE_ROOT 0
+#define MRB_GC_STATE_MARK 1
+#define MRB_GC_STATE_SWEEP 2
 static inline struct mrb_context *nfcx_context_none(void);
 
 /* the value tags of mrbrt, under mruby's names where they differ */
