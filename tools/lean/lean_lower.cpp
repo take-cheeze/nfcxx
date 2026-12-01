@@ -1183,7 +1183,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   std::function<void(const std::vector<Op> &, const SlotSet &)> emit_ops;
   // A call to this fun with one argument per parameter (none erased), whose result the next op returns.
   auto self_tail_call = [&](const Op &o, const std::vector<Op> &ops) {
-    if (o.a != k || o.args.size() != f.params.size()) return false;
+    // A Call only: for other ops `a` is an operand slot, which may equal this fun's index by accident.
+    if (o.kind != Op::Kind::Call || o.a != k || o.args.size() != f.params.size()) return false;
     for (long a : o.args)
       if (a < 0) return false;
     std::size_t idx = (std::size_t)(&o - ops.data());
