@@ -207,9 +207,11 @@ lexical scope ("Outer::Inner") in its walk of the irep tree: a class body runs u
 under their creator's. GETCONST then reads the scopes innermost first (`mrbbc_getconst_lex`) and falls back to the top level.
 4 cases, 24 comparisons.
 
-The production overlay's class-variable guard (`0002`) still does not compile. Two blockers remain: `Hash#to_a` (the guard
-compares `cache_key_segments.to_a`, and a bare `to_a` must keep refusing for `(1..3).to_a`), and `Hash#map` with a block
-(`cache_key_segments.map { |key, method| ... }`).
+`tests/bc2cpp/mrbbc_hash_map.rb` covers `Hash#map` with a block: the runtime maps the `[key, value]` pairs `Hash#each` makes,
+then the Array map loop, so the result is an Array of the block's values. 4 cases, 24 comparisons.
+
+The production overlay's class-variable guard (`0002`) still does not compile. One blocker remains: `Hash#to_a` (the guard
+compares `cache_key_segments.to_a`, and a bare `to_a` must keep refusing for `(1..3).to_a`).
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
 predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,

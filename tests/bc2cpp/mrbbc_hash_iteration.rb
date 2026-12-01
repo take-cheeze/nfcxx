@@ -34,7 +34,7 @@ Dir.mktmpdir('mrbbc-hash-iteration') do |dir|
       'key_frozen' => ['{ "key" => 1 }.each { |key, value| key.setbyte(0, 88) }', 'FrozenError'],
       'receiver_frozen' => ['{ a: 1 }.freeze.each { |key, value| value = 2; }', nil],
       'memo_frozen' => ['{ a: 1 }.each_with_object([].freeze) { |pair, memo| memo << pair }', 'FrozenError'],
-      'map' => ['{}.map { |pair| pair }', 'NotImplementedError'] }.each do |name, (body, error)|
+      'map' => ['{}.map { |pair| pair }', nil] }.each do |name, (body, error)|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n0\n")
       exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), return_status: true, value: value)
