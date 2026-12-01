@@ -209,6 +209,7 @@ static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *ro
  * takes the length), & (block, nil if none), * (the rest of the arguments, as a pointer and a count, last). '|' starts the
  * optional arguments; '!' and '?' are accepted and ignored. A missing optional argument leaves its variable as it was.
  * Keywords (':') and floats are not supported yet. */
+static inline double mrb_as_float(mrb_state *M, mrb_value v);  /* below, with the API batch */
 static inline int nfcx_spec_takes(char c) { return c == 's' ? 2 : 1; }
 
 static inline char *nfcx_cstr_copy(mrb_value s) {
@@ -237,7 +238,7 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
-    else if (strchr("oSAHibnzs", *p) != NULL) {
+    else if (strchr("oSAHibnzsf", *p) != NULL) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
       if (seen_opt) opt++;
       else req++;
@@ -298,6 +299,7 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
           *va_arg(ap, mrb_int *) = mrb_fixnum(v);
           break;
         case 'b': *va_arg(ap, mrb_bool *) = mrb_test(v); break;
+        case 'f': *va_arg(ap, double *) = mrb_as_float(M, v); break;
         case 'n':
           if (mrb_type(v) != MRB_TT_SYMBOL) nfcx_type_error(v, "Symbol");
           *va_arg(ap, mrb_sym *) = mrb_symbol(v);
@@ -356,17 +358,45 @@ static inline int mrb_obj_is_instance_of(mrb_state *M, mrb_value v, RClass *c) {
   return strcmp(mrb_class(M, v)->name, c->name) == 0;
 }
 
-/* C data: an object of its class with a hidden instance variable that holds the pointer (a foreign value of this layer). The
- * object's instance_variables lists that variable too. DATA_PTR reads the pointer; a write to it is not supported. */
+/* C data: an object of its class with a hidden instance variable that holds a foreign value of this layer, which holds the
+ * pointer. DATA_PTR reads the pointer. The fork's data-type descriptors are kept: a type's ivars name instance variables that
+ * are slots of its struct (read and written there, by kind), and its VALUE slots are marked by the collector while the object
+ * lives, so a slot must hold nil or a live value at all times (the allocation sets none; the caller initializes its struct). */
+static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);  /* below, with the API batch */
 typedef void (*mrb_dfree_fn)(mrb_state *mrb, void *);
+enum mrb_data_ivar_kind {
+  MRB_DATA_IVAR_VALUE = 0,
+  MRB_DATA_IVAR_INT,
+  MRB_DATA_IVAR_SYMBOL,
+  MRB_DATA_IVAR_BOOL,
+  MRB_DATA_IVAR_INT_OR_NIL
+};
+struct mrb_data_int_or_nil {
+  mrb_bool present;
+  mrb_int value;
+};
+struct mrb_data_ivar {
+  mrb_sym sym;         /* the "@name" symbol (MRB_IVSYM) */
+  uint16_t offset;
+  uint8_t kind;        /* enum mrb_data_ivar_kind */
+};
+#define MRB_DATA_IVAR_ENTRY(name, offset, kind) { MRB_IVSYM(name), (offset), (uint8_t)(kind) }
 typedef struct mrb_data_type {
   const char *struct_name;
   mrb_dfree_fn dfree;
+  const struct mrb_data_ivar *ivars;
+  size_t ivar_count;
+  size_t ivar_data_size;   /* the size of the struct a caller allocates for this type */
+  const uint16_t *ivar_hash;      /* not used here: the layer scans ivars */
+  size_t ivar_hash_mask;
+  const char *const *ivar_names;  /* not used here: each ivar carries its name */
 } mrb_data_type;
-typedef RObject RData;
 
+/* The box's pointer is the C data's: slot is where it lives. For an object of mrb_data_object_alloc that is the object's own
+ * data field, so DATA_PTR and a direct write of the field (RData::data) are one storage. */
 typedef struct nfcx_data_box {
-  void *p;
+  void *own;
+  void **slot;
   const mrb_data_type *t;
 } nfcx_data_box;
 
@@ -375,34 +405,54 @@ static const char nfcx_data_ivar[] = "__nfcx_data";
 
 static inline void nfcx_data_release(void *box_v) {
   nfcx_data_box *b = (nfcx_data_box *)box_v;
-  if (b->t != NULL && b->t->dfree != NULL && b->p != NULL) b->t->dfree(nfcx_M, b->p);
+  if (b->t != NULL && b->t->dfree != NULL && (*b->slot) != NULL) b->t->dfree(nfcx_M, (*b->slot));
   free(b);
+}
+
+/* the collector's mark of a data box: its VALUE slots */
+static inline void nfcx_data_mark(void *box_v) {
+  const nfcx_data_box *b = (const nfcx_data_box *)box_v;
+  size_t i;
+  if (b->t == NULL || b->t->ivars == NULL) return;
+  for (i = 0; i < b->t->ivar_count; i++)
+    if (b->t->ivars[i].kind == MRB_DATA_IVAR_VALUE)
+      mrbbc_gc_mark((const MV *)((const char *)(*b->slot) + b->t->ivars[i].offset));
+}
+
+static inline nfcx_data_box *nfcx_data_box_of(mrb_value v) {
+  mrb_value box;
+  mrbbc_getiv(&box, &v, nfcx_data_ivar);
+  return (nfcx_data_box *)mrbbc_foreign_data(&box, &nfcx_data_domain_tag);
 }
 
 static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   nfcx_data_box *b = (nfcx_data_box *)malloc(sizeof *b);
   mrb_value box;
   if (b == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  b->p = p;
+  b->own = p;
+  b->slot = &b->own;
   b->t = t;
-  mrbbc_foreign_new(&box, &nfcx_data_domain_tag, b, nfcx_data_release);
+  mrbbc_foreign_new_marked(&box, &nfcx_data_domain_tag, b, nfcx_data_release, nfcx_data_mark);
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
 }
 
 static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
   RObject *o = mrb_obj_alloc(M, MRB_TT_DATA, c);
+  nfcx_data_box *b;
   mrb_data_init(o->v, p, t);
+  b = nfcx_data_box_of(o->v);
+  b->slot = &o->data;  /* the object's own field is the pointer from now on */
+  o->data = p;
+  o->type = t;
   return o;
 }
 
 static inline void *mrb_data_check_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t) {
-  mrb_value box;
   nfcx_data_box *b;
   (void)M;
-  mrbbc_getiv(&box, &v, nfcx_data_ivar);
-  b = (nfcx_data_box *)mrbbc_foreign_data(&box, &nfcx_data_domain_tag);
+  b = nfcx_data_box_of(v);
   if (b == NULL || (t != NULL && b->t != t)) return NULL;
-  return b->p;
+  return (*b->slot);
 }
 static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_type *t) {
   void *p = mrb_data_check_get_ptr(M, v, t);
@@ -411,11 +461,86 @@ static inline void *mrb_data_get_ptr(mrb_state *M, mrb_value v, const mrb_data_t
 }
 static inline void *nfcx_data_ptr(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL); }
 static inline void *nfcx_data_ptr(RObject *o) { return nfcx_data_ptr(o->v); }
-#define DATA_PTR(d) nfcx_data_ptr(d)
+/* DATA_PTR(d) = p works: it is a reference to the pointer the object holds */
+static inline void *&nfcx_data_ptr_ref(mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(v);
+  if (b == NULL) mrbbc_raise("TypeError", "wrong argument type (not C data)");
+  return (*b->slot);
+}
+static inline void *&nfcx_data_ptr_ref(RObject *o) { return nfcx_data_ptr_ref(o->v); }
+#define DATA_PTR(d) nfcx_data_ptr_ref(d)
+static inline const mrb_data_type *nfcx_data_type_of(mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(v);
+  return b != NULL ? b->t : NULL;
+}
+static inline const mrb_data_type *nfcx_data_type_of(RObject *o) { return nfcx_data_type_of(o->v); }
+#define DATA_TYPE(d) nfcx_data_type_of(d)
+
+/* the descriptor of a data type's ivar by name, or NULL */
+static inline const struct mrb_data_ivar *nfcx_data_slot(const mrb_data_type *t, const char *name) {
+  size_t i;
+  if (t == NULL || t->ivars == NULL) return NULL;
+  for (i = 0; i < t->ivar_count; i++)
+    if (strcmp(nfcx_sym_name(t->ivars[i].sym), name) == 0) return &t->ivars[i];
+  return NULL;
+}
+
+static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
+  mrb_value out;
+  (void)M;
+  if (s == NULL) {
+    mrbbc_getiv(&out, &obj, name);
+    return out;
+  }
+  {
+    const char *p = (const char *)(*b->slot) + s->offset;
+    switch (s->kind) {
+      case MRB_DATA_IVAR_VALUE: return *(const mrb_value *)p;
+      case MRB_DATA_IVAR_INT: return mrb_fixnum_value(*(const mrb_int *)p);
+      case MRB_DATA_IVAR_SYMBOL: return mrb_symbol_value(*(const mrb_sym *)p);
+      case MRB_DATA_IVAR_BOOL: return *(const mrb_bool *)p ? mrb_true_value() : mrb_false_value();
+      case MRB_DATA_IVAR_INT_OR_NIL: {
+        const struct mrb_data_int_or_nil *n = (const struct mrb_data_int_or_nil *)p;
+        return n->present ? mrb_fixnum_value(n->value) : mrb_nil_value();
+      }
+      default: mrbbc_raise("NotImplementedError", "a data ivar of this kind is not supported");
+    }
+  }
+  return mrb_nil_value();
+}
+
+static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
+  (void)M;
+  if (s == NULL) {
+    mrbbc_setiv(&obj, name, &v);
+    return;
+  }
+  {
+    char *p = (char *)(*b->slot) + s->offset;
+    switch (s->kind) {
+      case MRB_DATA_IVAR_VALUE: *(mrb_value *)p = v; break;
+      case MRB_DATA_IVAR_INT: *(mrb_int *)p = mrb_as_int(M, v); break;
+      case MRB_DATA_IVAR_SYMBOL: *(mrb_sym *)p = mrb_symbol(v); break;
+      case MRB_DATA_IVAR_BOOL: *(mrb_bool *)p = mrb_test(v); break;
+      case MRB_DATA_IVAR_INT_OR_NIL: {
+        struct mrb_data_int_or_nil *n = (struct mrb_data_int_or_nil *)p;
+        n->present = !mrb_nil_p(v);
+        n->value = n->present ? mrb_as_int(M, v) : 0;
+        break;
+      }
+      default: mrbbc_raise("NotImplementedError", "a data ivar of this kind is not supported");
+    }
+  }
+}
 
 /* ---- strings, arrays, hashes, symbols ---- */
 
 static inline mrb_value mrb_str_new_cstr(mrb_state *M, const char *s) { return mrb_str_new(M, s, (mrb_int)strlen(s)); }
+static inline mrb_value mrb_str_new_capa(mrb_state *M, mrb_int capa) { (void)capa; return mrb_str_new(M, "", 0); }  /* the capacity is a hint: strings grow */
 static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) { return mrb_str_new(M, s, (mrb_int)n); }
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
@@ -445,26 +570,19 @@ static inline mrb_value mrb_hash_fetch(mrb_state *M, mrb_value h, mrb_value key,
   return def;
 }
 static inline mrb_sym mrb_intern_static(mrb_state *M, const char *s, size_t n) { return mrb_intern(M, s, n); }
-static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return mrbbc_sym_name((long)s); }
+static inline const char *mrb_sym2name(mrb_state *M, mrb_sym s) { (void)M; return nfcx_sym_name(s); }
 static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { return mrb_obj_respond_to_sym(M, v, s) != 0; }
 
 /* ---- the fork's ROM method tables (class.h's MRB_MT_ENTRY / MRB_MT_INIT_ROM), with names for the presyms ----
- * The fork's MRB_SYM(x) is a presym id from its build. Here the same spelling is the name: MRB_SYM(x) is "x", and the
+ * The fork's symbol macros name a presym id from its build. Here the same spellings are ids from the generated table, and the
  * suffix forms are "x!", "x?" and "x=". A table source compiles unchanged; its rows are the mrb_mt_entry rows of this layer. */
-#define MRB_SYM(n) #n
-#define MRB_SYM_B(n) #n "!"
-#define MRB_SYM_Q(n) #n "?"
-#define MRB_SYM_E(n) #n "="
-#define MRB_GVSYM(n) "$" #n
-#define MRB_IVSYM(n) "@" #n
-#define MRB_CVSYM(n) "@@" #n
 #define MRB_ERROR_SYM(n) #n
 #define MRB_MT_PRIVATE (1u << 25)
 #define MRB_MT_FUNC (1u << 24)
 #define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
 typedef struct mrb_mt_entry {
   mrb_func_t fn;
-  const char *key;   /* the method's name */
+  mrb_sym key;       /* the method's name, as a symbol (MRB_SYM) */
   uint32_t flags;    /* the aspec, with MRB_MT_PRIVATE (visibility is not kept yet: a private row is public here) */
 } mrb_mt_entry;
 #define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },
@@ -487,12 +605,255 @@ static inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry 
   size_t i;
   (void)M;
   for (i = 0; i < n; i++)
-    nfcx_define(&t, c->singleton, rows[i].key, rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
+    nfcx_define(&t, c->singleton, nfcx_sym_name(rows[i].key), rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
 }
 
 static inline mrb_value mrb_bool_value(mrb_bool b) { return b ? mrb_true_value() : mrb_false_value(); }
 
 /* an exception class by its name (MRB_ERROR_SYM): for raising with mrb_raise and mrb_raisef */
 static inline RClass *mrb_exc_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
+static inline RClass *mrb_exc_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
+
+/* ---- API batch 1 (the names lib.cxx uses most, see the RGSS build's undeclared list) ----
+ * The functions
+ * that take an mrb_sym have a const char* overload that interns the name. */
+static inline mrb_value mrb_symbol_value(const char *name) { return mrb_symbol_value(mrb_intern_cstr(nfcx_M, name)); }
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, const char *name) { return nfcx_iv_get(M, obj, name); }
+static inline void mrb_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) { nfcx_iv_set(M, obj, name, v); }
+static inline mrb_value mrb_obj_iv_get(mrb_state *M, mrb_value obj, const char *name) { return nfcx_iv_get(M, obj, name); }
+static inline void mrb_obj_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) { nfcx_iv_set(M, obj, name, v); }
+
+/* numbers and types */
+static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v) {
+  mrb_int i;
+  (void)M;
+  if (mrb_type(v) != MRB_TT_INTEGER) nfcx_type_error(v, "Integer");
+  i = mrb_fixnum(v);
+  return i;
+}
+static inline mrb_value mrb_int_value(mrb_state *M, mrb_int i) { (void)M; return mrb_fixnum_value(i); }
+static inline mrb_bool mrb_integer_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
+static inline mrb_bool mrb_array_p(mrb_value v) { return mrb_type(v) == MRB_TT_ARRAY; }
+static inline mrb_bool mrb_hash_p(mrb_value v) { return mrb_type(v) == MRB_TT_HASH; }
+static inline mrb_bool mrb_data_p(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL) != NULL; }
+static inline mrb_int mrb_get_argc(mrb_state *M) { (void)M; return nfcx_top_frame()->argc; }
+
+/* memory: the C heap (a gem's own buffers) */
+static inline void *mrb_malloc(mrb_state *M, size_t n) {
+  void *p;
+  (void)M;
+  p = malloc(n);
+  if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  return p;
+}
+static inline void mrb_free(mrb_state *M, void *p) { (void)M; free(p); }
+static inline void mrb_full_gc(mrb_state *M) { (void)M; mrbbc_gc_collect(); }
+
+/* constants of a module, by name (a symbol or a name) */
+static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
+  mrb_value out;
+  (void)M;
+  mrbbc_getmcnst(&out, &mod, nfcx_sym_name(sym));
+  return out;
+}
+static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_value v) {
+  (void)M;
+  mrbbc_setconst(&mod, nfcx_sym_name(sym), &v);
+}
+static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
+  (void)M; (void)mod;
+  return mrbbc_const_defined(nfcx_sym_name(sym)) != 0;
+}
+/* a class or module by its name as a symbol, and under an outer scope */
+static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
+  (void)M; (void)outer;
+  return mrb_class_get(M, nfcx_sym_name(sym));
+}
+
+/* a call by symbol, with its arguments as an array */
+static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, ...) {
+  mrb_value args[16];
+  va_list ap;
+  mrb_int i;
+  if (argc > 16) mrbbc_raise("ArgumentError", "too many arguments for the compatibility layer");
+  va_start(ap, argc);
+  for (i = 0; i < argc; i++) args[i] = va_arg(ap, mrb_value);
+  va_end(ap);
+  return mrb_funcall_argv(M, recv, sym, argc, args);
+}
+
+/* name overloads of the symbol functions above (a symbol macro is its name) */
+static inline RClass *mrb_module_get_id(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
+static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name) {
+  (void)M; (void)outer;
+  return mrb_class_get(M, name);
+}
+static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *name) {
+  mrb_value out;
+  (void)M;
+  mrbbc_getmcnst(&out, &mod, name);
+  return out;
+}
+static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
+  (void)M;
+  mrbbc_setconst(&mod, name, &v);
+}
+static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, const char *name) {
+  (void)M; (void)mod;
+  return mrbbc_const_defined(name) != 0;
+}
+static inline mrb_value mrb_funcall_id(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
+  mrb_value args[16];
+  va_list ap;
+  mrb_int i;
+  if (argc > 16) mrbbc_raise("ArgumentError", "too many arguments for the compatibility layer");
+  va_start(ap, argc);
+  for (i = 0; i < argc; i++) args[i] = va_arg(ap, mrb_value);
+  va_end(ap);
+  return mrb_funcall_argv(M, recv, mrb_intern_cstr(M, name), argc, args);
+}
+
+/* exceptions: a class (or a name) is raised; exception objects are not in the runtime yet */
+static inline void mrb_exc_raise(mrb_state *M, mrb_value exc) {
+  (void)M;
+  if (mrb_type(exc) == MRB_TT_STRING) mrbbc_raise("RuntimeError", RSTRING_PTR(exc));
+  mrbbc_raise("RuntimeError", "exception objects are not in the mrbbc runtime yet");
+}
+
+/* ---- API batch 3: VM frames, method records and the rest of the first list ----
+ * The layer has no VM call stack or debug info, so a context has no frames: a walk of the frames finds nothing, and the
+ * caller falls back as it does for a build without -g. A method record reports no C function, so a comparison with a
+ * builtin takes the general path. */
+typedef struct mrb_irep {
+  const uint32_t *iseq;
+} mrb_irep;
+typedef struct RProc {
+  union {
+    const mrb_irep *irep;
+  } body;
+} RProc;
+#define MRB_PROC_CFUNC_P(p) ((void)(p), 0)
+typedef struct mrb_callinfo {
+  const RProc *proc;
+  const uint32_t *pc;
+  mrb_sym mid;
+} mrb_callinfo;
+static mrb_callinfo nfcx_no_frames[1];
+typedef struct mrb_context {
+  mrb_callinfo *ci, *cibase, *ciend;
+} mrb_context;
+static mrb_context nfcx_no_context = {nfcx_no_frames, nfcx_no_frames, nfcx_no_frames + 1};
+static inline struct mrb_context *nfcx_context_none(void) { return &nfcx_no_context; }
+#define MRB_METHOD_FUNC_FL (1u << 0)
+typedef struct mrb_method_t {
+  uint32_t flags;
+  union {
+    mrb_func_t func;
+  } as;
+} mrb_method_t;
+#define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
+#define MRB_METHOD_FUNC(m) ((m).as.func)
+static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass **c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
+static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass *c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
+static inline mrb_method_t mrb_method_search(mrb_state *M, RClass **c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
+static inline mrb_method_t mrb_method_search(mrb_state *M, RClass *c, mrb_sym sym) {
+  mrb_method_t m;
+  (void)M; (void)c; (void)sym;
+  m.flags = 0;
+  m.as.func = NULL;
+  return m;
+}
+#define MRB_SET_INSTANCE_TT(c, tt) ((void)(c), (void)(tt))
+/* operator symbols come from the generated table (an operator's name is its method name, e.g. "==") */
+static inline mrb_value mrb_undef_value(void) { return mrb_nil_value(); }
+#ifndef FALSE
+#define FALSE 0
+#define TRUE 1
+#endif
+static inline mrb_int mrb_integer(mrb_value v) { return mrb_as_int(nfcx_M, v); }
+static inline mrb_value mrb_cptr_value(mrb_state *M, void *p) {
+  mrb_value v;
+  (void)M;
+  mrbbc_int_new(&v, (long long)(intptr_t)p);
+  return v;
+}
+static inline mrb_value mrb_format(mrb_state *M, const char *fmt, ...) {
+  char buf[512];
+  va_list ap;
+  (void)M;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  return mrb_str_new_cstr(M, buf);
+}
+/* the position a backtrace line would name: none in this layer (no debug info) */
+static inline int mrb_debug_get_position(mrb_state *M, const mrb_irep *irep, uint32_t idx, int32_t *line, const char **file) {
+  (void)M; (void)irep; (void)idx; (void)line; (void)file;
+  return 0;
+}
+#define MRB_METHOD_UNDEF_P(m) (((m).flags & 0x2u) != 0)
+static inline const char *mrb_sym_name(mrb_state *M, mrb_sym sym) { (void)M; return nfcx_sym_name(sym); }
+static inline void *mrb_ptr(mrb_value v) { return mrb_cptr(v); }
+static inline const char *mrb_obj_classname(mrb_state *M, mrb_value v) { return mrb_class(M, v)->name; }
+static inline mrb_value mrb_obj_as_string(mrb_state *M, mrb_value v) {
+  if (mrb_type(v) == MRB_TT_STRING) return v;
+  return mrb_funcall(M, v, "to_s", 0);
+}
+static inline mrb_value mrb_ensure_string_type(mrb_state *M, mrb_value v) {
+  if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
+  return mrb_obj_as_string(M, v);
+}
+static inline mrb_value mrb_obj_dup(mrb_state *M, mrb_value v) { return mrb_funcall(M, v, "dup", 0); }
+static inline RClass *mrb_module_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) { return mrb_class_get_under_id(M, outer, sym); }
+static inline mrb_bool mrb_float_p(mrb_value v) { return mrb_type(v) == MRB_TT_FLOAT; }
+static inline double mrb_as_float(mrb_state *M, mrb_value v) {
+  if (mrb_type(v) == MRB_TT_INTEGER) return (double)mrb_fixnum(v);
+  if (mrb_type(v) != MRB_TT_FLOAT) nfcx_type_error(v, "Float");
+  (void)M;
+  return mrb_float(v);
+}
+
+/* ---- the fork's heap and string internals, for the libraries that read them (lcf: mapped files) ----
+ * A string here owns its bytes (mrb_str_new copies them), so no string is NOFREE and nothing refers into a mapped file: the
+ * heap walk calls nothing, and the symbol table is empty. */
+#define MRB_EACH_OBJ_OK 0
+#define MRB_EACH_OBJ_BREAK 1
+typedef struct RString {
+  uint32_t flags;
+  union {
+    struct {
+      char *ptr;
+      mrb_int len;
+    } heap;
+  } as;
+} RString;
+#define RSTR_EMBED_P(s) (((s)->flags & 1u) != 0)
+#define RSTR_NOFREE_P(s) (((s)->flags & 2u) != 0)
+static inline RString *mrb_str_ptr(mrb_value v) {
+  static RString copy_header;  /* flags 0: an owned copy, not NOFREE */
+  (void)v;
+  return &copy_header;
+}
+typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
+static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
 
 #endif

@@ -194,6 +194,23 @@ handlers, and a jump into the region are refused.
 `InvalidURIError`, against a deterministic Addressable fixture (19 cases, 114 checks). With it the URL helpers are all
 covered, except the overlay's class-variable guard.
 
+`tests/bc2cpp/mrbbc_classvars.rb` covers class variables (GETCV, SETCV, `@@x ||=` and `defined?(@@x)`). A
+class variable is a node on the class's list under its `@@` name, and its scope is `self`, which must be a class. So a
+method of a subclass names the subclass where CRuby names the defining class: a known difference, not covered. `@@x ||= v`
+compiles, as in mruby, to a handler that takes every error around GETCV. `EXCEPT` gives nil for an error class the
+runtime has no object for, so that handler works. 6 cases, 36 comparisons. `Hash#to_a` is not lowered: `to_a` has no
+receiver type at compile time, so a Hash-only method would have to refuse every other receiver, and the lowerer must refuse
+`(1..3).to_a` (tests/bc2cpp/mrbbc_range_slices.rb).
+
+`tests/bc2cpp/mrbbc_lexical_consts.rb` covers unqualified constants read in a class method. The lowerer records each body's
+lexical scope ("Outer::Inner") in its walk of the irep tree: a class body runs under its own name, and its methods and blocks
+under their creator's. GETCONST then reads the scopes innermost first (`mrbbc_getconst_lex`) and falls back to the top level.
+4 cases, 24 comparisons.
+
+The production overlay's class-variable guard (`0002`) still does not compile. Two blockers remain: `Hash#to_a` (the guard
+compares `cache_key_segments.to_a`, and a bare `to_a` must keep refusing for `(1..3).to_a`), and `Hash#map` with a block
+(`cache_key_segments.map { |key, method| ... }`).
+
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
 predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
 204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see

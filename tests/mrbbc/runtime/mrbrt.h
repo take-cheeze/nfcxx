@@ -47,10 +47,18 @@ enum mrbbc_tag {
 #ifndef MRBBC_VALUE
 #define MRBBC_VALUE 8
 #endif
+#ifdef __cplusplus
+/* the truth of a value (mrb_test): not nil and not false (mrbrt.c) */
+int mrbbc_truthy_ptr(const void *v);
+#define MRBBC_MV_TRUTH explicit operator bool() const { return mrbbc_truthy_ptr(this) != 0; }
+#else
+#define MRBBC_MV_TRUTH
+#endif
 #if MRBBC_VALUE == 16
 typedef struct MV {
   uint8_t tag;
   int64_t i;
+  MRBBC_MV_TRUTH
 } MV;
 #elif MRBBC_VALUE == 8 || MRBBC_VALUE == 4
 #if MRBBC_VALUE == 8
@@ -62,6 +70,7 @@ typedef struct MV {
 #endif
 typedef struct MV {
   MRBBC_WORD w;
+  MRBBC_MV_TRUTH
 } MV;
 #define MRBBC_W_NIL 0u
 #define MRBBC_W_FALSE 4u
@@ -76,6 +85,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 void mrbbc_int_new(MV *dst, long long i);
 /* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
 void mrbbc_flt_new(MV *dst, long long bits);
+/* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
@@ -87,6 +98,10 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
 void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
+/* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
+void mrbbc_getcv(MV *dst, const MV *self, const char *name);
+void mrbbc_setcv(const MV *self, const char *name, const MV *val);
+void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name);
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
 int mrbbc_tag(const MV *v);
@@ -169,6 +184,8 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
+/* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
+void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
 void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
 void mrbbc_regexp_compile_check(const MV *cls);
@@ -351,6 +368,9 @@ void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));
 void *mrbbc_foreign_data(const MV *value, const void *domain);
+/* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
+void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
+void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);

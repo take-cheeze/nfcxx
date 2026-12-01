@@ -142,7 +142,9 @@ The 8 cases use the 12 `key_*` values (`production/key_helper.rb`), including ni
 key/segment punctuation `=`, `|`, and `,`. They run in three layouts with default/stress GC (48 comparisons).
 
 Not covered: the patched file's class-variable guard (`compile_key_builder`, `build_cache_key`, `@@compiled`,
-`@@cache_key_segments`). mrbbc does not lower class variables (`SETCV`, `defined?(@@x)`), so those methods are refused.
+`@@cache_key_segments`). Class variables and lexical constants now lower (`mrbbc_classvars.rb`, `mrbbc_lexical_consts.rb`). Two blockers remain:
+`Hash#map` with a block (`cache_key_segments.map { |key, method| ... }`) is not lowered, and `Hash#to_a`
+(`cache_key_segments.to_a`) cannot be lowered without a receiver type.
 The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
 it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
 are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.

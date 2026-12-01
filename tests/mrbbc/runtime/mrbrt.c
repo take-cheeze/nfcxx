@@ -45,7 +45,8 @@ typedef struct GCHdr {
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH, GC_RANGE };
-typedef struct MForeign { const void *domain; void *data; void (*release)(void *); } MForeign;
+/* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
+typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
 /* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
  * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
@@ -443,12 +444,23 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
 }
+/* the bits (IEEE 754 binary64) of the Float v: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v) {
+  double d = flt_of(v);
+  int64_t i;
+  memcpy(&i, &d, sizeof i);
+  return (long long)i;
+}
 
 /* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
 static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
 static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
+int mrbbc_truthy_ptr(const void *v) {
+  int t = tag_of((const MV *)v);
+  return t != MRBBC_NIL && t != MRBBC_FALSE;
+}
 
 /* Symbols are interned by name: a value holds the index, and the names are the module's static strings. */
 static const char **sym_names;
@@ -531,8 +543,11 @@ int mrbbc_str_view(const MV *value, const char **data, long *size) {
   *data = str_of(value)->p; *size = str_of(value)->len; return 1;
 }
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *)) {
+  mrbbc_foreign_new_marked(dst, domain, data, release, NULL);
+}
+void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *)) {
   MForeign *value = gc_alloc(GC_FOREIGN, sizeof *value);
-  value->domain = domain; value->data = data; value->release = release;
+  value->domain = domain; value->data = data; value->release = release; value->mark = mark;
   *dst = ptr_value(MRBBC_FOREIGN, value);
 }
 void *mrbbc_foreign_data(const MV *value, const void *domain) {
@@ -1069,6 +1084,33 @@ void mrbbc_setconst_object(const char *name, const MV *val) {
 
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 
+/* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
+ * the top level (mrbbc_getconst). A scope that names no class is skipped. */
+void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
+  char path[512];
+  size_t n = strlen(scope);
+  if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
+  memcpy(path, scope, n + 1);
+  while (n > 0) {
+    MClass *c = find_full(path);
+    MConst *k = c != NULL ? const_find(c, name) : NULL;
+    if (k != NULL) {
+      *dst = k->val;
+      return;
+    }
+    {
+      char *cut = strrchr(path, ':');
+      if (cut == NULL) break;
+      /* drop "::inner": the path ends where the segment before the last :: ends */
+      cut--;
+      if (cut < path || *cut != ':') break;
+      cut[0] = '\0';
+      n = strlen(path);
+    }
+  }
+  mrbbc_getconst(dst, name);
+}
+
 void mrbbc_getconst(MV *dst, const char *name) {
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) { *dst = top->val; return; }
@@ -1149,6 +1191,53 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
     }
   }
   *dst = out;
+}
+
+/* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
+ * it, so it never clashes with an instance variable). The scope is self, which must be a class: a method of a class reads
+ * and writes its own class's variables and its superclasses' (the lowering takes self as the scope; a method of a subclass
+ * therefore names the subclass where CRuby names the defining class). */
+static MClass *cvar_scope(const MV *self) {
+  if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a class variable of a value that is not a class is not lowered yet");
+  return cls_of(self);
+}
+
+static MIvar *cvar_node(MClass *c, const char *name) {
+  for (; c != NULL; c = c->super) {
+    MIvar *v;
+    for (v = c->ivars; v != NULL; v = v->next) {
+      if (strcmp(v->name, name) == 0) return v;
+    }
+  }
+  return NULL;
+}
+
+void mrbbc_getcv(MV *dst, const MV *self, const char *name) {
+  MIvar *v = cvar_node(cvar_scope(self), name);
+  if (v == NULL) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "uninitialized class variable %s in %s", name, cls_of(self)->name);
+    mrbbc_raise("NameError", msg);
+  }
+  *dst = v->val;
+}
+
+void mrbbc_setcv(const MV *self, const char *name, const MV *val) {
+  MIvar *v = cvar_node(cvar_scope(self), name);
+  if (v != NULL) {
+    v->val = *val;
+    return;
+  }
+  mrbbc_setiv(self, name, val);  /* a new class variable is defined on the class itself */
+}
+
+void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name) {
+  MClass *c;
+  int found;
+  if (tag_of(name) != MRBBC_SYM) mrbbc_raise("TypeError", "class_variable_defined? takes a Symbol");
+  c = cvar_scope(scope);
+  found = cvar_node(c, sym_of(name)) != NULL;
+  mrbbc_set_bool(dst, found);
 }
 
 /* The program's globals ($name): a list of MIvar nodes keyed by the name (the lowering's C string), rooted by mark_roots. A
@@ -5710,14 +5799,17 @@ void mrbbc_method_frame(MrbbcGCFrame *f) {
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
  * (A::B) by its full name, any other by the constant (a core class, or a class of the program). */
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
+  /* A kind with no class object (NameError, for one) gives nil, which no RESCUE matches: mruby's `@@x ||= v` is a
+   * handler that takes every error, and must not fail on an error class the runtime does not have. */
   MV klass, msg;
   MObj *o;
-  MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : NULL;
-  if (c != NULL) {
-    set_obj(&klass, MRBBC_CLS, c);
-  } else {
-    mrbbc_getconst(&klass, error->kind);
+  MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : find_class(error->kind);
+  if (c == NULL) c = core_class(error->kind);
+  if (c == NULL) {
+    *dst = nil_value();
+    return;
   }
+  set_obj(&klass, MRBBC_CLS, c);
   /* the exception is an object of its class; dst (a register, a root) holds it while the message is made */
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = cls_of(&klass);
@@ -5941,6 +6033,11 @@ static void traverse(const void *p) {
       break;
     }
     case GC_CLO: mark_value(&((const Clo *)p)->self); break;
+    case GC_FOREIGN: {
+      const MForeign *f = p;
+      if (f->mark != NULL) f->mark(f->data);
+      break;
+    }
     case GC_MATCH: mark_value(&((const MMatch *)p)->str); break;
     default: break;  /* a string, a Regexp or a boxed integer: its bytes are all of it */
   }
@@ -5999,6 +6096,8 @@ static void scan_frames(void) {
   for (i = 0; i < protect_n; i++) mark_value(protected[i]);
 }
 #endif
+
+void mrbbc_gc_mark(const MV *v) { mark_value(v); }
 
 static void mark_roots(void) {
   size_t i;

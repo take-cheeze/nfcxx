@@ -19,7 +19,7 @@ static bool gc_stress(void) {
   return g != NULL && *g != 0;
 }
 static int failures = 0;
-static RClass *counter_cls, *util_mod, *box_cls;
+static RClass *counter_cls, *util_mod, *box_cls, *slots_cls;
 static int box_releases = 0;
 
 static void check(bool ok, const char *what) {
@@ -69,6 +69,14 @@ static mrb_value counter_label(mrb_state *m, mrb_value self) {
   mrb_value out = mrb_str_new_cstr(m, "label:");
   mrb_str_cat(m, out, RSTRING_PTR(s), RSTRING_LEN(s));
   return out;
+}
+
+/* Counter#scale(x): x times two, read as a Float ("f" takes an Integer too), returned as a Float */
+static mrb_value counter_scale(mrb_state *m, mrb_value self) {
+  double x = 0.0;
+  (void)self;
+  mrb_get_args(m, "f", &x);
+  return mrb_float_value(m, x * 2.0);
 }
 
 /* Counter#sum(*xs): the sum of the Integer arguments (a rest parameter) */
@@ -133,7 +141,30 @@ static const nfcx_mt_row gauge_rows[] = {
   NFCX_MT_ENTRY(gauge_full, "full?", MRB_ARGS_NONE())
 };
 
+/* Slots: a data type whose instance variables are slots of its struct (the fork's data-ivar descriptors) */
+struct SlotsData {
+  mrb_int count;
+  mrb_bool flag;
+  mrb_value name;
+};
+static const mrb_data_ivar slots_ivars[] = {
+  MRB_DATA_IVAR_ENTRY(count, offsetof(SlotsData, count), MRB_DATA_IVAR_INT),
+  MRB_DATA_IVAR_ENTRY(flag, offsetof(SlotsData, flag), MRB_DATA_IVAR_BOOL),
+  MRB_DATA_IVAR_ENTRY(name, offsetof(SlotsData, name), MRB_DATA_IVAR_VALUE),
+};
+static const mrb_data_type slots_type = {"Slots", nullptr, slots_ivars, 3, sizeof(SlotsData), nullptr, 0, nullptr};
+
+/* Slots.make: a Slots with its struct set to nil, count 0 and flag false */
+static mrb_value slots_make(mrb_state *m, mrb_value self) {
+  SlotsData *d = (SlotsData *)calloc(1, sizeof *d);
+  (void)self;
+  d->name = mrb_nil_value();
+  return mrb_obj_value(mrb_data_object_alloc(m, slots_cls, d, &slots_type));
+}
+
 static void define_natives(void) {
+  slots_cls = mrb_define_class(&M, "Slots", M.object_class);
+  mrb_define_class_method(&M, slots_cls, "make", slots_make, MRB_ARGS_NONE());
   RClass *gauge = mrb_define_class(&M, "Gauge", M.object_class);
   nfcx_mt_define(&M, gauge, gauge_rows, sizeof gauge_rows / sizeof gauge_rows[0], 0);
   counter_cls = mrb_define_class(&M, "Counter", M.object_class);
@@ -143,6 +174,7 @@ static void define_natives(void) {
   mrb_define_method(&M, counter_cls, "each", counter_each, MRB_ARGS_BLOCK());
   mrb_define_method(&M, counter_cls, "label", counter_label, MRB_ARGS_REQ(1));
   mrb_define_method(&M, counter_cls, "sum", counter_sum, MRB_ARGS_ANY());
+  mrb_define_method(&M, counter_cls, "scale", counter_scale, MRB_ARGS_REQ(1));
   mrb_define_class_method(&M, counter_cls, "version", counter_version, MRB_ARGS_NONE());
   mrb_define_const(&M, counter_cls, "VERSION", mrb_str_new_cstr(&M, "1.0"));
 
@@ -195,6 +227,38 @@ static void entry(MV *ret) {
     check(mrb_type(mrb_funcall(&M, g, "full?", 0)) == MRB_TT_TRUE, "table row full? is true at width 12");
   }
 
+  /* data slots: an ivar the type names is a slot of its struct, read and written there; a VALUE slot is marked */
+  {
+    mrb_value sl = mrb_funcall(&M, mrb_obj_value(slots_cls), "make", 0);
+    SlotsData *d = (SlotsData *)DATA_PTR(sl);
+    mrb_iv_set(&M, sl, "@count", mrb_fixnum_value(42));
+    check(d->count == 42, "a data slot @count is the struct's count (INT kind)");
+    check(mrb_fixnum(mrb_iv_get(&M, sl, "@count")) == 42, "@count reads back as 42");
+    mrb_iv_set(&M, sl, "@flag", mrb_true_value());
+    check(d->flag != 0 && mrb_type(mrb_iv_get(&M, sl, "@flag")) == MRB_TT_TRUE, "a data slot @flag is the struct's bool (BOOL kind)");
+    check(DATA_TYPE(sl) == &slots_type, "DATA_TYPE of a Slots is its type");
+    mrb_iv_set(&M, sl, "@name", mrb_str_new_cstr(&M, "kept"));
+    /* enough garbage to reuse the memory of anything the collector frees, then a collection and more garbage */
+    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "garbage garbage garbage");
+    mrbbc_gc_collect();
+    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "GARBAGE GARBAGE GARBAGE");
+    mrbbc_gc_collect();
+    mrb_value kept = mrb_iv_get(&M, sl, "@name");
+    check(RSTRING_LEN(kept) == 4 && memcmp(RSTRING_PTR(kept), "kept", 4) == 0,
+          "a VALUE slot survives a collection (the type's mark keeps it)");
+    mrb_iv_set(&M, sl, "@other", mrb_fixnum_value(5));
+    check(mrb_fixnum(mrb_iv_get(&M, sl, "@other")) == 5, "an ivar the type does not name is an ordinary ivar");
+  }
+
+  /* Floats: "f" reads a Float or an Integer, and a Float comes back as one */
+  {
+    mrb_value f1 = mrb_funcall(&M, c, "scale", 1, mrb_float_value(&M, 1.25));
+    check(mrb_type(f1) == MRB_TT_FLOAT && mrb_float(f1) == 2.5, "scale(1.25) is the Float 2.5");
+    mrb_value f2 = mrb_funcall(&M, c, "scale", 1, mrb_fixnum_value(3));
+    check(mrb_type(f2) == MRB_TT_FLOAT && mrb_float(f2) == 6.0, "scale(3) reads an Integer as a Float: 6.0");
+    check(mrb_float(mrb_float_value(&M, -0.5)) == -0.5, "a Float's value round-trips through the runtime");
+  }
+
   /* a class method, a module function, a constant */
   check(RSTRING_LEN(mrb_funcall(&M, mrb_obj_value(counter_cls), "version", 0)) == 3, "Counter.version (class method)");
   u = mrb_funcall(&M, mrb_obj_value(util_mod), "twice", 1, mrb_fixnum_value(21));
@@ -211,6 +275,19 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  /* the object's data field and DATA_PTR are one storage: a write to either is read through the other */
+  {
+    int *p1 = (int *)malloc(sizeof(int)), *p2 = (int *)malloc(sizeof(int));
+    *p1 = 1;
+    *p2 = 2;
+    RData *rd = mrb_data_object_alloc(&M, box_cls, p1, &box_type);
+    mrb_value rv = mrb_obj_value(rd);
+    check(rd->data == DATA_PTR(rv) && (int *)DATA_PTR(rv) == p1, "the data field and DATA_PTR agree on the pointer");
+    rd->data = p2;
+    check((int *)DATA_PTR(rv) == p2, "a write to the data field is read through DATA_PTR");
+    DATA_PTR(rv) = p1;
+    check(rd->data == p1, "a write through DATA_PTR is in the data field");
+  }
   check(box_releases == 0, "no Box is released while live");
 
   third = mrb_ary_entry(out, -1);

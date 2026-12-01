@@ -1361,6 +1361,50 @@ else
   echo "SKIP [$leg] enc coderange harness: no built fork at $enc_mr"
 fi
 
+# 2h. --header ../DIR/NAME.c reads a C file beside the extension (libev's ev.c and json's fpconv.c are included this way): converted
+# with the flag; refused without it, since the extension includes it by that path
+rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c --header ../side/side_impl.c tools/cext2mrbgem/fixtures/include_flag_c/ext/include_flag_c "$work/include_flag_c" > "$work/include_flag_c.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/include_flag_c/side/side_impl.c"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext2mrbgem/fixtures/include_flag_c/ext/include_flag_c "$work/include_flag_c_noflag" > "$work/include_flag_c_noflag.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
+
+# 2j. a VALUE as a C truth value (RB_UNLIKELY(VALUE), a ?: condition on a VALUE) is refused, since the fork's VALUE is a struct;
+# an integer condition converts; memcpy gets string.h (CRuby's ruby.h declared it in the original)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_value_truth tools/cext2mrbgem/fixtures/api_value_truth/ext/api_value_truth "$work/api_value_truth" > "$work/api_value_truth.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_value_truth.c:17  RB_UNLIKELY  stuck point (VALUE truth test): RB_UNLIKELY(st.name)' "$work/api_value_truth/REFUSALS.txt"
+check grep -q 'the condition st.name of ?: is a VALUE' "$work/api_value_truth/REFUSALS.txt"
+check test "$(grep -c 'RB_UNLIKELY(st.count)' "$work/api_value_truth/REFUSALS.txt")" -eq 0
+check grep -qF '#include <string.h>' "$work/api_value_truth/src/api_value_truth.c"
+
+# 2i. GetOpenFile and rb_io_t (nio4r's fptr->fd): converted to nfcx_io_fptr, which the fork's IO data type backs. The generated
+# code is checked by a syntax-only compile against the fork's headers (when the fork is present; SKIP otherwise)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_fptr tools/cext2mrbgem/fixtures/api_io_fptr/ext/api_io_fptr "$work/api_io_fptr" > "$work/api_io_fptr.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_io_fptr/include/nfcx_io.h"
+check grep -qF '((fptr) = nfcx_io_fptr(mrb, io), 0);' "$work/api_io_fptr/src/api_io_fptr.c"
+if [ -d "$enc_mr/mrbgems/mruby-io/include" ]; then
+  check gcc -std=gnu99 -fsyntax-only -Werror=implicit-function-declaration -I "$work/api_io_fptr/include" -I "$enc_mr/include" -I "$enc_mr/mrbgems/mruby-io/include" -I "$enc_mr/mrbgems/mruby-encoding/include" "$work/api_io_fptr/src/api_io_fptr.c"
+else
+  echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
+fi
+
+# 2l. --replace OLD=>NEW: an OLD with '=' (a C assignment) is replaced; the argument splits at the '=>'
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_replace_arrow --replace 'x = NUM2INT(v) + 1;=>x = NUM2INT(v) + 2;' tools/cext2mrbgem/fixtures/api_replace_arrow/ext/api_replace_arrow "$work/api_replace_arrow" > "$work/api_replace_arrow.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check grep -qF 'x = ((int)mrb_int(mrb, v)) + 2;' "$work/api_replace_arrow/src/api_replace_arrow.c"
+check test "$(grep -c ' + 1;' "$work/api_replace_arrow/src/api_replace_arrow.c")" -eq 0
+
+# 2k. a field of CRuby's rb_io_t that the fork's IO struct lacks (pathv) is refused; the fields it has (fd) convert. A pointer
+# declaration without a space before the name (rb_io_t *fptr) is found, and a call's argument list is not a declarator list.
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_field tools/cext2mrbgem/fixtures/api_io_field/ext/api_io_field "$work/api_io_field" > "$work/api_io_field.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_io_field.c:8  fptr->pathv  stuck point (IO field): fptr->pathv reads a field of CRuby' "$work/api_io_field/REFUSALS.txt"
+check test "$(grep -c 'IO field' "$work/api_io_field/REFUSALS.txt")" -eq 1
+check grep -qF 'mrb_fixnum_value(fptr->fd)' "$work/api_io_field/src/api_io_field.c"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -2360,7 +2404,7 @@ check test "$rc" -ne 0
 check grep -qF 'no such file beside the extension directory' "$work/include_flag_missing.log"
 rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag --header ../../hdr_flag.h tools/cext2mrbgem/fixtures/include_flag/ext/include_flag "$work/include_flag_deep" > "$work/include_flag_deep.log" 2>&1 || rc=$?
 check test "$rc" -ne 0
-check grep -qF 'only a header one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
+check grep -qF 'only a header or C file one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
 
 # 2c-overlap. a helper whose name is a CRuby API (rb_hash_bulk_insert: json's TruffleRuby fallback under #ifndef) needs the mruby state,
 # and the API mapping rewrites the whole call: the two edits overlap, so the call is refused with a reason (no crash, REFUSALS.txt). With

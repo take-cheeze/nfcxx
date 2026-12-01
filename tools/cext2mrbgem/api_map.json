@@ -1,6 +1,7 @@
 {
   "_comment": "CRuby -> mruby API map for convert_mrbgem.rb. kind: call (rename; inject mrb as first arg when inject_mrb), macro (rename or identity, no mrb), expr (identifier replaced by an expression), type (identifier replaced), special (handled by converter code), refuse (no equivalent; marker left in output). needs_mrb marks identifiers that require an mrb_state in scope. Any CRuby-looking identifier missing from this file is refused by the converter.",
   "types": {
+    "rb_io_t": "struct mrb_io",
     "rb_data_type_t": "struct mrb_data_type",
     "VALUE": "mrb_value",
     "ID": "mrb_sym",
@@ -145,6 +146,21 @@
     "rb_io_get_write_io": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "($0)", "caveat": "the fork has one object per IO (mrb_io keeps fd2 for a separate write descriptor): the IO is its own write IO"},
     "rb_io_descriptor": {"kind": "template", "arity": 1, "needs_mrb": true, "template": "mrb_io_fileno($m, $0)", "caveat": "the IO's descriptor (mrb_io_fileno in mruby-io/src/io.c); an IO that is closed raises as mruby-io does"},
     "rb_syserr_fail": {"kind": "template", "arity": 2, "needs_mrb": true, "ignored_args": [0], "template": "mrb_sys_fail($m, $1)", "caveat": "mruby raises SystemCallError from the current errno (mrb_sys_fail); the errno argument is not passed, so the caller must have set errno as the CRuby call expects"},
+    "RB_ENC_CODERANGE": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "nfcx_enc_coderange($0)", "caveat": "the coderange of the object, computed by nfcx_enc.h (CRuby caches it; the value is the same)"},
+    "RUBY_ENC_CODERANGE_UNKNOWN": {"kind": "expr", "mruby": "0", "needs_mrb": false, "caveat": "CRuby's coderange code: never returned here, since the coderange is computed (nfcx_enc.h)"},
+    "RUBY_ENC_CODERANGE_7BIT": {"kind": "expr", "mruby": "(1 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h), as ENC_CODERANGE_7BIT"},
+    "RUBY_ENC_CODERANGE_VALID": {"kind": "expr", "mruby": "(2 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h), as ENC_CODERANGE_VALID"},
+    "RUBY_ENC_CODERANGE_BROKEN": {"kind": "expr", "mruby": "(3 << 20)", "needs_mrb": false, "caveat": "CRuby's coderange code (ruby/encoding.h), as ENC_CODERANGE_BROKEN"},
+    "RB_ENCODING_GET_INLINED": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "rb_enc_get_index($0)", "caveat": "the encoding index of the string (encoding.h: ENCINDEX_ASCII_8BIT, UTF_8, US_ASCII)"},
+    "RB_SPECIAL_CONST_P": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "mrb_immediate_p($0)", "caveat": "mruby's immediates (nil, true, false, Fixnum, Symbol and the boxed floats of the fork's boxing) are the values CRuby calls special constants; the flonum split of CRuby is not modelled"},
+    "rb_convert_type": {"kind": "template", "arity": 4, "needs_mrb": true, "template": "mrb_convert_type($m, $0, $1, $2, $3)", "caveat": "mrb_convert_type (mruby.h): the value converted to the type by calling the method, as CRuby's rb_convert_type; the type argument is the MRB_TT_ type of the T_ name"},
+    "GetOpenFile": {
+      "kind": "template",
+      "arity": 2,
+      "needs_mrb": true,
+      "template": "(($1) = nfcx_io_fptr($m, $0), 0)",
+      "caveat": "the IO's fork struct (mruby-io's mrb_io, through its data type, nfcx_io.h); CRuby's check that the IO is open is not made (a closed IO has fd -1 here)"
+    },
     "rb_external_str_new_with_enc": {
       "kind": "template",
       "arity": 3,
@@ -1190,7 +1206,7 @@
       "kind": "template",
       "arity": 1,
       "needs_mrb": false,
-      "template": "mrb_bool_value(mrb_proc_p($0))",
+      "template": "(mrb_type($0) == MRB_TT_PROC)",
       "caveat": "a Proc test (mruby's proc tag), as CRuby's rb_obj_is_proc"
     },
     "RB_SYMBOL_P": {
