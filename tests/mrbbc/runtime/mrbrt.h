@@ -81,6 +81,16 @@ long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
 typedef struct MrbbcCallError { char kind[96], message[256]; } MrbbcCallError;
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
+/* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
+ * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
+ * non-class is no match); RAISEIF raises the recorded error again. */
+void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
+void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
+void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
+/* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
+void mrbbc_getcv(MV *dst, const MV *self, const char *name);
+void mrbbc_setcv(const MV *self, const char *name, const MV *val);
+void mrbbc_cvar_defined(MV *dst, const MV *scope, const MV *name);
 
 /* The tag of a value (enum mrbbc_tag), for code outside the runtime that tests a value (a boxed integer's is MRBBC_INT). */
 int mrbbc_tag(const MV *v);
@@ -257,6 +267,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_FIRST, MRBBC_M_JOIN, MRBBC_M_NAME, MRBBC_M_SUPERCLASS, MRBBC_M_CLASS, MRBBC_M_FROZEN,
                     MRBBC_M_TO_I, MRBBC_M_ORD, MRBBC_M_OBJECT_ID,
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
+                    MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
@@ -344,6 +355,9 @@ void mrbbc_set_nil(MV *dst);
 /* Ownership transfers only on successful return; domain prevents interpreting another embedder's payload. */
 void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(void *));
 void *mrbbc_foreign_data(const MV *value, const void *domain);
+/* as mrbbc_foreign_new, with mark: called by the collector while it marks, to mark the values data holds (mrbbc_gc_mark) */
+void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *));
+void mrbbc_gc_mark(const MV *v);
 
 /* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
 void mrbbc_sym(MV *dst, const char *name);
@@ -465,4 +479,16 @@ void mrbbc_str_append(MV *s, const char *p, long n);
 }
 #endif
 
+/* Array#reverse_each and Array#each_with_index with a closed or Symbol block; dst = recv (a Hash receiver is refused). */
+void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
+/* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
+void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
+/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class). */
+void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
+void mrbbc_struct_new(MV *dst);
+void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
+/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). */
+void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
 #endif /* MRBBC_MRBRT_H */

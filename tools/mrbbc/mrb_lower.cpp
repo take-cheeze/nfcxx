@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <tuple>
@@ -58,7 +59,8 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
     kMPreMatch = 16, kMPostMatch = 17, kMAbs = 18, kMFreeze = 19, kMDup = 20, kMClone = 21, kMNilP = 22, kMEmptyP = 23,
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
-    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMPositiveP = 34, kMNegativeP = 35, kMNonzeroP = 36;
+    kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
+    kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -109,6 +111,8 @@ struct Shared {
   // (the class body and the pc), as (name, number, writer).
   std::map<int, std::pair<std::string, bool>> accessors;
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, bool>>> attr_sites;
+  // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
@@ -146,6 +150,7 @@ constexpr std::size_t kGcFrameBytes = 40;
 constexpr unsigned kRegSlack = 3;
 
 struct Ctx {
+  std::function<std::string(std::size_t)> target;  // the label a jump to a pc uses at the current instruction (its region exits)
   Shared &sh;
   const mrb::Irep &irep;
   Kind kind;
@@ -590,7 +595,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "inspect") code = kMInspect;
   else if (name == "first") code = kMFirst;
   else if (name == "last") code = kMLast;
+  else if (name == "reverse") code = kMReverse;
   else if (name == "join") code = kMJoin;
+  else if (name == "message") code = kMMessage;
   else if (name == "name") code = kMName;
   else if (name == "superclass") code = kMSuperclass;
   else if (name == "class") code = kMClass;
@@ -937,6 +944,34 @@ const mrb::Insn *wide_def(const std::vector<mrb::Insn> &insns, std::size_t i) {
   return &insns[j];
 }
 
+// The member names of a Struct.new(:a, :b) call at insns[i] (SEND R[a] :new n): R[a] is the constant Struct, loaded just before
+// the symbols, and each argument R[a+1..a+n] is a Symbol literal loaded right before the call, in order. Empty otherwise.
+std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SEND || sym_at(irep, in.args[1], in.pc) != "new") return {};
+  const unsigned n = in.args[2] & 0x0f;
+  if ((in.args[2] >> 4) != 0 || n == 0 || n == 15) return {};
+  std::vector<std::string> names(n);
+  std::size_t j = i;
+  for (unsigned k = n; k > 0; --k) {
+    if (j == 0) return {};
+    const mrb::Insn &ld = insns[--j];
+    if ((ld.op != mrb::OP_LOADSYM && ld.op != mrb::OP_SYMBOL) || ld.args[0] != in.args[0] + k) return {};
+    if (ld.op == mrb::OP_SYMBOL) {
+      const mrb::Pool &pool = pool_at(irep, ld.args[1], ld.pc);
+      if (pool.kind != mrb::Pool::Kind::Str) return {};
+      names[k - 1] = pool.s;
+    } else {
+      names[k - 1] = sym_at(irep, ld.args[1], ld.pc);
+    }
+    if (!plain_symbol(names[k - 1])) return {};
+  }
+  if (j == 0) return {};
+  const mrb::Insn &recv = insns[--j];
+  if (recv.op != mrb::OP_GETCONST || recv.args[0] != in.args[0] || sym_at(irep, recv.args[1], recv.pc) != "Struct") return {};
+  return names;
+}
+
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
 // R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. An argument
 // may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
@@ -1093,6 +1128,27 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
+    }
+    // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
+    // (the call defines them, see lower_send)
+    if (in.op == mrb::OP_SEND) {
+      const std::vector<std::string> members = struct_names(irep, insns, i);
+      if (!members.empty()) {
+        auto &site = sh.struct_sites[{&irep, in.pc}];
+        for (const std::string &m : members) {
+          const int get = static_cast<int>(sh.methods.size());
+          sh.methods.push_back(nullptr);
+          sh.accessors[get] = {"@" + m, false};
+          const int set = static_cast<int>(sh.methods.size());
+          sh.methods.push_back(nullptr);
+          sh.accessors[set] = {"@" + m, true};
+          site.emplace_back(m, get, set);
+          sh.defined.insert(m);
+          sh.defined.insert(m + "=");
+          sh.in_class.insert(m);
+          sh.in_class.insert(m + "=");
+        }
+      }
     }
     if (in.op == mrb::OP_TDEF) {
       add_def(in.args[2], in.args[1], in.pc, false);
@@ -1280,7 +1336,7 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
   c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
   c.line("(if " + p + " (then");
   c.line("(let " + b + " bool (call bool &\"mrbbc_break_take\" " + dst + " $\"frame\"))");
-  c.line("(if " + b + " (then (goto " + lbl(next_pc) + ")))");
+  c.line("(if " + b + " (then (goto " + (c.target ? c.target(next_pc) : lbl(next_pc)) + ")))");
   c.line(std::string("(eval (call void &\"") + (c.kind == Kind::Main ? "mrbbc_unwind_top" : "mrbbc_unwind_take") +
          "\" %0 $\"frame\"))");
   c.line("(return)");
@@ -1386,7 +1442,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
   if (n == 1 && (binary_method(name, op) || reflection_method(name, which) || mod_query_method(name, which) ||
-                 str1_method(name, which) || name == "<<"))
+                 str1_method(name, which) || name == "<<" || name == "key?"))
     return true;
   int acode = 0;
   unsigned alo = 0, ahi = 0;
@@ -1402,12 +1458,35 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   return name == "new" && n < 15;
 }
 
+// A Hash default proc (Hash.new { }) outlives the call that makes it, while its block is a closure of the frame that made it
+// (mrbbc_block). The block is closed when its body needs no such frame: it reads and writes no local of that frame
+// (GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK) and leaves by no RETURN_BLK or BREAK. Its unwind
+// checks compare the frame's address only (mrbbc_unwind_take), so a stale address is never read.
+bool hash_default_closed(const mrb::Irep &body) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR || in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_BLOCK ||
+        in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK)
+      return false;
+  }
+  return true;
+}
+
+// Whether the block of the SENDB at insns[idx] is closed (hash_default_closed): the nearest BLOCK before it that writes R[blk].
+// A block that is not made by a BLOCK before the call (a block passed from a yield) is not closed.
+bool send_block_closed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned blk) {
+  for (std::size_t j = idx; j-- > 0;) {
+    const mrb::Insn &p = insns[j];
+    if (p.op == mrb::OP_BLOCK && !p.args.empty() && p.args[0] == blk) return hash_default_closed(child_at(irep, p.args[1], p.pc));
+  }
+  return false;
+}
+
 // R[a] = R[a].name(R[a+1] .. R[a+n]) with an explicit receiver (SEND0, SEND, and SENDB with the block in R[a+n+1]). The
 // program's methods of the name are looked up on the receiver's class (mrbbc_find_send), one branch per method of the name; when the
 // receiver has none of them, the builtin of the name runs (new, and the SEND0 and binary methods), or else NoMethodError.
 // Lookup enforces visibility for explicit receiver calls, including the program's top-level methods.
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
-                bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "") {
+                bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
@@ -1478,18 +1557,27 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
+  // reverse_each and each_with_index of an Array take a block and return the receiver (mrbbc_reverse_each, mrbbc_each_with_index)
+  const bool reverse_each = has_blk && n == 0 && k == 0 && name == "reverse_each";
+  const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index";
+  // key? of a Hash with its key (mrbbc_hash_has_key)
+  const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
+  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
+  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new" && closed_blk;
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
   const bool ivar_def = !has_blk && n == 1 && k == 0 && name == "instance_variable_defined?";
   const bool const_get = !has_blk && n == 1 && k == 0 && name == "const_get";
+  // File.open of one or two arguments with a block (mrbbc_file_open): the block gets an IO of the file's content
+  const bool file_open = has_blk && k == 0 && (n == 1 || n == 2) && name == "open";
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !round && !ivar_get && !ivar_set && !ivar_def &&
+      !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1522,7 +1610,18 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   if (is_new) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
-    emit_new(c, sh, a, n, k, pc);
+    const auto site = sh.struct_sites.find({&c.irep, in.pc});
+    if (site != sh.struct_sites.end() && !has_blk && k == 0 && site->second.size() == n) {
+      // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
+      c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
+      for (const auto &m : site->second) {
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
+               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
+               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+      }
+    } else {
+      emit_new(c, sh, a, n, k, pc);
+    }
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (code == kMJoin) emit_unwind_check(c);
@@ -1631,6 +1730,18 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
            " (const int " + num(9) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (reverse_each || each_with_index) {
+    c.line("(eval (call void &\"" + std::string(reverse_each ? "mrbbc_reverse_each" : "mrbbc_each_with_index") + "\" " +
+           c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (has_key) {
+    c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (hash_new_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (file_open) {
+    c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
+           num(n) + ") " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (host) {
     c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
@@ -1689,7 +1800,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
-                        "[]"}) {
+                        "[]", "reverse", "key?"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -1772,7 +1883,7 @@ std::size_t slot_values(const Ctx &c) {
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
 // jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
-std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body) {
+std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "") {
   std::map<std::string, std::size_t> where;  // a slot's name, as the body names it ($"name"), and its offset in the frame
   std::size_t off = kV() * frame_regs;
   for (const auto &s : c.slots) {
@@ -1781,7 +1892,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body) {
   }
   std::ostringstream out;
   out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
-  if (c.kind == Kind::Method) {
+  if (c.kind == Kind::Method && region_data.empty()) {
     out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
   }
   std::istringstream in(body);
@@ -1803,15 +1914,30 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body) {
     }
     out << line << "\n";
   }
-  out << "  (label \"gc_leave\")\n  (eval (call void &\"mrbbc_gc_leave\" $\"gcf\"))\n  (return)\n";
+  out << "  (label \"gc_leave\")\n";
+  if (!region_data.empty()) {
+    // A protected region returns to mrbbc_protect with status 1 unless it set another (a jump out sets its exit, the end of
+    // the region sets -1, and a return leaves 0): the outer function dispatches on it.
+    const std::string sp = c.fresh(), s = c.fresh(), z = c.fresh();
+    out << "  (let " << sp << " (ptr unsigned_char) (offset " << region_data << " 0))\n"
+        << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
+        << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
+  }
+  out << "  (eval (call void &\"mrbbc_gc_leave\" $\"gcf\"))\n  (return)\n";
   return out.str();
+}
+
+// A method whose catch table is one `rescue` handler is lowered with a protected region (lower_irep). Any other catch table
+// (an ensure, several handlers, a block or a body that is not a method) is refused.
+bool rescue_region(const mrb::Irep &irep, Kind kind) {
+  return (kind == Kind::Method || kind == Kind::Main) && irep.catches.size() == 1 && irep.catches[0].type == 0;
 }
 
 // Lowers one irep to the function `fname` and appends it to sh.functions.
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
-  if (!irep.catches.empty()) {
+  if (!irep.catches.empty() && !rescue_region(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
     refuse_or_record(fname, mname, std::string("refused: ") + what + " has a catch table");
   }
@@ -1835,6 +1961,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   for (const mrb::Insn &in : insns) starts.insert(in.pc);
   std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
   ends.insert(irep.iseq.size());
+  // The protected region [rb, re) of the rescue handler, whose entry is rt (byte offsets, as the pcs are). Its code is a
+  // separate function (fname_r) that mrbbc_protect runs; the handler starts at rt, outside the region.
+  const bool rescue = rescue_region(irep, kind);
+  std::size_t rb = 0, re = 0, rt = 0;
+  if (rescue) {
+    rb = irep.catches[0].begin;
+    re = irep.catches[0].end;
+    rt = irep.catches[0].target;
+    if (!(rb > 0 && rb < re && re <= rt) || !starts.count(rb) || !(starts.count(re) || re == irep.iseq.size()) ||
+        !starts.count(rt)) {
+      throw std::runtime_error("malformed: the rescue handler of " + fname + " does not bound instructions");
+    }
+  }
 
   // The frame: the irep's registers, and the register a TDEF writes (mruby's VM has room past nregs for it, as the class
   // bodies that define methods show, where TDEF writes R(1) with nregs 1).
@@ -1888,8 +2027,51 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.add_slot("visibility", kV());
     if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
   }
+  // The protected region's function (rescue only) shares the frame with this one: it reads the registers through the
+  // pointer that the region's data record holds. Instructions in [rb, re) go to it, the rest to c (kept as oc).
+  Ctx rc(sh, irep, kind, frame_regs);
+  rc.given = c.given;
+  rc.kdict = c.kdict;
+  Ctx &oc = c;
+  const std::string region_fn = fname + "_r";
+  const std::string kData = "%90000";  // the region function's parameter: its data record
+  const std::string dispatch = "\"rs" + std::to_string(rb) + "\"";
+  std::set<std::size_t> region_exits;  // the targets outside the region that its instructions jump to (pcs, or the iseq end)
+  // The protect call at the region's entry (in oc): the data record gets the status (0) and the function's frame, ret, argv,
+  // blk, argc and kw, then mrbbc_protect runs the region. A raise goes to the handler; otherwise dispatch (the dispatch block after the loop).
+  auto emit_protect = [&]() {
+    auto at = [&](std::size_t off) {
+      const std::string q = oc.fresh();
+      oc.line("(let " + q + " (ptr unsigned_char) (offset $\"rdata\" " + num(off) + "))");
+      return q;
+    };
+    oc.line("(store long " + at(0) + " (const long 0))");
+    const std::string fr = oc.fresh();
+    oc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
+    oc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
+    oc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
+    // A main program has no argument vector, block, count or keyword flag: the region reads none of them (it has no
+    // block, and its arguments are the program's none), so they are the ret slot (a valid pointer) and zeros.
+    const bool top = kind == Kind::Main;
+    oc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
+    oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+    oc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+    oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    const std::string pd = oc.fresh(), pe = oc.fresh(), ps = oc.fresh(), okf = oc.fresh();
+    oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
+    oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
+    oc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + region_fn + "\" " + pd + " " + pe + "))");
+    // mrbbc_protect returns 1 when the region completed and 0 when it raised (its error is in rerr)
+    oc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
+    oc.line("(if " + okf + " (then (goto " + dispatch + ")))");
+    oc.line("(goto " + lbl(rt) + ")");
+  };
+
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
+    if (rescue && in.pc == rb) emit_protect();
+    const bool in_region = rescue && in.pc >= rb && in.pc < re;
+    Ctx &c = in_region ? rc : oc;
     c.pc = in.pc;
     c.line("");
     c.body << "  (label " << lbl(in.pc) << ")\n";
@@ -1904,8 +2086,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         throw std::runtime_error("malformed: jump at pc " + std::to_string(in.pc) + " to " + std::to_string(target) +
                                  ", not an instruction");
       }
+      if (rescue) {
+        const bool target_in = target >= rb && target < re;
+        // a region's exit goes through a trampoline that records the target as its status (emit_region_exits)
+        if (in_region && !target_in) {
+          region_exits.insert(target);
+          return std::string("\"x") + std::to_string(target) + "\"";
+        }
+        if (!in_region && target_in) {
+          throw Refused("refused: a jump into the protected region (pc " + std::to_string(in.pc) + " to " +
+                        std::to_string(target) + ")");
+        }
+      }
       return lbl(target);
     };
+    c.target = jump_to;
     // The method name of a SEND-family instruction (its symbol operand, index b).
     auto method_name = [&](std::uint32_t sym) { return sym_at(irep, sym, in.pc); };
     auto refuse_method = [&](const std::string &name, const std::string &why) {
@@ -2405,6 +2600,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
         // block_given? is the Kernel method that reads the frame's block: the frame's own block, or none at the top level
+        // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is self (see GETCV)
+        if (name == "__defined_cvar_scope" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          break;
+        }
         if (name == "block_given?" && n == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
           if (kind == Kind::Main) {
             store_tag(c, c.reg(x[0]), kTagFalse);
@@ -2572,11 +2772,29 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        // the class variable test of defined?(@@x): the scope in R[a] (its receiver), the Symbol in R[a+1]
+        if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
+          c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          break;
+        }
         SendMode mode = SendMode::kDirect;
         if (send_family(name, mode) && sh.defined.count(name) == 0) {
           lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, in.op == mrb::OP_SENDB);
         } else {
-          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB);
+          const bool closed = in.op == mrb::OP_SENDB && name == "new" && n == 0 && k == 0 &&
+                              send_block_closed(irep, insns, idx, block_reg(x[0], n, k));
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB, SendMode::kDirect, "", closed);
+        }
+        break;
+      }
+      case mrb::OP_GETCV:
+      case mrb::OP_SETCV: {
+        // R[a] = @@Syms[b] (GETCV), or @@Syms[b] = R[a] (SETCV), with self (R(0)) as the scope (mrbbc_getcv, mrbbc_setcv)
+        const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        if (in.op == mrb::OP_GETCV) {
+          c.line("(eval (call void &\"mrbbc_getcv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
+        } else {
+          c.line("(eval (call void &\"mrbbc_setcv\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + "))");
         }
         break;
       }
@@ -2745,6 +2963,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         store_tag(c, "%0", kTagNil);
         c.line("(return)");
         break;
+      // The rescue handler (in oc, past the region): the error's class, the is-a test of a listed class, and the re-raise.
+      case mrb::OP_EXCEPT:
+      case mrb::OP_RESCUE:
+      case mrb::OP_RAISEIF:
+        if (!rescue || in_region) {
+          throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
+        }
+        if (in.op == mrb::OP_EXCEPT) {
+          c.line("(eval (call void &\"mrbbc_rescue_class\" " + c.reg(x[0]) + " $\"rerr\"))");
+        } else if (in.op == mrb::OP_RESCUE) {
+          // R[b] = R[a] is a subclass of R[b] (R[a] is the class EXCEPT loaded)
+          c.line("(eval (call void &\"mrbbc_rescue_match\" " + c.reg(x[1]) + " " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
+        } else {
+          c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
+        }
+        break;
       default:
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
@@ -2755,9 +2989,45 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       refuse_or_record(fname, mname, e.what());
     }
   }
+  if (rescue) {
+    // The region's end: the code past its last instruction falls out with status -1, and each exit is a trampoline that
+    // sets its status (the pc + 2, or -1 for the region's end, which the outer function reads as the fall-through).
+    auto set_status = [&](long long status) {
+      const std::string sp = rc.fresh();
+      rc.line("(let " + sp + " (ptr unsigned_char) (offset " + kData + " 0))");
+      rc.line("(store long " + sp + " (const long " + std::to_string(status) + "))");
+    };
+    set_status(-1);
+    rc.line("(return)");
+    for (std::size_t k : region_exits) {
+      rc.body << "  (label \"x" << k << "\")\n";
+      set_status(k == re ? -1 : static_cast<long long>(k) + 2);
+      rc.line("(return)");
+    }
+  }
+
   // A jump to the end of the iseq returns; the ret slot keeps the nil the driver put there.
   c.body << "  (label " << lbl(irep.iseq.size()) << ")\n";
   c.line("(return)");
+  if (rescue) {
+    // The dispatch after the protect call (emit_protect): a return left status 1 with ret written; -1 goes to the region's
+    // end; each exit pc is taken from its status. A status that no exit set falls to the region's end.
+    c.body << "  (label " << dispatch << ")\n";
+    const std::string sp = c.fresh(), st = c.fresh(), back = c.fresh(), fell = c.fresh();
+    c.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
+    c.line("(let " + st + " long (load long " + sp + "))");
+    c.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
+    c.line("(if " + back + " (then (return)))");
+    c.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
+    c.line("(if " + fell + " (then (goto " + lbl(re) + ")))");
+    for (std::size_t k : region_exits) {
+      if (k == re) continue;
+      const std::string hit = c.fresh();
+      c.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
+      c.line("(if " + hit + " (then (goto " + lbl(k) + ")))");
+    }
+    c.line("(goto " + lbl(re) + ")");
+  }
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
   const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str()));
@@ -2775,8 +3045,45 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   fn << ")\n";
   fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
   fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  if (rescue) {
+    // the record mrbbc_protect's region reads and writes (64 bytes: status, the frame, ret, argv, blk, argc, kw) and the
+    // error mrbbc_protect records (MrbbcCallError, 96 + 256 bytes)
+    fn << "  (slot \"rdata\" (struct \"MV\") 64 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") 352 8)\n";
+  }
   fn << body << ")\n";
   sh.functions += fn.str();
+
+  if (rescue) {
+    // The region's function: the record's words (the frame pointer at 16, ret at 24, argv at 32, blk at 40, argc at 48,
+    // kw at 56) become %0..%4 and the frame's registers, then the region's code runs with its own GC record and slots.
+    std::ostringstream pre;
+    const std::string fpp = rc.fresh(), fp = rc.fresh();
+    pre << "  (let " << fpp << " (ptr (ptr unsigned_char)) (offset " << kData << " 16))\n";
+    pre << "  (let " << fp << " (ptr unsigned_char) (load (ptr unsigned_char) " << fpp << "))\n";
+    auto word = [&](std::size_t off, const std::string &name, const std::string &ty) {
+      const std::string q = rc.fresh();
+      pre << "  (let " << q << " (ptr " << ty << ") (offset " << kData << " " << off << "))\n";
+      pre << "  (let " << name << " " << ty << " (load " << ty << " " << q << "))\n";
+    };
+    word(24, "%0", "(ptr (struct \"MV\"))");
+    word(32, "%1", "(ptr (struct \"MV\"))");
+    word(40, "%2", "(ptr (struct \"MV\"))");
+    word(48, "%3", "long");
+    word(56, "%4", "long");
+    for (unsigned i = 0; i < frame_regs; ++i) {
+      pre << "  (let %" << (kFirstReg + static_cast<int>(i)) << " (ptr unsigned_char) (offset " << fp << " " << kV() * i
+          << "))\n";
+    }
+    const std::size_t region_values = slot_values(rc);
+    std::ostringstream rfn;
+    rfn << "(function \"" << region_fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
+    rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
+    rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+    rfn << pre.str();
+    rfn << expand_copies(rc, root_frame(rc, 0, rc.body.str(), kData)) << ")\n";
+    sh.functions += rfn.str();
+  }
 }
 
 // The function of an accessor (Shared::accessors), with a method's parameters: the reader gives self's instance variable

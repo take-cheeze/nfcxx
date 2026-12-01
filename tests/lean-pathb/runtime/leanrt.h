@@ -42,6 +42,7 @@ void leanrt_dec(LO *o);
  * (CTOR..STRING) and that the pointer is non-null. */
 void leanrt_inc_heap(LO *o);
 void leanrt_dec_heap(LO *o);
+void leanrt_free_heap(LO *o); /* count already zero (lowering): free and clear */
 int leanrt_is_exclusive(LO *o);
 
 /* Closures/pap: uniform function values. leanrt_apply unpacks and tail-calls the per-module leanf_apply
@@ -59,6 +60,11 @@ void leanrt_io_monomsnow(LO *dst, LO *world);
 void leanrt_ctor(LO *dst, long tag, long nfields);
 void leanrt_cstore(LO *dst, long i, LO *v);
 void leanrt_cinit(LO *dst, long i, LO *v); /* fresh field only: right after leanrt_ctor */
+/* Fixed-arity constructors: allocate, store the fields from the slots, take their references. */
+void leanrt_ctor1(LO *dst, long tag, LO *a);
+void leanrt_ctor2(LO *dst, long tag, LO *a, LO *b);
+void leanrt_ctor3(LO *dst, long tag, LO *a, LO *b, LO *d);
+void leanrt_ctor4(LO *dst, long tag, LO *a, LO *b, LO *d, LO *e);
 void leanrt_cfield(LO *dst, LO *src, long i);
 void leanrt_ctag(LO *dst, LO *src);
 

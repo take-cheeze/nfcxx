@@ -92,6 +92,12 @@ What differs from the regex scan, and why:
   fork's VALUE is a struct, so `!!(x)` does not compile. Integer operands still convert. Fixture `api_value_truth`.
 - A file that calls a C string function (memcpy, strlen, ...) without `string.h` gets the include: CRuby's ruby.h declared it.
   This is a change to the output of every gem that calls one without including it (msgpack, oj and redcarpet, in the corpus).
+- `ruby/io.h` is no longer refused. `rb_io_t` is the fork's `struct mrb_io`, and `GetOpenFile(obj, fptr)` calls
+  `nfcx_io_fptr`, which reads the object through the fork's `mrb_io_type` (mrbgems/mruby-io). `nfcx_io.h` is written for a gem
+  that uses either name, and it declares the fork's data type and errno. The fork's struct has `fd`, `fd2`, `pid` and the
+  readable/writable/sync/is_socket bits, but no `pathv` or `mode`: io-console's uses of those are compile errors in the output,
+  which the compile check reports (the converter does not refuse a field the mapped struct lacks).
+  `RFILE(io)->fptr` stays refused (no entry).
 - Mapped with the fork's API: `RB_ENC_CODERANGE` (nfcx_enc.h), `RUBY_ENC_CODERANGE_*`, `RB_ENCODING_GET_INLINED`
   (rb_enc_get_index), `RB_SPECIAL_CONST_P` (mrb_immediate_p), `rb_convert_type` (mrb_convert_type).
 - `rb_enc_asciicompat` is always true: the fork's three encodings (ASCII-8BIT, UTF-8, US-ASCII) are all ASCII-compatible.

@@ -142,7 +142,9 @@ The 8 cases use the 12 `key_*` values (`production/key_helper.rb`), including ni
 key/segment punctuation `=`, `|`, and `,`. They run in three layouts with default/stress GC (48 comparisons).
 
 Not covered: the patched file's class-variable guard (`compile_key_builder`, `build_cache_key`, `@@compiled`,
-`@@cache_key_segments`). mrbbc does not lower class variables (`SETCV`, `defined?(@@x)`), so those methods are refused.
+`@@cache_key_segments`). Class variables now lower (`mrbbc_classvars.rb`). Three blockers remain: unqualified constants inside a class
+method (`STATIC_KEY_SEGMENTS`) need lexical lookup, `Hash#map` with a block (`cache_key_segments.map { |key, method| ... }`)
+is not lowered, and `Hash#to_a` (`cache_key_segments.to_a`) cannot be lowered without a receiver type.
 The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
 it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
 are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.
@@ -165,6 +167,15 @@ byte of a multi-byte input; the native runtime always treats input as UTF-8.
 It runs 25 `normalize_site_path` cases and 9 `Email.site_title` cases, 204 comparisons over three layouts with
 default/stress GC.
 
-Not covered: `normalize_host` and `parse_uri` (both use `rescue`, which mrbbc refuses; `Addressable` parsing is outside
-the fixture), and the `SiteSetting` service itself.
+Not covered: the `SiteSetting` service itself. `normalize_host` and `parse_uri` are covered by
+`mrbbc_discourse_host.rb` (below), which uses a deterministic Addressable fixture rather than Addressable itself.
+
+## Host parsing with Addressable's boundary
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb` compiles the pinned `normalize_host` and `parse_uri`, which
+`rescue Addressable::URI::InvalidURIError`. The fixture (`host_fixture.rb`) parses deterministically: a space or the word
+`invalid` raises; otherwise it splits scheme, host, path and query. The CRuby reference loads the full snapshot.
+Native adaptation: ActiveSupport `blank?` becomes `fixture_blank?` (each replacement must match once). 19 cases, 114
+comparisons over three layouts with default/stress GC. The `rescue` runs through the protected region of
+`mrbbc_rescue.rb`.
 
