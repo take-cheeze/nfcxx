@@ -1370,6 +1370,15 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext
 check test "$rc" -eq 2
 check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
 
+# 2j. a VALUE as a C truth value (RB_UNLIKELY(VALUE), a ?: condition on a VALUE) is refused, since the fork's VALUE is a struct;
+# an integer condition converts; memcpy gets string.h (CRuby's ruby.h declared it in the original)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_value_truth tools/cext2mrbgem/fixtures/api_value_truth/ext/api_value_truth "$work/api_value_truth" > "$work/api_value_truth.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_value_truth.c:17  RB_UNLIKELY  stuck point (VALUE truth test): RB_UNLIKELY(st.name)' "$work/api_value_truth/REFUSALS.txt"
+check grep -q 'the condition st.name of ?: is a VALUE' "$work/api_value_truth/REFUSALS.txt"
+check test "$(grep -c 'RB_UNLIKELY(st.count)' "$work/api_value_truth/REFUSALS.txt")" -eq 0
+check grep -qF '#include <string.h>' "$work/api_value_truth/src/api_value_truth.c"
+
 # 2i. GetOpenFile and rb_io_t (nio4r's fptr->fd): converted to nfcx_io_fptr, which the fork's IO data type backs. The generated
 # code is checked by a syntax-only compile against the fork's headers (when the fork is present; SKIP otherwise)
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_fptr tools/cext2mrbgem/fixtures/api_io_fptr/ext/api_io_fptr "$work/api_io_fptr" > "$work/api_io_fptr.log" 2>&1 || rc=$?
@@ -1381,6 +1390,20 @@ if [ -d "$enc_mr/mrbgems/mruby-io/include" ]; then
 else
   echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
 fi
+
+# 2l. --replace OLD=>NEW: an OLD with '=' (a C assignment) is replaced; the argument splits at the '=>'
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_replace_arrow --replace 'x = NUM2INT(v) + 1;=>x = NUM2INT(v) + 2;' tools/cext2mrbgem/fixtures/api_replace_arrow/ext/api_replace_arrow "$work/api_replace_arrow" > "$work/api_replace_arrow.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check grep -qF 'x = ((int)mrb_int(mrb, v)) + 2;' "$work/api_replace_arrow/src/api_replace_arrow.c"
+check test "$(grep -c ' + 1;' "$work/api_replace_arrow/src/api_replace_arrow.c")" -eq 0
+
+# 2k. a field of CRuby's rb_io_t that the fork's IO struct lacks (pathv) is refused; the fields it has (fd) convert. A pointer
+# declaration without a space before the name (rb_io_t *fptr) is found, and a call's argument list is not a declarator list.
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_field tools/cext2mrbgem/fixtures/api_io_field/ext/api_io_field "$work/api_io_field" > "$work/api_io_field.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'api_io_field.c:8  fptr->pathv  stuck point (IO field): fptr->pathv reads a field of CRuby' "$work/api_io_field/REFUSALS.txt"
+check test "$(grep -c 'IO field' "$work/api_io_field/REFUSALS.txt")" -eq 1
+check grep -qF 'mrb_fixnum_value(fptr->fd)' "$work/api_io_field/src/api_io_field.c"
 
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685

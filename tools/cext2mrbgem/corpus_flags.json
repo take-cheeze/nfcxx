@@ -3,7 +3,17 @@
   "nio4r": [
     "--define", "EV_STANDALONE", "--define", "EV_USE_EPOLL=1", "--define", "EV_USE_POLL=1", "--define", "EV_USE_SELECT=1", "--define", "HAVE_UNISTD_H",
     "--header", "../libev/ev.c", "--header", "../libev/ev.h", "--header", "../libev/ev_vars.h", "--header", "../libev/ev_wrap.h",
-    "--header", "../libev/ev_epoll.c", "--header", "../libev/ev_poll.c", "--header", "../libev/ev_select.c"
+    "--header", "../libev/ev_epoll.c", "--header", "../libev/ev_poll.c", "--header", "../libev/ev_select.c",
+    "--replace", "interest = monitor->interests | NIO_Monitor_symbol2interest(interest);=>int nfcx_bits = monitor->interests | NIO_Monitor_symbol2interest(interest);",
+    "--replace", "interest = monitor->interests & ~NIO_Monitor_symbol2interest(interest);=>int nfcx_bits = monitor->interests & ~NIO_Monitor_symbol2interest(interest);",
+    "--replace", "NIO_Monitor_update_interests(self, (int)interest);=>NIO_Monitor_update_interests(self, nfcx_bits);",
+    "--replace", "#  include \"config.h\"=>/* config.h is not read: EV_STANDALONE is defined (extconf does not run here) */",
+    "--replace", "# include \"ev_win32.c\"=>/* ev_win32.c: Windows only, not in this build */",
+    "--replace", "# include \"ev_iocp.c\"=>/* ev_iocp.c: Windows only, not in this build */",
+    "--replace", "# include \"ev_port.c\"=>/* ev_port.c: Solaris only, not in this build */",
+    "--replace", "# include \"ev_kqueue.c\"=>/* ev_kqueue.c: BSD only, not in this build */",
+    "--replace", "# include \"ev_linuxaio.c\"=>/* ev_linuxaio.c: not selected (EV_USE_LINUXAIO is not defined in this configuration) */",
+    "--replace", "# include \"ev_iouring.c\"=>/* ev_iouring.c: not selected (EV_USE_IOURING is not defined in this configuration) */"
   ],
   "bigdecimal": [
     "--undefine",
@@ -73,7 +83,9 @@
     "--undefine",
     "RUBY_DEBUG",
     "--header",
-    "../json.h"
+    "../json.h",
+    "--header",
+    "../vendor/fast_float_parser.h"
   ],
   "oj": [
     "--undefine",

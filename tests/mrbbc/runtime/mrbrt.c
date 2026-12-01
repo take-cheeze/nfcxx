@@ -444,12 +444,23 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   *dst = flt_value(d);
 }
+/* the bits (IEEE 754 binary64) of the Float v: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v) {
+  double d = flt_of(v);
+  int64_t i;
+  memcpy(&i, &d, sizeof i);
+  return (long long)i;
+}
 
 /* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
 static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
 static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
+int mrbbc_truthy_ptr(const void *v) {
+  int t = tag_of((const MV *)v);
+  return t != MRBBC_NIL && t != MRBBC_FALSE;
+}
 
 /* Symbols are interned by name: a value holds the index, and the names are the module's static strings. */
 static const char **sym_names;

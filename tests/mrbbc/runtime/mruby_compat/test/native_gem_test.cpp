@@ -71,6 +71,14 @@ static mrb_value counter_label(mrb_state *m, mrb_value self) {
   return out;
 }
 
+/* Counter#scale(x): x times two, read as a Float ("f" takes an Integer too), returned as a Float */
+static mrb_value counter_scale(mrb_state *m, mrb_value self) {
+  double x = 0.0;
+  (void)self;
+  mrb_get_args(m, "f", &x);
+  return mrb_float_value(m, x * 2.0);
+}
+
 /* Counter#sum(*xs): the sum of the Integer arguments (a rest parameter) */
 static mrb_value counter_sum(mrb_state *m, mrb_value self) {
   mrb_value *xs = nullptr;
@@ -166,6 +174,7 @@ static void define_natives(void) {
   mrb_define_method(&M, counter_cls, "each", counter_each, MRB_ARGS_BLOCK());
   mrb_define_method(&M, counter_cls, "label", counter_label, MRB_ARGS_REQ(1));
   mrb_define_method(&M, counter_cls, "sum", counter_sum, MRB_ARGS_ANY());
+  mrb_define_method(&M, counter_cls, "scale", counter_scale, MRB_ARGS_REQ(1));
   mrb_define_class_method(&M, counter_cls, "version", counter_version, MRB_ARGS_NONE());
   mrb_define_const(&M, counter_cls, "VERSION", mrb_str_new_cstr(&M, "1.0"));
 
@@ -241,6 +250,15 @@ static void entry(MV *ret) {
     check(mrb_fixnum(mrb_iv_get(&M, sl, "@other")) == 5, "an ivar the type does not name is an ordinary ivar");
   }
 
+  /* Floats: "f" reads a Float or an Integer, and a Float comes back as one */
+  {
+    mrb_value f1 = mrb_funcall(&M, c, "scale", 1, mrb_float_value(&M, 1.25));
+    check(mrb_type(f1) == MRB_TT_FLOAT && mrb_float(f1) == 2.5, "scale(1.25) is the Float 2.5");
+    mrb_value f2 = mrb_funcall(&M, c, "scale", 1, mrb_fixnum_value(3));
+    check(mrb_type(f2) == MRB_TT_FLOAT && mrb_float(f2) == 6.0, "scale(3) reads an Integer as a Float: 6.0");
+    check(mrb_float(mrb_float_value(&M, -0.5)) == -0.5, "a Float's value round-trips through the runtime");
+  }
+
   /* a class method, a module function, a constant */
   check(RSTRING_LEN(mrb_funcall(&M, mrb_obj_value(counter_cls), "version", 0)) == 3, "Counter.version (class method)");
   u = mrb_funcall(&M, mrb_obj_value(util_mod), "twice", 1, mrb_fixnum_value(21));
@@ -257,6 +275,19 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  /* the object's data field and DATA_PTR are one storage: a write to either is read through the other */
+  {
+    int *p1 = (int *)malloc(sizeof(int)), *p2 = (int *)malloc(sizeof(int));
+    *p1 = 1;
+    *p2 = 2;
+    RData *rd = mrb_data_object_alloc(&M, box_cls, p1, &box_type);
+    mrb_value rv = mrb_obj_value(rd);
+    check(rd->data == DATA_PTR(rv) && (int *)DATA_PTR(rv) == p1, "the data field and DATA_PTR agree on the pointer");
+    rd->data = p2;
+    check((int *)DATA_PTR(rv) == p2, "a write to the data field is read through DATA_PTR");
+    DATA_PTR(rv) = p1;
+    check(rd->data == p1, "a write through DATA_PTR is in the data field");
+  }
   check(box_releases == 0, "no Box is released while live");
 
   third = mrb_ary_entry(out, -1);

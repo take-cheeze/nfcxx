@@ -1328,3 +1328,21 @@ int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
   if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].rejects >= 3) return 0;
   return leanrt_tier_try(fn_id, dst, argv);
 }
+
+/* By-value entry points for the lowering (M2): the value travels in and out as a word, so the lowered frame's
+ * slots are only loaded and stored and their addresses do not escape. Each one is the pointer form on a local
+ * copy, so the semantics and the RC are exactly those of the pointer forms. */
+LO leanrt_nat_add_v(LO a, LO b) { LO d; leanrt_nat_add(&d, &a, &b); return d; }
+LO leanrt_nat_sub_v(LO a, LO b) { LO d; leanrt_nat_sub(&d, &a, &b); return d; }
+LO leanrt_nat_mul_v(LO a, LO b) { LO d; leanrt_nat_mul(&d, &a, &b); return d; }
+LO leanrt_nat_div_v(LO a, LO b) { LO d; leanrt_nat_div(&d, &a, &b); return d; }
+LO leanrt_nat_mod_v(LO a, LO b) { LO d; leanrt_nat_mod(&d, &a, &b); return d; }
+LO leanrt_nat_eq_v(LO a, LO b) { LO d; leanrt_nat_eq(&d, &a, &b); return d; }
+LO leanrt_nat_lt_v(LO a, LO b) { LO d; leanrt_nat_lt(&d, &a, &b); return d; }
+LO leanrt_ctor1_v(long tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }
+LO leanrt_ctor2_v(long tag, LO a, LO b) { LO d; leanrt_ctor2(&d, tag, &a, &b); return d; }
+LO leanrt_ctor3_v(long tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, &b, &c); return d; }
+LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag, &a, &b, &c, &e); return d; }
+LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
+LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
+void leanrt_free_heap_v(LO v) { leanrt_free_heap(&v); }

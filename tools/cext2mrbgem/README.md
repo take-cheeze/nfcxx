@@ -85,16 +85,27 @@ What differs from the regex scan, and why:
   includes by that path (json's `../vendor/fpconv.c`, libev's `../libev/ev.c`). A C file that a read file includes by its bare
   name (libev's `ev_vars.h` from `ev.c`) is read when it is named by a `--header` flag too. The files are converted as headers
   (not compiled as sources), so a file the build compiles separately needs its own entry. Test: `include_flag_c`.
+- `--replace OLD=>NEW`: when the argument has `=>`, it splits there, so OLD may contain `=` (a C assignment). The `OLD=NEW`
+  form (split at the first `=`) is unchanged. nio4r's `add_interest` and `remove_interest` use it to keep the integer bitmask in
+  its own local, not in the VALUE parameter `interest` (fixture `api_replace_arrow`).
+- nio4r's platform and configuration includes (`config.h` under EV_STANDALONE, `ev_win32.c`, `ev_iocp.c`, `ev_port.c`,
+  `ev_kqueue.c`, `ev_linuxaio.c`, `ev_iouring.c`) are replaced by comments in corpus_flags.json: each is inside an `#if` the
+  configuration does not select. nio4r's output now has 19 refusals and compiles except for `uv.h` (mruby-uv, which the gem
+  depends on) and the NOT BUILDABLE marker. The remaining refusals: the `NIO_Selector_*_synchronized` helpers (function
+  pointers passed to `NIO_Selector_synchronize`, which the non-retaining check cannot prove), `rb_thread_call_without_gvl` at
+  file scope, `rb_ensure`, `rb_class_new_instance`, `rb_ivar_set`'s value and `rb_io_set_nonblock`.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
-- `RB_LIKELY(x)` and `RB_UNLIKELY(x)` become `!!(x)` in general; for a VALUE operand (json's `RB_UNLIKELY(state->array_nl)`)
-  that does not compile on the fork (VALUE is a struct). This is a known gap, not refused: the converter does not yet
-  recognise a VALUE operand of the hint macros.
+- A VALUE as a C truth value is refused: `RB_LIKELY(x)` / `RB_UNLIKELY(x)` with a VALUE operand (a local, parameter or struct
+  member, by `value_operand?`), and `v ? a : b` with a VALUE condition (`value_ternary_operand_pass`). CRuby tests the word; the
+  fork's VALUE is a struct, so `!!(x)` does not compile. Integer operands still convert. Fixture `api_value_truth`.
+- A file that calls a C string function (memcpy, strlen, ...) without `string.h` gets the include: CRuby's ruby.h declared it.
+  This is a change to the output of every gem that calls one without including it (msgpack, oj and redcarpet, in the corpus).
 - `ruby/io.h` is no longer refused. `rb_io_t` is the fork's `struct mrb_io`, and `GetOpenFile(obj, fptr)` calls
   `nfcx_io_fptr`, which reads the object through the fork's `mrb_io_type` (mrbgems/mruby-io). `nfcx_io.h` is written for a gem
   that uses either name, and it declares the fork's data type and errno. The fork's struct has `fd`, `fd2`, `pid` and the
-  readable/writable/sync/is_socket bits, but no `pathv` or `mode`: io-console's uses of those are compile errors in the output,
-  which the compile check reports (the converter does not refuse a field the mapped struct lacks).
+  readable/writable/sync/is_socket bits, but no `pathv` or `mode`: an access to one of those through an `rb_io_t` variable is
+  refused (`io_field_stuck_pass`, fixture `api_io_field`; io-console's `fptr->pathv`).
   `RFILE(io)->fptr` stays refused (no entry).
 - Mapped with the fork's API: `RB_ENC_CODERANGE` (nfcx_enc.h), `RUBY_ENC_CODERANGE_*`, `RB_ENCODING_GET_INLINED`
   (rb_enc_get_index), `RB_SPECIAL_CONST_P` (mrb_immediate_p), `rb_convert_type` (mrb_convert_type).
