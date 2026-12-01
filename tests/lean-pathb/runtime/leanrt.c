@@ -99,15 +99,18 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
   lists[slots] = c;
 }
 
-/* RC. inc shares; dec releases and frees at zero, clearing the slot it released. */
+/* RC. inc shares; dec releases and frees at zero, clearing the slot it released. The lowering tests for a
+ * heap value inline (a non-zero word with a clear low bit) and calls leanrt_inc_heap/leanrt_dec_heap only then. */
 void leanrt_inc(LO *o) {
   LO w = *o;
   if (LEANRT_IS_HEAP(w)) hdr_of(w)->rc++;
 }
 
+void leanrt_inc_heap(LO *o) { hdr_of(*o)->rc++; }
+
 static void free_obj(LO w);
 
-__attribute__((noinline)) static void dec_heap(LO *o) {
+void leanrt_dec_heap(LO *o) {
   Hdr *h = hdr_of(*o);
   if (--h->rc == 0) {
     free_obj(*o);
@@ -116,7 +119,7 @@ __attribute__((noinline)) static void dec_heap(LO *o) {
 }
 
 void leanrt_dec(LO *o) {
-  if (LEANRT_IS_HEAP(*o)) dec_heap(o);
+  if (LEANRT_IS_HEAP(*o)) leanrt_dec_heap(o);
 }
 
 static void free_obj(LO w) {
@@ -341,6 +344,16 @@ void leanrt_cstore(LO *dst, long i, LO *v) {
   Ctor *c = as_ctor(*dst, "store into a non-constructor");
   if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
   leanrt_dec(&c->fields[i]);  // release any previous value (UNBOUND is a no-op)
+  c->fields[i] = *v;
+  leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
+}
+
+/* Store into a field that is still UNBOUND: leanrt_ctor leaves every field UNBOUND, so the release of the
+ * previous value that leanrt_cstore does is a no-op here. Only the lowering's constructor emission calls this,
+ * right after leanrt_ctor. */
+void leanrt_cinit(LO *dst, long i, LO *v) {
+  Ctor *c = as_ctor(*dst, "store into a non-constructor");
+  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
   c->fields[i] = *v;
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
@@ -1200,12 +1213,17 @@ static int tier_compile(long fn_id) {
   return 0;
 }
 
-int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
+/* Registers the stats line once, on the first tier entry (hot or cold). */
+static void tier_arm_stats(void) {
   static int atexit_set = 0;
   if (!atexit_set) {
     atexit_set = 1;
     atexit(tier_stats);
   }
+}
+
+int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
+  tier_arm_stats();
   if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
   /* Common case on every boxed call: no version yet and not hot. Test that before the enable check. */
   if (g_tier[fn_id].nvers == 0 && g_tier[fn_id].calls < tier_threshold()) return 0;
@@ -1229,6 +1247,11 @@ int leanrt_tier_try(long fn_id, LO *dst, LO *argv) {
 /* One call per boxed call from the lowered IR: count it, then try the tier. Same result as
  * leanrt_note_call followed by leanrt_tier_try, with one call crossing into the runtime. */
 int leanrt_call_try(long fn_id, LO *dst, LO *argv) {
-  if (fn_id >= 0 && fn_id < LEAN_TIER_MAXFNS) g_tier[fn_id].calls++;
+  tier_arm_stats();
+  if (fn_id < 0 || fn_id >= LEAN_TIER_MAXFNS) return 0;
+  g_tier[fn_id].calls++;
+  /* Cold function (no version, below the threshold): the common case, decided here without a second call. */
+  if (g_tier[fn_id].nvers == 0 && (g_tier[fn_id].calls < tier_threshold() || g_tier[fn_id].rejects >= 3))
+    return 0;  /* dead functions (three rejections, kMaxRejects) are refused in tier_try too */
   return leanrt_tier_try(fn_id, dst, argv);
 }
