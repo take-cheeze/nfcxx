@@ -920,16 +920,28 @@ static bool terminal_block(const std::vector<Op> &ops) {
 // heap value (tags CTOR..STRING, 4..7) with a non-null pointer. Scalars, unit, bool, world, result and
 // UNBOUND cost one unsigned range check. The layout is the 24-byte LO: tag at offset 0, pointer at 8.
 static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const std::function<std::string()> &reg) {
-  // Heap value: a non-zero word whose low bit is clear (leanrt.h). Scalars and UNBOUND cost this test only.
-  // Nested branches, not a materialized conjunction: the scalar path is one test and one branch.
-  std::string t = reg(), low = reg(), odd = reg(), nz = reg();
+  // Nested branches, not a materialized conjunction: a scalar costs one test and one branch.
+  // The count is updated inline (the word is the header pointer, rc is its first field); the runtime is
+  // called only to free an object whose count reached zero.
+  std::string t = reg(), low = reg(), odd = reg(), nz = reg(), tp = reg(), rc = reg(), nrc = reg(), z = reg();
   o << "  (let " << t << " long (load long " << p << "))\n";
   o << "  (let " << low << " long (and long " << t << " (const long 1)))\n";
   o << "  (let " << odd << " bool (ne long " << low << " (const long 0)))\n";
   o << "  (if " << odd << " (then) (else\n";
   o << "    (let " << nz << " bool (ne long " << t << " (const long 0)))\n";
-  o << "    (if " << nz << " (then (eval (call void &\"" << (inc ? "leanrt_inc_heap" : "leanrt_dec_heap") << "\" "
-    << p << "))))))\n";
+  o << "    (if " << nz << " (then\n";
+  o << "      (let " << tp << " (ptr long) (i2p (ptr long) " << t << "))\n";
+  o << "      (let " << rc << " long (load long " << tp << "))\n";
+  if (inc) {
+    o << "      (let " << nrc << " long (wadd long " << rc << " (const long 1)))\n";
+    o << "      (store long " << tp << " " << nrc << ")\n";
+  } else {
+    o << "      (let " << nrc << " long (wsub long " << rc << " (const long 1)))\n";
+    o << "      (store long " << tp << " " << nrc << ")\n";
+    o << "      (let " << z << " bool (eq long " << nrc << " (const long 0)))\n";
+    o << "      (if " << z << " (then (eval (call void &\"leanrt_free_heap\" " << p << "))))\n";
+  }
+  o << "    ))))\n";
 }
 
 // Frame slot reuse. A structured function's locals get colors so that locals with disjoint live ranges share a

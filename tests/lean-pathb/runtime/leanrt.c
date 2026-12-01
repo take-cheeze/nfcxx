@@ -118,6 +118,12 @@ void leanrt_dec_heap(LO *o) {
   }
 }
 
+/* Free an object whose count the lowering has already taken to zero (inline decrement): no second decrement. */
+void leanrt_free_heap(LO *o) {
+  free_obj(*o);
+  *o = 0;
+}
+
 void leanrt_dec(LO *o) {
   if (LEANRT_IS_HEAP(*o)) leanrt_dec_heap(o);
 }

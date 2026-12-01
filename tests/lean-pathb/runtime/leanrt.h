@@ -42,6 +42,7 @@ void leanrt_dec(LO *o);
  * (CTOR..STRING) and that the pointer is non-null. */
 void leanrt_inc_heap(LO *o);
 void leanrt_dec_heap(LO *o);
+void leanrt_free_heap(LO *o); /* count already zero (lowering): free and clear */
 int leanrt_is_exclusive(LO *o);
 
 /* Closures/pap: uniform function values. leanrt_apply unpacks and tail-calls the per-module leanf_apply
