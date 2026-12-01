@@ -1198,9 +1198,10 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     if (o.args.empty()) return false;
     for (std::size_t i = 0; i < o.args.size(); ++i)
       if (o.args[i] < 0 || o.args[i] != o.args[0] + (long)i) return false;
-    // A borrowed parameter sits in args, a frame slot in the frame: consecutive only within one of them.
+    // Only borrowed parameters: they sit contiguously in args (slot_ptr). A frame slot is its own alloca now
+    // (per-slot storage), so consecutive slot numbers are not consecutive addresses; those calls stage argv.
     for (long a : o.args)
-      if (is_borrowed(a) != is_borrowed(o.args[0])) return false;
+      if (!is_borrowed(a)) return false;
     return true;
   };
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
@@ -1315,8 +1316,45 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         const std::string wa = reg(), wb = reg(), wr = reg();
         out << "  (let " << wa << " long (load long " << lhs << "))\n";
         out << "  (let " << wb << " long (load long " << rhs << "))\n";
-        out << "  (let " << wr << " long (call long &\"" << fn << "_v\" " << wa << " " << wb << "))\n";
-        out << "  (store long " << dst << " " << wr << ")\n";
+        if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) {
+          // Inline small-Nat fast path (lean.h does the same): both operands scalars, payloads x = w >> 1 are
+          // non-negative and below 2^63. Add overflows past 2^63 exactly when the signed sum is negative;
+          // Sub saturates at 0 (a comparison). Anything else takes the runtime helper, which keeps the
+          // bignum and overflow rules.
+          const std::string xa = emit_unbox(out, reg, wa), xb = emit_unbox(out, reg, wb);
+          const std::string ba = emit_is_scalar(out, reg, wa), bb = emit_is_scalar(out, reg, wb);
+          const std::string both = reg(), res = reg(), r = reg();
+          // emit_unbox: a masked arithmetic shift, so the payload is right for every scalar (a plain cshr on long
+          // is arithmetic and sign-extends payloads at or above 2^62).
+          out << "  (let " << both << " bool (and bool " << ba << " " << bb << "))\n";
+          out << "  (let " << res << " long (const long 0))\n";
+          const std::string slow = reg();
+          if (o.kind == Op::Kind::Add) {
+            const std::string sum = reg(), top = reg(), okn = reg(), ok = reg(), dbl = reg();
+            out << "  (let " << sum << " long (wadd long " << xa << " " << xb << "))\n";
+            out << "  (let " << top << " long (cshr long " << sum << " (const long 63)))\n";
+            out << "  (let " << okn << " bool (eq long " << top << " (const long 0)))\n";
+            out << "  (let " << ok << " bool (and bool " << both << " " << okn << "))\n";
+            const std::string tag1 = reg();
+            out << "  (if " << ok << " (then (let " << dbl << " long (wmul long " << sum << " (const long 2)))"
+                << " (let " << tag1 << " long (or long " << dbl << " (const long 1))) (set " << res << " " << tag1 << "))"
+                << " (else (let " << slow << " long (call long &\"leanrt_nat_add_v\" " << wa << " " << wb << ")) (set " << res << " " << slow << ")))\n";
+          } else {
+            const std::string lt = reg(), diff = reg(), dbl = reg();
+            out << "  (let " << lt << " bool (lt.s long " << xa << " " << xb << "))\n";
+            out << "  (let " << diff << " long (wsub long " << xa << " " << xb << "))\n";
+            out << "  (let " << dbl << " long (wmul long " << diff << " (const long 2)))\n";
+            const std::string tag2 = reg();
+            out << "  (let " << tag2 << " long (or long " << dbl << " (const long 1)))\n";
+            out << "  (if " << both << " (then (if " << lt << " (then (set " << res << " (const long 1)))"
+                << " (else (set " << res << " " << tag2 << "))))"
+                << " (else (let " << slow << " long (call long &\"leanrt_nat_sub_v\" " << wa << " " << wb << ")) (set " << res << " " << slow << ")))\n";
+          }
+          out << "  (store long " << dst << " " << res << ")\n";
+        } else {
+          out << "  (let " << wr << " long (call long &\"" << fn << "_v\" " << wa << " " << wb << "))\n";
+          out << "  (store long " << dst << " " << wr << ")\n";
+        }
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Call && self_tail_call(o, ops)) {
