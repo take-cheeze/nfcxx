@@ -180,7 +180,7 @@ typedef struct MObj {
 static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_COUNT };
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -983,8 +983,11 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
   define_type(dst, cbase, &nil, name, target, 1);
 }
 
-/* Exposed core classes for Array/String/Range type guards and Regexp/MatchData, NULL for any other name. */
+/* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
+  if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
+  if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
@@ -1059,9 +1062,18 @@ void mrbbc_regexp_compile_check(const MV *cls) {
   if (tag_of(cls) != MRBBC_CLS || cls_of(cls) != builtin_cls(BC_REGEXP)) mrbbc_no_method(cls, "compile");
 }
 
+/* Exception classes are available for type hierarchy and uncaught class raises only. */
+static int exception_class(MClass *c) {
+  MClass *base = builtin_cls(BC_EXCEPTION);
+  for (; c != NULL; c = c->super) if (c == base) return 1;
+  return 0;
+}
+
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (exception_class(cls_of(cls)))
+    mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_ARRAY))
     mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
@@ -1440,12 +1452,8 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
 
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
 
-/* raise and fail of a self call (mrbbc_raise_call in the lowering): an uncaught exception, which always leaves the
- * program, as every error of the runtime does (there is no rescue yet, and no exception objects). A String raises
- * RuntimeError with its bytes; a class raises "exception object expected", as mrb_make_exception gives for a class that
- * is no exception (no class of the program can be one: there is no Exception in the world). The .new is still checked:
- * the instance is made and its initialize counted, but never run, so a wrong count is mruby's ArgumentError. Any other
- * first argument is a TypeError, as mrb_make_exception gives it. */
+/* Uncaught class raises support the default exception protocol only. Custom construction and
+ * formatting hooks must not be silently skipped; exception objects and rescue remain unsupported. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) mrbbc_raise("RuntimeError", "");
   if (tag_of(first) == MRBBC_STR) {
@@ -1454,6 +1462,16 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
+  if (exception_class(cls_of(first))) {
+    MClass *c = cls_of(first);
+    if (find_sdef_chain(c, "exception") != NULL || find_sdef_chain(c, "new") != NULL ||
+        find_chain(c, "initialize", NULL) != NULL || find_chain(c, "exception", NULL) != NULL ||
+        find_chain(c, "to_s", NULL) != NULL || find_chain(c, "message", NULL) != NULL)
+      mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
+    if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : "");
+  }
   MV tmp;
   mrbbc_alloc(&tmp, first);
   mrbbc_find_init(&tmp, n == 2 ? 1 : 0, 0);
@@ -3400,9 +3418,8 @@ void mrbbc_strcat(MV *dst, const MV *src) {
 }
 
 /* The builtin classes of the values that are not program objects or classes, and BasicObject. They are made on first use
- * and rooted by the collector (mark_roots). They are not constants: the constant lookup does not reach them, so a program
- * that names one is refused there. Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module <
- * Object; Object's superclass is BasicObject (super_cls). */
+ * and rooted by the collector (mark_roots). core_class exposes only the supported subset as constants.
+ * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
 static MClass *basic_cls;
 
@@ -3418,10 +3435,12 @@ static MClass *basic_object_cls(void) {
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
-                                               "Regexp",  "MatchData", "Range"};
+                                               "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
+  if (k == BC_RUNTIME_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
