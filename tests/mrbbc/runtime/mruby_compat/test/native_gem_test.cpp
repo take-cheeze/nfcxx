@@ -19,7 +19,7 @@ static bool gc_stress(void) {
   return g != NULL && *g != 0;
 }
 static int failures = 0;
-static RClass *counter_cls, *util_mod, *box_cls;
+static RClass *counter_cls, *util_mod, *box_cls, *slots_cls;
 static int box_releases = 0;
 
 static void check(bool ok, const char *what) {
@@ -133,7 +133,30 @@ static const nfcx_mt_row gauge_rows[] = {
   NFCX_MT_ENTRY(gauge_full, "full?", MRB_ARGS_NONE())
 };
 
+/* Slots: a data type whose instance variables are slots of its struct (the fork's data-ivar descriptors) */
+struct SlotsData {
+  mrb_int count;
+  mrb_bool flag;
+  mrb_value name;
+};
+static const mrb_data_ivar slots_ivars[] = {
+  MRB_DATA_IVAR_ENTRY(count, offsetof(SlotsData, count), MRB_DATA_IVAR_INT),
+  MRB_DATA_IVAR_ENTRY(flag, offsetof(SlotsData, flag), MRB_DATA_IVAR_BOOL),
+  MRB_DATA_IVAR_ENTRY(name, offsetof(SlotsData, name), MRB_DATA_IVAR_VALUE),
+};
+static const mrb_data_type slots_type = {"Slots", nullptr, slots_ivars, 3, sizeof(SlotsData), nullptr, 0, nullptr};
+
+/* Slots.make: a Slots with its struct set to nil, count 0 and flag false */
+static mrb_value slots_make(mrb_state *m, mrb_value self) {
+  SlotsData *d = (SlotsData *)calloc(1, sizeof *d);
+  (void)self;
+  d->name = mrb_nil_value();
+  return mrb_obj_value(mrb_data_object_alloc(m, slots_cls, d, &slots_type));
+}
+
 static void define_natives(void) {
+  slots_cls = mrb_define_class(&M, "Slots", M.object_class);
+  mrb_define_class_method(&M, slots_cls, "make", slots_make, MRB_ARGS_NONE());
   RClass *gauge = mrb_define_class(&M, "Gauge", M.object_class);
   nfcx_mt_define(&M, gauge, gauge_rows, sizeof gauge_rows / sizeof gauge_rows[0], 0);
   counter_cls = mrb_define_class(&M, "Counter", M.object_class);
@@ -193,6 +216,29 @@ static void entry(MV *ret) {
     mrb_funcall(&M, g, "width=", 1, mrb_fixnum_value(12));
     check(mrb_fixnum(mrb_funcall(&M, g, "width", 0)) == 12, "table row width= then width reads 12");
     check(mrb_type(mrb_funcall(&M, g, "full?", 0)) == MRB_TT_TRUE, "table row full? is true at width 12");
+  }
+
+  /* data slots: an ivar the type names is a slot of its struct, read and written there; a VALUE slot is marked */
+  {
+    mrb_value sl = mrb_funcall(&M, mrb_obj_value(slots_cls), "make", 0);
+    SlotsData *d = (SlotsData *)DATA_PTR(sl);
+    mrb_iv_set(&M, sl, "@count", mrb_fixnum_value(42));
+    check(d->count == 42, "a data slot @count is the struct's count (INT kind)");
+    check(mrb_fixnum(mrb_iv_get(&M, sl, "@count")) == 42, "@count reads back as 42");
+    mrb_iv_set(&M, sl, "@flag", mrb_true_value());
+    check(d->flag != 0 && mrb_type(mrb_iv_get(&M, sl, "@flag")) == MRB_TT_TRUE, "a data slot @flag is the struct's bool (BOOL kind)");
+    check(DATA_TYPE(sl) == &slots_type, "DATA_TYPE of a Slots is its type");
+    mrb_iv_set(&M, sl, "@name", mrb_str_new_cstr(&M, "kept"));
+    /* enough garbage to reuse the memory of anything the collector frees, then a collection and more garbage */
+    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "garbage garbage garbage");
+    mrbbc_gc_collect();
+    for (int i = 0; i < 200000; i++) mrb_str_new_cstr(&M, "GARBAGE GARBAGE GARBAGE");
+    mrbbc_gc_collect();
+    mrb_value kept = mrb_iv_get(&M, sl, "@name");
+    check(RSTRING_LEN(kept) == 4 && memcmp(RSTRING_PTR(kept), "kept", 4) == 0,
+          "a VALUE slot survives a collection (the type's mark keeps it)");
+    mrb_iv_set(&M, sl, "@other", mrb_fixnum_value(5));
+    check(mrb_fixnum(mrb_iv_get(&M, sl, "@other")) == 5, "an ivar the type does not name is an ordinary ivar");
   }
 
   /* a class method, a module function, a constant */

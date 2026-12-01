@@ -52,7 +52,11 @@
     "--header",
     "../fbuffer/fbuffer.h",
     "--header",
-    "../vendor/jeaiii-ltoa.h"
+    "../vendor/jeaiii-ltoa.h",
+    "--header",
+    "../vendor/fpconv.c",
+    "--header",
+    "../simd/simd.h"
   ],
   "json-parser": [
     "--define",

@@ -1330,9 +1330,14 @@ sub_headers.each { |rel| texts[rel] = read_text(File.join(@cext_dir, rel)) }
 # this extension includes by that very path; any other include outside the directory is still refused (the include check of the scan)
 extra_headers = ($extra_headers || []).uniq.sort
 extra_headers.each do |rel|
-  abort "error: --header #{rel}: only a header one level up (../NAME.h) or in a sibling directory (../DIR/NAME.h) is read this way" unless rel.match?(%r{\A\.\./(?:[^/.][^/]*/)?[^/]+\.(?:h|hh|hpp)\z})
+  abort "error: --header #{rel}: only a header or C file one level up (../NAME.h) or in a sibling directory (../DIR/NAME.h) is read this way" unless rel.match?(%r{\A\.\./(?:[^/.][^/]*/)?[^/]+\.(?:h|hh|hpp|c)\z})
   abort "error: --header #{rel}: no such file beside the extension directory" unless File.file?(File.join(@cext_dir, rel))
-  included = texts.values.any? { |t| t.match?(/^[ \t]*#[ \t]*include[ \t]*"#{Regexp.escape(rel)}"/) }
+  # included by that path, or (a C file read this way, such as libev's ev.c) by its bare name from a file of its own directory
+  # that is already read (libev's ev.c includes "ev_vars.h", which sits beside it)
+  base = File.basename(rel)
+  included = texts.values.any? { |t| t.match?(/^[ \t]*#[ \t]*include[ \t]*"#{Regexp.escape(rel)}"/) } ||
+             extra_headers.any? { |h| h != rel && File.dirname(h) == File.dirname(rel) && texts.key?(h) &&
+                                      texts[h].match?(/^[ \t]*#[ \t]*include[ \t]*"#{Regexp.escape(base)}"/) }
   abort "error: --header #{rel}: no source of the extension includes it by that path" unless included
   texts[rel] = read_text(File.join(@cext_dir, rel))
 end
@@ -10046,7 +10051,7 @@ end
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_data_kind\.h"/)
       outputs[rel] = "#include \"nfcx_data_kind.h\"\n" + outputs[rel]
     end
-    enc_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])rb_enc_str_coderange(?![\w$])/) }
+    enc_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])(?:rb_enc_str_coderange|RB_ENC_CODERANGE)(?![\w$])/) }
     enc_users.each do |rel|
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_enc\.h"/)
       outputs[rel] = "#include \"nfcx_enc.h\"\n" + outputs[rel]

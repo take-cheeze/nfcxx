@@ -1361,6 +1361,15 @@ else
   echo "SKIP [$leg] enc coderange harness: no built fork at $enc_mr"
 fi
 
+# 2h. --header ../DIR/NAME.c reads a C file beside the extension (libev's ev.c and json's fpconv.c are included this way): converted
+# with the flag; refused without it, since the extension includes it by that path
+rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c --header ../side/side_impl.c tools/cext2mrbgem/fixtures/include_flag_c/ext/include_flag_c "$work/include_flag_c" > "$work/include_flag_c.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/include_flag_c/side/side_impl.c"
+rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext2mrbgem/fixtures/include_flag_c/ext/include_flag_c "$work/include_flag_c_noflag" > "$work/include_flag_c_noflag.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
@@ -2360,7 +2369,7 @@ check test "$rc" -ne 0
 check grep -qF 'no such file beside the extension directory' "$work/include_flag_missing.log"
 rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag --header ../../hdr_flag.h tools/cext2mrbgem/fixtures/include_flag/ext/include_flag "$work/include_flag_deep" > "$work/include_flag_deep.log" 2>&1 || rc=$?
 check test "$rc" -ne 0
-check grep -qF 'only a header one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
+check grep -qF 'only a header or C file one level up (../NAME.h) or in a sibling directory' "$work/include_flag_deep.log"
 
 # 2c-overlap. a helper whose name is a CRuby API (rb_hash_bulk_insert: json's TruffleRuby fallback under #ifndef) needs the mruby state,
 # and the API mapping rewrites the whole call: the two edits overlap, so the call is refused with a reason (no crash, REFUSALS.txt). With
