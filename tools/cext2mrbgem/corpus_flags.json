@@ -1,10 +1,5 @@
 {
   "_comment": "Per-gem converter options for run_corpus.sh (the corpus of CRuby C extensions). Each value is the list of options passed to convert_mrbgem.rb after --name and --scanner auto. The oj source is copied and its trace.c fill_indent is renamed to trace_fill_indent first (a name clash with dump.h's inline fill_indent); see run_corpus.sh. puma's mini_ssl.c is the OpenSSL-only source: the build without HAVE_OPENSSL_BIO_H does not compile it, so it is excluded.",
-  "nio4r": [
-    "--define", "EV_STANDALONE", "--define", "EV_USE_EPOLL=1", "--define", "EV_USE_POLL=1", "--define", "EV_USE_SELECT=1", "--define", "HAVE_UNISTD_H",
-    "--header", "../libev/ev.c", "--header", "../libev/ev.h", "--header", "../libev/ev_vars.h", "--header", "../libev/ev_wrap.h",
-    "--header", "../libev/ev_epoll.c", "--header", "../libev/ev_poll.c", "--header", "../libev/ev_select.c"
-  ],
   "bigdecimal": [
     "--undefine",
     "BIGDECIMAL_DEBUG",

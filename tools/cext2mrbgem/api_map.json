@@ -1,7 +1,6 @@
 {
   "_comment": "CRuby -> mruby API map for convert_mrbgem.rb. kind: call (rename; inject mrb as first arg when inject_mrb), macro (rename or identity, no mrb), expr (identifier replaced by an expression), type (identifier replaced), special (handled by converter code), refuse (no equivalent; marker left in output). needs_mrb marks identifiers that require an mrb_state in scope. Any CRuby-looking identifier missing from this file is refused by the converter.",
   "types": {
-    "rb_io_t": "struct mrb_io",
     "rb_data_type_t": "struct mrb_data_type",
     "VALUE": "mrb_value",
     "ID": "mrb_sym",
@@ -154,13 +153,6 @@
     "RB_ENCODING_GET_INLINED": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "rb_enc_get_index($0)", "caveat": "the encoding index of the string (encoding.h: ENCINDEX_ASCII_8BIT, UTF_8, US_ASCII)"},
     "RB_SPECIAL_CONST_P": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "mrb_immediate_p($0)", "caveat": "mruby's immediates (nil, true, false, Fixnum, Symbol and the boxed floats of the fork's boxing) are the values CRuby calls special constants; the flonum split of CRuby is not modelled"},
     "rb_convert_type": {"kind": "template", "arity": 4, "needs_mrb": true, "template": "mrb_convert_type($m, $0, $1, $2, $3)", "caveat": "mrb_convert_type (mruby.h): the value converted to the type by calling the method, as CRuby's rb_convert_type; the type argument is the MRB_TT_ type of the T_ name"},
-    "GetOpenFile": {
-      "kind": "template",
-      "arity": 2,
-      "needs_mrb": true,
-      "template": "(($1) = nfcx_io_fptr($m, $0), 0)",
-      "caveat": "the IO's fork struct (mruby-io's mrb_io, through its data type, nfcx_io.h); CRuby's check that the IO is open is not made (a closed IO has fd -1 here)"
-    },
     "rb_external_str_new_with_enc": {
       "kind": "template",
       "arity": 3,

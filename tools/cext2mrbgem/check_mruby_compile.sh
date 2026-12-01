@@ -23,7 +23,7 @@ for N in "$@"; do
   DEFS="$DEFS -DMRB_USE_BIGINT"
   # the same extra mruby gem headers the corpus runner gives (mruby-encoding, mruby-time, mruby-marshal, mruby-require)
   # (default: the fork tree's include dirs that exist in its source; the fork build writes no build/host/include)
-  for d in $(echo "${NFCX_MRUBY_INCLUDE:-$MR/include:$MR/mrbgems/mruby-encoding/include:$MR/mrbgems/mruby-time/include:$MR/mrbgems/mruby-marshal/include:$MR/mrbgems/mruby-require/include:$MR/mrbgems/mruby-io/include}" | tr : " "); do
+  for d in $(echo "${NFCX_MRUBY_INCLUDE:-$MR/include:$MR/mrbgems/mruby-encoding/include:$MR/mrbgems/mruby-time/include:$MR/mrbgems/mruby-marshal/include:$MR/mrbgems/mruby-require/include}" | tr : " "); do
     INC="$INC -I $d"
   done
   errs=0
