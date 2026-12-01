@@ -47,10 +47,18 @@ enum mrbbc_tag {
 #ifndef MRBBC_VALUE
 #define MRBBC_VALUE 8
 #endif
+#ifdef __cplusplus
+/* the truth of a value (mrb_test): not nil and not false (mrbrt.c) */
+int mrbbc_truthy_ptr(const void *v);
+#define MRBBC_MV_TRUTH explicit operator bool() const { return mrbbc_truthy_ptr(this) != 0; }
+#else
+#define MRBBC_MV_TRUTH
+#endif
 #if MRBBC_VALUE == 16
 typedef struct MV {
   uint8_t tag;
   int64_t i;
+  MRBBC_MV_TRUTH
 } MV;
 #elif MRBBC_VALUE == 8 || MRBBC_VALUE == 4
 #if MRBBC_VALUE == 8
@@ -62,6 +70,7 @@ typedef struct MV {
 #endif
 typedef struct MV {
   MRBBC_WORD w;
+  MRBBC_MV_TRUTH
 } MV;
 #define MRBBC_W_NIL 0u
 #define MRBBC_W_FALSE 4u
@@ -76,6 +85,8 @@ typedef char mrbbc_mv_size[sizeof(MV) == MRBBC_VALUE ? 1 : -1];
 void mrbbc_int_new(MV *dst, long long i);
 /* dst = the Float whose bits (IEEE 754 binary64) are bits: a Float constant of the program (LOADL). */
 void mrbbc_flt_new(MV *dst, long long bits);
+/* the bits (IEEE 754 binary64) of a Float: the inverse of mrbbc_flt_new */
+long long mrbbc_flt_bits(const MV *v);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
