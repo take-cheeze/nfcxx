@@ -921,14 +921,15 @@ static bool terminal_block(const std::vector<Op> &ops) {
 // UNBOUND cost one unsigned range check. The layout is the 24-byte LO: tag at offset 0, pointer at 8.
 static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const std::function<std::string()> &reg) {
   // Heap value: a non-zero word whose low bit is clear (leanrt.h). Scalars and UNBOUND cost this test only.
-  std::string t = reg(), nz = reg(), low = reg(), ev = reg(), h = reg();
+  // Nested branches, not a materialized conjunction: the scalar path is one test and one branch.
+  std::string t = reg(), low = reg(), odd = reg(), nz = reg();
   o << "  (let " << t << " long (load long " << p << "))\n";
-  o << "  (let " << nz << " bool (ne long " << t << " (const long 0)))\n";
   o << "  (let " << low << " long (and long " << t << " (const long 1)))\n";
-  o << "  (let " << ev << " bool (eq long " << low << " (const long 0)))\n";
-  o << "  (let " << h << " bool (and bool " << nz << " " << ev << "))\n";
-  o << "  (if " << h << " (then (eval (call void &\"" << (inc ? "leanrt_inc_heap" : "leanrt_dec_heap") << "\" " << p
-    << "))))\n";
+  o << "  (let " << odd << " bool (ne long " << low << " (const long 0)))\n";
+  o << "  (if " << odd << " (then) (else\n";
+  o << "    (let " << nz << " bool (ne long " << t << " (const long 0)))\n";
+  o << "    (if " << nz << " (then (eval (call void &\"" << (inc ? "leanrt_inc_heap" : "leanrt_dec_heap") << "\" "
+    << p << "))))))\n";
 }
 
 // Frame slot reuse. A structured function's locals get colors so that locals with disjoint live ranges share a
