@@ -213,6 +213,13 @@ then the Array map loop, so the result is an Array of the block's values. 4 case
 The production overlay's class-variable guard (`0002`) now compiles: `mrbbc_discourse_production.rb` compiles the whole
 patched file, guard included, and its `build_cache_key` matches CRuby's (48 comparisons).
 
+`tests/bc2cpp/mrbbc_encoding.rb` covers limited encodings: a String carries an encoding tag (`MStr.enc`: UTF-8, ASCII-8BIT or
+US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
+(BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks
+the bytes under the tag. Limitation: a derived String (a slice, a concatenation, a copy) takes UTF-8 rather than its
+receiver's tag; the test only checks receivers tagged directly. `Encoding` objects and `encode` are not implemented.
+10 probes, 6 comparisons over the layouts and GC modes.
+
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
 predicates replaced by named helpers) and `Email.site_title` against the complete pinned CRuby snapshots: 34 cases,
 204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
