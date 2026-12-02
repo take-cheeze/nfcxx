@@ -26,7 +26,14 @@
     "--replace",
     "rb_thread_call_without_gvl(ev_backend_poll, (void *)&poll_args, RUBY_UBF_IO, 0);=>ev_backend_poll((void *)&poll_args); /* no GVL to release (--thread-sync): the poll is a direct call */"
   ],
-  "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK"],
+  "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK",
+    "--replace",
+    "static VALUE read_until_eof_rescue(VALUE args)=>static VALUE read_until_eof_rescue(VALUE args)\\n{\\n    /* BC2CPP-MRBGEM stub: rb_rescue2 with its data as a VALUE array is a stuck point (REFUSALS.txt); the read to EOF is not converted */\\n    (void)args;\\n    mrb_raise(cbor_bc2_mrb, mrb_exc_get(cbor_bc2_mrb, \"NotImplementedError\"), \"stuck point (see REFUSALS.txt): read_until_eof uses rb_rescue2 with a VALUE data array\");\\n    return mrb_nil_value();\\n}\\n#ifdef NFCX_BC2CPP_NEVER_DEFINED\\nstatic VALUE read_until_eof_rescue_body(VALUE args)",
+    "--replace",
+    "    return Qnil;\\n}\\n\\nstatic VALUE read_until_eof_error=>    return Qnil;\\n}\\n#endif\\n\\nstatic VALUE read_until_eof_error",
+    "--replace",
+    "static inline VALUE msgpack_unpacker_stack_pop(msgpack_unpacker_t* uk)=>static inline size_t msgpack_unpacker_stack_pop(msgpack_unpacker_t* uk)"
+  ],
   "bigdecimal": [
     "--undefine",
     "BIGDECIMAL_DEBUG",
