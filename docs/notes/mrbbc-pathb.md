@@ -225,8 +225,12 @@ constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those obj
 (one encoding argument, a name or an Encoding object) retag without transcoding, which is exact only when the bytes are valid in
 the target: any bytes to the same encoding, ASCII bytes to any of the three. A non-ASCII byte into US-ASCII or BINARY, or a
 high byte into UTF-8, raises `Encoding::UndefinedConversionError` (the message is not CRuby's), and a non-ASCII byte tagged
-US-ASCII raises `Encoding::InvalidByteSequenceError`; both are uncaught-only, since the `rescue` class match does not know
-them. `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
+US-ASCII raises `Encoding::InvalidByteSequenceError`. These two and `Encoding::CompatibilityError` (below) are builtin classes
+with CRuby 4.0.6's hierarchy: each is a subclass of `EncodingError`, which is a `StandardError`. `rescue` matches them by their
+own name (`rescue Encoding::UndefinedConversionError`), by `EncodingError` and by `StandardError`, a clause for another class
+passes them on, and `rescue Encoding::X => e` with `e.message` works (the message text is not CRuby's). The scoped names resolve
+through `mrbbc_getmcnst`; the runtime still raises them by name (`mrbbc_raise`), and `mrbbc_rescue_class` maps the name to the class
+(`tests/bc2cpp/mrbbc_encoding_errors.rb`, 12 probes, 3 layouts, default/stress GC). `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
 (one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`) and the other String builders still take UTF-8 tags; that is the next gap.
 10 probes, 6 comparisons over the layouts and GC modes.
 
