@@ -8,7 +8,7 @@
 #   BC2CPP_WORLD_FULL=1     every submodule the fixture checks read (the world's scripts/checkout-submodules.bash),
 #                           not only the ones the optcarrot world needs
 # Bumping the pin is a one-line change here; the mruby fork commit (3rd/mruby) comes with it.
-rpg_pin=c03ce5f243a89180c87e71d105455400b5323d09 # take-cheeze/rpg-maker-clone claude/native-data-embed-world-k7q2 (1f9900d plus the policy entry of native_data_embed_check)
+rpg_pin=05331c6c7f9218e407892e09070af79cc648dc06 # take-cheeze/rpg-maker-clone claude/bump-mruby-next-rescue (c03ce5f plus 3rd/mruby at f9232e6)
 rpg_url=https://github.com/take-cheeze/rpg-maker-clone
 # The submodules the optcarrot world reads: the mruby fork, the gems of the probe's closed world and optcarrot itself.
 bc2cpp_submodules=(3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-stringio 3rd/mruby-marshal 3rd/optcarrot)
