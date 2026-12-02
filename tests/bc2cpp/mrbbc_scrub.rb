@@ -93,7 +93,7 @@ Dir.mktmpdir('mrbbc-scrub') do |dir|
       raise "scrub #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
       errors += 1
     end
-    { 'arity' => '"x".scrub("", "")', 'block' => '"x".scrub { "" }', 'bang' => '"x".scrub!' }.each do |name, body|
+    { 'arity' => '"x".scrub("", "")', 'block' => '"x".scrub { "" }' }.each do |name, body|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }

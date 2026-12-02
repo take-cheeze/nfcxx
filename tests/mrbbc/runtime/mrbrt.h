@@ -301,7 +301,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
                   MRBBC_S_DEL_PREFIX_BANG, MRBBC_S_DEL_SUFFIX_BANG,
-                  MRBBC_S_ANYBITS, MRBBC_S_ALLBITS, MRBBC_S_NOBITS, MRBBC_S_FORCE_ENCODING };
+                  MRBBC_S_ANYBITS, MRBBC_S_ALLBITS, MRBBC_S_NOBITS, MRBBC_S_FORCE_ENCODING, MRBBC_S_ENCODE,
+                  MRBBC_S_ENCODE_BANG };
 /* dst = recv.name(arg) for the one-argument String (and Array) builtins above; start_with? and end_with? take their
  * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
@@ -319,6 +320,10 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 /* UTF-8 scrub with the default replacement (n=0) or a String/nil replacement (n=1); no block/coercion. */
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
+/* scrub! of the receiver in place (the replacement as scrub takes it); gives the receiver */
+void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n);
+/* encode(to, **opts) and encode!(to, **opts) (opts: the keyword hash, or NULL; bang: the in-place form) */
+void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
