@@ -2353,6 +2353,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = splat(R[a]): an array as a copy, nil as [], another value as [value] (vm.c's mrb_ary_splat)
         c.line("(eval (call void &\"mrbbc_splat\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");
         break;
+      case mrb::OP_APOST: {
+        // `a, *b, c = x` after the pre elements: R[a+1+k] = the k-th trailing element, then R[a] = the rest (vm.c's OP_APOST).
+        // The elements are read from R[a] before it is replaced; B is the number of leading elements, C the trailing ones.
+        const long pre = static_cast<long>(x[1]), post = static_cast<long>(x[2]);
+        for (long k = 0; k < post; ++k) {
+          c.line("(eval (call void &\"mrbbc_apost_elt\" " + c.reg(x[0] + 1 + static_cast<unsigned>(k)) + " " + c.reg(x[0]) +
+                 " (const long " + std::to_string(pre) + ") (const long " + std::to_string(post) + ") (const long " +
+                 std::to_string(k) + ")))");
+        }
+        c.line("(eval (call void &\"mrbbc_apost_rest\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " (const long " +
+               std::to_string(pre) + ") (const long " + std::to_string(post) + ")))");
+        break;
+      }
       case mrb::OP_AREF:
         // R[a] = R[b][c] as vm.c gives it (the destructuring `a, b = x`): an array's element c, and for a value that is not
         // an array, the value itself at c = 0 and nil otherwise

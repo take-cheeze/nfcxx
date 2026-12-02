@@ -234,6 +234,8 @@ void mrbbc_hash_cat(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
 /* OP_AREF (`a, b = x`): an array's element i, or for a value that is not an array, the value at 0 and nil otherwise. */
 void mrbbc_aref(MV *dst, const MV *v, long i);
+void mrbbc_apost_elt(MV *dst, const MV *src, long pre, long post, long k);
+void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
 
 /* Blocks. mrbbc_block makes the closure of a BLOCK at dst: it stores the block's number, a copy of self, the frame the
  * block was made in and its home (the frame of the method a return leaves) (the layout of Clo in mrbrt.c). The helpers read a block value: its number, its frame, its home, and argv[0] =

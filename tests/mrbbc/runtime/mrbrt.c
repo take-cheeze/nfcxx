@@ -2108,6 +2108,33 @@ void mrbbc_ary_new(MV *dst, long cap) {
   *dst = v;
 }
 
+/* The post-splat of `a, *b, c = x` (vm.c's OP_APOST): the source is an array, or the one value itself (nil is [nil]). With
+ * len items and pre leading and post trailing ones: when len > pre + post the rest is the middle slice and the trailing
+ * elements are the last post items; otherwise the rest is empty and the trailing ones are the items from pre on, nil past
+ * the end. mrbbc_apost_elt reads the source, and mrbbc_apost_rest replaces it, so the elements are taken first. */
+static long apost_len(const MV *src) { return tag_of(src) == MRBBC_ARY ? (long)ary_of(src)->len : 1; }
+static MV apost_item(const MV *src, long i) { return tag_of(src) == MRBBC_ARY ? ary_of(src)->items[i] : *src; }
+
+void mrbbc_apost_elt(MV *dst, const MV *src, long pre, long post, long k) {
+  long len = apost_len(src);
+  MV v;
+  if (len > pre + post) v = apost_item(src, len - post + k);
+  else v = pre + k < len ? apost_item(src, pre + k) : nil_value();
+  *dst = v;
+}
+
+void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
+  long len = apost_len(src), i;
+  MV out;
+  out = new_ary_value(len > pre + post ? len - pre - post : 0);
+  for (i = pre; len > pre + post && i < len - post; i++) {
+    MAry *a = ary_of(&out);
+    ary_reserve(a, a->len + 1);
+    a->items[a->len++] = apost_item(src, i);
+  }
+  *dst = out;
+}
+
 void mrbbc_ary_push(MV *ary, const MV *v) {
   MAry *a;
   MV item = *v;
