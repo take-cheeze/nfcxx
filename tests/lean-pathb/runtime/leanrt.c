@@ -268,6 +268,9 @@ void leanrt_array_mk_empty(LO *dst, LO *argv) {
   *dst = (LO)(uintptr_t)arr_new(cap);
 }
 
+/* Fin.instOfNat bound value (argv): the Nat value modulo the bound (a Fin is its value). */
+void leanrt_fin_ofnat(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[1], &argv[0]); }
+
 /* Nat.decLt a b, Nat.decLe a b as calls with their two arguments (argv): the Bool results. a <= b is not (b < a). */
 void leanrt_nat_declt(LO *dst, LO *argv) { leanrt_nat_lt(dst, &argv[0], &argv[1]); }
 void leanrt_nat_decle(LO *dst, LO *argv) {

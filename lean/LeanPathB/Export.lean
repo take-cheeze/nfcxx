@@ -74,6 +74,10 @@ structure FunSt where
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
   /-- FVars known to hold the `String.append` instance (for `++` dispatch). -/
   strAppends : Std.HashSet FVarId := {}
+  /-- FVars holding a Nat arithmetic instance (`instAddNat` and friends): only these may feed `instHAdd`-style ops. -/
+  natInsts : Std.HashSet FVarId := {}
+  /-- FVars holding `Fin.instAdd`/`Fin.instMul` (the bound fvar, and the op): `a op b` is `(a op b) % bound`. -/
+  finOps : Std.HashMap FVarId (FVarId × String) := {}
   /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!`), and the FVars of its
   `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
   getElemBang : Std.HashSet FVarId := {}
@@ -178,7 +182,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
-  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
+  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
     n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
@@ -343,9 +347,21 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[s!"(ctor {d} {cidx} {" ".intercalate (slots.toList.map toString)})"]
   | none => pure ()
   let use2 (op : String) : ExportM (Array String) := do
-    -- valueArgs drops the leading `.erased`: [instance, a, b].
+    -- valueArgs drops the leading `.erased`: [instance, a, b]. Only the Nat instance is lowered as the
+    -- primitive: another instance (say Fin's) has its own arithmetic, so it is refused, not computed as Nat.
     match fvarArgs with
-    | #[_, a, b] =>
+    | #[inst, a, b] =>
+      if let some (nb, fop) := (← get).finOps[inst]? then
+        -- Fin arithmetic: the Nat operation, then the bound (the operands are below it).
+        if fop != op then throwError s!"refused: {n} with a Fin instance of another operator not lowered yet"
+        let sn ← useSlot nb "Fin bound"
+        let sa ← useSlot a "Fin operand"
+        let sb ← useSlot b "Fin operand"
+        let t ← freshSlot
+        let d ← slotOf fvar
+        return #[s!"({op} {t} {sa} {sb})", s!"(mod {d} {t} {sn})"]
+      if !(← get).natInsts.contains inst then
+        throwError s!"refused: {n} with a non-Nat instance not lowered yet"
       let sa ← useSlot a "operand"
       let sb ← useSlot b "operand"
       let d ← slotOf fvar
@@ -411,6 +427,23 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
+  -- `Fin.instAdd bound` / `Fin.instMul bound`: the Fin instances; their operator is modular (see use2).
+  else if n == ``Fin.instAdd || n == ``Fin.instMul then
+    match fvarArgs with
+    | #[nb] =>
+      modify fun s => { s with finOps := s.finOps.insert fvar (nb, if n == ``Fin.instAdd then "add" else "mul") }
+      return #[]
+    | _ => throwError s!"refused: malformed {n} not lowered yet"
+  -- `Fin.instOfNat` (the OfNat instance behind a Fin literal): the value modulo the bound (NeZero makes it > 0).
+  else if n == ``Fin.instOfNat then
+    match fvarArgs with
+    | #[nb, i] =>
+      let sn ← useSlot nb "Fin literal bound"
+      let si ← useSlot i "Fin literal value"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_fin_ofnat\" {sn} {si})"]
+    | _ => throwError "refused: malformed Fin.instOfNat application not lowered yet"
   -- Nat decisions on two Nats (the instances behind `decide (a < b)`, `decide (a ≤ b)`, `a = b`): Bool values.
   else if n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq then
     match fvarArgs with
@@ -442,6 +475,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     return #[]
   else if isErasedInstance n then
     if fvarArgs.isEmpty then
+      if n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv || n == ``Nat.instMod then
+        modify fun s => { s with natInsts := s.natInsts.insert fvar }
       if n == ``String.instAppend then
         -- Remember string-append instances for `++` dispatch below.
         modify fun s => { s with strAppends := s.strAppends.insert fvar }
@@ -980,7 +1015,8 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
       if !got.contains n then
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
     for d in decls do
-      if !unit.decls.contains d.name then
+      -- Mapped primitives are emitted at their uses, never compiled (the compiler may still return them).
+      if !unit.decls.contains d.name && !isMappedPrimitive d.name then
         -- Total arity (including erased positions): call args align 1:1.
         unit := { unit with
           order := unit.order.push d.name
@@ -998,7 +1034,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
         | none =>
           if isMappedPrimitive r || isErasedInstance r then
             pure ()
-          else if !natOpNames.contains r && !unit.decls.contains r && !seen.contains r then
+          else if !natOpNames.contains r && !isMappedPrimitive r && !unit.decls.contains r && !seen.contains r then
             todo := r :: todo
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
