@@ -182,7 +182,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
-  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
+  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
     n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
@@ -357,8 +357,13 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         let sn ← useSlot nb "Fin bound"
         let sa ← useSlot a "Fin operand"
         let sb ← useSlot b "Fin operand"
-        let t ← freshSlot
         let d ← slotOf fvar
+        if op == "sub" then
+          -- Fin.sub a b = (bound - b + a) % bound (the operands are below the bound: no Nat saturation).
+          let t1 ← freshSlot
+          let t2 ← freshSlot
+          return #[s!"(sub {t1} {sn} {sb})", s!"(add {t2} {t1} {sa})", s!"(mod {d} {t2} {sn})"]
+        let t ← freshSlot
         return #[s!"({op} {t} {sa} {sb})", s!"(mod {d} {t} {sn})"]
       if !(← get).natInsts.contains inst then
         throwError s!"refused: {n} with a non-Nat instance not lowered yet"
@@ -428,10 +433,11 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[]
     | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
   -- `Fin.instAdd bound` / `Fin.instMul bound`: the Fin instances; their operator is modular (see use2).
-  else if n == ``Fin.instAdd || n == ``Fin.instMul then
+  else if n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub then
     match fvarArgs with
     | #[nb] =>
-      modify fun s => { s with finOps := s.finOps.insert fvar (nb, if n == ``Fin.instAdd then "add" else "mul") }
+      let op := if n == ``Fin.instAdd then "add" else if n == ``Fin.instMul then "mul" else "sub"
+      modify fun s => { s with finOps := s.finOps.insert fvar (nb, op) }
       return #[]
     | _ => throwError s!"refused: malformed {n} not lowered yet"
   -- `Fin.instOfNat` (the OfNat instance behind a Fin literal): the value modulo the bound (NeZero makes it > 0).
@@ -463,11 +469,24 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       return #[s!"(extern {d} \"leanrt_nat_deceq\" {sa} {sb})"]
     | #[] =>
+      -- Tracked as a Nat instance: `decEq` (the DecidableEq method of Fin's instance) on it is a Nat equality.
+      modify fun s => { s with natInsts := s.natInsts.insert fvar }
       let d ← slotOf fvar
       match calls ``instDecidableEqNat with
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
       | none => throwError "refused: internal error (missing DecidableEq Nat wrapper)"
     | _ => throwError "refused: malformed DecidableEq Nat application not lowered yet"
+  -- `decEq inst a b` (the `decEq` of `instDecidableEqFin`'s match): a Nat equality when the instance is the Nat one.
+  else if n == ``decEq then
+    match fvarArgs with
+    | #[inst, a, b] =>
+      if !(← get).natInsts.contains inst then
+        throwError "refused: decEq with a non-Nat instance not lowered yet"
+      let sa ← useSlot a "decEq lhs"
+      let sb ← useSlot b "decEq rhs"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_nat_deceq\" {sa} {sb})"]
+    | _ => throwError "refused: malformed decEq application not lowered yet"
   else if n == ``instGetElem?OfGetElemOfDecidable then
     -- The `a[i]!` instance: only its `getElem!` field is used (see the `proj` and apply cases). Its arguments
     -- (the decidable test is a local lambda) are never lowered.
