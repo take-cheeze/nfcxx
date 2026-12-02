@@ -110,6 +110,8 @@ void leanrt_register_ops(long fn_id, const char *ops);
 
 /* Panic: prints "panic: <msg>" on stderr and exits with 1, like Lean. */
 void leanrt_panic(const char *msg);
+/* Print a value as Lean's toString shows it (numbers, strings, #[...] arrays, (tag fields) constructors). */
+void leanrt_print_value(LO v);
 void leanrt_check_unbound(LO *g, const char *name);
 void leanrt_init_frame(LO *loc, long n);
 

@@ -348,10 +348,64 @@ void leanrt_io_print(LO *dst, LO *argv) {
 
 /* IO.println for String messages: prints + newline, returns `EStateM.Result.ok ((), world)` so `bind` sees
  * success and threads the same world token through. Non-String messages are refused loudly. */
+/* Print a value the way Lean's toString shows it, for the shapes the runtime has: numbers (small and big), strings
+ * (unquoted), arrays as #[a, b, c], constructors as (tag field ...) (no Repr instance is followed), and closures
+ * as <closure>. Scalars are numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. */
+void leanrt_print_value(LO v) {
+  if (LEANRT_IS_SCALAR(v)) {
+    printf("%lld", (long long)LEANRT_UNBOX(v));
+    return;
+  }
+  if (!LEANRT_IS_HEAP(v)) {
+    printf("<unbound>");
+    return;
+  }
+  switch (hdr_of(v)->kind) {
+    case LEANRT_STRING:
+      fwrite(str_chars(v), 1, (size_t)str_len(v), stdout);
+      break;
+    case LEANRT_BIGNUM:
+#ifdef LEANRT_HAVE_GMP
+    {
+      const void *z = leanrt_bignum_mpz(&v);
+      if (z) mpz_out_str(stdout, 10, (const __mpz_struct *)z);
+      else printf("<bad bignum>");
+    }
+#else
+      printf("<bignum>");
+#endif
+      break;
+    case LEANRT_ARRAY: {
+      Arr *a = (Arr *)(uintptr_t)v;
+      printf("#[");
+      for (long i = 0; i < a->size; i++) {
+        if (i) printf(", ");
+        leanrt_print_value(a->data[i]);
+      }
+      printf("]");
+      break;
+    }
+    case LEANRT_CTOR: {
+      Ctor *c = (Ctor *)(uintptr_t)v;
+      printf("(%ld", (long)c->tag);
+      for (long i = 0; i < c->nfields; i++) {
+        printf(" ");
+        leanrt_print_value(c->fields[i]);
+      }
+      printf(")");
+      break;
+    }
+    case LEANRT_CLOSURE:
+      printf("<closure>");
+      break;
+    default:
+      printf("<heap kind=%lld>", (long long)hdr_of(v)->kind);
+  }
+}
+
 void leanrt_io_println(LO *dst, LO *argv) {
   LO msg = argv[0], world = argv[1];
-  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic("println of a non-String value not lowered yet");
-  fwrite(str_chars(msg), 1, (size_t)str_len(msg), stdout);
+  leanrt_print_value(msg);
   fputc('\n', stdout);
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
