@@ -3979,6 +3979,15 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_INFINITE_P:
+      /* Float#infinite?: 1, -1, or nil (an Integer is never infinite) */
+      if (tag_of(recv) == MRBBC_FLT) {
+        double f = flt_of(recv);
+        r = isinf(f) ? int_value(f > 0 ? 1 : -1) : nil_value();
+      } else if (tag_of(recv) == MRBBC_INT) {
+        r = nil_value();
+      } else no_method("infinite?", recv);
+      break;
     case MRBBC_M_TO_F:
       /* Integer#to_f and Float#to_f (the Float itself) */
       if (tag_of(recv) == MRBBC_INT) r = flt_value((double)int_of(recv));
