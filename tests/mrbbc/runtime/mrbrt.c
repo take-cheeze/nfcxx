@@ -1327,6 +1327,8 @@ typedef struct Clo {
   MV self;
   MV *frame;
   MV *home;
+  /* a lambda (strict arity): lam_max is -1 for a rest; a lambda has no frame of its creator (mrbbc_lambda) */
+  long lambda, lam_min, lam_max;
   /* The frames of the enclosing scopes past the creator: disp[L-1] is the frame at upvar level L >= 1 (level 0 is frame, the
    * frame the block was made in). A block made by a method or the main program has none. A block made by a block takes its
    * creator's own creator frame (the creator's %3) first, then the creator's disp (see mrbbc_block_nested). */
@@ -1345,6 +1347,19 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   set_obj(dst, MRBBC_BLK, c);
 }
 
+/* A lambda: a closure that keeps no frame of its creator, so it may outlive the creator's frame, with the arity lambda checks
+ * (the arguments after self: min..max, max -1 for any number from min). Its return is local (the lowering). */
+void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max) {
+  Clo *c;
+  long k;
+  mrbbc_block(dst, clo, id, self, NULL, NULL);
+  c = clo_of(dst);
+  c->lambda = 1;
+  c->lam_min = min;
+  c->lam_max = max;
+  for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp[k] = NULL;
+}
+
 /* A block made by a block: outer is the creator's %3 (the frame the creator was made in, the level 1 frame of the new block)
  * and pdisp is the creator's disp, of nd entries (its depth minus one): the new block's disp is outer, then pdisp. */
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
@@ -1356,6 +1371,12 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
   c = clo_of(dst);
   c->disp[0] = outer;
   for (k = 0; k < nd; k++) c->disp[k + 1] = ((MV *const *)pdisp)[k];
+}
+
+/* recv.call(args) for a name the program does not define: a lambda or block value is yielded; any other receiver has no call. */
+void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc) {
+  if (tag_of(recv) != MRBBC_BLK) mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  mrbbc_yield(ret, recv, argv, argc);
 }
 
 /* The disp array of a block value (its frames past the creator), for the block's function. */
@@ -5415,6 +5436,14 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       if (tag_of(&roots[0]) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "unexpected yield");
       snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
       mrbbc_raise("TypeError", message);
+    }
+    if (clo_of(&roots[0])->lambda &&
+        (argc < clo_of(&roots[0])->lam_min || (clo_of(&roots[0])->lam_max >= 0 && argc > clo_of(&roots[0])->lam_max))) {
+      char msg[96];
+      if (clo_of(&roots[0])->lam_max == clo_of(&roots[0])->lam_min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, clo_of(&roots[0])->lam_min);
+      else if (clo_of(&roots[0])->lam_max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", argc, clo_of(&roots[0])->lam_min);
+      else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, clo_of(&roots[0])->lam_min, clo_of(&roots[0])->lam_max);
+      mrbbc_raise("ArgumentError", msg);
     }
     mrbbc_blk_args(argv, &roots[0]);
     mrbbc_user_yield(ret, &roots[0], argv, argc);
