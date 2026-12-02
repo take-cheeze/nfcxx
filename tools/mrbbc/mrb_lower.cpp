@@ -53,7 +53,7 @@ namespace {
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
 constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe = 5, kOpGt = 6, kOpGe = 7, kOpEq = 8,
-              kOpNeq = 9, kOpPow = 10;
+              kOpNeq = 9, kOpPow = 10, kOpMod = 11, kOpAnd = 12, kOpOr = 13, kOpXor = 14, kOpCmp = 15;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
@@ -61,7 +61,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39;
+    kMToA = 39, kMInvert = 40;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -577,7 +577,8 @@ bool plain_global(const std::string &s) {
 
 // The name of an operator method that a def may give (`def +(o)`): it prints as :+ with no quotes, as mruby's inspect does.
 bool operator_symbol(const std::string &s) {
-  static const char *const names[] = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "!", "<<"};
+  static const char *const names[] = {"+",  "-",  "*",  "/",  "%",  "**", "==", "!=", "<",  "<=", ">", ">=", "<=>", "===",
+                                      "!",  "~",  "&",  "|",  "^",  ">>", "<<", "[]", "[]=", "+@", "-@"};
   for (const char *n : names) {
     if (s == n) return true;
   }
@@ -625,6 +626,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "negative?") code = kMNegativeP;
   else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "to_a") code = kMToA;
+  else if (name == "~") code = kMInvert;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -768,6 +770,11 @@ bool binary_method(const std::string &name, int &op) {
   else if (name == ">") op = kOpGt;
   else if (name == ">=") op = kOpGe;
   else if (name == "**") op = kOpPow;
+  else if (name == "%") op = kOpMod;
+  else if (name == "&") op = kOpAnd;
+  else if (name == "|") op = kOpOr;
+  else if (name == "^") op = kOpXor;
+  else if (name == "<=>") op = kOpCmp;
   else return false;
   return true;
 }
