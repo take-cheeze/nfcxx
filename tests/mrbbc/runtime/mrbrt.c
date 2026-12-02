@@ -112,6 +112,7 @@ static void buf_release(Buf *b) {
 }
 
 static void inspect_value(Buf *b, const MV *v);
+static int is_encoding_object(const MV *v);
 static MV to_s_string(const MV *v);
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
@@ -1934,6 +1935,15 @@ static void inspect_value(Buf *b, const MV *v) {
       MV r;
       if (is_main_object(v)) {
         buf_str(b, "main");
+        break;
+      }
+      if (is_encoding_object(v)) {
+        /* #<Encoding:NAME>, NAME being the encoding's name (BINARY is ASCII-8BIT, as its name is) */
+        MV n;
+        mrbbc_getiv(&n, v, "@name");
+        buf_str(b, "#<Encoding:");
+        buf_str(b, str_of(&n)->p);
+        buf_str(b, ">");
         break;
       }
       MV s;
@@ -3954,8 +3964,9 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     case MRBBC_M_BINARY:
       if (tag_of(recv) != MRBBC_STR) no_method("b", recv);
-      /* Strings carry bytes, not encoding tags; b makes a fresh, unfrozen byte copy for the driver tokenizers. */
+      /* a fresh, unfrozen copy of the bytes, tagged BINARY (ASCII-8BIT), as String#b makes it */
       r = new_str_value(str_of(recv)->p, str_of(recv)->len);
+      str_of(&r)->enc = MRBBC_ENC_BINARY;
       break;
     case MRBBC_M_BYTESIZE:
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
@@ -4359,32 +4370,74 @@ static long str_search(const char *haystack, long hlen, const char *needle, long
 /* The one-argument String (and Array) builtins (lower_send's str1): include?, delete_prefix, delete_suffix, partition,
  * rpartition, casecmp, casecmp?, equal? and getbyte. No program code runs in these (Array#include? uses ==, which calls
  * a program == only for an instance, as the operator does). */
+/* The encoding named by an argument: a String (one of the three encodings, in any letter case, with the aliases BINARY and
+ * ASCII) or an Encoding object. Any other name raises ArgumentError. */
+static unsigned char encoding_arg(const MV *arg) {
+  char name[32];
+  long k, len;
+  const char *text;
+  if (is_encoding_object(arg)) {
+    MV n;
+    mrbbc_getiv(&n, arg, "@name");
+    arg = &n;
+  }
+  if (tag_of(arg) != MRBBC_STR) mrbbc_raise("TypeError", "no implicit conversion into String");
+  len = str_of(arg)->len;
+  text = str_of(arg)->p;
+  if (len >= (long)sizeof name) mrbbc_raise("ArgumentError", "unknown encoding name");
+  for (k = 0; k < len; k++) {
+    unsigned char c = (unsigned char)text[k];
+    name[k] = (char)(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+  }
+  name[len] = '\0';
+  if (strcmp(name, "UTF-8") == 0) return MRBBC_ENC_UTF8;
+  if (strcmp(name, "ASCII-8BIT") == 0 || strcmp(name, "BINARY") == 0) return MRBBC_ENC_BINARY;
+  if (strcmp(name, "US-ASCII") == 0 || strcmp(name, "ASCII") == 0) return MRBBC_ENC_USASCII;
+  {
+    char msg[80];
+    snprintf(msg, sizeof msg, "unknown encoding name - %s", text);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  return MRBBC_ENC_UTF8;
+}
+
+/* encode(to) of a String: the bytes are not transcoded, only the tag changes, so the result is byte-identical. Only the
+ * conversions that keep the bytes are lowered: to the same encoding, and to a target whose range holds every byte (ASCII
+ * bytes into US-ASCII, BINARY or UTF-8). A byte outside the target's range raises (no transcoding table exists). */
+static void str_encode_retag(MV *dst, const MV *recv, const MV *arg, int bang) {
+  unsigned char to, from;
+  long k, n;
+  int ascii = 1;
+  if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
+  to = encoding_arg(arg);
+  from = str_of(recv)->enc;
+  n = str_of(recv)->len;
+  for (k = 0; k < n && ascii; k++) ascii = (unsigned char)str_of(recv)->p[k] < 0x80;
+  if (from != to && !ascii) {
+    if (from == MRBBC_ENC_USASCII) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in US-ASCII");
+    mrbbc_raise("Encoding::UndefinedConversionError", "conversion from a non-ASCII byte is not lowered yet");
+  }
+  if (bang) {
+    check_mutable(recv);
+    str_of(recv)->enc = to;
+    *dst = *recv;
+    return;
+  }
+  *dst = new_str_value(str_of(recv)->p, n);
+  str_of(dst)->enc = to;
+}
+
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_S_FORCE_ENCODING) {
-    /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). The name is one of the three
-     * encodings, in any letter case, with the aliases BINARY and ASCII. */
-    char name[32];
-    long k;
-    unsigned char enc;
+    /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). */
     if (tag_of(recv) != MRBBC_STR) no_method("force_encoding", recv);
-    if (tag_of(arg) != MRBBC_STR) mrbbc_raise("TypeError", "no implicit conversion into String");
-    if (str_of(arg)->len >= (long)sizeof name) mrbbc_raise("ArgumentError", "unknown encoding name");
-    for (k = 0; k < str_of(arg)->len; k++) {
-      unsigned char c = (unsigned char)str_of(arg)->p[k];
-      name[k] = (char)(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
-    }
-    name[str_of(arg)->len] = '\0';
-    if (strcmp(name, "UTF-8") == 0) enc = MRBBC_ENC_UTF8;
-    else if (strcmp(name, "ASCII-8BIT") == 0 || strcmp(name, "BINARY") == 0) enc = MRBBC_ENC_BINARY;
-    else if (strcmp(name, "US-ASCII") == 0 || strcmp(name, "ASCII") == 0) enc = MRBBC_ENC_USASCII;
-    else {
-      char msg[80];
-      snprintf(msg, sizeof msg, "unknown encoding name - %s", str_of(arg)->p);
-      mrbbc_raise("ArgumentError", msg);
-    }
     check_mutable(recv);
-    str_of(recv)->enc = enc;
+    str_of(recv)->enc = encoding_arg(arg);
     *dst = *recv;
+    return;
+  }
+  if (which == MRBBC_S_ENCODE || which == MRBBC_S_ENCODE_BANG) {
+    str_encode_retag(dst, recv, arg, which == MRBBC_S_ENCODE_BANG);
     return;
   }
   if (which == MRBBC_S_EQUAL) {

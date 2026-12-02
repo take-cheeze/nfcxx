@@ -217,11 +217,17 @@ patched file, guard included, and its `build_cache_key` matches CRuby's (48 comp
 US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
 (BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks
 the bytes under the tag. Limitation: a derived String (a slice, a concatenation, a copy) takes UTF-8 rather than its
-receiver's tag; the test only checks receivers tagged directly. `encode` is not implemented.
+receiver's tag; the test only checks receivers tagged directly.
 
 `tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
 constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name` and `to_s` of an Encoding object give its name (`tests/bc2cpp/mrbbc_encoding_names.rb`, 6 probes, 6 comparisons).
-`inspect` is not implemented yet, and neither is `encode`.
+`inspect` of an Encoding object is `#<Encoding:NAME>` (BINARY prints as `ASCII-8BIT`, its name). `String#encode` and `encode!`
+(one encoding argument, a name or an Encoding object) retag without transcoding, which is exact only when the bytes are valid in
+the target: any bytes to the same encoding, ASCII bytes to any of the three. A non-ASCII byte into US-ASCII or BINARY, or a
+high byte into UTF-8, raises `Encoding::UndefinedConversionError` (the message is not CRuby's), and a non-ASCII byte tagged
+US-ASCII raises `Encoding::InvalidByteSequenceError`; both are uncaught-only, since the `rescue` class match does not know
+them. `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
+(one program, 6 comparisons). Still missing: the `invalid:`/`undef:` options and `scrub!`, which `HttpUserAgentEncoder.ensure_utf8` needs.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
@@ -295,7 +301,7 @@ normal/stress GC. The native world is mandatory in `worlds-mrbbc.list`; failures
 This adds `String#b` as a fresh unfrozen byte copy and block-form `String#each_byte`, including live receiver
 mutation, symbol blocks, original-receiver return, break and nonlocal return. The byte primitive suite also checks
 copy identity/freeze state, invalid blocks/receivers, and refused arities/blockless enumeration. Native strings
-still have no encoding tags: `b` supplies byte-copy semantics for these tokenizers, not general encoding support.
+have encoding tags (see the limited encodings above); `b` supplies byte-copy semantics for these tokenizers, not general encoding support.
 This is method-level migration; recursive response-file expansion, file I/O/rescue behavior, Struct-based option
 state and the complete driver CLIs remain outside this world. The existing C++ response/option worlds remain.
 

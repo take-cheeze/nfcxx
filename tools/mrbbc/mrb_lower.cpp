@@ -67,7 +67,8 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
                 kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
-                kStrDelSuffixBang = 10, kStrAnybits = 11, kStrAllbits = 12, kStrNobits = 13, kStrForceEncoding = 14;
+                kStrDelSuffixBang = 10, kStrAnybits = 11, kStrAllbits = 12, kStrNobits = 13, kStrForceEncoding = 14,
+                kStrEncode = 15, kStrEncodeBang = 16;
 // The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
 constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
 // The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
@@ -655,6 +656,8 @@ bool str1_method(const std::string &name, int &which) {
   else if (name == "allbits?") which = kStrAllbits;
   else if (name == "nobits?") which = kStrNobits;
   else if (name == "force_encoding") which = kStrForceEncoding;
+  else if (name == "encode") which = kStrEncode;
+  else if (name == "encode!") which = kStrEncodeBang;
   else return false;
   return true;
 }
