@@ -6412,6 +6412,10 @@ void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
   if (mrbbc_truthy_ptr(pending)) mrbbc_reraise(error);
 }
 
+/* A rescue inside an ensure (mrb_lower.cpp): the rescue clause's region clears rerr when it starts, so the body's error is
+ * copied aside first (EXCEPT) and copied back when no clause matched (RAISEIF). */
+void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src) { *dst = *src; }
+
 #if MRBBC_GC_CONSERVATIVE
 /* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
  * are not NULL, removed ones included, and a rehash to a size for the live objects clears the removed ones. */

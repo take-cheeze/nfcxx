@@ -103,6 +103,7 @@ void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
 void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
+void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
 void mrbbc_getcv(MV *dst, const MV *self, const char *name);
 void mrbbc_setcv(const MV *self, const char *name, const MV *val);
