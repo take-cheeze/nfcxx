@@ -24,6 +24,7 @@ Lowering map (verified against `ppDecl'` on 4.14.0):
   `Int.decEq`/`Int.instDecidableEq` become runtime helpers (`leanrt_int_*`); `Int.ofNat n` and
   `instOfNat n` (literals) are the Nat word; `Int.negSucc` and `cases` on Int refuse; `Int` div/mod refuse.
 - `Decidable.decide p inst` is an alias of the instance (a Decidable is its Bool word).
+- `String.decEq`/`String.decLt` are the runtime's byte compares; Char `=`/`<` are `eq`/`lt`.
 - `Nat.succ [x]` is `x + 1`, `Nat.pred [x]` is `x - 1` (saturating, like Nat),
   `Nat.ble [a, b]` is `a - b == 0`; each synthesizes fresh slots.
 - `Bool.true`/`Bool.false` (no args) are `(const SLOT 1/0)`;
@@ -83,6 +84,9 @@ structure FunSt where
   natInsts : Std.HashSet FVarId := {}
   /-- FVars holding `Fin.instAdd`/`Fin.instMul` (the bound fvar, and the op): `a op b` is `(a op b) % bound`. -/
   finOps : Std.HashMap FVarId (FVarId × String) := {}
+  /-- FVars bound to a constant with no value args, mapped to its name: how `instBEqOfDecidableEq` learns
+  which `DecidableEq` instance it wraps (String needs a byte compare; the others compare small scalars). -/
+  constNames : Std.HashMap FVarId Name := {}
   /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!`), and the FVars of its
   `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
   getElemBang : Std.HashSet FVarId := {}
@@ -220,6 +224,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
   n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
+  n == ``Decidable.decide || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
@@ -245,7 +250,7 @@ never used as values (Nat arithmetic, String append) qualify; monad instances
 flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend ||
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
   n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
@@ -262,16 +267,17 @@ private def numCtorsOf (n : Name) : CoreM (Option Nat) := do
   | some (.inductInfo v) => return some v.numCtors
   | _ => return none
 
-/-- Escape a string for the `(str ...)` dump form: printable ASCII passes
-through; `"` and `\` get C escapes; everything else becomes 3-digit octal
-(`\OOO`), which the C++ lowering decodes. -/
+/-- Escape a string for the `(str ...)` dump form, byte by byte over its UTF-8 encoding (the runtime's string is
+its bytes): printable ASCII passes through; `"` and `\` get C escapes; every other byte becomes 3-digit octal
+(`\OOO`), which the C++ lowering decodes. (Escaping the codepoints instead wrote non-ASCII characters as one byte each.) -/
 private def escapeStr (s : String) : String :=
-  "".intercalate (s.toList.map fun c =>
-    if c == '"' then "\\\""
-    else if c == '\\' then "\\\\"
-    else if 0x20 <= c.val && c.val < 0x7f then c.toString
+  "".intercalate (s.toUTF8.toList.map fun b =>
+    let c := b.toNat
+    if c == '"'.toNat then "\\\""
+    else if c == '\\'.toNat then "\\\\"
+    else if 0x20 <= c && c < 0x7f then (Char.ofNat c).toString
     else
-      let d := Nat.toDigits 8 c.toNat
+      let d := Nat.toDigits 8 c
       let pad := List.replicate (3 - d.length) '0'
       s!"\\{(pad ++ d).asString}")
 
@@ -339,6 +345,8 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
 private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVarId)
     (n : Name) (args : Array Arg) : ExportM (Array String) := do
   let fvarArgs := valueArgs args
+  if fvarArgs.isEmpty then
+    modify fun s => { s with constNames := s.constNames.insert fvar n }
   -- Nat primitives first: Nat.succ/pred/ble stay small-Nat arithmetic even though
   -- `Nat.succ` is technically a constructor (the generic path below would heap it).
   if n == ``Nat.succ then
@@ -455,13 +463,21 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[s!"(lt {d} {sa} {sb})"]
     | _ => throwError "refused: malformed Nat.decLt application not lowered yet"
   else if n == ``instBEqOfDecidableEq then
-    -- valueArgs drops the leading `.erased`: [instance, a, b].
+    -- valueArgs drops the leading `.erased`: [instance, a, b]. The instance decides which compare to emit:
+    -- String is a byte compare; Nat, Bool and Char are small scalars (`eq`). Any other instance is refused.
     match fvarArgs with
-    | #[_, a, b] =>
+    | #[inst, a, b] =>
+      let kind := (← get).constNames[inst]?
       let sa ← useSlot a "operand"
       let sb ← useSlot b "operand"
       let d ← slotOf fvar
-      return #[s!"(eq {d} {sa} {sb})"]
+      if kind == some ``instDecidableEqString then
+        notNat
+        return #[s!"(extern {d} \"leanrt_string_eq\" {sa} {sb})"]
+      else if kind == some ``instDecidableEqNat || kind == some ``instDecidableEqBool || kind == some ``instDecidableEqChar then
+        return #[s!"(eq {d} {sa} {sb})"]
+      else
+        throwError s!"refused: BEq from a DecidableEq instance ({kind.getD `unknown}; only String, Nat, Bool, Char) not lowered yet"
     | _ => throwError "refused: malformed instBEqOfDecidableEq application not lowered yet"
   else if n == ``instDecidableEqBool then
     match fvarArgs with
@@ -556,6 +572,24 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       return #[s!"(extern {d} \"leanrt_nat_deceq\" {sa} {sb})"]
     | _ => throwError "refused: malformed decEq application not lowered yet"
+  -- Char (a UInt32 codepoint, a small Nat): `c = d` (`instDecidableEqChar`) and `c < d` (`Char.instDecidableLt`)
+  -- are the Nat compares. The 0-arg instance value is erased (see `isErasedInstance`), so a real value use refuses.
+  else if n == ``instDecidableEqChar && fvarArgs.size == 2 then
+    match fvarArgs with
+    | #[a, b] => do
+      let sa ← useSlot a "Char operand"
+      let sb ← useSlot b "Char operand"
+      let d ← slotOf fvar
+      return #[s!"(eq {d} {sa} {sb})"]
+    | _ => throwError "refused: malformed instDecidableEqChar application not lowered yet"
+  else if n == ``Char.instDecidableLt then
+    match fvarArgs with
+    | #[a, b] => do
+      let sa ← useSlot a "Char operand"
+      let sb ← useSlot b "Char operand"
+      let d ← slotOf fvar
+      return #[s!"(lt {d} {sa} {sb})"]
+    | _ => throwError "refused: partial or malformed Char.instDecidableLt application not lowered yet"
   else if n == ``instGetElem?OfGetElemOfDecidable then
     -- The `a[i]!` instance: only its `getElem!` field is used (see the `proj` and apply cases). Its arguments
     -- (the decidable test is a local lambda) are never lowered.
@@ -602,6 +636,26 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
   -- `inferInstanceAs x` is the identity (used to shuffle instances): alias it.
   -- `liftM` aliasing was removed (see above), so this only fires for direct
   -- shuffles, which are sound.
+  -- `String.decEq a b` / `String.decLt a b` (the `DecidableEq String` and `<` instances, extern in Lean): a
+  -- Decidable result is its Bool. Borrowed args; the runtime compares the bytes.
+  else if n == ``String.decEq || n == ``String.decLt then
+    match fvarArgs with
+    | #[a, b] => do
+      let sa ← useSlot a "string comparison lhs"
+      let sb ← useSlot b "string comparison rhs"
+      let d ← slotOf fvar
+      notNat
+      let helper := if n == ``String.decEq then "leanrt_string_eq" else "leanrt_string_lt"
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+    | _ => throwError s!"refused: partial or malformed {n} application not lowered yet"
+  -- `Decidable.decide p h`: a Decidable value is its Bool (isTrue/isFalse are 1/0), so this is the identity on `h`.
+  else if n == ``Decidable.decide then
+    match args.toList with
+    | [.erased, .fvar h] => do
+      let s ← useSlot h "Decidable.decide argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
   -- `Char.ofNatAux n h` (char literals): a Char is its UInt32 codepoint, so this is the
   -- identity on the small Nat `n`; the validity proof is erased. Aliased, like inferInstanceAs.
   else if n == ``Char.ofNatAux then

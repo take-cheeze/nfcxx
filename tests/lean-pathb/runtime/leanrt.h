@@ -94,6 +94,8 @@ void leanrt_int_eq(LO *dst, LO *argv);
 void leanrt_string_lit(LO *dst, const char *bytes, long len);
 void leanrt_string_append(LO *dst, LO *argv);
 void leanrt_string_push(LO *dst, LO *argv);
+void leanrt_string_eq(LO *dst, LO *argv);
+void leanrt_string_lt(LO *dst, LO *argv);
 
 /* Bignum payload access for the driver: the mpz behind a BIGNUM value. NULL when GMP is off or the value
  * is not a bignum. */

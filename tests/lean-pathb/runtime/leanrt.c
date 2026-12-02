@@ -213,6 +213,24 @@ void leanrt_string_append(LO *dst, LO *argv) {
   *dst = new_str(str_chars(a), str_len(a), str_chars(b), str_len(b));
 }
 
+/* String.decEq / String.decLt (borrowed args, a Decidable result: 0/1 scalar). Equality is bytewise. The order is
+ * Lean's lexicographic order on the characters, which is bytewise order on valid UTF-8 (a prefix is smaller). */
+void leanrt_string_eq(LO *dst, LO *argv) {
+  LO a = argv[0], b = argv[1];
+  if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("String equality on a non-String value");
+  int eq = str_len(a) == str_len(b) && memcmp(str_chars(a), str_chars(b), (size_t)str_len(a)) == 0;
+  *dst = LEANRT_BOX(eq ? 1 : 0);
+}
+
+void leanrt_string_lt(LO *dst, LO *argv) {
+  LO a = argv[0], b = argv[1];
+  if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("String order on a non-String value");
+  int64_t la = str_len(a), lb = str_len(b);
+  int c = memcmp(str_chars(a), str_chars(b), (size_t)(la < lb ? la : lb));
+  int lt = c < 0 || (c == 0 && la < lb);
+  *dst = LEANRT_BOX(lt ? 1 : 0);
+}
+
 /* Arrays. An Array is one block: header, size, capacity, then the elements (each owned by the array). Every
  * helper below owns its arguments (argv): the lowering moves an argument that dies at the call and incs the
  * others. So an exclusive array (count 1) is updated in place; a shared one is copied, and the copy incs the

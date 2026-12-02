@@ -1,0 +1,12 @@
+lt differ yes
+not lt differ no
+lt prefix yes
+not lt prefix no
+lt equal no
+lt empty yes
+not lt empty no
+lt built yes
+lt unicode yes
+not lt unicode no
+lt astral yes
+(0 0 1)
