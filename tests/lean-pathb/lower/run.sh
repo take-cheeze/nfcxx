@@ -96,7 +96,8 @@ if [ -n "$(ls tier/*.lcnf 2>/dev/null)" ]; then
   for lcnf in tier/*.lcnf; do
     base=$(basename "$lcnf" .lcnf)
     if skip_wrap "tier/$base.needs_gmp"; then echo "skip tier/$base (needs GMP)"; continue; fi
-    if ! msg=$(build "$lcnf" "tier_$base"); then echo "FAIL tier/$base: $msg"; fail=1; continue; fi
+    # The tier section tests tier takeover of a called function: the small-function inliner would remove that call.
+    if ! msg=$(LEAN_PATHB_NOINLINE_SMALL=1 build "$lcnf" "tier_$base"); then echo "FAIL tier/$base: $msg"; fail=1; continue; fi
     want=$(cat "tier/$base.want" 2>/dev/null || echo "")
     rm -rf "${TMPDIR:-/tmp}/lean-tier-$(id -u)"
     got=$(LEANTIER_THRESHOLD=1 LEANTIER_STATS=1 "$work/tier_$base.bin" 2> "$work/tier_$base.stats"); gs=$?
