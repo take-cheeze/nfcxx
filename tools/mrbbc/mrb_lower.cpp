@@ -1193,7 +1193,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       add_def(in.args[2], in.args[1], in.pc, true);
     } else if (const mrb::Insn *def = wide_def(insns, i)) {
       add_def(in.args[1], def->args[1], in.pc, false);
-    } else if (in.op == mrb::OP_BLOCK) {
+    } else if (in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (sh.block_ids.count(body) == 0) {
         sh.block_ids[body] = static_cast<int>(sh.blocks.size());
@@ -1619,6 +1619,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool enum_pairs = !has_blk && n == 0 && k == 0 && name == "each_with_index";
   // any? without a block: a truthy element of an Array, or a non-empty Hash (mrbbc_any)
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
+  // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
+  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14 && !dispatch;
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1633,7 +1635,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1795,6 +1797,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (blk_call) {
+    const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
   } else if (any_plain) {
     c.line("(eval (call void &\"mrbbc_any\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (enum_pairs) {
@@ -2551,10 +2556,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
+      case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
-        // R[a] = a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
+        // R[a] = a lambda (OP_LAMBDA) or a block (OP_BLOCK) made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
+        // a lambda's return and break leave the lambda, not its home (the block semantics here); refused, not guessed
+        if (in.op == mrb::OP_LAMBDA) {
+          for (const mrb::Insn &b : mrb::decode_iseq(body)) {
+            // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
+            const bool explicit_return = b.op == mrb::OP_RETURN && b.args.size() > 1 && b.args[1] != 0;
+            if (explicit_return || b.op == mrb::OP_RETURN_BLK || b.op == mrb::OP_BREAK)
+              throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          }
+        }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
         if (sh.depth.at(&body) > kMaxDepth) {
@@ -2961,6 +2976,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
+        // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
+        if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(block_reg(x[0], n, k)) + ")");
+          break;
+        }
         // Kernel#Integer of one or two arguments (a String with an optional base, or a number): mrbbc_kernel_integer
         if (name == "Integer" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);

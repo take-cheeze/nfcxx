@@ -517,6 +517,8 @@ void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk)
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);
 void mrbbc_ary_to_h(MV *dst, const MV *recv);
 void mrbbc_any(MV *dst, const MV *recv);
+/* recv.call(args) on a block or lambda: argv[0] is the receiver, argv[1..argc] the arguments */
+void mrbbc_blk_call(MV *dst, MV *argv, long argc);
 void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
 void mrbbc_struct_new(MV *dst);

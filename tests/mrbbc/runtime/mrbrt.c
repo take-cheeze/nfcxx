@@ -5776,6 +5776,11 @@ void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
   else mrbbc_raise("NotImplementedError", "Integer() of this value is not lowered yet");
 }
 
+void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
+  if (tag_of(&argv[0]) != MRBBC_BLK) mrbbc_no_method(&argv[0], "call");
+  mrbbc_yield(dst, &argv[0], argv, argc);
+}
+
 /* any? without a block: a truthy element of an Array, or a non-empty Hash (its pairs are truthy). */
 void mrbbc_any(MV *dst, const MV *recv) {
   long i;
