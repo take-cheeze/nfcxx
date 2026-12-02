@@ -123,6 +123,7 @@ struct Shared {
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
+  std::set<const mrb::Irep *> lambda_bodies;     // the bodies of LAMBDA: their RETURN_BLK is a return from the lambda (strict procs)
   std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
   std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
@@ -995,6 +996,17 @@ const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc
 }
 
 // The child irep an operand names (a TDEF's body or a BLOCK's), checked against the irep.
+// Whether an instruction of body, or of any block nested in it, satisfies pred (the children of a body are its reps).
+bool subtree_has(const mrb::Irep &body, bool (*pred)(const mrb::Insn &)) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    if (pred(in)) return true;
+  }
+  for (const mrb::Irep &child : body.reps) {
+    if (subtree_has(child, pred)) return true;
+  }
+  return false;
+}
+
 const mrb::Irep &child_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc) {
   if (i >= irep.reps.size()) {
     throw std::runtime_error("malformed: child " + std::to_string(i) + " at pc " + std::to_string(pc) + " of " +
@@ -1259,6 +1271,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       add_def(in.args[1], def->args[1], in.pc, false);
     } else if (in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
+      if (in.op == mrb::OP_LAMBDA) sh.lambda_bodies.insert(body);
       if (sh.block_ids.count(body) == 0) {
         sh.block_ids[body] = static_cast<int>(sh.blocks.size());
         sh.blocks.push_back(body);
@@ -2249,6 +2262,22 @@ struct Region {
   std::unique_ptr<Ctx> ctx;
 };
 
+// Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
+// has no catch table, and takes only required and optional parameters.
+bool lambda_is_strict(const mrb::Irep &body) {
+  if (subtree_has(body, [](const mrb::Insn &i) { return i.op == mrb::OP_GETUPVAR || i.op == mrb::OP_SETUPVAR ||
+                                                     i.op == mrb::OP_BLKPUSH; })) {
+    return false;
+  }
+  if (!body.catches.empty()) return false;
+  Params lp;
+  if (!body_params(body, lp) || lp.kd != 0 || lp.kdict || lp.noblock || lp.blk) return false;
+  for (const mrb::Irep &child : body.reps) {
+    if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; })) return false;
+  }
+  return true;
+}
+
 // Lowers one irep to the function `fname` and appends it to sh.functions.
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
@@ -2844,10 +2873,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
-        // R[a] = a lambda (OP_LAMBDA) or a block (OP_BLOCK) made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
+        // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
-        // a lambda's return and break leave the lambda, not its home (the block semantics here); refused, not guessed
+        // a lambda with no read of its creator's locals, block or RETURN_BLK, and no catch table or keyword/block parameters is a
+        // strict closure with no frame of its creator (mrbbc_lambda: arity checked, its return leaves the lambda)
+        if (in.op == mrb::OP_LAMBDA && lambda_is_strict(body)) {
+          const std::string clo = "clo" + std::to_string(in.pc);
+          c.add_slot(clo, kV());
+          Params lp;
+          body_params(body, lp);
+          const long min = lp.req + lp.post, max = lp.rest != 0 ? -1 : lp.len();
+          c.line("(eval (call void &\"mrbbc_lambda\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
+                 num(number_of(sh.block_ids, body, "block")) + ") " + c.reg(0) + " (const long " + num(min) + ") (const long " +
+                 num(max) + ")))");
+          break;
+        }
+        // any other lambda is a block made here (the block semantics: its arity is not checked, its return is refused)
         if (in.op == mrb::OP_LAMBDA) {
           for (const mrb::Insn &b : mrb::decode_iseq(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
@@ -3319,8 +3361,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
-        // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block
-        if (in.op == mrb::OP_SEND && k == 0 && name == "call" && blk_holds.count(x[0]) != 0) {
+        // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block;
+        // recv.call(args) for a name the program does not define: a lambda or block value is called (mrbbc_call_any), and any
+        // other receiver is NoMethodError (no value of the subset has a call of its own)
+        const bool blk_call = in.op == mrb::OP_SEND && k == 0 && name == "call" && blk_holds.count(x[0]) != 0;
+        const bool any_call = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && k == 0 && name == "call" && sh.defined.count(name) == 0;
+        if (blk_call || any_call) {
           const std::string argv = "argv" + std::to_string(in.pc);
           c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
           for (unsigned i = 1; i <= n; ++i) {
@@ -3328,7 +3374,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * i) + "))");
             c.line("(copy " + vsize() + " " + p + " " + c.reg(x[0] + i) + ")");
           }
-          c.line("(eval (call void &\"mrbbc_call_block\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " $\"" + argv +
+          c.line("(eval (call void &\"" + std::string(blk_call ? "mrbbc_call_block" : "mrbbc_call_any") + "\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " $\"" + argv +
                  "\" (const long " + num(n) + ")))");
           emit_unwind_check(c);
           break;
@@ -3526,6 +3572,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // vm.c's OP_RETURN_BLK takes NORMAL_RETURN for strict method procs. mrbc emits it for returns inside loops too.
         if (kind == Kind::Method) {
           emit_return(c, in.pc, c.reg(x[0]));
+          break;
+        }
+        // a lambda's return leaves the lambda (a strict proc: vm.c's RETURN_BLK is a normal return there)
+        if (kind == Kind::Block && sh.lambda_bodies.count(&irep) != 0) {
+          c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
+          c.line("(return)");
           break;
         }
         // return from a block: the value becomes the pending return of the block's home (the method it was made in), and

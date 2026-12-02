@@ -1016,6 +1016,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_sclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sclass_calls.rb
           bundle exec ruby tests/bc2cpp/mrbbc_visibility.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_lambda.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
