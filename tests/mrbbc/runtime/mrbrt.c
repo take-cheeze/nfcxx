@@ -1423,6 +1423,27 @@ int mrbbc_break_take(MV *dst, MV *frame) {
   return 0;
 }
 
+/* A block's protected region ends with a pending return or break (mrb_lower.cpp, the region's epilogue): it leaves the global
+ * state for the block's frame before mrbbc_protect restores the state from before the region (which would drop it). status
+ * gets 2 for a return and 3 for a break; value and home are the frame's slots. Nothing pending: no change. */
+void mrbbc_unwind_hold(long *status, MV *value, MV **home) {
+  if (!unwind_pending) return;
+  *status = unwind_break ? 3 : 2;
+  *value = unwind_value;
+  *home = unwind_home;
+  unwind_pending = 0;
+  unwind_break = 0;
+  unwind_home = NULL;
+}
+
+/* Puts back the exit that mrbbc_unwind_hold took (kind 2 for a return, 3 for a break): the ensure clause has run. */
+void mrbbc_unwind_release(long kind, const MV *value, MV **home) {
+  unwind_pending = 1;
+  unwind_break = kind == 3;
+  unwind_home = *home;
+  unwind_value = *value;
+}
+
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i) {
   const MAry *a = ary_of(ary);
   MV out;
