@@ -759,6 +759,16 @@ static MDef *find_obj_sdef(const MV *recv, const char *name) {
   return find_def(obj_of(recv)->sdefs, name);
 }
 
+/* A def or attr_* in a `class << obj` body (self is recv): a singleton method of recv whose visibility is the body's mode, as
+ * set_def_mode gives an instance method of a class body. mrbbc_def_in_mode is not used for it: that adds to the instance
+ * methods of the class. */
+void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode) {
+  MDef *d;
+  mrbbc_def_singleton(recv, name, id, min, max, flags);
+  d = tag_of(recv) == MRBBC_CLS ? find_def(cls_of(recv)->sdefs, name) : find_obj_sdef(recv, name);
+  set_def_mode(d, mode);
+}
+
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
 static MDef *find_sdef_chain(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {
@@ -1422,6 +1432,27 @@ int mrbbc_break_take(MV *dst, MV *frame) {
     return 1;
   }
   return 0;
+}
+
+/* A block's protected region ends with a pending return or break (mrb_lower.cpp, the region's epilogue): it leaves the global
+ * state for the block's frame before mrbbc_protect restores the state from before the region (which would drop it). status
+ * gets 2 for a return and 3 for a break; value and home are the frame's slots. Nothing pending: no change. */
+void mrbbc_unwind_hold(long *status, MV *value, MV **home) {
+  if (!unwind_pending) return;
+  *status = unwind_break ? 3 : 2;
+  *value = unwind_value;
+  *home = unwind_home;
+  unwind_pending = 0;
+  unwind_break = 0;
+  unwind_home = NULL;
+}
+
+/* Puts back the exit that mrbbc_unwind_hold took (kind 2 for a return, 3 for a break): the ensure clause has run. */
+void mrbbc_unwind_release(long kind, const MV *value, MV **home) {
+  unwind_pending = 1;
+  unwind_break = kind == 3;
+  unwind_home = *home;
+  unwind_value = *value;
 }
 
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i) {

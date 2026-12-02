@@ -24,7 +24,11 @@
     "NIO_Selector_monitor_callback",
     "--thread-sync",
     "--replace",
-    "rb_thread_call_without_gvl(ev_backend_poll, (void *)&poll_args, RUBY_UBF_IO, 0);=>ev_backend_poll((void *)&poll_args); /* no GVL to release (--thread-sync): the poll is a direct call */"
+    "rb_thread_call_without_gvl(ev_backend_poll, (void *)&poll_args, RUBY_UBF_IO, 0);=>ev_backend_poll((void *)&poll_args); /* no GVL to release (--thread-sync): the poll is a direct call */",
+    "--replace",
+    "void Init_nio4r_ext()=>static void *nfcx_libev_realloc(void *ptr, size_t size)\\n{\\n  /* libev's allocator takes no state: the state gem_init recorded serves mrb_realloc (CRuby's xrealloc raises NoMemoryError;\\n     mruby's raises RuntimeError). Without a state, the C library's realloc. */\\n  if (nio4r_bc2_mrb != NULL) return mrb_realloc(nio4r_bc2_mrb, ptr, size);\\n  return realloc(ptr, size);\\n}\\n\\nvoid Init_nio4r_ext()",
+    "--replace",
+    "ev_set_allocator(xrealloc);=>ev_set_allocator(nfcx_libev_realloc);"
   ],
   "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK",
     "--replace",

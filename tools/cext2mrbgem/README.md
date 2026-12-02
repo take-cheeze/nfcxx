@@ -115,9 +115,10 @@ What differs from the regex scan, and why:
   `rb_thread_call_without_gvl(ev_backend_poll, ...)` inside ev_run, which has no state in scope; under the direct-call model
   (`--thread-sync`, no GVL to release) that call is a corpus `--replace` to a direct call of ev_backend_poll. nio4r's
   compile check then has no errors. The `--header` fragments libev's ev_vars.h and ev_wrap.h get no global-state
-  declaration (it does not compile inside a struct body). Still refused: `xrealloc` as the libev allocator (the converter
-  drops it in Init, a no-op), so the gem keeps its NOT BUILDABLE marker. The `NIO_Selector_*_synchronized` helpers and
-  `rb_ensure` remain open.
+  declaration (it does not compile inside a struct body). `xrealloc` as libev's allocator (`ev_set_allocator`, a function
+  pointer with no state argument) is a corpus `--replace`: `nfcx_libev_realloc` calls `mrb_realloc` on the state that
+  gem_init recorded (CRuby's `xrealloc` raises NoMemoryError, mruby's raises RuntimeError), and the C library's realloc when no
+  state is recorded. nio4r has no refusals and no compile errors; its NOT BUILDABLE marker is gone.
 - cbor (msgpack-shaped sources) compile errors, from 7 to 0 compile errors and the NOT BUILDABLE marker only: (a) a bare `mrb`
   argument of a mapped exception class (`mrb_exc_get(mrb, "StandardError")`) is rewritten to the state of the context (the
   `mrb->` form was the only one rewritten), which fixes Init's references; (b) `msgpack_unpacker_stack_pop` is a size_t
