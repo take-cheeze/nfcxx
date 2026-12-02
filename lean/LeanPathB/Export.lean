@@ -74,6 +74,10 @@ structure FunSt where
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
   /-- FVars known to hold the `String.append` instance (for `++` dispatch). -/
   strAppends : Std.HashSet FVarId := {}
+  /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!`), and the FVars of its
+  `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
+  getElemBang : Std.HashSet FVarId := {}
+  getElemBangFns : Std.HashSet FVarId := {}
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -173,7 +177,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
-  n == ``Array.getD || n == ``Array.set || n == ``Array.set! ||
+  n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
     n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
@@ -246,6 +250,11 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
   | .proj _ i s =>
     -- Flat field load: our heap layout stores constructor fields in order,
     -- matching LCNF's 0-based field index for the matched constructor.
+    if (← get).getElemBang.contains s then
+      if i == 2 then
+        modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar }
+        return #[]
+      throwError s!"refused: field {i} of the a[i]! instance not lowered yet"
     notNat
     let src ← useSlot s "projection base"
     let d ← slotOf fvar
@@ -257,6 +266,17 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       let s ← useSlot f "alias"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
+    else if (← get).getElemBangFns.contains f then
+      -- `a[i]!` (`getElem!` of the instance): (default, array, index), as Array.get!.
+      match valueArgs args with
+      | #[inh, a, i] =>
+        let si ← useSlot i "a[i]! index"
+        let sa ← useSlot a "a[i]! array"
+        let sv ← useSlot inh "a[i]! default"
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(extern {d} \"leanrt_array_get_bang\" {sa} {si} {sv})"]
+      | _ => throwError "refused: a[i]! with an unexpected argument count not lowered yet"
     else
       -- Unknown-function application through the runtime apply switch.
       let mut slots := #[]
@@ -380,6 +400,11 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     let d ← slotOf fvar
     return #[s!"(const {d} 0 unit)"]
+  else if n == ``instGetElem?OfGetElemOfDecidable then
+    -- The `a[i]!` instance: only its `getElem!` field is used (see the `proj` and apply cases). Its arguments
+    -- (the decidable test is a local lambda) are never lowered.
+    modify fun s => { s with getElemBang := s.getElemBang.insert fvar }
+    return #[]
   else if isErasedInstance n then
     if fvarArgs.isEmpty then
       if n == ``String.instAppend then
@@ -468,6 +493,26 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_array_push\" {sa} {sx})"]
     | _ => throwError "refused: malformed Array.push application not lowered yet"
+  -- `Array.get! [Inhabited α] a i`: the Inhabited instance is its default value (a one-field structure is the
+  -- field itself), so the helper takes (array, index, default) like getD, and prints the panic when out of range.
+  else if n == ``Array.get! then
+    match fvarArgs with
+    | #[inst, a, i] =>
+      let si ← useSlot i "Array.get! index"
+      let sa ← useSlot a "Array.get! array"
+      let sv ← useSlot inst "Array.get! default"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_get_bang\" {sa} {si} {sv})"]
+    | _ => throwError "refused: malformed Array.get! application not lowered yet"
+  else if n == ``Array.pop then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Array.pop array"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_pop\" {sa})"]
+    | _ => throwError "refused: malformed Array.pop application not lowered yet"
   else if n == ``Array.size then
     match fvarArgs with
     | #[a] =>
@@ -921,10 +966,15 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
   -- targets resolve without a pre-scan (three tiny dead functions when unused).
-  let wrapBase := unit.order.size
+  -- The first requested name is fun 0, the entry the driver runs: the compiler may list lifted lambdas first.
+  let order : Array Name :=
+    match names[0]? with
+    | some e => if unit.order.contains e then #[e] ++ unit.order.filter (· != e) else unit.order
+    | none => unit.order
+  let wrapBase := order.size
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0
-  for m in unit.order do
+  for m in order do
     idx := idx.insert m i
     i := i + 1
   let mut arity := unit.arity
@@ -942,7 +992,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
       | some ii, some a => some (ii, a)
       | _, _ => none
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
-  for m in unit.order do
+  for m in order do
     match unit.decls[m]? with
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>

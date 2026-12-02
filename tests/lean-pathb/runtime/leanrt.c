@@ -291,6 +291,37 @@ void leanrt_array_get(LO *dst, LO *argv) {
   *dst = e;
 }
 
+/* Array.get! a i default: the element, or the default (and Lean's out-of-bounds message) when out of range. */
+void leanrt_array_get_bang(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  LO e;
+  if (i >= 0 && i < a->size) {
+    e = a->data[i];
+    leanrt_inc(&e);
+    leanrt_dec(&argv[2]);
+  } else {
+    fprintf(stderr, "Error: index out of bounds\n");
+    e = argv[2];
+  }
+  leanrt_dec(&argv[0]);
+  *dst = e;
+}
+
+/* Array.pop: drops the last element (out of the array's size, so nothing is returned); an empty array is returned as is. */
+void leanrt_array_pop(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  if (a->size == 0) {
+    *dst = argv[0];
+    return;
+  }
+  a = arr_unshare(a, a->size);
+  a->size--;
+  LO last = a->data[a->size];
+  leanrt_dec(&last);
+  *dst = (LO)(uintptr_t)a;
+}
+
 void leanrt_array_getd(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   long i = arr_index(argv[1]);
@@ -311,6 +342,7 @@ void leanrt_array_set(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   long i = arr_index(argv[1]);
   if (i < 0 || i >= a->size) {
+    fprintf(stderr, "Error: index out of bounds\n");
     leanrt_dec(&argv[2]);
     *dst = argv[0];
     return;
