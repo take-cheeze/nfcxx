@@ -121,6 +121,7 @@ struct Shared {
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
+  std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
   std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
   bool top_return = false;                       // a block of the main program has a RETURN_BLK (the main program takes it)
@@ -1197,6 +1198,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.classes.push_back(body);
       }
       child_kind[in.args[1]] = std::make_pair(Kind::Class, false);
+      // `class << obj` is SCLASS R[a] then EXEC R[a] of the body: a body run this way defines singleton methods
+      if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) sh.sclass_bodies.insert(body);
     }
   }
   // the lexical scope of each child: a class body runs under its own name, and a method or block under its creator's scope
@@ -1984,6 +1987,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
 
+  // A `class << obj` body defines singleton methods only: its self is the object, so a call or a constant in it would see
+  // the wrong self. Any other instruction in such a body is refused.
+  if (sh.sclass_bodies.count(&irep) != 0) {
+    for (const mrb::Insn &in : insns) {
+      if (in.op != mrb::OP_TDEF && in.op != mrb::OP_LOADNIL && in.op != mrb::OP_LOADSELF && in.op != mrb::OP_RETURN &&
+          in.op != mrb::OP_STOP) {
+        refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name + " (only defs are lowered; pc " +
+                                           std::to_string(in.pc) + ")");
+      }
+    }
+  }
   std::set<std::size_t> starts;
   for (const mrb::Insn &in : insns) starts.insert(in.pc);
   std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
@@ -2406,6 +2420,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                ") (const int " + num(flags) + ")";
         if (in.op == mrb::OP_SDEF) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+        } else if (sh.sclass_bodies.count(&irep) != 0) {
+          // a def in a `class << self` body: a singleton method of self (R0)
+          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         } else {
@@ -2966,6 +2983,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw Refused("refused: TCLASS in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         break;
+      case mrb::OP_SCLASS: {
+        // class << R[a]: R[a] stays self, the body that the EXEC of R[a] runs next defines singleton methods of it
+        // (sclass_bodies). Anything else that opens a singleton class is not lowered.
+        if (idx + 1 >= insns.size() || insns[idx + 1].op != mrb::OP_EXEC || insns[idx + 1].args[0] != x[0]) {
+          throw Refused("refused: SCLASS not followed by the EXEC of its body (pc " + std::to_string(in.pc) + ")");
+        }
+        break;
+      }
       case mrb::OP_EXEC: {
         // R[a] = the class body Bx run with self R[a] (the function mrb_k<number>; its argument vector holds self)
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
