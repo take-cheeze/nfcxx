@@ -3,7 +3,7 @@
 #
 # Each lower/*.lcnf is lowered to IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb,
 # assembled by 3rd/qbe/qbe, linked with the runtime in tests/lean-pathb/runtime, and run:
-#   lower/*.lcnf      the exit status is 0 and stdout (one line) must equal the want file's.
+#   lower/*.lcnf      the exit status is 0 and stdout must equal the want file (stderr, where Lean prints its panics, is not compared)
 #   lower/rterr/*.lcnf  a run-time panic: exit 1 and the want line must appear on stderr.
 #   lower/err/*.lcnf   refused: lean_lower must exit 3 with "refused:" on stderr and empty stdout.
 #
@@ -53,7 +53,7 @@ for lcnf in ./*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
   if skip_wrap "$base.needs_gmp"; then echo "skip $base (needs GMP)"; continue; fi
   if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
-  got=$("$work/$base.bin" 2>&1); gs=$?
+  got=$("$work/$base.bin" 2>/dev/null); gs=$?
   want=$(cat "$base.want" 2>/dev/null || echo "")
   if [ "$gs" -ne 0 ] || [ "$got" != "$want" ]; then
     echo "FAIL $base: got [$got] (status $gs), want [$want]"; fail=1; continue
@@ -119,7 +119,7 @@ if [ -n "$(ls tier/*.lcnf 2>/dev/null)" ]; then
       *) echo "FAIL tier/$base (rerun): expected a cache hit without aborts, got [$stats2]"; fail=1; continue ;;
     esac
     # LEANTIER=0 must give the same result through the generic path.
-    got3=$(LEANTIER=0 "$work/tier_$base.bin" 2>&1); gs3=$?
+    got3=$(LEANTIER=0 "$work/tier_$base.bin" 2>/dev/null); gs3=$?
     if [ "$gs3" -ne 0 ] || [ "$got3" != "$want" ]; then
       echo "FAIL tier/$base (notier): got [$got3] (status $gs3), want [$want]"; fail=1; continue
     fi

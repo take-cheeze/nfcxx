@@ -190,7 +190,8 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_COUNT };
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
+       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1049,6 +1050,10 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
   if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
+  if (strcmp(name, "NameError") == 0) return builtin_cls(BC_NAME_ERROR);
+  if (strcmp(name, "NoMethodError") == 0) return builtin_cls(BC_NO_METHOD_ERROR);
+  if (strcmp(name, "ZeroDivisionError") == 0) return builtin_cls(BC_ZERO_DIVISION_ERROR);
+  if (strcmp(name, "IndexError") == 0) return builtin_cls(BC_INDEX_ERROR);
   return NULL;
 }
 
@@ -3788,17 +3793,25 @@ static void init_encodings(MClass *c) {
   mrbbc_gc_leave(&frame);
 }
 
+/* An Encoding object (one of the builtin Encoding class's instances). */
+static int is_encoding_object(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_ENCODING);
+}
+
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError", "SystemCallError", "Struct", "Encoding"};
+                                               "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
+                                               "IndexError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
-  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR)
+  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
+      k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
@@ -3848,7 +3861,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_NAME:
-      /* this mruby (4.0) defines no Module#name, so every receiver raises NoMethodError, as it does */
+      /* an Encoding object's name (its @name); otherwise this mruby (4.0) defines no Module#name, so every other receiver
+       * raises NoMethodError, as it does */
+      if (is_encoding_object(recv)) {
+        mrbbc_getiv(&r, recv, "@name");
+        break;
+      }
       no_method("name", recv);
       break;
     case MRBBC_M_SUPERCLASS:
@@ -3888,6 +3906,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = *recv;
       break;
     case MRBBC_M_TO_S:
+      if (is_encoding_object(recv)) {
+        mrbbc_getiv(&r, recv, "@name");
+        break;
+      }
       switch (tag_of(recv)) {
         case MRBBC_STR: r = *recv; break;
         case MRBBC_NIL: r = new_str_value("", 0); break;
@@ -6491,6 +6513,10 @@ void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error) {
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
   if (mrbbc_truthy_ptr(pending)) mrbbc_reraise(error);
 }
+
+/* A rescue inside an ensure (mrb_lower.cpp): the rescue clause's region clears rerr when it starts, so the body's error is
+ * copied aside first (EXCEPT) and copied back when no clause matched (RAISEIF). */
+void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src) { *dst = *src; }
 
 #if MRBBC_GC_CONSERVATIVE
 /* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that

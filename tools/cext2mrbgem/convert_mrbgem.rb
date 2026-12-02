@@ -8660,7 +8660,8 @@ end
       text = if (ecls = MRB_E_EXC_CLASSES[entry['mruby']]) && mrb_tok(rel, s) != 'mrb'
                "mrb_exc_get(#{mrb_tok(rel, s)}, \"#{ecls}\")"
              else
-               entry['mruby'].gsub(/\bmrb->/) { "#{mrb_tok(rel, s)}->" }
+               # the state named by a bare mrb argument too (mrb_exc_get(mrb, "StandardError") in an Init with no state parameter)
+               entry['mruby'].gsub(/\bmrb(?=->|,|\))/) { mrb_tok(rel, s) }
              end
       # not in a class argument of a call: that position takes the RClass * itself (mrb_define_method(mrb, mrb->object_class, ...))
       callee_c, idx_c = call_context(masked, s)

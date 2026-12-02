@@ -1011,14 +1011,17 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_opdefs.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sclass.rb
           bundle exec ruby tests/bc2cpp/mrbbc_sclass_calls.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_visibility.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_classvars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_objects.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_encoding_names.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lexical_consts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_map.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
