@@ -1414,7 +1414,8 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
 // How a call of a method finds it. kDirect is an explicit receiver's call: a top-level method is private, so the call is
 // refused or raises. kSend is send and __send__: any method of the receiver, a top-level one included. kPublic is public_send:
 // a top-level method is a NoMethodError (private).
-enum class SendMode { kDirect, kSend, kPublic };
+// kSelf is a plain call whose receiver is provably self (self_receiver): it is a direct call, but a private method is found too.
+enum class SendMode { kDirect, kSend, kPublic, kSelf };
 
 // The methods of the send family (send, __send__, public_send): the call's first argument is the name of the method.
 bool send_family(const std::string &name, SendMode &mode) {
@@ -1430,6 +1431,44 @@ constexpr int kIvarGet = 0, kIvarSet = 1, kIvarDefined = 2;
 
 bool is_jump_op(int op) {
   return op == mrb::OP_JMP || op == mrb::OP_JMPUW || op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL;
+}
+
+// A load or a move, the only instructions allowed between a LOADSELF and the call that self_receiver looks at.
+bool is_load_or_move(int op) {
+  switch (op) {
+    case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4:
+    case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI__1: case mrb::OP_LOADI8:
+    case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADINEG: case mrb::OP_LOADNIL: case mrb::OP_LOADSYM:
+    case mrb::OP_LOADL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+    case mrb::OP_MOVE: case mrb::OP_STRING:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Whether the receiver register of the call at insns[idx] is self: LOADSELF wrote it, and only loads and moves that do not
+// write or read it come between that LOADSELF and the call, with no jump landing in between. `self.value = 4` is that shape
+// (LOADSELF, LOADI, SEND), and a private method may be called on self (Ruby 2.7 and later). Anything else is not self.
+bool self_receiver(const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
+  for (std::size_t j = idx; j-- > 0;) {
+    const mrb::Insn &in = insns[j];
+    if (in.op == mrb::OP_LOADSELF && in.args[0] == reg) {
+      for (const mrb::Insn &jmp : insns) {
+        if (!is_jump_op(jmp.op)) continue;
+        for (std::size_t k = 0; k < jmp.args.size() && k < 2; ++k) {
+          const std::size_t t = jump_target(jmp, s16(jmp.args[k]));
+          if (t > in.pc && t <= insns[idx].pc) return false;
+        }
+      }
+      return true;
+    }
+    if (!is_load_or_move(in.op)) return false;
+    for (const std::uint32_t r : in.args) {
+      if (r == reg) return false;
+    }
+  }
+  return false;
 }
 
 // The name a send's first argument register reg holds when a LOADSYM or a STRING loaded it before the call (`obj.send(:foo)`,
@@ -1648,7 +1687,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
-    const char *finder = mode == SendMode::kSend ? "mrbbc_find_any" : "mrbbc_find_send";
+    const char *finder = mode == SendMode::kSend || mode == SendMode::kSelf ? "mrbbc_find_any" : "mrbbc_find_send";
     c.line("(let " + id + " int (call int &\"" + finder + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc +
            " " + ca.kw + "))");
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
@@ -1825,7 +1864,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // the digits are R[a+1] when given; a call with none passes R[a] (not read)
     c.line("(eval (call void &\"mrbbc_round\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + "))");
-  } else if (mode == SendMode::kDirect) {
+  } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   } else {
     // a send's name no method answers: NoMethodError (public_send: a top-level def is private), or a refusal for a builtin
@@ -3009,8 +3048,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                      num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
               continue;
             }
-            c.line("(eval (call void &\"mrbbc_def_in\" " + c.reg(0) + " @\"" + symbol_data(sh, std::get<0>(m)) + "\" (const int " +
-                   num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2)))");
+            // the body's visibility (private, public or protected, as set before the call), as a def of the body has
+            c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, std::get<0>(m)) + "\" (const int " +
+                   num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
           store_tag(c, c.reg(x[0]), kTagNil);
           break;
@@ -3157,7 +3197,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else {
           const bool closed = in.op == mrb::OP_SENDB && name == "new" && (n == 0 || n == 1) && k == 0 &&
                               send_block_closed(irep, insns, idx, block_reg(x[0], n, k));
-          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB, SendMode::kDirect, "", closed);
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SENDB,
+                     self_receiver(insns, idx, x[0]) ? SendMode::kSelf : SendMode::kDirect, "", closed);
         }
         break;
       }
