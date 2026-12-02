@@ -300,17 +300,20 @@ module KeepSummary
           flag.call(called)
         end
       end
-      body.scan(BRACE_INIT) { |a, b| flag.call("brace-init #{a || b}") }
-      values = Set.new(body.scan(/\bmrb_value\s+([A-Za-z_]\w*)/).flatten)
+      body.scan(BRACE_INIT) { |a, b| flag.call("brace-init #{a || b}") } if body.include?('{')
+      values = Set.new
+      body.scan(/\bmrb_value\s+([A-Za-z_]\w*)/) { values << Regexp.last_match(1) } if body.include?('mrb_value')
       # Attributes never contain a statement boundary, so they are blanked once for the body
       # instead of once per statement below.
-      body = body.gsub(/\[\[[^\]]*\]\]/, ' ')
+      body = body.gsub(/\[\[[^\]]*\]\]/, ' ') if body.include?('[[')
       statements(body).each do |stmt|
-        case store_kind(stmt, values)
-        when :embedded then s[:stores] = true
-        when :raw then flag.call("store #{stmt.strip[0, 60]}")
+        if stmt.include?('=') || stmt.include?('++') || stmt.include?('--')
+          case store_kind(stmt, values)
+          when :embedded then s[:stores] = true
+          when :raw then flag.call("store #{stmt.strip[0, 60]}")
+          end
+          flag.call('reference binding') if stmt.include?('&') && stmt.include?('=') && stmt.match?(/(?<!&)&\s*[A-Za-z_]\w*\s*=(?!=)/)
         end
-        flag.call('reference binding') if stmt.match?(/(?<!&)&\s*[A-Za-z_]\w*\s*=(?!=)/)
       end
       s
     end
@@ -331,19 +334,21 @@ module KeepSummary
     PLAIN_IDENT = /\A\s*[A-Za-z_]\w*\s*\z/
     def store_kind(stmt, values)
       kind = :none
-      stmt.scan(ASSIGN_AT) do
-        lhs = stmt.byteslice(0, Regexp.last_match.begin(0))
-        if lhs.match?(EMBEDDED_LHS)
-          kind = :embedded
-          next
-        end
-        # The assigned expression starts after the last open parenthesis, comma or operator: `if (!f(x = g()))`.
-        lhs = lhs[/(?:\A|[(,!?]|&&|\|\||\breturn\b)([^(,!?]*)\z/, 1].to_s
-        name = lhs[/([A-Za-z_]\w*)\s*\z/, 1]
-        next if (lhs.match?(PLAIN_IDENT) || lhs.match?(PLAIN_LHS)) && !@value_globals.include?(name)
-        next if (m = VALUE_MEMBER.match(lhs)) && values.include?(m[1])
+      if stmt.include?('=')
+        stmt.scan(ASSIGN_AT) do
+          lhs = stmt.byteslice(0, Regexp.last_match.begin(0))
+          if lhs.match?(EMBEDDED_LHS)
+            kind = :embedded
+            next
+          end
+          # The assigned expression starts after the last open parenthesis, comma or operator: `if (!f(x = g()))`.
+          lhs = lhs[/(?:\A|[(,!?]|&&|\|\||\breturn\b)([^(,!?]*)\z/, 1].to_s
+          name = lhs[/([A-Za-z_]\w*)\s*\z/, 1]
+          next if (lhs.match?(PLAIN_IDENT) || lhs.match?(PLAIN_LHS)) && !@value_globals.include?(name)
+          next if (m = VALUE_MEMBER.match(lhs)) && values.include?(m[1])
 
-        return :raw
+          return :raw
+        end
       end
       if stmt.include?('++') || stmt.include?('--')
         stmt.scan(STEP) do

@@ -1073,19 +1073,35 @@ class YieldReach
     seed_initialize_received
     enum_defs.each { |d| @received[d].merge(enum_lit) }
     method_labels.each { |d| @received[d].merge(any_lit) }
-    loop do
-      grown = false
+    targets = {}
+    order = {}
+    @agg.each_key.with_index { |f, idx| order[f] = idx }
+    dirty = {}
+    @agg.each_key { |f| dirty[f] = true unless @received[f].empty? }
+    until dirty.empty?
+      next_dirty = {}
       @agg.each do |f, a|
-        src = @received[f]
-        next if src.empty?
+        next unless dirty[f]
 
-        forward_targets(f, a).each do |d|
-          before = @received[d].size
-          @received[d].merge(src)
-          grown ||= @received[d].size > before
+        src = @received[f]
+        t = (targets[f] ||= forward_targets(f, a).uniq)
+        ord_f = order[f]
+        t.each do |d|
+          next if d == f
+
+          rd = @received[d]
+          before = rd.size
+          rd.merge(src)
+          next unless rd.size > before && (ord_d = order[d])
+
+          if ord_d > ord_f
+            dirty[d] = true
+          else
+            next_dirty[d] = true
+          end
         end
       end
-      break unless grown
+      dirty = next_dirty
     end
   end
 
