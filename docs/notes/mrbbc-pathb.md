@@ -227,7 +227,7 @@ the target: any bytes to the same encoding, ASCII bytes to any of the three. A n
 high byte into UTF-8, raises `Encoding::UndefinedConversionError` (the message is not CRuby's), and a non-ASCII byte tagged
 US-ASCII raises `Encoding::InvalidByteSequenceError`; both are uncaught-only, since the `rescue` class match does not know
 them. `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
-(one program, 6 comparisons). Still missing: the `invalid:`/`undef:` options and `scrub!`, which `HttpUserAgentEncoder.ensure_utf8` needs.
+(one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings still take UTF-8 tags.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport

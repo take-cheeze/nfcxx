@@ -1535,7 +1535,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   int acode = 0;
   unsigned alo = 0, ahi = 0;
   if (acc_method(name, acode, alo, ahi) && n >= alo && n <= ahi) return true;
-  if ((name == "round" || name == "scrub") && n <= 1) return true;
+  if ((name == "round" || name == "scrub" || name == "scrub!") && n <= 1) return true;
   if (name == "join" && n <= 1) return true;
   if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
@@ -1614,6 +1614,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
   // scrub interprets UTF-8 bytes, with the default replacement or one explicit String/nil replacement
   const bool str_scrub = !has_blk && k == 0 && n <= 1 && name == "scrub";
+  // scrub! is scrub in place (mrbbc_str_scrub_bang)
+  const bool str_scrub_bang = !has_blk && k == 0 && n <= 1 && name == "scrub!";
+  // encode and encode! with keyword options (invalid:, undef:): one target, the keyword pairs at R[a+n+1] (mrbbc_str_encode_opts)
+  const bool encode_kw = !has_blk && n == 1 && k != 0 && k != 15 && (name == "encode" || name == "encode!");
   // setbyte takes the index and the value (mrbbc_str_setbyte)
   const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
   // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
@@ -1675,10 +1679,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (name == "puts" && n <= 1));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
-  if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
   if (n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
@@ -1770,6 +1774,23 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (str_scrub) {
     c.line("(eval (call void &\"mrbbc_str_scrub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ")))");
+  } else if (str_scrub_bang) {
+    c.line("(eval (call void &\"mrbbc_str_scrub_bang\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ")))");
+    emit_unwind_check(c);
+  } else if (encode_kw) {
+    // encode(to, **opts) and encode!(to, **opts) of R[a] with R[a+1] and the k keyword pairs at R[a+2]: the options hash is
+    // built in a slot of its own, as emit_kwargs builds one (mrbbc_str_encode_opts)
+    const std::string h = "encopts" + std::to_string(c.pc);
+    c.add_slot(h, kV());
+    c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+    for (unsigned i = 0; i < k; ++i) {
+      c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
+             c.reg(a + n + 1 + 2 * i + 1) + "))");
+    }
+    c.line("(eval (call void &\"mrbbc_str_encode_opts\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " $\"" + h +
+           "\" (const int " + num(name == "encode!" ? 1 : 0) + ")))");
+    emit_unwind_check(c);
   } else if (str_setbyte) {
     // setbyte writes R[a+2] into R[a] at R[a+1] and gives the written byte
     c.line("(eval (call void &\"mrbbc_str_setbyte\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +

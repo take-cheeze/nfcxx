@@ -4402,30 +4402,149 @@ static unsigned char encoding_arg(const MV *arg) {
   return MRBBC_ENC_UTF8;
 }
 
-/* encode(to) of a String: the bytes are not transcoded, only the tag changes, so the result is byte-identical. Only the
- * conversions that keep the bytes are lowered: to the same encoding, and to a target whose range holds every byte (ASCII
- * bytes into US-ASCII, BINARY or UTF-8). A byte outside the target's range raises (no transcoding table exists). */
-static void str_encode_retag(MV *dst, const MV *recv, const MV *arg, int bang) {
-  unsigned char to, from;
-  long k, n;
-  int ascii = 1;
-  if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
-  to = encoding_arg(arg);
-  from = str_of(recv)->enc;
-  n = str_of(recv)->len;
-  for (k = 0; k < n && ascii; k++) ascii = (unsigned char)str_of(recv)->p[k] < 0x80;
-  if (from != to && !ascii) {
-    if (from == MRBBC_ENC_USASCII) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in US-ASCII");
-    mrbbc_raise("Encoding::UndefinedConversionError", "conversion from a non-ASCII byte is not lowered yet");
+/* The keyword option name (a Symbol key of the options hash), or nil when it is absent. */
+static MV enc_option(const MV *opts, const char *name) {
+  long i;
+  if (opts == NULL || tag_of(opts) != MRBBC_HASH) return nil_value();
+  for (i = 0; i < hash_of(opts)->len; i++) {
+    const MV *key = &hash_of(opts)->keys[i];
+    if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), name) == 0) return hash_of(opts)->vals[i];
   }
-  if (bang) {
-    check_mutable(recv);
-    str_of(recv)->enc = to;
-    *dst = *recv;
+  return nil_value();
+}
+
+/* invalid: and undef: take nil (the default: the bytes raise) or :replace. Any other value is an ArgumentError. */
+static int enc_replace_option(const MV *opts, const char *name) {
+  MV v = enc_option(opts, name);
+  if (tag_of(&v) == MRBBC_NIL) return 0;
+  if (tag_of(&v) == MRBBC_SYM && strcmp(sym_of(&v), "replace") == 0) return 1;
+  {
+    char msg[96];
+    snprintf(msg, sizeof msg, "unknown value for %s", name);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  return 0;
+}
+
+/* The bytes of recv converted to `to`, into out. Converted without a transcoding table, so only these pairs are lowered:
+ * the same encoding; UTF-8, BINARY and US-ASCII bytes into the ASCII range (a non-ASCII character is undefined in the
+ * target); and BINARY or US-ASCII high bytes into UTF-8 (undefined in BINARY, invalid in US-ASCII). inv (invalid: :replace)
+ * replaces each invalid UTF-8 sequence, and each invalid US-ASCII byte, with the target's replacement: U+FFFD into UTF-8, "?"
+ * otherwise. undef (undef: :replace) replaces each undefined character or byte the same way. Without a replacement those
+ * raise, as CRuby's do (with its own messages, which are not reproduced). */
+/* The length of the maximal invalid subpart that starts at p (a lead byte or a byte that cannot start a sequence, and the
+ * continuation bytes that a valid prefix of a sequence takes): the unit one replacement stands for. At least 1. */
+static long utf8_subpart(const char *p, long n) {
+  unsigned char lead = (unsigned char)p[0];
+  long need = 1, k, len = 1;
+  unsigned char lo = 0x80, hi = 0xBF;
+  if (lead >= 0xC2 && lead <= 0xDF) need = 2;
+  else if (lead >= 0xE0 && lead <= 0xEF) need = 3;
+  else if (lead >= 0xF0 && lead <= 0xF4) need = 4;
+  else return 1;
+  /* the second byte's range rules out overlong forms, surrogates and code points past U+10FFFF */
+  if (lead == 0xE0) lo = 0xA0;
+  else if (lead == 0xED) hi = 0x9F;
+  else if (lead == 0xF0) lo = 0x90;
+  else if (lead == 0xF4) hi = 0x8F;
+  for (k = 1; k < need && k < n; k++) {
+    unsigned char c = (unsigned char)p[k];
+    if (c < (k == 1 ? lo : 0x80) || c > (k == 1 ? hi : 0xBF)) break;
+    len++;
+  }
+  return len;
+}
+
+static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, int undef) {
+  unsigned char from = str_of(recv)->enc;
+  const char *p = str_of(recv)->p;
+  long n = str_of(recv)->len, i = 0;
+  MV scrubbed = nil_value(), nilv = nil_value();
+  if (from == to) {
+    if (from == MRBBC_ENC_UTF8 && inv) {
+      /* the same encoding: its invalid sequences are replaced, one U+FFFD per maximal subpart */
+      mrbbc_str_scrub(&scrubbed, recv, &nilv, 0);
+      p = str_of(&scrubbed)->p;
+      n = str_of(&scrubbed)->len;
+    }
+    if (n > 0) buf_put(out, p, (size_t)n);
     return;
   }
-  *dst = new_str_value(str_of(recv)->p, n);
-  str_of(dst)->enc = to;
+  while (i < n) {
+    unsigned char c = (unsigned char)p[i];
+    if (c < 0x80) {
+      buf_put(out, p + i, 1);
+      i++;
+      continue;
+    }
+    if (from == MRBBC_ENC_UTF8) {
+      long span = utf8_span(p + i, n - i);
+      if (span < 0) {
+        /* an invalid subpart: replaced by the target's replacement (the one "?" per subpart, as U+FFFD cannot be stored) */
+        if (!inv) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in UTF-8");
+        buf_put(out, "?", 1);
+        i += utf8_subpart(p + i, n - i);
+        continue;
+      }
+      if (!undef) mrbbc_raise("Encoding::UndefinedConversionError", "undefined character in UTF-8 for the target");
+      buf_put(out, "?", 1);
+      i += span;
+      continue;
+    }
+    if (from == MRBBC_ENC_BINARY) {
+      if (!undef) mrbbc_raise("Encoding::UndefinedConversionError", "undefined byte in BINARY for the target");
+      if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
+      else buf_put(out, "?", 1);
+      i++;
+      continue;
+    }
+    /* US-ASCII high byte: invalid, not undefined */
+    if (!inv) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in US-ASCII");
+    if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
+    else buf_put(out, "?", 1);
+    i++;
+  }
+}
+
+/* Store the converted bytes in recv (the receiver is mutable, checked by the caller), with the encoding enc. */
+static void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc) {
+  mrbbc_str_resize(recv, (long)b->n);
+  if (b->n > 0) memcpy(str_of(recv)->p, b->p, b->n);
+  str_of(recv)->enc = enc;
+  *dst = *recv;
+}
+
+/* encode(to, **opts) and encode!(to, **opts): the converted copy, or the receiver rewritten in place (encode!). opts may be
+ * NULL (no options). */
+void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang) {
+  Buf out = BUF_INIT;
+  unsigned char to;
+  int inv, undef;
+  if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
+  if (bang) check_mutable(recv);
+  to = encoding_arg(arg);
+  inv = enc_replace_option(opts, "invalid");
+  undef = enc_replace_option(opts, "undef");
+  str_encode_buf(&out, recv, to, inv, undef);
+  if (bang) {
+    str_store(dst, (MV *)recv, &out, to);
+  } else {
+    *dst = new_str_value(out.p ? out.p : "", (long)out.n);
+    str_of(dst)->enc = to;
+  }
+  buf_release(&out);
+}
+
+/* scrub! (the replacement as scrub takes it): the receiver's invalid UTF-8 replaced in place; it gives the receiver */
+void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n) {
+  Buf out = BUF_INIT;
+  MV scrubbed = nil_value();
+  if (tag_of(recv) != MRBBC_STR) no_method("scrub!", recv);
+  check_mutable(recv);
+  mrbbc_str_scrub(&scrubbed, recv, replacement, n);
+  if (str_of(&scrubbed)->len > 0) buf_put(&out, str_of(&scrubbed)->p, (size_t)str_of(&scrubbed)->len);
+  str_store(dst, (MV *)recv, &out, str_of(recv)->enc);
+  buf_release(&out);
 }
 
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
@@ -4438,7 +4557,7 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     return;
   }
   if (which == MRBBC_S_ENCODE || which == MRBBC_S_ENCODE_BANG) {
-    str_encode_retag(dst, recv, arg, which == MRBBC_S_ENCODE_BANG);
+    mrbbc_str_encode_opts(dst, recv, arg, NULL, which == MRBBC_S_ENCODE_BANG);
     return;
   }
   if (which == MRBBC_S_EQUAL) {

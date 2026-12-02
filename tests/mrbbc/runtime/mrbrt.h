@@ -319,6 +319,10 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 /* UTF-8 scrub with the default replacement (n=0) or a String/nil replacement (n=1); no block/coercion. */
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
+/* scrub! of the receiver in place (the replacement as scrub takes it); gives the receiver */
+void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n);
+/* encode(to, **opts) and encode!(to, **opts) (opts: the keyword hash, or NULL; bang: the in-place form) */
+void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
