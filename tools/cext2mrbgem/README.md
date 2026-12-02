@@ -115,9 +115,10 @@ What differs from the regex scan, and why:
   `rb_thread_call_without_gvl(ev_backend_poll, ...)` inside ev_run, which has no state in scope; under the direct-call model
   (`--thread-sync`, no GVL to release) that call is a corpus `--replace` to a direct call of ev_backend_poll. nio4r's
   compile check then has no errors. The `--header` fragments libev's ev_vars.h and ev_wrap.h get no global-state
-  declaration (it does not compile inside a struct body). Still refused: `xrealloc` as the libev allocator (the converter
-  drops it in Init, a no-op), so the gem keeps its NOT BUILDABLE marker. The `NIO_Selector_*_synchronized` helpers and
-  `rb_ensure` remain open.
+  declaration (it does not compile inside a struct body). `xrealloc` as libev's allocator (`ev_set_allocator`, a function
+  pointer with no state argument) is a corpus `--replace`: `nfcx_libev_realloc` calls `mrb_realloc` on the state that
+  gem_init recorded (CRuby's `xrealloc` raises NoMemoryError, mruby's raises RuntimeError), and the C library's realloc when no
+  state is recorded. nio4r has no refusals and no compile errors; its NOT BUILDABLE marker is gone.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
