@@ -192,7 +192,7 @@ static MClass *object_cls(void);
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
-       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_COUNT };
+       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -960,7 +960,8 @@ static int core_name(const char *name) {
       "NilClass",  "TrueClass",   "FalseClass", "Integer",        "Float",     "String",     "Symbol",
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
-      "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData"};
+      "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
+      "EncodingError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -1062,6 +1063,10 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "NoMethodError") == 0) return builtin_cls(BC_NO_METHOD_ERROR);
   if (strcmp(name, "ZeroDivisionError") == 0) return builtin_cls(BC_ZERO_DIVISION_ERROR);
   if (strcmp(name, "IndexError") == 0) return builtin_cls(BC_INDEX_ERROR);
+  if (strcmp(name, "EncodingError") == 0) return builtin_cls(BC_ENCODING_ERROR);
+  if (strcmp(name, "Encoding::UndefinedConversionError") == 0) return builtin_cls(BC_ENC_UNDEF);
+  if (strcmp(name, "Encoding::InvalidByteSequenceError") == 0) return builtin_cls(BC_ENC_INVALID);
+  if (strcmp(name, "Encoding::CompatibilityError") == 0) return builtin_cls(BC_ENC_COMPAT);
   return NULL;
 }
 
@@ -1078,6 +1083,8 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   snprintf(full, sizeof full, "%s::%s", c->name, name);
   c = find_full(full);
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
+  /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
+  if ((core = core_class(full)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   {
     char msg[600];
     snprintf(msg, sizeof msg, "uninitialized constant %s", full);
@@ -3877,7 +3884,8 @@ static MClass *builtin_cls(int k) {
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
-                                               "IndexError"};
+                                               "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
+                                               "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3886,6 +3894,8 @@ static MClass *builtin_cls(int k) {
       k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
+  if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
