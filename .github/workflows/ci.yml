@@ -1016,6 +1016,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_classvars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_encoding_objects.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lexical_consts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_map.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc

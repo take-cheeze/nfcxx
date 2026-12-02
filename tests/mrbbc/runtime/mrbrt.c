@@ -190,7 +190,7 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_COUNT };
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1029,6 +1029,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
+  if (strcmp(name, "Encoding") == 0) return builtin_cls(BC_ENCODING);
   if (strcmp(name, "ArgumentError") == 0) return builtin_cls(BC_ARGUMENT_ERROR);
   if (strcmp(name, "TypeError") == 0) return builtin_cls(BC_TYPE_ERROR);
   if (strcmp(name, "SystemCallError") == 0) return builtin_cls(BC_SYSTEM_CALL_ERROR);
@@ -3729,11 +3730,38 @@ static MClass *basic_object_cls(void) {
   return basic_cls;
 }
 
+/* Encoding objects: one per encoding (ASCII_8BIT is BINARY too), each an instance of Encoding with its name in @name. They are
+ * the values of the Encoding constants, so the class roots them. */
+static MV enc_objects[3];
+static void init_encodings(MClass *c) {
+  static const char *const names[3] = {"UTF-8", "ASCII-8BIT", "US-ASCII"};
+  static const char *const consts[3] = {"UTF_8", "ASCII_8BIT", "US_ASCII"};
+  MV roots[3], cls;
+  MrbbcGCFrame frame;
+  int k;
+  mrbbc_gc_enter(&frame, roots, 3);
+  set_obj(&cls, MRBBC_CLS, c);
+  for (k = 0; k < 3; k++) {
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = c;
+    o->ivars = NULL;
+    o->sdefs = NULL;
+    set_obj(&roots[0], MRBBC_OBJ, o);
+    roots[1] = nil_value();
+    mrbbc_str_new(&roots[1], names[k], (long)strlen(names[k]));
+    mrbbc_setiv(&roots[0], "@name", &roots[1]);
+    enc_objects[k] = roots[0];
+    mrbbc_setconst(&cls, consts[k], &roots[0]);
+    if (k == 1) mrbbc_setconst(&cls, "BINARY", &roots[0]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError", "SystemCallError", "Struct"};
+                                               "TypeError", "SystemCallError", "Struct", "Encoding"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3744,6 +3772,7 @@ static MClass *builtin_cls(int k) {
   c->key = c->name = names[k];
   c->super = sup;
   bcls[k] = c;
+  if (k == BC_ENCODING) init_encodings(c);
   return c;
 }
 
@@ -3986,6 +4015,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = bool_value(ok);
       break;
     }
+    case MRBBC_M_ENCODING:
+      /* String#encoding: the Encoding object of the string's tag */
+      if (tag_of(recv) != MRBBC_STR) no_method("encoding", recv);
+      builtin_cls(BC_ENCODING);  /* builds the Encoding objects on first use */
+      if (str_of(recv)->enc == MRBBC_ENC_BINARY) r = enc_objects[1];
+      else if (str_of(recv)->enc == MRBBC_ENC_USASCII) r = enc_objects[2];
+      else r = enc_objects[0];
+      break;
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
