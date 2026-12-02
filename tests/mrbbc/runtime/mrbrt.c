@@ -79,7 +79,10 @@ typedef struct MStr {
   long len;
   size_t cap;
   char *p;
+  unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
 } MStr;
+/* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
+enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
 
 /* A growable byte buffer for inspect and to_s. */
 typedef struct Buf {
@@ -3895,6 +3898,30 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       mrbbc_gc_leave(&frame);
       break;
     }
+    case MRBBC_M_VALID_ENCODING_P: {
+      /* String#valid_encoding?: UTF-8 bytes are walked with the strict decoder (the same rules as scrub); US-ASCII needs
+       * every byte below 128; ASCII-8BIT is always valid. */
+      long i, n;
+      int ok = 1;
+      if (tag_of(recv) != MRBBC_STR) no_method("valid_encoding?", recv);
+      n = str_of(recv)->len;
+      if (str_of(recv)->enc == MRBBC_ENC_UTF8) {
+        for (i = 0; i < n && ok;) {
+          long span = utf8_span(str_of(recv)->p + i, n - i);
+          if (span <= 0) ok = 0;
+          else i += span;
+        }
+      } else if (str_of(recv)->enc == MRBBC_ENC_USASCII) {
+        for (i = 0; i < n; i++) {
+          if ((unsigned char)str_of(recv)->p[i] >= 0x80) {
+            ok = 0;
+            break;
+          }
+        }
+      }
+      r = bool_value(ok);
+      break;
+    }
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
@@ -4179,6 +4206,33 @@ static long str_search(const char *haystack, long hlen, const char *needle, long
  * rpartition, casecmp, casecmp?, equal? and getbyte. No program code runs in these (Array#include? uses ==, which calls
  * a program == only for an instance, as the operator does). */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
+  if (which == MRBBC_S_FORCE_ENCODING) {
+    /* force_encoding(name): retags the receiver's bytes in place (the bytes are not converted). The name is one of the three
+     * encodings, in any letter case, with the aliases BINARY and ASCII. */
+    char name[32];
+    long k;
+    unsigned char enc;
+    if (tag_of(recv) != MRBBC_STR) no_method("force_encoding", recv);
+    if (tag_of(arg) != MRBBC_STR) mrbbc_raise("TypeError", "no implicit conversion into String");
+    if (str_of(arg)->len >= (long)sizeof name) mrbbc_raise("ArgumentError", "unknown encoding name");
+    for (k = 0; k < str_of(arg)->len; k++) {
+      unsigned char c = (unsigned char)str_of(arg)->p[k];
+      name[k] = (char)(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+    }
+    name[str_of(arg)->len] = '\0';
+    if (strcmp(name, "UTF-8") == 0) enc = MRBBC_ENC_UTF8;
+    else if (strcmp(name, "ASCII-8BIT") == 0 || strcmp(name, "BINARY") == 0) enc = MRBBC_ENC_BINARY;
+    else if (strcmp(name, "US-ASCII") == 0 || strcmp(name, "ASCII") == 0) enc = MRBBC_ENC_USASCII;
+    else {
+      char msg[80];
+      snprintf(msg, sizeof msg, "unknown encoding name - %s", str_of(arg)->p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    check_mutable(recv);
+    str_of(recv)->enc = enc;
+    *dst = *recv;
+    return;
+  }
   if (which == MRBBC_S_EQUAL) {
     *dst = bool_value(same_value(recv, arg));
     return;

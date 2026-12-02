@@ -61,12 +61,12 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMInvert = 40;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
                 kStrCasecmp = 5, kStrCasecmpP = 6, kStrEqual = 7, kStrGetbyte = 8, kStrDelPrefixBang = 9,
-                kStrDelSuffixBang = 10, kStrAnybits = 11, kStrAllbits = 12, kStrNobits = 13;
+                kStrDelSuffixBang = 10, kStrAnybits = 11, kStrAllbits = 12, kStrNobits = 13, kStrForceEncoding = 14;
 // The chomp family (enum mrbbc_str_chomp): chomp, chomp!, chop and chop!.
 constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
 // The no-argument mutating String builtins (enum mrbbc_str_mut): strip, lstrip, rstrip and the case mappings, each with
@@ -627,6 +627,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "negative?") code = kMNegativeP;
   else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "to_a") code = kMToA;
+  else if (name == "valid_encoding?") code = kMValidEncoding;
   else if (name == "~") code = kMInvert;
   else if (name == "pop") code = kMPop;
   else return false;
@@ -651,6 +652,7 @@ bool str1_method(const std::string &name, int &which) {
   else if (name == "anybits?") which = kStrAnybits;
   else if (name == "allbits?") which = kStrAllbits;
   else if (name == "nobits?") which = kStrNobits;
+  else if (name == "force_encoding") which = kStrForceEncoding;
   else return false;
   return true;
 }

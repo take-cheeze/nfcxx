@@ -1791,6 +1791,16 @@ expand_decorator_macros(texts)
     end
   end
 
+  # the masked text of a file with its inactive preprocessor branches blanked (newlines kept, so positions are the same)
+  def active_masked(rel)
+    @active_masked ||= {}
+    @active_masked[rel] ||= begin
+      s = @files[rel]['masked'].dup
+      text_inactive_spans(rel).each { |a, z| s[a...z] = s[a...z].gsub(/[^\n]/, ' ') }
+      s
+    end
+  end
+
   def text_inactive_spans(rel)
     f = @files[rel]
     masked = f['masked']
@@ -1890,7 +1900,12 @@ expand_decorator_macros(texts)
             'params' => psl(text, po + 1, pc), 'proto' => term == ';', 'hdr' => f['kind'] != 'src' }
       if term == '{'
         d['brace'] = m.end(0) - 1
+        # the body's closing brace is matched on the text the build compiles (the inactive #if branches are blanked): a body
+        # whose braces balance only in one branch then has an end
         d['body_end'] = match_close(masked, d['brace'])
+        # a body whose braces do not balance on the full text (each #if branch opens its own block) is matched on the text the
+        # build compiles, the inactive branches blanked; a body that balances as it is keeps its end
+        d['body_end'] = match_close(active_masked(rel), d['brace']) if d['body_end'] < 0
         d['hend'] = d['brace']
       else
         d['hend'] = pc + 1

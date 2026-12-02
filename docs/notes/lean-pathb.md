@@ -341,3 +341,50 @@ Open gaps, in order of cost:
   `malloc` cells beyond the 4-slot pools, and `dec` calls on every small value.
 - Frame slot reuse (coloring the liveness ranges), which shrinks boxed frames and the init.
 - `scripts/pathb-qbe-emit.rb` still lowers `(copy)` of other sizes through `memmove`.
+
+## Later rounds (2026-12-01 to 12-02): status and gaps
+
+Done since the third round, in merge order: one-word values with per-slot allocas (promoted to registers by
+QBE); word-valued helpers for Nat, constructors, fields, tags and free; a word calling convention was tried and
+not kept (it cut instructions, not time, because of the out-of-line hot check); in-place arguments only for
+borrowed parameters (consecutive frame slots are not consecutive addresses); inline small-Nat add and sub; inline
+constructor field reads; inline constructor allocation from the free list for one to four fields; tier call
+counts inline, with a per-function threshold (a function the tier gave up on is never hot again); a
+small-function inliner before lowering (straight-line callees of at most 16 ops, one round; the tier section of the
+suite runs with it off, since it tests takeover of a called function); a bignum leak fixed (a non-call op was
+taken for a self tail call); memcheck with full leak checking on every fixture.
+
+Measured now (`tests/lean-pathb/bench/run.sh`, Real.lean: a binary tree, a list pipeline and a structure fold, all
+with outputs checked against Lean AOT on the same source; best of 5, wall clock):
+
+| program | Lean AOT | ours |
+| --- | --- | --- |
+| tree (200k inserts, sum and depth) | 85 ms | 135 ms |
+| list (400k map, filter, fold) | 89 ms | 122 ms |
+| acc (400k structure fold) | 84 ms | 55 ms |
+
+Allocation microbenchmark (a loop building and reading constructor pairs): 1.57B instructions against Lean AOT's
+1.06B (callgrind, instruction counts only; no wall-clock figure is recorded for this one). About 85% of the
+instructions are in the loop body and 14% in `free_obj`.
+
+Open gaps, in rough order of payoff:
+
+- Escape analysis (frame cells) was tried and dropped; the numbers are below so the next attempt starts here.
+  A constructor whose slot class (its slot plus the slots it reaches by copies) is only read by proj, ctag and
+  tagof, and is never passed, returned, stored, branched on or inc/dec'd, can be built in a frame cell with a
+  real count. The count reaches zero at a release, and the cell's fields are then released in place instead of
+  the cell going back to the pool. Measured on the allocation loop (callgrind Ir, baseline 1,565M):
+  - frame cells with the coloring constraint that gives each class slot its own color: 1,655M (worse);
+  - the same with class slots kept apart from non-class slots only: 1,600M (worse);
+  - the cell without any coloring constraint (unsound: a heap slot could share a class color): 1,530M (-2%).
+  The frame setup costs about what the pool pop it replaces costs, and the free path saves about 20 instructions
+  per iteration; the rest of the loop is reference counting and the copy/proj shape the inliner leaves behind.
+  Any retry has to remove the coloring cost (for example, a per-op release decision instead of per-slot) and
+  show a gain on Real.lean as well.
+- Reference-count checks in loop bodies: each release and increment expands to several branches, and values the
+  liveness pass knows are bound need no zero check.
+- Owned parameters in self tail loops: they are released and re-taken on every iteration; borrowing them where the
+  body never retains them would avoid that.
+- The generic free path recurses through fields; leaf cells with scalar fields could go straight back to the pool.
+- The tree benchmark is the largest gap (1.6x): its cost is in the call and constructor shape of recursive
+  functions that are too large to inline, so the fixes above apply there too.
