@@ -6359,7 +6359,16 @@ use_problem = lambda do |name, use|
     return @value_macro_cache[name] if @value_macro_cache.key?(name)
     @value_macro_cache[name] = @files.any? do |frel, f|
       next false unless f['masked']
-      define_spans(frel).any? { |n, a, b| n == name && f['masked'][a..b].to_s.match?(/\(\s*VALUE\s*\)|\bmrb_value\b/) }
+      define_spans(frel).any? do |n, a, b|
+        next false unless n == name
+        txt = f['masked'][a..b].to_s
+        next true if txt.match?(/\(\s*VALUE\s*\)|\bmrb_value\b/)
+        # a macro whose body is a call of a mapped API that returns a VALUE (vFINAL_TOKEN = INT2FIX(FINAL_TOKEN): mrb_fixnum_value)
+        bm = txt.match(/#{Regexp.escape(name)}(?:\([^)]*\))?\s+([A-Za-z_]\w*)\s*\(/)
+        next false unless bm
+        e = @entries[bm[1]]
+        e.is_a?(Hash) && (e['mruby'].to_s.match?(/\Amrb_\w*_value\z/) || e['template'].to_s.match?(/\Amrb_\w*_value\(/))
+      end
     end
   end
 
@@ -10098,6 +10107,7 @@ end
         if !has_mrb && !@global_wrap && hit.all? { |r| r['reason'].to_s.include?('per-class allocator') }
           ret = d['ret'].to_s.strip
           zero = if ret.split.last == 'void' && !ret.include?('*') then '' elsif ret.match?(/\bVALUE\b|\bmrb_value\b/) then ' return mrb_nil_value();'
+                 elsif ret.match?(/\AID\z/) then ' return 0;'
                  elsif ret.include?('*') then ' return NULL;' else " return (#{ret}){0};" end
           inside = @edits[rel].overlapping(d['brace'] + 1, d['body_end'])
           @edits[rel].drop(inside)
@@ -10122,6 +10132,7 @@ end
         ret = d['ret'].to_s.strip
         ret_stmt = if ret.split.last == 'void' && !ret.include?('*') then ''
                    elsif ret.match?(/\bVALUE\b|\bmrb_value\b/) then ' return mrb_nil_value();'
+                   elsif ret.match?(/\AID\z/) then ' return 0;'
                    elsif ret.include?('*') then ' return NULL;'
                    else " return (#{ret}){0};"
                    end
