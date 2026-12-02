@@ -540,6 +540,13 @@ static MV new_str_value(const char *p, long n) {
   return v;
 }
 
+/* A new String of the bytes, tagged enc: the derived Strings (slices, case mappings, splits) take their receiver's tag */
+static MV new_str_enc(unsigned char enc, const char *p, long n) {
+  MV v = new_str_value(p, n);
+  str_of(&v)->enc = enc;
+  return v;
+}
+
 void mrbbc_set_bool(MV *dst, int truth) { *dst = bool_value(truth); }
 void mrbbc_set_nil(MV *dst) { *dst = nil_value(); }
 
@@ -2829,6 +2836,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     for (k = 0; k < n; k++) memcpy(t->p + k * len, str_of(a)->p, (size_t)len);
     t->p[len * n] = '\0';
     t->len = len * n;
+    t->enc = str_of(a)->enc;
     set_obj(&out, MRBBC_STR, t);
     *dst = out;
     return;
@@ -3280,7 +3288,9 @@ static long utf8_span(const char *p, long len) {
   return need;
 }
 
-/* String values have bytes rather than encoding tags: this operation explicitly interprets them as UTF-8.
+/* The receiver's tag decides what is invalid: UTF-8 bytes are walked by the UTF-8 rules (U+FFFD replaces each invalid
+ * subpart); a US-ASCII byte at or above 0x80 is invalid (one "?" replaces each); every BINARY byte is valid, so the copy
+ * is unchanged and the replacement is never used. The result keeps the receiver's tag.
  * Replacement validation is lazy, as CRuby's scrub is: an already-valid receiver never uses the replacement. */
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
   Buf out = BUF_INIT;
@@ -3290,8 +3300,16 @@ void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
   int checked = 0;
   if (tag_of(recv) != MRBBC_STR) no_method("scrub", recv);
   s = str_of(recv);
+  if (s->enc == MRBBC_ENC_BINARY) {
+    *dst = new_str_enc(MRBBC_ENC_BINARY, s->p, s->len);
+    return;
+  }
+  if (s->enc == MRBBC_ENC_USASCII) {
+    repl = "?";
+    repl_len = 1;
+  }
   while (i < s->len) {
-    long span = utf8_span(s->p + i, s->len - i);
+    long span = s->enc == MRBBC_ENC_USASCII ? ((unsigned char)s->p[i] < 0x80 ? 1 : -1) : utf8_span(s->p + i, s->len - i);
     if (span > 0) {
       buf_put(&out, s->p + i, (size_t)span);
       i += span;
@@ -3318,7 +3336,7 @@ void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
       i -= span;
     }
   }
-  *dst = new_str_value(out.p ? out.p : "", (long)out.n);
+  *dst = new_str_enc(s->enc, out.p ? out.p : "", (long)out.n);
   buf_release(&out);
 }
 
@@ -3414,7 +3432,7 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
     return;
   }
   buf_put(&b, str_of(recv)->p + last, (size_t)(len - last));
-  out = new_str_value(b.p ? b.p : "", (long)b.n);
+  out = new_str_enc(str_of(recv)->enc, b.p ? b.p : "", (long)b.n);
   buf_release(&b);
   gc_unprotect(mark);
   *dst = out;
@@ -3423,7 +3441,7 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
 /* the group k of a match, as a String (nil when it did not match) */
 static MV group_str(const MV *s, const OnigRegion *r, long k) {
   if (r->beg[k] < 0) return nil_value();
-  return new_str_value(str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
+  return new_str_enc(str_of(s)->enc, str_of(s)->p + r->beg[k], r->end[k] - r->beg[k]);
 }
 
 /* scan: the matches of pat in recv, each the matched String, or the array of its groups when the pattern has any */
@@ -3446,7 +3464,7 @@ void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
     beg = region->beg[0];
     end = region->end[0];
     if (region->num_regs == 1) {
-      item = new_str_value(str_of(recv)->p + beg, end - beg);
+      item = new_str_enc(str_of(recv)->enc, str_of(recv)->p + beg, end - beg);
     } else {
       int m2;
       item = new_ary_value(region->num_regs - 1);
@@ -3467,8 +3485,8 @@ void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat) {
   *dst = result;
 }
 
-static void push_sub(MV *ary, const char *p, long n) {
-  MV v = new_str_value(p, n);
+static void push_sub(MV *ary, unsigned char enc, const char *p, long n) {
+  MV v = new_str_enc(enc, p, n);
   mrbbc_ary_push(ary, &v);
 }
 
@@ -3487,20 +3505,20 @@ static void str_split_awk(MV *dst, const MV *recv, int64_t limit) {
   while (i < len) {
     long start = i;
     if (limit > 0 && fields == limit) {
-      push_sub(&array, s + start, len - start);
+      push_sub(&array, str_of(recv)->enc, s + start, len - start);
       i = len;
       break;
     }
     while (i < len && !awk_space(s[i])) i++;
-    push_sub(&array, s + start, i - start);
+    push_sub(&array, str_of(recv)->enc, s + start, i - start);
     fields++;
     if (i < len) {
       while (i < len && awk_space(s[i])) i++;
-      if (i == len && limit != 0) push_sub(&array, s + len, 0);
+      if (i == len && limit != 0) push_sub(&array, str_of(recv)->enc, s + len, 0);
     }
   }
   /* all whitespace (no field): CRuby gives one empty field for a non-zero limit, none for zero */
-  if (fields == 1 && len > 0 && limit != 0) push_sub(&array, s + len, 0);
+  if (fields == 1 && len > 0 && limit != 0) push_sub(&array, str_of(recv)->enc, s + len, 0);
   gc_unprotect(root);
   *dst = array;
 }
@@ -3519,7 +3537,7 @@ static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit
   if (limit == 1) {
     MV array = new_ary_value(0);
     int root = gc_protect(&array);
-    if (str_of(recv)->len != 0) push_sub(&array, str_of(recv)->p, str_of(recv)->len);
+    if (str_of(recv)->len != 0) push_sub(&array, str_of(recv)->enc, str_of(recv)->p, str_of(recv)->len);
     gc_unprotect(root);
     *dst = array;
     return;
@@ -3544,7 +3562,7 @@ static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit
     long mb = region->beg[0], me = region->end[0], idx;
     if (start == mb && mb == me) {
       if (last_null == 1) {
-        push_sub(&result, s + beg, utf8_step(s + beg, s + len));
+        push_sub(&result, str_of(recv)->enc, s + beg, utf8_step(s + beg, s + len));
         fields++;
         beg = start;
       } else {
@@ -3553,18 +3571,18 @@ static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit
         continue;
       }
     } else {
-      push_sub(&result, s + beg, mb - beg);
+      push_sub(&result, str_of(recv)->enc, s + beg, mb - beg);
       fields++;
       beg = start = me;
     }
     last_null = 0;
     for (idx = 1; idx < region->num_regs; idx++) {
       if (region->beg[idx] == -1) continue;
-      push_sub(&result, s + region->beg[idx], region->end[idx] - region->beg[idx]);
+      push_sub(&result, str_of(recv)->enc, s + region->beg[idx], region->end[idx] - region->beg[idx]);
     }
   }
   onig_region_free(region, 1);
-  if (len > beg || limit != 0) push_sub(&result, s + beg, len - beg);
+  if (len > beg || limit != 0) push_sub(&result, str_of(recv)->enc, s + beg, len - beg);
   if (limit == 0) {
     while (ary_of(&result)->len > 0 && str_of(&ary_of(&result)->items[ary_of(&result)->len - 1])->len == 0)
       ary_of(&result)->len--;
@@ -3640,7 +3658,7 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
       else if (!range->exclude) end++;
     }
     if (end < first) end = first;
-    if (tag_of(&roots[0]) == MRBBC_STR) roots[2] = new_str_value(str_of(&roots[0])->p + first, (long)(end - first));
+    if (tag_of(&roots[0]) == MRBBC_STR) roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + first, (long)(end - first));
     else {
       roots[2] = new_ary_value((long)(end - first));
       for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
@@ -3703,7 +3721,8 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
       for (i = 0; i <= s->len - pattern->len; i++) {
         if (memcmp(s->p + i, pattern->p, (size_t)pattern->len) == 0) {
           /* String#[] returns a fresh, unfrozen copy, including an empty pattern or frozen receiver/pattern. */
-          r = new_str_value(pattern->p, pattern->len);
+          /* the copy of the argument: CRuby's str_duplicate keeps the pattern's tag, not the receiver's */
+          r = new_str_enc(pattern->enc, pattern->p, pattern->len);
           break;
         }
       }
@@ -3715,7 +3734,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     const MStr *s = str_of(recv);
     long i = (long)int_of(idx);
     if (i < 0) i += s->len;
-    if (i >= 0 && i < s->len) r = new_str_value(s->p + i, 1);
+    if (i >= 0 && i < s->len) r = new_str_enc(s->enc, s->p + i, 1);
     *dst = r;
     return;
   }
@@ -4732,11 +4751,13 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
         return;
       }
       if (which == MRBBC_S_DEL_PREFIX) {
-        *dst = (n <= len && memcmp(p, q, (size_t)n) == 0) ? new_str_value(p + n, len - n) : new_str_value(p, len);
+        *dst = (n <= len && memcmp(p, q, (size_t)n) == 0) ? new_str_enc(str_of(recv)->enc, p + n, len - n)
+                                                          : new_str_enc(str_of(recv)->enc, p, len);
         return;
       }
       if (which == MRBBC_S_DEL_SUFFIX) {
-        *dst = (n <= len && memcmp(p + len - n, q, (size_t)n) == 0) ? new_str_value(p, len - n) : new_str_value(p, len);
+        *dst = (n <= len && memcmp(p + len - n, q, (size_t)n) == 0) ? new_str_enc(str_of(recv)->enc, p, len - n)
+                                                                    : new_str_enc(str_of(recv)->enc, p, len);
         return;
       }
       /* delete_prefix! checks the match first (nil on a frozen string with no match), delete_suffix! the frozen state:
@@ -4770,18 +4791,19 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
           }
         }
         if (at < 0) {
-          head = which == MRBBC_S_PARTITION ? new_str_value(p, len) : new_str_value("", 0);
+          head = which == MRBBC_S_PARTITION ? new_str_enc(str_of(recv)->enc, p, len) : new_str_enc(str_of(recv)->enc, "", 0);
           mark = gc_protect(&head);
-          sep = new_str_value("", 0);
+          sep = new_str_enc(str_of(recv)->enc, "", 0);
           gc_protect(&sep);
-          tail = which == MRBBC_S_PARTITION ? new_str_value("", 0) : new_str_value(p, len);
+          tail = which == MRBBC_S_PARTITION ? new_str_enc(str_of(recv)->enc, "", 0) : new_str_enc(str_of(recv)->enc, p, len);
           gc_protect(&tail);
         } else {
-          head = new_str_value(p, at);
+          head = new_str_enc(str_of(recv)->enc, p, at);
           mark = gc_protect(&head);
-          sep = new_str_value(p + at, n);
+          /* the separator is a copy of the argument, so it keeps the argument's tag (a missing one is the receiver's, empty) */
+          sep = new_str_enc(str_of(arg)->enc, p + at, n);
           gc_protect(&sep);
-          tail = new_str_value(p + at + n, len - at - n);
+          tail = new_str_enc(str_of(recv)->enc, p + at + n, len - at - n);
           gc_protect(&tail);
         }
         out = new_ary_value(3);
@@ -5051,7 +5073,7 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) 
       mrbbc_str_resize(dst, cut);
       return;
     }
-    *dst = new_str_value(p, cut);
+    *dst = new_str_enc(str_of(recv)->enc, p, cut);
     return;
   }
   if (n == 0) {
@@ -5071,7 +5093,7 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) 
       mrbbc_str_resize(dst, cut);
       return;
     }
-    *dst = new_str_value(p, cut);
+    *dst = new_str_enc(str_of(recv)->enc, p, cut);
     return;
   } else {
     const char *q;
@@ -5105,7 +5127,7 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which) 
       mrbbc_str_resize(dst, cut);
       return;
     }
-    *dst = new_str_value(p, cut);
+    *dst = new_str_enc(str_of(recv)->enc, p, cut);
     return;
   }
 }
@@ -5156,7 +5178,7 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
       mrbbc_str_resize(dst, to - from);
       return;
     }
-    *dst = new_str_value(p + from, to - from);
+    *dst = new_str_enc(str_of(recv)->enc, p + from, to - from);
     return;
   }
   {
@@ -5164,7 +5186,7 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
     long k = 0, changed = 0;
     MV out;
     if (!bang) {
-      out = new_str_value(p, len);
+      out = new_str_enc(str_of(recv)->enc, p, len);
       p = str_of(recv)->p;
     } else {
       *dst = *recv;
@@ -5249,7 +5271,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
     if (i < 0) i += len;
     if (n == 1) {
       if (i < 0 || i >= len) *dst = nil_value();
-      else *dst = new_str_value(p + (long)i, 1);
+      else *dst = new_str_enc(str_of(recv)->enc, p + (long)i, 1);
       return;
     }
     if (i < 0 || i > len || l < 0) {
@@ -5257,7 +5279,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       return;
     }
     if (i + l > len) l = len - i;
-    *dst = new_str_value(p + (long)i, (long)l);
+    *dst = new_str_enc(str_of(recv)->enc, p + (long)i, (long)l);
     return;
   }
   {
@@ -5780,7 +5802,7 @@ void mrbbc_str_chars(MV *dst, const MV *recv) {
   roots[0] = *recv;
   roots[1] = new_ary_value(0);
   for (i = 0; i < str_of(&roots[0])->len; i++) {
-    roots[2] = new_str_value(str_of(&roots[0])->p + i, 1);
+    roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1);
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
   *dst = roots[1];
@@ -5894,7 +5916,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   if (method == MRBBC_I_ANY) roots[2] = bool_value(0);
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
-    roots[3] = chars ? new_str_value(str_of(&roots[0])->p + i, 1) :
+    roots[3] = chars ? new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1) :
                bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
                i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
     roots[6] = roots[3];
