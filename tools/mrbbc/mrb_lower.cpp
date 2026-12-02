@@ -2430,6 +2430,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (kind != Kind::Block && ensure_end == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no return");
     if (ensure_raise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
   }
+  // A jump out of a rescue inside an ensure (a method, two regions): the bodies jump past the ensure clause, and the clause runs
+  // first. The jump is held in retpend as target + 2 (0 and 1 are the normal exit and a return) and the clause's exit jump, the
+  // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
+  std::size_t pend_leave = 0;
+  std::set<std::size_t> pend_targets;
+  if (two && kind == Kind::Method) {
+    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+      if (insns[i].pc == ensure_raise && insns[i + 1].op == mrb::OP_JMP) pend_leave = insns[i + 1].pc;
+    }
+    std::size_t leave_end = 0;  // the end of the clause's exit jump: a target at or past it is outside the construct
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave != 0 && in.pc == pend_leave) leave_end = in.pc + in.len;
+    }
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave == 0 || in.pc < rb || in.pc >= ens) continue;
+      if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_JMPIF && in.op != mrb::OP_JMPNOT) continue;
+      const std::size_t t = jump_target(in, s16(in.args[0]));
+      if (t < rb || t >= leave_end) pend_targets.insert(t);
+    }
+  }
   Ctx &oc = c;
   // A block's protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
   // value, a root of the collector; rethome the home, a word); the region's epilogue writes them (root_frame).
@@ -2601,6 +2621,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (two) {
             exit_ok = here == &reg1 ? target == re
                                     : (target == two_pcs.nomatch || target == ens || target == reg2.end);
+          }
+          if (!exit_ok && pend_targets.count(target) != 0) {
+            here->exits.insert(target);  // a held jump (pend_targets): the dispatch runs the ensure clause first
+            return std::string("\"x") + std::to_string(target) + "\"";
           }
           if (!exit_ok) {
             throw Refused("refused: a jump out of an ensure-protected body (pc " + std::to_string(in.pc) + " to " +
@@ -3551,6 +3575,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       case mrb::OP_JMP:
       case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
+        if (in.pc == pend_leave && !pend_targets.empty()) {
+          // the ensure clause's exit: a jump held in retpend (its target + 2) is taken here, otherwise the clause falls through
+          const std::string rp = c.fresh(), v = c.fresh();
+          c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+          c.line("(let " + v + " long (load long " + rp + "))");
+          for (std::size_t t : pend_targets) {
+            const std::string hit = c.fresh();
+            c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
+            c.line("(if " + hit + " (then (goto " + lbl(t) + ")))");
+          }
+        }
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
@@ -3733,6 +3768,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (k == r->end) continue;
       const std::string hit = c.fresh();
       c.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
+      if (pend_targets.count(k) != 0) {
+        const std::string rp = c.fresh();
+        c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+        c.line("(if " + hit + " (then (store long " + rp + " (const long " + std::to_string(k + 2) + ")) (goto " + lbl(ens) + ")))");
+        continue;
+      }
       c.line("(if " + hit + " (then (goto " + lbl(k) + ")))");
     }
     c.line("(goto " + lbl(r->end) + ")");
