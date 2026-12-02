@@ -5531,6 +5531,31 @@ use_problem = lambda do |name, use|
     (fn['params'] || '').to_s.split(',').map { |p| p.strip[INT_PARAM_RE, 1] }.compact.to_set
   end
 
+  # A macro (#define) whose body has a refused use keeps the CRuby text of that use, which fails in every expansion with a cascade.
+  # Its replacement becomes an undefined identifier named for the macro, so each expansion fails with that name, and the reason is
+  # the refusal in REFUSALS.txt. A refusal in a stubbed function is not a macro error (its text is gone), and is not changed.
+  def refused_macro_bodies_pass
+    refs = @refusals.select { |r| r['file'] && r['file'] != '(gem)' && r['pos'] && !(@stubbed || []).include?([r["file"], r["line"]]) }
+    refs.group_by { |r| r['file'] }.each do |rel, rs|
+      seen = Set.new
+      rs.each do |r|
+        d = define_at(rel, r['pos'])
+        next unless d
+        name, dstart, dend = d[0], d[1], d[2]
+        next if seen.include?([name, dstart])
+        seen << [name, dstart]
+        text = @files[rel]['text']
+        m = /\A[ \t]*#[ \t]*define[ \t]+#{Regexp.escape(name)}(?:\([^)]*\))?/.match(text[dstart...dend].to_s)
+        next unless m
+        bs = dstart + m.end(0)
+        next unless dend > bs
+        reason = r['reason'].to_s.gsub(/[\\"*\/\n]/, ' ').strip[0, 160]
+        @edits[rel].drop(@edits[rel].overlapping(bs, dend))
+        @edits[rel].add(bs, dend, " (nfcx_refused_#{name} /* refused: #{reason} */) ")
+      end
+    end
+  end
+
   def value_cast_int_param_stuck_pass
     @files.each_key do |rel|
       mv = @files[rel]['masked']
@@ -10468,6 +10493,7 @@ end
     integer_return_pass
     # last: a (T *)v cast that the passes above did not cover (the ensure and protect data are theirs)
     value_to_pointer_cast_pass
+    refused_macro_bodies_pass
     @dead_inits.each do |d|
       @edits[d['file']].add(d['hstart'], d['hstart'],
                             "#if 0  /* BC2CPP-MRBGEM: not the extension entry; CRuby never calls it */\n")
