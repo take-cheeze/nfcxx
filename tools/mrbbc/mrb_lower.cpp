@@ -2178,7 +2178,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
   if (!irep.catches.empty() && !rescue_region(irep, kind) && !rescue_ensure_region(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
-    refuse_or_record(fname, mname, std::string("refused: ") + what + " has a catch table");
+    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries)");
   }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER

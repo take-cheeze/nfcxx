@@ -6337,6 +6337,8 @@ static const char *host_string(const MV *v, int path) {
  * empty line), nothing for no argument. Any other value is not lowered (its to_s may be the program's). The result is nil. */
 static void host_put_bytes(int fd, const char *p, long len) {
   long sent = 0;
+  /* Kernel#puts writes through stdio (buffered): flush it first, so the output keeps the order of the calls */
+  if (fd == 1) fflush(stdout);
   while (sent < len) {
     unsigned int chunk = (unsigned int)(len - sent > 1048576 ? 1048576 : len - sent);
     long n = mrbbc_uv_write(fd, p + sent, chunk);
@@ -6377,6 +6379,7 @@ static void host_read(MV *dst, int fd, int owned) {
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
   const MStr *s = str_of(data);
   long sent = 0, n = 1;
+  if (fd == 1) fflush(stdout); /* puts' stdio buffer goes first */
   int closed = 0;
   while (sent < s->len) {
     unsigned int chunk = (unsigned int)(s->len - sent > 1048576 ? 1048576 : s->len - sent);
