@@ -1358,6 +1358,14 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
   for (k = 0; k < nd; k++) c->disp[k + 1] = ((MV *const *)pdisp)[k];
 }
 
+static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+
+/* b.call(args) on a block parameter (a method's &b): the block is yielded; a nil block is NoMethodError, as mruby's call on nil. */
+void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc) {
+  if (tag_of(blk) != MRBBC_BLK) no_method("call", blk);
+  mrbbc_yield(ret, blk, argv, argc);
+}
+
 /* The disp array of a block value (its frames past the creator), for the block's function. */
 MV *mrbbc_blk_disp(const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
