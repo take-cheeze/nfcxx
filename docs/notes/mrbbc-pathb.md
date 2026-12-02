@@ -220,8 +220,8 @@ the bytes under the tag. Limitation: a derived String (a slice, a concatenation,
 receiver's tag; the test only checks receivers tagged directly. `encode` is not implemented.
 
 `tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
-constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name`, `to_s` and
-`inspect` of an Encoding object are not implemented yet. 6 probes, 6 comparisons across the layouts and GC modes.
+constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name` and `to_s` of an Encoding object give its name (`tests/bc2cpp/mrbbc_encoding_names.rb`, 6 probes, 6 comparisons).
+`inspect` is not implemented yet, and neither is `encode`.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport

@@ -3788,6 +3788,11 @@ static void init_encodings(MClass *c) {
   mrbbc_gc_leave(&frame);
 }
 
+/* An Encoding object (one of the builtin Encoding class's instances). */
+static int is_encoding_object(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_ENCODING);
+}
+
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
@@ -3848,7 +3853,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_NAME:
-      /* this mruby (4.0) defines no Module#name, so every receiver raises NoMethodError, as it does */
+      /* an Encoding object's name (its @name); otherwise this mruby (4.0) defines no Module#name, so every other receiver
+       * raises NoMethodError, as it does */
+      if (is_encoding_object(recv)) {
+        mrbbc_getiv(&r, recv, "@name");
+        break;
+      }
       no_method("name", recv);
       break;
     case MRBBC_M_SUPERCLASS:
@@ -3888,6 +3898,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = *recv;
       break;
     case MRBBC_M_TO_S:
+      if (is_encoding_object(recv)) {
+        mrbbc_getiv(&r, recv, "@name");
+        break;
+      }
       switch (tag_of(recv)) {
         case MRBBC_STR: r = *recv; break;
         case MRBBC_NIL: r = new_str_value("", 0); break;
