@@ -50,6 +50,14 @@ typedef struct Str {
   char chars[];
 } Str;
 
+/* An Array: the elements follow the size and capacity (see the array helpers). */
+typedef struct Arr {
+  Hdr h;
+  long size;
+  long cap;
+  LO data[];
+} Arr;
+
 /* Bignums carry their rc in the header before the mpz. */
 #ifdef LEANRT_HAVE_GMP
 typedef struct BigNum {
@@ -146,6 +154,10 @@ static void free_obj(LO w) {
 #else
     free(h);
 #endif
+  } else if (h->kind == LEANRT_ARRAY) {
+    Arr *a = (Arr *)h;
+    for (long i = 0; i < a->size; i++) leanrt_dec(&a->data[i]);
+    free(a);
   } else if (h->kind == LEANRT_STRING) {
     free(h);
   }
@@ -198,6 +210,116 @@ void leanrt_string_append(LO *dst, LO *argv) {
   LO a = argv[0], b = argv[1];
   if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("append of a non-String value");
   *dst = new_str(str_chars(a), str_len(a), str_chars(b), str_len(b));
+}
+
+/* Arrays. An Array is one block: header, size, capacity, then the elements (each owned by the array). Every
+ * helper below owns its arguments (argv): the lowering moves an argument that dies at the call and incs the
+ * others. So an exclusive array (count 1) is updated in place; a shared one is copied, and the copy incs the
+ * elements it shares. Indices are small Nats; a big or non-scalar index is out of range. */
+static Arr *arr_new(long cap) {
+  Arr *a = malloc(sizeof(Arr) + (size_t)cap * sizeof(LO));
+  if (!a) leanrt_panic("out of memory");
+  a->h.rc = 1;
+  a->h.kind = LEANRT_ARRAY;
+  a->size = 0;
+  a->cap = cap;
+  return a;
+}
+
+static Arr *arr_of(LO w) {
+  if (!is_kind(w, LEANRT_ARRAY)) leanrt_panic("array operation on a non-Array value");
+  return (Arr *)(uintptr_t)w;
+}
+
+/* The array's index argument as a long (-1 when it is not a small Nat). */
+static long arr_index(LO w) {
+  if (LEANRT_IS_HEAP(w) || (w & 1) == 0) return -1;
+  return (long)(w >> 1);
+}
+
+/* An owned array that may be updated: itself when exclusive and large enough, else a copy with room for `need`.
+ * The copy shares the elements (incs them) and gives up the caller's reference to the original. */
+static Arr *arr_unshare(Arr *a, long need) {
+  if (a->h.rc == 1) {
+    if (need > a->cap) {
+      long cap = need > 2 * a->cap ? need : 2 * a->cap;
+      a = realloc(a, sizeof(Arr) + (size_t)cap * sizeof(LO));
+      if (!a) leanrt_panic("out of memory");
+      a->cap = cap;
+    }
+    return a;
+  }
+  long cap = need > a->size ? need : a->size;
+  if (cap < 4) cap = 4;
+  Arr *b = arr_new(cap);
+  for (long i = 0; i < a->size; i++) {
+    b->data[i] = a->data[i];
+    leanrt_inc(&b->data[i]);
+  }
+  b->size = a->size;
+  a->h.rc--;  /* shared, so the count stays positive */
+  return b;
+}
+
+void leanrt_array_mk_empty(LO *dst, LO *argv) {
+  long cap = arr_index(argv[0]);
+  leanrt_dec(&argv[0]);
+  if (cap < 0) cap = 0;
+  *dst = (LO)(uintptr_t)arr_new(cap);
+}
+
+void leanrt_array_push(LO *dst, LO *argv) {
+  Arr *a = arr_unshare(arr_of(argv[0]), 0);
+  if (a->size + 1 > a->cap) a = arr_unshare(a, a->size + 1);
+  a->data[a->size++] = argv[1];  /* the element's reference moves into the array */
+  *dst = (LO)(uintptr_t)a;
+}
+
+void leanrt_array_size(LO *dst, LO *argv) {
+  long n = arr_of(argv[0])->size;
+  leanrt_dec(&argv[0]);
+  *dst = (LO)((uint64_t)n << 1 | 1);
+}
+
+void leanrt_array_get(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i < 0 || i >= a->size) leanrt_panic("Array.get: index out of range");
+  LO e = a->data[i];
+  leanrt_inc(&e);
+  leanrt_dec(&argv[0]);
+  *dst = e;
+}
+
+void leanrt_array_getd(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  LO e;
+  if (i >= 0 && i < a->size) {
+    e = a->data[i];
+    leanrt_inc(&e);
+    leanrt_dec(&argv[2]);
+  } else {
+    e = argv[2];  /* the default moves out */
+  }
+  leanrt_dec(&argv[0]);
+  *dst = e;
+}
+
+/* Array.set (a Fin index, always in range) and Array.set! (out of range: the array is returned unchanged). */
+void leanrt_array_set(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i < 0 || i >= a->size) {
+    leanrt_dec(&argv[2]);
+    *dst = argv[0];
+    return;
+  }
+  a = arr_unshare(a, a->size);
+  LO old = a->data[i];
+  a->data[i] = argv[2];
+  leanrt_dec(&old);
+  *dst = (LO)(uintptr_t)a;
 }
 
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
