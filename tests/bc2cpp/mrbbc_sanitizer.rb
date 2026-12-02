@@ -6,7 +6,7 @@ require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 root = File.expand_path('../..', __dir__)
-fixtures = %w[string_split string_split_empty string_split_limit array_include array_pop array_include_mutation]
+fixtures = %w[string_split string_split_empty string_split_limit string_split_limit_space array_include array_pop array_include_mutation]
 checks = 0
 Dir.mktmpdir('mrbbc-sanitizer') do |dir|
   fixtures.each do |name|
@@ -28,8 +28,7 @@ Dir.mktmpdir('mrbbc-sanitizer') do |dir|
     end
   end
   %w[8 4 16].each do |value|
-    { 'array_pop_frozen' => 'FrozenError', 'string_split_limit_type' => 'TypeError',
-      'string_split_limit_space' => 'NotImplementedError' }.each do |name, error_class|
+    { 'array_pop_frozen' => 'FrozenError', 'string_split_limit_type' => 'TypeError' }.each do |name, error_class|
       source = File.join(root, "tests/mrbbc/lower/rterr/#{name}.rb")
       exe = ScriptWorldMrbbcBuild.build(sources: [source], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, error, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)

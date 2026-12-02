@@ -11,6 +11,33 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the cases
+# are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc cpp_feature_report: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/cpp_feature_report.mrbbc.cases
+  c=tests/bc2cpp/cpp_feature
+  {
+    echo "$c/checklist.tsv $c/results.tsv"
+    echo "$c/checklist_pipe.tsv $c/results_pipe.tsv"   # a `|` in a version cell becomes &#124;
+    echo "$c/checklist.tsv $c/results_pipe.tsv"
+    for f in short unknown_key unknown_route duplicate; do
+      echo "$c/checklist.tsv $c/results_$f.tsv"        # each one an error: a message on stderr, status 1
+    done
+    echo "$c/checklist.tsv"                              # the usage line, status 1
+    echo "$c/checklist.tsv $c/results.tsv extra"         # the usage line
+    echo "$c/no_such.tsv $c/results.tsv"                 # a missing file: main reports it, status 1
+    echo "$c/checklist.tsv $c/no_such.tsv"
+  } > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/cpp-feature-report.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "$c/checklist.tsv $c/results.tsv" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc cpp_feature_report: the cases differ"; exit 1; }
+  echo "PASS mrbbc cpp_feature_report"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp cpp-feature-report: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
