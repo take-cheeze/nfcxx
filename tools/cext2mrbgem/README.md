@@ -109,9 +109,11 @@ What differs from the regex scan, and why:
   take them: `rb_ivar_set`'s value (`Monitor#value=`, the value is returned after the set), `rb_class_new_instance`'s class
   argument (a `Mutex` looked up into a local), and `rb_ary_includes` under `!` (wrapped in `RTEST`). The last one is a gap in
   the converter: a VALUE used as a truth value through `!` is not refused (only `RB_(UN)LIKELY` and `?:` are checked), so
-  the compile check is what catches it. Still open, pending a decision on the threading design: the
-  `NIO_Selector_*_synchronized` helpers (function pointers passed to `NIO_Selector_synchronize`, which the non-retaining
-  check cannot prove), `rb_thread_call_without_gvl` at file scope with `RUBY_UBF_IO`, and `rb_ensure`.
+  the compile check is what catches it. nio4r's `NIO_Selector_monitor_callback` (the libev watcher callback, stored by
+  `ev_io_init`) is accepted with `--method-scope-fn`: the assertion holds because ev_run is called only from
+  `NIO_Selector_select`, a method call, so the callback runs inside a call that sets the state global. Still open, pending a
+  decision on the threading design: `rb_thread_call_without_gvl` at file scope with `RUBY_UBF_IO` (libev's poll), the
+  `NIO_Selector_*_synchronized` helpers and `rb_ensure`.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.

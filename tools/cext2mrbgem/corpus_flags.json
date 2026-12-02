@@ -19,7 +19,9 @@
     "--replace",
     "if (!rb_ary_includes(NIO_Selector_supported_backends(CLASS_OF(self)), backend)) {=>if (!RTEST(rb_ary_includes(NIO_Selector_supported_backends(CLASS_OF(self)), backend))) {",
     "--replace",
-    "lock = rb_class_new_instance(0, 0, rb_const_get(rb_cObject, rb_intern(\"Mutex\")));=>{ VALUE nfcx_mutex_class = rb_const_get(rb_cObject, rb_intern(\"Mutex\")); lock = rb_class_new_instance(0, 0, nfcx_mutex_class); }"
+    "lock = rb_class_new_instance(0, 0, rb_const_get(rb_cObject, rb_intern(\"Mutex\")));=>{ VALUE nfcx_mutex_class = rb_const_get(rb_cObject, rb_intern(\"Mutex\")); lock = rb_class_new_instance(0, 0, nfcx_mutex_class); }",
+    "--method-scope-fn",
+    "NIO_Selector_monitor_callback"
   ],
   "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK"],
   "bigdecimal": [
