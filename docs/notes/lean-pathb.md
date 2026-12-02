@@ -363,8 +363,9 @@ with outputs checked against Lean AOT on the same source; best of 5, wall clock)
 | list (400k map, filter, fold) | 89 ms | 122 ms |
 | acc (400k structure fold) | 84 ms | 55 ms |
 
-Allocation microbenchmark (5M constructor pairs, allocLoop/mkP/pget, `LEANTIER=0` not needed): 1.57B instructions
-and about 75 ms against Lean's 1.06B and about 65 ms; most of the remaining cost is in the loop body.
+Allocation microbenchmark (a loop building and reading constructor pairs): 1.57B instructions against Lean AOT's
+1.06B (callgrind, instruction counts only; no wall-clock figure is recorded for this one). About 85% of the
+instructions are in the loop body and 14% in `free_obj`.
 
 Open gaps, in rough order of payoff:
 
