@@ -1942,10 +1942,15 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   return out.str();
 }
 
-// A method whose catch table is one `rescue` handler is lowered with a protected region (lower_irep). Any other catch table
-// (an ensure, several handlers, a block or a body that is not a method) is refused.
+// A method whose catch table is one `rescue` (type 0) or `ensure` (type 1) handler is lowered with a protected region
+// (lower_irep). Any other catch table (several handlers, a block or a body that is not a method) is refused.
 bool rescue_region(const mrb::Irep &irep, Kind kind) {
-  return (kind == Kind::Method || kind == Kind::Main) && irep.catches.size() == 1 && irep.catches[0].type == 0;
+  return (kind == Kind::Method || kind == Kind::Main) && irep.catches.size() == 1 &&
+         (irep.catches[0].type == 0 || irep.catches[0].type == 1);
+}
+// The region's handler is an ensure clause (type 1): it runs on every exit of the body and re-raises the body's error.
+bool ensure_region(const mrb::Irep &irep, Kind kind) {
+  return rescue_region(irep, kind) && irep.catches[0].type == 1;
 }
 
 // Lowers one irep to the function `fname` and appends it to sh.functions.
@@ -1979,6 +1984,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // The protected region [rb, re) of the rescue handler, whose entry is rt (byte offsets, as the pcs are). Its code is a
   // separate function (fname_r) that mrbbc_protect runs; the handler starts at rt, outside the region.
   const bool rescue = rescue_region(irep, kind);
+  const bool ensure = ensure_region(irep, kind);
   std::size_t rb = 0, re = 0, rt = 0;
   if (rescue) {
     rb = irep.catches[0].begin;
@@ -1986,7 +1992,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rt = irep.catches[0].target;
     if (!(rb > 0 && rb < re && re <= rt) || !starts.count(rb) || !(starts.count(re) || re == irep.iseq.size()) ||
         !starts.count(rt)) {
-      throw std::runtime_error("malformed: the rescue handler of " + fname + " does not bound instructions");
+      throw std::runtime_error("malformed: the handler of " + fname + " does not bound instructions");
     }
   }
 
@@ -2044,6 +2050,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
   // The protected region's function (rescue only) shares the frame with this one: it reads the registers through the
   // pointer that the region's data record holds. Instructions in [rb, re) go to it, the rest to c (kept as oc).
+  // The ensure handler's trailing RETURN: the first RETURN after the first RAISEIF at or past the handler. The clause's
+  // normal path ends with it; a return out of the body reaches it with retpend set and keeps the value already in ret.
+  std::size_t ensure_end = 0;
+  if (ensure) {
+    bool past_raise = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc < rt) continue;
+      if (in.op == mrb::OP_RAISEIF) past_raise = true;
+      else if (past_raise && (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK)) {
+        ensure_end = in.pc;
+        break;
+      }
+    }
+    if (ensure_end == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no return");
+  }
   Ctx rc(sh, irep, kind, frame_regs);
   rc.given = c.given;
   rc.kdict = c.kdict;
@@ -2072,6 +2093,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
     oc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
     oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    if (ensure) {
+      // no return out of the body is pending yet (the handler's trailing RETURN checks it)
+      const std::string rp = oc.fresh();
+      oc.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+      oc.line("(store long " + rp + " (const long 0))");
+    }
     const std::string pd = oc.fresh(), pe = oc.fresh(), ps = oc.fresh(), okf = oc.fresh();
     oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
     oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
@@ -2082,9 +2109,34 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.line("(goto " + lbl(rt) + ")");
   };
 
+  // A RETURN (or RETURN_BLK in a method) of the code past the body: the ensure clause's own return clears retpend and
+  // sets ret; the handler's trailing return keeps ret when a return out of the body is pending. Elsewhere it is the copy.
+  auto emit_return = [&](Ctx &c, std::size_t pc, const std::string &val) {
+    if (!ensure || pc < rt) {
+      c.line("(copy " + vsize() + " %0 " + val + ")");
+      c.line("(return)");
+      return;
+    }
+    const std::string rp = c.fresh();
+    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+    if (pc == ensure_end) {
+      const std::string v = c.fresh(), pend = c.fresh();
+      c.line("(let " + v + " long (load long " + rp + "))");
+      c.line("(let " + pend + " bool (eq long " + v + " (const long 1)))");
+      c.line("(if " + pend + " (then (return)))");
+    } else {
+      c.line("(store long " + rp + " (const long 0))");
+    }
+    c.line("(copy " + vsize() + " %0 " + val + ")");
+    c.line("(return)");
+  };
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
-    if (rescue && in.pc == rb) emit_protect();
+    if (rescue && in.pc == rb) {
+      // a jump from outside to the region's first instruction lands here, before the protect call (jump_to)
+      oc.body << "  (label \"p" << rb << "\")\n";
+      emit_protect();
+    }
     const bool in_region = rescue && in.pc >= rb && in.pc < re;
     Ctx &c = in_region ? rc : oc;
     c.pc = in.pc;
@@ -2105,10 +2157,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const bool target_in = target >= rb && target < re;
         // a region's exit goes through a trampoline that records the target as its status (emit_region_exits)
         if (in_region && !target_in) {
+          if (ensure) throw Refused("refused: a jump out of an ensure-protected body (pc " + std::to_string(in.pc) + ")");
           region_exits.insert(target);
           return std::string("\"x") + std::to_string(target) + "\"";
         }
         if (!in_region && target_in) {
+          if (target == rb) return std::string("\"p") + std::to_string(rb) + "\"";
           throw Refused("refused: a jump into the protected region (pc " + std::to_string(in.pc) + " to " +
                         std::to_string(target) + ")");
         }
@@ -2942,14 +2996,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       case mrb::OP_RETURN:
         // a block's RETURN is local to the block (next); the return out of a block is RETURN_BLK
-        c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
-        c.line("(return)");
+        emit_return(c, in.pc, c.reg(x[0]));
         break;
       case mrb::OP_RETURN_BLK:
         // vm.c's OP_RETURN_BLK takes NORMAL_RETURN for strict method procs. mrbc emits it for returns inside loops too.
         if (kind == Kind::Method) {
-          c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
-          c.line("(return)");
+          emit_return(c, in.pc, c.reg(x[0]));
           break;
         }
         // return from a block: the value becomes the pending return of the block's home (the method it was made in), and
@@ -2992,7 +3044,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (!rescue || in_region) {
           throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
         }
-        if (in.op == mrb::OP_EXCEPT) {
+        if (ensure && in.op == mrb::OP_EXCEPT) {
+          c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
+        } else if (ensure && in.op == mrb::OP_RAISEIF) {
+          c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"rerr\"))");
+        } else if (in.op == mrb::OP_EXCEPT) {
           c.line("(eval (call void &\"mrbbc_rescue_class\" " + c.reg(x[0]) + " $\"rerr\"))");
         } else if (in.op == mrb::OP_RESCUE) {
           // R[b] = R[a] is a subclass of R[b] (R[a] is the class EXCEPT loaded)
@@ -3039,7 +3095,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
     c.line("(let " + st + " long (load long " + sp + "))");
     c.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
-    c.line("(if " + back + " (then (return)))");
+    if (ensure) {
+      // a return out of the body runs the clause first; the handler's trailing RETURN then returns the value in ret
+      const std::string rp = c.fresh();
+      c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+      c.line("(if " + back + " (then (store long " + rp + " (const long 1))))");
+      c.line("(if " + back + " (then (goto " + lbl(rt) + ")))");
+    } else {
+      c.line("(if " + back + " (then (return)))");
+    }
     c.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
     c.line("(if " + fell + " (then (goto " + lbl(re) + ")))");
     for (std::size_t k : region_exits) {
@@ -3072,6 +3136,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // error mrbbc_protect records (MrbbcCallError, 96 + 256 bytes)
     fn << "  (slot \"rdata\" (struct \"MV\") 64 8)\n";
     fn << "  (slot \"rerr\" (struct \"MV\") 352 8)\n";
+    if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
   }
   fn << body << ")\n";
   sh.functions += fn.str();

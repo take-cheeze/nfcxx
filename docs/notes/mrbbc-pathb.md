@@ -413,8 +413,9 @@ and refusal cases in all layouts with normal/stress GC; its nine positive messag
 against the pinned interpreter.
 
 Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. A method's single `rescue` clause is lowered as a protected region (see the rescue paragraph below); catch tables
-for ensure, several handlers, and blocks or class bodies remain refused, as do exception instances and the wider exception
+coercion are explicitly refused. A method's single `rescue` or `ensure` clause is lowered as a protected region (see the rescue paragraph below); a
+`ensure` clause runs on the body's normal exit and on a return out of it, and re-raises the body's error. Catch tables
+with several handlers, and blocks or class bodies, remain refused, as do exception instances and the wider exception
 API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
 
 ### Native SSA tokenizer and integer Range slices
@@ -514,7 +515,8 @@ unchanged when no handler is active.
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
-Refused: `ensure`, a rescue in a block or a class body, a jump into a region from outside it, `Exception.new` and custom
+Refused: an `ensure` with a `break` or `next` out of its body, a rescue or ensure in a block or a class body, a jump into
+a region from outside it other than to its first instruction, `Exception.new` and custom
 exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
 
@@ -1144,7 +1146,8 @@ closed default proc are lowered here too. A block call's fall-through out of a p
 exit trampoline, as every other exit does.
 
 Still refused: nested rescue clauses (a rescue inside another rescue's region, or a `break` out of a region in a loop),
-`ensure`, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
+an `ensure` with a `rescue` in the same method (two catch entries, which needs nested regions), an `ensure` with a jump out
+of its body, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ## Deviations from mruby
 
