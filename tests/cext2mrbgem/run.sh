@@ -1432,6 +1432,13 @@ else
   echo "SKIP [$leg] ensure harness: no built fork at $enc_mr"
 fi
 
+# 2m. a body whose braces balance only with one #if branch compiled (each branch opens its own "if (...) {" and they share one closing
+# brace) cannot be replaced: an #error at its opening brace carries the reason, and the refusal is recorded
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_unbalanced_if tools/cext2mrbgem/fixtures/api_unbalanced_if/ext/api_unbalanced_if "$work/api_unbalanced_if" > "$work/api_unbalanced_if.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -qF '#error "BC2CPP-MRBGEM refused ub_check: the braces of the body do not balance across #if branches' "$work/api_unbalanced_if/src/api_unbalanced_if.c"
+check grep -q 'api_unbalanced_if.c:12  rb_raise  needs the mruby state' "$work/api_unbalanced_if/REFUSALS.txt"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
