@@ -1185,10 +1185,18 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
   -- targets resolve without a pre-scan (three tiny dead functions when unused).
   -- The first requested name is fun 0, the entry the driver runs: the compiler may list lifted lambdas first.
-  let order : Array Name :=
+  let order0 : Array Name :=
     match names[0]? with
     | some e => if unit.order.contains e then #[e] ++ unit.order.filter (· != e) else unit.order
     | none => unit.order
+  -- An IO entry (its declared type is `IO _`) takes the world token, which the driver does not pass: fun 0 is a
+  -- wrapper that runs it on a fresh world and returns its result (the EStateM.Result the driver prints).
+  let entryIO ← match names[0]? with
+    | some e => do
+      let info ← getConstInfo e
+      pure (info.type.getAppFn.isConstOf ``IO)
+    | none => pure false
+  let order : Array Name := if entryIO then #[`__entry_io] ++ order0 else order0
   let wrapBase := order.size
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0
@@ -1212,6 +1220,11 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
       | _, _ => none
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
+    if m == `__entry_io then
+      -- fun 0 (IO entry): run the entry (its index below) on the world token, return its result.
+      let target := idx[names[0]!]?.getD 0
+      forms := forms.push s!"(fun __entry_io (params) (locals 3)\n(world 0)\n(call 1 {target} 0)\n(return 1))"
+      continue
     match unit.decls[m]? with
     | none => throwError s!"refused: internal error (missing {m})"
     | some d =>
