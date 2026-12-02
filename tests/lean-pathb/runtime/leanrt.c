@@ -422,16 +422,41 @@ void leanrt_capture(LO *dst, long i, LO *v) {
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
 
+/* Apply a closure to nargs arguments (borrowed, like the captures). Fewer than it still needs: a new closure with
+ * the captures and arguments (the new closure takes its own references). Exactly what it needs: call it. More: call
+ * it with what it needs, then apply the result to the rest (the result is released after that). */
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
   if (!is_kind(*fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
   Clo *c = (Clo *)(uintptr_t)*fn;
-  if (c->ncaps + nargs != c->arity) leanrt_panic("arity mismatch in function application");
+  long need = c->arity - c->ncaps;
+  if (nargs < need) {
+    LO nc = 0;
+    leanrt_closure(&nc, c->fn, c->arity, c->ncaps + nargs);
+    Clo *d = (Clo *)(uintptr_t)nc;
+    for (long i = 0; i < c->ncaps; i++) {
+      d->caps[i] = c->caps[i];
+      leanrt_inc(&d->caps[i]);
+    }
+    for (long i = 0; i < nargs; i++) {
+      d->caps[c->ncaps + i] = args[i];
+      leanrt_inc(&d->caps[c->ncaps + i]);
+    }
+    *dst = nc;
+    return;
+  }
   LO *full = malloc((size_t)c->arity * sizeof(LO));
   if (!full && c->arity > 0) leanrt_panic("out of memory");
   for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
-  for (long i = 0; i < nargs; i++) full[c->ncaps + i] = args[i];
-  leanf_apply(c->fn, dst, full);
+  for (long i = 0; i < need; i++) full[c->ncaps + i] = args[i];
+  LO r = 0;
+  leanf_apply(c->fn, &r, full);
   free(full);
+  if (nargs == need) {
+    *dst = r;
+    return;
+  }
+  leanrt_apply(dst, &r, nargs - need, args + need);
+  leanrt_dec(&r);
 }
 
 /* World token: unique per call (a counter). The IR boxes it as a scalar. */
