@@ -268,7 +268,9 @@
   ],
   "racc": [
     "--define",
-    "RACC_INFO_VERSION=1.8.1"
+    "RACC_INFO_VERSION=1.8.1",
+    "--replace",
+    "#define RACC_VERSION STRINGIZE(RACC_INFO_VERSION)=>#define RACC_VERSION \"1.8.1\""
   ],
   "fast_blank": [
     "--define",

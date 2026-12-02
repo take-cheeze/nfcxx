@@ -140,6 +140,13 @@ What differs from the regex scan, and why:
   fall from 135 to 73, but two compile errors appear: a VALUE compared with a constant (`buffer.c`, `NO_MAPPED_STRING`, which
   the converter does not refuse, as it does not refuse VALUE truth tests either), and `READ_VAL`/`READ_CAST_BLOCK_OR_RETURN_EOF`,
   nested macros whose expansion needs the global state, which the macro-acceptance rule does not accept.
+- Refusal-resolving round 2: (a) a macro whose body is a call of a mapped VALUE-returning API (racc's
+  `vFINAL_TOKEN = INT2FIX(FINAL_TOKEN)`) is a VALUE operand, so the identity pass (`mrb_value_identical`) applies to its
+  comparisons; (b) a refusal stub of a function returning `ID` returns 0 (the stub had `(ID){0}`, which the fork has no type for);
+  (c) racc's `RACC_VERSION` (`STRINGIZE` of an unquoted version, which the fork does not define) is a corpus `--replace`. racc's
+  compile errors go from 13 to 6: the rest is CRuby's block machinery (`rb_block_call`, `RB_BLOCK_CALL_FUNC_ARGLIST`,
+  `rb_iter_break`, `rb_catch`: a C block for the fork's procs is not modelled) and `SHIFT(v, act, ERROR_TOKEN, val)`, an integer
+  passed as a VALUE.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
