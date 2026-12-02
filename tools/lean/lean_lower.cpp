@@ -2076,7 +2076,116 @@ static std::string dump_arm(const std::vector<Op> &ops) {
 
 static std::string dump_ops(const Fun &f) { return dump_arm(f.ops); }
 
-std::string lower_module(const Lcnf &mod, const std::string &source_name) {
+// Small-function inlining, before lowering. A call to a straight-line, non-recursive function with at most
+// kInlineMaxOps ops is replaced by a renamed copy of its body. Each parameter becomes a copy of its argument (a new
+// reference, released by the liveness release like any other value), the callee's own slots become fresh slots of
+// the caller, and its return becomes a copy into the call's dst. One round, on the callees as they were before.
+namespace {
+constexpr std::size_t kInlineMaxOps = 16;
+
+bool inline_kind_ok(Op::Kind k) {
+  switch (k) {
+    case Op::Kind::Const: case Op::Kind::Add: case Op::Kind::Sub: case Op::Kind::Mul: case Op::Kind::Div:
+    case Op::Kind::Mod: case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Call: case Op::Kind::Pap:
+    case Op::Kind::Apply: case Op::Kind::Extern: case Op::Kind::World: case Op::Kind::Tagof: case Op::Kind::Ctor:
+    case Op::Kind::Proj: case Op::Kind::Ctag: case Op::Kind::Copy: case Op::Kind::Str:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool inline_candidate(const Fun &callee, std::size_t self, std::size_t callee_index) {
+  if (callee_index == self || callee.ops.empty() || callee.ops.size() > kInlineMaxOps) return false;
+  if (callee.ops.back().kind != Op::Kind::Return) return false;
+  for (std::size_t i = 0; i + 1 < callee.ops.size(); ++i) {
+    const Op &c = callee.ops[i];
+    if (!inline_kind_ok(c.kind)) return false;
+    if (c.kind == Op::Kind::Call && (std::size_t)c.a == callee_index) return false;  // a recursive call
+  }
+  return true;
+}
+
+// The slot fields of an op (its tag, field index and fun index are not slots and stay as they are).
+Op rename_op(const Op &c, long base) {
+  Op r = c;
+  auto S = [&](long s) { return s < 0 ? s : s + base; };
+  switch (c.kind) {
+    case Op::Kind::Add: case Op::Kind::Sub: case Op::Kind::Mul: case Op::Kind::Div: case Op::Kind::Mod:
+    case Op::Kind::Eq: case Op::Kind::Lt:
+      r.dst = S(c.dst); r.a = S(c.a); r.b = S(c.b);
+      break;
+    case Op::Kind::Call: case Op::Kind::Pap: case Op::Kind::Extern: case Op::Kind::Ctor:
+      r.dst = S(c.dst);
+      for (long &a : r.args) a = S(a);
+      break;
+    case Op::Kind::Apply:
+      r.dst = S(c.dst); r.a = S(c.a);
+      for (long &a : r.args) a = S(a);
+      break;
+    case Op::Kind::Tagof: case Op::Kind::Ctag: case Op::Kind::Copy: case Op::Kind::Proj:
+      r.dst = S(c.dst); r.a = S(c.a);
+      break;
+    default:  // Const, World, Str: dst only
+      r.dst = S(c.dst);
+      break;
+  }
+  return r;
+}
+
+void inline_ops(std::vector<Op> &ops, Fun &caller, std::size_t self, const std::vector<Fun> &orig) {
+  std::vector<Op> out;
+  out.reserve(ops.size());
+  for (Op o : ops) {
+    if (o.kind == Op::Kind::If) {
+      inline_ops(o.then_ops, caller, self, orig);
+      inline_ops(o.else_ops, caller, self, orig);
+    } else if (o.kind == Op::Kind::Switch) {
+      for (auto &c : o.cases) inline_ops(c.second, caller, self, orig);
+      inline_ops(o.default_ops, caller, self, orig);
+    } else if (o.kind == Op::Kind::Loop) {
+      inline_ops(o.body_ops, caller, self, orig);
+      inline_ops(o.step_ops, caller, self, orig);
+    }
+    if (o.kind == Op::Kind::Call && (std::size_t)o.a < orig.size() && inline_candidate(orig[(std::size_t)o.a], self, (std::size_t)o.a) &&
+        o.args.size() == orig[(std::size_t)o.a].params.size()) {
+      bool erased = false;
+      for (long a : o.args) erased = erased || a < 0;
+      if (!erased) {
+        const Fun &callee = orig[(std::size_t)o.a];
+        const long base = (long)caller.nlocals;
+        caller.nlocals += callee.nlocals;
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          Op cp;
+          cp.kind = Op::Kind::Copy;
+          cp.dst = base + (long)i;
+          cp.a = o.args[i];
+          out.push_back(cp);
+        }
+        for (std::size_t i = 0; i + 1 < callee.ops.size(); ++i) out.push_back(rename_op(callee.ops[i], base));
+        Op ret;
+        ret.kind = Op::Kind::Copy;
+        ret.dst = o.dst;
+        ret.a = base + callee.ops.back().dst;
+        out.push_back(ret);
+        continue;
+      }
+    }
+    out.push_back(std::move(o));
+  }
+  ops = std::move(out);
+}
+
+void inline_small_calls(Lcnf &mod) {
+  if (getenv("LEAN_PATHB_NOINLINE_SMALL")) return;
+  const std::vector<Fun> orig = mod.fns;
+  for (std::size_t k = 0; k < mod.fns.size(); ++k) inline_ops(mod.fns[k].ops, mod.fns[k], k, orig);
+}
+}  // namespace
+
+std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
+  Lcnf mod = mod_in;
+  inline_small_calls(mod);
   std::ostringstream out;
   out << "(ir-module \"" << ir_escape(source_name) << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4)"
       << " (double 8) (long_double 16)))\n";
