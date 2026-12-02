@@ -62,7 +62,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -632,6 +632,13 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "valid_encoding?") code = kMValidEncoding;
   else if (name == "encoding") code = kMEncoding;
   else if (name == "~") code = kMInvert;
+  else if (name == "zero?") code = kMZeroP;
+  else if (name == "to_f") code = kMToF;
+  else if (name == "infinite?") code = kMInfiniteP;
+  else if (name == "-@") code = kMUminus;
+  else if (name == "nan?") code = kMNanP;
+  else if (name == "truncate") code = kMTruncate;
+  else if (name == "clear") code = kMClear;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -861,11 +868,11 @@ std::uint32_t callspan(std::uint32_t c) { return (c & 0x0fu) + 2u * (c >> 4); }
 // copies it into the parameter's local with MOVE (a copy that is not read is fine), and any other instruction that names a
 // register holding it (an operand equal to it, or a call whose registers a..a+n+k+2 span it: SEND, SENDB, SSEND, SSENDB,
 // SUPER, BLKCALL) reads it, and the body is refused (a block is not an object the program can hold).
-bool block_param_unread(const mrb::Irep &body, const Params &p) {
-  if (!p.blk) return true;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
-  // the registers that hold the block: the parameter's slot, and each register a MOVE copies one of them into
-  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(p.block_slot())};
+const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);
+
+// The registers that hold the block of a body's &b parameter (its slot, and each register a MOVE copies one of them into).
+std::set<std::uint32_t> block_holds(const std::vector<mrb::Insn> &insns, long slot) {
+  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(slot)};
   for (bool grew = true; grew;) {
     grew = false;
     for (const mrb::Insn &in : insns) {
@@ -875,14 +882,67 @@ bool block_param_unread(const mrb::Irep &body, const Params &p) {
       }
     }
   }
+  return holds;
+}
+
+// Whether operand i of an instruction is a register. The operands of symbols, constants, pool entries, immediates, upvar indexes
+// and levels, lambda and class and method bodies are not (for example GETCONST's symbol, or ADDI's immediate, which can equal
+// the register number of a block). Any other operand is taken to be a register.
+bool register_operand(const mrb::Insn &in, std::size_t i) {
+  switch (in.op) {
+    case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
+    case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_GETGV: case mrb::OP_SETGV: case mrb::OP_GETSV: case mrb::OP_SETSV:
+    case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_GETCV: case mrb::OP_SETCV: case mrb::OP_GETCONST:
+    case mrb::OP_SETCONST: case mrb::OP_GETMCNST: case mrb::OP_SETMCNST: case mrb::OP_ADDI: case mrb::OP_SUBI:
+    case mrb::OP_ADDILV: case mrb::OP_SUBILV: case mrb::OP_ARGARY: case mrb::OP_BLOCK: case mrb::OP_METHOD:
+    case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_EXEC: case mrb::OP_ALIAS: case mrb::OP_UNDEF:
+      return i != 1;
+    case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR: case mrb::OP_LAMBDA: case mrb::OP_APOST:
+      return i == 0;
+    case mrb::OP_AREF:
+      return i != 2;
+    case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
+      return i == 0;
+    default:
+      return true;
+  }
+}
+
+// call_ok: the body is a method, whose block register is set from the method's block at entry, so `b.call(args)` on that
+// register is a yield of the block (lower_irep's SEND case). A block's block parameter is not set up in a register.
+bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
+  if (!p.blk) return true;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::set<std::uint32_t> holds = block_holds(insns, p.block_slot());
+  // a b.call(args) on a holding register leaves its result there (lower_irep), so the register holds the block only before that
+  // call: call_result maps each such register to the pc of its last call
+  std::map<std::uint32_t, std::size_t> call_result;
+  for (const mrb::Insn &in : insns) {
+    if (call_ok && in.op == mrb::OP_SEND && holds.count(in.args[0]) != 0 && sym_at(body, in.args[1], in.pc) == "call" &&
+        (in.args[2] >> 4) == 0) {
+      call_result[in.args[0]] = in.pc;
+    }
+  }
+  auto holding = [&](std::uint32_t r, std::size_t pc) {
+    if (holds.count(r) == 0) return false;
+    const auto it = call_result.find(r);
+    return it == call_result.end() || pc <= it->second;
+  };
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
     if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
+    if (call_ok && in.op == mrb::OP_SEND && call_result.count(in.args[0]) != 0 && call_result.at(in.args[0]) == in.pc) {
+      // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
+      for (std::uint32_t r : holds) {
+        if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holding(r, in.pc)) return false;
+      }
+      continue;
+    }
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) continue;  // the operand is an offset
     // the operands are registers, except the offset of a conditional jump after its register
     const std::size_t nops = (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) ? 1 : in.args.size();
     for (std::size_t i = 0; i < nops; ++i) {
-      if (holds.count(in.args[i]) != 0) return false;
+      if (register_operand(in, i) && holding(in.args[i], in.pc)) return false;
     }
     std::uint32_t a = in.args.empty() ? 0 : in.args[0], span = 0;
     bool is_call = true;
@@ -899,7 +959,7 @@ bool block_param_unread(const mrb::Irep &body, const Params &p) {
     }
     if (!is_call) continue;
     for (std::uint32_t r : holds) {
-      if (a <= r && r <= a + span + 2) return false;
+      if (a <= r && r <= a + span + 2 && holding(r, in.pc)) return false;
     }
   }
   return true;
@@ -1197,7 +1257,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       add_def(in.args[2], in.args[1], in.pc, true);
     } else if (const mrb::Insn *def = wide_def(insns, i)) {
       add_def(in.args[1], def->args[1], in.pc, false);
-    } else if (in.op == mrb::OP_BLOCK) {
+    } else if (in.op == mrb::OP_BLOCK || in.op == mrb::OP_LAMBDA) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (sh.block_ids.count(body) == 0) {
         sh.block_ids[body] = static_cast<int>(sh.blocks.size());
@@ -1646,7 +1706,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "group_by" || name == "transform_values" || name == "to_h" ||
+                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" ||
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
@@ -1666,6 +1726,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool enum_pairs = !has_blk && n == 0 && k == 0 && name == "each_with_index";
   // any? without a block: a truthy element of an Array, or a non-empty Hash (mrbbc_any)
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
+  // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
+  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14 && !dispatch;
+  // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
+  const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
+  const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
+  // [x].pack(fmt) and str.unpack1(fmt): only the "f" format (a float32 of a double; mrbbc_pack, mrbbc_unpack1)
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
+  // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
+  const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
+  // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
+  const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1680,7 +1751,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !between && !chars_plain)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1842,7 +1913,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
-                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : 11;
+                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1859,6 +1930,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (fetch_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (chars_plain) {
+    c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (between) {
+    c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (pack_one) {
+    c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (fetch_dflt) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (blk_call) {
+    const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
   } else if (any_plain) {
     c.line("(eval (call void &\"mrbbc_any\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (enum_pairs) {
@@ -2169,13 +2255,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
   if (!irep.catches.empty() && !rescue_region(irep, kind) && !rescue_ensure_region(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
-    refuse_or_record(fname, mname, std::string("refused: ") + what + " has a catch table");
+    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries)");
   }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
   if (kind == Kind::Method || kind == Kind::Block) {
-    if (!body_params(irep, pr) || !block_param_unread(irep, pr)) {
+    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method)) {
       refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
     }
     if (kind == Kind::Block && pr.noblock) {
@@ -2448,6 +2534,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("  (return)))");
     }
   };
+  // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
+  const std::set<std::uint32_t> blk_holds = kind == Kind::Method && pr.blk ? block_holds(insns, pr.block_slot()) : std::set<std::uint32_t>();
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     for (Region *r : regions) {
@@ -2732,7 +2820,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Main && kind != Kind::Class) refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
         Params bp;
-        if (!body_params(body, bp) || !block_param_unread(body, bp)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
+        if (!body_params(body, bp) || !block_param_unread(body, bp, true)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
         // the counts of vm.c's check: the required and post parameters at least, and the rest's -1 or the most (the
         // required, optional and post ones); the flags: bit 0 says the method takes keyword arguments, bit 1 that it has
         // only required parameters (vm.c's ENTER fast path, see fast_params)
@@ -2754,10 +2842,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
+      case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
-        // R[a] = a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
+        // R[a] = a lambda (OP_LAMBDA) or a block (OP_BLOCK) made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
+        // a lambda's return and break leave the lambda, not its home (the block semantics here); refused, not guessed
+        if (in.op == mrb::OP_LAMBDA) {
+          for (const mrb::Insn &b : mrb::decode_iseq(body)) {
+            // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
+            const bool explicit_return = b.op == mrb::OP_RETURN && b.args.size() > 1 && b.args[1] != 0;
+            if (explicit_return || b.op == mrb::OP_RETURN_BLK || b.op == mrb::OP_BREAK)
+              throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          }
+        }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
         if (sh.depth.at(&body) > kMaxDepth) {
@@ -3165,6 +3263,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
+        // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
+        if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(block_reg(x[0], n, k)) + ")");
+          break;
+        }
+        // Kernel#Float of one argument (mrbbc_kernel_float): a number, or a String read strictly
+        if (name == "Float" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_float\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
         // Kernel#Integer of one or two arguments (a String with an optional base, or a number): mrbbc_kernel_integer
         if (name == "Integer" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -3210,10 +3319,41 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block
+        if (in.op == mrb::OP_SEND && k == 0 && name == "call" && blk_holds.count(x[0]) != 0) {
+          const std::string argv = "argv" + std::to_string(in.pc);
+          c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
+          for (unsigned i = 1; i <= n; ++i) {
+            const std::string p = c.fresh();
+            c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * i) + "))");
+            c.line("(copy " + vsize() + " " + p + " " + c.reg(x[0] + i) + ")");
+          }
+          c.line("(eval (call void &\"mrbbc_call_block\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " $\"" + argv +
+                 "\" (const long " + num(n) + ")))");
+          emit_unwind_check(c);
+          break;
+        }
         // the class variable test of defined?(@@x): the scope in R[a] (its receiver), the Symbol in R[a+1]
         if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
+        }
+        // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
+        // select of the same register, the chains of the native worlds). Any other use is refused, not approximated.
+        if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          bool consumed = false;
+          // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
+          for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE) continue;
+            if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+                nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              consumed = nn == "all?" || nn == "map" || nn == "select";
+            }
+            break;
+          }
+          if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
         }
         SendMode mode = SendMode::kDirect;
         if (send_family(name, mode) && sh.defined.count(name) == 0) {

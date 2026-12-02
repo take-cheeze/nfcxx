@@ -137,15 +137,40 @@ void leanrt_dec(LO *o) {
 }
 
 static void free_obj(LO w) {
+tail_free:;
   Hdr *h = hdr_of(w);
   if (h->kind == LEANRT_CTOR) {
     Ctor *c = (Ctor *)h;
-    for (long i = 0; i < c->nfields; i++) leanrt_dec(&c->fields[i]);
-    cell_free(leanrt_pool_ctor, c, c->nfields > 0 ? (size_t)c->nfields : 1);
+    long nf = c->nfields;
+    LO tail = 0;
+    for (long i = 0; i < nf; i++) {
+      LO f = c->fields[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+        if (tail) free_obj(tail);
+        tail = f;
+      }
+    }
+    cell_free(leanrt_pool_ctor, c, nf > 0 ? (size_t)nf : 1);
+    if (tail) {
+      w = tail;
+      goto tail_free;
+    }
   } else if (h->kind == LEANRT_CLOSURE) {
     Clo *c = (Clo *)h;
-    for (long i = 0; i < c->ncaps; i++) leanrt_dec(&c->caps[i]);
-    cell_free(g_free_clo, c, c->ncaps > 0 ? (size_t)c->ncaps : 1);
+    long nc = c->ncaps;
+    LO tail = 0;
+    for (long i = 0; i < nc; i++) {
+      LO f = c->caps[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+        if (tail) free_obj(tail);
+        tail = f;
+      }
+    }
+    cell_free(g_free_clo, c, nc > 0 ? (size_t)nc : 1);
+    if (tail) {
+      w = tail;
+      goto tail_free;
+    }
   } else if (h->kind == LEANRT_BIGNUM) {
 #ifdef LEANRT_HAVE_GMP
     BigNum *b = (BigNum *)h;
@@ -156,7 +181,10 @@ static void free_obj(LO w) {
 #endif
   } else if (h->kind == LEANRT_ARRAY) {
     Arr *a = (Arr *)h;
-    for (long i = 0; i < a->size; i++) leanrt_dec(&a->data[i]);
+    for (long i = 0; i < a->size; i++) {
+      LO f = a->data[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
+    }
     free(a);
   } else if (h->kind == LEANRT_STRING) {
     free(h);
@@ -267,6 +295,20 @@ void leanrt_array_mk_empty(LO *dst, LO *argv) {
   if (cap < 0) cap = 0;
   *dst = (LO)(uintptr_t)arr_new(cap);
 }
+
+/* Fin.instOfNat bound value (argv): the Nat value modulo the bound (a Fin is its value). */
+void leanrt_fin_ofnat(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[1], &argv[0]); }
+
+/* Nat.decLt a b, Nat.decLe a b as calls with their two arguments (argv): the Bool results. a <= b is not (b < a). */
+void leanrt_nat_declt(LO *dst, LO *argv) { leanrt_nat_lt(dst, &argv[0], &argv[1]); }
+void leanrt_nat_decle(LO *dst, LO *argv) {
+  LO r = 0;
+  leanrt_nat_lt(&r, &argv[1], &argv[0]);
+  *dst = LEANRT_BOX(1 - LEANRT_UNBOX(r));
+}
+
+/* DecidableEq Nat as a call with its two arguments (argv): the Bool of a = b. */
+void leanrt_nat_deceq(LO *dst, LO *argv) { leanrt_nat_eq(dst, &argv[0], &argv[1]); }
 
 void leanrt_array_push(LO *dst, LO *argv) {
   Arr *a = arr_unshare(arr_of(argv[0]), 0);
@@ -530,13 +572,14 @@ void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
     *dst = nc;
     return;
   }
-  LO *full = malloc((size_t)c->arity * sizeof(LO));
+  LO buf[16];
+  LO *full = c->arity <= 16 ? buf : malloc((size_t)c->arity * sizeof(LO));
   if (!full && c->arity > 0) leanrt_panic("out of memory");
   for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
   for (long i = 0; i < need; i++) full[c->ncaps + i] = args[i];
   LO r = 0;
   leanf_apply(c->fn, &r, full);
-  free(full);
+  if (c->arity > 16) free(full);
   if (nargs == need) {
     *dst = r;
     return;
@@ -1080,6 +1123,7 @@ typedef struct TierCtx {
   long fn_id;
   int lab;
   int failed;
+  int has_ret;
   /* loop context stack for break/continue (goto-based loops, matching the
    * generic lowering where continue runs step first). */
   int loop_exit[16];
@@ -1119,8 +1163,11 @@ static int tier_expect(TierTok *toks, int ntok, int *pos, int kind) {
 
 static int tier_slot_ok(TierCtx *c, long s) { return s >= 0 && s < c->nlocal; }
 
-/* (dec s) before overwrite, mirroring the generic path (frees old bignums). */
-static void tier_dec(TierCtx *c, long d) { TEMIT(c, "leanrt_dec(&s[%ld]);\n", d); }
+/* (dec s) before overwrite, mirroring the generic path (frees old bignums).
+ * Copy to a scratch LO inside the cold branch so sN never has its address taken. */
+static void tier_dec(TierCtx *c, long d) {
+  TEMIT(c, "if(!(s%ld&1)&&s%ld){LO _t=s%ld;leanrt_dec(&_t);}\n", d, d, d);
+}
 
 static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
   while (pos < ntok) {
@@ -1145,9 +1192,9 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       }
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       tier_dec(c, d);
-      if (is_bool) TEMIT(c, "s[%ld]=(((LO)%ld)<<1)|1;t[%ld]=1;\n", d, v, d);
-      else if (is_unit) TEMIT(c, "s[%ld]=1;t[%ld]=1;\n", d, d);
-      else TEMIT(c, "s[%ld]=(((LO)%ld)<<1)|1;t[%ld]=1;\n", d, v, d);
+      if (is_bool) TEMIT(c, "s%ld=(((LO)%ld)<<1)|1;\n", d, v);
+      else if (is_unit) TEMIT(c, "s%ld=1;\n", d);
+      else TEMIT(c, "s%ld=(((LO)%ld)<<1)|1;\n", d, v);
     } else if (!strcmp(op, "add") || !strcmp(op, "sub") || !strcmp(op, "mul") || !strcmp(op, "div") ||
                !strcmp(op, "mod") || !strcmp(op, "eq") || !strcmp(op, "lt")) {
       long d = tier_tok_long(toks, ntok, &pos);
@@ -1156,25 +1203,28 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (d == -2 || a == -2 || b == -2) return -1;
       if (!tier_slot_ok(c, d) || !tier_slot_ok(c, a) || !tier_slot_ok(c, b)) return -1;
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
-      tier_dec(c, d);
       if (!strcmp(op, "eq") || !strcmp(op, "lt")) {
-        TEMIT(c, "{long x=(long)(s[%ld]>>1),y=(long)(s[%ld]>>1);int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
-        TEMIT(c, "if(ok){s[%ld]=(((LO)((x%sy)?1:0))<<1)|1;t[%ld]=1;}\n", d,
-              !strcmp(op, "eq") ? "=" : "<", d);
-        TEMIT(c, "else{LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(int)(s[%ld]&1);}}\n", a, b, op,
-              d, d, d);
+        TEMIT(c, "{LO _a=s%ld,_b=s%ld,_r;if((_a&_b)&1){long x=(long)(_a>>1),y=(long)(_b>>1);_r=(((LO)((x%sy)?1:0))<<1)|1;}\n",
+              a, b, !strcmp(op, "eq") ? "==" : "<");
+        TEMIT(c, "else{leanrt_nat_%s(&_r,&_a,&_b);}\n", op);
+        tier_dec(c, d);
+        TEMIT(c, "s%ld=_r;}\n", d);
       } else {
-        TEMIT(c, "{__int128 x=(__int128)(s[%ld]>>1),y=(__int128)(s[%ld]>>1),r;int ok=t[%ld]==1&&t[%ld]==1;\n", a, b, a, b);
-        TEMIT(c, "if(ok){");
-        if (!strcmp(op, "add")) TEMIT(c, "r=x+y;");
-        else if (!strcmp(op, "sub")) TEMIT(c, "r=x-y;if(r<0)r=0;");
-        else if (!strcmp(op, "mul")) TEMIT(c, "r=x*y;");
-        else if (!strcmp(op, "div")) TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x/y;");
-        else TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");r=x%%y;");
-        TEMIT(c, "if(r>=0&&r<=0x7FFFFFFFFFFFFFFFLL){s[%ld]=(((LO)(long)r)<<1)|1;t[%ld]=1;}\n", d, d);
-        TEMIT(c, "else ok=0;}\n");
-        TEMIT(c, "if(!ok){LO A=s[%ld],B=s[%ld];leanrt_nat_%s(&s[%ld],&A,&B);t[%ld]=(int)(s[%ld]&1);}}\n", a,
-              b, op, d, d, d);
+        TEMIT(c, "{LO _a=s%ld,_b=s%ld,_r;int ok=(_a&_b)&1;\n", a, b);
+        TEMIT(c, "if(ok){long x=(long)(_a>>1),y=(long)(_b>>1),r;\n");
+        if (!strcmp(op, "add"))
+          TEMIT(c, "if(!__builtin_add_overflow(x,y,&r)){_r=(((LO)r)<<1)|1;}else ok=0;");
+        else if (!strcmp(op, "sub"))
+          TEMIT(c, "r=x>=y?x-y:0;_r=(((LO)r)<<1)|1;");
+        else if (!strcmp(op, "mul"))
+          TEMIT(c, "if(!__builtin_mul_overflow(x,y,&r)){_r=(((LO)r)<<1)|1;}else ok=0;");
+        else if (!strcmp(op, "div"))
+          TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");_r=(((LO)(x/y))<<1)|1;");
+        else
+          TEMIT(c, "if(y==0)leanrt_panic(\"division by zero\");_r=(((LO)(x%%y))<<1)|1;");
+        TEMIT(c, "}\nif(!ok){leanrt_nat_%s(&_r,&_a,&_b);}\n", op);
+        tier_dec(c, d);
+        TEMIT(c, "s%ld=_r;}\n", d);
       }
     } else if (!strcmp(op, "call")) {
       long d = tier_tok_long(toks, ntok, &pos);
@@ -1192,29 +1242,28 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       }
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       /* argv borrows from s[] (valid for the call); callee owns via entry incs. */
-      tier_dec(c, d);
-      TEMIT(c, "{LO av[%d];\n", nargs > 0 ? nargs : 1);
-      TEMIT(c, "for(long k=0;k<%d;k++)av[k]=0;\n", nargs);
+      TEMIT(c, "{extern void leanf_%ld(LO*,LO*);LO av[%d],_cr=0;\n", f, nargs > 0 ? nargs : 1);
       for (int i = 0; i < nargs; i++) {
         if (args[i] < 0) {
           TEMIT(c, "av[%d]=1;\n", i);
         } else {
           if (!tier_slot_ok(c, args[i])) return -1;
-          TEMIT(c, "av[%d]=s[%ld];\n", i, args[i]);
+          TEMIT(c, "av[%d]=s%ld;\n", i, args[i]);
         }
       }
-      TEMIT(c, "leanrt_note_call(%ld);leanf_%ld(&s[%ld],av);t[%ld]=(int)(s[%ld]&1);}\n", f, f,
-            d, d, d);
+      if (f == c->fn_id) {
+        TEMIT(c, "if(!leanf_%ld_tier(&_cr,av))leanf_%ld(&_cr,av);\n", f, f);
+      } else {
+        TEMIT(c, "if(!leanrt_call_try(%ld,&_cr,av))leanf_%ld(&_cr,av);\n", f, f);
+      }
+      tier_dec(c, d);
+      TEMIT(c, "s%ld=_cr;}\n", d);
     } else if (!strcmp(op, "return")) {
       long d = tier_tok_long(toks, ntok, &pos);
       if (d == -2 || !tier_slot_ok(c, d)) return -1;
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
-      /* Ownership moves to the caller: inc, then release every other slot.
-       * No closing brace here: tier_gen closes the function once at the end
-       * (returns may nest inside arms; trailing code after them parses but
-       * never runs). */
-      TEMIT(c, "*d=s[%ld];leanrt_inc(d);for(i=0;i<%ld;i++){if(i!=%ld)leanrt_dec(&s[i]);}return 1;\n", d,
-            c->nlocal, d);
+      c->has_ret = 1;
+      TEMIT(c, "_ret=s%ld;if(!(_ret&1)&&_ret)leanrt_inc(&_ret);goto _cleanup;\n", d);
     } else if (!strcmp(op, "copy")) {
       long d = tier_tok_long(toks, ntok, &pos);
       long s0 = tier_tok_long(toks, ntok, &pos);
@@ -1222,24 +1271,24 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
       if (d != s0) {
         tier_dec(c, d);
-        TEMIT(c, "s[%ld]=s[%ld];leanrt_inc(&s[%ld]);\n", d, s0, d);
+        TEMIT(c, "s%ld=s%ld;if(!(s%ld&1)&&s%ld){LO _t=s%ld;leanrt_inc(&_t);}\n", d, s0, d, d, d);
       }
     } else if (!strcmp(op, "inc")) {
       long d = tier_tok_long(toks, ntok, &pos);
       if (d == -2 || !tier_slot_ok(c, d)) return -1;
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
-      TEMIT(c, "leanrt_inc(&s[%ld]);\n", d);
+      TEMIT(c, "if(!(s%ld&1)&&s%ld){LO _t=s%ld;leanrt_inc(&_t);}\n", d, d, d);
     } else if (!strcmp(op, "dec")) {
       long d = tier_tok_long(toks, ntok, &pos);
       if (d == -2 || !tier_slot_ok(c, d)) return -1;
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
-      TEMIT(c, "leanrt_dec(&s[%ld]);\n", d);
+      TEMIT(c, "if(!(s%ld&1)&&s%ld){LO _t=s%ld;leanrt_dec(&_t);s%ld=_t;}\n", d, d, d, d);
     } else if (!strcmp(op, "if")) {
       long cond = tier_tok_long(toks, ntok, &pos);
       if (cond == -2 || !tier_slot_ok(c, cond)) return -1;
       /* (if C (then T...) [(else E...)]). Match generic semantics: trap on
        * non-small conditions (the generic emits an unreachable guard). */
-      TEMIT(c, "{if(!(s[%ld]&1))leanrt_panic(\"tier: non-small if\");if(s[%ld]>>1){\n", cond, cond);
+      TEMIT(c, "{if(!(s%ld&1))leanrt_panic(\"tier: non-small if\");if(s%ld>>1){\n", cond, cond);
       pos = tier_emit_branch(c, toks, ntok, pos, "then");
       if (pos < 0) return -1;
       if (pos < ntok && toks[pos].kind == 0) {
@@ -1262,7 +1311,7 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
       if (tier_expect(toks, ntok, &pos, 0) < 0) return -1; /* (body */
       if (pos >= ntok || toks[pos].kind != 2 || strcmp(toks[pos].text, "body")) return -1;
       pos++;
-      TEMIT(c, "{long sv;if(!(s[%ld]&1))leanrt_panic(\"tier: non-small switch\");sv=(long)(s[%ld]>>1);\n", v, v);
+      TEMIT(c, "{long sv;if(!(s%ld&1))leanrt_panic(\"tier: non-small switch\");sv=(long)(s%ld>>1);\n", v, v);
       TEMIT(c, "switch(sv){\n");
       c->sw_depth++;
       while (pos < ntok && toks[pos].kind == 0) {
@@ -1410,33 +1459,36 @@ static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
   EMIT("extern void leanrt_nat_mul(LO*,LO*,LO*);\nextern void leanrt_nat_div(LO*,LO*,LO*);\n");
   EMIT("extern void leanrt_nat_mod(LO*,LO*,LO*);\nextern void leanrt_nat_eq(LO*,LO*,LO*);\n");
   EMIT("extern void leanrt_nat_lt(LO*,LO*,LO*);\nextern void leanrt_panic(const char*);\n");
-  EMIT("extern void leanrt_note_call(long);\nextern int leanrt_tier_try(long,LO*,LO*);\n");
-  EMIT("extern void leanrt_register_ops(long,const char*);\n");
-  for (long k = 0; k < 256; k++) EMIT("extern void leanf_%ld(LO*,LO*);\n", k);
-  EMIT("int leanf_%ld_tier(LO*d,LO*g){LO s[%ld];int t[%ld];long i;\n", fn_id, nlocal > 0 ? nlocal : 1,
-       nlocal > 0 ? nlocal : 1);
+  EMIT("extern int leanrt_call_try(long,LO*,LO*);\n");
+  EMIT("int leanf_%ld_tier(LO*d,LO*g){\n", fn_id);
+  long nslot = nlocal > 0 ? nlocal : 1;
+  EMIT("LO ");
+  for (long i = 0; i < nslot; i++) EMIT("%ss%ld=0", i ? "," : "", i);
+  EMIT(",_ret=0;\n");
   // Entry guard: all params small-Nat, else miss to generic. This also means
   // entry copies need no incs (smalls); bignums allocated mid-tier are owned
   // by their slots and released by dec-before-write/exit decs.
-  EMIT("for(i=0;i<%ld;i++){if(!(g[i]&1))return 0;s[i]=g[i];t[i]=1;}\n", nparam);
-  EMIT("for(;i<%ld;i++){s[i]=0;t[i]=0;}\n", nlocal);
+  for (long i = 0; i < nparam; i++) {
+    EMIT("if(!(g[%ld]&1))return 0;s%ld=g[%ld];\n", i, i, i);
+  }
   TierTok toks[4096];
   int ntok = tier_lex(body, toks, 4096);
   if (ntok < 0) return -1;
   TierCtx ctx;
   ctx.src = src; ctx.cap = cap; ctx.n = n;
-  ctx.nlocal = nlocal; ctx.fn_id = fn_id; ctx.lab = 0; ctx.failed = 0;
+  ctx.nlocal = nlocal; ctx.fn_id = fn_id; ctx.lab = 0; ctx.failed = 0; ctx.has_ret = 0;
   ctx.loop_depth = 0; ctx.sw_depth = 0;
   int end = tier_emit_ops(&ctx, toks, ntok, 0);
   if (end < 0 || ctx.failed) return -1;
-  /* Close the tier function (emission may have returned early from nested
-   * positions; the C return inside is unreachable here but harmless). */
   n = ctx.n;
-  {
-    int w = snprintf(src + n, n < cap ? cap - n : 0, "}\n");
-    if (w < 0 || n + (size_t)w >= cap) return -1;
-    n += (size_t)w;
+  if (ctx.has_ret) {
+    EMIT("_cleanup:\n");
+    for (long i = 0; i < nlocal; i++) EMIT("if(!(s%ld&1)&&s%ld){LO _t=s%ld;leanrt_dec(&_t);}\n", i, i, i);
+    EMIT("*d=_ret;return 1;\n");
+  } else {
+    EMIT("return 0;\n");
   }
+  EMIT("}\n");
   return (int)n;
 #undef EMIT
 }
@@ -1444,7 +1496,7 @@ static int tier_gen(const char *ops, long fn_id, char *src, size_t cap) {
 static int tier_compile(long fn_id) {
   const char *ops = g_tier[fn_id].ops;
   if (!ops) return -1;
-  char src[65536];
+  char src[131072];
   if (tier_gen(ops, fn_id, src, sizeof src) < 0) return -1;
   char hex[33];
   tier_hash(src, hex);
@@ -1593,4 +1645,4 @@ LO leanrt_ctor3_v(long tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, 
 LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag, &a, &b, &c, &e); return d; }
 LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
-void leanrt_free_heap_v(LO v) { leanrt_free_heap(&v); }
+void leanrt_free_heap_v(LO v) { free_obj(v); }
