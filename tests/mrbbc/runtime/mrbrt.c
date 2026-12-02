@@ -4001,6 +4001,32 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_CLEAR:
+      /* Array#clear and Hash#clear: empty, and the receiver is the result */
+      if (tag_of(recv) == MRBBC_ARY) ary_of(recv)->len = 0;
+      else if (tag_of(recv) == MRBBC_HASH) hash_of(recv)->len = 0;
+      else no_method("clear", recv);
+      r = *recv;
+      break;
+    case MRBBC_M_TRUNCATE:
+      /* Float#truncate (toward zero, as to_i; a FloatDomainError for NaN and the infinities) and Integer#truncate (itself) */
+      if (tag_of(recv) == MRBBC_FLT) r = flo_to_int(flt_of(recv));
+      else if (tag_of(recv) == MRBBC_INT) r = *recv;
+      else no_method("truncate", recv);
+      break;
+    case MRBBC_M_NAN_P:
+      /* Float#nan? only (Integer has no nan? in CRuby) */
+      if (tag_of(recv) == MRBBC_FLT) r = bool_value(isnan(flt_of(recv)));
+      else no_method("nan?", recv);
+      break;
+    case MRBBC_M_UMINUS:
+      /* -x for an Integer (an overflow of the most negative int64 is not lowered) and a Float */
+      if (tag_of(recv) == MRBBC_INT) {
+        if (int_of(recv) == INT64_MIN) mrbbc_raise("NotImplementedError", "-@ of the most negative Integer is not lowered yet");
+        r = int_value(-int_of(recv));
+      } else if (tag_of(recv) == MRBBC_FLT) r = flt_value(-flt_of(recv));
+      else no_method("-@", recv);
+      break;
     case MRBBC_M_INFINITE_P:
       /* Float#infinite?: 1, -1, or nil (an Integer is never infinite) */
       if (tag_of(recv) == MRBBC_FLT) {
@@ -5518,6 +5544,45 @@ static void hash_transform_values(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* String#each_char without a block: the one-byte Strings of the receiver, in order (as mrbbc_iter's each_char yields them) */
+void mrbbc_str_chars(MV *dst, const MV *recv) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "each_char");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  for (i = 0; i < str_of(&roots[0])->len; i++) {
+    roots[2] = new_str_value(str_of(&roots[0])->p + i, 1);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#all? { |x| ... }: false at the first falsy block result (the loop stops there), else true */
+static void ary_all(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  mrbbc_set_bool(&roots[2], 1);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
+      mrbbc_set_bool(&roots[2], 0);
+      break;
+    }
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
@@ -5528,7 +5593,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
                      method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
-                     method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" : chars ? "each_char" : "each_byte";
+                     method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" :
+                     method == MRBBC_I_ALL ? "all?" : chars ? "each_char" : "each_byte";
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
@@ -5552,6 +5618,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
     else *dst = mapped[1];
     mrbbc_gc_leave(&mframe);
+    return;
+  }
+  if (method == MRBBC_I_ALL && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    ary_all(dst, recv, blk);
     return;
   }
   if (method == MRBBC_I_GROUP_BY && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
@@ -5856,6 +5926,24 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt) {
   *dst = new_str_value(bytes, (long)sizeof bytes);
 }
 
+void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  int truth;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = *lo;
+  roots[2] = *hi;
+  mrbbc_binop(7, &roots[3], &roots[0], &roots[1]); /* recv >= lo (kOpGe) */
+  truth = mrbbc_truthy_ptr(&roots[3]);
+  if (truth) {
+    mrbbc_binop(5, &roots[3], &roots[0], &roots[2]); /* recv <= hi (kOpLe) */
+    truth = mrbbc_truthy_ptr(&roots[3]);
+  }
+  mrbbc_set_bool(dst, truth);
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
   float f;
   if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
@@ -5891,6 +5979,41 @@ void mrbbc_any(MV *dst, const MV *recv) {
 }
 
 /* Array#to_h without a block: each element is a [key, value] pair (CRuby's messages for a bad element). A Hash is its own to_h. */
+void mrbbc_kernel_float(MV *dst, MV *argv, long argc) {
+  const MV *v = &argv[1];
+  (void)argc;
+  if (tag_of(v) == MRBBC_FLT) { *dst = *v; return; }
+  if (tag_of(v) == MRBBC_INT) { *dst = flt_value((double)int_of(v)); return; }
+  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
+  if (tag_of(v) == MRBBC_STR) {
+    const MStr *s = str_of(v);
+    char buf[128];
+    char *end = NULL;
+    double d;
+    long i = 0, j = s->len;
+    while (i < j && awk_space(s->p[i])) i++;
+    while (j > i && awk_space(s->p[j - 1])) j--;
+    if (j - i <= 0 || (long)(j - i) >= (long)sizeof buf) mrbbc_raise("ArgumentError", "invalid value for Float()");
+    memcpy(buf, s->p + i, (size_t)(j - i));
+    buf[j - i] = '\0';
+    for (long k = 0; buf[k]; k++) {
+      if (buf[k] == '_' || buf[k] == 'n' || buf[k] == 'N' || buf[k] == 'i' || buf[k] == 'I' || buf[k] == 'x' || buf[k] == 'X' ||
+          buf[k] == 'p' || buf[k] == 'P')
+        mrbbc_raise("NotImplementedError", "Float() of this text is not lowered yet");
+    }
+    d = strtod(buf, &end);
+    if (end == buf || *end != '\0') {
+      char message[160];
+      snprintf(message, sizeof message, "invalid value for Float(): \"%.*s\"", (int)(s->len < 100 ? s->len : 100), s->p);
+      mrbbc_raise("ArgumentError", message);
+    }
+    if (isinf(d)) mrbbc_raise("NotImplementedError", "Float() out of range is not lowered yet");
+    *dst = flt_value(d);
+    return;
+  }
+  mrbbc_raise("NotImplementedError", "Float() of this value is not lowered yet");
+}
+
 void mrbbc_ary_to_h(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
