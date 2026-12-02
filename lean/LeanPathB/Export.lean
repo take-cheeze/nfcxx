@@ -173,7 +173,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
-  n == ``Array.getD || n == ``Array.set || n == ``Array.set! ||
+  n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop ||
     n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
@@ -468,6 +468,26 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_array_push\" {sa} {sx})"]
     | _ => throwError "refused: malformed Array.push application not lowered yet"
+  -- `Array.get! [Inhabited α] a i`: the Inhabited instance is its default value (a one-field structure is the
+  -- field itself), so the helper takes (array, index, default) like getD, and prints the panic when out of range.
+  else if n == ``Array.get! then
+    match fvarArgs with
+    | #[inst, a, i] =>
+      let si ← useSlot i "Array.get! index"
+      let sa ← useSlot a "Array.get! array"
+      let sv ← useSlot inst "Array.get! default"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_get_bang\" {sa} {si} {sv})"]
+    | _ => throwError "refused: malformed Array.get! application not lowered yet"
+  else if n == ``Array.pop then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Array.pop array"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_pop\" {sa})"]
+    | _ => throwError "refused: malformed Array.pop application not lowered yet"
   else if n == ``Array.size then
     match fvarArgs with
     | #[a] =>
