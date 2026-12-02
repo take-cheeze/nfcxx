@@ -341,3 +341,40 @@ Open gaps, in order of cost:
   `malloc` cells beyond the 4-slot pools, and `dec` calls on every small value.
 - Frame slot reuse (coloring the liveness ranges), which shrinks boxed frames and the init.
 - `scripts/pathb-qbe-emit.rb` still lowers `(copy)` of other sizes through `memmove`.
+
+## Later rounds (2026-12-01 to 12-02): status and gaps
+
+Done since the third round, in merge order: one-word values with per-slot allocas (promoted to registers by
+QBE); word-valued helpers for Nat, constructors, fields, tags and free; a word calling convention was tried and
+not kept (it cut instructions, not time, because of the out-of-line hot check); in-place arguments only for
+borrowed parameters (consecutive frame slots are not consecutive addresses); inline small-Nat add and sub; inline
+constructor field reads; inline constructor allocation from the free list for one to four fields; tier call
+counts inline, with a per-function threshold (a function the tier gave up on is never hot again); a
+small-function inliner before lowering (straight-line callees of at most 16 ops, one round; the tier section of the
+suite runs with it off, since it tests takeover of a called function); a bignum leak fixed (a non-call op was
+taken for a self tail call); memcheck with full leak checking on every fixture.
+
+Measured now (`tests/lean-pathb/bench/run.sh`, Real.lean: a binary tree, a list pipeline and a structure fold, all
+with outputs checked against Lean AOT on the same source; best of 5, wall clock):
+
+| program | Lean AOT | ours |
+| --- | --- | --- |
+| tree (200k inserts, sum and depth) | 85 ms | 135 ms |
+| list (400k map, filter, fold) | 89 ms | 122 ms |
+| acc (400k structure fold) | 84 ms | 55 ms |
+
+Allocation microbenchmark (5M constructor pairs, allocLoop/mkP/pget, `LEANTIER=0` not needed): 1.57B instructions
+and about 75 ms against Lean's 1.06B and about 65 ms; most of the remaining cost is in the loop body.
+
+Open gaps, in rough order of payoff:
+
+- Escape analysis for constructors that are built and read in one function (the pair in the allocation loop):
+  needs per-parameter escape summaries and a stack cell whose count never reaches zero, with the field releases
+  done explicitly at death. The inliner now makes the common case visible.
+- Reference-count checks in loop bodies: each release and increment expands to several branches, and values the
+  liveness pass knows are bound need no zero check.
+- Owned parameters in self tail loops: they are released and re-taken on every iteration; borrowing them where the
+  body never retains them would avoid that.
+- The generic free path recurses through fields; leaf cells with scalar fields could go straight back to the pool.
+- The tree benchmark is the largest gap (1.6x): its cost is in the call and constructor shape of recursive
+  functions that are too large to inline, so the fixes above apply there too.
