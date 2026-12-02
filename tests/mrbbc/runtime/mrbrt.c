@@ -1522,6 +1522,11 @@ static const char *op_method(int op) {
     case MRBBC_OP_GE: return ">=";
     case MRBBC_OP_NEQ: return "!=";
     case MRBBC_OP_POW: return "**";
+    case MRBBC_OP_MOD: return "%";
+    case MRBBC_OP_AND: return "&";
+    case MRBBC_OP_OR: return "|";
+    case MRBBC_OP_XOR: return "^";
+    case MRBBC_OP_CMP: return "<=>";
     default: return "==";
   }
 }
@@ -2105,6 +2110,33 @@ void mrbbc_ary_new(MV *dst, long cap) {
   *dst = v;
 }
 
+/* The post-splat of `a, *b, c = x` (vm.c's OP_APOST): the source is an array, or the one value itself (nil is [nil]). With
+ * len items and pre leading and post trailing ones: when len > pre + post the rest is the middle slice and the trailing
+ * elements are the last post items; otherwise the rest is empty and the trailing ones are the items from pre on, nil past
+ * the end. mrbbc_apost_elt reads the source, and mrbbc_apost_rest replaces it, so the elements are taken first. */
+static long apost_len(const MV *src) { return tag_of(src) == MRBBC_ARY ? (long)ary_of(src)->len : 1; }
+static MV apost_item(const MV *src, long i) { return tag_of(src) == MRBBC_ARY ? ary_of(src)->items[i] : *src; }
+
+void mrbbc_apost_elt(MV *dst, const MV *src, long pre, long post, long k) {
+  long len = apost_len(src);
+  MV v;
+  if (len > pre + post) v = apost_item(src, len - post + k);
+  else v = pre + k < len ? apost_item(src, pre + k) : nil_value();
+  *dst = v;
+}
+
+void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post) {
+  long len = apost_len(src), i;
+  MV out;
+  out = new_ary_value(len > pre + post ? len - pre - post : 0);
+  for (i = pre; len > pre + post && i < len - post; i++) {
+    MAry *a = ary_of(&out);
+    ary_reserve(a, a->len + 1);
+    a->items[a->len++] = apost_item(src, i);
+  }
+  *dst = out;
+}
+
 void mrbbc_ary_push(MV *ary, const MV *v) {
   MAry *a;
   MV item = *v;
@@ -2596,6 +2628,33 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   int64_t r = 0;
   MV out;
 
+  if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
+    /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
+    int64_t x = int_of(a), y;
+    if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer with a Float operand is not lowered yet");
+    if (tag_of(b) != MRBBC_INT) {
+      snprintf(msg, sizeof msg, "%s can't be coerced into Integer", tag_of(b) == MRBBC_NIL ? "nil" : class_name(b));
+      mrbbc_raise("TypeError", msg);
+    }
+    y = int_of(b);
+    if (op == MRBBC_OP_MOD) {
+      if (y == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      if (y == -1) r = 0; /* INT64_MIN % -1 is 0; the C remainder would trap */
+      else {
+        r = x % y;
+        if (r != 0 && ((r < 0) != (y < 0))) r += y;
+      }
+    } else if (op == MRBBC_OP_AND) {
+      r = x & y;
+    } else if (op == MRBBC_OP_OR) {
+      r = x | y;
+    } else {
+      r = x ^ y;
+    }
+    *dst = int_value(r);
+    return;
+  }
+
   if (tag_of(b) == MRBBC_FLT) { /* an Integer with a Float is a Float */
     dbl_op(op, dst, (double)int_of(a), flt_of(b));
     return;
@@ -2816,8 +2875,8 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
 static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
     case MRBBC_INT:
-    case MRBBC_FLT: return 1;
-    case MRBBC_STR: return op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW;
+    case MRBBC_FLT: return op <= MRBBC_OP_POW;
+    case MRBBC_STR: return op <= MRBBC_OP_POW && op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW;
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ;
     case MRBBC_SYM: return op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE);
     default: return 0;
@@ -2831,6 +2890,15 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   }
   if (tag_of(a) == MRBBC_OBJ) {
     obj_op(op, dst, a, b);
+    return;
+  }
+  if (op == MRBBC_OP_CMP) {
+    /* Integer <=> Integer is -1, 0 or 1; against another operand it is nil (mruby's Integer#<=>). Other receivers are not
+     * lowered for <=> yet. */
+    if (tag_of(a) != MRBBC_INT) no_method(op_method(op), a);
+    if (tag_of(b) == MRBBC_INT) *dst = int_value(int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b));
+    else if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer <=> Float is not lowered yet");
+    else *dst = nil_value();
     return;
   }
   if (!builtin_op(a, op)) {
@@ -2847,6 +2915,7 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
     return;
   }
+  if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT) no_method(op_method(op), a);
   switch (tag_of(a)) {
     case MRBBC_INT: int_op(op, dst, a, b); return;
     case MRBBC_FLT: flt_op(op, dst, a, b); return;
@@ -3508,7 +3577,13 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   MV r;
+  int id;
   r = nil_value();
+  /* a program's own [] on an object (the receiver's class, or a superclass of it) */
+  if (tag_of(recv) == MRBBC_OBJ && (id = user_method(recv, "[]", 1)) >= 0) {
+    call_user(dst, id, recv, idx);
+    return;
+  }
   if (tag_of(recv) == MRBBC_HASH) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
@@ -3577,6 +3652,20 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MAry *a;
   long i;
   MV item = *v;
+  if (tag_of(recv) == MRBBC_OBJ) {
+    /* a program's own []= on an object: called with the index and the value, its result is the assignment's (ignored) */
+    int id = user_method(recv, "[]=", 2);
+    if (id >= 0) {
+      MV argv[3], blk, ret;
+      argv[0] = *recv;
+      argv[1] = *idx;
+      argv[2] = *v;
+      blk = nil_value();
+      ret = nil_value();
+      mrbbc_user_call(id, &ret, argv, &blk, 2);
+      return;
+    }
+  }
   if (tag_of(recv) == MRBBC_HASH) {
     mrbbc_hash_set((MV *)recv, idx, v);
     return;
@@ -3842,6 +3931,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       buf_release(&b);
       break;
     }
+    case MRBBC_M_INVERT:
+      /* Integer#~ (the bitwise complement); no other receiver of the program's lowering answers it */
+      if (tag_of(recv) != MRBBC_INT) no_method("~", recv);
+      r = int_value(~int_of(recv));
+      break;
     case MRBBC_M_ABS:
       /* Integer#abs and Float#abs; the least Integer has no int64 magnitude (mruby's is a bignum), so it is not lowered */
       if (tag_of(recv) == MRBBC_INT) {
