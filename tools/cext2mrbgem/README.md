@@ -127,6 +127,19 @@ What differs from the regex scan, and why:
   NotImplementedError raise and keeps the original body under an `#ifdef` that is never defined. The NOT BUILDABLE marker
   stays for the 135 refusals (stubbed with NotImplementedError: mruby state needed at file scope, rb_gc_mark outside a mark
   callback, rb_hash_foreach with a pointer as data, and others).
+- Refusal-fixing round (oj): oj's dump functions are stored in per-mode dispatch tables (`custom_funcs`, `dump_compat`, ...) and
+  reached only through oj's dump entry methods, which set the state global on entry, so they take `--method-scope-fn` (the
+  same assertion as nio4r's monitor callback; the table initializers run no code). oj's refusals go from 162 to 2 (the two
+  `fill_indent` stubs: a pure static `fill_indent` in trace.c shares its name with an inline one in dump.h, so the name flag
+  threads state into the pure one too, which its callers cannot supply). `rb_hash_start` maps to its argument (a deterministic
+  hash seed; CRuby's is random per process). The converter's generated class-check raises used a bare `E_TYPE_ERROR`, which
+  needs a literal `mrb` in scope; they now use `mrb_exc_get(state, "TypeError")` like the rest of the converter.
+- cbor's msgpack helpers (`MessagePack_pack`, `msgpack_packer_write_value`, `msgpack_buffer_*`, ...) are reached only from
+  registered methods, allocators, Init and callbacks run inside them, so the same assertion would apply (checked by listing their
+  callers; the `_mark` and `_free` functions are GC callbacks and are excluded). It is not committed: with it, cbor's refusals
+  fall from 135 to 73, but two compile errors appear: a VALUE compared with a constant (`buffer.c`, `NO_MAPPED_STRING`, which
+  the converter does not refuse, as it does not refuse VALUE truth tests either), and `READ_VAL`/`READ_CAST_BLOCK_OR_RETURN_EOF`,
+  nested macros whose expansion needs the global state, which the macro-acceptance rule does not accept.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
