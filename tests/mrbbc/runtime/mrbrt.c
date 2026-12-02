@@ -190,7 +190,8 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_COUNT };
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
+       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1049,6 +1050,10 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
   if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
+  if (strcmp(name, "NameError") == 0) return builtin_cls(BC_NAME_ERROR);
+  if (strcmp(name, "NoMethodError") == 0) return builtin_cls(BC_NO_METHOD_ERROR);
+  if (strcmp(name, "ZeroDivisionError") == 0) return builtin_cls(BC_ZERO_DIVISION_ERROR);
+  if (strcmp(name, "IndexError") == 0) return builtin_cls(BC_INDEX_ERROR);
   return NULL;
 }
 
@@ -3792,13 +3797,16 @@ static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError", "SystemCallError", "Struct", "Encoding"};
+                                               "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
+                                               "IndexError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
-  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR)
+  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
+      k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
