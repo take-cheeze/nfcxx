@@ -369,9 +369,18 @@ instructions are in the loop body and 14% in `free_obj`.
 
 Open gaps, in rough order of payoff:
 
-- Escape analysis for constructors that are built and read in one function (the pair in the allocation loop):
-  needs per-parameter escape summaries and a stack cell whose count never reaches zero, with the field releases
-  done explicitly at death. The inliner now makes the common case visible.
+- Escape analysis (frame cells) was tried and dropped; the numbers are below so the next attempt starts here.
+  A constructor whose slot class (its slot plus the slots it reaches by copies) is only read by proj, ctag and
+  tagof, and is never passed, returned, stored, branched on or inc/dec'd, can be built in a frame cell with a
+  real count. The count reaches zero at a release, and the cell's fields are then released in place instead of
+  the cell going back to the pool. Measured on the allocation loop (callgrind Ir, baseline 1,565M):
+  - frame cells with the coloring constraint that gives each class slot its own color: 1,655M (worse);
+  - the same with class slots kept apart from non-class slots only: 1,600M (worse);
+  - the cell without any coloring constraint (unsound: a heap slot could share a class color): 1,530M (-2%).
+  The frame setup costs about what the pool pop it replaces costs, and the free path saves about 20 instructions
+  per iteration; the rest of the loop is reference counting and the copy/proj shape the inliner leaves behind.
+  Any retry has to remove the coloring cost (for example, a per-op release decision instead of per-slot) and
+  show a gain on Real.lean as well.
 - Reference-count checks in loop bodies: each release and increment expands to several branches, and values the
   liveness pass knows are bound need no zero check.
 - Owned parameters in self tail loops: they are released and re-taken on every iteration; borrowing them where the
