@@ -119,6 +119,14 @@ What differs from the regex scan, and why:
   pointer with no state argument) is a corpus `--replace`: `nfcx_libev_realloc` calls `mrb_realloc` on the state that
   gem_init recorded (CRuby's `xrealloc` raises NoMemoryError, mruby's raises RuntimeError), and the C library's realloc when no
   state is recorded. nio4r has no refusals and no compile errors; its NOT BUILDABLE marker is gone.
+- cbor (msgpack-shaped sources) compile errors, from 7 to 0 compile errors and the NOT BUILDABLE marker only: (a) a bare `mrb`
+  argument of a mapped exception class (`mrb_exc_get(mrb, "StandardError")`) is rewritten to the state of the context (the
+  `mrb->` form was the only one rewritten), which fixes Init's references; (b) `msgpack_unpacker_stack_pop` is a size_t
+  (a corpus `--replace` of its declared VALUE return, its callers compare it with a size_t); (c) the `rb_rescue2` callback
+  `read_until_eof_rescue` reads its data as a VALUE array, a stuck point: a corpus `--replace` stubs it with a
+  NotImplementedError raise and keeps the original body under an `#ifdef` that is never defined. The NOT BUILDABLE marker
+  stays for the 135 refusals (stubbed with NotImplementedError: mruby state needed at file scope, rb_gc_mark outside a mark
+  callback, rb_hash_foreach with a pointer as data, and others).
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
