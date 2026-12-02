@@ -62,7 +62,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -632,6 +632,13 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "valid_encoding?") code = kMValidEncoding;
   else if (name == "encoding") code = kMEncoding;
   else if (name == "~") code = kMInvert;
+  else if (name == "zero?") code = kMZeroP;
+  else if (name == "to_f") code = kMToF;
+  else if (name == "infinite?") code = kMInfiniteP;
+  else if (name == "-@") code = kMUminus;
+  else if (name == "nan?") code = kMNanP;
+  else if (name == "truncate") code = kMTruncate;
+  else if (name == "clear") code = kMClear;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -1705,7 +1712,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "group_by" || name == "transform_values" || name == "to_h" ||
+                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" ||
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
@@ -1725,6 +1732,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool enum_pairs = !has_blk && n == 0 && k == 0 && name == "each_with_index";
   // any? without a block: a truthy element of an Array, or a non-empty Hash (mrbbc_any)
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
+  // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
+  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14 && !dispatch;
+  // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
+  const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
+  const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
+  // [x].pack(fmt) and str.unpack1(fmt): only the "f" format (a float32 of a double; mrbbc_pack, mrbbc_unpack1)
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
+  // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
+  const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
+  // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
+  const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1739,7 +1757,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !between && !chars_plain)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1884,7 +1902,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
-                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : 11;
+                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1901,6 +1919,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (fetch_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (chars_plain) {
+    c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (between) {
+    c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (pack_one) {
+    c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (fetch_dflt) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (blk_call) {
+    const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
   } else if (any_plain) {
     c.line("(eval (call void &\"mrbbc_any\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (enum_pairs) {
@@ -2205,13 +2238,29 @@ struct Region {
   std::unique_ptr<Ctx> ctx;
 };
 
+// Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
+// has no catch table, and takes only required and optional parameters.
+bool lambda_is_strict(const mrb::Irep &body) {
+  if (subtree_has(body, [](const mrb::Insn &i) { return i.op == mrb::OP_GETUPVAR || i.op == mrb::OP_SETUPVAR ||
+                                                     i.op == mrb::OP_BLKPUSH; })) {
+    return false;
+  }
+  if (!body.catches.empty()) return false;
+  Params lp;
+  if (!body_params(body, lp) || lp.kd != 0 || lp.kdict || lp.noblock || lp.blk) return false;
+  for (const mrb::Irep &child : body.reps) {
+    if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; })) return false;
+  }
+  return true;
+}
+
 // Lowers one irep to the function `fname` and appends it to sh.functions.
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
   if (!irep.catches.empty() && !rescue_region(irep, kind) && !rescue_ensure_region(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
-    refuse_or_record(fname, mname, std::string("refused: ") + what + " has a catch table");
+    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries)");
   }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER
@@ -2798,37 +2847,33 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
         break;
       }
-      case mrb::OP_LAMBDA: {
-        // R[a] = a lambda made from child b: a closure with no frame of its creator, so it may outlive the creator's frame.
-        // That needs its body (and any block nested in it) to read no local, no block and no RETURN_BLK of its creator.
-        const mrb::Irep &body = child_at(irep, x[1], in.pc);
-        if (subtree_has(body, [](const mrb::Insn &i) { return i.op == mrb::OP_GETUPVAR || i.op == mrb::OP_SETUPVAR ||
-                                                           i.op == mrb::OP_BLKPUSH; })) {
-          throw Refused("refused: a lambda that reads or writes a local or the block of its creator is not lowered yet (pc " +
-                        std::to_string(in.pc) + ")");
-        }
-        if (!body.catches.empty()) throw Refused("refused: a lambda with a rescue or ensure is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        Params lp;
-        if (!body_params(body, lp) || lp.kd != 0 || lp.kdict || lp.noblock || lp.blk) {
-          throw Refused("refused: a lambda with keyword or block parameters is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
-        for (const mrb::Irep &child : body.reps) {
-          if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; })) {
-            throw Refused("refused: a return from a block inside a lambda is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          }
-        }
-        const std::string clo = "clo" + std::to_string(in.pc);
-        c.add_slot(clo, kV());
-        const long min = lp.req + lp.post, max = lp.rest != 0 ? -1 : lp.len();
-        c.line("(eval (call void &\"mrbbc_lambda\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
-               num(number_of(sh.block_ids, body, "block")) + ") " + c.reg(0) + " (const long " + num(min) + ") (const long " +
-               num(max) + ")))");
-        break;
-      }
+      case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
-        // R[a] = a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
+        // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
+        // a lambda with no read of its creator's locals, block or RETURN_BLK, and no catch table or keyword/block parameters is a
+        // strict closure with no frame of its creator (mrbbc_lambda: arity checked, its return leaves the lambda)
+        if (in.op == mrb::OP_LAMBDA && lambda_is_strict(body)) {
+          const std::string clo = "clo" + std::to_string(in.pc);
+          c.add_slot(clo, kV());
+          Params lp;
+          body_params(body, lp);
+          const long min = lp.req + lp.post, max = lp.rest != 0 ? -1 : lp.len();
+          c.line("(eval (call void &\"mrbbc_lambda\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
+                 num(number_of(sh.block_ids, body, "block")) + ") " + c.reg(0) + " (const long " + num(min) + ") (const long " +
+                 num(max) + ")))");
+          break;
+        }
+        // any other lambda is a block made here (the block semantics: its arity is not checked, its return is refused)
+        if (in.op == mrb::OP_LAMBDA) {
+          for (const mrb::Insn &b : mrb::decode_iseq(body)) {
+            // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
+            const bool explicit_return = b.op == mrb::OP_RETURN && b.args.size() > 1 && b.args[1] != 0;
+            if (explicit_return || b.op == mrb::OP_RETURN_BLK || b.op == mrb::OP_BREAK)
+              throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          }
+        }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
         if (sh.depth.at(&body) > kMaxDepth) {
@@ -3236,6 +3281,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
+        // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
+        if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(block_reg(x[0], n, k)) + ")");
+          break;
+        }
+        // Kernel#Float of one argument (mrbbc_kernel_float): a number, or a String read strictly
+        if (name == "Float" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_float\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
         // Kernel#Integer of one or two arguments (a String with an optional base, or a number): mrbbc_kernel_integer
         if (name == "Integer" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -3303,6 +3359,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
+        }
+        // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
+        // select of the same register, the chains of the native worlds). Any other use is refused, not approximated.
+        if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          bool consumed = false;
+          // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
+          for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE) continue;
+            if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+                nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              consumed = nn == "all?" || nn == "map" || nn == "select";
+            }
+            break;
+          }
+          if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
         }
         SendMode mode = SendMode::kDirect;
         if (send_family(name, mode) && sh.defined.count(name) == 0) {
