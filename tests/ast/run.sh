@@ -46,10 +46,18 @@ for be in $backends; do
      ! NFCXX_BACKEND=$be ./nfcxx "${drv[@]}" -o "$out/driver" >> "$out/link.log" 2>&1; then
     echo "FAIL $be ast (link)"; head -20 "$out/link.log"; fail=1; continue
   fi
-  res=$("$out/engine" 2>&1) || { echo "FAIL $be ast engine"; echo "$res" | head -30; fail=1; continue; }
-  tres=$(NFCXX_BACKEND=$be "$out/tier" 2>&1) || { echo "FAIL $be ast tier"; echo "$tres" | head -30; fail=1; continue; }
-  jres=$(NFCXX_BACKEND=$be "$out/jit" 2>&1) || { echo "FAIL $be ast jit"; echo "$jres" | head -40; fail=1; continue; }
+  jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  NFCAST_TIER_CACHE="$out/tcache/engine" "$out/engine" > "$out/engine.log" 2>&1 & p_eng=$!
+  NFCAST_TIER_CACHE="$out/tcache/tier" NFCXX_BACKEND=$be "$out/tier" > "$out/tier.log" 2>&1 & p_tie=$!
+  NFCAST_TIER_CACHE="$out/tcache/jit" NFCXX_BACKEND=$be "$out/jit" > "$out/jit.log" 2>&1 & p_jit=$!
+  wait "$p_eng" || { echo "FAIL $be ast engine"; head -30 "$out/engine.log"; fail=1; continue; }
+  wait "$p_tie" || { echo "FAIL $be ast tier"; head -30 "$out/tier.log"; fail=1; continue; }
+  wait "$p_jit" || { echo "FAIL $be ast jit"; head -40 "$out/jit.log"; fail=1; continue; }
+  res=$(cat "$out/engine.log")
+  tres=$(cat "$out/tier.log")
+  jres=$(cat "$out/jit.log")
   n=0
+  case_pids=()
   for lua in tests/ast/cases/*.lua; do
     name=$(basename "$lua" .lua)
     for cfg in "0 NFCAST_INLINE=1 plain" "0 NFCAST_INLINE_WARM=1 inline-early" "0 NFCAST_INLINE=0 no-inline" \
@@ -57,12 +65,23 @@ for be in $backends; do
                "async NFCAST_INLINE=1 tier-async" "sync NFCAST_INLINE=1 tier+jit --jit"; do
       set -- $cfg; tier=$1; inl=$2; label=$3; jit=${4:-}
       tag=$name.$label
-      if ! (cd tests/ast/cases && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
-         ! cmp -s "$out/$tag.out" "tests/ast/cases/$name.out"; then
-        echo "FAIL $be ast case $name ($label)"; diff "tests/ast/cases/$name.out" "$out/$tag.out" | head -10; head -5 "$out/$tag.err"; fail=1
-      fi
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+      (
+        mkdir -p "$out/tcache/$tag"
+        if ! (cd tests/ast/cases && env "$inl" NFCXX_BACKEND=$be NFCAST_TIER=$tier NFCAST_TIER_THRESHOLD=1 NFCAST_TIER_CACHE="$out/tcache/$tag" "$out/driver" $jit "$name.lua" > "$out/$tag.out" 2> "$out/$tag.err") ||
+           ! cmp -s "$out/$tag.out" "tests/ast/cases/$name.out"; then
+          echo "$be|$name|$label|$tag" > "$out/$tag.fail"
+        fi
+      ) &
+      case_pids+=($!)
     done
     n=$((n + 1))
+  done
+  for p in "${case_pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  for ffail in "$out"/*.fail; do
+    [ -e "$ffail" ] || continue
+    IFS='|' read -r fbe fname flabel ftag < "$ffail"
+    echo "FAIL $fbe ast case $fname ($flabel)"; diff "tests/ast/cases/$fname.out" "$out/$ftag.out" | head -10; head -5 "$out/$ftag.err"; fail=1
   done
   echo "ok   $be ast: $(tail -1 <<<"$res"); $n programs equal to Lua 5.4 (with inlining on, early and off, with the tier at threshold 1 (also with early inlining), and with it compiling in the background)"
   echo "ok   $be ast tier: $(tail -1 <<<"$tres")"

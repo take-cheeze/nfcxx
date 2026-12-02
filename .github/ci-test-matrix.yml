@@ -25,8 +25,8 @@
     scripts/setup-pathb.sh
     tests/cil/run.sh
     tests/pathb-cil/run.sh
-- name: freestanding lib, builtins, trace, C inputs, cc mode, driver options, determinism, float-to-integer
-  pathb: true   # tests/nfcc/run.sh needs the Path B harness
+- name: freestanding lib, builtins, trace, C inputs, cc mode
+  pathb: true
   run: |
     tests/lib/run.sh
     tests/target/run.sh
@@ -34,6 +34,9 @@
     tests/trace/run.sh
     tests/c/run.sh
     tests/c/cc-mode.sh
+- name: driver options, nfcc, kernel, i386, determinism, float-to-integer
+  pathb: true   # tests/nfcc/run.sh needs the Path B harness
+  run: |
     tests/cxx-driver/run.sh
     tests/nfcc/run.sh
     tests/nfcc/response-file.sh
@@ -59,14 +62,21 @@
   pathb: true   # tests/modules/run.sh runs the Path B backend, which is the default for modules (docs/notes/modules.md)
   run: |
     tests/modules/run.sh
-- name: multi-TU, EH shim, nfceval, nfcffi, bundled libraries, call ABI
+- name: multi-TU, EH shim, eh-unwind
   pathb: true   # tests/ehshim/run.sh builds with Path B
   run: |
     tests/multi-tu/run.sh
     tests/ehshim/run.sh
     tests/eh-unwind/run.sh
+- name: nfceval, nfcffi
+  pathb: true
+  ffi: true
+  run: |
     tests/eval/run.sh
     tests/ffi/run.sh
+- name: bundled libraries, call ABI
+  pathb: true
+  run: |
     tests/bundle/run.sh
     tests/call-abi/run.sh
 # The system unwinder runs the cleanups of a throw (NFCXX_EH_UNWIND=1; tests/ehshim/unwind_members.cpp). gcc: gcc's
@@ -166,10 +176,8 @@
 - name: "lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
   run: |
     sudo apt-get install -y -q libgmp-dev valgrind
-    scripts/setup-qbe.sh
     tests/lean-pathb/lower/run.sh
 - name: "lean-pathb without GMP (wrap build; bignum-only fixtures skipped)"
   run: |
     sudo apt-get install -y -q valgrind
-    scripts/setup-qbe.sh
     LEANPATHB_GMP=0 tests/lean-pathb/lower/run.sh
