@@ -187,7 +187,7 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_STRUCT, BC_COUNT };
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -938,7 +938,7 @@ static int core_name(const char *name) {
       "NilClass",  "TrueClass",   "FalseClass", "Integer",        "Float",     "String",     "Symbol",
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
-      "LocalJumpError", "NotImplementedError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData"};
+      "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -1028,6 +1028,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "ArgumentError") == 0) return builtin_cls(BC_ARGUMENT_ERROR);
   if (strcmp(name, "TypeError") == 0) return builtin_cls(BC_TYPE_ERROR);
+  if (strcmp(name, "SystemCallError") == 0) return builtin_cls(BC_SYSTEM_CALL_ERROR);
   if (strcmp(name, "Array") == 0) return builtin_cls(BC_ARRAY);
   if (strcmp(name, "Hash") == 0) return builtin_cls(BC_HASH);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
@@ -3605,12 +3606,13 @@ static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError", "Struct"};
+                                               "TypeError", "SystemCallError", "Struct"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
-  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR)
+    sup = builtin_cls(BC_STANDARD_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
@@ -5183,7 +5185,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   int bytes = method == MRBBC_I_EACH_BYTE || chars;
   const char *name = method == MRBBC_I_SELECT ? "select" : method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
-                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" : chars ? "each_char" : "each_byte";
+                     method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
+                     method == MRBBC_I_ANY ? "any?" : chars ? "each_char" : "each_byte";
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
@@ -5229,6 +5232,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   if (method == MRBBC_I_MAP || method == MRBBC_I_REJECT || method == MRBBC_I_FILTER ||
       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     roots[2] = new_ary_value(ary_of(&roots[0])->len);
+  /* any? with a block: false unless a block result is truthy (the loop stops there) */
+  if (method == MRBBC_I_ANY) roots[2] = bool_value(0);
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
     roots[3] = chars ? new_str_value(str_of(&roots[0])->p + i, 1) :
@@ -5263,6 +5268,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
       roots[2] = roots[3];
+      break;
+    }
+    if (method == MRBBC_I_ANY && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
+      roots[2] = bool_value(1);
       break;
     }
   }
@@ -5535,7 +5544,8 @@ static MClass *host_class(const char *name) {
     MClass *root = object_cls();
     c = gc_alloc(GC_CLS, sizeof *c);
     c->key = c->name = name;
-    c->super = root;
+    /* Errno::X (the host's errors) is a SystemCallError */
+    c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
     c->next = class_registry;
     class_registry = c;
   }
@@ -5603,10 +5613,25 @@ void mrbbc_getglobal(MV *dst, const char *name) {
 }
 
 #if MRBBC_LIBUV
+/* The text of an error code, as CRuby's Errno messages give it (strerror: "No such file or directory"). */
+static const char *host_errno_text(int code) {
+  return code < 0 ? strerror(-code) : mrbbc_uv_error(code);
+}
+
 static void host_error(int code) {
   char cls[96];
   snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
-  mrbbc_raise(cls, mrbbc_uv_error(code));
+  host_class(cls); /* registered, so that a rescue of SystemCallError (or of the Errno class) finds it */
+  mrbbc_raise(cls, host_errno_text(code));
+}
+
+/* A failed open of a File: CRuby names the call and the path ("No such file or directory @ rb_sysopen - PATH"). */
+static void host_open_error(int code, const char *path) {
+  char cls[96], message[4096];
+  snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
+  snprintf(message, sizeof message, "%s @ rb_sysopen - %s", host_errno_text(code), path);
+  host_class(cls);
+  mrbbc_raise(cls, message);
 }
 
 static const char *host_string(const MV *v, int path) {
@@ -5615,6 +5640,32 @@ static const char *host_string(const MV *v, int path) {
   if (path && memchr(str_of(v)->p, '\0', (size_t)str_of(v)->len) != NULL)
     mrbbc_raise("ArgumentError", "path name contains null byte");
   return str_of(v)->p;
+}
+
+/* IO#puts of a standard stream: each argument on a line of its own (a String that ends in a newline gets none, nil is an
+ * empty line), nothing for no argument. Any other value is not lowered (its to_s may be the program's). The result is nil. */
+static void host_put_bytes(int fd, const char *p, long len) {
+  long sent = 0;
+  while (sent < len) {
+    unsigned int chunk = (unsigned int)(len - sent > 1048576 ? 1048576 : len - sent);
+    long n = mrbbc_uv_write(fd, p + sent, chunk);
+    if (n <= 0) host_error(n < 0 ? (int)n : -1);
+    sent += n;
+  }
+}
+static void host_puts(MV *dst, int fd, const MV *arg) {
+  if (arg == NULL) {
+    host_put_bytes(fd, "\n", 1);
+  } else if (tag_of(arg) == MRBBC_NIL) {
+    host_put_bytes(fd, "\n", 1);
+  } else if (tag_of(arg) == MRBBC_STR) {
+    const MStr *s = str_of(arg);
+    host_put_bytes(fd, s->p, s->len);
+    if (s->len == 0 || s->p[s->len - 1] != '\n') host_put_bytes(fd, "\n", 1);
+  } else {
+    mrbbc_raise("NotImplementedError", "puts of this value is not lowered yet");
+  }
+  *dst = nil_value();
 }
 
 static void host_read(MV *dst, int fd, int owned) {
@@ -5693,7 +5744,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
   path = host_string(&args[0], 1);
   fd = mrbbc_uv_open(path, 0);
-  if (fd < 0) host_error(fd);
+  if (fd < 0) host_open_error(fd, path);
   mrbbc_gc_enter(&frame, roots, 6);
   roots[1] = *blk;
   host_read(&roots[2], fd, 1);
@@ -5746,12 +5797,12 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
     path = host_string(&roots[1], 1);
     if (is_file && strcmp(name, "read") == 0 && argc == 1) {
       fd = mrbbc_uv_open(path, 0);
-      if (fd < 0) host_error(fd);
+      if (fd < 0) host_open_error(fd, path);
       host_read(dst, fd, 1);
     } else if (is_file && strcmp(name, "write") == 0 && argc == 2) {
       host_string(&roots[2], 0); /* validate before opening/truncating the destination */
       fd = mrbbc_uv_open(path, 1);
-      if (fd < 0) host_error(fd);
+      if (fd < 0) host_open_error(fd, path);
       host_write(dst, fd, &roots[2], 1);
     } else if (argc == 1 && (strcmp(name, "exist?") == 0 ||
                (is_file && (strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 || strcmp(name, "executable?") == 0)))) {
@@ -5771,6 +5822,9 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
       if (fd == 0) mrbbc_raise("IOError", "not opened for writing");
       host_string(&roots[1], 0);
       host_write(dst, fd, &roots[1], 0);
+    } else if (strcmp(name, "puts") == 0 && argc <= 1) {
+      if (fd == 0) mrbbc_raise("IOError", "not opened for writing");
+      host_puts(dst, fd, argc == 1 ? &roots[1] : NULL);
     } else mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
   }
   mrbbc_gc_leave(&frame);
