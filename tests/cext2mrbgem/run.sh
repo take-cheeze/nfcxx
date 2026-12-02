@@ -1391,6 +1391,19 @@ else
   echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
 fi
 
+# 2k. rb_io_set_nonblock (nio4r's sockets): a template over the fork's descriptor (nfcx_io_set_nonblock in nfcx_io.h), with
+# the header included on its own (no GetOpenFile elsewhere), checked by a syntax-only compile against the fork when present
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_nonblock tools/cext2mrbgem/fixtures/api_io_nonblock/ext/api_io_nonblock "$work/api_io_nonblock" > "$work/api_io_nonblock.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test -f "$work/api_io_nonblock/include/nfcx_io.h"
+check grep -qF 'nfcx_io_set_nonblock(fptr);' "$work/api_io_nonblock/src/api_io_nonblock.c"
+check grep -qF 'static inline void nfcx_io_set_nonblock' "$work/api_io_nonblock/include/nfcx_io.h"
+if [ -d "$enc_mr/mrbgems/mruby-io/include" ]; then
+  check gcc -std=gnu99 -fsyntax-only -Werror=implicit-function-declaration -I "$work/api_io_nonblock/include" -I "$enc_mr/include" -I "$enc_mr/mrbgems/mruby-io/include" -I "$enc_mr/mrbgems/mruby-encoding/include" "$work/api_io_nonblock/src/api_io_nonblock.c"
+else
+  echo "SKIP [$leg] api_io_nonblock syntax check: no fork at $enc_mr"
+fi
+
 # 2l. --replace OLD=>NEW: an OLD with '=' (a C assignment) is replaced; the argument splits at the '=>'
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_replace_arrow --replace 'x = NUM2INT(v) + 1;=>x = NUM2INT(v) + 2;' tools/cext2mrbgem/fixtures/api_replace_arrow/ext/api_replace_arrow "$work/api_replace_arrow" > "$work/api_replace_arrow.log" 2>&1 || rc=$?
 check test "$rc" -eq 0

@@ -2525,12 +2525,23 @@ NFCX_IO_H = <<~'C'
   #include <mruby/data.h>
   #include <mruby/ext/io.h>
   #include <errno.h>   /* CRuby's ruby.h brings errno in; IO code reads it */
+  #include <fcntl.h>
 
   extern struct mrb_data_type mrb_io_type;
 
   static inline struct mrb_io *nfcx_io_fptr(mrb_state *mrb, mrb_value io)
   {
     return (struct mrb_io *)mrb_data_get_ptr(mrb, io, &mrb_io_type);
+  }
+
+  /* rb_io_set_nonblock: O_NONBLOCK on the descriptor (a descriptor not open, fd < 0, is left alone) */
+  static inline void nfcx_io_set_nonblock(struct mrb_io *fptr)
+  {
+    int flags;
+    if (fptr == NULL || fptr->fd < 0) return;
+    flags = fcntl(fptr->fd, F_GETFL);
+    if (flags == -1) return;
+    if (!(flags & O_NONBLOCK)) (void)fcntl(fptr->fd, F_SETFL, flags | O_NONBLOCK);
   }
   #endif
 C
@@ -10323,7 +10334,7 @@ end
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_ensure\.h"/)
       outputs[rel] = "#include \"nfcx_ensure.h\"\n" + outputs[rel]
     end
-    io_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])(?:GetOpenFile|rb_io_t)(?![\w$])/) }
+    io_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])(?:GetOpenFile|rb_io_t|rb_io_set_nonblock)(?![\w$])/) }
     io_users.each do |rel|
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_io\.h"/)
       outputs[rel] = "#include \"nfcx_io.h\"\n" + outputs[rel]

@@ -154,6 +154,13 @@
     "RB_ENCODING_GET_INLINED": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "rb_enc_get_index($0)", "caveat": "the encoding index of the string (encoding.h: ENCINDEX_ASCII_8BIT, UTF_8, US_ASCII)"},
     "RB_SPECIAL_CONST_P": {"kind": "template", "arity": 1, "needs_mrb": false, "template": "mrb_immediate_p($0)", "caveat": "mruby's immediates (nil, true, false, Fixnum, Symbol and the boxed floats of the fork's boxing) are the values CRuby calls special constants; the flonum split of CRuby is not modelled"},
     "rb_convert_type": {"kind": "template", "arity": 4, "needs_mrb": true, "template": "mrb_convert_type($m, $0, $1, $2, $3)", "caveat": "mrb_convert_type (mruby.h): the value converted to the type by calling the method, as CRuby's rb_convert_type; the type argument is the MRB_TT_ type of the T_ name"},
+    "rb_io_set_nonblock": {
+      "kind": "template",
+      "arity": 1,
+      "needs_mrb": false,
+      "template": "nfcx_io_set_nonblock($0)",
+      "caveat": "the descriptor of the fork's IO (nfcx_io.h) gets O_NONBLOCK; the IO is reached through GetOpenFile's fptr, as CRuby's rb_io_t"
+    },
     "GetOpenFile": {
       "kind": "template",
       "arity": 2,
