@@ -266,6 +266,10 @@ void mrbbc_unwind_take(MV *ret, MV *frame);
 void mrbbc_unwind_top(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
+/* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure
+ * clause runs, then put back. */
+void mrbbc_unwind_hold(long *status, MV *value, MV **home);
+void mrbbc_unwind_release(long kind, const MV *value, MV **home);
 
 /* The operators the binop helper takes (the opcode names of mruby's ops.h; NEQ is the SEND of "!="). */
 enum mrbbc_op {
