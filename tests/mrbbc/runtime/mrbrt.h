@@ -178,6 +178,7 @@ void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
+void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
 void mrbbc_set_args(int argc, char **argv);
 void mrbbc_getglobal(MV *dst, const char *name);
