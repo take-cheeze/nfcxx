@@ -5323,7 +5323,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
                      method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
-                     method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : chars ? "each_char" : "each_byte";
+                     method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" : chars ? "each_char" : "each_byte";
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
@@ -5335,6 +5335,18 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   }
   if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_EACH) {
     hash_iter(dst, recv, blk, NULL);
+    return;
+  }
+  if (method == MRBBC_I_TO_H && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    /* Array#to_h { |x| [key, value] }: the block's pairs (a map), then the pairs' Hash */
+    MV mapped[2];
+    MrbbcGCFrame mframe;
+    mrbbc_gc_enter(&mframe, mapped, 2);
+    mapped[0] = *recv;
+    mrbbc_iter(&mapped[1], &mapped[0], blk, MRBBC_I_MAP);
+    if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
+    else *dst = mapped[1];
+    mrbbc_gc_leave(&mframe);
     return;
   }
   if (method == MRBBC_I_GROUP_BY && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
@@ -5600,6 +5612,69 @@ void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
   else if (tag_of(v) == MRBBC_FLT) *dst = flo_to_int(flt_of(v));
   else if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Integer");
   else mrbbc_raise("NotImplementedError", "Integer() of this value is not lowered yet");
+}
+
+/* any? without a block: a truthy element of an Array, or a non-empty Hash (its pairs are truthy). */
+void mrbbc_any(MV *dst, const MV *recv) {
+  long i;
+  if (tag_of(recv) == MRBBC_HASH) { mrbbc_set_bool(dst, hash_of(recv)->len > 0); return; }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "any?");
+  for (i = 0; i < ary_of(recv)->len; i++) {
+    MV v = ary_of(recv)->items[i];
+    if (tag_of(&v) != MRBBC_NIL && tag_of(&v) != MRBBC_FALSE) { mrbbc_set_bool(dst, 1); return; }
+  }
+  mrbbc_set_bool(dst, 0);
+}
+
+/* Array#to_h without a block: each element is a [key, value] pair (CRuby's messages for a bad element). A Hash is its own to_h. */
+void mrbbc_ary_to_h(MV *dst, const MV *recv) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) == MRBBC_HASH) { *dst = *recv; return; }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "to_h");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  mrbbc_hash_new(&roots[1], 0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    char message[160];
+    roots[2] = ary_of(&roots[0])->items[i];
+    if (tag_of(&roots[2]) != MRBBC_ARY) {
+      snprintf(message, sizeof message, "wrong element type %s at %ld (expected array)", class_name(&roots[2]), i);
+      mrbbc_raise("TypeError", message);
+    }
+    if (ary_of(&roots[2])->len != 2) {
+      snprintf(message, sizeof message, "wrong array length at %ld (expected 2, was %ld)", i, (long)ary_of(&roots[2])->len);
+      mrbbc_raise("ArgumentError", message);
+    }
+    roots[3] = ary_of(&roots[2])->items[1];
+    roots[2] = ary_of(&roots[2])->items[0];
+    mrbbc_hash_set(&roots[1], &roots[2], &roots[3]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#each_with_index without a block: [element, index] pairs (CRuby's Enumerator, for the chains of select, map and to_h
+ * that consume them here; any other use of the enumerator is not the array's and is a program the lowering refuses or
+ * the runtime rejects, not one it gets wrong silently). */
+void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "each_with_index");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[2] = new_ary_value(2);
+    mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
+    roots[3] = int_value(i);
+    mrbbc_ary_push(&roots[2], &roots[3]);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
 }
 
 /* Array.new(size) { |i| ... }: the block gives the element for each index, in order. A negative size raises, as CRuby's does. */
