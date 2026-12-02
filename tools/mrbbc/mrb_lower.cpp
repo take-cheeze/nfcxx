@@ -858,11 +858,11 @@ std::uint32_t callspan(std::uint32_t c) { return (c & 0x0fu) + 2u * (c >> 4); }
 // copies it into the parameter's local with MOVE (a copy that is not read is fine), and any other instruction that names a
 // register holding it (an operand equal to it, or a call whose registers a..a+n+k+2 span it: SEND, SENDB, SSEND, SSENDB,
 // SUPER, BLKCALL) reads it, and the body is refused (a block is not an object the program can hold).
-bool block_param_unread(const mrb::Irep &body, const Params &p) {
-  if (!p.blk) return true;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
-  // the registers that hold the block: the parameter's slot, and each register a MOVE copies one of them into
-  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(p.block_slot())};
+const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);
+
+// The registers that hold the block of a body's &b parameter (its slot, and each register a MOVE copies one of them into).
+std::set<std::uint32_t> block_holds(const std::vector<mrb::Insn> &insns, long slot) {
+  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(slot)};
   for (bool grew = true; grew;) {
     grew = false;
     for (const mrb::Insn &in : insns) {
@@ -872,14 +872,67 @@ bool block_param_unread(const mrb::Irep &body, const Params &p) {
       }
     }
   }
+  return holds;
+}
+
+// Whether operand i of an instruction is a register. The operands of symbols, constants, pool entries, immediates, upvar indexes
+// and levels, lambda and class and method bodies are not (for example GETCONST's symbol, or ADDI's immediate, which can equal
+// the register number of a block). Any other operand is taken to be a register.
+bool register_operand(const mrb::Insn &in, std::size_t i) {
+  switch (in.op) {
+    case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
+    case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_GETGV: case mrb::OP_SETGV: case mrb::OP_GETSV: case mrb::OP_SETSV:
+    case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_GETCV: case mrb::OP_SETCV: case mrb::OP_GETCONST:
+    case mrb::OP_SETCONST: case mrb::OP_GETMCNST: case mrb::OP_SETMCNST: case mrb::OP_ADDI: case mrb::OP_SUBI:
+    case mrb::OP_ADDILV: case mrb::OP_SUBILV: case mrb::OP_ARGARY: case mrb::OP_BLOCK: case mrb::OP_METHOD:
+    case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_EXEC: case mrb::OP_ALIAS: case mrb::OP_UNDEF:
+      return i != 1;
+    case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR: case mrb::OP_LAMBDA: case mrb::OP_APOST:
+      return i == 0;
+    case mrb::OP_AREF:
+      return i != 2;
+    case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
+      return i == 0;
+    default:
+      return true;
+  }
+}
+
+// call_ok: the body is a method, whose block register is set from the method's block at entry, so `b.call(args)` on that
+// register is a yield of the block (lower_irep's SEND case). A block's block parameter is not set up in a register.
+bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
+  if (!p.blk) return true;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::set<std::uint32_t> holds = block_holds(insns, p.block_slot());
+  // a b.call(args) on a holding register leaves its result there (lower_irep), so the register holds the block only before that
+  // call: call_result maps each such register to the pc of its last call
+  std::map<std::uint32_t, std::size_t> call_result;
+  for (const mrb::Insn &in : insns) {
+    if (call_ok && in.op == mrb::OP_SEND && holds.count(in.args[0]) != 0 && sym_at(body, in.args[1], in.pc) == "call" &&
+        (in.args[2] >> 4) == 0) {
+      call_result[in.args[0]] = in.pc;
+    }
+  }
+  auto holding = [&](std::uint32_t r, std::size_t pc) {
+    if (holds.count(r) == 0) return false;
+    const auto it = call_result.find(r);
+    return it == call_result.end() || pc <= it->second;
+  };
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
     if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
+    if (call_ok && in.op == mrb::OP_SEND && call_result.count(in.args[0]) != 0 && call_result.at(in.args[0]) == in.pc) {
+      // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
+      for (std::uint32_t r : holds) {
+        if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holding(r, in.pc)) return false;
+      }
+      continue;
+    }
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) continue;  // the operand is an offset
     // the operands are registers, except the offset of a conditional jump after its register
     const std::size_t nops = (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) ? 1 : in.args.size();
     for (std::size_t i = 0; i < nops; ++i) {
-      if (holds.count(in.args[i]) != 0) return false;
+      if (register_operand(in, i) && holding(in.args[i], in.pc)) return false;
     }
     std::uint32_t a = in.args.empty() ? 0 : in.args[0], span = 0;
     bool is_call = true;
@@ -896,7 +949,7 @@ bool block_param_unread(const mrb::Irep &body, const Params &p) {
     }
     if (!is_call) continue;
     for (std::uint32_t r : holds) {
-      if (a <= r && r <= a + span + 2) return false;
+      if (a <= r && r <= a + span + 2 && holding(r, in.pc)) return false;
     }
   }
   return true;
@@ -2151,7 +2204,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
   if (kind == Kind::Method || kind == Kind::Block) {
-    if (!body_params(irep, pr) || !block_param_unread(irep, pr)) {
+    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method)) {
       refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
     }
     if (kind == Kind::Block && pr.noblock) {
@@ -2424,6 +2477,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("  (return)))");
     }
   };
+  // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
+  const std::set<std::uint32_t> blk_holds = kind == Kind::Method && pr.blk ? block_holds(insns, pr.block_slot()) : std::set<std::uint32_t>();
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     for (Region *r : regions) {
@@ -2708,7 +2763,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Main && kind != Kind::Class) refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
         Params bp;
-        if (!body_params(body, bp) || !block_param_unread(body, bp)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
+        if (!body_params(body, bp) || !block_param_unread(body, bp, true)) refuse_method(name, "has a block parameter (&b) (not lowered yet)");
         // the counts of vm.c's check: the required and post parameters at least, and the rest's -1 or the most (the
         // required, optional and post ones); the flags: bit 0 says the method takes keyword arguments, bit 1 that it has
         // only required parameters (vm.c's ENTER fast path, see fast_params)
@@ -3186,6 +3241,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block
+        if (in.op == mrb::OP_SEND && k == 0 && name == "call" && blk_holds.count(x[0]) != 0) {
+          const std::string argv = "argv" + std::to_string(in.pc);
+          c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
+          for (unsigned i = 1; i <= n; ++i) {
+            const std::string p = c.fresh();
+            c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * i) + "))");
+            c.line("(copy " + vsize() + " " + p + " " + c.reg(x[0] + i) + ")");
+          }
+          c.line("(eval (call void &\"mrbbc_call_block\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " $\"" + argv +
+                 "\" (const long " + num(n) + ")))");
+          emit_unwind_check(c);
+          break;
+        }
         // the class variable test of defined?(@@x): the scope in R[a] (its receiver), the Symbol in R[a+1]
         if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
