@@ -17,8 +17,13 @@ Lowering map (verified against `ppDecl'` on 4.14.0):
 - `LitValue.natVal v` (small) as the value of a `let` is `(const SLOT v)`; a
   bigger literal is refused (bignum consts).
 - `instOfNatNat [n]` is an alias (same slot, OfNat is identity at runtime).
-- `instHAdd [_, instAddNat, a, b]` and friends map to `add`/`sub`/`mul`/`div`/`mod`;
-  `Nat.decLt [a, b]` to `lt`; `instBEqOfDecidableEq`/`instDecidableEqBool` to `eq`.
+- `instHAdd [_, instAddNat, a, b]` and friends map to `add`/`sub`/`mul`/`div`/`mod`, picked by the
+  instance constant (any other instance refuses); `Nat.decLt [a, b]` to `lt`;
+  `instBEqOfDecidableEq`/`instDecidableEqBool` to `eq`.
+- Int: `instHAdd [_, Int.instAdd, a, b]` (also sub/mul), `Int.neg`/`Int.instNegInt`, `Int.decLt`,
+  `Int.decEq`/`Int.instDecidableEq` become runtime helpers (`leanrt_int_*`); `Int.ofNat n` and
+  `instOfNat n` (literals) are the Nat word; `Int.negSucc` and `cases` on Int refuse; `Int` div/mod refuse.
+- `Decidable.decide p inst` is an alias of the instance (a Decidable is its Bool word).
 - `Nat.succ [x]` is `x + 1`, `Nat.pred [x]` is `x - 1` (saturating, like Nat),
   `Nat.ble [a, b]` is `a - b == 0`; each synthesizes fresh slots.
 - `Bool.true`/`Bool.false` (no args) are `(const SLOT 1/0)`;
@@ -82,6 +87,8 @@ structure FunSt where
   `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
   getElemBang : Std.HashSet FVarId := {}
   getElemBangFns : Std.HashSet FVarId := {}
+  /-- FVars bound to an erased instance constant, by its name: arithmetic picks Nat or Int by it. -/
+  instNames : Std.HashMap FVarId Name := {}
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -163,6 +170,39 @@ private def natOpNames : Std.HashSet Name :=
     |>.insert ``instAddNat |>.insert ``instMulNat |>.insert ``instSubNat
     |>.insert ``Nat.instDiv |>.insert ``Nat.instMod |>.insert ``instDecidableEqNat
 
+/-- Int primitives lowered to runtime helpers (tests/lean-pathb/runtime/leanrt.c, Int section): the value arity
+and the extern helper. `Int.instNegInt` is `Int.neg` (Neg is a one-field class, so the instance is the function). -/
+private def intPrimOf : Name → Option (Nat × String)
+  | ``Int.add => some (2, "leanrt_int_add")
+  | ``Int.sub => some (2, "leanrt_int_sub")
+  | ``Int.mul => some (2, "leanrt_int_mul")
+  | ``Int.neg => some (1, "leanrt_int_neg")
+  | ``Int.instNegInt => some (1, "leanrt_int_neg")
+  | ``Int.decLt => some (2, "leanrt_int_lt")
+  | ``Int.decEq => some (2, "leanrt_int_eq")
+  | ``Int.instDecidableEq => some (2, "leanrt_int_eq")
+  | _ => none
+
+/-- Arithmetic instance constants: the Nat op (`add`/`sub`/`mul`/`div`/`mod`), or the Int helper. -/
+private def natArithOp : Name → Option String
+  | ``instAddNat => some "add"
+  | ``instSubNat => some "sub"
+  | ``instMulNat => some "mul"
+  | ``Nat.instDiv => some "div"
+  | ``Nat.instMod => some "mod"
+  | _ => none
+
+private def intArithHelper : Name → Option String
+  | ``Int.instAdd => some "leanrt_int_add"
+  | ``Int.instSub => some "leanrt_int_sub"
+  | ``Int.instMul => some "leanrt_int_mul"
+  | _ => none
+
+/-- Int names that are lowered at emission, never compiled as units: the primitives above, the literal
+instance `instOfNat` (`OfNat Int n` is `Int.ofNat n`) and `Int.ofNat` (a constructor, but the same word as Nat). -/
+private def isIntName (n : Name) : Bool :=
+  (intPrimOf n).isSome || n == ``instOfNat || n == ``Int.ofNat || n == ``Int.negSucc
+
 /-- IO actions (needs World threading + EStateM bind; refused with a named reason).
 `EStateM.bind` itself is pure Lean code (fvar apply + cases) and compiles
 normally; `IO.println`/`IO.print`/`IO.getEnv` are extern primitives mapped
@@ -183,7 +223,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
-    n == ``inferInstanceAs
+    n == ``inferInstanceAs || isIntName n
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
@@ -205,7 +245,8 @@ never used as values (Nat arithmetic, String append) qualify; monad instances
 flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend ||
+  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -327,6 +368,34 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       -- a ≤ b iff a - b == 0 (Nat subtraction saturates).
       return #[s!"(sub {t} {sa} {sb})", s!"(const {z} 0)", s!"(eq {d} {t} {z})"]
     | _ => throwError "refused: malformed Nat.ble application not lowered yet"
+  -- `decide p inst` (the Decidable instance as a value): Decidable is its Bool word, so this is an alias.
+  if n == ``Decidable.decide then
+    match fvarArgs with
+    | #[inst] =>
+      let s ← useSlot inst "decide instance"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
+  -- Int (representation in leanrt.h): `Int.ofNat n` and the literal instance `instOfNat n` are the Nat word
+  -- itself; `Int.negSucc` (a negative literal constructor) is refused, not built as a heap ctor.
+  if n == ``Int.ofNat || n == ``instOfNat then
+    match fvarArgs with
+    | #[a] =>
+      let s ← useSlot a "Int literal"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  if n == ``Int.negSucc then
+    throwError "refused: Int.negSucc (a negative literal constructor) not lowered yet"
+  if let some (arity, helper) := intPrimOf n then
+    if fvarArgs.size != arity then
+      throwError s!"refused: malformed {n} application not lowered yet"
+    let mut sl : Array Nat := #[]
+    for a in fvarArgs do
+      sl := sl.push (← useSlot a "Int operand")
+    let d ← slotOf fvar
+    notNat
+    return #[s!"(extern {d} \"{helper}\" {" ".intercalate (sl.toList.map toString)})"]
   -- General constructors (verified against 4.14.0 LCNF: `.const C args`,
   -- `.proj` for fields, `cases` arms naming ctors). Nat.zero is cidx 0 (same as
   -- the old explicit form); fieldful ctors become heap objects.
@@ -346,37 +415,37 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       return #[s!"(ctor {d} {cidx} {" ".intercalate (slots.toList.map toString)})"]
   | none => pure ()
-  let use2 (op : String) : ExportM (Array String) := do
-    -- valueArgs drops the leading `.erased`: [instance, a, b]. Only the Nat instance is lowered as the
-    -- primitive: another instance (say Fin's) has its own arithmetic, so it is refused, not computed as Nat.
+  -- Binary arithmetic `instHOp ◾ inst a b`: the instance constant (an FVar bound by its erased const) picks
+  -- the Nat op or the Int helper. Any other instance refuses, so no type is lowered as another.
+  if n == ``instHAdd || n == ``instHSub || n == ``instHMul || n == ``instHDiv || n == ``instHMod then
     match fvarArgs with
     | #[inst, a, b] =>
       if let some (nb, fop) := (← get).finOps[inst]? then
-        -- Fin arithmetic: the Nat operation, then the bound (the operands are below it).
-        if fop != op then throwError s!"refused: {n} with a Fin instance of another operator not lowered yet"
+        -- Fin arithmetic: the Nat operation modulo the bound (the operands are below it); Fin.sub is (bound - b + a).
+        let want := if n == ``instHAdd then "add" else if n == ``instHMul then "mul" else "sub"
+        if fop != want then throwError s!"refused: {n} with a Fin instance of another operator not lowered yet"
         let sn ← useSlot nb "Fin bound"
         let sa ← useSlot a "Fin operand"
         let sb ← useSlot b "Fin operand"
         let d ← slotOf fvar
-        if op == "sub" then
-          -- Fin.sub a b = (bound - b + a) % bound (the operands are below the bound: no Nat saturation).
+        if fop == "sub" then
           let t1 ← freshSlot
           let t2 ← freshSlot
           return #[s!"(sub {t1} {sn} {sb})", s!"(add {t2} {t1} {sa})", s!"(mod {d} {t2} {sn})"]
         let t ← freshSlot
-        return #[s!"({op} {t} {sa} {sb})", s!"(mod {d} {t} {sn})"]
-      if !(← get).natInsts.contains inst then
-        throwError s!"refused: {n} with a non-Nat instance not lowered yet"
+        return #[s!"({fop} {t} {sa} {sb})", s!"(mod {d} {t} {sn})"]
+      let some iname := (← get).instNames[inst]?
+        | throwError s!"refused: {n} with an instance that is not a known constant not lowered yet"
       let sa ← useSlot a "operand"
       let sb ← useSlot b "operand"
       let d ← slotOf fvar
-      return #[s!"({op} {d} {sa} {sb})"]
+      if let some op := natArithOp iname then
+        return #[s!"({op} {d} {sa} {sb})"]
+      if let some helper := intArithHelper iname then
+        notNat
+        return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+      throwError s!"refused: {n} at instance {iname} not lowered yet"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
-  if n == ``instHAdd then use2 "add"
-  else if n == ``instHMul then use2 "mul"
-  else if n == ``instHSub then use2 "sub"
-  else if n == ``instHDiv then use2 "div"
-  else if n == ``instHMod then use2 "mod"
   else if n == ``Nat.decLt then
     match fvarArgs with
     | #[a, b] =>
@@ -499,6 +568,7 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if n == ``String.instAppend then
         -- Remember string-append instances for `++` dispatch below.
         modify fun s => { s with strAppends := s.strAppends.insert fvar }
+      modify fun s => { s with instNames := s.instNames.insert fvar n }
       markErased fvar
       return #[]
     else
@@ -847,6 +917,8 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
   let ctorNames := c.alts.toList.map fun
     | .alt n _ _ => some n
     | .default _ => none
+  if ctorNames.any (fun | some n => n == ``Int.ofNat || n == ``Int.negSucc | none => false) then
+    throwError "refused: cases on Int (Int.ofNat/Int.negSucc) not lowered yet"
   let isNat := ctorNames.all (fun | some n => n == ``Nat.zero || n == ``Nat.succ | none => true)
   let isBool := ctorNames.all (fun | some n => n == ``Bool.false || n == ``Bool.true | none => true)
   if isNat && !isBool then

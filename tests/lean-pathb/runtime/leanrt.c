@@ -67,6 +67,7 @@ typedef struct BigNum {
 #else
 typedef struct BigNum {
   Hdr h;
+  int64_t i64; /* an Int below zero (no GMP): see the Int section below */
 } BigNum;
 #endif
 
@@ -418,7 +419,8 @@ void leanrt_print_value(LO v) {
       else printf("<bad bignum>");
     }
 #else
-      printf("<bignum>");
+      /* Without GMP the only bignums are negative Ints (the Int section below), held in i64. */
+      printf("%lld", (long long)((const BigNum *)(uintptr_t)v)->i64);
 #endif
       break;
     case LEANRT_ARRAY: {
@@ -912,6 +914,101 @@ void leanrt_nat_lt(LO *dst, LO *a, LO *b) {
   }
   nat_cmp(dst, a, b, '<');
 }
+
+/* Int (representation in leanrt.h). A non-negative Int is a Nat word: a scalar up to 2^63-1, else a BIGNUM.
+ * A negative Int is always a BIGNUM, so no scalar is ever negative and the Nat paths and leanrt_print_value
+ * keep their unsigned reading. Under GMP the BIGNUM holds the mpz with its sign (set_mpz already puts every
+ * negative value on the heap). Without GMP it holds the value in i64; a result beyond int64 panics, loudly.
+ * The helpers take the extern convention (dst, argv): the arguments are borrowed, dst is fresh. */
+static void int_check(const LO *o) {
+  if (!LEANRT_IS_SCALAR(*o) && !is_bignum(o)) leanrt_panic("Int operation on a non-Int value");
+}
+
+#ifdef LEANRT_HAVE_GMP
+static void int_binop(LO *dst, const LO *a, const LO *b, char op) {
+  int_check(a);
+  int_check(b);
+  int64_t x, y;
+  if (small_nat(a, &x) && small_nat(b, &y)) {
+    __int128 r = op == '+' ? (__int128)x + y : op == '-' ? (__int128)x - y : (__int128)x * y;
+    if (r >= 0 && r <= LEANRT_SMALL_MAX) {
+      set_small(dst, (int64_t)r);
+      return;
+    }
+  }
+  mpz_t px, py, r;
+  mpz_inits(px, py, r, NULL);
+  to_mpz(px, a);
+  to_mpz(py, b);
+  switch (op) {
+    case '+': mpz_add(r, px, py); break;
+    case '-': mpz_sub(r, px, py); break;
+    default: mpz_mul(r, px, py); break;
+  }
+  set_mpz(dst, r);
+  mpz_clears(px, py, r, NULL);
+}
+
+static int int_cmp(const LO *a, const LO *b) {
+  int_check(a);
+  int_check(b);
+  int64_t x, y;
+  if (small_nat(a, &x) && small_nat(b, &y)) return x < y ? -1 : x > y;
+  mpz_t px, py;
+  mpz_inits(px, py, NULL);
+  to_mpz(px, a);
+  to_mpz(py, b);
+  int c = mpz_cmp(px, py);
+  mpz_clears(px, py, NULL);
+  return c;
+}
+#else
+static __int128 int_value(const LO *o) {
+  int_check(o);
+  if (LEANRT_IS_SCALAR(*o)) return (__int128)LEANRT_UNBOX(*o);
+  return (__int128)((const BigNum *)(uintptr_t)*o)->i64;
+}
+
+/* Store r: a scalar when it is 0..2^63-1, a BIGNUM holding a negative value in int64, else panic. */
+static void int_store(LO *dst, __int128 r) {
+  if (r >= 0 && r <= LEANRT_SMALL_MAX) {
+    set_small(dst, (int64_t)r);
+    return;
+  }
+  if (r < 0 && r >= (__int128)INT64_MIN) {
+    BigNum *b = malloc(sizeof(BigNum));
+    if (!b) leanrt_panic("out of memory");
+    b->h.rc = 1;
+    b->h.kind = LEANRT_BIGNUM;
+    b->i64 = (int64_t)r;
+    *dst = (LO)(uintptr_t)b;
+    return;
+  }
+  leanrt_panic("Int result beyond 64 bits: needs a GMP build (LEANRT_HAVE_GMP)");
+}
+
+static void int_binop(LO *dst, const LO *a, const LO *b, char op) {
+  __int128 x = int_value(a), y = int_value(b);
+  int_store(dst, op == '+' ? x + y : op == '-' ? x - y : x * y);
+}
+
+static int int_cmp(const LO *a, const LO *b) {
+  __int128 x = int_value(a), y = int_value(b);
+  return x < y ? -1 : x > y;
+}
+#endif
+
+void leanrt_int_add(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '+'); }
+void leanrt_int_sub(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '-'); }
+void leanrt_int_mul(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '*'); }
+
+void leanrt_int_neg(LO *dst, LO *argv) {
+  LO zero = LEANRT_BOX(0);
+  int_binop(dst, &zero, &argv[0], '-');
+}
+
+void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
+void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
 
 void leanrt_panic(const char *msg) {
   fprintf(stderr, "panic: %s\n", msg);
