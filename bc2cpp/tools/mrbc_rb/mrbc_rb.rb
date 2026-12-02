@@ -1713,7 +1713,12 @@ module MrbcRb
     end
 
     def next_statement(node, last:)
-      return next_in_region(node, last: last) if @regions.last && @regions.last.loops == @loops.size
+      # A next in a begin/rescue region returns from the method only when no while or until loop encloses it: as the fork's
+      # NODE_NEXT does (loop_break's rule), it belongs to the enclosing loop otherwise and is the plain JMPUW below.
+      innermost = @loops.last
+      if @regions.last && @regions.last.loops == @loops.size && (innermost.nil? || innermost == BLOCK_LOOP)
+        return next_in_region(node, last: last)
+      end
 
       lp = @loops.last or raise Unsupported, 'next outside a while or until loop'
       return block_next(node, last: last) if lp == BLOCK_LOOP
