@@ -1445,6 +1445,13 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name api_refused_macro tools/cext2mrb
 check test "$rc" -eq 2
 check grep -qF '#define RM_WIDE(v) (nfcx_refused_RM_WIDE /* refused: no entry in api_map.json */)' "$work/api_refused_macro/src/api_refused_macro.c"
 
+# 2o. with the #if branch the build compiles selected (--define HAVE_UB_FAST), the body balances: it converts (the state threaded in
+# for rb_raise), and no unbalanced-body #error is written
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_unbalanced_if --define HAVE_UB_FAST tools/cext2mrbgem/fixtures/api_unbalanced_if/ext/api_unbalanced_if "$work/api_unbalanced_if_fast" > "$work/api_unbalanced_if_fast.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test "$(grep -c 'do not balance' "$work/api_unbalanced_if_fast/src/api_unbalanced_if.c")" -eq 0
+check grep -qF 'static void ub_check(mrb_state *mrb, long len, mrb_value v) {' "$work/api_unbalanced_if_fast/src/api_unbalanced_if.c"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then

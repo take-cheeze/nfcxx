@@ -15,6 +15,7 @@
     "--replace", "# include \"ev_linuxaio.c\"=>/* ev_linuxaio.c: not selected (EV_USE_LINUXAIO is not defined in this configuration) */",
     "--replace", "# include \"ev_iouring.c\"=>/* ev_iouring.c: not selected (EV_USE_IOURING is not defined in this configuration) */"
   ],
+  "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK"],
   "bigdecimal": [
     "--undefine",
     "BIGDECIMAL_DEBUG",
