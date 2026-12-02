@@ -137,15 +137,40 @@ void leanrt_dec(LO *o) {
 }
 
 static void free_obj(LO w) {
+tail_free:;
   Hdr *h = hdr_of(w);
   if (h->kind == LEANRT_CTOR) {
     Ctor *c = (Ctor *)h;
-    for (long i = 0; i < c->nfields; i++) leanrt_dec(&c->fields[i]);
-    cell_free(leanrt_pool_ctor, c, c->nfields > 0 ? (size_t)c->nfields : 1);
+    long nf = c->nfields;
+    LO tail = 0;
+    for (long i = 0; i < nf; i++) {
+      LO f = c->fields[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+        if (tail) free_obj(tail);
+        tail = f;
+      }
+    }
+    cell_free(leanrt_pool_ctor, c, nf > 0 ? (size_t)nf : 1);
+    if (tail) {
+      w = tail;
+      goto tail_free;
+    }
   } else if (h->kind == LEANRT_CLOSURE) {
     Clo *c = (Clo *)h;
-    for (long i = 0; i < c->ncaps; i++) leanrt_dec(&c->caps[i]);
-    cell_free(g_free_clo, c, c->ncaps > 0 ? (size_t)c->ncaps : 1);
+    long nc = c->ncaps;
+    LO tail = 0;
+    for (long i = 0; i < nc; i++) {
+      LO f = c->caps[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+        if (tail) free_obj(tail);
+        tail = f;
+      }
+    }
+    cell_free(g_free_clo, c, nc > 0 ? (size_t)nc : 1);
+    if (tail) {
+      w = tail;
+      goto tail_free;
+    }
   } else if (h->kind == LEANRT_BIGNUM) {
 #ifdef LEANRT_HAVE_GMP
     BigNum *b = (BigNum *)h;
@@ -156,7 +181,10 @@ static void free_obj(LO w) {
 #endif
   } else if (h->kind == LEANRT_ARRAY) {
     Arr *a = (Arr *)h;
-    for (long i = 0; i < a->size; i++) leanrt_dec(&a->data[i]);
+    for (long i = 0; i < a->size; i++) {
+      LO f = a->data[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
+    }
     free(a);
   } else if (h->kind == LEANRT_STRING) {
     free(h);
@@ -1617,4 +1645,4 @@ LO leanrt_ctor3_v(long tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, 
 LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag, &a, &b, &c, &e); return d; }
 LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
-void leanrt_free_heap_v(LO v) { leanrt_free_heap(&v); }
+void leanrt_free_heap_v(LO v) { free_obj(v); }
