@@ -5881,6 +5881,17 @@ void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
 
 void mrbbc_reraise(const MrbbcCallError *error) { mrbbc_raise(error->kind, error->message); }
 
+/* The ensure clause of the lowering (mrb_lower.cpp): EXCEPT loads true when the protected body raised (its error is in
+ * rerr, which mrbbc_protect sets only then) and nil when the body completed; RAISEIF re-raises that error when it is set. */
+void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error) {
+  if (error->kind[0] != '\0') mrbbc_set_bool(dst, 1);
+  else mrbbc_set_nil(dst);
+}
+
+void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
+  if (mrbbc_truthy_ptr(pending)) mrbbc_reraise(error);
+}
+
 #if MRBBC_GC_CONSERVATIVE
 /* The set of object addresses (the payloads): linear probing; a removed slot holds GC_TOMB. obj_used counts the slots that
  * are not NULL, removed ones included, and a rehash to a size for the live objects clears the removed ones. */
