@@ -104,10 +104,20 @@ What differs from the regex scan, and why:
   `rb_io_set_nonblock`, `rb_ivar_set`'s return value, `xrealloc` and `rb_class_new_instance`.
 - nio4r's platform and configuration includes (`config.h` under EV_STANDALONE, `ev_win32.c`, `ev_iocp.c`, `ev_port.c`,
   `ev_kqueue.c`, `ev_linuxaio.c`, `ev_iouring.c`) are replaced by comments in corpus_flags.json: each is inside an `#if` the
-  configuration does not select. nio4r's output now has 19 refusals and compiles except for `uv.h` (mruby-uv, which the gem
-  depends on) and the NOT BUILDABLE marker. The remaining refusals: the `NIO_Selector_*_synchronized` helpers (function
-  pointers passed to `NIO_Selector_synchronize`, which the non-retaining check cannot prove), `rb_thread_call_without_gvl` at
-  file scope, `rb_ensure`, `rb_class_new_instance`, `rb_ivar_set`'s value and `rb_io_set_nonblock`.
+  configuration does not select. nio4r's output compiles except for `uv.h` (mruby-uv, which the gem depends on) and the
+  NOT BUILDABLE marker. Corpus `--replace` rules in corpus_flags.json (nio4r) rewrite three source spots so the converter can
+  take them: `rb_ivar_set`'s value (`Monitor#value=`, the value is returned after the set), `rb_class_new_instance`'s class
+  argument (a `Mutex` looked up into a local), and `rb_ary_includes` under `!` (wrapped in `RTEST`). The last one is a gap in
+  the converter: a VALUE used as a truth value through `!` is not refused (only `RB_(UN)LIKELY` and `?:` are checked), so
+  the compile check is what catches it. nio4r's `NIO_Selector_monitor_callback` (the libev watcher callback, stored by
+  `ev_io_init`) is accepted with `--method-scope-fn`: the assertion holds because ev_run is called only from
+  `NIO_Selector_select`, a method call, so the callback runs inside a call that sets the state global. libev's poll is
+  `rb_thread_call_without_gvl(ev_backend_poll, ...)` inside ev_run, which has no state in scope; under the direct-call model
+  (`--thread-sync`, no GVL to release) that call is a corpus `--replace` to a direct call of ev_backend_poll. nio4r's
+  compile check then has no errors. The `--header` fragments libev's ev_vars.h and ev_wrap.h get no global-state
+  declaration (it does not compile inside a struct body). Still refused: `xrealloc` as the libev allocator (the converter
+  drops it in Init, a no-op), so the gem keeps its NOT BUILDABLE marker. The `NIO_Selector_*_synchronized` helpers and
+  `rb_ensure` remain open.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.

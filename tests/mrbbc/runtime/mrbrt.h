@@ -267,6 +267,10 @@ void mrbbc_unwind_take(MV *ret, MV *frame);
 void mrbbc_unwind_top(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
+/* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure
+ * clause runs, then put back. */
+void mrbbc_unwind_hold(long *status, MV *value, MV **home);
+void mrbbc_unwind_release(long kind, const MV *value, MV **home);
 
 /* The operators the binop helper takes (the opcode names of mruby's ops.h; NEQ is the SEND of "!="). */
 enum mrbbc_op {
@@ -290,7 +294,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
-                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT };
+                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -342,7 +346,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -508,6 +512,12 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
 /* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class). */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
+/* Kernel#Integer(value) or Integer(string, base): argv[0] is self, argv[1] the value, argv[2] the base when given */
+void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);
+void mrbbc_ary_to_h(MV *dst, const MV *recv);
+void mrbbc_any(MV *dst, const MV *recv);
+void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
 void mrbbc_struct_new(MV *dst);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);

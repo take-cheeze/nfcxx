@@ -190,7 +190,7 @@ static MClass *object_cls(void);
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_COUNT };
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1029,6 +1029,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
+  if (strcmp(name, "Encoding") == 0) return builtin_cls(BC_ENCODING);
   if (strcmp(name, "ArgumentError") == 0) return builtin_cls(BC_ARGUMENT_ERROR);
   if (strcmp(name, "TypeError") == 0) return builtin_cls(BC_TYPE_ERROR);
   if (strcmp(name, "SystemCallError") == 0) return builtin_cls(BC_SYSTEM_CALL_ERROR);
@@ -1421,6 +1422,27 @@ int mrbbc_break_take(MV *dst, MV *frame) {
     return 1;
   }
   return 0;
+}
+
+/* A block's protected region ends with a pending return or break (mrb_lower.cpp, the region's epilogue): it leaves the global
+ * state for the block's frame before mrbbc_protect restores the state from before the region (which would drop it). status
+ * gets 2 for a return and 3 for a break; value and home are the frame's slots. Nothing pending: no change. */
+void mrbbc_unwind_hold(long *status, MV *value, MV **home) {
+  if (!unwind_pending) return;
+  *status = unwind_break ? 3 : 2;
+  *value = unwind_value;
+  *home = unwind_home;
+  unwind_pending = 0;
+  unwind_break = 0;
+  unwind_home = NULL;
+}
+
+/* Puts back the exit that mrbbc_unwind_hold took (kind 2 for a return, 3 for a break): the ensure clause has run. */
+void mrbbc_unwind_release(long kind, const MV *value, MV **home) {
+  unwind_pending = 1;
+  unwind_break = kind == 3;
+  unwind_home = *home;
+  unwind_value = *value;
 }
 
 void mrbbc_ary_elt(MV *dst, const MV *ary, long i) {
@@ -3729,11 +3751,38 @@ static MClass *basic_object_cls(void) {
   return basic_cls;
 }
 
+/* Encoding objects: one per encoding (ASCII_8BIT is BINARY too), each an instance of Encoding with its name in @name. They are
+ * the values of the Encoding constants, so the class roots them. */
+static MV enc_objects[3];
+static void init_encodings(MClass *c) {
+  static const char *const names[3] = {"UTF-8", "ASCII-8BIT", "US-ASCII"};
+  static const char *const consts[3] = {"UTF_8", "ASCII_8BIT", "US_ASCII"};
+  MV roots[3], cls;
+  MrbbcGCFrame frame;
+  int k;
+  mrbbc_gc_enter(&frame, roots, 3);
+  set_obj(&cls, MRBBC_CLS, c);
+  for (k = 0; k < 3; k++) {
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = c;
+    o->ivars = NULL;
+    o->sdefs = NULL;
+    set_obj(&roots[0], MRBBC_OBJ, o);
+    roots[1] = nil_value();
+    mrbbc_str_new(&roots[1], names[k], (long)strlen(names[k]));
+    mrbbc_setiv(&roots[0], "@name", &roots[1]);
+    enc_objects[k] = roots[0];
+    mrbbc_setconst(&cls, consts[k], &roots[0]);
+    if (k == 1) mrbbc_setconst(&cls, "BINARY", &roots[0]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 static MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
-                                               "TypeError", "SystemCallError", "Struct"};
+                                               "TypeError", "SystemCallError", "Struct", "Encoding"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -3744,6 +3793,7 @@ static MClass *builtin_cls(int k) {
   c->key = c->name = names[k];
   c->super = sup;
   bcls[k] = c;
+  if (k == BC_ENCODING) init_encodings(c);
   return c;
 }
 
@@ -3986,6 +4036,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       r = bool_value(ok);
       break;
     }
+    case MRBBC_M_ENCODING:
+      /* String#encoding: the Encoding object of the string's tag */
+      if (tag_of(recv) != MRBBC_STR) no_method("encoding", recv);
+      builtin_cls(BC_ENCODING);  /* builds the Encoding objects on first use */
+      if (str_of(recv)->enc == MRBBC_ENC_BINARY) r = enc_objects[1];
+      else if (str_of(recv)->enc == MRBBC_ENC_USASCII) r = enc_objects[2];
+      else r = enc_objects[0];
+      break;
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
@@ -5360,6 +5418,53 @@ static void hash_iter(MV *dst, const MV *recv, const MV *blk, const MV *memo) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Array#group_by { |x| key }: a Hash from each key to the Array of the elements that gave it, in order of first appearance. */
+static void ary_group_by(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  mrbbc_hash_new(&roots[2], 0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    long idx;
+    roots[5] = ary_of(&roots[0])->items[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1); /* argv is roots[4] (self), the element roots[5] */
+    if (mrbbc_unwinding()) break;
+    idx = hash_index(hash_of(&roots[2]), &roots[3]);
+    if (idx < 0) {
+      roots[6] = new_ary_value(0);
+      mrbbc_hash_set(&roots[2], &roots[3], &roots[6]);
+    } else {
+      roots[6] = hash_of(&roots[2])->vals[idx];
+    }
+    mrbbc_ary_push(&roots[6], &roots[5]);
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Hash#transform_values { |v| ... }: a new Hash with the same keys and the block's value for each. */
+static void hash_transform_values(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  mrbbc_hash_new(&roots[2], 0);
+  for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    roots[6] = hash_of(&roots[0])->keys[i];
+    roots[5] = hash_of(&roots[0])->vals[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    mrbbc_hash_set(&roots[2], &roots[6], &roots[3]);
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
@@ -5369,7 +5474,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   const char *name = method == MRBBC_I_SELECT ? "select" : method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
                      method == MRBBC_I_REJECT ? "reject" : method == MRBBC_I_MAP_BANG ? "map!" :
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
-                     method == MRBBC_I_ANY ? "any?" : chars ? "each_char" : "each_byte";
+                     method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
+                     method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" : chars ? "each_char" : "each_byte";
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
@@ -5381,6 +5487,26 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   }
   if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_EACH) {
     hash_iter(dst, recv, blk, NULL);
+    return;
+  }
+  if (method == MRBBC_I_TO_H && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    /* Array#to_h { |x| [key, value] }: the block's pairs (a map), then the pairs' Hash */
+    MV mapped[2];
+    MrbbcGCFrame mframe;
+    mrbbc_gc_enter(&mframe, mapped, 2);
+    mapped[0] = *recv;
+    mrbbc_iter(&mapped[1], &mapped[0], blk, MRBBC_I_MAP);
+    if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
+    else *dst = mapped[1];
+    mrbbc_gc_leave(&mframe);
+    return;
+  }
+  if (method == MRBBC_I_GROUP_BY && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    ary_group_by(dst, recv, blk);
+    return;
+  }
+  if (method == MRBBC_I_TRANSFORM_VALUES && tag_of(recv) == MRBBC_HASH && tag_of(blk) == MRBBC_BLK) {
+    hash_transform_values(dst, recv, blk);
     return;
   }
   if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_MAP) {
@@ -5577,6 +5703,153 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   roots[0] = *blk;
   mrbbc_hash_new(&roots[1], 0);
   hash_of(&roots[1])->dflt = roots[0];
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Integer(string, base) of a String: an optional sign, surrounding ASCII whitespace, a base prefix (0x, 0b, 0o, 0 for octal,
+ * or a prefix matching the given base), and digits with single underscores between them. A base of 0 (none given) is
+ * decimal unless a prefix says otherwise. Anything else is ArgumentError, as CRuby's message gives it. Values outside int64
+ * are not lowered (there are no bignums here). */
+static void kernel_integer_str(MV *dst, const MV *str, long base) {
+  const MStr *s = str_of(str);
+  long i = 0, end = s->len, digits = 0;
+  int neg = 0;
+  unsigned long long acc = 0;
+  char text[160];
+  while (i < end && awk_space(s->p[i])) i++;
+  while (end > i && awk_space(s->p[end - 1])) end--;
+  if (i < end && (s->p[i] == '+' || s->p[i] == '-')) { neg = s->p[i] == '-'; i++; }
+  if (i + 1 < end && s->p[i] == '0') {
+    char p = (char)(s->p[i + 1] | 0x20);
+    int pb = p == 'x' ? 16 : p == 'b' ? 2 : p == 'o' ? 8 : p == 'd' ? 10 : 0;
+    if (pb != 0 && (base == 0 || base == pb)) { base = pb; i += 2; }
+    else if (base == 0) base = 8;
+  }
+  if (base == 0) base = 10;
+  if (base < 2 || base > 36) mrbbc_raise("ArgumentError", "invalid radix");
+  for (; i < end; i++) {
+    char c = (char)s->p[i];
+    int d;
+    if (c == '_' && digits > 0 && i + 1 < end && s->p[i + 1] != '_') continue;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') d = (c | 0x20) - 'a' + 10;
+    else break;
+    if (d >= base) break;
+    if (acc > (9223372036854775807ULL - (unsigned long long)d) / (unsigned long long)base) mrbbc_raise("NotImplementedError", "Integer() out of int64 range is not lowered yet");
+    acc = acc * (unsigned long long)base + (unsigned long long)d;
+    digits++;
+  }
+  if (digits == 0 || i != end) {
+    size_t n = (size_t)s->len < sizeof text - 32 ? (size_t)s->len : sizeof text - 32;
+    snprintf(text, sizeof text, "invalid value for Integer(): \"%.*s\"", (int)n, s->p);
+    mrbbc_raise("ArgumentError", text);
+  }
+  *dst = int_value(neg ? -(long long)acc : (long long)acc);
+}
+
+void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
+  const MV *v = &argv[1];
+  long base = 0;
+  if (argc == 2) {
+    if (tag_of(&argv[2]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer() with a base of this kind is not lowered yet");
+    base = (long)int_of(&argv[2]);
+  }
+  if (tag_of(v) == MRBBC_STR) {
+    kernel_integer_str(dst, v, base);
+    return;
+  }
+  if (argc == 2) mrbbc_raise("ArgumentError", "base specified for non string value");
+  if (tag_of(v) == MRBBC_INT) *dst = *v;
+  else if (tag_of(v) == MRBBC_FLT) *dst = flo_to_int(flt_of(v));
+  else if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Integer");
+  else mrbbc_raise("NotImplementedError", "Integer() of this value is not lowered yet");
+}
+
+/* any? without a block: a truthy element of an Array, or a non-empty Hash (its pairs are truthy). */
+void mrbbc_any(MV *dst, const MV *recv) {
+  long i;
+  if (tag_of(recv) == MRBBC_HASH) { mrbbc_set_bool(dst, hash_of(recv)->len > 0); return; }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "any?");
+  for (i = 0; i < ary_of(recv)->len; i++) {
+    MV v = ary_of(recv)->items[i];
+    if (tag_of(&v) != MRBBC_NIL && tag_of(&v) != MRBBC_FALSE) { mrbbc_set_bool(dst, 1); return; }
+  }
+  mrbbc_set_bool(dst, 0);
+}
+
+/* Array#to_h without a block: each element is a [key, value] pair (CRuby's messages for a bad element). A Hash is its own to_h. */
+void mrbbc_ary_to_h(MV *dst, const MV *recv) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) == MRBBC_HASH) { *dst = *recv; return; }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "to_h");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  mrbbc_hash_new(&roots[1], 0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    char message[160];
+    roots[2] = ary_of(&roots[0])->items[i];
+    if (tag_of(&roots[2]) != MRBBC_ARY) {
+      snprintf(message, sizeof message, "wrong element type %s at %ld (expected array)", class_name(&roots[2]), i);
+      mrbbc_raise("TypeError", message);
+    }
+    if (ary_of(&roots[2])->len != 2) {
+      snprintf(message, sizeof message, "wrong array length at %ld (expected 2, was %ld)", i, (long)ary_of(&roots[2])->len);
+      mrbbc_raise("ArgumentError", message);
+    }
+    roots[3] = ary_of(&roots[2])->items[1];
+    roots[2] = ary_of(&roots[2])->items[0];
+    mrbbc_hash_set(&roots[1], &roots[2], &roots[3]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#each_with_index without a block: [element, index] pairs (CRuby's Enumerator, for the chains of select, map and to_h
+ * that consume them here; any other use of the enumerator is not the array's and is a program the lowering refuses or
+ * the runtime rejects, not one it gets wrong silently). */
+void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "each_with_index");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[2] = new_ary_value(2);
+    mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
+    roots[3] = int_value(i);
+    mrbbc_ary_push(&roots[2], &roots[3]);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array.new(size) { |i| ... }: the block gives the element for each index, in order. A negative size raises, as CRuby's does. */
+void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  int64_t n, i;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) != builtin_cls(BC_ARRAY)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
+  if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array.new with a size of this kind is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array.new with a block of this kind is not lowered yet");
+  n = int_of(count);
+  if (n < 0) mrbbc_raise("ArgumentError", "negative array size");
+  /* argv is the block's self slot (roots[3], set by mrbbc_yield) and the argument after it (roots[4]) */
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *blk;
+  roots[1] = new_ary_value(0);
+  for (i = 0; i < n; i++) {
+    roots[4] = int_value(i);
+    mrbbc_yield(&roots[2], &roots[0], &roots[3], 1);
+    if (mrbbc_unwinding()) break;
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
   *dst = roots[1];
   mrbbc_gc_leave(&frame);
 }

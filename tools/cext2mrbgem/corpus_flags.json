@@ -13,7 +13,18 @@
     "--replace", "# include \"ev_port.c\"=>/* ev_port.c: Solaris only, not in this build */",
     "--replace", "# include \"ev_kqueue.c\"=>/* ev_kqueue.c: BSD only, not in this build */",
     "--replace", "# include \"ev_linuxaio.c\"=>/* ev_linuxaio.c: not selected (EV_USE_LINUXAIO is not defined in this configuration) */",
-    "--replace", "# include \"ev_iouring.c\"=>/* ev_iouring.c: not selected (EV_USE_IOURING is not defined in this configuration) */"
+    "--replace", "# include \"ev_iouring.c\"=>/* ev_iouring.c: not selected (EV_USE_IOURING is not defined in this configuration) */",
+    "--replace",
+    "return rb_ivar_set(self, rb_intern(\"value\"), obj);=>rb_ivar_set(self, rb_intern(\"value\"), obj); return obj;",
+    "--replace",
+    "if (!rb_ary_includes(NIO_Selector_supported_backends(CLASS_OF(self)), backend)) {=>if (!RTEST(rb_ary_includes(NIO_Selector_supported_backends(CLASS_OF(self)), backend))) {",
+    "--replace",
+    "lock = rb_class_new_instance(0, 0, rb_const_get(rb_cObject, rb_intern(\"Mutex\")));=>{ VALUE nfcx_mutex_class = rb_const_get(rb_cObject, rb_intern(\"Mutex\")); lock = rb_class_new_instance(0, 0, nfcx_mutex_class); }",
+    "--method-scope-fn",
+    "NIO_Selector_monitor_callback",
+    "--thread-sync",
+    "--replace",
+    "rb_thread_call_without_gvl(ev_backend_poll, (void *)&poll_args, RUBY_UBF_IO, 0);=>ev_backend_poll((void *)&poll_args); /* no GVL to release (--thread-sync): the poll is a direct call */"
   ],
   "cbor": ["--define", "HAVE_RUBY_ST_H", "--define", "HAVE_RB_STR_REPLACE", "--define", "HAVE_RB_BIG_NEW", "--define", "HAVE_RB_INTERN_STR", "--define", "HAVE_RB_SYM2STR", "--define", "HAVE_RB_STR_INTERN", "--define", "HAVE_RB_INTEGER_UNPACK"],
   "bigdecimal": [

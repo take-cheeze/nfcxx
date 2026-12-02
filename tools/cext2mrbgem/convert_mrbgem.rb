@@ -2525,12 +2525,23 @@ NFCX_IO_H = <<~'C'
   #include <mruby/data.h>
   #include <mruby/ext/io.h>
   #include <errno.h>   /* CRuby's ruby.h brings errno in; IO code reads it */
+  #include <fcntl.h>
 
   extern struct mrb_data_type mrb_io_type;
 
   static inline struct mrb_io *nfcx_io_fptr(mrb_state *mrb, mrb_value io)
   {
     return (struct mrb_io *)mrb_data_get_ptr(mrb, io, &mrb_io_type);
+  }
+
+  /* rb_io_set_nonblock: O_NONBLOCK on the descriptor (a descriptor not open, fd < 0, is left alone) */
+  static inline void nfcx_io_set_nonblock(struct mrb_io *fptr)
+  {
+    int flags;
+    if (fptr == NULL || fptr->fd < 0) return;
+    flags = fcntl(fptr->fd, F_GETFL);
+    if (flags == -1) return;
+    if (!(flags & O_NONBLOCK)) (void)fcntl(fptr->fd, F_SETFL, flags | O_NONBLOCK);
   }
   #endif
 C
@@ -10323,7 +10334,7 @@ end
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_ensure\.h"/)
       outputs[rel] = "#include \"nfcx_ensure.h\"\n" + outputs[rel]
     end
-    io_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])(?:GetOpenFile|rb_io_t)(?![\w$])/) }
+    io_users = @files.keys.select { |rel| @files[rel]['masked'].to_s.match?(/(?<![\w$])(?:GetOpenFile|rb_io_t|rb_io_set_nonblock)(?![\w$])/) }
     io_users.each do |rel|
       next if outputs[rel].to_s.match?(/#\s*include\s*"nfcx_io\.h"/)
       outputs[rel] = "#include \"nfcx_io.h\"\n" + outputs[rel]
@@ -10342,6 +10353,9 @@ end
       # the global state (check_refs): defined once, in the file of Init; declared before any other text in the others.
       # Declared as struct mrb_state so the prefix needs no include (the typedef is the same type).
       @files.each do |rel, _f|
+        # a --header fragment that does not use the global (libev's ev_vars.h and ev_wrap.h, included inside a struct body)
+        # gets no declaration: a declaration there is not a member and does not compile
+        next if rel != @init_rel && ($extra_headers || []).include?(rel) && !@files[rel]['text'].match?(/(?<![\w$])#{Regexp.escape(@global_name)}(?![\w$])/)
         pre = "extern struct mrb_state *#{@global_name};\n"
         # 0, not NULL: the definition is placed before the file's includes (NULL may not be declared yet)
         pre += "struct mrb_state *#{@global_name} = 0;\n" if rel == @init_rel
