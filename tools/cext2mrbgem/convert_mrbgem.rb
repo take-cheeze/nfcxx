@@ -10026,6 +10026,15 @@ end
         l2 = line_of(text, d['body_end'])
         hit = refs.select { |r| r['line'] >= l1 && r['line'] <= l2 }
         next if hit.empty?
+        if d['body_end'].to_i < 0
+          # the body's braces do not balance with every #if branch active (the build's configuration decides which branch is
+          # compiled, and the converter does not know it): the body cannot be replaced. An #error at its opening brace makes the
+          # build fail there, with the reason, instead of compiling the CRuby text that stayed in the body.
+          reason = 'the braces of the body do not balance across #if branches, so the function cannot be replaced; give the build configuration (--define/--undefine) to select the branch'
+          @edits[rel].add(d['brace'] + 1, d['brace'] + 1, " \n#error \"BC2CPP-MRBGEM refused #{d['name']}: #{reason}\"\n")
+          hit.each { |r| @stubbed << [rel, r['line']] }
+          next
+        end
         # the function's output has the state parameter when the conversion adds it (@needs) or the source has one
         # a global-state helper (or a method-scope function) keeps its signature and reads the global, whatever @needs says
         global_fn = (@global_helpers || Set.new).include?(d['name']) || ($method_scope_fns || []).include?(d['name'])
@@ -10042,6 +10051,18 @@ end
           @edits[rel].drop(inside)
           @edits[rel].add(d['brace'] + 1, d['body_end'], " /* BC2CPP-MRBGEM dropped: the per-class allocator is unreachable (rb_define_alloc_func was dropped in Init) */#{zero} ")
           hit.each { |r| @stubbed << [rel, r['line']]; (@dropped_inits ||= Set.new) << [rel, r['line']] }
+          next
+        end
+        # the refusals that leave CRuby text in the body (a helper whose only refusal is its own threading keeps a body that calls
+        # the global state, which is valid C; that body is not replaced)
+        unconverted = hit.reject { |r| r['reason'].to_s.start_with?('helper needs mruby state; threading refused') }
+        if !(has_mrb || @global_wrap) && !unconverted.empty?
+          # a refused function with no mruby state cannot raise, so its body cannot be a stub: it becomes an #error at the refusal
+          # (the first reason), so the build fails there with the reason, not with the CRuby text left in the body
+          reason = unconverted.map { |r| r['reason'].to_s }.first.to_s.gsub(/[\\"\n]/, ' ').strip[0, 240]
+          inside = @edits[rel].overlapping(d['brace'] + 1, d['body_end'])
+          @edits[rel].drop(inside)
+          @edits[rel].add(d['brace'] + 1, d['body_end'], "\n#error \"BC2CPP-MRBGEM refused #{d['name']}: #{reason}\"\n")
           next
         end
         next unless has_mrb || @global_wrap

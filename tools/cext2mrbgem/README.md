@@ -108,6 +108,14 @@ What differs from the regex scan, and why:
   depends on) and the NOT BUILDABLE marker. The remaining refusals: the `NIO_Selector_*_synchronized` helpers (function
   pointers passed to `NIO_Selector_synchronize`, which the non-retaining check cannot prove), `rb_thread_call_without_gvl` at
   file scope, `rb_ensure`, `rb_class_new_instance`, `rb_ivar_set`'s value and `rb_io_set_nonblock`.
+- A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
+  to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
+  and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
+- A body whose braces do not balance (each `#if` branch opens its own `if (...) {` and they share one closing brace, cbor's
+  `msgpack_packer_write_bignum_value`) cannot be matched while the converter does not know which branch the build compiles.
+  It gets an `#error` at its opening brace giving the reason. The CRuby text after it is still in the file, so the build still
+  reports errors there: this is partial. The next step is a branch-aware brace match (with the `--define` results) and the
+  macro bodies in cbor's compat.h, which still keep their CRuby text.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
 - A VALUE as a C truth value is refused: `RB_LIKELY(x)` / `RB_UNLIKELY(x)` with a VALUE operand (a local, parameter or struct
