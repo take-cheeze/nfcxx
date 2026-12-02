@@ -3245,6 +3245,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
+        // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
+        // select of the same register, the chains of the native worlds). Any other use is refused, not approximated.
+        if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+          bool consumed = false;
+          // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
+          for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE) continue;
+            if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
+                nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              consumed = nn == "all?" || nn == "map" || nn == "select";
+            }
+            break;
+          }
+          if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
+        }
         SendMode mode = SendMode::kDirect;
         if (send_family(name, mode) && sh.defined.count(name) == 0) {
           lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, in.op == mrb::OP_SENDB);
