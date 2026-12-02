@@ -26,8 +26,18 @@ runs:
       # a reason to stop: the install's status is. A mirror that stalls (a run hung on azure.archive.ubuntu.com for an hour)
       # is bounded by the timeout: the update is killed and the install runs from the lists already fetched.
       run: |
-        sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || echo "apt-get update: a source failed or timed out (see above); installing from the lists that were fetched"
-        sudo apt-get install -y --no-install-recommends cmake ninja-build gcc g++ ${{ inputs.packages }}
+        missing=""
+        for pkg in cmake ninja-build gcc g++ ${{ inputs.packages }}; do
+          if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            missing="$missing $pkg"
+          fi
+        done
+        if [ -n "$missing" ]; then
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || echo "apt-get update: a source failed or timed out (see above); installing from the lists that were fetched"
+          sudo apt-get install -y --no-install-recommends $missing
+        else
+          echo "All requested toolchain packages are already installed."
+        fi
 
     - name: Set up sccache
       uses: mozilla-actions/sccache-action@v0.0.11

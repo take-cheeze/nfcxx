@@ -49,23 +49,32 @@ fail=0
 n=0
 # A fixture with a .needs_gmp marker checks a bignum result: skipped in the wrap build (no GMP).
 skip_wrap() { [ -z "$gmp_cflags" ] && [ -e "$1" ]; }
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+pids=()
 for lcnf in ./*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
   if skip_wrap "$base.needs_gmp"; then echo "skip $base (needs GMP)"; continue; fi
-  if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
-  got=$("$work/$base.bin" 2>/dev/null); gs=$?
-  want=$(cat "$base.want" 2>/dev/null || echo "")
-  if [ "$gs" -ne 0 ] || [ "$got" != "$want" ]; then
-    echo "FAIL $base: got [$got] (status $gs), want [$want]"; fail=1; continue
-  fi
-  # Memory: valgrind memcheck with leak checking (a leak or an invalid access exits 9). LEANPATHB_MEMCHECK=0 skips it.
-  if [ "${LEANPATHB_MEMCHECK:-1}" != 0 ] && command -v valgrind >/dev/null 2>&1; then
-    if ! valgrind -q --leak-check=full --error-exitcode=9 "$work/$base.bin" >/dev/null 2>"$work/$base.vg"; then
-      echo "FAIL $base: memcheck: $(grep -m1 -E 'definitely lost|Invalid|uninitialised' "$work/$base.vg")"; fail=1; continue
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  (
+    if ! msg=$(build "$lcnf" "$base"); then echo "FAIL $base: $msg" > "$work/$base.fail"; exit 0; fi
+    got=$("$work/$base.bin" 2>/dev/null); gs=$?
+    want=$(cat "$base.want" 2>/dev/null || echo "")
+    if [ "$gs" -ne 0 ] || [ "$got" != "$want" ]; then
+      echo "FAIL $base: got [$got] (status $gs), want [$want]" > "$work/$base.fail"; exit 0
     fi
-  fi
-  n=$((n + 1))
+    # Memory: valgrind memcheck with leak checking (a leak or an invalid access exits 9). LEANPATHB_MEMCHECK=0 skips it.
+    if [ "${LEANPATHB_MEMCHECK:-1}" != 0 ] && command -v valgrind >/dev/null 2>&1; then
+      if ! valgrind -q --leak-check=full --error-exitcode=9 "$work/$base.bin" >/dev/null 2>"$work/$base.vg"; then
+        echo "FAIL $base: memcheck: $(grep -m1 -E 'definitely lost|Invalid|uninitialised' "$work/$base.vg")" > "$work/$base.fail"; exit 0
+      fi
+    fi
+    : > "$work/$base.ok"
+  ) &
+  pids+=($!)
 done
+for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+for f in "$work"/*.fail; do [ -e "$f" ] && { cat "$f"; fail=1; }; done
+for f in "$work"/*.ok; do [ -e "$f" ] && n=$((n + 1)); done
 
 for lcnf in err/*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
@@ -78,16 +87,24 @@ for lcnf in err/*.lcnf; do
   n=$((n + 1))
 done
 
+rpids=()
 for lcnf in rterr/*.lcnf; do
   base=$(basename "$lcnf" .lcnf)
-  if ! msg=$(build "$lcnf" "rterr_$base"); then echo "FAIL rterr/$base: $msg"; fail=1; continue; fi
-  got=$("$work/rterr_$base.bin" 2>&1); gs=$?
-  want=$(cat "rterr/$base.want" 2>/dev/null || echo "")
-  if [ "$gs" -ne 1 ] || [ -z "$want" ] || [ "${got#*"$want"}" = "$got" ]; then
-    echo "FAIL rterr/$base: expected exit 1 with '$want', got exit $gs: '$got'"; fail=1; continue
-  fi
-  n=$((n + 1))
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  (
+    if ! msg=$(build "$lcnf" "rterr_$base"); then echo "FAIL rterr/$base: $msg" > "$work/rterr_$base.fail"; exit 0; fi
+    got=$("$work/rterr_$base.bin" 2>&1); gs=$?
+    want=$(cat "rterr/$base.want" 2>/dev/null || echo "")
+    if [ "$gs" -ne 1 ] || [ -z "$want" ] || [ "${got#*"$want"}" = "$got" ]; then
+      echo "FAIL rterr/$base: expected exit 1 with '$want', got exit $gs: '$got'" > "$work/rterr_$base.fail"; exit 0
+    fi
+    : > "$work/rterr_$base.ok"
+  ) &
+  rpids+=($!)
 done
+for p in "${rpids[@]}"; do wait "$p" 2>/dev/null || true; done
+for f in "$work"/rterr_*.fail; do [ -e "$f" ] && { cat "$f"; fail=1; }; done
+for f in "$work"/rterr_*.ok; do [ -e "$f" ] && n=$((n + 1)); done
 
 # tier: with a threshold of 1 the C-tier compiles on first call, serves from the
 # hash cache on the second run, and prints the same result as the generic path.
