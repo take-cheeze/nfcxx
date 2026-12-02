@@ -172,7 +172,9 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
   n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
-  n == ``inferInstanceAs
+  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
+  n == ``Array.getD || n == ``Array.set || n == ``Array.set! ||
+    n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
@@ -446,6 +448,62 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
     | _ => throwError "refused: malformed HAppend application not lowered yet"
+  -- Arrays. Every argument of a leanrt_array_* helper is owned by the helper: the lowering moves an
+  -- argument that dies at the call and incs the others, so the helper may update an exclusive array in place.
+  -- Array.size yields a Nat (no notNat); the others yield an array or an element (notNat).
+  else if n == ``Array.mkEmpty then
+    match fvarArgs with
+    | #[c] =>
+      let sc ← useSlot c "Array.mkEmpty capacity"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_mk_empty\" {sc})"]
+    | _ => throwError "refused: malformed Array.mkEmpty application not lowered yet"
+  else if n == ``Array.push then
+    match fvarArgs with
+    | #[a, x] =>
+      let sa ← useSlot a "Array.push array"
+      let sx ← useSlot x "Array.push element"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_push\" {sa} {sx})"]
+    | _ => throwError "refused: malformed Array.push application not lowered yet"
+  else if n == ``Array.size then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Array.size array"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_array_size\" {sa})"]
+    | _ => throwError "refused: malformed Array.size application not lowered yet"
+  else if n == ``Array.get then
+    match fvarArgs with
+    | #[a, i] =>
+      let sa ← useSlot a "Array.get array"
+      let si ← useSlot i "Array.get index"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_get\" {sa} {si})"]
+    | _ => throwError "refused: malformed Array.get application not lowered yet"
+  else if n == ``Array.getD then
+    match fvarArgs with
+    | #[a, i, v] =>
+      let sa ← useSlot a "Array.getD array"
+      let si ← useSlot i "Array.getD index"
+      let sv ← useSlot v "Array.getD default"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_getd\" {sa} {si} {sv})"]
+    | _ => throwError "refused: malformed Array.getD application not lowered yet"
+  else if n == ``Array.set || n == ``Array.set! then
+    match fvarArgs with
+    | #[a, i, x] =>
+      let sa ← useSlot a "Array.set array"
+      let si ← useSlot i "Array.set index"
+      let sx ← useSlot x "Array.set element"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_set\" {sa} {si} {sx})"]
+    | _ => throwError "refused: malformed Array.set application not lowered yet"
   -- `String.push s c` (Char as its UInt32 codepoint): UTF-8 encoded by the runtime.
   else if n == ``String.push then
     match fvarArgs with

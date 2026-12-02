@@ -50,6 +50,14 @@ typedef struct Str {
   char chars[];
 } Str;
 
+/* An Array: the elements follow the size and capacity (see the array helpers). */
+typedef struct Arr {
+  Hdr h;
+  long size;
+  long cap;
+  LO data[];
+} Arr;
+
 /* Bignums carry their rc in the header before the mpz. */
 #ifdef LEANRT_HAVE_GMP
 typedef struct BigNum {
@@ -146,6 +154,10 @@ static void free_obj(LO w) {
 #else
     free(h);
 #endif
+  } else if (h->kind == LEANRT_ARRAY) {
+    Arr *a = (Arr *)h;
+    for (long i = 0; i < a->size; i++) leanrt_dec(&a->data[i]);
+    free(a);
   } else if (h->kind == LEANRT_STRING) {
     free(h);
   }
@@ -200,6 +212,116 @@ void leanrt_string_append(LO *dst, LO *argv) {
   *dst = new_str(str_chars(a), str_len(a), str_chars(b), str_len(b));
 }
 
+/* Arrays. An Array is one block: header, size, capacity, then the elements (each owned by the array). Every
+ * helper below owns its arguments (argv): the lowering moves an argument that dies at the call and incs the
+ * others. So an exclusive array (count 1) is updated in place; a shared one is copied, and the copy incs the
+ * elements it shares. Indices are small Nats; a big or non-scalar index is out of range. */
+static Arr *arr_new(long cap) {
+  Arr *a = malloc(sizeof(Arr) + (size_t)cap * sizeof(LO));
+  if (!a) leanrt_panic("out of memory");
+  a->h.rc = 1;
+  a->h.kind = LEANRT_ARRAY;
+  a->size = 0;
+  a->cap = cap;
+  return a;
+}
+
+static Arr *arr_of(LO w) {
+  if (!is_kind(w, LEANRT_ARRAY)) leanrt_panic("array operation on a non-Array value");
+  return (Arr *)(uintptr_t)w;
+}
+
+/* The array's index argument as a long (-1 when it is not a small Nat). */
+static long arr_index(LO w) {
+  if (LEANRT_IS_HEAP(w) || (w & 1) == 0) return -1;
+  return (long)(w >> 1);
+}
+
+/* An owned array that may be updated: itself when exclusive and large enough, else a copy with room for `need`.
+ * The copy shares the elements (incs them) and gives up the caller's reference to the original. */
+static Arr *arr_unshare(Arr *a, long need) {
+  if (a->h.rc == 1) {
+    if (need > a->cap) {
+      long cap = need > 2 * a->cap ? need : 2 * a->cap;
+      a = realloc(a, sizeof(Arr) + (size_t)cap * sizeof(LO));
+      if (!a) leanrt_panic("out of memory");
+      a->cap = cap;
+    }
+    return a;
+  }
+  long cap = need > a->size ? need : a->size;
+  if (cap < 4) cap = 4;
+  Arr *b = arr_new(cap);
+  for (long i = 0; i < a->size; i++) {
+    b->data[i] = a->data[i];
+    leanrt_inc(&b->data[i]);
+  }
+  b->size = a->size;
+  a->h.rc--;  /* shared, so the count stays positive */
+  return b;
+}
+
+void leanrt_array_mk_empty(LO *dst, LO *argv) {
+  long cap = arr_index(argv[0]);
+  leanrt_dec(&argv[0]);
+  if (cap < 0) cap = 0;
+  *dst = (LO)(uintptr_t)arr_new(cap);
+}
+
+void leanrt_array_push(LO *dst, LO *argv) {
+  Arr *a = arr_unshare(arr_of(argv[0]), 0);
+  if (a->size + 1 > a->cap) a = arr_unshare(a, a->size + 1);
+  a->data[a->size++] = argv[1];  /* the element's reference moves into the array */
+  *dst = (LO)(uintptr_t)a;
+}
+
+void leanrt_array_size(LO *dst, LO *argv) {
+  long n = arr_of(argv[0])->size;
+  leanrt_dec(&argv[0]);
+  *dst = (LO)((uint64_t)n << 1 | 1);
+}
+
+void leanrt_array_get(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i < 0 || i >= a->size) leanrt_panic("Array.get: index out of range");
+  LO e = a->data[i];
+  leanrt_inc(&e);
+  leanrt_dec(&argv[0]);
+  *dst = e;
+}
+
+void leanrt_array_getd(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  LO e;
+  if (i >= 0 && i < a->size) {
+    e = a->data[i];
+    leanrt_inc(&e);
+    leanrt_dec(&argv[2]);
+  } else {
+    e = argv[2];  /* the default moves out */
+  }
+  leanrt_dec(&argv[0]);
+  *dst = e;
+}
+
+/* Array.set (a Fin index, always in range) and Array.set! (out of range: the array is returned unchanged). */
+void leanrt_array_set(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i < 0 || i >= a->size) {
+    leanrt_dec(&argv[2]);
+    *dst = argv[0];
+    return;
+  }
+  a = arr_unshare(a, a->size);
+  LO old = a->data[i];
+  a->data[i] = argv[2];
+  leanrt_dec(&old);
+  *dst = (LO)(uintptr_t)a;
+}
+
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
 static void make_ok(LO *dst, LO *val, LO *world) {
   Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
@@ -226,10 +348,64 @@ void leanrt_io_print(LO *dst, LO *argv) {
 
 /* IO.println for String messages: prints + newline, returns `EStateM.Result.ok ((), world)` so `bind` sees
  * success and threads the same world token through. Non-String messages are refused loudly. */
+/* Print a value the way Lean's toString shows it, for the shapes the runtime has: numbers (small and big), strings
+ * (unquoted), arrays as #[a, b, c], constructors as (tag field ...) (no Repr instance is followed), and closures
+ * as <closure>. Scalars are numbers: Bool and Unit print as 0 and 1, since the runtime does not know their type. */
+void leanrt_print_value(LO v) {
+  if (LEANRT_IS_SCALAR(v)) {
+    printf("%lld", (long long)LEANRT_UNBOX(v));
+    return;
+  }
+  if (!LEANRT_IS_HEAP(v)) {
+    printf("<unbound>");
+    return;
+  }
+  switch (hdr_of(v)->kind) {
+    case LEANRT_STRING:
+      fwrite(str_chars(v), 1, (size_t)str_len(v), stdout);
+      break;
+    case LEANRT_BIGNUM:
+#ifdef LEANRT_HAVE_GMP
+    {
+      const void *z = leanrt_bignum_mpz(&v);
+      if (z) mpz_out_str(stdout, 10, (const __mpz_struct *)z);
+      else printf("<bad bignum>");
+    }
+#else
+      printf("<bignum>");
+#endif
+      break;
+    case LEANRT_ARRAY: {
+      Arr *a = (Arr *)(uintptr_t)v;
+      printf("#[");
+      for (long i = 0; i < a->size; i++) {
+        if (i) printf(", ");
+        leanrt_print_value(a->data[i]);
+      }
+      printf("]");
+      break;
+    }
+    case LEANRT_CTOR: {
+      Ctor *c = (Ctor *)(uintptr_t)v;
+      printf("(%ld", (long)c->tag);
+      for (long i = 0; i < c->nfields; i++) {
+        printf(" ");
+        leanrt_print_value(c->fields[i]);
+      }
+      printf(")");
+      break;
+    }
+    case LEANRT_CLOSURE:
+      printf("<closure>");
+      break;
+    default:
+      printf("<heap kind=%lld>", (long long)hdr_of(v)->kind);
+  }
+}
+
 void leanrt_io_println(LO *dst, LO *argv) {
   LO msg = argv[0], world = argv[1];
-  if (!is_kind(msg, LEANRT_STRING)) leanrt_panic("println of a non-String value not lowered yet");
-  fwrite(str_chars(msg), 1, (size_t)str_len(msg), stdout);
+  leanrt_print_value(msg);
   fputc('\n', stdout);
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
@@ -300,16 +476,41 @@ void leanrt_capture(LO *dst, long i, LO *v) {
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
 
+/* Apply a closure to nargs arguments (borrowed, like the captures). Fewer than it still needs: a new closure with
+ * the captures and arguments (the new closure takes its own references). Exactly what it needs: call it. More: call
+ * it with what it needs, then apply the result to the rest (the result is released after that). */
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
   if (!is_kind(*fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
   Clo *c = (Clo *)(uintptr_t)*fn;
-  if (c->ncaps + nargs != c->arity) leanrt_panic("arity mismatch in function application");
+  long need = c->arity - c->ncaps;
+  if (nargs < need) {
+    LO nc = 0;
+    leanrt_closure(&nc, c->fn, c->arity, c->ncaps + nargs);
+    Clo *d = (Clo *)(uintptr_t)nc;
+    for (long i = 0; i < c->ncaps; i++) {
+      d->caps[i] = c->caps[i];
+      leanrt_inc(&d->caps[i]);
+    }
+    for (long i = 0; i < nargs; i++) {
+      d->caps[c->ncaps + i] = args[i];
+      leanrt_inc(&d->caps[c->ncaps + i]);
+    }
+    *dst = nc;
+    return;
+  }
   LO *full = malloc((size_t)c->arity * sizeof(LO));
   if (!full && c->arity > 0) leanrt_panic("out of memory");
   for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
-  for (long i = 0; i < nargs; i++) full[c->ncaps + i] = args[i];
-  leanf_apply(c->fn, dst, full);
+  for (long i = 0; i < need; i++) full[c->ncaps + i] = args[i];
+  LO r = 0;
+  leanf_apply(c->fn, &r, full);
   free(full);
+  if (nargs == need) {
+    *dst = r;
+    return;
+  }
+  leanrt_apply(dst, &r, nargs - need, args + need);
+  leanrt_dec(&r);
 }
 
 /* World token: unique per call (a counter). The IR boxes it as a scalar. */

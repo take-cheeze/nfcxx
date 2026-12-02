@@ -51,7 +51,8 @@ int main(void) {
     }
 #endif
   } else {
-    printf("<heap kind=%lld>\n", LEANRT_IS_HEAP(result) ? (long long)((const int64_t *)(uintptr_t)result)[1] : -1LL);
+    leanrt_print_value(result);
+    printf("\n");
   }
   // The result is owned here: release it (a no-op for scalars), so a bignum result is not reported as leaked.
   leanrt_dec(&result);

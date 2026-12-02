@@ -3,7 +3,7 @@
  *   0          UNBOUND (zeroed memory is an unbound slot)
  *   odd        a scalar: (n << 1) | 1 holds a 63-bit Nat n. Bool and Unit are scalars too (0/1, 0).
  *   even, !=0  a pointer to a heap object whose first two words are {int64 rc, int64 kind}; kind is one of
- *              LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM, LEANRT_STRING (layouts in leanrt.c).
+ *              LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM, LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
  * The lowering reads and writes slots as plain words: LEANRT_BOX/LEANRT_UNBOX are the only conversions. */
 #ifndef NFCXX_LEAN_LEANRT_H
 #define NFCXX_LEAN_LEANRT_H
@@ -22,7 +22,8 @@ enum {
   LEANRT_CTOR = 4,
   LEANRT_CLOSURE = 5,
   LEANRT_BIGNUM = 6,
-  LEANRT_STRING = 7
+  LEANRT_STRING = 7,
+  LEANRT_ARRAY = 8
 };
 
 /* Largest Nat that fits a scalar: 2^63 - 1 (the same range as the two-word layout had). */
@@ -109,6 +110,8 @@ void leanrt_register_ops(long fn_id, const char *ops);
 
 /* Panic: prints "panic: <msg>" on stderr and exits with 1, like Lean. */
 void leanrt_panic(const char *msg);
+/* Print a value as Lean's toString shows it (numbers, strings, #[...] arrays, (tag fields) constructors). */
+void leanrt_print_value(LO v);
 void leanrt_check_unbound(LO *g, const char *name);
 void leanrt_init_frame(LO *loc, long n);
 
