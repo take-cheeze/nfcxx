@@ -61,7 +61,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -630,6 +630,8 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "valid_encoding?") code = kMValidEncoding;
   else if (name == "encoding") code = kMEncoding;
   else if (name == "~") code = kMInvert;
+  else if (name == "zero?") code = kMZeroP;
+  else if (name == "to_f") code = kMToF;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -1621,6 +1623,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
   // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
   const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14 && !dispatch;
+  // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
+  const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
+  const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
+  // [x].pack(fmt) and str.unpack1(fmt): only the "f" format (a float32 of a double; mrbbc_pack, mrbbc_unpack1)
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
   // instance_variable_get, _set and _defined? and const_get, with the name (and value) the call gives
   const bool ivar_get = !has_blk && n == 1 && k == 0 && name == "instance_variable_get";
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
@@ -1635,7 +1642,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1797,6 +1804,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (fetch_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (pack_one) {
+    c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (fetch_dflt) {
+    c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (blk_call) {
     const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(a), a, n, k);
     c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");

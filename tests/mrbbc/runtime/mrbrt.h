@@ -294,7 +294,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
-                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING };
+                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -519,6 +519,12 @@ void mrbbc_ary_to_h(MV *dst, const MV *recv);
 void mrbbc_any(MV *dst, const MV *recv);
 /* recv.call(args) on a block or lambda: argv[0] is the receiver, argv[1..argc] the arguments */
 void mrbbc_blk_call(MV *dst, MV *argv, long argc);
+void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
+void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt);
+/* [d].pack("f") gives the four bytes of the float32 nearest d; str.unpack1("f") reads them back as a Float (other formats are
+ * not lowered). */
+void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt);
+void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
 void mrbbc_struct_new(MV *dst);

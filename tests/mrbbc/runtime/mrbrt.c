@@ -3979,6 +3979,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_TO_F:
+      /* Integer#to_f and Float#to_f (the Float itself) */
+      if (tag_of(recv) == MRBBC_INT) r = flt_value((double)int_of(recv));
+      else if (tag_of(recv) == MRBBC_FLT) r = *recv;
+      else no_method("to_f", recv);
+      break;
+    case MRBBC_M_ZERO_P:
+      /* Integer and Float only (Numeric#zero?) */
+      if (tag_of(recv) == MRBBC_INT) r = bool_value(int_of(recv) == 0);
+      else if (tag_of(recv) == MRBBC_FLT) r = bool_value(flt_of(recv) == 0);
+      else no_method("zero?", recv);
+      break;
     case MRBBC_M_POSITIVE_P:
     case MRBBC_M_NEGATIVE_P:
     case MRBBC_M_NONZERO_P: {
@@ -5774,6 +5786,60 @@ void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
   else if (tag_of(v) == MRBBC_FLT) *dst = flo_to_int(flt_of(v));
   else if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Integer");
   else mrbbc_raise("NotImplementedError", "Integer() of this value is not lowered yet");
+}
+
+/* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
+void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long idx;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "fetch with a block of a receiver other than a Hash is not lowered yet");
+  idx = hash_index(hash_of(recv), key);
+  if (idx >= 0) { *dst = hash_of(recv)->vals[idx]; return; }
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *blk;
+  roots[1] = *key;
+  /* argv is the block's self slot (roots[2]) and the key after it (roots[3]) */
+  roots[3] = roots[1];
+  mrbbc_yield(&roots[4], &roots[0], &roots[2], 1);
+  *dst = roots[4];
+  mrbbc_gc_leave(&frame);
+}
+
+static int pack_f_format(const MV *fmt) {
+  return tag_of(fmt) == MRBBC_STR && str_of(fmt)->len == 1 && str_of(fmt)->p[0] == 'f';
+}
+
+void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt) {
+  float f;
+  double d;
+  char bytes[4];
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "pack");
+  if (!pack_f_format(fmt)) mrbbc_raise("NotImplementedError", "Array#pack of this format is not lowered yet");
+  if (ary_of(recv)->len != 1) mrbbc_raise("NotImplementedError", "Array#pack of other than one element is not lowered yet");
+  if (tag_of(&ary_of(recv)->items[0]) == MRBBC_FLT) d = flt_of(&ary_of(recv)->items[0]);
+  else if (tag_of(&ary_of(recv)->items[0]) == MRBBC_INT) d = (double)int_of(&ary_of(recv)->items[0]);
+  else mrbbc_raise("NotImplementedError", "Array#pack of this element is not lowered yet");
+  f = (float)d;
+  memcpy(bytes, &f, sizeof bytes);
+  *dst = new_str_value(bytes, (long)sizeof bytes);
+}
+
+void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
+  float f;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
+  if (!pack_f_format(fmt)) mrbbc_raise("NotImplementedError", "String#unpack1 of this format is not lowered yet");
+  if (str_of(recv)->len < (long)sizeof f) { *dst = nil_value(); return; }
+  memcpy(&f, str_of(recv)->p, sizeof f);
+  *dst = flt_value((double)f);
+}
+
+/* Hash#fetch(key, default): the value of a present key, else default. */
+void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt) {
+  long idx;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "fetch with a default of a receiver other than a Hash is not lowered yet");
+  idx = hash_index(hash_of(recv), key);
+  *dst = idx >= 0 ? hash_of(recv)->vals[idx] : *dflt;
 }
 
 void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
