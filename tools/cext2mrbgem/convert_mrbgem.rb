@@ -9774,7 +9774,7 @@ end
         return
       end
       test = "mrb_type(#{obj}) == #{cls_tags.gsub('OBJ', obj)}"
-      new = "(#{test} ? (void)0 : mrb_raise(#{mrb_tok(rel, s)}, E_TYPE_ERROR, \"wrong argument type (expected Class or Module)\"))"
+      new = "(#{test} ? (void)0 : mrb_raise(#{mrb_tok(rel, s)}, mrb_exc_get(#{mrb_tok(rel, s)}, \"TypeError\"), \"wrong argument type (expected Class or Module)\"))"
       ed.add(s, close + 1, new)
       rewrite(rel, s, name, new, 'a class or module check by tag (singleton classes are CRuby T_CLASS and mruby MRB_TT_SCLASS); the message is generic')
       return
@@ -9792,7 +9792,7 @@ end
       end
       tok_c = mrb_tok(rel, s)
       new_c = "(mrb_obj_is_kind_of(#{tok_c}, #{obj_c}, mrb_class_get(#{tok_c}, \"#{cls_name}\")) ? (void)0 : " \
-              "mrb_raise(#{tok_c}, E_TYPE_ERROR, \"wrong argument type (expected #{cls_name})\"))"
+              "mrb_raise(#{tok_c}, mrb_exc_get(#{tok_c}, \"TypeError\"), \"wrong argument type (expected #{cls_name})\"))"
       ed.add(s, close + 1, new_c)
       (@gem_deps ||= Set.new) << gem_name
       rewrite(rel, s, name, new_c, "a #{cls_name} check by class (the #{gem_name} gem); the message is generic")

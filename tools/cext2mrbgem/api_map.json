@@ -161,6 +161,13 @@
       "template": "nfcx_io_set_nonblock($0)",
       "caveat": "the descriptor of the fork's IO (nfcx_io.h) gets O_NONBLOCK; the IO is reached through GetOpenFile's fptr, as CRuby's rb_io_t"
     },
+    "rb_hash_start": {
+      "kind": "template",
+      "arity": 1,
+      "needs_mrb": false,
+      "template": "((unsigned long)($0))",
+      "caveat": "CRuby's hash seed (a per-process random value mixed with the argument); here the argument itself, so hashes keyed with it are deterministic: the distribution of a hash table changes, not its contents or its lookups"
+    },
     "RUBY_UBF_IO": {
       "kind": "expr",
       "mruby": "NULL",
