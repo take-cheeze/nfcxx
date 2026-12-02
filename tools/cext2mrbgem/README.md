@@ -111,9 +111,13 @@ What differs from the regex scan, and why:
   the converter: a VALUE used as a truth value through `!` is not refused (only `RB_(UN)LIKELY` and `?:` are checked), so
   the compile check is what catches it. nio4r's `NIO_Selector_monitor_callback` (the libev watcher callback, stored by
   `ev_io_init`) is accepted with `--method-scope-fn`: the assertion holds because ev_run is called only from
-  `NIO_Selector_select`, a method call, so the callback runs inside a call that sets the state global. Still open, pending a
-  decision on the threading design: `rb_thread_call_without_gvl` at file scope with `RUBY_UBF_IO` (libev's poll), the
-  `NIO_Selector_*_synchronized` helpers and `rb_ensure`.
+  `NIO_Selector_select`, a method call, so the callback runs inside a call that sets the state global. libev's poll is
+  `rb_thread_call_without_gvl(ev_backend_poll, ...)` inside ev_run, which has no state in scope; under the direct-call model
+  (`--thread-sync`, no GVL to release) that call is a corpus `--replace` to a direct call of ev_backend_poll. nio4r's
+  compile check then has no errors. The `--header` fragments libev's ev_vars.h and ev_wrap.h get no global-state
+  declaration (it does not compile inside a struct body). Still refused: `xrealloc` as the libev allocator (the converter
+  drops it in Init, a no-op), so the gem keeps its NOT BUILDABLE marker. The `NIO_Selector_*_synchronized` helpers and
+  `rb_ensure` remain open.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.

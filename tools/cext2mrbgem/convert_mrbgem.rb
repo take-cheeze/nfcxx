@@ -10353,6 +10353,9 @@ end
       # the global state (check_refs): defined once, in the file of Init; declared before any other text in the others.
       # Declared as struct mrb_state so the prefix needs no include (the typedef is the same type).
       @files.each do |rel, _f|
+        # a --header fragment that does not use the global (libev's ev_vars.h and ev_wrap.h, included inside a struct body)
+        # gets no declaration: a declaration there is not a member and does not compile
+        next if rel != @init_rel && ($extra_headers || []).include?(rel) && !@files[rel]['text'].match?(/(?<![\w$])#{Regexp.escape(@global_name)}(?![\w$])/)
         pre = "extern struct mrb_state *#{@global_name};\n"
         # 0, not NULL: the definition is placed before the file's includes (NULL may not be declared yet)
         pre += "struct mrb_state *#{@global_name} = 0;\n" if rel == @init_rel

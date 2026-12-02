@@ -161,6 +161,12 @@
       "template": "nfcx_io_set_nonblock($0)",
       "caveat": "the descriptor of the fork's IO (nfcx_io.h) gets O_NONBLOCK; the IO is reached through GetOpenFile's fptr, as CRuby's rb_io_t"
     },
+    "RUBY_UBF_IO": {
+      "kind": "expr",
+      "mruby": "NULL",
+      "needs_mrb": false,
+      "caveat": "CRuby's unblocking function for an IO wait (rb_thread_call_without_gvl's ubf); both thread models of nfcx_uv_thread.h ignore it, since a blocked call is not interrupted"
+    },
     "GetOpenFile": {
       "kind": "template",
       "arity": 2,
