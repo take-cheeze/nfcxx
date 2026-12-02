@@ -3308,6 +3308,39 @@ static void push_sub(MV *ary, const char *p, long n) {
   mrbbc_ary_push(ary, &v);
 }
 
+/* split(" "): awk-style. Fields are runs of ASCII whitespace, leading whitespace is skipped, and a positive limit leaves the
+ * rest of the string (verbatim) as the last field. A trailing empty field follows trailing whitespace unless the limit is
+ * zero, which drops it (as CRuby does). */
+static int awk_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'; }
+
+static void str_split_awk(MV *dst, const MV *recv, int64_t limit) {
+  MV array = new_ary_value(0);
+  int root = gc_protect(&array);
+  const char *s = str_of(recv)->p;
+  long len = str_of(recv)->len, i = 0;
+  int64_t fields = 1;
+  while (i < len && awk_space(s[i])) i++;
+  while (i < len) {
+    long start = i;
+    if (limit > 0 && fields == limit) {
+      push_sub(&array, s + start, len - start);
+      i = len;
+      break;
+    }
+    while (i < len && !awk_space(s[i])) i++;
+    push_sub(&array, s + start, i - start);
+    fields++;
+    if (i < len) {
+      while (i < len && awk_space(s[i])) i++;
+      if (i == len && limit != 0) push_sub(&array, s + len, 0);
+    }
+  }
+  /* all whitespace (no field): CRuby gives one empty field for a non-zero limit, none for zero */
+  if (fields == 1 && len > 0 && limit != 0) push_sub(&array, s + len, 0);
+  gc_unprotect(root);
+  *dst = array;
+}
+
 /* Pattern split: captures do not count toward a positive field limit. A negative limit keeps trailing empty fields;
  * zero (also the one-argument form) drops them. Empty matches split off one character. */
 static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit) {
@@ -3327,8 +3360,10 @@ static void str_split_impl(MV *dst, const MV *recv, const MV *pat, int64_t limit
     *dst = array;
     return;
   }
-  if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ')
-    mrbbc_raise("NotImplementedError", "split with a single space (awk-style) is not lowered yet");
+  if (tag_of(pat) == MRBBC_STR && str_of(pat)->len == 1 && str_of(pat)->p[0] == ' ') {
+    str_split_awk(dst, recv, limit);
+    return;
+  }
   mark = gc_protect(&keep);
   rxv = pattern_regexp(pat, &keep);
   len = str_of(recv)->len;

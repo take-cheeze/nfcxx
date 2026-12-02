@@ -13,6 +13,28 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the cases
+# are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc sycl_rewrite: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/sycl_rewrite.mrbbc.cases
+  {
+    for src in $(find tests/gpu/sycl -maxdepth 1 -name '*.cpp' | LC_ALL=C sort); do
+      echo "$src"                                        # accepted (vecadd, vecadd_device) or refused (refuse_2d, refuse_none, status 3)
+    done
+    echo "--bogus tests/gpu/sycl/vecadd.cpp"              # the usage line, status 1
+    echo "-"                                               # stdin as the source: a usage error (no file), status 1
+    echo "tests/gpu/sycl/no_such_file.cpp"                # a missing file: main reports it and returns status 1
+  } > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/sycl-rewrite.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench tests/gpu/sycl/vecadd.cpp --repeat 1 --chdir "$root" || { echo "FAIL mrbbc sycl_rewrite: the cases differ"; exit 1; }
+  echo "PASS mrbbc sycl_rewrite"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp sycl-rewrite: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
