@@ -178,13 +178,16 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
+  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
     n == ``inferInstanceAs
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
 private def ioWrappers : Array (Name × String) :=
   #[(``IO.println, "leanrt_io_println"), (``IO.print, "leanrt_io_print"),
-    (``IO.getEnv, "leanrt_io_getenv"), (``IO.sleep, "leanrt_io_sleep")]
+    (``IO.getEnv, "leanrt_io_getenv"), (``IO.sleep, "leanrt_io_sleep"),
+    -- DecidableEq Nat as a function value (pap target); appended, so the indices above stay.
+    (``instDecidableEqNat, "leanrt_nat_deceq")]
 
 /-- Full value-arity including the trailing world (for pap arity checks). -/
 private def ioPrimitiveArity (n : Name) : Option Nat :=
@@ -400,6 +403,38 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     let d ← slotOf fvar
     return #[s!"(const {d} 0 unit)"]
+  else if n == ``Decidable.decide then
+    -- A Decidable value is its Bool (isFalse 0, isTrue 1): decide is the identity on the instance.
+    match fvarArgs with
+    | #[inst] =>
+      let s ← useSlot inst "decide instance"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
+  -- Nat decisions on two Nats (the instances behind `decide (a < b)`, `decide (a ≤ b)`, `a = b`): Bool values.
+  else if n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "Nat comparison lhs"
+      let sb ← useSlot b "Nat comparison rhs"
+      let d ← slotOf fvar
+      let helper := if n == ``Nat.decLt then "leanrt_nat_declt" else if n == ``Nat.decLe then "leanrt_nat_decle" else "leanrt_nat_deceq"
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+    | _ => throwError "refused: malformed Nat comparison not lowered yet"
+  -- DecidableEq Nat: applied to two Nats, a Nat comparison; as a value, a closure over the wrapper.
+  else if n == ``instDecidableEqNat then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "Nat equality lhs"
+      let sb ← useSlot b "Nat equality rhs"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_nat_deceq\" {sa} {sb})"]
+    | #[] =>
+      let d ← slotOf fvar
+      match calls ``instDecidableEqNat with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError "refused: internal error (missing DecidableEq Nat wrapper)"
+    | _ => throwError "refused: malformed DecidableEq Nat application not lowered yet"
   else if n == ``instGetElem?OfGetElemOfDecidable then
     -- The `a[i]!` instance: only its `getElem!` field is used (see the `proj` and apply cases). Its arguments
     -- (the decidable test is a local lambda) are never lowered.
@@ -715,9 +750,11 @@ where
     for p in d.params do
       ps := ps.push (← slotOf p.fvarId)
     modify fun s => { s with jps := s.jps.insert d.fvarId (lab, ps) }
-    let mut out := #[s!"(label {lab})"]
+    -- The continuation runs first and jumps to the label; the body follows it (falling into the body from
+    -- above would run it before its arguments are copied).
+    let mut out := (← go k)
+    out := out.push s!"(label {lab})"
     out := out ++ (← go d.value)
-    out := out ++ (← go k)
     return out
   | .jmp f args => do
     let t ← get
@@ -987,6 +1024,7 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
     else if n == ``IO.print then some (wrapBase + 1, 2)
     else if n == ``IO.getEnv then some (wrapBase + 2, 2)
     else if n == ``IO.sleep then some (wrapBase + 3, 2)
+    else if n == ``instDecidableEqNat then some (wrapBase + 4, 2)
     else
       match idx[n]?, arity[n]? with
       | some ii, some a => some (ii, a)
