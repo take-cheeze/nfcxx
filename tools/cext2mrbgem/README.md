@@ -116,6 +116,11 @@ What differs from the regex scan, and why:
   It gets an `#error` at its opening brace giving the reason. The CRuby text after it is still in the file, so the build still
   reports errors there: this is partial. The next step is a branch-aware brace match (with the `--define` results) and the
   macro bodies in cbor's compat.h, which still keep their CRuby text.
+- A macro (`#define`) whose body has a refused use keeps no CRuby text: its replacement is an undefined identifier named for the
+  macro, with the reason in a comment (`nfcx_refused_NAME`), so each expansion fails with that name (`refused_macro_bodies_pass`,
+  fixture `api_refused_macro`). Refusals in stubbed functions are not changed.
+- Not done: the branch-aware brace match. It needs the gem's real `extconf` results (`--define`), and running a downloaded gem's
+  `extconf.rb` to get them was not allowed in this environment.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
 - A VALUE as a C truth value is refused: `RB_LIKELY(x)` / `RB_UNLIKELY(x)` with a VALUE operand (a local, parameter or struct

@@ -1439,6 +1439,12 @@ check test "$rc" -eq 2
 check grep -qF '#error "BC2CPP-MRBGEM refused ub_check: the braces of the body do not balance across #if branches' "$work/api_unbalanced_if/src/api_unbalanced_if.c"
 check grep -q 'api_unbalanced_if.c:12  rb_raise  needs the mruby state' "$work/api_unbalanced_if/REFUSALS.txt"
 
+# 2n. a macro whose body has a refused use becomes an undefined identifier named for the macro (each expansion fails with the name and
+# the reason is in the define's comment), not CRuby text that fails with a cascade
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_refused_macro tools/cext2mrbgem/fixtures/api_refused_macro/ext/api_refused_macro "$work/api_refused_macro" > "$work/api_refused_macro.log" 2>&1 || rc=$?
+check test "$rc" -eq 2
+check grep -qF '#define RM_WIDE(v) (nfcx_refused_RM_WIDE /* refused: no entry in api_map.json */)' "$work/api_refused_macro/src/api_refused_macro.c"
+
 # 3. bcrypt-ruby at a pinned commit
 bcrypt_sha=deb496eaba56077e84bd95ac9bbcca40b6d5d685
 if [ -z "${BCRYPT_DIR:-}" ]; then
