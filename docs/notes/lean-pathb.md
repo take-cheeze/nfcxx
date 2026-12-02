@@ -388,3 +388,14 @@ Open gaps, in rough order of payoff:
 - The generic free path recurses through fields; leaf cells with scalar fields could go straight back to the pool.
 - The tree benchmark is the largest gap (1.6x): its cost is in the call and constructor shape of recursive
   functions that are too large to inline, so the fixes above apply there too.
+
+## Reuse at constructor boundaries (tried, not kept)
+
+Lean's reset/reuse was tried in a form that needs no ownership change: before a constructor of n fields, a slot
+that dies at that point is released into a token, the cell is kept when its count is 1, its kind is CTOR and it
+has n fields, and the constructor takes the cell in place. Measured with callgrind (outputs unchanged):
+tree 1,666M -> 1,731M, list 861M -> 868M, allocation loop unchanged. The hit rate is near zero on the tree
+benchmark: `Tree.insert` takes its tree as a borrowed parameter, so the old path is released by the caller, not at a
+constructor boundary. Reuse pays only where the reference is owned in the function that rebuilds the constructor,
+which needs ownership inference for parameters (Lean's borrow inference) and a token that survives the recursive
+call. The free path was also tried with the heap check inlined (0.6%, not kept).
