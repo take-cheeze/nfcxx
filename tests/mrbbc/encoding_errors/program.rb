@@ -1,0 +1,111 @@
+# Encoding conversion errors are builtin classes that rescue matches (CRuby 4.0.6's hierarchy: UndefinedConversionError,
+# InvalidByteSequenceError and CompatibilityError are EncodingError subclasses). Each error is rescued by its own class, by
+# EncodingError and by StandardError; a clause for another class lets it through to the next clause up.
+module EncProbe
+  # the raises: one error each, with no rescue here
+  def self.undef_raise
+    "é".encode("US-ASCII")
+    "none"
+  end
+
+  def self.invalid_raise
+    "\xC3\xA9".force_encoding("US-ASCII").encode("UTF-8")
+    "none"
+  end
+
+  def self.compat_raise
+    "é" + "é".b
+    "none"
+  end
+
+  # rescued by its own class
+  def self.undef_own
+    EncProbe.undef_raise
+  rescue Encoding::UndefinedConversionError
+    "own"
+  end
+
+  def self.invalid_own
+    EncProbe.invalid_raise
+  rescue Encoding::InvalidByteSequenceError
+    "own"
+  end
+
+  def self.compat_own
+    EncProbe.compat_raise
+  rescue Encoding::CompatibilityError
+    "own"
+  end
+
+  # rescued by EncodingError
+  def self.undef_base
+    EncProbe.undef_raise
+  rescue EncodingError
+    "base"
+  end
+
+  def self.invalid_base
+    EncProbe.invalid_raise
+  rescue EncodingError
+    "base"
+  end
+
+  def self.compat_base
+    EncProbe.compat_raise
+  rescue EncodingError
+    "base"
+  end
+
+  # rescued by StandardError
+  def self.undef_std
+    EncProbe.undef_raise
+  rescue StandardError
+    "std"
+  end
+
+  def self.invalid_std
+    EncProbe.invalid_raise
+  rescue StandardError
+    "std"
+  end
+
+  def self.compat_std
+    EncProbe.compat_raise
+  rescue StandardError
+    "std"
+  end
+
+  # a clause for another encoding error class: the error is not matched here and reaches the clause of the caller
+  def self.undef_wrong
+    EncProbe.undef_raise
+  rescue Encoding::CompatibilityError
+    "wrong"
+  end
+
+  def self.undef_through
+    EncProbe.undef_wrong
+  rescue EncodingError
+    "through"
+  end
+
+  # the message of a rescued error is a String (its text is CRuby's, so only its presence is compared)
+  def self.undef_message
+    EncProbe.undef_raise
+  rescue Encoding::UndefinedConversionError => e
+    e.message
+  end
+end
+
+puts "own undef: " + EncProbe.undef_own
+puts "own invalid: " + EncProbe.invalid_own
+puts "own compat: " + EncProbe.compat_own
+puts "base undef: " + EncProbe.undef_base
+puts "base invalid: " + EncProbe.invalid_base
+puts "base compat: " + EncProbe.compat_base
+puts "std undef: " + EncProbe.undef_std
+puts "std invalid: " + EncProbe.invalid_std
+puts "std compat: " + EncProbe.compat_std
+puts "through: " + EncProbe.undef_through
+puts "message: " + (EncProbe.undef_message.length > 0 ? "set" : "empty")
+puts "no error: " + ("a".encode("US-ASCII") + "b").encoding.name
+0
