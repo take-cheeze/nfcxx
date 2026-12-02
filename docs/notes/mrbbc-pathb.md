@@ -221,7 +221,7 @@ receiver's tag; the test only checks receivers tagged directly.
 
 `tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
 constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name` and `to_s` of an Encoding object give its name (`tests/bc2cpp/mrbbc_encoding_names.rb`, 6 probes, 6 comparisons).
-`inspect` of an Encoding object is `#<Encoding:NAME>` (BINARY prints as `ASCII-8BIT`, its name). `String#encode` and `encode!`
+`inspect` of an Encoding object is `#<Encoding:NAME>` (BINARY prints as `BINARY (ASCII-8BIT)`, as Ruby 4.0 does). `String#encode` and `encode!`
 (one encoding argument, a name or an Encoding object) retag without transcoding, which is exact only when the bytes are valid in
 the target: any bytes to the same encoding, ASCII bytes to any of the three. A non-ASCII byte into US-ASCII or BINARY, or a
 high byte into UTF-8, raises `Encoding::UndefinedConversionError` (the message is not CRuby's), and a non-ASCII byte tagged

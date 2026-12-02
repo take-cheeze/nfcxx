@@ -1938,11 +1938,12 @@ static void inspect_value(Buf *b, const MV *v) {
         break;
       }
       if (is_encoding_object(v)) {
-        /* #<Encoding:NAME>, NAME being the encoding's name (BINARY is ASCII-8BIT, as its name is) */
-        MV n;
+        /* #<Encoding:NAME>, as Ruby 4.0 prints it: BINARY (named ASCII-8BIT) prints with its alias in front */
+        MV n = nil_value();
         mrbbc_getiv(&n, v, "@name");
         buf_str(b, "#<Encoding:");
-        buf_str(b, str_of(&n)->p);
+        if (strcmp(str_of(&n)->p, "ASCII-8BIT") == 0) buf_str(b, "BINARY (ASCII-8BIT)");
+        else buf_str(b, str_of(&n)->p);
         buf_str(b, ">");
         break;
       }
@@ -4376,8 +4377,8 @@ static unsigned char encoding_arg(const MV *arg) {
   char name[32];
   long k, len;
   const char *text;
+  MV n = nil_value(); /* function scope: arg may point at it */
   if (is_encoding_object(arg)) {
-    MV n;
     mrbbc_getiv(&n, arg, "@name");
     arg = &n;
   }
