@@ -53,7 +53,7 @@ namespace {
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
 constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe = 5, kOpGt = 6, kOpGe = 7, kOpEq = 8,
-              kOpNeq = 9, kOpPow = 10;
+              kOpNeq = 9, kOpPow = 10, kOpMod = 11, kOpAnd = 12, kOpOr = 13, kOpXor = 14, kOpCmp = 15;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
@@ -61,7 +61,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -121,6 +121,7 @@ struct Shared {
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
+  std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
   std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
   bool top_return = false;                       // a block of the main program has a RETURN_BLK (the main program takes it)
@@ -577,7 +578,8 @@ bool plain_global(const std::string &s) {
 
 // The name of an operator method that a def may give (`def +(o)`): it prints as :+ with no quotes, as mruby's inspect does.
 bool operator_symbol(const std::string &s) {
-  static const char *const names[] = {"+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "!", "<<"};
+  static const char *const names[] = {"+",  "-",  "*",  "/",  "%",  "**", "==", "!=", "<",  "<=", ">", ">=", "<=>", "===",
+                                      "!",  "~",  "&",  "|",  "^",  ">>", "<<", "[]", "[]=", "+@", "-@"};
   for (const char *n : names) {
     if (s == n) return true;
   }
@@ -626,6 +628,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "nonzero?") code = kMNonzeroP;
   else if (name == "to_a") code = kMToA;
   else if (name == "valid_encoding?") code = kMValidEncoding;
+  else if (name == "~") code = kMInvert;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -770,6 +773,11 @@ bool binary_method(const std::string &name, int &op) {
   else if (name == ">") op = kOpGt;
   else if (name == ">=") op = kOpGe;
   else if (name == "**") op = kOpPow;
+  else if (name == "%") op = kOpMod;
+  else if (name == "&") op = kOpAnd;
+  else if (name == "|") op = kOpOr;
+  else if (name == "^") op = kOpXor;
+  else if (name == "<=>") op = kOpCmp;
   else return false;
   return true;
 }
@@ -1192,6 +1200,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.classes.push_back(body);
       }
       child_kind[in.args[1]] = std::make_pair(Kind::Class, false);
+      // `class << obj` is SCLASS R[a] then EXEC R[a] of the body: a body run this way defines singleton methods
+      if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) sh.sclass_bodies.insert(body);
     }
   }
   // the lexical scope of each child: a class body runs under its own name, and a method or block under its creator's scope
@@ -1981,6 +1991,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
 
+  // A `class << obj` body defines singleton methods only: its self is the object, so a call or a constant in it would see
+  // the wrong self. Any other instruction in such a body is refused.
+  if (sh.sclass_bodies.count(&irep) != 0) {
+    for (const mrb::Insn &in : insns) {
+      if (in.op != mrb::OP_TDEF && in.op != mrb::OP_LOADNIL && in.op != mrb::OP_LOADSELF && in.op != mrb::OP_RETURN &&
+          in.op != mrb::OP_STOP) {
+        refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name + " (only defs are lowered; pc " +
+                                           std::to_string(in.pc) + ")");
+      }
+    }
+  }
   std::set<std::size_t> starts;
   for (const mrb::Insn &in : insns) starts.insert(in.pc);
   std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
@@ -2334,6 +2355,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // R[a] = splat(R[a]): an array as a copy, nil as [], another value as [value] (vm.c's mrb_ary_splat)
         c.line("(eval (call void &\"mrbbc_splat\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");
         break;
+      case mrb::OP_APOST: {
+        // `a, *b, c = x` after the pre elements: R[a+1+k] = the k-th trailing element, then R[a] = the rest (vm.c's OP_APOST).
+        // The elements are read from R[a] before it is replaced; B is the number of leading elements, C the trailing ones.
+        const long pre = static_cast<long>(x[1]), post = static_cast<long>(x[2]);
+        for (long k = 0; k < post; ++k) {
+          c.line("(eval (call void &\"mrbbc_apost_elt\" " + c.reg(x[0] + 1 + static_cast<unsigned>(k)) + " " + c.reg(x[0]) +
+                 " (const long " + std::to_string(pre) + ") (const long " + std::to_string(post) + ") (const long " +
+                 std::to_string(k) + ")))");
+        }
+        c.line("(eval (call void &\"mrbbc_apost_rest\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " (const long " +
+               std::to_string(pre) + ") (const long " + std::to_string(post) + ")))");
+        break;
+      }
       case mrb::OP_AREF:
         // R[a] = R[b][c] as vm.c gives it (the destructuring `a, b = x`): an array's element c, and for a value that is not
         // an array, the value itself at c = 0 and nil otherwise
@@ -2403,6 +2437,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                ") (const int " + num(flags) + ")";
         if (in.op == mrb::OP_SDEF) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+        } else if (sh.sclass_bodies.count(&irep) != 0) {
+          // a def in a `class << self` body: a singleton method of self (R0)
+          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         } else {
@@ -2963,6 +3000,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw Refused("refused: TCLASS in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         break;
+      case mrb::OP_SCLASS: {
+        // class << R[a]: R[a] stays self, the body that the EXEC of R[a] runs next defines singleton methods of it
+        // (sclass_bodies). Anything else that opens a singleton class is not lowered.
+        if (idx + 1 >= insns.size() || insns[idx + 1].op != mrb::OP_EXEC || insns[idx + 1].args[0] != x[0]) {
+          throw Refused("refused: SCLASS not followed by the EXEC of its body (pc " + std::to_string(in.pc) + ")");
+        }
+        break;
+      }
       case mrb::OP_EXEC: {
         // R[a] = the class body Bx run with self R[a] (the function mrb_k<number>; its argument vector holds self)
         const mrb::Irep &body = child_at(irep, x[1], in.pc);
