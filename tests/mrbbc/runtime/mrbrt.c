@@ -2747,6 +2747,14 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   mrbbc_raise("NotImplementedError", "integer overflow: mrbbc does not promote to Bignum");
 }
 
+/* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible) */
+static int str_ascii_only(const MStr *s) {
+  long k;
+  for (k = 0; k < s->len; k++)
+    if ((unsigned char)s->p[k] >= 0x80) return 0;
+  return 1;
+}
+
 /* String on the left: + (concatenation), * (repetition) and the comparisons. */
 static void str_op(int op, MV *dst, const MV *a, const MV *b) {
   char msg[160];
@@ -2754,10 +2762,16 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
   if (op == MRBBC_OP_ADD) {
     long la, lb;
     MStr *t;
+    unsigned char enc;
     if (tag_of(b) != MRBBC_STR) {
       snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(b));
       mrbbc_raise("TypeError", msg);
     }
+    /* the encoding of the result, as String#+ takes it: the common encoding; an ASCII-only operand gives the other's */
+    if (str_of(a)->enc == str_of(b)->enc) enc = str_of(a)->enc;
+    else if (str_ascii_only(str_of(b))) enc = str_of(a)->enc;
+    else if (str_ascii_only(str_of(a))) enc = str_of(b)->enc;
+    else mrbbc_raise("Encoding::CompatibilityError", "incompatible character encodings");
     la = str_of(a)->len;
     lb = str_of(b)->len;
     if (lb > LONG_MAX - la) mrbbc_raise("ArgumentError", "argument too big");
@@ -2766,6 +2780,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     memcpy(t->p + la, str_of(b)->p, (size_t)lb);
     t->p[la + lb] = '\0';
     t->len = la + lb;
+    t->enc = enc;
     set_obj(&out, MRBBC_STR, t);
     *dst = out;
     return;
@@ -4172,6 +4187,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       }
       if (tag_of(recv) == MRBBC_STR) {
         copy = new_str_value(str_of(recv)->p, str_of(recv)->len);
+        str_of(&copy)->enc = str_of(recv)->enc;  /* the copy keeps the encoding tag */
       } else if (tag_of(recv) == MRBBC_ARY) {
         long k;
         copy = new_ary_value(ary_of(recv)->len);
