@@ -332,10 +332,13 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         return #[s!"(extern {d} \"leanrt_array_get_bang\" {sa} {si} {sv})"]
       | _ => throwError "refused: a[i]! with an unexpected argument count not lowered yet"
     else
-      -- Unknown-function application through the runtime apply switch.
-      let mut slots := #[]
-      for a in valueArgs args do
-        slots := slots.push (← useSlot a "apply argument")
+      -- Unknown-function application through the runtime apply switch. Every argument position is passed: an
+      -- erased one (a type or proof argument) is a placeholder (-1), since a closure's arity counts those too.
+      let mut slots : Array Int := #[]
+      for a in args do
+        match a with
+        | .fvar x => slots := slots.push (Int.ofNat (← useSlot x "apply argument"))
+        | _ => slots := slots.push (-1)
       let fn ← useSlot f "applied function"
       let d ← slotOf fvar
       notNat
