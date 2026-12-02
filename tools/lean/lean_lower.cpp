@@ -1713,7 +1713,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) continue;
+          if (o.args[i] < 0) {
+            // An erased argument is a scalar (box 0): the callee reads and releases the slot, so it must be set.
+            std::string di = reg();
+            out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
+            out << "  (store long " << di << " (const long 1))\n";
+            continue;
+          }
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
@@ -1739,17 +1745,32 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
+        // leanrt_array_* helpers own their arguments: an argument that dies at this op is moved (its slot is
+        // cleared, so no later release drops it); any other is inc'd, so the helper's reference is its own.
+        const bool owned = o.ext.rfind("leanrt_array_", 0) == 0;
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) continue;
-          std::string di = reg(), si = reg();
-          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
-            std::string t = reg(), a = reg(), b = reg();
+            // An erased argument is a scalar (box 0): the callee reads and releases the slot, so it must be set.
+            std::string di = reg();
+            out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
             out << "  (store long " << di << " (const long 1))\n";
             continue;
           }
+          std::string di = reg(), si = reg();
+          out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           locp(o.args[i], si);
           out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+          if (!owned) continue;
+          std::size_t uses = 0;
+          for (long a : o.args) uses += a == o.args[i];
+          const bool dies = rc_live && idx + 1 < lin.size() && !lin[idx + 1].count(o.args[i]);
+          if (dies && uses == 1) {
+            std::string t = reg();
+            out << "  (let " << t << " (ptr long) (offset " << si << " 0))\n";
+            out << "  (store long " << t << " (const long 0))\n";
+          } else {
+            emit_rc(out, di, true, reg);
+          }
         }
       }
       out << "  (eval (call void &\"" << o.ext << "\" " << dst << " " << argp << "))\n";

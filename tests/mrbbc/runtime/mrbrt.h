@@ -234,6 +234,8 @@ void mrbbc_hash_cat(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
 /* OP_AREF (`a, b = x`): an array's element i, or for a value that is not an array, the value at 0 and nil otherwise. */
 void mrbbc_aref(MV *dst, const MV *v, long i);
+void mrbbc_apost_elt(MV *dst, const MV *src, long pre, long post, long k);
+void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
 
 /* Blocks. mrbbc_block makes the closure of a BLOCK at dst: it stores the block's number, a copy of self, the frame the
  * block was made in and its home (the frame of the method a return leaves) (the layout of Clo in mrbrt.c). The helpers read a block value: its number, its frame, its home, and argv[0] =
@@ -277,7 +279,7 @@ enum mrbbc_op {
   MRBBC_OP_GE,
   MRBBC_OP_EQ,
   MRBBC_OP_NEQ,
-  MRBBC_OP_POW
+  MRBBC_OP_POW, MRBBC_OP_MOD, MRBBC_OP_AND, MRBBC_OP_OR, MRBBC_OP_XOR, MRBBC_OP_CMP
 };
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
@@ -287,7 +289,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
-                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P };
+                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
