@@ -1,0 +1,12 @@
+eq same yes
+eq differ no
+lt az yes
+lt za no
+lt equal no
+eq unicode yes
+lt unicode yes
+lt astral yes
+beq same yes
+beq differ no
+lt nul yes
+(0 0 1)

@@ -173,6 +173,17 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   UTF-8 encodes the codepoint (fixtures `strpush`, `strpush_utf8`). Known gap: `Char.ofNat`'s
   invalid-codepoint branch still builds a heap ctor (refused at runtime by push; valid
   literals never reach it).
+- **String and Char comparisons** (fixtures `str_eq`, `str_lt`, `char_cmp`): `String.decEq`
+  (and `instDecidableEqString`) map to `leanrt_string_eq` (bytewise); `String.decLt` to
+  `leanrt_string_lt` (bytewise = codepoint order on UTF-8, a prefix is smaller). Char `=`
+  (`instDecidableEqChar`) and `<` (`Char.instDecidableLt`) are the small-Nat `eq`/`lt` ops.
+  `Decidable.decide p h` is the identity on `h`. `instBEqOfDecidableEq` picks its compare
+  from the instance it is given (tracked by constant name): String, Nat, Bool, Char; any other
+  instance, or one passed in as a parameter (a lifted lambda), refuses by name. String literals
+  are escaped byte by byte over their UTF-8 encoding. Join points are emitted continuation
+  first, then the label and the body (the lowering falls through).
+  Known gap: a `do` block with two or more IO actions in `main` (the `EStateM.bind` chain) runs
+  to a closure, not to its output; fixtures therefore print one `IO.println` of a built string.
 - **Inlining note**: `leanf_apply` arms are direct calls (no tier); leaf inlining
   (`LEAN_PATHB_NOINLINE=1` to disable) skips ub calls. `pap`/`apply`/`extern`/
   `world`/`tagof`/`ctor`/`proj`/`ctag`/`str` bail the ub body to the boxed path —

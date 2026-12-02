@@ -1,0 +1,13 @@
+eq literals yes
+ne literals no
+eq built yes
+eq empty yes
+ne empty no
+ne prefix no
+ne prefix rev no
+eq unicode yes
+ne unicode no
+eq embedded yes
+beq built yes
+beq ne no
+(0 0 1)

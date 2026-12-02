@@ -4,7 +4,11 @@
  *   odd        a scalar: (n << 1) | 1 holds a 63-bit Nat n. Bool and Unit are scalars too (0/1, 0).
  *   even, !=0  a pointer to a heap object whose first two words are {int64 rc, int64 kind}; kind is one of
  *              LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM, LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
- * The lowering reads and writes slots as plain words: LEANRT_BOX/LEANRT_UNBOX are the only conversions. */
+ * The lowering reads and writes slots as plain words: LEANRT_BOX/LEANRT_UNBOX are the only conversions.
+ *
+ * Int: a non-negative Int is the same word as the Nat with that value (a scalar up to 2^63-1, else a BIGNUM).
+ * A negative Int is always a BIGNUM, never a scalar, so scalars stay unsigned: leanrt_print_value prints a
+ * scalar as a Nat and a BIGNUM with its sign (GMP mpz, or the int64 in BigNum.i64 without GMP). */
 #ifndef NFCXX_LEAN_LEANRT_H
 #define NFCXX_LEAN_LEANRT_H
 
@@ -76,11 +80,22 @@ void leanrt_nat_mul(LO *dst, LO *a, LO *b);
 void leanrt_nat_div(LO *dst, LO *a, LO *b);
 void leanrt_nat_mod(LO *dst, LO *a, LO *b);
 
+/* Int arithmetic and comparisons (Int representation above). Extern convention (dst, argv): the arguments are
+ * borrowed. lt/eq write box(0) or box(1), like Nat. Results beyond int64 without GMP panic. */
+void leanrt_int_add(LO *dst, LO *argv);
+void leanrt_int_sub(LO *dst, LO *argv);
+void leanrt_int_mul(LO *dst, LO *argv);
+void leanrt_int_neg(LO *dst, LO *argv);
+void leanrt_int_lt(LO *dst, LO *argv);
+void leanrt_int_eq(LO *dst, LO *argv);
+
 /* Strings: immutable heap objects {rc, kind, len, chars...}. Literals copy from the module string table;
  * append concatenates. Extern convention: (dst, argv) with argv[0..] the borrowed args. */
 void leanrt_string_lit(LO *dst, const char *bytes, long len);
 void leanrt_string_append(LO *dst, LO *argv);
 void leanrt_string_push(LO *dst, LO *argv);
+void leanrt_string_eq(LO *dst, LO *argv);
+void leanrt_string_lt(LO *dst, LO *argv);
 
 /* Bignum payload access for the driver: the mpz behind a BIGNUM value. NULL when GMP is off or the value
  * is not a bignum. */
