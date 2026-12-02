@@ -150,6 +150,7 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
+void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);

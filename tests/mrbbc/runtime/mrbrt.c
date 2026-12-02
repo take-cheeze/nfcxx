@@ -759,6 +759,16 @@ static MDef *find_obj_sdef(const MV *recv, const char *name) {
   return find_def(obj_of(recv)->sdefs, name);
 }
 
+/* A def or attr_* in a `class << obj` body (self is recv): a singleton method of recv whose visibility is the body's mode, as
+ * set_def_mode gives an instance method of a class body. mrbbc_def_in_mode is not used for it: that adds to the instance
+ * methods of the class. */
+void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode) {
+  MDef *d;
+  mrbbc_def_singleton(recv, name, id, min, max, flags);
+  d = tag_of(recv) == MRBBC_CLS ? find_def(cls_of(recv)->sdefs, name) : find_obj_sdef(recv, name);
+  set_def_mode(d, mode);
+}
+
 /* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
 static MDef *find_sdef_chain(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {

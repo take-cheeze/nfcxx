@@ -991,8 +991,10 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
 // R[a+1..a+n] is set by the LOADSYM right before the call, in order, as mrbc compiles `attr_reader :x, :y`. An argument
 // may also be a local that the LOADSYM right before a MOVE set (`n = :x; attr_reader n`). Empty for any other instruction,
-// and for a call whose arguments are not those symbols (it is refused, as before).
-std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+// and for a call whose arguments are not those symbols (it is refused, as before). first, when given, gets the index of the
+// call's first argument-setting instruction: the call's instructions are insns[first..i], all of them.
+std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                    std::size_t *first = nullptr) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND) return {};
   const std::string &name = sym_at(irep, in.args[1], in.pc);
@@ -1022,7 +1024,22 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
     }
     if (!plain_symbol(names[k - 1])) return {};
   }
+  if (first != nullptr) *first = j;
   return names;
+}
+
+// A call that a `class << obj` body makes on its self and that is lowered there (lower_send's sclass cases): an attr_reader,
+// attr_writer or attr_accessor of literal symbols (attr_names), or private or public with no arguments, no block and no
+// keywords, when the program defines no method of that name. first gets the index of the call's first instruction (the
+// argument-setting instructions of attr_names come before the call). Any other instruction of such a body is refused.
+bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::size_t &first) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (attr_names(irep, insns, i, &first).size() != 0) return true;
+  first = i;
+  const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
+  return bare && (name == "private" || name == "public") && sh.defined.count(name) == 0;
 }
 
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
@@ -2022,14 +2039,25 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
 
-  // A `class << obj` body defines singleton methods only: its self is the object, so a call or a constant in it would see
-  // the wrong self. Any other instruction in such a body is refused.
+  // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
+  // private and public with no arguments) are lowered as such. Its self is the object, so a call or a constant in it would
+  // see the wrong self: any other instruction in such a body is refused, and so are the argument-setting instructions of
+  // a call that is not one of those.
   if (sh.sclass_bodies.count(&irep) != 0) {
-    for (const mrb::Insn &in : insns) {
-      if (in.op != mrb::OP_TDEF && in.op != mrb::OP_LOADNIL && in.op != mrb::OP_LOADSELF && in.op != mrb::OP_RETURN &&
-          in.op != mrb::OP_STOP) {
-        refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name + " (only defs are lowered; pc " +
-                                           std::to_string(in.pc) + ")");
+    std::set<std::size_t> calls;  // the indices of the instructions of the calls that are lowered
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      std::size_t first = i;
+      if (sclass_call(sh, irep, insns, i, first)) {
+        for (std::size_t t = first; t <= i; ++t) calls.insert(t);
+      }
+    }
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (calls.count(i) == 0 && in.op != mrb::OP_TDEF && in.op != mrb::OP_LOADNIL && in.op != mrb::OP_LOADSELF &&
+          in.op != mrb::OP_RETURN && in.op != mrb::OP_STOP) {
+        refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
+                                           " (only defs, attr_reader, attr_writer and attr_accessor of symbols, and private or"
+                                           " public with no arguments are lowered; pc " + std::to_string(in.pc) + ")");
       }
     }
   }
@@ -2512,8 +2540,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (in.op == mrb::OP_SDEF) {
           c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (sh.sclass_bodies.count(&irep) != 0) {
-          // a def in a `class << self` body: a singleton method of self (R0)
-          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          // a def in a `class << self` body: a singleton method of self (R0), public or private as the body's visibility says
+          c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id +
+                 " $\"visibility\"))");
         } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"mrbbc_def_in_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         } else {
@@ -2799,6 +2828,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
+        // private or public with no arguments in a `class << obj` body (sclass_call): the default visibility of the singleton
+        // defs and accessors that follow, which is the body's visibility slot (the mode they take). The call is nil.
+        if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public") && n == 0 && k == 0 &&
+            in.op != mrb::OP_SSENDB) {
+          store_int_const(c, "$\"visibility\"", name == "private" ? 1 : 0);
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
           const bool scope = kind == Kind::Main || kind == Kind::Class;
           if (n == 0 && !scope && sh.defined.count(name) == 0)
@@ -2821,10 +2858,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // attr_reader, attr_writer and attr_accessor of literal symbols in a class body (attr_names): each accessor is a
         // method of its own (lower_accessor), defined on self as a def is; the call's value is nil, as mruby's
+        // In a `class << obj` body they are singleton accessors of self, with the body's visibility (see sclass_call).
         auto attr = kind == Kind::Class ? sh.attr_sites.find({&irep, in.pc}) : sh.attr_sites.end();
         if (attr != sh.attr_sites.end()) {
+          const bool singleton = sh.sclass_bodies.count(&irep) != 0;
           for (const auto &m : attr->second) {
             const std::string arity = std::get<2>(m) ? "1" : "0";
+            if (singleton) {
+              c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, std::get<0>(m)) + "\" (const int " +
+                     num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
+              continue;
+            }
             c.line("(eval (call void &\"mrbbc_def_in\" " + c.reg(0) + " @\"" + symbol_data(sh, std::get<0>(m)) + "\" (const int " +
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2)))");
           }
