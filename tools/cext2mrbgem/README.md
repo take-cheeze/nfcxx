@@ -119,7 +119,13 @@ What differs from the regex scan, and why:
 - A macro (`#define`) whose body has a refused use keeps no CRuby text: its replacement is an undefined identifier named for the
   macro, with the reason in a comment (`nfcx_refused_NAME`), so each expansion fails with that name (`refused_macro_bodies_pass`,
   fixture `api_refused_macro`). Refusals in stubbed functions are not changed.
-- Not done: the branch-aware brace match. It needs the gem's real `extconf` results (`--define`), and running a downloaded gem's
+- Branch-aware brace match: a function body whose braces do not balance on the full text (each `#if` branch opens its own
+  block) is matched on the text the build compiles, with the inactive branches blanked (`active_masked`). Only those bodies;
+  a body that balances as it is keeps its end. Fixture `api_unbalanced_if` with `--define HAVE_UB_FAST`.
+- cbor's extconf results (`have_header`/`have_func` on this host, run in a scratch copy) are the `--define`s in
+  corpus_flags.json: HAVE_RUBY_ST_H, HAVE_RB_STR_REPLACE, HAVE_RB_BIG_NEW, HAVE_RB_INTERN_STR, HAVE_RB_SYM2STR, HAVE_RB_STR_INTERN,
+  HAVE_RB_INTEGER_UNPACK. With them cbor has 135 refusals and 7 compile errors (was 168 and 80).
+- Previously not done: the branch-aware brace match. It needs the gem's real `extconf` results (`--define`), and running a downloaded gem's
   `extconf.rb` to get them was not allowed in this environment.
 - The converter does not evaluate `#if`: an include of a file the build does not select (libev's `ev_win32.c`, `config.h`
   under EV_STANDALONE) is still reported, so such a configuration needs a text edit (`--replace`) in corpus_flags.json.
