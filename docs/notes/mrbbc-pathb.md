@@ -217,7 +217,11 @@ patched file, guard included, and its `build_cache_key` matches CRuby's (48 comp
 US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
 (BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks
 the bytes under the tag. Limitation: a derived String (a slice, a concatenation, a copy) takes UTF-8 rather than its
-receiver's tag; the test only checks receivers tagged directly. `Encoding` objects and `encode` are not implemented.
+receiver's tag; the test only checks receivers tagged directly. `encode` is not implemented.
+
+`tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
+constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name`, `to_s` and
+`inspect` of an Encoding object are not implemented yet. 6 probes, 6 comparisons across the layouts and GC modes.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
