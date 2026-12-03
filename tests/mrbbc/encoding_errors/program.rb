@@ -88,11 +88,54 @@ module EncProbe
     "through"
   end
 
-  # the message of a rescued error is a String (its text is CRuby's, so only its presence is compared)
+  # the messages of the rescued errors: CRuby's exact text for these forms
   def self.undef_message
     EncProbe.undef_raise
   rescue Encoding::UndefinedConversionError => e
     e.message
+  end
+
+  def self.invalid_message
+    EncProbe.invalid_raise
+  rescue Encoding::InvalidByteSequenceError => e
+    e.message
+  end
+
+  def self.compat_message
+    EncProbe.compat_raise
+  rescue Encoding::CompatibilityError => e
+    e.message
+  end
+
+  def self.high_message
+    "\xFF".force_encoding("US-ASCII").encode("UTF-8")
+  rescue EncodingError => e
+    e.message
+  end
+
+  def self.code_point_message
+    "a\u{1F600}".encode("US-ASCII")
+  rescue EncodingError => e
+    e.message
+  end
+
+  def self.binary_message
+    "\xC3".b.encode("UTF-8")
+  rescue EncodingError => e
+    e.message
+  end
+
+  def self.lone_message
+    "x\x80".force_encoding("UTF-8").encode("US-ASCII")
+  rescue EncodingError => e
+    e.message
+  end
+
+  # the class names of the rescued errors (Class#name, frozen)
+  def self.undef_name
+    EncProbe.undef_raise
+  rescue => e
+    e.class.name
   end
 end
 
@@ -106,6 +149,13 @@ puts "std undef: " + EncProbe.undef_std
 puts "std invalid: " + EncProbe.invalid_std
 puts "std compat: " + EncProbe.compat_std
 puts "through: " + EncProbe.undef_through
-puts "message: " + (EncProbe.undef_message.length > 0 ? "set" : "empty")
+puts "message: " + EncProbe.undef_message
+puts "invalid message: " + EncProbe.invalid_message
+puts "compat message: " + EncProbe.compat_message
+puts "high message: " + EncProbe.high_message
+puts "code point message: " + EncProbe.code_point_message
+puts "binary message: " + EncProbe.binary_message
+puts "lone message: " + EncProbe.lone_message
+puts "name: " + EncProbe.undef_name
 puts "no error: " + ("a".encode("US-ASCII") + "b").encoding.name
 0

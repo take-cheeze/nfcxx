@@ -23,4 +23,4 @@ Dir.mktmpdir('mrbbc-encoding-errors') do |dir|
     end
   end
 end
-puts "Encoding error classes: #{checks} differential checks passed (1 program, 12 probes, 3 layouts, default/stress GC)"
+puts "Encoding error classes: #{checks} differential checks passed (1 program, 19 probes with CRuby's exact messages, 3 layouts, default/stress GC)"

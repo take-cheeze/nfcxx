@@ -83,6 +83,19 @@ typedef struct MStr {
 } MStr;
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
+/* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
+ * "BINARY (ASCII-8BIT)". */
+static const char *enc_conv_name(unsigned char enc) {
+  return enc == MRBBC_ENC_BINARY ? "ASCII-8BIT" : enc == MRBBC_ENC_USASCII ? "US-ASCII" : "UTF-8";
+}
+static const char *enc_compat_name(unsigned char enc) {
+  return enc == MRBBC_ENC_BINARY ? "BINARY (ASCII-8BIT)" : enc == MRBBC_ENC_USASCII ? "US-ASCII" : "UTF-8";
+}
+static void raise_incompatible(unsigned char a, unsigned char b) {
+  char msg[128];
+  snprintf(msg, sizeof msg, "incompatible character encodings: %s and %s", enc_compat_name(a), enc_compat_name(b));
+  mrbbc_raise("Encoding::CompatibilityError", msg);
+}
 
 /* A growable byte buffer for inspect and to_s. */
 typedef struct Buf {
@@ -1666,10 +1679,55 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
 
 void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); }
 
+/* $! (errinfo). errinfo_cur is the exception of the rescue clause that runs (nil outside one). A clause pushes the old value
+ * when it starts (mrbbc_errinfo_push) and pops it when it leaves (mrbbc_errinfo_pop, emitted by the lowering on each exit
+ * edge of the clause); a raise that leaves the clause is undone by mrbbc_protect, which restores the depth it recorded. The
+ * stack and the current value are rooted by mark_roots. */
+static MV errinfo_cur;
+static int errinfo_ready;
+static MV *errinfo_stack;
+static long errinfo_n, errinfo_cap;
+static void errinfo_setup(void) {
+  if (!errinfo_ready) {
+    errinfo_cur = nil_value();
+    errinfo_ready = 1;
+  }
+}
+void mrbbc_errinfo_get(MV *dst) {
+  errinfo_setup();
+  *dst = errinfo_cur;
+}
+void mrbbc_errinfo_push(const MV *exc) {
+  errinfo_setup();
+  if (errinfo_n == errinfo_cap) {
+    long cap = errinfo_cap == 0 ? 16 : errinfo_cap * 2;
+    MV *p = realloc(errinfo_stack, (size_t)cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    errinfo_stack = p;
+    errinfo_cap = cap;
+  }
+  errinfo_stack[errinfo_n++] = errinfo_cur;
+  errinfo_cur = *exc;
+}
+void mrbbc_errinfo_pop(void) {
+  errinfo_setup();
+  if (errinfo_n > 0) errinfo_cur = errinfo_stack[--errinfo_n];
+  else errinfo_cur = nil_value();
+}
+
 /* Uncaught class raises support the default exception protocol only. Custom construction and
  * formatting hooks must not be silently skipped; exception objects and rescue remain unsupported. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
-  if (n == 0) mrbbc_raise("RuntimeError", "");
+  if (n == 0) {
+    /* a bare raise re-raises $! (the exception of the rescue clause that is running), else it is RuntimeError */
+    errinfo_setup();
+    if (tag_of(&errinfo_cur) == MRBBC_OBJ && exception_class(obj_of(&errinfo_cur)->cls)) {
+      MV message;
+      mrbbc_getiv(&message, &errinfo_cur, "mesg");
+      mrbbc_raise(obj_of(&errinfo_cur)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "");
+    }
+    mrbbc_raise("RuntimeError", "");
+  }
   if (tag_of(first) == MRBBC_STR) {
     if (n != 1) mrbbc_raise("TypeError", "exception class/object expected");
     mrbbc_raise("RuntimeError", str_of(first)->p);
@@ -2814,7 +2872,7 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     if (str_of(a)->enc == str_of(b)->enc) enc = str_of(a)->enc;
     else if (str_ascii_only(str_of(b))) enc = str_of(a)->enc;
     else if (str_ascii_only(str_of(a))) enc = str_of(b)->enc;
-    else mrbbc_raise("Encoding::CompatibilityError", "incompatible character encodings");
+    else raise_incompatible(str_of(a)->enc, str_of(b)->enc);
     la = str_of(a)->len;
     lb = str_of(b)->len;
     if (lb > LONG_MAX - la) mrbbc_raise("ArgumentError", "argument too big");
@@ -3986,6 +4044,18 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         mrbbc_getiv(&r, recv, "@name");
         break;
       }
+      /* Module#name (a class or a module): its name, frozen, as CRuby 4.0 gives it; nil for a Struct class no constant has
+       * named yet. Every other receiver raises NoMethodError. */
+      if (tag_of(recv) == MRBBC_CLS) {
+        MClass *c = cls_of(recv);
+        if (c->anon || c->name == NULL) {
+          r = nil_value();
+          break;
+        }
+        r = new_str_value(c->name, (long)strlen(c->name));
+        HDR(ptr_of(&r))->frozen = 1;
+        break;
+      }
       no_method("name", recv);
       break;
     case MRBBC_M_SUPERCLASS:
@@ -4614,6 +4684,16 @@ static long utf8_subpart(const char *p, long n) {
   return len;
 }
 
+/* The code point of a well-formed UTF-8 sequence of len bytes (utf8_span checked it). */
+static unsigned long utf8_codepoint(const char *p, long len) {
+  const unsigned char *u = (const unsigned char *)p;
+  if (len == 2) return ((unsigned long)(u[0] & 0x1F) << 6) | (u[1] & 0x3F);
+  if (len == 3) return ((unsigned long)(u[0] & 0x0F) << 12) | ((unsigned long)(u[1] & 0x3F) << 6) | (u[2] & 0x3F);
+  if (len == 4) return ((unsigned long)(u[0] & 0x07) << 18) | ((unsigned long)(u[1] & 0x3F) << 12) |
+                       ((unsigned long)(u[2] & 0x3F) << 6) | (u[3] & 0x3F);
+  return u[0];
+}
+
 static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, int undef) {
   unsigned char from = str_of(recv)->enc;
   const char *p = str_of(recv)->p;
@@ -4640,25 +4720,50 @@ static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, 
       long span = utf8_span(p + i, n - i);
       if (span < 0) {
         /* an invalid subpart: replaced by the target's replacement (the one "?" per subpart, as U+FFFD cannot be stored) */
-        if (!inv) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in UTF-8");
+        if (!inv) {
+          /* CRuby's message for a lone byte that no sequence starts with ("\xFF" on UTF-8); the other invalid forms (an
+           * incomplete or a followed sequence) keep the generic text */
+          unsigned char b = (unsigned char)p[i];
+          char msg[96];
+          if (utf8_subpart(p + i, n - i) == 1 && (b < 0xC2 || b > 0xF4)) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
+          else snprintf(msg, sizeof msg, "invalid byte sequence in UTF-8");
+          mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
+        }
         buf_put(out, "?", 1);
         i += utf8_subpart(p + i, n - i);
         continue;
       }
-      if (!undef) mrbbc_raise("Encoding::UndefinedConversionError", "undefined character in UTF-8 for the target");
+      if (!undef) {
+        /* CRuby's message: the code point, as U+XXXX (at least four hex digits), and the target's name */
+        char msg[96];
+        unsigned long cp = utf8_codepoint(p + i, span);
+        snprintf(msg, sizeof msg, "U+%04lX from UTF-8 to %s", cp, enc_conv_name(to));
+        mrbbc_raise("Encoding::UndefinedConversionError", msg);
+      }
       buf_put(out, "?", 1);
       i += span;
       continue;
     }
     if (from == MRBBC_ENC_BINARY) {
-      if (!undef) mrbbc_raise("Encoding::UndefinedConversionError", "undefined byte in BINARY for the target");
+      if (!undef) {
+        /* the first byte, which has no conversion: to UTF-8 directly, or in the two steps CRuby takes to US-ASCII */
+        char msg[160];
+        if (to == MRBBC_ENC_UTF8) snprintf(msg, sizeof msg, "\"\\x%02X\" from ASCII-8BIT to UTF-8", (unsigned char)p[i]);
+        else snprintf(msg, sizeof msg, "\"\\x%02X\" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to %s",
+                      (unsigned char)p[i], enc_conv_name(to));
+        mrbbc_raise("Encoding::UndefinedConversionError", msg);
+      }
       if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
       else buf_put(out, "?", 1);
       i++;
       continue;
     }
-    /* US-ASCII high byte: invalid, not undefined */
-    if (!inv) mrbbc_raise("Encoding::InvalidByteSequenceError", "invalid byte sequence in US-ASCII");
+    /* US-ASCII high byte: invalid, not undefined (CRuby reports the first one, "\xC3" on US-ASCII) */
+    if (!inv) {
+      char msg[64];
+      snprintf(msg, sizeof msg, "\"\\x%02X\" on US-ASCII", c);
+      mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
+    }
     if (to == MRBBC_ENC_UTF8) buf_put(out, "\xef\xbf\xbd", 3);
     else buf_put(out, "?", 1);
     i++;
@@ -5346,7 +5451,7 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
   s = str_of(recv);
   for (k = 0; k < s->len; k++) if ((unsigned char)s->p[k] >= 0x80) { recv_hi = 1; break; }
   for (k = 0; k < pl; k++) if ((unsigned char)pp[k] >= 0x80) { pad_hi = 1; break; }
-  if (recv_hi && pad_hi && s->enc != penc) mrbbc_raise("Encoding::CompatibilityError", "incompatible character encodings");
+  if (recv_hi && pad_hi && s->enc != penc) raise_incompatible(s->enc, penc);
   len = str_char_count(s);
   if (width < 0 || len >= width) {
     *dst = new_str_enc(s->enc, s->p, s->len);
@@ -7286,6 +7391,8 @@ static void mark_roots(void) {
   mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
+  if (errinfo_ready) mark_value(&errinfo_cur);
+  for (i = 0; i < (size_t)errinfo_n; i++) mark_value(&errinfo_stack[i]);
   mark_value(&host_args);
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
@@ -7412,16 +7519,20 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   RuntimeGuard guard;
   RuntimeGuard *previous = runtime_guard;
   MrbbcGCFrame saved_frame, *previous_gc = gc_top;
-  MV saved_value;
+  MV saved_value[2];
   MClass *previous_alias_owner = pending_alias_owner;
   int previous_protect = protect_n, previous_inspect = inspect_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
+  long previous_errinfo_n;
   int failed;
   if (!body || !error) return 0;
   error->kind[0] = error->message[0] = '\0';
-  mrbbc_gc_enter(&saved_frame, &saved_value, 1);
-  saved_value = unwind_value;
+  errinfo_setup();
+  mrbbc_gc_enter(&saved_frame, saved_value, 2);
+  saved_value[0] = unwind_value;
+  saved_value[1] = errinfo_cur;
+  previous_errinfo_n = errinfo_n;
   guard.error = error;
   guard.buffers = NULL;
   runtime_guard = &guard;
@@ -7439,7 +7550,10 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   unwind_pending = previous_pending;
   unwind_break = previous_break;
   unwind_home = previous_home;
-  unwind_value = saved_value;
+  unwind_value = saved_value[0];
+  /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with */
+  errinfo_n = previous_errinfo_n;
+  errinfo_cur = saved_value[1];
   return !failed;
 }
 
