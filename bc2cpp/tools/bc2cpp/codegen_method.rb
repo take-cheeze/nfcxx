@@ -919,6 +919,11 @@ class CodeGen
       # OPTIONAL_KWREST: the keyword rest is the last parameter but not a positional: mrb_get_args `:` binds it (a format
       # without `:` would count the call's keyword hash as one more positional, so as the optional).
       pos_names = has_kwrest ? arg_names[0...-1] : arg_names
+      pos_names.each_with_index do |a, i|
+        default = i >= mand ? ' = mrb_nil_value()' : ''
+        out << "  #{native_c_type(arg_native_types[i])} #{a}#{default};\n"
+      end
+      out << "  mrb_value #{arg_names.last} = mrb_nil_value();\n" if has_kwrest
       # 'i' is mrb_as_int, 'n' is mrb_obj_to_sym: the same coercions compile_send
       # applies at a devirtualized call site; keep them in lockstep. The `|` marker
       # goes at the mandatory/optional boundary.
@@ -926,45 +931,35 @@ class CodeGen
         ch = t == :fixnum ? 'i' : (t == :symbol ? 'n' : 'o')
         i == mand && opt.positive? ? "|#{ch}" : ch
       end.join
-      wrap_suffix = { 'o' => '1o', 'oo' => '2o', 'ooo' => '3o', 'oooo' => '4o', 'i' => '1i', 'ii' => '2i', 'n' => '1n' }[fmt]
-      if wrap_suffix && opt.zero? && !has_kwrest && !needs_blk_param && !has_blk && (@rsm_variant || rsm_variant_code(label).empty?)
-        out << "  return bc2cpp_call_wrap_#{wrap_suffix}(M, self, #{impl_name});\n"
+      ptrs = pos_names.map { |a| "&#{a}" }.join(', ')
+      if has_kwrest
+        out << "  mrb_kwargs bc2cpp_kwargs = { 0, 0, NULL, NULL, &#{arg_names.last} };\n"
+        fmt += ':'
+        ptrs += ', &bc2cpp_kwargs'
+      end
+      # BLKPUSH_YIELD_SUPPORT: mrb_get_args `&` is this call's block (src/class.c
+      # `case '&':`), nil when none (plain `&`, not `&!`), appended to the same call.
+      # Neither needs_blk_param nor has_blk methods have optionals.
+      if needs_blk_param || has_blk
+        out << "  mrb_value bc2cpp_blk = mrb_nil_value();\n"
+        fmt += '&'
+        ptrs += ', &bc2cpp_blk'
+      end
+      # BLOCK_SEMANTICS: OP_ENTER words every arity error `expected <mandatory>`,
+      # where mrb_get_args says `1..2`.
+      out << "  bc2cpp_check_argc(M, #{mand}, #{mand + opt});\n" if opt.positive?
+      out << "  mrb_get_args(M, \"#{fmt}\", #{ptrs});\n"
+      if opt.positive?
+        # OPTIONAL_ARG_SUPPORT: mrb_get_argc(M) - mand is the quantity OP_ENTER uses to
+        # pick the jump-table entry. The clamp to [0, opt] is a formality
+        # (mrb_get_args already raised for out-of-range counts).
+        out << "  mrb_int bc2cpp_given_opt = mrb_get_argc(M) - #{mand};\n"
+        out << "  if (bc2cpp_given_opt < 0) bc2cpp_given_opt = 0;\n"
+        out << "  if (bc2cpp_given_opt > #{opt}) bc2cpp_given_opt = #{opt};\n"
+        out << entry_return_line(label, d, impl_name, "#{((has_blk || needs_blk_param) ? arg_names + ['bc2cpp_blk'] : arg_names).join(', ')}, bc2cpp_given_opt")
       else
-        pos_names.each_with_index do |a, i|
-          default = i >= mand ? ' = mrb_nil_value()' : ''
-          out << "  #{native_c_type(arg_native_types[i])} #{a}#{default};\n"
-        end
-        out << "  mrb_value #{arg_names.last} = mrb_nil_value();\n" if has_kwrest
-        ptrs = pos_names.map { |a| "&#{a}" }.join(', ')
-        if has_kwrest
-          out << "  mrb_kwargs bc2cpp_kwargs = { 0, 0, NULL, NULL, &#{arg_names.last} };\n"
-          fmt += ':'
-          ptrs += ', &bc2cpp_kwargs'
-        end
-        # BLKPUSH_YIELD_SUPPORT: mrb_get_args `&` is this call's block (src/class.c
-        # `case '&':`), nil when none (plain `&`, not `&!`), appended to the same call.
-        # Neither needs_blk_param nor has_blk methods have optionals.
-        if needs_blk_param || has_blk
-          out << "  mrb_value bc2cpp_blk = mrb_nil_value();\n"
-          fmt += '&'
-          ptrs += ', &bc2cpp_blk'
-        end
-        # BLOCK_SEMANTICS: OP_ENTER words every arity error `expected <mandatory>`,
-        # where mrb_get_args says `1..2`.
-        out << "  bc2cpp_check_argc(M, #{mand}, #{mand + opt});\n" if opt.positive?
-        out << "  mrb_get_args(M, \"#{fmt}\", #{ptrs});\n"
-        if opt.positive?
-          # OPTIONAL_ARG_SUPPORT: mrb_get_argc(M) - mand is the quantity OP_ENTER uses to
-          # pick the jump-table entry. The clamp to [0, opt] is a formality
-          # (mrb_get_args already raised for out-of-range counts).
-          out << "  mrb_int bc2cpp_given_opt = mrb_get_argc(M) - #{mand};\n"
-          out << "  if (bc2cpp_given_opt < 0) bc2cpp_given_opt = 0;\n"
-          out << "  if (bc2cpp_given_opt > #{opt}) bc2cpp_given_opt = #{opt};\n"
-          out << entry_return_line(label, d, impl_name, "#{((has_blk || needs_blk_param) ? arg_names + ['bc2cpp_blk'] : arg_names).join(', ')}, bc2cpp_given_opt")
-        else
-          call_args = (needs_blk_param || has_blk) ? arg_names + ['bc2cpp_blk'] : arg_names
-          out << entry_return_line(label, d, impl_name, "#{call_args.join(', ')}")
-        end
+        call_args = (needs_blk_param || has_blk) ? arg_names + ['bc2cpp_blk'] : arg_names
+        out << entry_return_line(label, d, impl_name, "#{call_args.join(', ')}")
       end
     end
     out << "}\n\n"

@@ -243,11 +243,7 @@ module ShardColocate
   end
 
   def wrapper?(item, name)
-    return false unless item[:static] && item[:function]
-
-    code = item[:code].join
-    code.include?("bc2cpp_cfunc_result({M, M->gc.arena_idx, #{name}(") ||
-      code.match?(/\bbc2cpp_call_wrap_\w+\(\s*M\s*,\s*self\s*,\s*#{Regexp.escape(name)}\s*\)/)
+    item[:static] && item[:function] && item[:code].join.include?("bc2cpp_cfunc_result({M, M->gc.arena_idx, #{name}(")
   end
 
   # No mutable function-local static: the copy would hold a second instance of it.
