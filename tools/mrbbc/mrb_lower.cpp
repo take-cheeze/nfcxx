@@ -2605,6 +2605,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (clause_end <= rt) clause_end = 0;
   }
 
+  // $! (mrbbc_errinfo_*): a single rescue's clause [rt, clause_end) pushes its exception when it starts (EXCEPT) and pops on every
+  // edge that leaves it: a jump to a pc outside, a return, a break, and the fall-through at its end. A raise out of it is undone by
+  // mrbbc_protect. Two regions (a rescue inside an ensure) and a clause whose end is unknown are not covered: $! there is refused.
+  const bool single = rescue && !two && !ensure && clause_end != 0;
+  auto in_clause = [&](std::size_t pc) { return single && pc >= rt && pc < clause_end; };
+  auto leaves_clause = [&](std::size_t from, std::size_t to) {
+    return in_clause(from) && !(to >= rt && to < clause_end);
+  };
+  auto leave_pop = [&](Ctx &c) { c.line("(eval (call void &\"mrbbc_errinfo_pop\"))"); };
+
   // The protect call of a region (in oc): the data record gets the status (0) and the function's frame, ret, argv, blk, argc
   // and kw, then mrbbc_protect runs the region. A raise goes to r.fail; otherwise dispatch (r.dispatch, after the loop).
   auto emit_protect = [&](const Region &r) {
@@ -2696,6 +2706,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // which keeps the value already in ret when a return out of the body is pending. Elsewhere it is the copy.
   auto emit_return = [&](Ctx &c, std::size_t pc, const std::string &val) {
     if (!ensure || &c != &oc) {
+      if (in_clause(pc)) leave_pop(c);
       c.line("(copy " + vsize() + " %0 " + val + ")");
       c.line("(return)");
       return;
@@ -3648,6 +3659,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_GETGV: {
         // R[a] = $Syms[b]: the program's globals (mrbbc_setglobal), or the host's standard streams and $0
         const std::string name = sym_at(irep, x[1], in.pc);
+        if (name == "$!") {
+          // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
+          // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused
+          if (!single && (rescue || ensure) && in.pc >= rt) {
+            throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in an ensure clause, is not lowered yet (pc " +
+                          std::to_string(in.pc) + ")");
+          }
+          c.line("(eval (call void &\"mrbbc_errinfo_get\" " + c.reg(x[0]) + "))");
+          break;
+        }
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
             name != "$PROGRAM_NAME")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
@@ -3757,6 +3778,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
           c.line("(store long " + rq + " (const long 0))");
         }
+        if (in_clause(in.pc)) leave_pop(c);
         c.line("(eval (call void &\"mrbbc_break\" " + c.reg(x[0]) + " %3))");
         c.line("(return)");
         break;
@@ -3773,17 +3795,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(if " + hit + " (then (goto " + lbl(t) + ")))");
           }
         }
+        if (leaves_clause(in.pc, jump_target(in, s16(x[0])))) leave_pop(c);
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
-        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
-        break;
       case mrb::OP_JMPNOT:
-        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
-        break;
       case mrb::OP_JMPNIL: {
-        std::string isnil = is_nil(c, c.reg(x[0]));
-        c.line("(if " + isnil + " (then (goto " + jump_to(jump_target(in, s16(x[1]))) + ")))");
+        // a conditional jump out of a rescue clause pops $! on its taken edge only
+        const std::size_t tgt = jump_target(in, s16(x[1]));
+        const std::string cond = in.op == mrb::OP_JMPIF ? truthy(c, c.reg(x[0]))
+                                 : in.op == mrb::OP_JMPNOT ? falsy(c, c.reg(x[0]))
+                                                           : is_nil(c, c.reg(x[0]));
+        if (leaves_clause(in.pc, tgt)) {
+          c.line("(if " + cond + " (then (eval (call void &\"mrbbc_errinfo_pop\"))\n  (goto " + jump_to(tgt) + ")))");
+        } else {
+          c.line("(if " + cond + " (then (goto " + jump_to(tgt) + ")))");
+        }
         break;
       }
       case mrb::OP_RETURN:
@@ -3798,6 +3825,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // a lambda's return leaves the lambda (a strict proc: vm.c's RETURN_BLK is a normal return there)
         if (kind == Kind::Block && sh.lambda_bodies.count(&irep) != 0) {
+          if (in_clause(in.pc)) leave_pop(c);
           c.line("(copy " + vsize() + " %0 " + c.reg(x[0]) + ")");
           c.line("(return)");
           break;
@@ -3816,28 +3844,34 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
           c.line("(store long " + rq + " (const long 0))");
         }
+        if (in_clause(in.pc)) leave_pop(c);
         c.line("(eval (call void &\"mrbbc_return_block\" " + c.reg(x[0]) + " %4))");
         c.line("(return)");
         break;
       case mrb::OP_RETSELF:
         // self is R(0) in every irep: the main object at the top level, the class in a class body
+        if (in_clause(in.pc)) leave_pop(c);
         c.line("(copy " + vsize() + " %0 " + c.reg(0) + ")");
         c.line("(return)");
         break;
       case mrb::OP_RETNIL:
+        if (in_clause(in.pc)) leave_pop(c);
         store_tag(c, "%0", kTagNil);
         c.line("(return)");
         break;
       case mrb::OP_RETFALSE:
+        if (in_clause(in.pc)) leave_pop(c);
         store_tag(c, "%0", kTagFalse);
         c.line("(return)");
         break;
       case mrb::OP_RETTRUE:
+        if (in_clause(in.pc)) leave_pop(c);
         store_tag(c, "%0", kTagTrue);
         c.line("(return)");
         break;
       case mrb::OP_STOP:
         // vm.c: STOP returns nil unless an exception is pending (none is in this subset)
+        if (in_clause(in.pc)) leave_pop(c);
         store_tag(c, "%0", kTagNil);
         c.line("(return)");
         break;
@@ -3874,6 +3908,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_rescue_match\" " + c.reg(x[1]) + " " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
         } else if (in.op == mrb::OP_EXCEPT) {
           c.line("(eval (call void &\"mrbbc_rescue_class\" " + c.reg(x[0]) + " $\"rerr\"))");
+          // the clause's exception is $! from here on (its pops are on the edges that leave the clause)
+          if (single) c.line("(eval (call void &\"mrbbc_errinfo_push\" " + c.reg(x[0]) + "))");
           // the rescue clause's region clears rerr when it starts, so the error is kept for the unmatched case (RAISEIF)
           if (two) c.line("(eval (call void &\"mrbbc_copy_error\" $\"rsave\" $\"rerr\"))");
         } else if (in.op == mrb::OP_RESCUE) {
@@ -3892,6 +3928,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       default:
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
+    }
+    // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
+    if (single && in.pc + in.len == clause_end && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN &&
+        in.op != mrb::OP_RETURN_BLK && in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE &&
+        in.op != mrb::OP_RETTRUE && in.op != mrb::OP_STOP && in.op != mrb::OP_BREAK) {
+      leave_pop(c);
     }
     } catch (const Refused &e) {
       // in report mode the instruction's IR is dropped and the scan goes on (no IR is written then)

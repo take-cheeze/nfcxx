@@ -101,6 +101,11 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
 void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
 void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
+/* $! (mrb_lower.cpp): a rescue clause pushes its exception when it starts (EXCEPT) and pops on each edge that leaves it; $!
+ * reads the current one (nil outside a clause). A bare raise outside a clause re-raises it. */
+void mrbbc_errinfo_get(MV *dst);
+void mrbbc_errinfo_push(const MV *exc);
+void mrbbc_errinfo_pop(void);
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);

@@ -223,13 +223,13 @@ constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those obj
 `inspect` of an Encoding object is `#<Encoding:NAME>` (BINARY prints as `BINARY (ASCII-8BIT)`, as Ruby 4.0 does). `String#encode` and `encode!`
 (one encoding argument, a name or an Encoding object) retag without transcoding, which is exact only when the bytes are valid in
 the target: any bytes to the same encoding, ASCII bytes to any of the three. A non-ASCII byte into US-ASCII or BINARY, or a
-high byte into UTF-8, raises `Encoding::UndefinedConversionError` (the message is not CRuby's), and a non-ASCII byte tagged
+high byte into UTF-8, raises `Encoding::UndefinedConversionError` (CRuby 4.0.6's text for the cases listed under "Encoding error messages" below), and a non-ASCII byte tagged
 US-ASCII raises `Encoding::InvalidByteSequenceError`. These two and `Encoding::CompatibilityError` (below) are builtin classes
 with CRuby 4.0.6's hierarchy: each is a subclass of `EncodingError`, which is a `StandardError`. `rescue` matches them by their
 own name (`rescue Encoding::UndefinedConversionError`), by `EncodingError` and by `StandardError`, a clause for another class
-passes them on, and `rescue Encoding::X => e` with `e.message` works (the message text is not CRuby's). The scoped names resolve
+passes them on, and `rescue Encoding::X => e` with `e.message` works. The scoped names resolve
 through `mrbbc_getmcnst`; the runtime still raises them by name (`mrbbc_raise`), and `mrbbc_rescue_class` maps the name to the class
-(`tests/bc2cpp/mrbbc_encoding_errors.rb`, 12 probes, 3 layouts, default/stress GC). `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
+(`tests/bc2cpp/mrbbc_encoding_errors.rb`, 19 probes, 3 layouts, default/stress GC; the probes compare the exact messages below). `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
 (one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`), the case mappings, the MatchData substrings and a Hash key snapshot keep the receiver's tag; `reverse`, `center`, `ljust` and `rjust` are lowered and take it too (`tests/bc2cpp/mrbbc_string_builders.rb`). `center`, `ljust` and `rjust` count characters in a UTF-8 result and bytes otherwise, and the pad is cycled by its characters. A non-ASCII pad with an ASCII-only receiver takes the pad's tag, and two different non-ASCII tags raise `Encoding::CompatibilityError`, as CRuby does. A pad with a `to_str` coercion is refused at run time (NotImplementedError); a non-String pad is a TypeError.
 10 probes, 6 comparisons over the layouts and GC modes.
 
@@ -555,11 +555,30 @@ subclasses; a bare `rescue` catches StandardError, and a clause for a subclass l
 `rescue Exception => e`, and `rescue XErr => e` with a custom message. A bare `raise` in a rescue clause re-raises the rescued
 error (its class and message, through `mrbbc_reraise` of the region's `rerr`), and a `raise` outside any rescue clause is
 RuntimeError with an empty message, as CRuby's. The clause's code is [rt, end) of a single rescue, where end is the target of
-the body's exit jump. Still refused: `$!` ("refused: global '$!' is not lowered yet"); a rescue nested in a rescue clause or in
+the body's exit jump. Still refused: a rescue nested in a rescue clause or in
 a body (two or more catch entries: "refused: NAME has a catch table (N entries)"); a bare `raise` in a rescue clause of a
-rescue inside an ensure ("... in a rescue clause of a rescue inside an ensure is not lowered yet"). Not done: a bare `raise`
-in a method or block that a rescue clause calls (CRuby re-raises $! there; mrbbc raises RuntimeError), and `Class#name`
-(`e.class.name` raises NoMethodError at run time; `"#{e.class}"` works).
+rescue inside an ensure ("... in a rescue clause of a rescue inside an ensure is not lowered yet").
+
+`$!` (`tests/bc2cpp/mrbbc_rescue_gaps.rb`, tests/mrbbc/rescue_gaps/program.rb). A single rescue's clause pushes its exception
+when EXCEPT matches it (`mrbbc_errinfo_push`) and pops on every edge that leaves it: the fall-through at its end, a jump to a pc
+outside [rt, end), a return, a break and a block's return; mrbbc_protect restores the depth a raise leaves behind. So `$!` is
+the rescued exception inside the clause, in the rescue modifier, and in any method or block the clause calls (a bare `raise`
+there re-raises it, as CRuby does); it is nil after the clause and at the top level. Refused: `$!` in a rescue clause of a rescue inside an ensure, in an ensure clause, and in a single rescue whose clause end is
+not known (no jump past the clause); assignment to `$!` stays refused ("refused: global '$!' is not lowered yet"). Known
+difference: `$!` in an ensure clause is refused rather than the pending exception.
+
+`Class#name` (Module#name, frozen) returns the name of a class or module: builtin (`ArgumentError`), nested (`Outer::Inner`),
+the encoding errors (`Encoding::UndefinedConversionError`) and the program's own; nil for a Struct class no constant has named yet.
+A bare `raise` with no `$!` is RuntimeError with an empty message, as CRuby's.
+
+Encoding error messages (CRuby 4.0.6's text, checked by tests/mrbbc/encoding_errors/program.rb, which compares the message
+of each form exactly): `U+00E9 from UTF-8 to US-ASCII` (and `to ASCII-8BIT`) for a valid code point with no mapping in the
+target (the code point has at least four hex digits); `"\xC3" on US-ASCII` for a high byte tagged US-ASCII (the first one);
+`"\x80" on UTF-8` for a lone UTF-8 byte that no sequence starts with; `"\xC3" from ASCII-8BIT to UTF-8` for the first BINARY
+byte converted to UTF-8, and `"\xC3" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to US-ASCII` to US-ASCII;
+`incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)` (in the operands' order) for `+` and the pad of
+center/ljust/rjust. Not matched, and still the generic text ("invalid byte sequence in UTF-8"): an incomplete UTF-8 sequence
+(CRuby: `incomplete "\xE3\x81" on UTF-8`) and a truncated one followed by another byte (`"\xE3\x81" followed by "x" on UTF-8`).
 
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
