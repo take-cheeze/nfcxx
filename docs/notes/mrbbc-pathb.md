@@ -627,8 +627,9 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 | `4` | a 32-bit word | the same, with small integers in -2^30..2^30-1; on a 64-bit host the objects come from an arena mapped below 2 GB (`MAP_32BIT`, x86-64 Linux) |
 | `16` | tag byte + int64 | the tag at offset 0 (the runtime's tags, `mrbrt.h`), the int64 or the object's address at offset 8 |
 
-Integers are exact to 64 bits in every layout: one outside the small range is a boxed integer, an object of the heap. Past
-64 bits the runtime raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
+Integers are exact in every layout: one outside the small range is a boxed integer, an object of the heap, and past 64 bits
+it is a Bignum (a sign and 32-bit limbs, collected). Operators on a Bignum are exact (`+ - * / % << >> & | ^`, comparisons,
+`to_s`), with mruby's floor semantics for `/`, `%` and `>>`; `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
 layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
 mruby does (an Integer is converted to a double), and a Float prints with at most 15 significant digits, as mruby's printf does. A symbol is the index of its interned name. The
 objects (strings, arrays, hashes, instances, closures, boxed integers) are allocated by the runtime's collector (mark and
@@ -1205,10 +1206,11 @@ of its body, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_
 
 ## Deviations from mruby
 
-- **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum. The
-  runtime raises `NotImplementedError` there (the 16-byte layout's inline path traps instead: the IR's checked
-  operations abort). Values up to 2^63 - 1 are exact in every layout; `int_big.rb` crosses the small ranges of the word
-  layouts.
+- **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum, and so
+  does the runtime: the integer fast paths keep their operands inside a range where the checked IR operations cannot trap
+  (2^61 for `+ -`, 2^31 for `*` in the 16-byte layout), and anything outside takes the runtime's bignum path. The runtime
+  has a compact Bignum of its own (sign and 32-bit limbs, clean-room, not mruby's mrbgems/mruby-bigint), so it covers the
+  operators above without porting that gem's `mrb_state` interface. `LOADL` of a constant past 64 bits is still refused.
 - **Refusals in place of silence.** Everything outside the subset is refused at lowering time, never compiled to a
   wrong value. The runtime's own gaps (listed above) are loud: a `NotImplementedError`, not a value.
 - **Nested class names.** A nested class (`class A; class B`) is found by its plain name from anywhere, as
