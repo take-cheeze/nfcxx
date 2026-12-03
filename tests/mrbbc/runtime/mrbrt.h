@@ -311,7 +311,7 @@ enum mrbbc_op {
   MRBBC_OP_GE,
   MRBBC_OP_EQ,
   MRBBC_OP_NEQ,
-  MRBBC_OP_POW, MRBBC_OP_MOD, MRBBC_OP_AND, MRBBC_OP_OR, MRBBC_OP_XOR, MRBBC_OP_CMP
+  MRBBC_OP_POW, MRBBC_OP_MOD, MRBBC_OP_AND, MRBBC_OP_OR, MRBBC_OP_XOR, MRBBC_OP_CMP, MRBBC_OP_SHR
 };
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
@@ -321,7 +321,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
-                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY };
+                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -381,7 +381,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -567,6 +567,18 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 /* Array#first(n): the first n elements (n of 0 or more; more than the length gives all of them) */
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count);
+/* Hash#key(value): the first key (in insertion order) whose value is == value; nil when none is */
+void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
+/* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */
+void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
+/* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
+void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
+/* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
+ * by its first constant assignment) with that superclass (Object for Class.new without one) */
+int mrbbc_is_class_new(const MV *recv);
+int mrbbc_new_kind(const MV *recv, long argc);
+void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);
+void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass);
 /* recv.between?(lo, hi): lo <= recv and recv <= hi, by the comparison operators */
 void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi);
 void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
