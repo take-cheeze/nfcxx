@@ -27,7 +27,13 @@ module OwnerCallDirect
   SITE = /(\bbc2cpp_owner_call(?:_argv)?_named\(M, (.*?), "((?:[^"\\]|\\.)*)", \d+, )BC2CPP_OWNERS\(([^)]*)\)/
   STRING = /"((?:[^"\\]|\\.)*)"/
   # One arm of an exact-class guard chain: POLY_SMALL_N, MONO_EMBED_GUARD, the RGSS native-direct arms.
-  GUARD_HEAD = /\A\s*(\} else )?if \((?:mrb_likely\()?bc2cpp_class_is\(M, (\w+), ([\w:]+\(M?\))\)\)?\) \{\s*\z/
+  GUARD_HEAD = /\A\s*(\} else )?if \((?:mrb_likely\()?bc2cpp_class_is\(M, (\w+), ([\w:>-]+(?:\(M?\))?)\)\)?\) \{\s*\z/
+  CORE_GUARD_CLASSES = {
+    'M->string_class' => 'String', 'M->array_class' => 'Array', 'M->hash_class' => 'Hash',
+    'M->integer_class' => 'Integer', 'M->float_class' => 'Float', 'M->symbol_class' => 'Symbol',
+    'M->range_class' => 'Range', 'M->nil_class' => 'NilClass', 'M->true_class' => 'TrueClass',
+    'M->false_class' => 'FalseClass'
+  }.freeze
   GUARD_CHAIN_LINES = 200
 
   module_function
@@ -222,6 +228,7 @@ module OwnerCallDirect
   end
 
   def guard_owner(cls, slots)
-    slots[cls] || cls[/\Argss::native_(\w+)_class\(\)\z/, 1]&.then { |w| "RGSS::#{w.split('_').map(&:capitalize).join}" }
+    slots[cls] || CORE_GUARD_CLASSES[cls] ||
+      cls[/\Argss::native_(\w+)_class\(\)\z/, 1]&.then { |w| "RGSS::#{w.split('_').map(&:capitalize).join}" }
   end
 end
