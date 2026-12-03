@@ -2742,7 +2742,7 @@ BC2CPP_MAIN = lambda do
     }
     // bc2cpp_yield_foreign, minus the frame when `blk` is a compiled block with a direct entry (a lambda's entry checks
     // its arity, as the thunk's does). The arena is restored and the result protected as mrb_yield_with_class does.
-    static inline mrb_value bc2cpp_yield_argv(mrb_state* M, mrb_value blk, mrb_int argc, const mrb_value* argv) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_yield_argv(mrb_state* M, mrb_value blk, mrb_int argc, const mrb_value* argv) {
       if (mrb_type(blk) == MRB_TT_PROC) {
         struct RProc* p = mrb_proc_ptr(blk);
         if (bc2cpp_compiled_block_p(p)) {
@@ -2806,7 +2806,7 @@ BC2CPP_MAIN = lambda do
     #endif
     // `explicit_recv`: CHECKED_SEND for a splat send, which OP_SEND refuses a private method (and a protected one unless
     // `caller_self` is a kind_of its class or module) that the by-name funcall would run.
-    static inline mrb_value bc2cpp_funcall_argv(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_funcall_argv(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
                                                 bool explicit_recv = false, mrb_value caller_self = mrb_nil_value()) {
       #ifdef BC2CPP_SEND_COUNT
       if (!bc2cpp_send_counting_inner()) BC2CPP_SEND_HIT(M, "argv", mid);
