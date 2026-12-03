@@ -2623,9 +2623,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
   std::size_t pend_leave = 0;
   std::set<std::size_t> pend_targets;
-  if (two && kind == Kind::Method) {
+  // An ensure alone in a method or the main program has the same exit: its body's break or next past the clause is held the same
+  // way, and the clause's exit jump (after its RAISEIF) takes it.
+  if ((two && kind == Kind::Method) || (ensure && !two && (kind == Kind::Method || kind == Kind::Main))) {
+    // (the ensure alone's clause may fall through to the code after it: its exit is that instruction, any op)
     for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
-      if (insns[i].pc == ensure_raise && insns[i + 1].op == mrb::OP_JMP) pend_leave = insns[i + 1].pc;
+      if (insns[i].pc == ensure_raise && (insns[i + 1].op == mrb::OP_JMP || !two)) pend_leave = insns[i + 1].pc;
     }
     std::size_t leave_end = 0;  // the end of the clause's exit jump: a target at or past it is outside the construct
     for (const mrb::Insn &in : insns) {
@@ -2928,6 +2931,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("  (return)))");
     }
   };
+  // the held jumps of pend_targets, taken at the ensure clause's exit (pend_leave): a jump whose retpend is target + 2 goes there
+  auto pend_leave_check = [&](Ctx &c) {
+    const std::string rp = c.fresh(), v = c.fresh();
+    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+    c.line("(let " + v + " long (load long " + rp + "))");
+    // A body that returned (retpend 1) leaves through the trailing RETURN, not the code after the clause: a loop's back edge
+    // there would drop the return. When the clause's exit is that RETURN itself (no code between), it checks retpend already.
+    if (pend_leave != ensure_end) {
+      const std::string ret = c.fresh();
+      c.line("(let " + ret + " bool (eq long " + v + " (const long 1)))");
+      c.line("(if " + ret + " (then (goto " + lbl(ensure_end) + ")))");
+    }
+    for (std::size_t t : pend_targets) {
+      const std::string hit = c.fresh();
+      c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
+      c.line("(if " + hit + " (then (goto " + lbl(t) + ")))");
+    }
+  };
   // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
   const std::set<std::uint32_t> blk_holds = kind == Kind::Method && pr.blk ? block_holds(insns, pr.block_slot()) : std::set<std::uint32_t>();
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
@@ -3017,6 +3038,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                     std::to_string(in.pc) + ")");
     };
+    // The ensure clause's exit (pend_leave, the instruction after its RAISEIF): a jump held in retpend (its target + 2) is taken
+    // here, otherwise the clause falls through to the instruction. A JMP there and a fall-through into the code after the clause
+    // do the same.
+    if (in.pc == pend_leave && (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end))) pend_leave_check(c);
     switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -3979,17 +4004,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       case mrb::OP_JMP:
       case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
-        if (in.pc == pend_leave && !pend_targets.empty()) {
-          // the ensure clause's exit: a jump held in retpend (its target + 2) is taken here, otherwise the clause falls through
-          const std::string rp = c.fresh(), v = c.fresh();
-          c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-          c.line("(let " + v + " long (load long " + rp + "))");
-          for (std::size_t t : pend_targets) {
-            const std::string hit = c.fresh();
-            c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
-            c.line("(if " + hit + " (then (goto " + lbl(t) + ")))");
-          }
-        }
         emit_pops(c, pops(in.pc, jump_target(in, s16(x[0]))));
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
         break;

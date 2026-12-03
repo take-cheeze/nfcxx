@@ -535,7 +535,8 @@ unchanged when no handler is active.
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
-Refused: an `ensure` with a `break` or `next` out of its body, a rescue or ensure in a class body (a block's is lowered, see
+An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
+jumps" below). Refused: a rescue or ensure in a class body (a block's is lowered, see
 tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
 a region from outside it other than to its first instruction, `Exception.new` and custom
 exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
@@ -1212,9 +1213,22 @@ closed default proc are lowered here too. A block call's fall-through out of a p
 exit trampoline, as every other exit does.
 
 Nested rescue regions are lowered (see "Nested rescue" below). Still refused: an `ensure` with a `rescue` in the same method
-and a rescue nested in one (its catch tables are not all rescues, which the nested mode needs), an `ensure` with a jump out
-of its body, and catch tables with several handlers that are neither nested nor disjoint. `tests/bc2cpp/mrbbc_rescue_regions.rb`
-covers what is lowered.
+and a rescue nested in one (its catch tables are not all rescues, which the nested mode needs), a `retry` out of a rescue clause
+inside an ensure, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+`ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
+
+### Ensure jumps
+
+An `ensure` alone (a catch table of one type 1 entry) in a method or the main program lowers a `break` or `next` out of its body
+past the clause, as the rescue inside an ensure does: the jump is held in retpend as target + 2 (0 is the normal exit and 1 a
+return), the clause runs, and its exit (the instruction after the clause's RAISEIF, a JMP or the code that follows) takes the
+held jump. A `return` out of the body holds retpend 1, and the clause's exit goes to the trailing RETURN of the handler, which
+returns the value in ret. This fixes a silent wrong value: a `return` from an ensure body in a `while` loop used to fall
+through the clause's back edge and the loop went on (CRuby returns). The same exit check now applies to a rescue inside an
+ensure in a method, which had the same loop bug. Covered by `ensure_jumps` in `tests/bc2cpp/mrbbc_rescue_regions.rb` (break,
+next, return in loops, the main program's loop, and a rescue-in-ensure return in a loop), compared with CRuby in 3 layouts,
+default/stress GC. A `retry` out of a rescue clause inside an ensure stays refused ("refused: a jump out of an ensure-protected
+body"). A rescue nested in an ensure's body is still refused by its catch table count.
 
 ### Nested rescue
 
