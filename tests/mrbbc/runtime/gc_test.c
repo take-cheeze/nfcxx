@@ -63,17 +63,24 @@ static void owned_frames(void) {
   long i;
   mrbbc_gc_enter(&gf, fr, 3);
   mrbbc_set_nil(&self);
+  /* the block is made first and rooted in fr[0]: the frame is owned as soon as it exists, before anything else allocates
+   * (a collection in between would sweep the frame, which nothing else refers to) */
+  mrbbc_block(&fr[0], NULL, 0, &self, NULL, NULL);
   fo = mrbbc_frame_alloc(2);
+  mrbbc_clo_own(&fr[0], fo, NULL, NULL, 0); /* the frame only: no home owner masks a missing mark */
   f = fo;
   item_str(&f[0], 41);
-  mrbbc_block(&fr[0], NULL, 0, &self, f, f);
-  mrbbc_clo_own(&fr[0], fo, fo, NULL, 0);
   fo = NULL;
   for (i = 0; i < 300; i++) {
     void *g = mrbbc_frame_alloc(1);
     item_str((MV *)g, i); /* garbage: frames nothing owns */
   }
   mrbbc_gc_collect();
+  /* a freed frame's memory is reused by frames of the same size (so a frame the collector wrongly freed reads as garbage) */
+  for (i = 0; i < 20000; i++) {
+    void *g = mrbbc_frame_alloc(2);
+    item_str(&((MV *)g)[0], i + 1000);
+  }
   item_str(&fr[1], 41);
   mrbbc_binop(MRBBC_OP_EQ, &fr[2], &f[0], &fr[1]);
   check(mrbbc_tag(&fr[2]) == MRBBC_TRUE, "the owned frame kept its value", 0);
