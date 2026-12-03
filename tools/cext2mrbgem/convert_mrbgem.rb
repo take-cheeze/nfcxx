@@ -9480,7 +9480,8 @@ end
       (@warnings ||= []) << { 'file' => rel, 'line' => line_of(text, s), 'api' => 'rb_require',
                               'reason' => "feature '#{feature}' has no providing gem in api_map.json require_gems: it must be provided by a built gem" }
     end
-    ed.add(nxt + 1, nxt + 1, 'mrb, ')
+    # the state of this context (the global in a function without a state parameter, as ffi's bigdecimal_load)
+    ed.add(nxt + 1, nxt + 1, "#{mrb_tok(rel, s)}, ")
     rewrite(rel, s, 'rb_require', 'rb_require', "the fork's require (mrbgems/mruby-require): feature '#{feature}'#{gem ? " is provided by #{gem}" : ''}")
   end
 
