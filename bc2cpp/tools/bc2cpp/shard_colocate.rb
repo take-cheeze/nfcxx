@@ -77,7 +77,8 @@ module ShardColocate
 
     namers = Hash.new { |h, k| h[k] = Set.new }
     refs = Hash.new { |h, k| h[k] = [] }
-    items.each { |it| scan(it, defs, refs, namers) }
+    wrapper_names = items.each_with_object(Set.new) { |it, s| s << it[:name] if it[:function] && !it[:impl] }
+    items.each { |it| scan(it, defs, refs, namers, wrapper_names) }
     outside = outside_names(prelude, hooks)
     local = unit_local_names(units, items)
     eligible = {}
@@ -175,12 +176,7 @@ module ShardColocate
         body = code[it[:first]..it[:last]]
         it.merge(unit: ui, key: [ui, it[:first]], raw: lines[it[:first]..it[:last]], code: body, impl: impl,
                  static: first.match?(/\A(?:\[\[maybe_unused\]\] )?static\b/),
-                 ids: if impl
-                   joined = body.join
-                   Set.new.tap { |ids| ShardOutput.each_delimited_identifier(joined) { |name, _| ids << name } }
-                 else
-                   Set.new
-                 end)
+                 ids: Set.new)
       end
     end
   end
@@ -190,14 +186,18 @@ module ShardColocate
     ShardOutput.scan_lines(lines).map { |info| info[:pp] ? '' : info[:code].chomp }
   end
 
-  # Records each reference to a compiled `_impl` (refs) and, for every identifier, the items naming it (namers).
-  def scan(item, defs, refs, namers)
+  # Records each reference to a compiled `_impl` (refs) and, for wrapper names, the items naming them (namers).
+  def scan(item, defs, refs, namers, wrapper_names = nil)
+    ids = item[:impl] ? item[:ids] : nil
+    iname = item[:name]
     item[:code].each_with_index do |line, k|
-      ShardOutput.each_delimited_identifier(line) do |name, at|
-        namers[name] << item[:name] unless name == item[:name]
+      line.scan(ShardOutput::IDENT_NOCAP) do |name|
+        ids << name if ids
+        namers[name] << iname if name != iname && (!wrapper_names || wrapper_names.include?(name))
         next unless defs.key?(name)
-        next if name == item[:name] && k.zero?
+        next if name == iname && k.zero?
 
+        at = Regexp.last_match.begin(0)
         refs[name] << { item: item, line: item[:first] + k, col: at, call: line.match?(/\G\s*\(/, at + name.size) }
       end
     end
@@ -213,7 +213,7 @@ module ShardColocate
         next unless it[:body]
 
         code[it[:first]..it[:last]].each do |l|
-          ShardOutput.each_delimited_identifier(l) { |name, _| names << name }
+          l.scan(ShardOutput::IDENT_NOCAP) { |name| names << name }
         end
       end
     end

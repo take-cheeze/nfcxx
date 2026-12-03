@@ -28,15 +28,16 @@ module IrCallGraphTypes
       classes ||= gen.bytecode_ir_entry_seed_classes(definition, position) if gen.respond_to?(:bytecode_ir_entry_seed_classes)
       (facts[definition.irep] ||= {})[position] = classes if classes
     end
+    calls_by_label = {}
+    analyses = {}
     max_rounds.times do
-      analyses = {}
       added = {}
       read = lambda do |body, index, register|
         direct = gen.bytecode_ir_source_classes(body, index, register)
         next direct if direct
 
         analyses[body.label] ||= begin
-          calls = BytecodeIR.for(body).each_source.filter_map do |insn, call_index|
+          calls = calls_by_label[body.label] ||= BytecodeIR.for(body).each_source.filter_map do |insn, call_index|
             next unless BytecodeIR::Ops::SEND.include?(insn.op)
 
             classes = gen.bytecode_ir_call_result_classes(body, call_index)
@@ -54,7 +55,10 @@ module IrCallGraphTypes
       end
       break if added.empty?
 
-      added.each { |label, arguments| (facts[label] ||= {}).merge!(arguments) }
+      added.each do |label, arguments|
+        (facts[label] ||= {}).merge!(arguments)
+        analyses.delete(label)
+      end
     end
     facts.transform_values { |arguments| arguments.freeze }.freeze
   end

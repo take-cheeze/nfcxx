@@ -819,6 +819,13 @@ def mask_c(src)
       j = j < 0 ? n : j + 2
       out << blank(psl(src, i, j))
       i = j
+    elsif c == '#' && (q = (i > 0 ? src.rindex("\n", i - 1) : nil)).then { |qq| (qq.nil? ? src[0...i] : src[(qq + 1)...i]).match?(/\A[ \t]*\z/) } &&
+          src[i, 40].match?(/\A#[ \t]*(?:error|warning)\b/)
+      # the text of an #error or #warning directive is a message, not code: a word of it (raindrops' "page size") is no reference
+      j = pyfind(src, "\n", i)
+      j = n if j < 0
+      out << blank(psl(src, i, j))
+      i = j
     elsif c == '"' || c == "'"
       j = i + 1
       while j < n && src[j] != c && src[j] != "\n"
@@ -1655,13 +1662,15 @@ expand_decorator_macros(texts)
     # declarations and definitions, from the scanner chosen at start (see declarations_by_file)
     declarations_by_file.each do |rel, decls|
       f = @files[rel]
-      # a definition with the name of a CRuby API (api_map.json) in a branch the build excludes (text_inactive_spans: #if 0,
-      # or an #ifdef/#ifndef of a -D name) is not a definition of this build: the fork provides the API, and the calls go to
-      # its mapping (json's static fallback of rb_hash_bulk_insert under #ifndef HAVE_RB_HASH_BULK_INSERT, with that --define).
-      # Other excluded definitions are converted as before.
+      # a definition in a branch the build excludes (text_inactive_spans: #if 0, or an #ifdef/#ifndef of a -D name) is not a
+      # definition of this build (json's static fallback of rb_hash_bulk_insert under #ifndef HAVE_RB_HASH_BULK_INSERT, with that
+      # --define, is one: the fork provides the API and the calls go to its mapping).
       inactive = text_inactive_spans(rel)
+      # Any definition in such a branch is not a definition of this build either: a name it defines (raindrops_atomic.h's
+      # __sync_add_and_fetch wrapper, under #ifndef HAVE_GCC_ATOMIC_BUILTINS) is the compiler's builtin here, and its calls are
+      # not calls of a helper that needs the state.
       decls = decls.reject do |d|
-        !d['proto'] && @entries.key?(d['name']) && d['brace'] && inactive.any? { |a, z| a < d['brace'] && d['brace'] < z }
+        !d['proto'] && d['brace'] && inactive.any? { |a, z| a < d['brace'] && d['brace'] < z }
       end
       decls.each do |d|
         next if f['kind'] != 'src' && !d['proto'] && !d['storage'].split.include?('static') # a header body is converted only when it is static (inline or not): it is local to each includer
@@ -2229,6 +2238,9 @@ expand_decorator_macros(texts)
     end
     uses.each do |rel, s, e|
       next if in_dead_init(rel, s)
+      # a use in a branch the build excludes is not a use: that text is not compiled (raindrops_atomic.h's wrappers name a
+      # parameter `incr`, under #ifndef HAVE_GCC_ATOMIC_BUILTINS)
+      next if text_inactive_spans(rel).any? { |a, z| a < s && s < z }
       masked = @files[rel]['masked']
       # a member access (x.name, p->name) or a struct or union field declaration named like the function is not a use of it
       next if is_member(masked, s)
@@ -6359,7 +6371,16 @@ use_problem = lambda do |name, use|
     return @value_macro_cache[name] if @value_macro_cache.key?(name)
     @value_macro_cache[name] = @files.any? do |frel, f|
       next false unless f['masked']
-      define_spans(frel).any? { |n, a, b| n == name && f['masked'][a..b].to_s.match?(/\(\s*VALUE\s*\)|\bmrb_value\b/) }
+      define_spans(frel).any? do |n, a, b|
+        next false unless n == name
+        txt = f['masked'][a..b].to_s
+        next true if txt.match?(/\(\s*VALUE\s*\)|\bmrb_value\b/)
+        # a macro whose body is a call of a mapped API that returns a VALUE (vFINAL_TOKEN = INT2FIX(FINAL_TOKEN): mrb_fixnum_value)
+        bm = txt.match(/#{Regexp.escape(name)}(?:\([^)]*\))?\s+([A-Za-z_]\w*)\s*\(/)
+        next false unless bm
+        e = @entries[bm[1]]
+        e.is_a?(Hash) && (e['mruby'].to_s.match?(/\Amrb_\w*_value\z/) || e['template'].to_s.match?(/\Amrb_\w*_value\(/))
+      end
     end
   end
 
@@ -10098,6 +10119,7 @@ end
         if !has_mrb && !@global_wrap && hit.all? { |r| r['reason'].to_s.include?('per-class allocator') }
           ret = d['ret'].to_s.strip
           zero = if ret.split.last == 'void' && !ret.include?('*') then '' elsif ret.match?(/\bVALUE\b|\bmrb_value\b/) then ' return mrb_nil_value();'
+                 elsif ret.match?(/\AID\z/) then ' return 0;'
                  elsif ret.include?('*') then ' return NULL;' else " return (#{ret}){0};" end
           inside = @edits[rel].overlapping(d['brace'] + 1, d['body_end'])
           @edits[rel].drop(inside)
@@ -10122,6 +10144,7 @@ end
         ret = d['ret'].to_s.strip
         ret_stmt = if ret.split.last == 'void' && !ret.include?('*') then ''
                    elsif ret.match?(/\bVALUE\b|\bmrb_value\b/) then ' return mrb_nil_value();'
+                   elsif ret.match?(/\AID\z/) then ' return 0;'
                    elsif ret.include?('*') then ' return NULL;'
                    else " return (#{ret}){0};"
                    end

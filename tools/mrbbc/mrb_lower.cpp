@@ -911,6 +911,7 @@ bool register_operand(const mrb::Insn &in, std::size_t i) {
 
 // call_ok: the body is a method, whose block register is set from the method's block at entry, so `b.call(args)` on that
 // register is a yield of the block (lower_irep's SEND case). A block's block parameter is not set up in a register.
+unsigned block_reg(unsigned a, unsigned n, unsigned k);  // the block register of a call (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk) return true;
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
@@ -919,8 +920,8 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   // call: call_result maps each such register to the pc of its last call
   std::map<std::uint32_t, std::size_t> call_result;
   for (const mrb::Insn &in : insns) {
-    if (call_ok && in.op == mrb::OP_SEND && holds.count(in.args[0]) != 0 && sym_at(body, in.args[1], in.pc) == "call" &&
-        (in.args[2] >> 4) == 0) {
+    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && holds.count(in.args[0]) != 0 &&
+        sym_at(body, in.args[1], in.pc) == "call" && (in.args[2] >> 4) == 0) {
       call_result[in.args[0]] = in.pc;
     }
   }
@@ -932,7 +933,8 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
     if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
-    if (call_ok && in.op == mrb::OP_SEND && call_result.count(in.args[0]) != 0 && call_result.at(in.args[0]) == in.pc) {
+    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && call_result.count(in.args[0]) != 0 &&
+        call_result.at(in.args[0]) == in.pc) {
       // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
       for (std::uint32_t r : holds) {
         if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holding(r, in.pc)) return false;
@@ -959,7 +961,12 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
       default: is_call = false; break;
     }
     if (!is_call) continue;
+    // SENDB with the block parameter as its block (h(&b)): the callee gets the method's block (see lower_irep), which is not a
+    // read of the register, so only the receiver and the arguments are checked
+    const bool passes = (in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) && call_ok;
+    const std::uint32_t blk = passes ? block_reg(a, in.args[2] & 0x0fu, in.args[2] >> 4) : 0;
     for (std::uint32_t r : holds) {
+      if (blk != 0 && r == blk) continue;
       if (a <= r && r <= a + span + 2 && holding(r, in.pc)) return false;
     }
   }
@@ -2463,6 +2470,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (kind != Kind::Block && ensure_end == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no return");
     if (ensure_raise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
   }
+  // A jump out of a rescue inside an ensure (a method, two regions): the bodies jump past the ensure clause, and the clause runs
+  // first. The jump is held in retpend as target + 2 (0 and 1 are the normal exit and a return) and the clause's exit jump, the
+  // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
+  std::size_t pend_leave = 0;
+  std::set<std::size_t> pend_targets;
+  if (two && kind == Kind::Method) {
+    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+      if (insns[i].pc == ensure_raise && insns[i + 1].op == mrb::OP_JMP) pend_leave = insns[i + 1].pc;
+    }
+    std::size_t leave_end = 0;  // the end of the clause's exit jump: a target at or past it is outside the construct
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave != 0 && in.pc == pend_leave) leave_end = in.pc + in.len;
+    }
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave == 0 || in.pc < rb || in.pc >= ens) continue;
+      if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_JMPIF && in.op != mrb::OP_JMPNOT) continue;
+      const std::size_t t = jump_target(in, s16(in.args[0]));
+      if (t < rb || t >= leave_end) pend_targets.insert(t);
+    }
+  }
   Ctx &oc = c;
   // A block's protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
   // value, a root of the collector; rethome the home, a word); the region's epilogue writes them (root_frame).
@@ -2718,6 +2745,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (two) {
             exit_ok = here == &reg1 ? target == re
                                     : (target == two_pcs.nomatch || target == ens || target == reg2.end);
+          }
+          if (!exit_ok && pend_targets.count(target) != 0) {
+            here->exits.insert(target);  // a held jump (pend_targets): the dispatch runs the ensure clause first
+            return std::string("\"x") + std::to_string(target) + "\"";
           }
           if (!exit_ok) {
             throw Refused("refused: a jump out of an ensure-protected body (pc " + std::to_string(in.pc) + " to " +
@@ -3272,6 +3303,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        if (in.op == mrb::OP_SSENDB && kind == Kind::Method && pr.blk && blk_holds.count(block_reg(x[0], n, k)) != 0) {
+          // h(&b) with self as the receiver: the block parameter is passed on (see OP_SENDB)
+          c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
+        }
         // block_given? is the Kernel method that reads the frame's block: the frame's own block, or none at the top level
         // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is self (see GETCV)
         if (name == "__defined_cvar_scope" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
@@ -3481,7 +3516,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block;
         // recv.call(args) for a name the program does not define: a lambda or block value is called (mrbbc_call_any), and any
         // other receiver is NoMethodError (no value of the subset has a call of its own)
-        const bool blk_call = in.op == mrb::OP_SEND && k == 0 && name == "call" && blk_holds.count(x[0]) != 0;
+        const bool blk_call = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && k == 0 && name == "call" && blk_holds.count(x[0]) != 0;
         const bool any_call = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && k == 0 && name == "call" && sh.defined.count(name) == 0;
         if (blk_call || any_call) {
           const std::string argv = "argv" + std::to_string(in.pc);
@@ -3519,6 +3554,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
         }
         SendMode mode = SendMode::kDirect;
+        if (in.op == mrb::OP_SENDB && kind == Kind::Method && pr.blk && blk_holds.count(block_reg(x[0], n, k)) != 0) {
+          // h(&b): the block parameter is passed on; the method's block (%2) is copied into the block register it names
+          c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
+        }
         if (send_family(name, mode) && sh.defined.count(name) == 0) {
           lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, in.op == mrb::OP_SENDB);
         } else {
@@ -3668,6 +3707,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       case mrb::OP_JMP:
       case mrb::OP_JMPUW:  // unwinds to the same place when the irep has no catch table (checked above), as JMP
+        if (in.pc == pend_leave && !pend_targets.empty()) {
+          // the ensure clause's exit: a jump held in retpend (its target + 2) is taken here, otherwise the clause falls through
+          const std::string rp = c.fresh(), v = c.fresh();
+          c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+          c.line("(let " + v + " long (load long " + rp + "))");
+          for (std::size_t t : pend_targets) {
+            const std::string hit = c.fresh();
+            c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
+            c.line("(if " + hit + " (then (goto " + lbl(t) + ")))");
+          }
+        }
         c.line("(goto " + jump_to(jump_target(in, s16(x[0]))) + ")");
         break;
       case mrb::OP_JMPIF:
@@ -3912,6 +3962,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (k == r->end) continue;
       const std::string hit = c.fresh();
       c.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
+      if (pend_targets.count(k) != 0) {
+        const std::string rp = c.fresh();
+        c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+        c.line("(if " + hit + " (then (store long " + rp + " (const long " + std::to_string(k + 2) + ")) (goto " + lbl(ens) + ")))");
+        continue;
+      }
       c.line("(if " + hit + " (then (goto " + lbl(k) + ")))");
     }
     c.line("(goto " + lbl(r->end) + ")");
