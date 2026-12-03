@@ -2609,7 +2609,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // edge that leaves it: a jump to a pc outside, a return, a break, and the fall-through at its end. A raise out of it is undone by
   // mrbbc_protect. Two regions (a rescue inside an ensure) and a clause whose end is unknown are not covered: $! there is refused.
   const bool single = rescue && !two && !ensure && clause_end != 0;
-  auto in_clause = [&](std::size_t pc) { return single && pc >= rt && pc < clause_end; };
+  // An ensure alone in a method or the main program: its clause [rt, the end of its RAISEIF) pushes the pending error when the body
+  // raised, or the $! the clause started with otherwise (mrbbc_ensure_enter, at EXCEPT), and pops on the same edges as a rescue's
+  // clause. A block's ensure keeps its own pending exits, and is refused.
+  // (rescue is also true for an ensure alone, rescue_region takes a type 1 catch too: the ensure alone is `ensure && !two`)
+  const bool ensure_pops = ensure && !two && kind != Kind::Block && ensure_raise != 0;
+  if (ensure_pops) {
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == ensure_raise) clause_end = in.pc + in.len;
+    }
+  }
+  const bool clause_pops = single || ensure_pops;
+  auto in_clause = [&](std::size_t pc) { return clause_pops && pc >= rt && pc < clause_end; };
   auto leaves_clause = [&](std::size_t from, std::size_t to) {
     return in_clause(from) && !(to >= rt && to < clause_end);
   };
@@ -2727,6 +2738,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     } else {
       c.line("(store long " + rp + " (const long 0))");
     }
+    if (in_clause(pc)) leave_pop(c);
     c.line("(copy " + vsize() + " %0 " + val + ")");
     c.line("(return)");
   };
@@ -3662,8 +3674,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "$!") {
           // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
           // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused
-          if (!single && (rescue || ensure) && in.pc >= rt) {
-            throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in an ensure clause, is not lowered yet (pc " +
+          if (!single && !ensure_pops && (rescue || ensure) && in.pc >= rt) {
+            throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in a block's ensure clause, is not lowered yet (pc " +
                           std::to_string(in.pc) + ")");
           }
           c.line("(eval (call void &\"mrbbc_errinfo_get\" " + c.reg(x[0]) + "))");
@@ -3888,7 +3900,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (in.op == mrb::OP_RESCUE || here != nullptr) {
             throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
           }
-          if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
+          if (in.op == mrb::OP_EXCEPT && ensure_pops)
+            c.line("(eval (call void &\"mrbbc_ensure_enter\" " + c.reg(x[0]) + " $\"rerr\"))");
+          else if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
           else c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"rerr\"))");
         } else if (nest) {
           // nested mode: the handler of a region is in its parent's function (or in the function), and it reads the shared
@@ -3930,7 +3944,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                       ")");
     }
     // the last instruction of a rescue clause that falls through leaves it: its pop (a jump or a return pops on its own edge)
-    if (single && in.pc + in.len == clause_end && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN &&
+    if (clause_pops && in.pc + in.len == clause_end && in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_RETURN &&
         in.op != mrb::OP_RETURN_BLK && in.op != mrb::OP_RETSELF && in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETFALSE &&
         in.op != mrb::OP_RETTRUE && in.op != mrb::OP_STOP && in.op != mrb::OP_BREAK) {
       leave_pop(c);
