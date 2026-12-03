@@ -54,7 +54,7 @@ namespace {
 // 4, 5, 6 and 7).
 constexpr int kTagNil = 0, kTagFalse = 1, kTagTrue = 2, kTagInt = 3;
 constexpr int kOpAdd = 0, kOpSub = 1, kOpMul = 2, kOpDiv = 3, kOpLt = 4, kOpLe = 5, kOpGt = 6, kOpGe = 7, kOpEq = 8,
-              kOpNeq = 9, kOpPow = 10, kOpMod = 11, kOpAnd = 12, kOpOr = 13, kOpXor = 14, kOpCmp = 15;
+              kOpNeq = 9, kOpPow = 10, kOpMod = 11, kOpAnd = 12, kOpOr = 13, kOpXor = 14, kOpCmp = 15, kOpShr = 16;
 // The methods of SEND0 (enum mrbbc_method).
 constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMFirst = 5, kMJoin = 6, kMName = 7,
     kMSuperclass = 8, kMClass = 9, kMFrozen = 10, kMToI = 11, kMOrd = 12, kMObjectId = 13, kMSource = 14, kMCaptures = 15,
@@ -810,6 +810,7 @@ bool binary_method(const std::string &name, int &op) {
   else if (name == "|") op = kOpOr;
   else if (name == "^") op = kOpXor;
   else if (name == "<=>") op = kOpCmp;
+  else if (name == ">>") op = kOpShr;
   else return false;
   return true;
 }
@@ -1499,14 +1500,22 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
   c.add_slot(argv, kV() * argv_slots(n, k));
   // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
   if (k == 0 && n <= 1) {
+    // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 0 for any other receiver
     const std::string isc = c.fresh();
-    c.line("(let " + isc + " int (call int &\"mrbbc_is_class_new\" " + c.reg(a) + "))");
+    c.line("(let " + isc + " int (call int &\"mrbbc_new_kind\" " + c.reg(a) + " (const long " + num(n) + ")))");
     const std::string iscb = c.fresh();
     c.line("(let " + iscb + " bool (eq int " + isc + " (const int 1)))");
     c.line("(if " + iscb + " (then");
     c.line("(eval (call void &\"mrbbc_class_new\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n == 1 ? a + 1 : a) + "))");
     c.line(") (else");
+    const std::string ishb = c.fresh();
+    if (n == 1) {
+      c.line("(let " + ishb + " bool (eq int " + isc + " (const int 2)))");
+      c.line("(if " + ishb + " (then");
+      c.line("(eval (call void &\"mrbbc_hash_new_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      c.line(") (else");
+    }
     c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
     emit_args(c, argv, a, n);
     const std::string kw0 = kw_flag(c, k, a + n + 1);
@@ -1519,6 +1528,7 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
              num(n) + ")))");
     emit_unwind_check(c);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+    if (n == 1) c.line("))");
     c.line("))");
     return;
   }

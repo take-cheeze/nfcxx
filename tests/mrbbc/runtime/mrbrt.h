@@ -297,7 +297,7 @@ enum mrbbc_op {
   MRBBC_OP_GE,
   MRBBC_OP_EQ,
   MRBBC_OP_NEQ,
-  MRBBC_OP_POW, MRBBC_OP_MOD, MRBBC_OP_AND, MRBBC_OP_OR, MRBBC_OP_XOR, MRBBC_OP_CMP
+  MRBBC_OP_POW, MRBBC_OP_MOD, MRBBC_OP_AND, MRBBC_OP_OR, MRBBC_OP_XOR, MRBBC_OP_CMP, MRBBC_OP_SHR
 };
 
 /* The methods of SEND0 that the producer lowers (the codes of mrb_lower.cpp). */
@@ -562,6 +562,8 @@ void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 /* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
  * by its first constant assignment) with that superclass (Object for Class.new without one) */
 int mrbbc_is_class_new(const MV *recv);
+int mrbbc_new_kind(const MV *recv, long argc);
+void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);
 void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass);
 /* recv.between?(lo, hi): lo <= recv and recv <= hi, by the comparison operators */
 void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi);
