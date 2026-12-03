@@ -2317,7 +2317,7 @@ BC2CPP_MAIN = lambda do
     }
     // STEP_KEYWORDS: the same check for a method that takes keywords, whose keyword Hash is never a positional argument.
     // vm.c argnum_error counts a lone keyword Hash as the one argument given.
-    static inline void bc2cpp_check_argc_kw(mrb_state* M, mrb_int min, mrb_int max) {
+    [[maybe_unused, gnu::noinline]] static void bc2cpp_check_argc_kw(mrb_state* M, mrb_int min, mrb_int max) {
       mrb_int argc = mrb_get_argc(M);
       if (argc >= min && (max < 0 || argc <= max)) return;
       mrb_callinfo* ci = M->c->ci;
@@ -2920,7 +2920,7 @@ BC2CPP_MAIN = lambda do
   puts <<~'IO_PUTS'
     // The site is an explicit-receiver OP_SEND, so the by-name fallback makes its visibility check: Kernel#puts is
     // private, and `"s".puts` raises NoMethodError (caller_self decides a protected one).
-    static inline mrb_value bc2cpp_io_puts(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_io_puts(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
                                            mrb_value caller_self) {
     #ifdef HAVE_MRUBY_IO_GEM
       mrb_value result;

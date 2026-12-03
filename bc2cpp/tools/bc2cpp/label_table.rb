@@ -10,7 +10,8 @@ require_relative 'symbol_cache'
 # its string. A real gem build compacts, a fixture and the proof's generation do not; BC2CPP_COMPACT_LABELS=1/0 forces.
 module LabelTable
   AT = "/* BC2CPP_LABEL_TABLE */\n"
-  DECLARED = /\bbc2cpp_declared_(return|param|keyword|ivar)_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", /
+  DECLARED_3 = /\bbc2cpp_declared_(return|keyword|ivar)_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", "((?:[^"\\\n]|\\.)*)"\)/
+  DECLARED_PARAM = /\bbc2cpp_declared_param_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", (\d+), "((?:[^"\\\n]|\\.)*)"\)/
   GUARD = /\bbc2cpp_guard_violation\(M, ([^;"\n]*?), (\d+), "((?:[^"\\\n]|\\.)*)", /
   OWNER = /\A[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*(?:\.singleton)?\z/
   TAIL = /\A(?:[ \[][^"\\]*)?\z/
@@ -87,10 +88,15 @@ module LabelTable
     head = text[0...at]
     body = text[(at + AT.size)..]
     table = Table.new
-    body = body.gsub(DECLARED) do
-      kind, value, label = Regexp.last_match.captures
+    body = body.gsub(DECLARED_3) do
+      kind, value, label, declared = Regexp.last_match.captures
       row = table.row(label)
-      row ? "bc2cpp_declared_#{kind}_violation_at(M, #{value}, #{row}, " : Regexp.last_match(0)
+      row ? "bc2cpp_declared_#{kind}_violation_at(M, #{value}, #{row}, #{table.text(declared)})" : Regexp.last_match(0)
+    end
+    body = body.gsub(DECLARED_PARAM) do
+      value, label, pos, declared = Regexp.last_match.captures
+      row = table.row(label)
+      row ? "bc2cpp_declared_param_violation_at(M, #{value}, #{row}, #{pos}, #{table.text(declared)})" : Regexp.last_match(0)
     end
     body = body.gsub(GUARD) do
       recv, index, site = Regexp.last_match.captures
@@ -136,17 +142,17 @@ module LabelTable
         mrb_str_cat_cstr(M, s, bc2cpp_label_texts[r.tail]);
         return RSTRING_PTR(s);
       }
-      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_return_violation_at(mrb_state* M, mrb_value value, uint16_t method, const char* declared) {
-        bc2cpp_declared_return_violation(M, value, bc2cpp_label_cstr(M, method), declared);
+      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_return_violation_at(mrb_state* M, mrb_value value, uint16_t method, uint16_t declared) {
+        bc2cpp_declared_return_violation(M, value, bc2cpp_label_cstr(M, method), bc2cpp_label_texts[declared]);
       }
-      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_param_violation_at(mrb_state* M, mrb_value value, uint16_t method, int position, const char* declared) {
-        bc2cpp_declared_param_violation(M, value, bc2cpp_label_cstr(M, method), position, declared);
+      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_param_violation_at(mrb_state* M, mrb_value value, uint16_t method, int position, uint16_t declared) {
+        bc2cpp_declared_param_violation(M, value, bc2cpp_label_cstr(M, method), position, bc2cpp_label_texts[declared]);
       }
-      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_keyword_violation_at(mrb_state* M, mrb_value value, uint16_t method, const char* declared) {
-        bc2cpp_declared_keyword_violation(M, value, bc2cpp_label_cstr(M, method), declared);
+      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_keyword_violation_at(mrb_state* M, mrb_value value, uint16_t method, uint16_t declared) {
+        bc2cpp_declared_keyword_violation(M, value, bc2cpp_label_cstr(M, method), bc2cpp_label_texts[declared]);
       }
-      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, const char* declared) {
-        bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), declared);
+      [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, uint16_t declared) {
+        bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), bc2cpp_label_texts[declared]);
       }
     CPP
   end
