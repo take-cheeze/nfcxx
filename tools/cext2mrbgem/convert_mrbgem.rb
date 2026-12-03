@@ -1029,6 +1029,9 @@ def map_types(s, types)
   s
 end
 
+# the start of a refusal marker's text (refuse() writes `/* BC2CPP-MRBGEM REFUSED: <api> */ `)
+REFUSED_MARK = '/* BC2CPP-MRBGEM REFUSED: '.freeze
+
 class Edits
   def initialize
     @items = []
@@ -1074,6 +1077,14 @@ class Edits
   def apply(text)
     # stable sort: edits at the same position keep their insertion order, as Python's sorted() does
     items = @items.each_with_index.sort_by { |(s, e, _), i| [s, e, i] }.map(&:first)
+    # A refusal marker (zero-width) strictly inside another edit's span is not written: that span replaces the text the marker
+    # sits in, so the marker would be lost or conflict with the replacement. The refusal itself stays recorded (REFUSALS.txt)
+    # and the output stays NOT BUILDABLE, as refuse() does for a marker inside a declaration header. Any other edit that
+    # overlaps a span still raises.
+    spans = items.select { |s, e, _| s < e }
+    items = items.reject do |s, e, t|
+      s == e && t.to_s.start_with?(REFUSED_MARK) && spans.any? { |a, b, _| a < s && s < b }
+    end
     items.each_cons(2) do |p, q|
       raise "internal: overlapping edits at #{q[0]}" if q[0] < p[1]
     end
