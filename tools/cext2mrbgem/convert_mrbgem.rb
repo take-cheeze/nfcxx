@@ -24,6 +24,7 @@ require 'json'
 require 'fileutils'
 require 'open3'
 require 'set'
+require 'pathname'
 require_relative 'decl_scan'
 
 # nfcx_st.h and nfcx_st.c: CRuby's st_table API (ruby/st.h) on a plain C hash table, written only for a gem that uses st_*
@@ -1200,9 +1201,16 @@ class Converter
 
   # A header included by exactly one converted source file: its function bodies are compiled as part of that source, so a use in
   # it is a use in the including file's text (the same rules apply).
+  # a header included by exactly one source: the include names it by its path from the includer (bigdecimal's missing.c includes
+  # "missing/dtoa.c"), so the include resolves to rel from the includer's directory
   def single_src_header?(rel)
     base = File.basename(rel)
-    srcs = @files.select { |r, f| f['kind'] == 'src' && f['text'] =~ /^[ \t]*#[ \t]*include[ \t]*"#{Regexp.escape(base)}"/ }
+    srcs = @files.select do |r, f|
+      next false unless f['kind'] == 'src'
+      f['text'].scan(/^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/).any? do |(inc)|
+        File.basename(inc) == base && Pathname.new(File.join(File.dirname(r), inc)).cleanpath.to_s == rel
+      end
+    end
     srcs.size == 1
   end
 
@@ -1673,7 +1681,9 @@ expand_decorator_macros(texts)
         !d['proto'] && d['brace'] && inactive.any? { |a, z| a < d['brace'] && d['brace'] < z }
       end
       decls.each do |d|
-        next if f['kind'] != 'src' && !d['proto'] && !d['storage'].split.include?('static') # a header body is converted only when it is static (inline or not): it is local to each includer
+        # a header body is converted only when it is static (inline or not): it is local to each includer; a non-static body of a
+        # header that one source includes is that source's own (bigdecimal's missing/dtoa.c, included by missing.c)
+        next if f['kind'] != 'src' && !d['proto'] && !d['storage'].split.include?('static') && !single_src_header?(rel)
         next if NON_FUNC_WORDS.include?(d['name']) || NON_FUNC_WORDS.include?(py_split_ws(d['ret']).last)
         unless d['proto']
           (@defs[d['name']] ||= []) << d
