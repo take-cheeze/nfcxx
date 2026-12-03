@@ -6172,6 +6172,16 @@ use_problem = lambda do |name, use|
     end
   end
 
+  # where a truth operand starts: after the start of a statement or a parenthesis, after a comma, a ?/: or a logical operator, or
+  # after `return`, and after an assignment `=` (but not after a comparison's `==`, `!=`, `<=`, `>=`, which are operands of it)
+  def truth_operand_start?(masked, pos)
+    pre = masked[[pos - 16, 0].max...pos].to_s.rstrip
+    return true if pre.empty? || pre.end_with?('return')
+    return true if pre.match?(/[(,?:{};]\z/)
+    return true if pre.match?(/(?:&&|\|\|)\z/)
+    pre.match?(/(?<![=!<>])=\z/)
+  end
+
   # `v && w` / `v || w` with a VALUE left operand (a plain local, parameter or struct member, as json's `proc && ...`): CRuby's && tests
   # the word of v; the fork's VALUE is a struct, so v is wrapped in mrb_test (nil and false are false, as the word test). The left
   # operand must start its operand (after ( , = & | : ? return, or the start of a statement), so no other operator binds to it.
@@ -6184,8 +6194,7 @@ use_problem = lambda do |name, use|
         v = m[1]
         pos = m.begin(1)
         next if in_dead_init(rel, pos) || v.match?(/\A(?:if|while|return|sizeof)\z/)
-        pre = masked[[pos - 12, 0].max...pos].to_s.rstrip
-        next unless pre.empty? || pre.end_with?('return') || pre[-1].match?(/[(,=&|:?;{}]/)
+        next unless truth_operand_start?(masked, pos)
         fn = enclosing_func(rel, pos)
         names = (fn ? value_names_of(fn) : Set.new) | file_scope_value_names(rel)
         next unless value_operand?(v, names, vfields, rel, pos)
@@ -6209,8 +6218,7 @@ use_problem = lambda do |name, use|
         cond = m[1]
         pos = m.begin(1)
         next if in_dead_init(rel, pos) || cond.match?(/\A(?:if|while|return|sizeof)\z/)
-        pre = masked[[pos - 12, 0].max...pos].to_s.rstrip
-        next unless pre.empty? || pre.end_with?('return') || pre[-1].match?(/[(,=!&|:?]/)
+        next unless truth_operand_start?(masked, pos) || masked[[pos - 12, 0].max...pos].to_s.rstrip.match?(/(?:\A|[(,!&|:?])\z/)
         fn = enclosing_func(rel, pos)
         names = (fn ? value_names_of(fn) : Set.new) | file_scope_value_names(rel)
         next unless value_operand?(cond, names, vfields, rel, pos)
