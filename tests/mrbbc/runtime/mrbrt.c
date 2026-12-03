@@ -2507,11 +2507,35 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, lon
 static MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
 
 
+/* eql? of two Hash keys: the same class and value, an Array's elements eql? in turn (so [1] and [1.0] are different keys) */
+static int key_eql(const MV *x, const MV *y) {
+  long i;
+  if (tag_of(x) != tag_of(y)) return 0;
+  switch (tag_of(x)) {
+    case MRBBC_ARY:
+      if (ary_of(x)->len != ary_of(y)->len) return 0;
+      for (i = 0; i < ary_of(x)->len; i++)
+        if (!key_eql(&ary_of(x)->items[i], &ary_of(y)->items[i])) return 0;
+      return 1;
+    case MRBBC_SYM: return strcmp(sym_of(x), sym_of(y)) == 0;
+    case MRBBC_INT: return int_of(x) == int_of(y);
+    case MRBBC_FLT: return flt_of(x) == flt_of(y);
+    case MRBBC_BIG: return big_cmp_mv(x, y) == 0;
+    case MRBBC_STR: return str_of(x)->len == str_of(y)->len && memcmp(str_of(x)->p, str_of(y)->p, (size_t)str_of(y)->len) == 0;
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: return 1;
+    default: return same_value(x, y);
+  }
+}
+
 static long hash_index(const MHash *h, const MV *key) {
   long k;
   for (k = 0; k < h->len; k++) {
     const MV *x = &h->keys[k];
     if (tag_of(x) != tag_of(key)) continue;
+    if (tag_of(key) == MRBBC_ARY) {
+      if (key_eql(x, key)) return k;
+      continue;
+    }
     switch (tag_of(key)) {
       case MRBBC_SYM:
         if (strcmp(sym_of(x), sym_of(key)) == 0) return k;
@@ -6854,9 +6878,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
-  if (tag_of(recv) == MRBBC_RANGE && method == MRBBC_I_EACH && tag_of(blk) == MRBBC_BLK) {
-    /* Range#each over Integers: the values are made as an Array (bounded) and the Array's each runs on them; the
-     * value is the Range itself. */
+  if (tag_of(recv) == MRBBC_RANGE && tag_of(blk) == MRBBC_BLK) {
+    /* A block method over a Range of Integers (each, all?, any?, map, select, ...): the values are made as an Array (bounded)
+     * and the Array's method runs on them; each gives the Range itself. */
     const MRange *range = (const MRange *)ptr_of(recv);
     MV vals[2];
     MrbbcGCFrame rframe;
@@ -6874,8 +6898,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       MV item = int_value(k);
       mrbbc_ary_push(&vals[1], &item);
     }
-    mrbbc_iter(dst, &vals[1], blk, MRBBC_I_EACH);
-    *dst = vals[0];
+    mrbbc_iter(dst, &vals[1], blk, method);
+    if (method == MRBBC_I_EACH) *dst = vals[0];
     mrbbc_gc_leave(&rframe);
     return;
   }
@@ -7374,6 +7398,26 @@ void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int
   mrbbc_gc_leave(&frame);
 }
 
+/* Integer#times { |i| ... }: the block gets 0 up to the receiver (exclusive); the result is the receiver */
+void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  int64_t i, to;
+  if (tag_of(recv) != MRBBC_INT) mrbbc_no_method(recv, "times");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "times without a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  to = int_of(&roots[0]);
+  for (i = 0; i < to; i++) {
+    roots[4] = int_value(i);
+    mrbbc_yield(&roots[2], &roots[1], &roots[3], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
   MV roots[6];
@@ -7392,23 +7436,154 @@ void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk)
   mrbbc_gc_leave(&frame);
 }
 
-static int pack_f_format(const MV *fmt) {
-  return tag_of(fmt) == MRBBC_STR && str_of(fmt)->len == 1 && str_of(fmt)->p[0] == 'f';
+/* The pack/unpack directives lowered: "f" (float32), "e" (float32, little-endian), "E" (float64, little-endian), "C" and
+ * "C*" (bytes), "U" and "U*" (UTF-8 code points). */
+enum { PK_NONE, PK_F32, PK_F64, PK_C, PK_U };
+
+static int pack_format(const MV *fmt, int *star) {
+  const MStr *s;
+  if (tag_of(fmt) != MRBBC_STR) return PK_NONE;
+  s = str_of(fmt);
+  *star = 0;
+  if (s->len == 1) {
+    if (s->p[0] == 'f' || s->p[0] == 'e') return PK_F32;
+    if (s->p[0] == 'E') return PK_F64;
+    if (s->p[0] == 'C') return PK_C;
+    if (s->p[0] == 'U') return PK_U;
+  } else if (s->len == 2 && s->p[1] == '*') {
+    *star = 1;
+    if (s->p[0] == 'C') return PK_C;
+    if (s->p[0] == 'U') return PK_U;
+  }
+  return PK_NONE;
+}
+
+static int utf8_encode(unsigned char *out, int64_t cp) {
+  if (cp < 0x80) { out[0] = (unsigned char)cp; return 1; }
+  if (cp < 0x800) { out[0] = (unsigned char)(0xc0 | (cp >> 6)); out[1] = (unsigned char)(0x80 | (cp & 0x3f)); return 2; }
+  if (cp < 0x10000) {
+    out[0] = (unsigned char)(0xe0 | (cp >> 12)); out[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3f));
+    out[2] = (unsigned char)(0x80 | (cp & 0x3f));
+    return 3;
+  }
+  out[0] = (unsigned char)(0xf0 | (cp >> 18)); out[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3f));
+  out[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3f)); out[3] = (unsigned char)(0x80 | (cp & 0x3f));
+  return 4;
+}
+
+/* Decodes one UTF-8 character at p[*pos]; raises ArgumentError when it is malformed (as unpack("U*") does). */
+static int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
+  unsigned char c = p[*pos];
+  int len, i;
+  int64_t cp;
+  if (c < 0x80) { (*pos)++; return c; }
+  if (c >= 0xc2 && c < 0xe0) { len = 2; cp = c & 0x1f; }
+  else if (c >= 0xe0 && c < 0xf0) { len = 3; cp = c & 0x0f; }
+  else if (c >= 0xf0 && c < 0xf5) { len = 4; cp = c & 0x07; }
+  else mrbbc_raise("ArgumentError", "malformed UTF-8 character");
+  if (*pos + len > n) mrbbc_raise("ArgumentError", "malformed UTF-8 character");
+  for (i = 1; i < len; i++) {
+    if ((p[*pos + i] & 0xc0) != 0x80) mrbbc_raise("ArgumentError", "malformed UTF-8 character");
+    cp = (cp << 6) | (p[*pos + i] & 0x3f);
+  }
+  *pos += len;
+  return cp;
+}
+
+/* The value of a packed element: an Integer or a Float (a Float for "f", "e" and "E"). */
+static double pack_num(const MV *v) {
+  if (tag_of(v) == MRBBC_FLT) return flt_of(v);
+  if (tag_of(v) == MRBBC_INT) return (double)int_of(v);
+  mrbbc_raise("NotImplementedError", "Array#pack of this element is not lowered yet");
+  return 0;
 }
 
 void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt) {
-  float f;
-  double d;
-  char bytes[4];
+  int star = 0;
+  int kind = pack_format(fmt, &star);
+  long i, n, used = 0;
+  unsigned char *buf;
+  const MAry *a;
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "pack");
-  if (!pack_f_format(fmt)) mrbbc_raise("NotImplementedError", "Array#pack of this format is not lowered yet");
-  if (ary_of(recv)->len != 1) mrbbc_raise("NotImplementedError", "Array#pack of other than one element is not lowered yet");
-  if (tag_of(&ary_of(recv)->items[0]) == MRBBC_FLT) d = flt_of(&ary_of(recv)->items[0]);
-  else if (tag_of(&ary_of(recv)->items[0]) == MRBBC_INT) d = (double)int_of(&ary_of(recv)->items[0]);
-  else mrbbc_raise("NotImplementedError", "Array#pack of this element is not lowered yet");
-  f = (float)d;
-  memcpy(bytes, &f, sizeof bytes);
-  *dst = new_str_value(bytes, (long)sizeof bytes);
+  if (kind == PK_NONE) mrbbc_raise("NotImplementedError", "Array#pack of this format is not lowered yet");
+  a = ary_of(recv);
+  if (kind == PK_F32 || kind == PK_F64) {
+    float f;
+    double d;
+    if (a->len != 1) mrbbc_raise("NotImplementedError", "Array#pack of other than one element is not lowered yet");
+    d = pack_num(&a->items[0]);
+    if (kind == PK_F32) {
+      f = (float)d;
+      *dst = new_str_value((const char *)&f, (long)sizeof f);
+    } else {
+      *dst = new_str_value((const char *)&d, (long)sizeof d);
+    }
+    return;
+  }
+  if (!star && a->len != 1) mrbbc_raise("NotImplementedError", "Array#pack of other than one element is not lowered yet");
+  n = a->len;
+  buf = malloc((size_t)(n * 4 + 1));
+  if (!buf) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  for (i = 0; i < n; i++) {
+    const MV *v = &a->items[i];
+    int64_t x;
+    if (tag_of(v) != MRBBC_INT) { free(buf); mrbbc_raise("NotImplementedError", "Array#pack of this element is not lowered yet"); }
+    x = int_of(v);
+    if (kind == PK_C) {
+      buf[used++] = (unsigned char)(x & 0xff);
+    } else {
+      if (x < 0 || x > 0x10ffff) { free(buf); mrbbc_raise("ArgumentError", "pack(U): value out of range"); }
+      used += utf8_encode(buf + used, x);
+    }
+  }
+  *dst = new_str_value((const char *)buf, used);
+  free(buf);
+}
+
+/* Array of the values of unpack (C*, U*, or a single float); a short float string gives nil. */
+void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  const MStr *s;
+  int star = 0;
+  int kind = pack_format(fmt, &star);
+  long pos = 0;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack");
+  if (kind == PK_NONE) mrbbc_raise("NotImplementedError", "String#unpack of this format is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  s = str_of(&roots[0]);
+  if (kind == PK_F32 || kind == PK_F64) {
+    long need = kind == PK_F32 ? (long)sizeof(float) : (long)sizeof(double);
+    MV v = nil_value();
+    if (s->len >= need) {
+      if (kind == PK_F32) {
+        float f;
+        memcpy(&f, s->p, sizeof f);
+        v = flt_value((double)f);
+      } else {
+        double d;
+        memcpy(&d, s->p, sizeof d);
+        v = flt_value(d);
+      }
+    }
+    mrbbc_ary_push(&roots[1], &v);
+  } else if (kind == PK_C) {
+    while (pos < s->len) {
+      MV v = int_value((int64_t)(unsigned char)s->p[pos++]);
+      mrbbc_ary_push(&roots[1], &v);
+      if (!star) break;
+    }
+  } else {
+    while (pos < str_of(&roots[0])->len) {
+      MV v = int_value(utf8_decode((const unsigned char *)str_of(&roots[0])->p, str_of(&roots[0])->len, &pos));
+      mrbbc_ary_push(&roots[1], &v);
+      if (!star) break;
+    }
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
@@ -7539,6 +7714,53 @@ void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
     if (int_of(&roots[3]) > 0) roots[2] = roots[5];
   }
   *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#sort_by { |x| key }: a new Array of the elements in the order of their block values (a stable insertion sort; the
+ * keys compare with <, so Integers, Floats and Strings are sorted, and anything else is not lowered). */
+void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[10];
+  MrbbcGCFrame frame;
+  long i, j, n;
+  int *idx;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "sort_by");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array#sort_by without a block is not lowered here");
+  mrbbc_gc_enter(&frame, roots, 10);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = new_ary_value(0);  /* the block values, one per element */
+  roots[3] = nil_value();
+  n = ary_of(&roots[0])->len;
+  roots[4] = nil_value();  /* argv[0] of the yield: the receiver slot */
+  for (i = 0; i < n; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];  /* argv[1]: the element */
+    mrbbc_yield(&roots[6], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) { *dst = nil_value(); mrbbc_gc_leave(&frame); return; }
+    mrbbc_ary_push(&roots[2], &roots[6]);
+  }
+  idx = malloc((size_t)(n > 0 ? n : 1) * sizeof *idx);
+  if (!idx) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  for (i = 0; i < n; i++) idx[i] = (int)i;
+  for (i = 1; i < n; i++) {
+    int cur = idx[i];
+    for (j = i; j > 0; j--) {
+      MV lt;
+      roots[6] = ary_of(&roots[2])->items[cur];
+      roots[7] = ary_of(&roots[2])->items[idx[j - 1]];
+      mrbbc_binop(MRBBC_OP_LT, &lt, &roots[6], &roots[7]);  /* key(cur) < key(previous): move it before */
+      if (!mrbbc_truthy_ptr(&lt)) break;
+      idx[j] = idx[j - 1];
+    }
+    idx[j] = cur;
+  }
+  roots[3] = new_ary_value(0);
+  for (i = 0; i < n; i++) {
+    roots[8] = ary_of(&roots[0])->items[idx[i]];
+    mrbbc_ary_push(&roots[3], &roots[8]);
+  }
+  free(idx);
+  *dst = roots[3];
   mrbbc_gc_leave(&frame);
 }
 
@@ -7688,12 +7910,30 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
 }
 
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
-  float f;
+  int star = 0;
+  int kind = pack_format(fmt, &star);
+  const MStr *s;
+  long pos = 0;
   if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
-  if (!pack_f_format(fmt)) mrbbc_raise("NotImplementedError", "String#unpack1 of this format is not lowered yet");
-  if (str_of(recv)->len < (long)sizeof f) { *dst = nil_value(); return; }
-  memcpy(&f, str_of(recv)->p, sizeof f);
-  *dst = flt_value((double)f);
+  if (kind == PK_NONE) mrbbc_raise("NotImplementedError", "String#unpack1 of this format is not lowered yet");
+  s = str_of(recv);
+  if (kind == PK_F32) {
+    float f;
+    if (s->len < (long)sizeof f) { *dst = nil_value(); return; }
+    memcpy(&f, s->p, sizeof f);
+    *dst = flt_value((double)f);
+  } else if (kind == PK_F64) {
+    double d;
+    if (s->len < (long)sizeof d) { *dst = nil_value(); return; }
+    memcpy(&d, s->p, sizeof d);
+    *dst = flt_value(d);
+  } else if (s->len == 0) {
+    *dst = nil_value();
+  } else if (kind == PK_C) {
+    *dst = int_value((int64_t)(unsigned char)s->p[0]);
+  } else {
+    *dst = int_value(utf8_decode((const unsigned char *)s->p, s->len, &pos));
+  }
 }
 
 /* Hash#fetch(key, default): the value of a present key, else default. */
@@ -7702,6 +7942,82 @@ void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dfl
   if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "fetch with a default of a receiver other than a Hash is not lowered yet");
   idx = hash_index(hash_of(recv), key);
   *dst = idx >= 0 ? hash_of(recv)->vals[idx] : *dflt;
+}
+
+/* Integer#to_s(base) for an Integer receiver: the digits in base 2 to 36 (lowercase), a leading "-" when negative. */
+void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base) {
+  char buf[72];
+  int64_t b, v;
+  uint64_t u;
+  long pos = (long)sizeof buf;
+  if (tag_of(recv) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s with a base of a receiver other than an Integer is not lowered yet");
+  if (tag_of(base) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s with a base of this kind is not lowered yet");
+  b = int_of(base);
+  if (b < 2 || b > 36) mrbbc_raise("ArgumentError", "invalid radix");
+  v = int_of(recv);
+  u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+  do {
+    int d = (int)(u % (uint64_t)b);
+    buf[--pos] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    u /= (uint64_t)b;
+  } while (u != 0);
+  if (v < 0) buf[--pos] = '-';
+  *dst = new_str_value(buf + pos, (long)sizeof buf - pos);
+}
+
+/* Integer#divmod(other): [a / other, a % other], both floored (mrbbc_binop, so Bignum operands work too) */
+void mrbbc_divmod(MV *dst, const MV *recv, const MV *other) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = *other;
+  roots[2] = new_ary_value(0);
+  mrbbc_binop(MRBBC_OP_DIV, &roots[3], &roots[0], &roots[1]);
+  mrbbc_ary_push(&roots[2], &roots[3]);
+  mrbbc_binop(MRBBC_OP_MOD, &roots[3], &roots[0], &roots[1]);
+  mrbbc_ary_push(&roots[2], &roots[3]);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Float#finite? (which 0), Float#nan? (1) and Float#infinite? (2 gives nil for a finite value, else 1 or -1 by its sign);
+ * an Integer is always finite and never a NaN. */
+void mrbbc_flt_pred(MV *dst, const MV *recv, int which) {
+  double d;
+  if (tag_of(recv) == MRBBC_INT) d = 0;
+  else if (tag_of(recv) == MRBBC_FLT) d = flt_of(recv);
+  else mrbbc_no_method(recv, which == 0 ? "finite?" : which == 1 ? "nan?" : "infinite?");
+  if (tag_of(recv) == MRBBC_INT) {
+    if (which == 2) *dst = nil_value();
+    else mrbbc_set_bool(dst, which == 0);
+    return;
+  }
+  if (which == 0) mrbbc_set_bool(dst, isfinite(d) != 0);
+  else if (which == 1) mrbbc_set_bool(dst, isnan(d) != 0);
+  else if (isinf(d)) *dst = int_value(d > 0 ? 1 : -1);
+  else *dst = nil_value();
+}
+
+/* Numeric#floor with no argument: an Integer receiver is itself; a Float gives the Integer below it. */
+void mrbbc_floor(MV *dst, const MV *recv) {
+  double f;
+  if (tag_of(recv) == MRBBC_INT) { *dst = *recv; return; }
+  if (tag_of(recv) != MRBBC_FLT) mrbbc_no_method(recv, "floor");
+  f = floor(flt_of(recv));
+  if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0) mrbbc_raise("FloatDomainError", "float out of range of integer");
+  *dst = int_value((int64_t)f);
+}
+
+/* Kernel#exit(status) at top level: the status is an Integer, true or false (no argument, or any other value, exits with 0).
+ * It exits at once: no ensure clause runs and the exception handlers do not see it (a deviation of the lowered program). */
+void mrbbc_exit(MV *dst, const MV *status) {
+  int code = 0;
+  if (tag_of(status) == MRBBC_INT) code = (int)int_of(status);
+  else if (tag_of(status) == MRBBC_FALSE) code = 1;
+  *dst = nil_value();
+  fflush(stdout);
+  exit(code);
 }
 
 void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
@@ -7850,6 +8166,81 @@ static void str_reserve(MStr *s, size_t need) {
 void mrbbc_push(MV *dst, const MV *recv, const MV *value) {
   if (tag_of(recv) != MRBBC_ARY) no_method("push", recv);
   mrbbc_append(dst, recv, value);
+}
+
+/* Kernel#format(fmt, n) for an Integer n: the literal text of fmt, with each %[0][width]{x,X,d} conversion of n and %% as %. */
+void mrbbc_format(MV *dst, const MV *fmt, const MV *arg) {
+  Buf b = BUF_INIT;
+  const MStr *f;
+  long i = 0;
+  int used = 0;
+  if (tag_of(fmt) != MRBBC_STR) mrbbc_raise("NotImplementedError", "format of a non-String format is not lowered yet");
+  if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "format of a non-Integer argument is not lowered yet");
+  f = str_of(fmt);
+  while (i < f->len) {
+    char c = f->p[i++];
+    int zero = 0, width = 0, n;
+    char conv;
+    char text[80];
+    uint64_t u;
+    int neg = 0;
+    if (c != '%') { buf_char(&b, c); continue; }
+    if (i < f->len && f->p[i] == '%') { buf_char(&b, '%'); i++; continue; }
+    if (i < f->len && f->p[i] == '0') { zero = 1; i++; }
+    while (i < f->len && f->p[i] >= '0' && f->p[i] <= '9') width = width * 10 + (f->p[i++] - '0');
+    if (i >= f->len) mrbbc_raise("ArgumentError", "malformed format string");
+    conv = f->p[i++];
+    if (used) mrbbc_raise("NotImplementedError", "format with more than one conversion is not lowered yet");
+    used = 1;
+    if (conv != 'x' && conv != 'X' && conv != 'd') mrbbc_raise("NotImplementedError", "format of this conversion is not lowered yet");
+    if (conv == 'd') {
+      int64_t v = int_of(arg);
+      neg = v < 0;
+      u = neg ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+      n = snprintf(text, sizeof text, "%llu", (unsigned long long)u);
+    } else {
+      n = snprintf(text, sizeof text, conv == 'x' ? "%llx" : "%llX", (unsigned long long)(uint64_t)int_of(arg));
+    }
+    if (neg) { memmove(text + 1, text, (size_t)n + 1); text[0] = '-'; n++; }
+    if (n < width) {
+      int pad = width - n;
+      if (zero && !neg) {
+        char *z = alloc((size_t)width + 1);
+        memset(z, '0', (size_t)pad);
+        memcpy(z + pad, text, (size_t)n);
+        buf_put(&b, z, (size_t)width);
+        free(z);
+      } else {
+        while (pad-- > 0) buf_char(&b, ' ');
+        buf_put(&b, text, (size_t)n);
+      }
+    } else {
+      buf_put(&b, text, (size_t)n);
+    }
+  }
+  *dst = new_str_value(b.p ? b.p : "", b.p ? (long)b.n : 0);
+  buf_release(&b);
+}
+
+/* Array#concat(other) pushes each element of other (the length is taken first, so concat with itself doubles it); String#concat
+ * is String#<< of one String. */
+void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i, n;
+  if (tag_of(recv) == MRBBC_STR && tag_of(other) == MRBBC_STR) { mrbbc_append(dst, recv, other); return; }
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of this receiver is not lowered yet");
+  if (tag_of(other) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "concat of a non-Array argument is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *other;
+  n = ary_of(&roots[1])->len;
+  for (i = 0; i < n; i++) {
+    roots[2] = ary_of(&roots[1])->items[i];
+    mrbbc_ary_push(&roots[0], &roots[2]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {

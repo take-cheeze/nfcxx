@@ -550,10 +550,29 @@ void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk)
 void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt);
 /* Integer#upto (up != 0) and Integer#downto: the block gets each integer from the receiver to the limit; the result is the receiver */
 void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int up);
-/* [d].pack("f") gives the four bytes of the float32 nearest d; str.unpack1("f") reads them back as a Float (other formats are
- * not lowered). */
+/* Array#pack and String#unpack / unpack1 for the directives "f", "e", "E" (floats), "C" and "C*" (bytes), "U" and "U*"
+ * (UTF-8 code points); other formats are not lowered. */
 void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt);
+void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
+/* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
+void mrbbc_exit(MV *dst, const MV *status);
+/* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
+void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base);
+/* Float#floor (no argument): the Integer at or below the receiver */
+void mrbbc_floor(MV *dst, const MV *recv);
+/* Integer#divmod(other): [floored quotient, floored remainder] */
+void mrbbc_divmod(MV *dst, const MV *recv, const MV *other);
+/* Array#sort_by with a block: the elements in the order of the block values */
+void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk);
+/* Float#finite? (which 0), nan? (1) and infinite? (2) */
+void mrbbc_flt_pred(MV *dst, const MV *recv, int which);
+/* Integer#times with a block: the block gets each integer below the receiver */
+void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
+/* Array#concat(other) and String#concat(other) of one argument */
+void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
+/* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
+void mrbbc_format(MV *dst, const MV *fmt, const MV *arg);
 /* Array#first(n): the first n elements (n of 0 or more; more than the length gives all of them) */
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count);
 /* Hash#key(value): the first key (in insertion order) whose value is == value; nil when none is */
