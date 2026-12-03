@@ -496,12 +496,10 @@ The world needed five primitives, each added narrowly:
   result. The default proc is stored in the hash and marked with it. `Hash` is now a core constant; `Hash.new` without a
   block (a default value or capacity) remains refused at run time.
 
-A default proc outlives the call that makes it, but a block is a closure of the frame that made it (mrbbc_block), so the
-lowering passes `Hash.new` a block only when it is closed: its body reads and writes no local of the enclosing frame
-(GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK), and leaves by no RETURN_BLK or BREAK. A refused
-block is reported as `refused: SENDB of method 'new' with a block is not lowered yet` (`lower/err/hash_default_upvar.rb`).
-A closed block never reads its creator's frame, and its unwind checks run only while an unwind is pending, which only a
-block that returns or breaks can start, so the stale frame address is never read after the creator returns.
+A default proc outlives the call that makes it, but a block is a closure of the frame that made it: a block that reads or
+writes its creator's locals makes that frame a heap frame (mrbbc_block), so the default proc keeps reading and writing
+them after the call returns. `Hash.new` takes any block the lowering can make a closure of (`lower/hash_default_upvar.rb`).
+A block that is not a Hash default is reported as `refused: SENDB of method 'new' with a block is not lowered yet`.
 
 The value programs `lower/array_reverse*.rb`, `lower/array_each_with_index.rb`, `lower/hash_key.rb` and
 `lower/hash_default*.rb` check the primitives against the pinned mruby, and `rterr/hash_default_raise.rb` and

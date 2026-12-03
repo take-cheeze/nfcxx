@@ -195,7 +195,7 @@ Dir.mktmpdir('mrbbc-discourse-auth') do |dir|
   end
   %w[8 4 16].each do |value|
     %w[array_filter_no_block array_filter_arity array_filter_map_no_block array_filter_map_arity
-       array_flat_map_no_block array_flat_map_arity array_max_arity array_max_block array_index_block].each do |name|
+       array_flat_map_no_block array_flat_map_arity array_max_arity].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       '--backend=mrbbc', "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))

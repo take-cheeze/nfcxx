@@ -1804,6 +1804,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_scrub_bang = !has_blk && k == 0 && n <= 1 && name == "scrub!";
   // encode and encode! with keyword options (invalid:, undef:): one target, the keyword pairs at R[a+n+1] (mrbbc_str_encode_opts)
   const bool encode_kw = !has_blk && n == 1 && k != 0 && k != 15 && (name == "encode" || name == "encode!");
+  // merge with keyword pairs and no positional argument (h.merge("k" => v)): the pairs form the other Hash (mrbbc_hash_merge)
+  const bool merge_kw = !has_blk && n == 0 && k != 0 && name == "merge";
   // setbyte takes the index and the value (mrbbc_str_setbyte)
   const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
   // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
@@ -1843,7 +1845,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
-  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new" && closed_blk;
+  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
+  // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
+  const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
+  const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
+  // Hash#delete(key) with a block (mrbbc_hash_delete_blk): the removed value, or the block's value for a missing key
+  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete" && !dispatch;
   // Array.new(size) with a closed block: each element is the block's value for its index (mrbbc_array_new_blk)
   const bool array_new_blk = has_blk && n == 1 && k == 0 && name == "new" && closed_blk;
   // to_h of an Array of [key, value] pairs (or a Hash, which is its own to_h), and a blockless each_with_index, which is
@@ -1859,8 +1866,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
   const bool int_step = has_blk && n == 1 && k == 0 && (name == "upto" || name == "downto");
   const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
-  // [x].pack(fmt) and str.unpack1(fmt): only the "f" format (a float32 of a double; mrbbc_pack, mrbbc_unpack1)
-  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
+  // [x].pack(fmt), str.unpack(fmt) and str.unpack1(fmt) for the directives mrbbc_pack and mrbbc_unpack* handle
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1") && !dispatch;
+  // concat(other) of one argument on an Array or a String (mrbbc_concat)
+  const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat" && !dispatch;
+  // Integer#times { |i| ... } (mrbbc_int_times)
+  const bool int_times = has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
+  // Float#finite?, nan? and infinite? with no argument (mrbbc_flt_pred)
+  const int flt_pred = (n == 0 && k == 0 && !has_blk && !dispatch) ? (name == "finite?" ? 0 : name == "nan?" ? 1 : name == "infinite?" ? 2 : -1) : -1;
+  // Array#sort_by { |x| ... } (mrbbc_ary_sort_by_blk)
+  const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by" && !dispatch;
+  // Integer#divmod(other) (mrbbc_divmod): the floored quotient and remainder as a pair
+  const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod" && !dispatch;
+  // Float#floor and Integer#floor with no argument (mrbbc_floor)
+  const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
+  // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
+  const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s" && !dispatch;
   // Array#first(n): a new Array of the first n elements (mrbbc_ary_first)
   const bool first_n = !has_blk && n == 1 && k == 0 && name == "first";
   // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
@@ -1869,7 +1890,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // element; an index past the end pads with nil) (mrbbc_ary_insert)
   const bool ary_insert = !has_blk && n == 2 && k == 0 && name == "insert" && !dispatch;
   // Hash#merge!(other): the pairs of other are set into the receiver (existing keys keep their place) (mrbbc_hash_merge_bang)
-  const bool hash_merge = !has_blk && n == 1 && k == 0 && name == "merge!" && !dispatch;
+  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge") && !dispatch;
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
@@ -1894,9 +1915,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !hash_merge && !between && !chars_plain && !int_step)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
   if (n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
@@ -1997,6 +2018,19 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_str_scrub_bang\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
            " (const long " + num(n) + ")))");
     emit_unwind_check(c);
+  } else if (merge_kw && k == 15) {
+    // merge(**h): R[a+1] is already the keyword Hash (built by HASH and HASHCAT), so it is the other Hash
+    c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (merge_kw) {
+    // merge(**pairs) of R[a] with the k keyword pairs at R[a+1]: the other Hash is built in a slot of its own
+    const std::string h = "mrgkw" + std::to_string(c.pc);
+    c.add_slot(h, kV());
+    c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+    for (unsigned i = 0; i < k; ++i) {
+      c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 1 + 2 * i) + " " +
+             c.reg(a + 1 + 2 * i + 1) + "))");
+    }
+    c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " $\"" + h + "\"))");
   } else if (encode_kw) {
     // encode(to, **opts) and encode!(to, **opts) of R[a] with R[a+1] and the k keyword pairs at R[a+2]: the options hash is
     // built in a slot of its own, as emit_kwargs builds one (mrbbc_str_encode_opts)
@@ -2078,6 +2112,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (concat_one) {
+    c.line("(eval (call void &\"mrbbc_concat\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (int_times) {
+    c.line("(eval (call void &\"mrbbc_int_times\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (int_step) {
     c.line("(eval (call void &\"mrbbc_int_step\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) +
            " (const int " + std::string(name == "upto" ? "1" : "0") + ")))");
@@ -2090,15 +2129,23 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (between) {
     c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (hash_merge) {
-    c.line("(eval (call void &\"mrbbc_hash_merge_bang\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"" + std::string(name == "merge" ? "mrbbc_hash_merge" : "mrbbc_hash_merge_bang") + "\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (ary_insert) {
     c.line("(eval (call void &\"mrbbc_ary_insert\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (key_of) {
     c.line("(eval (call void &\"mrbbc_hash_key_of\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (divmod_one) {
+    c.line("(eval (call void &\"mrbbc_divmod\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (flt_pred >= 0) {
+    c.line("(eval (call void &\"mrbbc_flt_pred\" " + c.reg(a) + " " + c.reg(a) + " (const int " + std::to_string(flt_pred) + ")))");
+  } else if (floor_plain) {
+    c.line("(eval (call void &\"mrbbc_floor\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (int_to_s_base) {
+    c.line("(eval (call void &\"mrbbc_int_to_s_base\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (first_n) {
     c.line("(eval (call void &\"mrbbc_ary_first\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (pack_one) {
-    c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
+    c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : name == "unpack" ? "mrbbc_unpack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
            c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (fetch_dflt) {
     c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
@@ -2112,6 +2159,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (array_new_blk) {
     c.line("(eval (call void &\"mrbbc_array_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (hash_delete_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_delete_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           c.reg(blk_reg) + "))");
+    emit_unwind_check(c);
+  } else if (ary_max_blk || ary_index_blk || sort_by_blk) {
+    c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : sort_by_blk ? "mrbbc_ary_sort_by_blk" : "mrbbc_ary_index_blk") + "\" " +
+           c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_unwind_check(c);
   } else if (hash_new_blk) {
     c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
   } else if (file_open) {
@@ -2647,9 +2702,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
   std::size_t pend_leave = 0;
   std::set<std::size_t> pend_targets;
-  // An ensure alone in a method or the main program has the same exit: its body's break or next past the clause is held the same
-  // way, and the clause's exit jump (after its RAISEIF) takes it.
-  if ((two && kind == Kind::Method) || (ensure && !two && (kind == Kind::Method || kind == Kind::Main))) {
+  // A jump out of an ensure-protected body (a method or a block, with a rescue as well or the ensure alone) and the main
+  // program's ensure alone: the body's break or next past the clause is held the same way, and the clause's exit jump
+  // (after its RAISEIF) takes it.
+  if (((two || ensure) && (kind == Kind::Method || kind == Kind::Block)) || (ensure && !two && kind == Kind::Main)) {
     // (the ensure alone's clause may fall through to the code after it: its exit is that instruction, any op)
     for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
       if (insns[i].pc == ensure_raise && (insns[i + 1].op == mrb::OP_JMP || !two)) pend_leave = insns[i + 1].pc;
@@ -3190,8 +3246,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         std::int64_t value = k.i;
         if (k.kind == mrb::Pool::Kind::BigInt) {
           if (!bigint_value(k, value)) {
-            throw Refused("refused: LOADL of a bigint beyond 64 bits is not lowered yet (pc " +
-                          std::to_string(in.pc) + ")");
+            // past 64 bits: the record (length, base, digits) is parsed at run time into a Bignum (mrbbc_bigint_lit)
+            const std::string item = "mrbbc_bigint" + std::to_string(sh.serial++);
+            add_data(sh, item, k.s);
+            c.line("(eval (call void &\"mrbbc_bigint_lit\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                   num(static_cast<long long>(k.s.size())) + ")))");
+            break;
           }
         } else if (k.kind != mrb::Pool::Kind::Int) {
           throw Refused("refused: LOADL of a string constant is not lowered yet (pc " + std::to_string(in.pc) + ")");
@@ -3767,6 +3827,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
         if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(block_reg(x[0], n, k)) + ")");
+          break;
+        }
+        // Kernel#format(fmt, n) of a program that does not define format (mrbbc_format)
+        if (name == "format" && sh.defined.count(name) == 0 && k == 0 && n == 2 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_format\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) + "))");
+          break;
+        }
+        // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once
+        if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_exit\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + "))");
           break;
         }
         // Kernel#Float of one argument (mrbbc_kernel_float): a number, or a String read strictly
