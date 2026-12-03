@@ -181,6 +181,8 @@ private def intPrimOf : Name → Option (Nat × String)
   | ``Int.sub => some (2, "leanrt_int_sub")
   | ``Int.mul => some (2, "leanrt_int_mul")
   | ``Int.neg => some (1, "leanrt_int_neg")
+  | ``Int.toNat => some (1, "leanrt_int_tonat")
+  | ``Int.natAbs => some (1, "leanrt_int_natabs")
   | ``Int.instNegInt => some (1, "leanrt_int_neg")
   | ``Int.decLt => some (2, "leanrt_int_lt")
   | ``Int.decEq => some (2, "leanrt_int_eq")
@@ -200,6 +202,8 @@ private def intArithHelper : Name → Option String
   | ``Int.instAdd => some "leanrt_int_add"
   | ``Int.instSub => some "leanrt_int_sub"
   | ``Int.instMul => some "leanrt_int_mul"
+  | ``Int.instDiv => some "leanrt_int_ediv"
+  | ``Int.instMod => some "leanrt_int_emod"
   | _ => none
 
 /-- Int names that are lowered at emission, never compiled as units: the primitives above, the literal
@@ -251,7 +255,7 @@ flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
   n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
-  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul
+  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
