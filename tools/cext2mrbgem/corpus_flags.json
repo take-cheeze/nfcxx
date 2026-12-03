@@ -343,5 +343,18 @@
     "rb_scan_args(argc, argv, \"11&\", &obj, &io, &blk);=rb_scan_args(argc, argv, \"11\", &obj, &io); blk = Qnil;",
     "--replace",
     "case T_BIGNUM:=case -1:"
+  ],
+  "raindrops": [
+    "--define",
+    "HAVE_RUBY_IO_H",
+    "--define",
+    "HAVE_RB_IO_T",
+    "--define",
+    "HAVE_GCC_ATOMIC_BUILTINS",
+    "--define",
+    "HAVE_RB_THREAD_CALL_WITHOUT_GVL",
+    "--define",
+    "HAVE_RUBY_THREAD_H=1",
+    "--thread-sync"
   ]
 }
