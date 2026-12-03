@@ -3802,6 +3802,20 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   OnigRegion *region;
   long at;
   int mark;
+  if (tag_of(recv) == MRBBC_ARY && which == MRBBC_RX_EQQ) {
+    /* the splat of a when clause (mruby sends __case_eqq to the array): true when some element === arg */
+    long i;
+    for (i = 0; i < ary_of(recv)->len; i++) {
+      MV hit = nil_value();
+      mrbbc_regex_send(&hit, &ary_of(recv)->items[i], arg, which);
+      if (tag_of(&hit) == MRBBC_TRUE) {
+        *dst = bool_value(1);
+        return;
+      }
+    }
+    *dst = bool_value(0);
+    return;
+  }
   if (tag_of(recv) == MRBBC_RANGE && which == MRBBC_RX_EQQ) {
     const MRange *range = (const MRange *)ptr_of(recv);
     int64_t value;
@@ -6840,6 +6854,31 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
+  if (tag_of(recv) == MRBBC_RANGE && method == MRBBC_I_EACH && tag_of(blk) == MRBBC_BLK) {
+    /* Range#each over Integers: the values are made as an Array (bounded) and the Array's each runs on them; the
+     * value is the Range itself. */
+    const MRange *range = (const MRange *)ptr_of(recv);
+    MV vals[2];
+    MrbbcGCFrame rframe;
+    int64_t from, to, k;
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+      mrbbc_raise("NotImplementedError", "Range#each over non-Integer bounds is not lowered yet");
+    from = int_of(&range->first);
+    to = int_of(&range->last) - (range->exclude ? 1 : 0);
+    if (to >= from && to - from >= (1LL << 20))
+      mrbbc_raise("NotImplementedError", "Range#each over more than 2**20 values is not lowered yet");
+    mrbbc_gc_enter(&rframe, vals, 2);
+    vals[0] = *recv;
+    vals[1] = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
+    for (k = from; k <= to; k++) {
+      MV item = int_value(k);
+      mrbbc_ary_push(&vals[1], &item);
+    }
+    mrbbc_iter(dst, &vals[1], blk, MRBBC_I_EACH);
+    *dst = vals[0];
+    mrbbc_gc_leave(&rframe);
+    return;
+  }
   int chars = method == MRBBC_I_EACH_CHAR;
   int bytes = method == MRBBC_I_EACH_BYTE || chars;
   const char *name = method == MRBBC_I_SELECT ? "select" : method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : method == MRBBC_I_EACH ? "each" :
@@ -6970,6 +7009,25 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     hash_transform_values(dst, recv, blk);
     return;
   }
+  if (tag_of(recv) == MRBBC_HASH && (method == MRBBC_I_FIND || method == MRBBC_I_ANY || method == MRBBC_I_ALL)) {
+    /* Hash#find, any? and all?: the block gets each [key, value] pair, and the Array method decides on those pairs
+     * (find's value is the pair itself, as in Ruby). */
+    MV pairs[3];
+    MrbbcGCFrame pframe;
+    long i;
+    mrbbc_gc_enter(&pframe, pairs, 3);
+    pairs[0] = *recv;
+    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    for (i = 0; i < hash_of(&pairs[0])->len; i++) {
+      pairs[2] = new_ary_value(2);
+      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
+      mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
+      mrbbc_ary_push(&pairs[1], &pairs[2]);
+    }
+    mrbbc_iter(dst, &pairs[1], blk, method);
+    mrbbc_gc_leave(&pframe);
+    return;
+  }
   if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_MAP) {
     /* Hash#map: the block gets each [key, value] pair, as Hash#each gives them, and the value is an Array of the block's
      * results. The pairs are made first (rooted here), then mapped as an Array. */
@@ -6990,7 +7048,11 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     return;
   }
   if (bytes ? tag_of(recv) != MRBBC_STR : tag_of(recv) != MRBBC_ARY) {
-    if (!bytes && tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+    if (!bytes && tag_of(recv) == MRBBC_HASH) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "Hash#%s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
     no_method(name, recv);
   }
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", bytes ? "blockless String iteration is not lowered yet" : "blockless Array iteration is not lowered yet");
@@ -7100,6 +7162,26 @@ static void iter_block_check(const MV *blk) {
   }
 }
 
+/* Hash#reverse_each and Hash#each_with_index: the pairs are made as an Array of [key, value] and the Array method runs on
+ * them; the value is the Hash itself, as in Ruby. */
+static void hash_pairs_then(MV *dst, const MV *recv, const MV *blk, void (*fn)(MV *, const MV *, const MV *)) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(hash_of(&roots[0])->len);
+  for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    roots[2] = new_ary_value(2);
+    mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->keys[i]);
+    mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->vals[i]);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  fn(&roots[2], &roots[1], blk);
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Array#reverse_each with a block: the block gets each element from the last to the first, reading the live array
  * (an index past its end is nil), and the value is the receiver (mruby's Enumerable version, which calls to_a: the Array
  * itself). A Hash receiver is refused. */
@@ -7108,7 +7190,7 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
-  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) == MRBBC_HASH) { hash_pairs_then(dst, recv, blk, mrbbc_reverse_each); return; }
   if (tag_of(recv) != MRBBC_ARY) no_method("reverse_each", recv);
   mrbbc_gc_enter(&frame, roots, 5);
   roots[0] = *recv;
@@ -7130,7 +7212,7 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
-  if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
+  if (tag_of(recv) == MRBBC_HASH) { hash_pairs_then(dst, recv, blk, mrbbc_each_with_index); return; }
   if (tag_of(recv) != MRBBC_ARY) no_method("each_with_index", recv);
   mrbbc_gc_enter(&frame, roots, 7);
   roots[0] = *recv;
@@ -7406,6 +7488,29 @@ void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
     mrbbc_hash_set(&roots[0], &roots[2], &roots[3]);
   }
   *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Hash#merge(other): a new Hash with the receiver's pairs and default, then other's pairs set into it. */
+void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "merge");
+  if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge of a non-Hash is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = *other;
+  mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
+  hash_of(&roots[2])->dflt = hash_of(&roots[0])->dflt;
+  hash_of(&roots[2])->dflt_val = hash_of(&roots[0])->dflt_val;
+  hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
+  for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    roots[3] = hash_of(&roots[0])->keys[i];
+    mrbbc_hash_set(&roots[2], &roots[3], &hash_of(&roots[0])->vals[i]);
+  }
+  mrbbc_hash_merge_bang(&roots[2], &roots[2], &roots[1]);
+  *dst = roots[2];
   mrbbc_gc_leave(&frame);
 }
 

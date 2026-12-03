@@ -562,6 +562,7 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
+void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 /* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
  * by its first constant assignment) with that superclass (Object for Class.new without one) */
 int mrbbc_is_class_new(const MV *recv);
