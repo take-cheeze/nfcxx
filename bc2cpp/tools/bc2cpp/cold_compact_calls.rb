@@ -358,7 +358,7 @@ module ColdCompactCalls
       return :"control #{id}" if CONTROL.include?(id)
       next if KEYWORDS.include?(id) || id == 'M'
 
-      if plain.match?(/\A\s*\(/, after)
+      if plain.match?(/\G\s*\(/, after)
         return :"local call #{id}" if scope[:other].include?(id) || scope[:values].include?(id)
 
         called << id
@@ -368,8 +368,8 @@ module ColdCompactCalls
       return :"local #{id}" if scope[:other].include?(id)
       next if DECL_TYPES.include?(id) || id == 'struct' || id == 'const'
       next if id.match?(/\A[A-Z][A-Z0-9_]+\z/) # macro and enum constants (MRB_TT_*, BC2CPP_COLD_ARM)
-      next if plain.match?(/\A\s*\*+\s*\)/, after) || struct_before?(plain, at) # a type
-      next if GLOBALS.include?(id) || plain.match?(/\A::/, after) # a namespace qualifier is never a local
+      next if plain.match?(/\G\s*\*+\s*\)/, after) || struct_before?(plain, at) # a type
+      next if GLOBALS.include?(id) || plain.match?(/\G::/, after) # a namespace qualifier is never a local
 
       if sym_ranges.nil?
         sym_ranges = []
