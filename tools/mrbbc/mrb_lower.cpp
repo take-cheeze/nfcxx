@@ -1824,6 +1824,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
   const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new" && closed_blk;
+  // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
+  const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
+  const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
+  // Hash#delete(key) with a block (mrbbc_hash_delete_blk): the removed value, or the block's value for a missing key
+  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete" && !dispatch;
   // Array.new(size) with a closed block: each element is the block's value for its index (mrbbc_array_new_blk)
   const bool array_new_blk = has_blk && n == 1 && k == 0 && name == "new" && closed_blk;
   // to_h of an Array of [key, value] pairs (or a Hash, which is its own to_h), and a blockless each_with_index, which is
@@ -1868,7 +1873,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !hash_merge && !merge_kw && !between && !chars_plain && !int_step)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !hash_merge && !merge_kw && !between && !chars_plain && !int_step)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -2099,6 +2104,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (array_new_blk) {
     c.line("(eval (call void &\"mrbbc_array_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (hash_delete_blk) {
+    c.line("(eval (call void &\"mrbbc_hash_delete_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           c.reg(blk_reg) + "))");
+    emit_unwind_check(c);
+  } else if (ary_max_blk || ary_index_blk) {
+    c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : "mrbbc_ary_index_blk") + "\" " +
+           c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_unwind_check(c);
   } else if (hash_new_blk) {
     c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
   } else if (file_open) {
@@ -3047,8 +3060,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         std::int64_t value = k.i;
         if (k.kind == mrb::Pool::Kind::BigInt) {
           if (!bigint_value(k, value)) {
-            throw Refused("refused: LOADL of a bigint beyond 64 bits is not lowered yet (pc " +
-                          std::to_string(in.pc) + ")");
+            // past 64 bits: the record (length, base, digits) is parsed at run time into a Bignum (mrbbc_bigint_lit)
+            const std::string item = "mrbbc_bigint" + std::to_string(sh.serial++);
+            add_data(sh, item, k.s);
+            c.line("(eval (call void &\"mrbbc_bigint_lit\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
+                   num(static_cast<long long>(k.s.size())) + ")))");
+            break;
           }
         } else if (k.kind != mrb::Pool::Kind::Int) {
           throw Refused("refused: LOADL of a string constant is not lowered yet (pc " + std::to_string(in.pc) + ")");

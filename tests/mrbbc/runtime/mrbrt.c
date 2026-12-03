@@ -7492,6 +7492,107 @@ void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
 }
 
 /* Hash#merge(other): a new Hash with the receiver's pairs and default, then other's pairs set into it. */
+/* A bigint literal past 64 bits (the pool record of codegen.c's new_litbint: the length byte, the base byte, which is
+ * negative for a negative value, then the digits): the Bignum it names. */
+void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len) {
+  MBig acc;
+  long i;
+  int radix, neg;
+  if (len < 2 || rec[0] + 2 != len) mrbbc_raise("RuntimeError", "malformed bigint literal");
+  neg = (signed char)rec[1] < 0;
+  radix = neg ? -(signed char)rec[1] : (signed char)rec[1];
+  if (radix < 2 || radix > 36) mrbbc_raise("RuntimeError", "malformed bigint literal");
+  bn_zero(&acc, 0);
+  for (i = 2; i < len; i++) {
+    int c = rec[i], d;
+    if (c >= '0' && c <= '9') d = c - '0';
+    else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+    else d = c - 'A' + 10;
+    bn_muladd(&acc, (uint32_t)radix, (uint32_t)d);
+  }
+  acc.neg = neg;
+  bn_trim(&acc);
+  bn_to_mv(dst, &acc);
+  bn_free(&acc);
+}
+
+/* Array#max with a block: the block gets (element, current maximum) and a positive result makes the element the
+ * maximum, as rb_ary_max does. An empty Array gives nil. */
+void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "max");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array#max without a block is not lowered here");
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = nil_value();  /* the maximum */
+  roots[3] = nil_value();  /* the block's value */
+  if (ary_of(&roots[0])->len > 0) roots[2] = ary_of(&roots[0])->items[0];
+  for (i = 1; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];  /* argv[1]: the element */
+    roots[6] = roots[2];                      /* argv[2]: the maximum */
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 2);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#max block returning a non-Integer is not lowered yet");
+    if (int_of(&roots[3]) > 0) roots[2] = roots[5];
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#index with a block: the index of the first element for which the block is truthy, or nil. */
+void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "index");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array#index without a block is not lowered here");
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = nil_value();
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];  /* argv[1]: the element */
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) != MRBBC_NIL && tag_of(&roots[3]) != MRBBC_FALSE) {
+      roots[2] = int_value(i);
+      break;
+    }
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Hash#delete(key) { |key| }: the removed value when the key is present; otherwise the block's value for the key. */
+void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  MHash *h;
+  long k;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "delete with a block is only lowered for a Hash");
+  check_mutable(recv);
+  h = hash_of(recv);
+  k = hash_index(h, key);
+  if (k >= 0) {
+    MV out = h->vals[k];
+    memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+    memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+    h->len--;
+    *dst = out;
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *blk;
+  roots[1] = *key;
+  roots[5] = roots[1];  /* argv[1]: the key; argv[0] (roots[4]) is the block's self */
+  mrbbc_yield(&roots[3], &roots[0], &roots[4], 1);
+  *dst = roots[3];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   MV roots[4];
   MrbbcGCFrame frame;
