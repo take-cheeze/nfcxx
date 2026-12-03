@@ -235,6 +235,91 @@ void leanrt_string_push(LO *dst, LO *argv) {
   *dst = new_str(str_chars(a), str_len(a), enc, n);
 }
 
+/* USize.repr n (what `toString` on a Nat reaches): the decimal digits of the word, as a String. */
+void leanrt_usize_repr(LO *dst, LO *argv) {
+  LO a = argv[0];
+  if (LEANRT_IS_SCALAR(a)) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%llu", (unsigned long long)((uint64_t)a >> 1));
+    *dst = new_str(buf, n, "", 0);
+    return;
+  }
+#ifdef LEANRT_HAVE_GMP
+  const void *z = leanrt_bignum_mpz(&a);
+  if (!z) leanrt_panic("USize.repr of a non-Nat value");
+  char *digits = mpz_get_str(NULL, 10, (const __mpz_struct *)z);
+  *dst = new_str(digits, (long)strlen(digits), "", 0);
+  free(digits);
+#else
+  leanrt_panic("USize.repr of a bignum: needs a GMP build (LEANRT_HAVE_GMP)");
+#endif
+}
+
+static int small_nat(const LO *o, int64_t *v);
+
+/* A UTF-8 character starts at byte i (the end of the string counts as one). */
+static int utf8_boundary(const char *c, int64_t n, int64_t i) {
+  return i == n || (i < n && (((unsigned char)c[i]) & 0xC0) != 0x80);
+}
+
+/* String.extract s b e: the bytes from b to e. Positions are byte offsets, clamped to the string; a begin that is
+ * not a character boundary, or an empty range, gives "". */
+void leanrt_string_extract(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.extract of a non-String value");
+  int64_t n = str_len(argv[0]), b = 0, e = 0;
+  if (!small_nat(&argv[1], &b)) b = n;
+  if (!small_nat(&argv[2], &e)) e = n;
+  if (e > n) e = n;
+  const char *c = str_chars(argv[0]);
+  if (b >= e || !utf8_boundary(c, n, b)) {
+    *dst = new_str("", 0, "", 0);
+    return;
+  }
+  *dst = new_str(c + b, (long)(e - b), "", 0);
+}
+
+static void set_small(LO *dst, int64_t v);
+
+/* The codepoint at byte position p (UTF-8 decoded; 'A', the default Char, when p is not a character start in
+ * range) and the position after it. Both take the extern convention (dst, argv). */
+static int utf8_len_at(const char *c, int64_t n, int64_t p, uint32_t *cp) {
+  if (p >= n || !utf8_boundary(c, n, p)) {
+    *cp = 'A';
+    return 1;
+  }
+  unsigned char b0 = (unsigned char)c[p];
+  int len = b0 < 0x80 ? 1 : (b0 >> 5) == 0x6 ? 2 : (b0 >> 4) == 0xE ? 3 : 4;
+  if (p + len > n) len = (int)(n - p);
+  uint32_t v = len == 1 ? b0 : len == 2 ? (b0 & 0x1F) : len == 3 ? (b0 & 0x0F) : (b0 & 0x07);
+  for (int i = 1; i < len; i++) v = (v << 6) | ((unsigned char)c[p + i] & 0x3F);
+  *cp = v;
+  return len;
+}
+
+void leanrt_string_get(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.get of a non-String value");
+  int64_t p = 0;
+  uint32_t cp = 'A';
+  if (small_nat(&argv[1], &p)) utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp);
+  set_small(dst, (int64_t)cp);
+}
+
+void leanrt_string_next(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.next of a non-String value");
+  int64_t p = 0;
+  uint32_t cp;
+  if (!small_nat(&argv[1], &p)) leanrt_panic("String.next at a non-Nat position");
+  set_small(dst, p + utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp));
+}
+
+/* String.atEnd s p: the position p is at or past the end of the string (as a Bool). */
+void leanrt_string_atend(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.atEnd of a non-String value");
+  int64_t p = 0;
+  int atend = !small_nat(&argv[1], &p) || p >= str_len(argv[0]);
+  set_small(dst, atend);
+}
+
 void leanrt_string_append(LO *dst, LO *argv) {
   LO a = argv[0], b = argv[1];
   if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("append of a non-String value");
@@ -1852,6 +1937,13 @@ LO leanrt_nat_sub_v(LO a, LO b) { LO d; leanrt_nat_sub(&d, &a, &b); return d; }
 LO leanrt_nat_mul_v(LO a, LO b) { LO d; leanrt_nat_mul(&d, &a, &b); return d; }
 LO leanrt_nat_div_v(LO a, LO b) { LO d; leanrt_nat_div(&d, &a, &b); return d; }
 LO leanrt_nat_mod_v(LO a, LO b) { LO d; leanrt_nat_mod(&d, &a, &b); return d; }
+
+/* Extern-convention wrappers (dst, argv) for the Nat operations, the targets of an arithmetic instance used as a closure. */
+void leanrt_nat_add_w(LO *dst, LO *argv) { leanrt_nat_add(dst, &argv[0], &argv[1]); }
+void leanrt_nat_sub_w(LO *dst, LO *argv) { leanrt_nat_sub(dst, &argv[0], &argv[1]); }
+void leanrt_nat_mul_w(LO *dst, LO *argv) { leanrt_nat_mul(dst, &argv[0], &argv[1]); }
+void leanrt_nat_div_w(LO *dst, LO *argv) { leanrt_nat_div(dst, &argv[0], &argv[1]); }
+void leanrt_nat_mod_w(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[0], &argv[1]); }
 LO leanrt_nat_eq_v(LO a, LO b) { LO d; leanrt_nat_eq(&d, &a, &b); return d; }
 LO leanrt_nat_lt_v(LO a, LO b) { LO d; leanrt_nat_lt(&d, &a, &b); return d; }
 LO leanrt_ctor1_v(long tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }

@@ -222,17 +222,37 @@ private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.getEnv ||
   n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep
 
+/-- `Nat.repr` (its `implemented_by` target, private in Lean 4.14): the decimal String of a Nat, emitted as `USize.repr`. -/
+private def natReprFast : Name :=
+  ((((((Name.mkSimple "_private").str "Init").str "Data").str "Repr").num 0).str "Nat").str "reprFast"
+
 /-- Names mapped to runtime primitives at emission (never compiled, so the
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
+  n == natReprFast ||
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
-  n == ``String.append || n == ``String.push || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
     n == ``inferInstanceAs || isIntName n
+
+/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int: its helper), if it has one. -/
+private def arithWrapperHelper (iname : Name) : Option String :=
+  match natArithOp iname with
+  | some op => some s!"leanrt_nat_{op}_w"
+  | none => intArithHelper iname
+
+/-- The wrapper fun name for a runtime helper (a pap target standing for the operation as a closure). -/
+private def arithWrapperName (helper : String) : Name := Name.mkSimple s!"__wrap_{helper}"
+
+/-- Arithmetic wrappers: arity 2, each calls its helper with the two operands (the closure of `instHOp inst`). -/
+private def arithWrappers : Array (Name × String) :=
+  #["leanrt_nat_add_w", "leanrt_nat_sub_w", "leanrt_nat_mul_w", "leanrt_nat_div_w", "leanrt_nat_mod_w",
+    "leanrt_int_add", "leanrt_int_sub", "leanrt_int_mul", "leanrt_int_ediv", "leanrt_int_emod"].map
+    fun h => (arithWrapperName h, h)
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
@@ -241,6 +261,9 @@ private def ioWrappers : Array (Name × String) :=
     (``IO.getEnv, "leanrt_io_getenv"), (``IO.sleep, "leanrt_io_sleep"),
     -- DecidableEq Nat as a function value (pap target); appended, so the indices above stay.
     (``instDecidableEqNat, "leanrt_nat_deceq")]
+
+/-- Every synthetic wrapper: the IO ones (fixed indices) then the arithmetic ones. -/
+private def allWrappers : Array (Name × String) := ioWrappers ++ arithWrappers
 
 /-- Full value-arity including the trailing world (for pap arity checks). -/
 private def ioPrimitiveArity (n : Name) : Option Nat :=
@@ -460,6 +483,17 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         notNat
         return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
       throwError s!"refused: {n} at instance {iname} not lowered yet"
+    | #[inst] =>
+      -- `instHOp inst` alone is the one-field class value: a closure over the instance's operation, a 2-ary wrapper.
+      let some iname := (← get).instNames[inst]?
+        | throwError s!"refused: {n} as a value with an instance that is not a known constant not lowered yet"
+      let some helper := arithWrapperHelper iname
+        | throwError s!"refused: {n} as a value at instance {iname} not lowered yet"
+      let some (wi, wa) := calls (arithWrapperName helper)
+        | throwError s!"refused: internal error (missing wrapper {helper})"
+      let d ← slotOf fvar
+      if (natArithOp iname).isNone then notNat
+      return #[s!"(pap {d} {wi} {wa} )"]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Nat.decLt then
     match fvarArgs with
@@ -779,6 +813,54 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_push\" {sa} {sc})"]
     | _ => throwError "refused: malformed String.push application not lowered yet"
+  -- `USize.ofNatCore n h` (the proof is erased): the value itself, as Nat.
+  else if n == ``USize.ofNatCore then
+    match fvarArgs with
+    | #[a] | #[a, _] =>
+      let s ← useSlot a "USize argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed USize.ofNatCore application not lowered yet"
+  -- `String.atEnd s p`: the position is at or past the end (a Bool).
+  else if n == ``String.atEnd then
+    match fvarArgs with
+    | #[s0, p] =>
+      let ss ← useSlot s0 "String.atEnd string"
+      let sp ← useSlot p "String.atEnd position"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_string_atend\" {ss} {sp})"]
+    | _ => throwError "refused: malformed String.atEnd application not lowered yet"
+  -- `String.get s p` (the codepoint at byte position p; 'A' past the end) and `String.next s p` (the position
+  -- after it): UTF-8 decoding in the runtime.
+  else if n == ``String.get || n == ``String.next then
+    match fvarArgs with
+    | #[s0, p] =>
+      let ss ← useSlot s0 "String position argument"
+      let sp ← useSlot p "String position"
+      let d ← slotOf fvar
+      let helper := if n == ``String.get then "leanrt_string_get" else "leanrt_string_next"
+      return #[s!"(extern {d} \"{helper}\" {ss} {sp})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  -- `USize.repr n` (what `toString` on a Nat reaches): the decimal String of the word.
+  else if n == ``USize.repr || n == natReprFast then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "USize.repr argument"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_usize_repr\" {sa})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  -- `String.extract s b e` (byte positions): the substring.
+  else if n == ``String.extract then
+    match fvarArgs with
+    | #[s0, b, e] =>
+      let ss ← useSlot s0 "String.extract string"
+      let sb ← useSlot b "String.extract begin"
+      let se ← useSlot e "String.extract end"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_extract\" {ss} {sb} {se})"]
+    | _ => throwError "refused: malformed String.extract application not lowered yet"
   -- `String.append` direct calls (same shape minus the instance wrapper).
   else if n == ``String.append then
     match fvarArgs with
@@ -1179,9 +1261,88 @@ private partial def hasInstBinder : Expr → Bool
   | .forallE _ _ b bi => bi.isInstImplicit || hasInstBinder b
   | _ => false
 
+/-- Specialize a lifted lambda to the instance constant bound to one of its arguments. A `let f := g x ..` where `g`
+is a lambda of the batch and an argument is an instance constant (`instMulNat` and friends) gets a copy of `g`
+with that parameter bound to the constant, so arithmetic inside sees a known instance. The original stays for
+other uses. -/
+private partial def specCode (lams : Std.HashMap Name Decl) (insts : Std.HashMap FVarId Name) (code : Code) :
+    StateM (Array Decl × Std.HashMap String Name) Code := do
+  match code with
+  | .let decl k =>
+    let insts := match decl.value with
+      | .const n _ args => if args.isEmpty && isErasedInstance n then insts.insert decl.fvarId n else insts
+      | _ => insts
+    let k' ← specCode lams insts k
+    match decl.value with
+    | .const g us args =>
+      match lams[g]? with
+      | none => return .let decl k'
+      | some gd =>
+        let mut subst : Array (Nat × Name) := #[]
+        for i in [0:args.size] do
+          if i < gd.params.size then
+            match args[i]! with
+            | .fvar x => if let some n := insts[x]? then subst := subst.push (i, n)
+            | _ => pure ()
+        if subst.isEmpty then return .let decl k'
+        let idxs := subst.map (·.1)
+        let key := g.toString ++ "|" ++ ",".intercalate (subst.toList.map fun (i, n) => s!"{i}:{n}")
+        let (specs, byKey) ← get
+        let specName ← match byKey[key]? with
+          | some n => pure n
+          | none => do
+            let n := Name.mkStr g ("_spec_" ++ toString (hash key))
+            let kept := (gd.params.toList.enum.filter fun (i, _) => !idxs.contains i).map (·.2) |>.toArray
+            let body := subst.foldr (fun (i, inst) c =>
+              let p := gd.params[i]!
+              Code.let { fvarId := p.fvarId, binderName := p.binderName, type := p.type,
+                         value := .const inst [] #[] } c) gd.value
+            set (specs.push { gd with name := n, params := kept, value := body }, byKey.insert key n)
+            pure n
+        let keptArgs := (args.toList.enum.filter fun (i, _) => !idxs.contains i).map (·.2) |>.toArray
+        return .let { decl with value := .const specName us keptArgs } k'
+    | _ => return .let decl k'
+  | .fun d k =>
+    let d' ← specCode lams insts d.value
+    return .fun { d with value := d' } (← specCode lams insts k)
+  | .jp d k =>
+    let d' ← specCode lams insts d.value
+    return .jp { d with value := d' } (← specCode lams insts k)
+  | .cases c => do
+    let alts ← c.alts.mapM fun
+      | .alt n ps k => return .alt n ps (← specCode lams insts k)
+      | .default k => return .default (← specCode lams insts k)
+    return .cases { c with alts := alts }
+  | c => return c
+
+/-- A lambda lifted out of a declaration (`f._lam_N`, `f._elam_N`). -/
+private def isLiftedName (n : Name) : Bool :=
+  (n.toString.splitOn "._lam_").length > 1 || (n.toString.splitOn "._elam_").length > 1
+
+/-- The batch's declarations, with each lifted lambda specialized to the instance constants it is called with.
+Declarations nothing refers to any more (the originals of fully specialized lambdas) are dropped, except the
+requested names `keep`. -/
+private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Decl :=
+  let lams : Std.HashMap Name Decl := decls.foldl (fun m d => m.insert d.name d) {}
+  let act : StateM (Array Decl × Std.HashMap String Name) (Array Decl) := do
+    let outs ← decls.mapM fun d => do
+      let v ← specCode lams {} d.value
+      return { d with value := v }
+    let (specs, _) ← get
+    return outs ++ specs
+  let all := (act.run (#[], {})).1
+  -- The originals of lambdas that were specialized are dropped when nothing refers to them; the rest stay.
+  let specialized : Std.HashSet Name := all.foldl (fun s d =>
+    match d.name.getPrefix with
+    | p => if d.name.isInternal then s else if p != Name.anonymous && (all.any fun e => e.name != d.name && e.name.getPrefix == d.name) then s.insert d.name else s) {}
+  let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
+  all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
+
 /-- Compile `names` plus every auxiliary they reference, and write the dump to
 `out`. Throws `refused: <reason>` for anything outside the subset. -/
-partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0) : CoreM Unit := do
+partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0)
+    (cache : Std.HashMap Name Decl := {}) : CoreM Unit := do
+  let mut cache := cache
   let mut unit : CompUnit := {}
   let mut todo := names.toList
   let mut seen : Std.HashSet Name := {}
@@ -1193,11 +1354,18 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
   while !todo.isEmpty do
     let batch := todo.toArray
     todo := []
-    let fresh := batch.filter (!seen.contains ·)
+    -- Each name once: a batch with duplicates compiles a declaration once, and the others of its group are lost.
+    let fresh := (batch.filter fun n => !seen.contains n && !unit.decls.contains n).toList.eraseDups.toArray
     for n in fresh do
       seen := seen.insert n
     if fresh.isEmpty then break
-    let decls ← LCNF.compile fresh
+    let raw ← LCNF.compile fresh
+    for d in raw do
+      cache := cache.insert d.name d
+    -- A lifted lambda of a parent returned here was compiled (and returned) by an earlier attempt only: take it from the cache.
+    let extra := cache.fold (fun (acc : Array Decl) k d =>
+      if !raw.any (·.name == k) && isLiftedName k && raw.any (·.name == k.getPrefix) then acc.push d else acc) #[]
+    let decls := specializeBatch fresh (raw ++ extra)
     let got := decls.map (·.name)
     for n in fresh do
       if !got.contains n then
@@ -1207,7 +1375,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
           | some info => hasInstBinder info.type
           | none => false
         if generic && attempt == 0 then
-          return (← exportLeanPathB names out 1)
+          return (← exportLeanPathB names out 1 cache)
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
     for d in decls do
       -- Mapped primitives are emitted at their uses, never compiled (the compiler may still return them).
@@ -1229,7 +1397,9 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         | none =>
           if isMappedPrimitive r || isErasedInstance r then
             pure ()
-          else if !natOpNames.contains r && !isMappedPrimitive r && !unit.decls.contains r && !seen.contains r then
+          else if !natOpNames.contains r && !isMappedPrimitive r && !unit.decls.contains r && !seen.contains r
+              -- A lifted lambda comes out with its parent declaration; it is never requested on its own.
+              && !(r.toString.splitOn "._lam_").length > 1 && !(r.toString.splitOn "._elam_").length > 1 then
             todo := r :: todo
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
@@ -1254,7 +1424,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     idx := idx.insert m i
     i := i + 1
   let mut arity := unit.arity
-  for w in ioWrappers do
+  for w in allWrappers do
     arity := arity.insert w.1 2
   -- Resolve wrapper pap targets: the `calls` map only knows real funs, so pass
   -- a resolver that maps wrapper names to their reserved indices.
@@ -1264,6 +1434,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     else if n == ``IO.getEnv then some (wrapBase + 2, 2)
     else if n == ``IO.sleep then some (wrapBase + 3, 2)
     else if n == ``instDecidableEqNat then some (wrapBase + 4, 2)
+    else if let some i := allWrappers.findIdx? (·.1 == n) then some (wrapBase + i, 2)
     else
       match idx[n]?, arity[n]? with
       | some ii, some a => some (ii, a)
@@ -1284,7 +1455,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       catch e =>
         throwError "in {m}: {e.toMessageData}"
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
-  for w in ioWrappers do
+  for w in allWrappers do
     forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 
