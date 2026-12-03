@@ -155,7 +155,7 @@ constexpr int kFirstReg = 6;
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 40;
+constexpr std::size_t kGcFrameBytes = 48;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 
@@ -168,6 +168,7 @@ struct Ctx {
   std::size_t pc = 0;  // the instruction being lowered
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
+  bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
@@ -2162,7 +2163,13 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     off += s.second;
   }
   std::ostringstream out;
-  out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
+  // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
+  const std::string base = c.heap ? c.fresh() : "$\"frame\"";
+  if (c.heap) {
+    out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_gc_enter_heap\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
+  } else {
+    out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
+  }
   if (c.kind == Kind::Method && region_data.empty()) {
     out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
   }
@@ -2170,6 +2177,12 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
   while (std::getline(in, line)) {
+    // a heap frame is named by base in every line of the body
+    if (c.heap) {
+      for (std::size_t at = line.find("$\"frame\""); at != std::string::npos; at = line.find("$\"frame\"", at + base.size())) {
+        line.replace(at, 8, base);
+      }
+    }
     // each use of a slot gets its address just before the line (a register per use keeps no pointer live across the body)
     for (std::size_t at = line.find("$\""); at != std::string::npos; at = line.find("$\"", at + 1)) {
       const std::size_t end = line.find('"', at + 2);
@@ -2177,7 +2190,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       auto it = where.find(line.substr(at, end + 1 - at));
       if (it == where.end()) continue;
       const std::string r = c.fresh();
-      out << "  (let " << r << " (ptr unsigned_char) (offset $\"frame\" " << it->second << "))\n";
+      out << "  (let " << r << " (ptr unsigned_char) (offset " << base << " " << it->second << "))\n";
       line.replace(at, it->first.size(), r);
     }
     for (std::size_t at = line.find(ret); at != std::string::npos; at = line.find(ret, at + leave.size())) {
@@ -2335,6 +2348,26 @@ bool region_inside(const Region *inner, const Region *outer) {
   return false;
 }
 
+bool lambda_is_strict(const mrb::Irep &body);
+
+// Whether a body makes a closure that keeps its frame: a block, or a lambda that is not strict (lambda_is_strict).
+bool makes_frame_closure(const mrb::Irep &irep) {
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    if (in.op == mrb::OP_BLOCK) return true;
+    if (in.op == mrb::OP_LAMBDA && !lambda_is_strict(child_at(irep, in.args[1], in.pc))) return true;
+  }
+  return false;
+}
+
+// Whether a body or any body nested in it makes such a closure.
+bool any_frame_closure(const mrb::Irep &irep) {
+  if (makes_frame_closure(irep)) return true;
+  for (const mrb::Irep &r : irep.reps) {
+    if (any_frame_closure(r)) return true;
+  }
+  return false;
+}
+
 // Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
 // has no catch table, and takes only required and optional parameters.
 bool lambda_is_strict(const mrb::Irep &body) {
@@ -2449,6 +2482,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
 
   Ctx c(sh, irep, kind, frame_regs);
+  // a method or the main program whose own closures (and no closure of a body nested in it) keep its frame: the frame is on the
+  // heap, owned by the record, so the closures outlive the call. Its regions (rescue, ensure, nested catches) keep the stack frame.
+  c.heap = (kind == Kind::Method || kind == Kind::Main) && !rescue && !ensure && !nest && makes_frame_closure(irep);
+  for (const mrb::Irep &r : irep.reps) {
+    if (any_frame_closure(r)) c.heap = false;
+  }
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
   }
@@ -3135,6 +3174,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else {
           c.line("(eval (call void &\"mrbbc_block\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + "))");
+          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
         }
         break;
       }
@@ -4098,7 +4138,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
        << " (param %4 \"home\" (ptr (struct \"MV\"))) (param %5 \"disp\" (ptr (struct \"MV\")))";
   }
   fn << ")\n";
-  fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
+  if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
   fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,

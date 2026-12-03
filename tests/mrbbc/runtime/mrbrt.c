@@ -7312,7 +7312,25 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->n = n;
   f->pin = NULL;
   f->alias_owner = NULL;
+  f->own = NULL;
   gc_top = f;
+}
+
+MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
+  MV *fr = (MV *)mrbbc_frame_alloc(n);
+  mrbbc_gc_enter(f, fr, n);
+  f->own = fr;
+  return fr;
+}
+
+void mrbbc_clo_own_top(const MV *blk) {
+  Clo *c;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  if (gc_top == NULL || gc_top->own == NULL) return;
+  c = clo_of(blk);
+  if (c->frame != gc_top->base) return;
+  c->frame_o = gc_top->own;
+  c->home_o = gc_top->own;
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
@@ -7669,6 +7687,7 @@ static void scan_frames(void) {
     long k;
     for (k = 0; k < f->n; k++) mark_value(&f->base[k]);
     if (f->pin != NULL) mark_obj(f->pin);
+    if (f->own != NULL) mark_obj(f->own);
   }
   for (i = 0; i < protect_n; i++) mark_value(protected[i]);
 }
