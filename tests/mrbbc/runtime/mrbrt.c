@@ -4086,6 +4086,91 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_TALLY: {
+      /* Array#tally: a Hash from each element to the count of its occurrences, in order of first appearance */
+      MV roots[4];
+      MrbbcGCFrame tframe;
+      long i, idx;
+      if (tag_of(recv) != MRBBC_ARY) no_method("tally", recv);
+      mrbbc_gc_enter(&tframe, roots, 4);
+      roots[0] = *recv;
+      mrbbc_hash_new(&roots[1], 0);
+      for (i = 0; i < ary_of(&roots[0])->len; i++) {
+        roots[2] = ary_of(&roots[0])->items[i];
+        idx = hash_index(hash_of(&roots[1]), &roots[2]);
+        if (idx < 0) {
+          roots[3] = int_value(1);
+        } else {
+          roots[3] = int_value(int_of(&hash_of(&roots[1])->vals[idx]) + 1);
+        }
+        mrbbc_hash_set(&roots[1], &roots[2], &roots[3]);
+      }
+      r = roots[1];
+      mrbbc_gc_leave(&tframe);
+      break;
+    }
+    case MRBBC_M_SORT: {
+      /* Array#sort without a block: Integers and Floats compare as numbers, Strings bytewise; any other pair (or a mix of a
+       * String with a number) is an ArgumentError, as CRuby's comparison failure. A stable insertion sort of a copy. */
+      MV out = new_ary_value(0);
+      long i, j;
+      if (tag_of(recv) != MRBBC_ARY) no_method("sort", recv);
+      for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
+      for (i = 1; i < ary_of(&out)->len; i++) {
+        MV key = ary_of(&out)->items[i];
+        j = i;
+        while (j > 0) {
+          MV prev = ary_of(&out)->items[j - 1];
+          int gt;
+          if ((tag_of(&prev) == MRBBC_INT || tag_of(&prev) == MRBBC_FLT) && (tag_of(&key) == MRBBC_INT || tag_of(&key) == MRBBC_FLT)) {
+            double pa = tag_of(&prev) == MRBBC_INT ? (double)int_of(&prev) : flt_of(&prev);
+            double pb = tag_of(&key) == MRBBC_INT ? (double)int_of(&key) : flt_of(&key);
+            gt = pa > pb;
+          } else if (tag_of(&prev) == MRBBC_STR && tag_of(&key) == MRBBC_STR) {
+            const MStr *sa = str_of(&prev), *sb = str_of(&key);
+            long common = sa->len < sb->len ? sa->len : sb->len;
+            int c = memcmp(sa->p, sb->p, (size_t)common);
+            gt = c > 0 || (c == 0 && sa->len > sb->len);
+          } else {
+            char message[160];
+            snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
+            mrbbc_raise("ArgumentError", message);
+            gt = 0;
+          }
+          if (!gt) break;
+          ary_of(&out)->items[j] = ary_of(&out)->items[j - 1];
+          j--;
+        }
+        ary_of(&out)->items[j] = key;
+      }
+      r = out;
+      break;
+    }
+    case MRBBC_M_KEYS:
+    case MRBBC_M_VALUES: {
+      /* Hash#keys and Hash#values: a new Array of the keys (or the values) in insertion order */
+      MV out = new_ary_value(0);
+      long i;
+      if (tag_of(recv) != MRBBC_HASH) no_method(m == MRBBC_M_KEYS ? "keys" : "values", recv);
+      for (i = 0; i < hash_of(recv)->len; i++) {
+        MV item = m == MRBBC_M_KEYS ? hash_of(recv)->keys[i] : hash_of(recv)->vals[i];
+        mrbbc_ary_push(&out, &item);
+      }
+      r = out;
+      break;
+    }
+    case MRBBC_M_SHIFT:
+      /* Array#shift (no argument): the first element, which is removed (nil for an empty Array); the others move down */
+      if (tag_of(recv) != MRBBC_ARY) no_method("shift", recv);
+      if (ary_of(recv)->len == 0) {
+        r = nil_value();
+      } else {
+        MAry *a = ary_of(recv);
+        r = a->items[0];
+        memmove(a->items, a->items + 1, (size_t)(a->len - 1) * sizeof a->items[0]);
+        a->len--;
+      }
+      break;
     case MRBBC_M_CLEAR:
       /* Array#clear and Hash#clear: empty, and the receiver is the result */
       if (tag_of(recv) == MRBBC_ARY) ary_of(recv)->len = 0;
@@ -5841,6 +5926,45 @@ static void ary_all(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Hash#each_key and Hash#each_value { |x| ... }: the block gets each key (or value) in insertion order, from a count taken
+ * first; the result is the Hash */
+static void hash_each_side(MV *dst, const MV *recv, const MV *blk, int values) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i, n;
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  n = hash_of(&roots[0])->len;
+  for (i = 0; i < n; i++) {
+    roots[5] = values ? hash_of(&roots[0])->vals[i] : hash_of(&roots[0])->keys[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#take_while { |x| ... }: the elements up to the first falsy block result (the loop stops there) */
+static void ary_take_while(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = new_ary_value(0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) break;
+    mrbbc_ary_push(&roots[2], &roots[5]);
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
@@ -5852,7 +5976,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
                      method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
                      method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" :
-                     method == MRBBC_I_ALL ? "all?" : chars ? "each_char" : "each_byte";
+                     method == MRBBC_I_ALL ? "all?" : method == MRBBC_I_TAKE_WHILE ? "take_while" : method == MRBBC_I_EACH_KEY ? "each_key" : method == MRBBC_I_EACH_VALUE ? "each_value" : method == MRBBC_I_EACH_INDEX ? "each_index" : chars ? "each_char" : "each_byte";
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* SENDB validates an explicit block even for an empty receiver. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
@@ -5876,6 +6000,32 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
     else *dst = mapped[1];
     mrbbc_gc_leave(&mframe);
+    return;
+  }
+  if (method == MRBBC_I_EACH_INDEX && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    /* Array#each_index { |i| ... }: each index from a count taken first; the result is the Array */
+    MV r2[5];
+    MrbbcGCFrame f2;
+    long i, n;
+    mrbbc_gc_enter(&f2, r2, 5);
+    r2[0] = *recv;
+    r2[1] = *blk;
+    n = ary_of(&r2[0])->len;
+    for (i = 0; i < n; i++) {
+      r2[4] = int_value(i);
+      mrbbc_yield(&r2[2], &r2[1], &r2[3], 1);
+      if (mrbbc_unwinding()) break;
+    }
+    *dst = r2[0];
+    mrbbc_gc_leave(&f2);
+    return;
+  }
+  if ((method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE) && tag_of(recv) == MRBBC_HASH && tag_of(blk) == MRBBC_BLK) {
+    hash_each_side(dst, recv, blk, method == MRBBC_I_EACH_VALUE);
+    return;
+  }
+  if (method == MRBBC_I_TAKE_WHILE && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    ary_take_while(dst, recv, blk);
     return;
   }
   if (method == MRBBC_I_ALL && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
@@ -6147,6 +6297,28 @@ void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
   else mrbbc_raise("NotImplementedError", "Integer() of this value is not lowered yet");
 }
 
+void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int up) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  int64_t i, to;
+  if (tag_of(recv) != MRBBC_INT) mrbbc_no_method(recv, up ? "upto" : "downto");
+  if (tag_of(limit) != MRBBC_INT) mrbbc_raise("NotImplementedError", "upto or downto with a limit of this kind is not lowered yet");
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "upto or downto with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 5);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  i = int_of(&roots[0]);
+  to = int_of(limit);
+  while (up ? i <= to : i >= to) {
+    roots[4] = int_value(i);
+    mrbbc_yield(&roots[2], &roots[1], &roots[3], 1);
+    if (mrbbc_unwinding()) break;
+    i = up ? i + 1 : i - 1;
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Hash#fetch(key) { |key| ... }: the value of a present key, else the block's value for the key. */
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
   MV roots[6];
@@ -6199,6 +6371,25 @@ void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
     truth = mrbbc_truthy_ptr(&roots[3]);
   }
   mrbbc_set_bool(dst, truth);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int64_t n, i;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "first");
+  if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#first with a count of this kind is not lowered yet");
+  n = int_of(count);
+  if (n < 0) mrbbc_raise("ArgumentError", "negative array size");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  for (i = 0; i < n && i < ary_of(&roots[0])->len; i++) {
+    roots[2] = ary_of(&roots[0])->items[i];
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
   mrbbc_gc_leave(&frame);
 }
 
