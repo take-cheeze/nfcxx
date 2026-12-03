@@ -342,16 +342,18 @@ module PathbEgraph
       @checked = {}
       @trail = []
       @scope_node_mark = 0
+      @merged_old = false
     end
 
     def push_scope
-      mark = [@nodes.size, @trail.size, @scope_node_mark]
+      mark = [@nodes.size, @trail.size, @scope_node_mark, @merged_old]
       @scope_node_mark = @nodes.size
+      @merged_old = false
       mark
     end
 
     def pop_scope(mark)
-      node_mark, trail_mark, prev_mark = mark
+      node_mark, trail_mark, prev_mark, prev_merged_old = mark
       while @trail.size > trail_mark
         entry = @trail.pop
         case entry[0]
@@ -366,6 +368,7 @@ module PathbEgraph
         when :rc_del then @rc.delete(entry[1])
         when :rc_set then @rc[entry[1]] = entry[2]
         when :memo_del then @memo.delete(entry[1])
+        when :memo_set then @memo[entry[1]] = entry[2]
         when :memo_ref then @memo = entry[1]
         end
       end
@@ -384,6 +387,7 @@ module PathbEgraph
         @parent.slice!(node_mark..-1)
       end
       @scope_node_mark = prev_mark
+      @merged_old = prev_merged_old
     end
 
     def set_rc(r, c)
@@ -429,6 +433,10 @@ module PathbEgraph
       @pred_consts = {}
       @pred_equiv = {}
       @pred_ivs = {}
+      @need_snapshot = {}
+      preds.each_value do |plist|
+        plist.each { |p| @need_snapshot[p] = true } if plist.size > 1
+      end
       visit_dom(0, preds, idom, children, out)
       unless @edge_local_subst.empty?
         out.each_value do |blk|
@@ -494,11 +502,12 @@ module PathbEgraph
             end
       @block_facts[b] = facts
       @block_ivs[b] = ivs
-      join_preds_list = preds[b].size > 1 && preds[b].all? { |p| @pred_consts.key?(p) } ? preds[b] : nil
+      join_preds_list = preds[b].size > 1 && preds[b].size <= 8 && @rc.size <= 256 &&
+                        preds[b].all? { |p| @pred_consts.key?(p) } ? preds[b] : nil
       out[b] = block(@fn.blocks[b], inherited, facts, ivs, b, join_preds_list)
       @mem_out[b] = @mem
       record_edge_facts(b, out[b][:term])
-      snapshot_pred(b)
+      snapshot_pred(b) if @need_snapshot[b] && @rc.size <= 256
       children[b].each { |c| visit_dom(c, preds, idom, children, out) }
       pop_scope(mark)
     end
@@ -836,6 +845,7 @@ module PathbEgraph
       end
       @iv[c] = [lo, hi]
       @changed = true
+      @merged_old = true if c < @scope_node_mark
       merge_const(c, @cty[c], lo) if lo == hi && !@cval.key?(c)
     end
 
@@ -1064,11 +1074,38 @@ module PathbEgraph
       end
       @stats[:merges] += 1
       @changed = true
+      @merged_old = true if a < @scope_node_mark || b < @scope_node_mark
       true
     end
 
     # Congruence closure: nodes with equal operators and canonical operands are merged, until nothing changes.
     def rebuild
+      if !@merged_old
+        loop do
+          progressed = false
+          nid = @scope_node_mark
+          n = @nodes.size
+          while nid < n
+            nd = @nodes[nid]
+            nid += 1
+            next if nd.op == "leaf" || nd.op == "opaque"
+
+            key = node_key(nd)
+            if @memo.key?(key)
+              other_cls = @nodes[@memo[key]].cls
+              if find(nd.cls) != find(other_cls)
+                progressed = true if merge(nd.cls, other_cls)
+              end
+            else
+              @trail << [:memo_del, key]
+              @memo[key] = nid - 1
+            end
+          end
+          break unless progressed
+        end
+        return
+      end
+
       loop do
         memo = {}
         progressed = false
@@ -1102,7 +1139,7 @@ module PathbEgraph
       status = :saturated
       loop do
         @changed = false
-        nid = 0
+        nid = @merged_old && @nodes.size <= 512 ? 0 : @scope_node_mark
         n_nodes = @nodes.size
         while nid < n_nodes
           apply_rules(nid)
