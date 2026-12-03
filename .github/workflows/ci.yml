@@ -1195,7 +1195,7 @@ jobs:
       - name: World checkout
         run: tests/bc2cpp/world.sh
 
-      - uses: nixbuild/nix-quick-install-action@v35
+      - uses: nixbuild/nix-quick-install-action@v36
       - name: Restore and cache Nix store
         uses: nix-community/cache-nix-action@v7
         with:
