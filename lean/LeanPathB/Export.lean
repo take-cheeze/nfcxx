@@ -233,7 +233,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
   n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
-  n == ``Decidable.decide || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
+  n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
@@ -550,6 +550,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     let d ← slotOf fvar
     return #[s!"(const {d} 0 unit)"]
+  else if n == ``instDecidableNot then
+    -- `¬p` is decidable by the negation of its instance: a Decidable value is its Bool, so the result is `x == 0`.
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Decidable operand"
+      let z ← freshSlot
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(const {z} 0)", s!"(eq {d} {sa} {z})"]
+    | _ => throwError "refused: malformed instDecidableNot application not lowered yet"
   else if n == ``Decidable.decide then
     -- A Decidable value is its Bool (isFalse 0, isTrue 1): decide is the identity on the instance.
     match fvarArgs with
