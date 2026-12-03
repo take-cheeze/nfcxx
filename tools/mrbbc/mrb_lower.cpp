@@ -1716,11 +1716,12 @@ bool lowered_builtin(const std::string &name, unsigned n) {
 // (mrbbc_block). The block is closed when its body needs no such frame: it reads and writes no local of that frame
 // (GETUPVAR, SETUPVAR), yields to none (BLKPUSH), makes no block (BLOCK) and leaves by no RETURN_BLK or BREAK. Its unwind
 // checks compare the frame's address only (mrbbc_unwind_take), so a stale address is never read.
+// Whether a default proc of Hash.new (or the block of Array.new) can be the block: it returns, breaks and passes the block of
+// its creator through no more than a block can. Its reads and writes of the creator's locals and its own blocks are fine: the
+// creator's frame is on the heap (makes_frame_closure), and the closure owns it (mrbbc_clo_own_top, mrbbc_clo_own_nested).
 bool hash_default_closed(const mrb::Irep &body) {
   for (const mrb::Insn &in : mrb::decode_iseq(body)) {
-    if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR || in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_BLOCK ||
-        in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK)
-      return false;
+    if (in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK) return false;
   }
   return true;
 }
