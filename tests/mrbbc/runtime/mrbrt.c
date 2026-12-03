@@ -1368,6 +1368,9 @@ typedef struct Clo {
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
 
+/* The block mrbbc_blk_enter set for the block function it is about to call (consumed by mrbbc_gc_enter_block). */
+static Clo *entering_clo = NULL;
+
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
   Clo *c = gc_alloc(GC_CLO, sizeof(Clo));
   long k;
@@ -7313,6 +7316,7 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->pin = NULL;
   f->alias_owner = NULL;
   f->own = NULL;
+  f->clo = NULL;
   gc_top = f;
 }
 
@@ -7331,6 +7335,34 @@ void mrbbc_clo_own_top(const MV *blk) {
   if (c->frame != gc_top->base) return;
   c->frame_o = gc_top->own;
   c->home_o = gc_top->own;
+}
+
+void mrbbc_blk_enter(const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  entering_clo = clo_of(blk);
+}
+
+MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n) {
+  MV *fr = mrbbc_gc_enter_heap(f, n);
+  f->clo = entering_clo;
+  entering_clo = NULL;
+  return fr;
+}
+
+void mrbbc_clo_own_nested(const MV *blk, long nd) {
+  MrbbcGCFrame *f = gc_top;
+  Clo *run, *c;
+  long k;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  if (nd < 0 || nd + 1 > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
+  if (f == NULL || f->own == NULL || f->clo == NULL) return;
+  c = clo_of(blk);
+  if (c->frame != f->base) return;
+  run = (Clo *)f->clo;
+  c->frame_o = f->own;
+  c->home_o = run->home_o;
+  c->disp_o[0] = run->frame_o;
+  for (k = 0; k < nd; k++) c->disp_o[k + 1] = run->disp_o[k];
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
@@ -7688,6 +7720,7 @@ static void scan_frames(void) {
     for (k = 0; k < f->n; k++) mark_value(&f->base[k]);
     if (f->pin != NULL) mark_obj(f->pin);
     if (f->own != NULL) mark_obj(f->own);
+    if (f->clo != NULL) mark_obj(f->clo);
   }
   for (i = 0; i < protect_n; i++) mark_value(protected[i]);
 }

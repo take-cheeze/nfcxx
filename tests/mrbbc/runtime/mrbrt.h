@@ -133,6 +133,7 @@ typedef struct MrbbcGCFrame {
   void *pin;
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
+  void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
 } MrbbcGCFrame;
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 /* A frame on the heap of n values, nil-filled: it is registered like mrbbc_gc_enter and its owner is kept by the record, so a
@@ -140,6 +141,12 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n);
 /* The closure blk keeps the frame of the innermost record, when that record is the frame blk was made in. */
 void mrbbc_clo_own_top(const MV *blk);
+/* A block's heap frame: as mrbbc_gc_enter_heap, and the record keeps the closure entered last by mrbbc_blk_enter. */
+MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n);
+void mrbbc_blk_enter(const MV *blk);
+/* A block made by a block, with its owners taken from the running block (the record's closure): the frame of the record,
+ * the running block's home and frame, and its disp owners (nd of them). */
+void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);

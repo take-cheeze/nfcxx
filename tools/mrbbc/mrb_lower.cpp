@@ -142,6 +142,7 @@ struct Shared {
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
   std::string functions;                         // the function definitions, the main program first
   int serial = 0;                                // makes the names of the string data items unique
+  std::set<int> heap_blocks;                     // the blocks whose frame is on the heap: the dispatcher enters them with their closure
 };
 
 // The state of one function's lowering: the fresh IR register numbers, the body, and the MV slots beyond the frame (their
@@ -155,7 +156,7 @@ constexpr int kFirstReg = 6;
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 48;
+constexpr std::size_t kGcFrameBytes = 56;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 
@@ -2166,7 +2167,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
   const std::string base = c.heap ? c.fresh() : "$\"frame\"";
   if (c.heap) {
-    out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_gc_enter_heap\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
+    out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"" << (c.kind == Kind::Block ? "mrbbc_gc_enter_block" : "mrbbc_gc_enter_heap") << "\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
   }
@@ -2359,15 +2360,6 @@ bool makes_frame_closure(const mrb::Irep &irep) {
   return false;
 }
 
-// Whether a body or any body nested in it makes such a closure.
-bool any_frame_closure(const mrb::Irep &irep) {
-  if (makes_frame_closure(irep)) return true;
-  for (const mrb::Irep &r : irep.reps) {
-    if (any_frame_closure(r)) return true;
-  }
-  return false;
-}
-
 // Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
 // has no catch table, and takes only required and optional parameters.
 bool lambda_is_strict(const mrb::Irep &body) {
@@ -2485,12 +2477,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
 
   Ctx c(sh, irep, kind, frame_regs);
-  // a method or the main program whose own closures (and no closure of a body nested in it) keep its frame: the frame is on the
-  // heap, owned by the record, so the closures outlive the call. Its regions (rescue, ensure, nested catches) keep the stack frame.
-  c.heap = (kind == Kind::Method || kind == Kind::Main) && !rescue && !ensure && !nest && makes_frame_closure(irep);
-  for (const mrb::Irep &r : irep.reps) {
-    if (any_frame_closure(r)) c.heap = false;
-  }
+  // a method, the main program or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
+  // the closures outlive the call. Its regions (rescue, ensure, nested catches) keep the stack frame.
+  c.heap = kind != Kind::Class && !rescue && !ensure && !nest && makes_frame_closure(irep);
+  if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
   }
@@ -3236,6 +3226,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_block_nested\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + " %3 %5 (const long " +
                  num(sh.depth.at(&irep) - 1) + ")))");
+          if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_nested\" " + c.reg(x[0]) + " (const long " + num(sh.depth.at(&irep) - 1) + ")))");
         } else {
           c.line("(eval (call void &\"mrbbc_block\" " + c.reg(x[0]) + " $\"" + clo + "\" (const long " +
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + "))");
@@ -4509,8 +4500,10 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %7 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_disp\" %1))\n";
     for (std::size_t b = 0; b < sh.blocks.size(); ++b) {
       const std::string hit = "%" + std::to_string(8 + b);
-      bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n"
-         << "  (if " << hit << " (then (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7))))\n";
+      bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
+      bc << "  (if " << hit << " (then";
+      if (sh.heap_blocks.count(static_cast<int>(b)) != 0) bc << " (eval (call void &\"mrbbc_blk_enter\" %1))";
+      bc << " (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7))))\n";
     }
     bc << "  (return))\n";
     sh.functions += bc.str();
