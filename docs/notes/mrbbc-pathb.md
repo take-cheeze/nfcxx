@@ -563,9 +563,17 @@ inside an ensure is not lowered yet").
 when EXCEPT matches it (`mrbbc_errinfo_push`) and pops on every edge that leaves it: the fall-through at its end, a jump to a pc
 outside [rt, end), a return, a break and a block's return; mrbbc_protect restores the depth a raise leaves behind. So `$!` is
 the rescued exception inside the clause, in the rescue modifier, and in any method or block the clause calls (a bare `raise`
-there re-raises it, as CRuby does); it is nil after the clause and at the top level. Refused: `$!` in a rescue clause of a rescue inside an ensure, in an ensure clause, and in a single rescue whose clause end is
-not known (no jump past the clause); assignment to `$!` stays refused ("refused: global '$!' is not lowered yet"). Known
-difference: `$!` in an ensure clause is refused rather than the pending exception.
+there re-raises it, as CRuby does); it is nil after the clause and at the top level. Refused: `$!` in a rescue clause of a rescue inside an ensure, in a block's ensure clause, and in a single rescue whose clause end is
+not known (no jump past the clause); assignment to `$!` stays refused ("refused: global '$!' is not lowered yet").
+
+An ensure alone (a method or the main program; `tests/bc2cpp/mrbbc_ensure_errinfo.rb`, tests/mrbbc/ensure_errinfo/program.rb) is
+the same kind of clause: [rt, the end of its RAISEIF). EXCEPT there calls `mrbbc_ensure_enter`, which pushes the pending error's
+exception when the body raised (`mrbbc_rescue_class` makes it), or the current `$!` when it did not, so `$!` is the pending
+exception during an exception, nil on a normal exit, and the enclosing rescue's exception when a rescue clause calls the method.
+The push is popped on each edge that leaves the clause (a return, a break, a jump out, the fall-through past the RAISEIF); a
+raise out of it is undone by mrbbc_protect. A block's ensure is still refused ("refused: $! in a rescue clause of a rescue
+inside an ensure, or in a block's ensure clause, is not lowered yet"), because its pending exits (retpend) are held in the
+block's frame. Still refused: `$!` in a rescue clause of a rescue inside an ensure (two regions).
 
 `Class#name` (Module#name, frozen) returns the name of a class or module: builtin (`ArgumentError`), nested (`Outer::Inner`),
 the encoding errors (`Encoding::UndefinedConversionError`) and the program's own; nil for a Struct class no constant has named yet.
@@ -577,8 +585,11 @@ target (the code point has at least four hex digits); `"\xC3" on US-ASCII` for a
 `"\x80" on UTF-8` for a lone UTF-8 byte that no sequence starts with; `"\xC3" from ASCII-8BIT to UTF-8` for the first BINARY
 byte converted to UTF-8, and `"\xC3" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to US-ASCII` to US-ASCII;
 `incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)` (in the operands' order) for `+` and the pad of
-center/ljust/rjust. Not matched, and still the generic text ("invalid byte sequence in UTF-8"): an incomplete UTF-8 sequence
-(CRuby: `incomplete "\xE3\x81" on UTF-8`) and a truncated one followed by another byte (`"\xE3\x81" followed by "x" on UTF-8`).
+center/ljust/rjust. A UTF-8 lead byte whose sequence breaks is matched too: `incomplete "\xE3\x81" on UTF-8` when the string ends
+inside the sequence, and `"\xE3\x81" followed by "A" on UTF-8` when the next byte breaks it (the subpart as the lead byte takes
+it, then that one byte dumped as String#dump would: `"\n"`, `"\""`, `"\x01"`, `"\xE3"`). Both are checked exactly by
+`tests/bc2cpp/mrbbc_encoding_errors.rb` (the probe's `invalid_text` forms in tests/mrbbc/encoding_errors/program.rb, US-ASCII
+target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-ASCII (the source is always named UTF-8).
 
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`

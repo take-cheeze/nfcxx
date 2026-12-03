@@ -2614,6 +2614,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // popped by the edges that leave each. Two regions (a rescue inside an ensure) and a clause whose end is unknown are not covered:
   // $! there is refused.
   const bool single = rescue && !two && !ensure && clause_end != 0;
+  // An ensure alone in a method or the main program: its clause [rt, the end of its RAISEIF) pushes the pending error when the body
+  // raised, or the $! the clause started with otherwise (mrbbc_ensure_enter, at EXCEPT), and pops on the same edges as a rescue's
+  // clause. A block's ensure keeps its own pending exits, and is refused.
+  // (rescue is also true for an ensure alone, rescue_region takes a type 1 catch too: the ensure alone is `ensure && !two`)
+  const bool ensure_pops = ensure && !two && kind != Kind::Block && ensure_raise != 0;
+  if (ensure_pops) {
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == ensure_raise) clause_end = in.pc + in.len;
+    }
+  }
+  const bool clause_pops = single || ensure_pops;
   // Nested mode (several rescue catches, nested_regions): every catch's clause is tracked the same way. A catch whose body has no
   // exit jump past its clause has an unknown end: its $! and bare raise are refused (unknown_rt, the lowest such handler).
   struct Clause {
@@ -2621,7 +2632,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   };
   std::vector<Clause> clauses;
   std::size_t unknown_rt = SIZE_MAX;
-  if (single) clauses.push_back({rt, clause_end});
+  if (clause_pops) clauses.push_back({rt, clause_end});
   else if (rescue && !two && !ensure) unknown_rt = rt;
   if (nest) {
     for (const Region *r : regions) {
@@ -2787,6 +2798,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     } else {
       c.line("(store long " + rp + " (const long 0))");
     }
+    emit_pops(c, pops(pc, SIZE_MAX));
     c.line("(copy " + vsize() + " %0 " + val + ")");
     c.line("(return)");
   };
@@ -3730,8 +3742,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "$!") {
           // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
           // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused
-          if (!single && (rescue || ensure) && in.pc >= rt) {
-            throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in an ensure clause, is not lowered yet (pc " +
+          if (!single && !ensure_pops && (rescue || ensure) && in.pc >= rt) {
+            throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in a block's ensure clause, is not lowered yet (pc " +
                           std::to_string(in.pc) + ")");
           }
           if (in.pc >= unknown_rt) {
@@ -3962,7 +3974,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (in.op == mrb::OP_RESCUE || here != nullptr) {
             throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
           }
-          if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
+          if (in.op == mrb::OP_EXCEPT && ensure_pops)
+            c.line("(eval (call void &\"mrbbc_ensure_enter\" " + c.reg(x[0]) + " $\"rerr\"))");
+          else if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
           else c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"rerr\"))");
         } else if (nest) {
           // nested mode: the handler of a region is in its parent's function (or in the function), and it reads the shared

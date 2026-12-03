@@ -1174,9 +1174,14 @@ end Export
 
 namespace Export
 
+/-- Does a type take an instance argument (a generic definition)? -/
+private partial def hasInstBinder : Expr → Bool
+  | .forallE _ _ b bi => bi.isInstImplicit || hasInstBinder b
+  | _ => false
+
 /-- Compile `names` plus every auxiliary they reference, and write the dump to
 `out`. Throws `refused: <reason>` for anything outside the subset. -/
-def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit := do
+partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0) : CoreM Unit := do
   let mut unit : CompUnit := {}
   let mut todo := names.toList
   let mut seen : Std.HashSet Name := {}
@@ -1196,6 +1201,13 @@ def exportLeanPathB (names : Array Name) (out : System.FilePath) : CoreM Unit :=
     let got := decls.map (·.name)
     for n in fresh do
       if !got.contains n then
+        -- A generic definition (instance arguments) compiles to nothing on its own, but once it has been
+        -- compiled the compiler can specialize its callers: export again from the entries, once.
+        let generic := match (← getEnv).find? n with
+          | some info => hasInstBinder info.type
+          | none => false
+        if generic && attempt == 0 then
+          return (← exportLeanPathB names out 1)
         throwError "refused: {n} is not compilable here (extern, opaque, or noncomputable?)"
     for d in decls do
       -- Mapped primitives are emitted at their uses, never compiled (the compiler may still return them).

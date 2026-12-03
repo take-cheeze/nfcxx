@@ -4800,6 +4800,43 @@ static long utf8_subpart(const char *p, long n) {
   return len;
 }
 
+/* The length of the UTF-8 sequence a lead byte starts (1 for a byte no sequence starts with). */
+static long utf8_need(unsigned char lead) {
+  if (lead >= 0xC2 && lead <= 0xDF) return 2;
+  if (lead >= 0xE0 && lead <= 0xEF) return 3;
+  if (lead >= 0xF0 && lead <= 0xF4) return 4;
+  return 1;
+}
+
+/* The len bytes at s as String#dump shows them in a message (the escapes of \" \\ \n \r \t \f \v \b \a \e, \xHH for the other
+ * bytes that are not printable ASCII), into dst. Each byte takes at most four characters, so dst holds up to 4 * len. */
+static void bytes_dump(char *dst, size_t cap, const char *s, long len) {
+  size_t o = 0;
+  long k;
+  for (k = 0; k < len; k++) {
+    unsigned char c = (unsigned char)s[k];
+    char tmp[8];
+    switch (c) {
+      case '"': case '\\': snprintf(tmp, sizeof tmp, "\\%c", c); break;
+      case '\n': snprintf(tmp, sizeof tmp, "\\n"); break;
+      case '\r': snprintf(tmp, sizeof tmp, "\\r"); break;
+      case '\t': snprintf(tmp, sizeof tmp, "\\t"); break;
+      case '\f': snprintf(tmp, sizeof tmp, "\\f"); break;
+      case '\v': snprintf(tmp, sizeof tmp, "\\v"); break;
+      case '\b': snprintf(tmp, sizeof tmp, "\\b"); break;
+      case '\a': snprintf(tmp, sizeof tmp, "\\a"); break;
+      case 033: snprintf(tmp, sizeof tmp, "\\e"); break;
+      default:
+        if (c >= 0x20 && c < 0x7F) snprintf(tmp, sizeof tmp, "%c", c);
+        else snprintf(tmp, sizeof tmp, "\\x%02X", c);
+    }
+    if (o + strlen(tmp) + 1 > cap) break;
+    memcpy(dst + o, tmp, strlen(tmp));
+    o += strlen(tmp);
+  }
+  dst[o] = '\0';
+}
+
 /* The code point of a well-formed UTF-8 sequence of len bytes (utf8_span checked it). */
 static unsigned long utf8_codepoint(const char *p, long len) {
   const unsigned char *u = (const unsigned char *)p;
@@ -4837,12 +4874,21 @@ static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, 
       if (span < 0) {
         /* an invalid subpart: replaced by the target's replacement (the one "?" per subpart, as U+FFFD cannot be stored) */
         if (!inv) {
-          /* CRuby's message for a lone byte that no sequence starts with ("\xFF" on UTF-8); the other invalid forms (an
-           * incomplete or a followed sequence) keep the generic text */
+          /* CRuby's texts: a lone byte that no sequence starts with ("\xFF" on UTF-8); a lead byte whose sequence the string
+           * ends inside (incomplete "\xE3\x81" on UTF-8); and a lead byte whose sequence the next byte breaks (the subpart
+           * followed by that byte, dumped as String#dump would: "\xE3\x81" followed by "A" on UTF-8) */
           unsigned char b = (unsigned char)p[i];
-          char msg[96];
-          if (utf8_subpart(p + i, n - i) == 1 && (b < 0xC2 || b > 0xF4)) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
-          else snprintf(msg, sizeof msg, "invalid byte sequence in UTF-8");
+          long len = utf8_subpart(p + i, n - i);
+          char msg[96], bytes[40], next[16];
+          if (b < 0xC2 || b > 0xF4) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
+          else if (i + len == n && len < utf8_need(b)) {
+            bytes_dump(bytes, sizeof bytes, p + i, len);
+            snprintf(msg, sizeof msg, "incomplete \"%s\" on UTF-8", bytes);
+          } else {
+            bytes_dump(bytes, sizeof bytes, p + i, len);
+            bytes_dump(next, sizeof next, p + i + len, 1);
+            snprintf(msg, sizeof msg, "\"%s\" followed by \"%s\" on UTF-8", bytes, next);
+          }
           mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
         }
         buf_put(out, "?", 1);
@@ -7332,6 +7378,21 @@ void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error) {
 
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
   if (mrbbc_truthy_ptr(pending)) mrbbc_reraise(error);
+}
+
+/* The start of an ensure alone (the lowering pops the push on each edge that leaves the clause, as a rescue clause does): $! is the
+ * pending error's exception while the clause runs with one (CRuby's $! in an ensure during an exception), and the $! the clause
+ * started with otherwise. flag gets the same EXCEPT value as mrbbc_ensure_flag. */
+void mrbbc_ensure_enter(MV *flag, const MrbbcCallError *error) {
+  errinfo_setup();
+  if (error->kind[0] == '\0') {
+    mrbbc_set_nil(flag);
+    mrbbc_errinfo_push(&errinfo_cur);
+    return;
+  }
+  mrbbc_rescue_class(flag, error);  /* flag is a register, so the exception is rooted while it is made */
+  mrbbc_errinfo_push(flag);
+  mrbbc_set_bool(flag, 1);
 }
 
 /* A rescue inside an ensure (mrb_lower.cpp): the rescue clause's region clears rerr when it starts, so the body's error is
