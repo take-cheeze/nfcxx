@@ -233,7 +233,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
   n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
-  n == ``Decidable.decide || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
+  n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
@@ -550,6 +550,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     notNat
     let d ← slotOf fvar
     return #[s!"(const {d} 0 unit)"]
+  else if n == ``instDecidableNot then
+    -- `¬p` is decidable by the negation of its instance: a Decidable value is its Bool, so the result is `x == 0`.
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Decidable operand"
+      let z ← freshSlot
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(const {z} 0)", s!"(eq {d} {sa} {z})"]
+    | _ => throwError "refused: malformed instDecidableNot application not lowered yet"
   else if n == ``Decidable.decide then
     -- A Decidable value is its Bool (isFalse 0, isTrue 1): decide is the identity on the instance.
     match fvarArgs with
@@ -1338,10 +1348,34 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
   let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
   all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
 
+/-- A proposition (a theorem, or a definition of type `Prop`) becomes the Bool `n._decide := decide p`, with the
+`Decidable` instance Lean synthesizes: the backend then runs the check. `none` for anything else. -/
+private def decideAux (n : Name) : CoreM (Option Name) := do
+  let info ← getConstInfo n
+  let prop? : Option Expr :=
+    match info with
+    | .thmInfo v => some v.type
+    | .defnInfo v => if v.type == .sort .zero then some v.value else none
+    | _ => none
+  let some prop := prop? | return none
+  if !info.levelParams.isEmpty then return none
+  let aux := Name.str n "_decide"
+  if (← getEnv).contains aux then return some aux
+  let value? ← Meta.MetaM.run' do
+    let some inst ← Meta.synthInstance? (mkApp (mkConst ``Decidable) prop) | return none
+    return some (mkApp2 (mkConst ``Decidable.decide) prop inst)
+  let some value := value? | throwError s!"refused: {n} has no Decidable instance to run it"
+  let tyBool : Expr := mkConst ``Bool
+  let defn : DefinitionVal := { name := aux, levelParams := [], type := tyBool, value := value, hints := .abbrev, safety := .safe, all := [aux] }
+  addDecl (Declaration.defnDecl defn)
+  return some aux
+
 /-- Compile `names` plus every auxiliary they reference, and write the dump to
 `out`. Throws `refused: <reason>` for anything outside the subset. -/
 partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0)
     (cache : Std.HashMap Name Decl := {}) : CoreM Unit := do
+  -- A proposition is exported as its decision (`decideAux`); other names are unchanged.
+  let names ← names.mapM fun n => do return (← decideAux n).getD n
   let mut cache := cache
   let mut unit : CompUnit := {}
   let mut todo := names.toList
