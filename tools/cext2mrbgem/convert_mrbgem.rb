@@ -494,6 +494,7 @@ GLOBAL_CB_CALLEES = %w[xmlSetGenericErrorFunc xmlSetStructuredErrorFunc xsltSetG
 ST_USE_RE = /(?<![\w$])(?:st_(?:init_(?:num|str|strcase)?table(?:_with_size)?|insert|add_direct|lookup|delete|foreach|free_table|strcasecmp|strncasecmp)|st_table|st_data_t|st_hash_type|st_foreach_callback_func)(?![\w$])/
 CLASS_RHS_RE = '(?:rb_define_(?:class|module)(?:_under)?|rb_const_get(?:_at)?|rb_path2class|rb_class_new|mrb_const_get|mrb_define_(?:class|module)(?:_under)?|mrb_class_get|rb_class_get)'
 CLASS_ASSIGN_RE = /(?<![#{WC}$.>])([#{WC}]+)#{SS}=#{SS}rb_define_(?:class|module)(?:_under)?#{SS}\(/
+CHAIN_CLASS_ASSIGN_RE = /(?<![#{WC}$.>])([#{WC}]+)#{SS}=#{SS}(?=(?:[#{WC}]+#{SS}=#{SS})+rb_define_(?:class|module)(?:_under)?#{SS}\()/
 # an ID variable's only write in the gem: NAME = rb_intern("lit"); (matched on the masked text, the literal read from the source)
 ID_LIT_ASSIGN_RE = /(?<![#{WC}$.>])([#{WC}]+)#{SS}=(?!=)#{SS}rb_intern(?:_const)?#{SS}\(#{SS}"[^"]*"#{SS}\)#{SS}[;,]/
 ID_ZERO_ASSIGN_RE = /(?<![#{WC}$.>])([#{WC}]+)#{SS}=(?!=)#{SS}0#{SS}[;,]/
@@ -2036,7 +2037,11 @@ expand_decorator_macros(texts)
     text.to_enum(:scan, re).any? do
       m = Regexp.last_match
       pre = text[[m.begin(0) - 24, 0].max...m.begin(0)].to_s
-      !pre.match?(/\b(?:VALUE|mrb_value)\s*\*?\s*\z/)
+      # an initializer of a VALUE declaration (VALUE A = Qnil, B = Qnil;): the declared type decides, not the initial value
+      stmt = text[[m.begin(0) - 300, 0].max...m.begin(0)].to_s
+      next false if pre.match?(/\b(?:VALUE|mrb_value)\s*\*?\s*\z/)
+      next false if stmt.match?(/\bVALUE\b[^;{}]*\z/)
+      true
     end
   end
 
@@ -6238,11 +6243,56 @@ use_problem = lambda do |name, use|
     end
   end
 
+  # a name declared as extern VALUE in any file of the extension (a header's declaration of a class variable, single or in a list)
+  def extern_class_decl?(name)
+    @extern_class_names ||= begin
+      names = Set.new
+      @files.each_value do |f|
+        f['text'].scan(/\bextern[ \t]+VALUE[ \t]+([^;]*);/) { |(list)| list.scan(/\*?[ \t]*([A-Za-z_]\w*)/) { |(n)| names << n } }
+      end
+      names
+    end
+    @extern_class_names.include?(name) && @class_vars.include?(name)
+  end
+
   # A tracked class variable (struct RClass *) used as a whole value on the right of an assignment to a VALUE (a mrb_value declaration
   # or a non-class variable) is the class's VALUE: mrb_obj_value(name) (ffi's StructLayout.c: mrb_value ffi_Type = rbffi_TypeClass).
   def class_as_value_pass
     @files.each_key do |rel|
       masked = @files[rel]['masked']
+      # a class variable in an arm of ?: whose other arm is a VALUE (mrb_obj_value(...)): the arm is the class's VALUE too
+      masked.to_enum(:scan, /([?:])[ \t]*([A-Za-z_]\w*)[ \t]*(?=[:;])/).each do
+        m = Regexp.last_match
+        name = m[2]
+        next unless @class_vars.include?(name)
+        line = masked[(masked.rindex("\n", m.begin(0)) || -1) + 1, 400].to_s
+        # the line's VALUE context: a VALUE / mrb_value declaration or an mrb_obj_value(...) arm (the masked text is pre-conversion)
+        next unless line =~ /\b(?:VALUE|mrb_value|mrb_obj_value)\b/
+        next if in_dead_init(rel, m.begin(2))
+        a0 = m.begin(2)
+        next if @edits[rel].overlapping(a0, m.end(2)).any?
+        @edits[rel].add(a0, a0, 'mrb_obj_value(')
+        @edits[rel].add(m.end(2), m.end(2), ')')
+        rewrite(rel, a0, name, "mrb_obj_value(#{name})", 'a class variable (struct RClass *) as a VALUE: its class value (mrb_obj_value)')
+      end
+      # a chained class definition assigned to a VALUE (ffi.c: rbffi_FFIModule = moduleFFI = rb_define_module("FFI")): the defined
+      # class's value is the VALUE; the class variable in the middle keeps its struct RClass * type
+      masked.to_enum(:scan, /(?<![#{WC}$.>])([#{WC}]+)#{SS}=#{SS}([A-Za-z_]\w*)#{SS}=#{SS}(?=rb_define_(?:class|module)(?:_under)?#{SS}\()/).each do
+        m = Regexp.last_match
+        outer = m[1]
+        mid = m[2]
+        next if @class_vars.include?(outer) || !@class_vars.include?(mid)
+        next if in_dead_init(rel, m.begin(0))
+        open = masked.index('(', m.end(0))
+        next unless open
+        close = match_close(masked, open)
+        next if close < 0
+        a0 = m.begin(2)
+        next if @edits[rel].overlapping(a0, a0 + 1).any?
+        @edits[rel].add(a0, a0, 'mrb_obj_value(')
+        @edits[rel].add(close + 1, close + 1, ')')
+        rewrite(rel, a0, mid, "mrb_obj_value(#{mid} = ...)", 'a chained class definition assigned to a VALUE: the class value (mrb_obj_value)')
+      end
       masked.to_enum(:scan, /(\bmrb_value[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*|(?<![\w$.>*])([A-Za-z_]\w*)[ \t]*=(?![=]))[ \t]*([A-Za-z_]\w*)[ \t]*;/).each do
         m = Regexp.last_match
         lhs = m[2] || m[3]
@@ -7106,7 +7156,12 @@ end
     value_decl_statements(masked).each do |st, kw_end, decls|
       next if decls.none? { |d| d[:name] && @class_vars.include?(d[:name]) && !is_param(rel, d[:start], d[:name]) }
       next if decls.any? { |d| d[:name].nil? || d[:fn] }
-      cls = decls.map { |d| d[:name] && @class_vars.include?(d[:name]) && !is_param(rel, d[:start], d[:name]) && owns_class_var?(rel, d[:start], d[:name]) }
+      cls = decls.map do |d|
+        next false unless d[:name] && @class_vars.include?(d[:name]) && !is_param(rel, d[:start], d[:name])
+        # a file-scope definition of a name that a header declares as an extern VALUE class pointer (extern_class_decl?) is the
+        # class's struct RClass * (the header and the definition agree); otherwise the owner decides
+        (enclosing_func(rel, d[:start]).nil? && extern_class_decl?(d[:name])) || owns_class_var?(rel, d[:start], d[:name])
+      end
       next if decls.zip(cls).any? { |d, c| c && d[:ptr] }
       ed.add(st, kw_end, 'struct RClass') if cls[0]
       decls.each_with_index do |d, i|
@@ -8852,7 +8907,10 @@ end
       # fork's value (nil: value 0; true and false: value 1, the tag tells them apart): mrb_nil_value() is not a constant
       if %w[Qnil Qtrue Qfalse Qundef].include?(name) && !fs_init && enclosing_func(rel, s).nil? && define_at(rel, s).nil? &&
          (masked[[s - 60, 0].max...s].to_s.match?(/struct\s+RClass\s*\*\s*([A-Za-z_]\w*)\s*=\s*\z/) ||
-          (decl_v = masked[[s - 60, 0].max...s].to_s.match(/\bVALUE\s+([A-Za-z_]\w*)\s*=\s*\z/)) && @class_vars.include?(decl_v[1]) && owns_class_var?(rel, s, decl_v[1]))
+          (decl_v = masked[[s - 60, 0].max...s].to_s.match(/\bVALUE\s+([A-Za-z_]\w*)\s*=\s*\z/)) && @class_vars.include?(decl_v[1]) && owns_class_var?(rel, s, decl_v[1]) ||
+          # a later declarator of the same VALUE statement (VALUE A = Qnil, B = Qnil;): B's own class-variable test
+          (later_v = masked[[s - 120, 0].max...s].to_s.match(/(?<![\w$.>])([A-Za-z_]\w*)\s*=\s*\z/)) && @class_vars.include?(later_v[1]) &&
+            masked[[s - 200, 0].max...s].to_s.match?(/\bVALUE\b[^;{}]*,\s*[^;{}]*\z/) && owns_class_var?(rel, s, later_v[1]))
         # an owned class variable (struct RClass *) starts as a null class pointer (the Q value is not a class)
         ed.add(s, e, '0')
         rewrite(rel, s, name, '0', 'an owned class variable (struct RClass *) initialized with a Q value: the null class pointer')
