@@ -358,5 +358,8 @@
     "--define",
     "HAVE_RUBY_THREAD_H=1",
     "--thread-sync"
+  ],
+  "ffi": [
+    "--thread-sync"
   ]
 }

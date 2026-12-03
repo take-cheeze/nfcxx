@@ -1694,8 +1694,23 @@
       "needs_mrb": true
     },
     "rb_ary_dup": {
-      "kind": "refuse",
-      "reason": "mrb_ary_dup is not in this fork; a copy is mrb_ary_new_from_values over the elements, which needs the RARRAY accessors by hand"
+      "kind": "template",
+      "arity": 1,
+      "needs_mrb": true,
+      "template": "mrb_ary_new_from_values($m, RARRAY_LEN($0), RARRAY_PTR($0))",
+      "caveat": "mrb_ary_dup is not in the fork: a new array of the same elements (mrb_ary_new_from_values over RARRAY_PTR and RARRAY_LEN), as CRuby's rb_ary_dup"
+    },
+    "ruby_native_thread_p": {
+      "kind": "expr",
+      "mruby": "1",
+      "needs_mrb": false,
+      "caveat": "mruby runs on the thread that opened the state (no threads of its own); the answer is true, as for CRuby's native thread"
+    },
+    "ruby_thread_has_gvl_p": {
+      "kind": "expr",
+      "mruby": "1",
+      "needs_mrb": false,
+      "caveat": "mruby has no GVL: the calling thread runs the interpreter, so the answer is true (the direct-call thread model: nothing is released)"
     },
     "rb_ary_new_capa": {
       "kind": "call",

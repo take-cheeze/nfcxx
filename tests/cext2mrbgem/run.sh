@@ -2066,7 +2066,7 @@ check grep -qF 'mrb_symbol(' "$work/api_id_return/src/api_id_return.c"
 # 2zzz151. a refused statement in Init is dropped as a no-op (the user's decision): the gem loads, so gem_init.c has no #error
 # and the statement is recorded as dropped in REFUSALS.txt.
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_init_drop tools/cext2mrbgem/fixtures/api_init_drop/ext/api_init_drop "$work/api_init_drop" > "$work/api_init_drop.log" 2>&1 || rc=$?
-check grep -qF 'BC2CPP-MRBGEM dropped in Init (rb_ary_dup)' "$work/api_init_drop/src/api_init_drop.c"
+check grep -qF 'BC2CPP-MRBGEM dropped in Init (rb_eFatal)' "$work/api_init_drop/src/api_init_drop.c"
 check test "$(grep -c '#error' "$work/api_init_drop/src/gem_init.c")" -eq 0
 check grep -qF '[dropped in Init' "$work/api_init_drop/REFUSALS.txt"
 check grep -qF 'STATUS: STUBBED' "$work/api_init_drop/REFUSALS.txt"

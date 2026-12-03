@@ -165,6 +165,13 @@ What differs from the regex scan, and why:
   refusals go from 29 to 5 (4 PRIsVALUE outside a format string, 1 T_STRUCT, which the fork has no tag for). Mapped:
   rb_proc_arity (mrb_proc_arity), RB_BUILTIN_TYPE (mrb_type, as TYPE), RB_FLONUM_P (the float type: the fork boxes no
   floats). Fixtures api_value_truth and api_value_not_decimal now check the rewrites.
+- ffi round: `rb_ary_dup` is `mrb_ary_new_from_values` over RARRAY_LEN and RARRAY_PTR; `ruby_native_thread_p` and
+  `ruby_thread_has_gvl_p` are true (one thread, no GVL: the direct-call model); `rb_require` takes the state of its context
+  (it hard-coded `mrb`, which a function without a state parameter does not have: ffi's bigdecimal_load). ffi is configured for the
+  direct-call thread model (`--thread-sync`). Refusals 107 -> 103. Its remaining compile errors are its `extconf.h` (written by
+  running extconf.rb, not run here) and the NOT BUILDABLE marker. The big family is the macro-generated registrations
+  (AbstractMemory.c's `INT(type)` with `memory_put_##type`), which needs macro expansion.
+  `api_init_drop` now uses rb_eFatal as its refused Init statement.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
