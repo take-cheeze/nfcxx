@@ -2288,24 +2288,74 @@ BC2CPP_MAIN = lambda do
     // floor here, with the result rooted in a global meanwhile; the VM's epilogue then has nothing left to realloc.
     // The global is cleared once the reallocs are done, or it would keep the last such result alive for good.
     struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };
+    [[maybe_unused]] static __attribute__((noinline, cold)) mrb_value bc2cpp_cfunc_result_slow(
+        mrb_state* M, int ai, mrb_value v) {
+    #ifndef MRB_GC_FIXED_ARENA
+      mrb_sym root = mrb_intern_lit(M, "$__bc2cpp_result");
+      if (!mrb_immediate_p(v)) mrb_gv_set(M, root, v);
+      mrb_gc* gc = &M->gc;
+      gc->arena_idx = ai;
+      while (gc->arena_capa > MRB_GC_ARENA_SIZE && ai < gc->arena_capa / 4) {
+        int capa = gc->arena_capa / 4;
+        if (capa < MRB_GC_ARENA_SIZE) capa = MRB_GC_ARENA_SIZE;
+        gc->arena = (struct RBasic**)mrb_realloc(M, gc->arena, sizeof(struct RBasic*) * capa);
+        gc->arena_capa = capa;
+      }
+      if (!mrb_immediate_p(v)) mrb_gv_set(M, root, mrb_nil_value());
+    #else
+      (void)M; (void)ai;
+    #endif
+      return v;
+    }
     [[maybe_unused]] static inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) {
     #ifndef MRB_GC_FIXED_ARENA
       if (mrb_unlikely(e.M->gc.arena_capa > MRB_GC_ARENA_SIZE)) {
-        mrb_state* M = e.M;
-        mrb_sym root = mrb_intern_lit(M, "$__bc2cpp_result");
-        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, e.v);
-        mrb_gc* gc = &M->gc;
-        gc->arena_idx = e.ai;
-        while (gc->arena_capa > MRB_GC_ARENA_SIZE && e.ai < gc->arena_capa / 4) {
-          int capa = gc->arena_capa / 4;
-          if (capa < MRB_GC_ARENA_SIZE) capa = MRB_GC_ARENA_SIZE;
-          gc->arena = (struct RBasic**)mrb_realloc(M, gc->arena, sizeof(struct RBasic*) * capa);
-          gc->arena_capa = capa;
-        }
-        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, mrb_nil_value());
+        return bc2cpp_cfunc_result_slow(e.M, e.ai, e.v);
       }
     #endif
       return e.v;
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_1o(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_value)) {
+      mrb_value a0;
+      mrb_get_args(M, "o", &a0);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_2o(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_value, mrb_value)) {
+      mrb_value a0, a1;
+      mrb_get_args(M, "oo", &a0, &a1);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0, a1)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_3o(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_value, mrb_value, mrb_value)) {
+      mrb_value a0, a1, a2;
+      mrb_get_args(M, "ooo", &a0, &a1, &a2);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0, a1, a2)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_4o(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_value, mrb_value, mrb_value, mrb_value)) {
+      mrb_value a0, a1, a2, a3;
+      mrb_get_args(M, "oooo", &a0, &a1, &a2, &a3);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0, a1, a2, a3)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_1i(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_int)) {
+      mrb_int a0;
+      mrb_get_args(M, "i", &a0);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_2i(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_int, mrb_int)) {
+      mrb_int a0, a1;
+      mrb_get_args(M, "ii", &a0, &a1);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0, a1)});
+    }
+    [[maybe_unused]] static __attribute__((noinline)) mrb_value bc2cpp_call_wrap_1n(
+        mrb_state* M, mrb_value self, mrb_value (*fn)(mrb_state*, mrb_value, mrb_sym)) {
+      mrb_sym a0;
+      mrb_get_args(M, "n", &a0);
+      return bc2cpp_cfunc_result({M, M->gc.arena_idx, fn(M, self, a0)});
     }
     // STEP_KEYWORDS: the same check for a method that takes keywords, whose keyword Hash is never a positional argument.
     // vm.c argnum_error counts a lone keyword Hash as the one argument given.

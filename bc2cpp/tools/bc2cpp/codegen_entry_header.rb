@@ -217,8 +217,9 @@ class CodeGen
     body = if argc.zero?
              "  return bc2cpp_cfunc_result\\(\\{M, M->gc\\.arena_idx, #{impl}\\(M, self\\)\\}\\);\\n"
            else
-             "(?:  mrb_value \\w+;\\n){#{argc}}  mrb_get_args\\(M, \"o{#{argc}}\"(?:, &\\w+){#{argc}}\\);\\n" \
-               "  return bc2cpp_cfunc_result\\(\\{M, M->gc\\.arena_idx, #{impl}\\(M, self(?:, \\w+){#{argc}}\\)\\}\\);\\n"
+             wrap = (1..4).include?(argc) ? "  return bc2cpp_call_wrap_#{argc}o\\(M, self, #{impl}\\);\\n|" : ''
+             "(?:#{wrap}(?:  mrb_value \\w+;\\n){#{argc}}  mrb_get_args\\(M, \"o{#{argc}}\"(?:, &\\w+){#{argc}}\\);\\n" \
+               "  return bc2cpp_cfunc_result\\(\\{M, M->gc\\.arena_idx, #{impl}\\(M, self(?:, \\w+){#{argc}}\\)\\}\\);\\n)"
            end
     m[:code].match?(/^static mrb_value #{entry}\(mrb_state\* M, mrb_value self\) \{\n#{body}\}/)
   end
