@@ -6172,6 +6172,31 @@ use_problem = lambda do |name, use|
     end
   end
 
+  # `v && w` / `v || w` with a VALUE left operand (a plain local, parameter or struct member, as json's `proc && ...`): CRuby's && tests
+  # the word of v; the fork's VALUE is a struct, so v is wrapped in mrb_test (nil and false are false, as the word test). The left
+  # operand must start its operand (after ( , = & | : ? return, or the start of a statement), so no other operator binds to it.
+  def value_logical_operand_pass
+    vfields = value_field_names
+    @files.each_key do |rel|
+      masked = @files[rel]['masked']
+      masked.to_enum(:scan, /(?<![\w$.>])((?:[A-Za-z_]\w*)(?:[ \t\n]*(?:->|\.)[ \t\n]*[A-Za-z_]\w*)*)[ \t\n]*(?:&&|\|\|)/).each do
+        m = Regexp.last_match
+        v = m[1]
+        pos = m.begin(1)
+        next if in_dead_init(rel, pos) || v.match?(/\A(?:if|while|return|sizeof)\z/)
+        pre = masked[[pos - 12, 0].max...pos].to_s.rstrip
+        next unless pre.empty? || pre.end_with?('return') || pre[-1].match?(/[(,=&|:?;{}]/)
+        fn = enclosing_func(rel, pos)
+        names = (fn ? value_names_of(fn) : Set.new) | file_scope_value_names(rel)
+        next unless value_operand?(v, names, vfields, rel, pos)
+        next if @edits[rel].overlapping(pos, pos + v.length).any?
+        @edits[rel].add(pos, pos, 'mrb_test(')
+        @edits[rel].add(pos + v.length, pos + v.length, ')')
+        rewrite(rel, pos, v, "mrb_test(#{v.strip})", TRUTH_TEST_CAVEAT)
+      end
+    end
+  end
+
   # `v ? a : b` with a VALUE condition (a local, parameter or struct member, as json's `state->indent ? state->indent : ...`): CRuby
   # tests the word, which the fork's VALUE (a struct, include/mruby/boxing_no.h) has no form for. Refused, not converted. Only a
   # condition that starts its expression (after ( , = ! & | : ? or return) is judged: the condition is then the whole operand.
@@ -8636,11 +8661,15 @@ end
         varg = vmasked[(vopen + 1)...vclose]
         vfn = enclosing_func(rel, s)
         vnames = (vfn ? value_names_of(vfn) : Set.new) | file_scope_value_names(rel)
-        if value_operand?(varg, vnames, value_field_names, rel, s) && !@edits[rel].overlapping(s, vclose + 1).any?
-          # the hint of a CRuby truth test on a VALUE: the test is mrb_test of the value (the hint is dropped)
-          arg_text = @files[rel]['text'][(vopen + 1)...vclose]
-          ed.add(s, vclose + 1, "(mrb_test(#{arg_text}))")
-          rewrite(rel, s, name, "(mrb_test(#{arg_text.strip}))", TRUTH_TEST_CAVEAT)
+        if value_operand?(varg, vnames, value_field_names, rel, s)
+          # a plain VALUE (a local, parameter or field path): the hint of a CRuby truth test is mrb_test of it (the hint is dropped)
+          if varg.strip.match?(/\A[A-Za-z_]\w*(?:[ \t]*(?:->|\.)[ \t]*[A-Za-z_]\w*)*\z/) && !@edits[rel].overlapping(s, vclose + 1).any?
+            arg_text = @files[rel]['text'][(vopen + 1)...vclose]
+            ed.add(s, vclose + 1, "(mrb_test(#{arg_text}))")
+            rewrite(rel, s, name, "(mrb_test(#{arg_text.strip}))", TRUTH_TEST_CAVEAT)
+            return
+          end
+          refuse(rel, s, name, "stuck point (VALUE truth test): #{name}(#{varg.strip}) tests a VALUE, a struct in the fork (include/mruby/boxing_no.h), and the C test of its word has no mruby form")
           return
         end
       end
@@ -10544,6 +10573,7 @@ end
     value_cast_integer_stuck_pass
     value_cast_int_param_stuck_pass
     value_ternary_operand_pass
+    value_logical_operand_pass
     io_field_stuck_pass
     value_cast_zero_pass
     value_zero_init_pass

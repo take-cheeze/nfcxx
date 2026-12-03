@@ -63,7 +63,8 @@
         "mruby/hash.h",
         "mruby/class.h",
         "mruby/data.h",
-        "mruby/array.h"
+        "mruby/array.h",
+        "mruby/proc.h"
       ]
     },
     "ruby/ruby.h": {
@@ -74,7 +75,8 @@
         "mruby/hash.h",
         "mruby/class.h",
         "mruby/data.h",
-        "mruby/array.h"
+        "mruby/array.h",
+        "mruby/proc.h"
       ]
     },
     "ruby/st.h": {
