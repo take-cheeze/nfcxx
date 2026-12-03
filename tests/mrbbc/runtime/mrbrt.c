@@ -7867,9 +7867,13 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   unwind_break = previous_break;
   unwind_home = previous_home;
   unwind_value = saved_value[0];
-  /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with */
-  errinfo_n = previous_errinfo_n;
-  errinfo_cur = saved_value[1];
+  /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with. A region that
+   * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
+   * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
+  if (failed) {
+    errinfo_n = previous_errinfo_n;
+    errinfo_cur = saved_value[1];
+  }
   return !failed;
 }
 
