@@ -364,8 +364,12 @@ void emit_word_op(Ctx &c, int op, const std::string &dst, const std::string &lhs
     c.line("(let " + x + " " + wty() + " (cshr " + wty() + " " + va + " " + wconst(1) + "))");
     if (!is_imm) c.line("(let " + y + " " + wty() + " (cshr " + wty() + " " + vb + " " + wconst(1) + "))");
     std::string go = "(const bool 1)";
-    if (op == kOpMul) {
-      const long long half = 1LL << (g_value_bytes * 4 - 1);
+    // A 64-bit payload (layout 16) can overflow the word: the operands of + and - are kept within 2^61 and those
+    // of * within 2^31, so the result fits and anything larger takes the runtime's bignum path. The narrower layouts
+    // keep the range where the product never overflows, and only * needs a guard there.
+    if (op == kOpMul || g_value_bytes == 16) {
+      const long long half = g_value_bytes == 16 ? (op == kOpMul ? (1LL << 31) : (1LL << 61))
+                                                 : 1LL << (g_value_bytes * 4 - 1);
       go = c.fresh();
       std::string g1 = c.fresh(), g2 = c.fresh(), g3 = c.fresh();
       c.line("(let " + g1 + " bool (le.s " + wty() + " " + wconst(-half) + " " + x + "))");
@@ -443,9 +447,32 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
     std::string y = is_imm ? "(const long " + num(imm) + ")" : load_int(c, rhs_addr);
     if (op == kOpAdd || op == kOpSub || op == kOpMul) {
       const char *cop = op == kOpAdd ? "cadd" : op == kOpSub ? "csub" : "cmul";
-      std::string r = c.fresh();
-      c.line("(let " + r + " long (" + cop + " long " + x + " " + y + "))");
-      store_int(c, dst, r);
+      if (g_value_bytes == 16) {
+        // The checked ops abort on overflow, so with a 64-bit payload the operands are kept small enough that the
+        // result fits (2^61 for + and -, 2^31 for *); anything else takes the runtime's bignum path.
+        const long long half = op == kOpMul ? (1LL << 31) : (1LL << 61);
+        const std::string g = c.fresh();
+        c.line("(let " + g + " bool (const bool 1))");
+        for (const std::string &v : {x, y}) {
+          const std::string lo = c.fresh(), hi = c.fresh();
+          c.line("(let " + lo + " bool (le.s long (const long " + num(-half) + ") " + v + "))");
+          c.line("(let " + hi + " bool (le.s long " + v + " (const long " + num(half) + ")))");
+          c.line("(if " + lo + " (then) (else (set " + g + " (const bool 0))))");
+          c.line("(if " + hi + " (then) (else (set " + g + " (const bool 0))))");
+        }
+        c.line("(if " + g + " (then");
+        std::string r = c.fresh();
+        c.line("(let " + r + " long (" + cop + " long " + x + " " + y + "))");
+        store_int(c, dst, r);
+        c.line(") (else");
+        if (is_imm) store_int_const(c, imm_slot, imm);
+        call_binop(c, op, dst, lhs, rhs_addr);
+        c.line("))");
+      } else {
+        std::string r = c.fresh();
+        c.line("(let " + r + " long (" + cop + " long " + x + " " + y + "))");
+        store_int(c, dst, r);
+      }
     } else {
       // comparisons: GT and GE swap the operands of LT and LE (the emitter has signed lt.s and le.s only)
       const bool swap = op == kOpGt || op == kOpGe;

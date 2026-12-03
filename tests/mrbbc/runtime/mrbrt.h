@@ -15,8 +15,10 @@
  *
  * The helpers do what the VM does for the cases the producer does not inline: integer, string, array and symbol
  * operators with mruby's rules, indexing, the methods of SEND0, and the error exits. Strings are byte strings (this
- * build of mruby has no UTF-8 character handling, so size and [] count bytes). An integer past 64 bits is not promoted to
- * a Bignum: it raises NotImplementedError, see docs/notes/mrbbc-pathb.md. */
+ * build of mruby has no UTF-8 character handling, so size and [] count bytes). An integer past 64 bits is a Bignum (an
+ * MBig, its magnitude in 32-bit limbs, collected like any object): + - * / % << >> & | ^ and the comparisons are exact on
+ * it, as they are in mruby. Power and the Bignum-to-Float conversions beyond the double range still raise
+ * NotImplementedError, see docs/notes/mrbbc-pathb.md. */
 #ifndef MRBBC_MRBRT_H
 #define MRBBC_MRBRT_H
 
@@ -42,7 +44,8 @@ enum mrbbc_tag {
   MRBBC_FLT = 12, /* a Float: an object holding the double in the word layouts, the double's bits in the int64 of the 16-byte one */
   MRBBC_REGEXP = 13, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
-  MRBBC_RANGE = 15 /* an integer/nil bounded Range; endpoints are traced values */
+  MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
+  MRBBC_BIG = 16 /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
 };
 
 #ifndef MRBBC_VALUE

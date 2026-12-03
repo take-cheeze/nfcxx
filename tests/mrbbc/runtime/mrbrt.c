@@ -44,7 +44,7 @@ typedef struct GCHdr {
 #define HDR(p) (((GCHdr *)(p)) - 1)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -351,6 +351,7 @@ static int kind_tag(int kind) {
     case GC_CLO: return MRBBC_BLK;
     case GC_FOREIGN: return MRBBC_FOREIGN;
     case GC_FLT: return MRBBC_FLT;
+    case GC_BIG: return MRBBC_BIG;
     case GC_REGEX: return MRBBC_REGEXP;
     case GC_MATCH: return MRBBC_MATCH;
     case GC_RANGE: return MRBBC_RANGE;
@@ -473,8 +474,12 @@ long long mrbbc_flt_bits(const MV *v) {
 }
 
 /* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
+static int big_cmp_mv(const MV *a, const MV *b);
+static double big_double_mv(const MV *v);
+static char *big_text_of(const MV *v);
+static void str_to_i(MV *dst, const MStr *s);
 static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
-static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : (double)int_of(v); }
+static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
 int mrbbc_truthy_ptr(const void *v) {
@@ -2064,6 +2069,12 @@ static void inspect_value(Buf *b, const MV *v) {
       buf_str(b, h);
       break;
     }
+    case MRBBC_BIG: {
+      char *t = big_text_of(v);
+      buf_str(b, t);
+      free(t);
+      break;
+    }
     case MRBBC_FLT: {
       char h[96];
       flo_format(h, flt_of(v));
@@ -2192,6 +2203,13 @@ static int puts_value(Buf *b, const MV *v) {
     case MRBBC_TRUE: buf_str(b, "true\n"); return 1;
     case MRBBC_FALSE: buf_str(b, "false\n"); return 1;
     case MRBBC_INT: snprintf(h, sizeof h, "%lld\n", (long long)int_of(v)); buf_str(b, h); return 1;
+    case MRBBC_BIG: {
+      char *t = big_text_of(v);
+      buf_str(b, t);
+      buf_char(b, '\n');
+      free(t);
+      return 1;
+    }
     case MRBBC_FLT: flo_format(h, flt_of(v)); buf_str(b, h); buf_char(b, '\n'); return 1;
     case MRBBC_SYM: buf_str(b, sym_of(v)); buf_char(b, '\n'); return 1;
     case MRBBC_ARY: {
@@ -2246,6 +2264,9 @@ static int value_eq(const MV *a, const MV *b) {
     call_user(&r, id, a, b);
     return tag_of(&r) != MRBBC_NIL && tag_of(&r) != MRBBC_FALSE;
   }
+  if ((tag_of(a) == MRBBC_BIG || tag_of(b) == MRBBC_BIG) && (tag_of(a) == MRBBC_BIG || tag_of(a) == MRBBC_INT) &&
+      (tag_of(b) == MRBBC_BIG || tag_of(b) == MRBBC_INT))
+    return big_cmp_mv(a, b) == 0;
   if (is_num(a) && is_num(b)) {
     if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) == int_of(b);
     /* as mruby, a Float whose bits are those of another is equal to it (a NaN too: mruby's Floats are words of their bits) */
@@ -2500,6 +2521,9 @@ static long hash_index(const MHash *h, const MV *key) {
         break;
       case MRBBC_INT:
         if (int_of(x) == int_of(key)) return k;
+        break;
+      case MRBBC_BIG:
+        if (big_cmp_mv(x, key) == 0) return k;
         break;
       case MRBBC_FLT:
         if (flt_of(x) == flt_of(key)) return k;
@@ -2846,16 +2870,484 @@ static void flt_op(int op, MV *dst, const MV *a, const MV *b) {
   mrbbc_raise("TypeError", msg);
 }
 
-/* x << y for an Integer y: a negative y shifts right (floor). A left shift that leaves the 64-bit range traps, as the other
- * integer operators do (there is no Bignum). */
-static int64_t int_shift(int64_t x, int64_t y) {
-  int64_t r;
-  if (y < 0) return y <= -64 ? (x < 0 ? -1 : 0) : x >> -y;
-  if (x == 0) return 0;
-  if (y >= 63) mrbbc_raise("NotImplementedError", "Integer#<< past 64 bits is not lowered yet (no Bignum)");
-  r = (int64_t)((uint64_t)x << y);
-  if ((r >> y) != x) mrbbc_raise("NotImplementedError", "Integer#<< past 64 bits is not lowered yet (no Bignum)");
-  return r;
+/* ---- Bignum: an Integer past 64 bits (the tag MRBBC_BIG). A magnitude is little-endian base-2^32 limbs (no leading zero
+ * limb), and neg is its sign. An Integer that fits an int64 is always an int_value, never a BIG, so a BIG object is out of
+ * that range. The operators work on temporaries (MBig copies with malloc'd limbs, outside the collector); only a result is
+ * made a value, and the operands are the caller's rooted values. Semantics are Ruby's: / and % floor, and & | ^ and >> act
+ * on the two's complement. */
+typedef struct MBig { int neg; size_t n; uint32_t *d; } MBig;
+
+static void bn_trim(MBig *x) {
+  while (x->n > 0 && x->d[x->n - 1] == 0) x->n--;
+  if (x->n == 0) x->neg = 0;
+}
+
+static void bn_zero(MBig *x, size_t n) {
+  x->neg = 0;
+  x->n = n;
+  x->d = calloc(n ? n : 1, sizeof(uint32_t));
+  if (x->d == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+}
+
+static void bn_free(MBig *x) {
+  free(x->d);
+  x->d = NULL;
+  x->n = 0;
+}
+
+/* a temporary copy of an Integer value (INT or BIG) */
+static void bn_of(MBig *x, const MV *v) {
+  if (tag_of(v) == MRBBC_BIG) {
+    const MBig *s = ptr_of(v);
+    bn_zero(x, s->n);
+    memcpy(x->d, s->d, sizeof(uint32_t) * s->n);
+    x->neg = s->neg;
+  } else {
+    int64_t i = int_of(v);
+    uint64_t m = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+    bn_zero(x, 2);
+    x->d[0] = (uint32_t)m;
+    x->d[1] = (uint32_t)(m >> 32);
+    x->neg = i < 0;
+  }
+  bn_trim(x);
+}
+
+/* the value of a temporary: an int_value when it fits an int64, else a new BIG object (the limbs are copied out first) */
+static void bn_to_mv(MV *dst, const MBig *x) {
+  size_t n = x->n;
+  while (n > 0 && x->d[n - 1] == 0) n--;
+  if (n <= 2) {
+    uint64_t m = (n > 0 ? x->d[0] : 0) | (n > 1 ? (uint64_t)x->d[1] << 32 : 0);
+    if (!x->neg && m <= (uint64_t)INT64_MAX) { *dst = int_value((int64_t)m); return; }
+    if (x->neg && m <= (uint64_t)INT64_MAX + 1) { *dst = int_value(m == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)m); return; }
+  }
+  {
+    uint32_t *limbs = calloc(n ? n : 1, sizeof(uint32_t));
+    MBig *o;
+    if (limbs == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(limbs, x->d, sizeof(uint32_t) * n);
+    o = gc_alloc(GC_BIG, sizeof *o);
+    o->neg = x->neg;
+    o->n = n;
+    o->d = limbs;
+    *dst = ptr_value(MRBBC_BIG, o);
+  }
+}
+
+/* magnitudes (trimmed inputs): compare, add, subtract (a >= b), multiply, shift, divide */
+static int mag_cmp(const uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+  size_t i;
+  if (na != nb) return na < nb ? -1 : 1;
+  for (i = na; i-- > 0;) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+/* r has max(na, nb) + 1 limbs */
+static void mag_add(uint32_t *r, const uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+  uint64_t c = 0;
+  size_t i, n = na > nb ? na : nb;
+  for (i = 0; i < n; i++) {
+    uint64_t s = c + (i < na ? a[i] : 0) + (i < nb ? b[i] : 0);
+    r[i] = (uint32_t)s;
+    c = s >> 32;
+  }
+  r[n] = (uint32_t)c;
+}
+
+/* r has na limbs; a >= b */
+static void mag_sub(uint32_t *r, const uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+  int64_t borrow = 0;
+  size_t i;
+  for (i = 0; i < na; i++) {
+    int64_t s = (int64_t)a[i] - (i < nb ? (int64_t)b[i] : 0) - borrow;
+    borrow = s < 0;
+    r[i] = (uint32_t)(s + (borrow ? ((int64_t)1 << 32) : 0));
+  }
+}
+
+/* r has na + nb limbs, zeroed */
+static void mag_mul(uint32_t *r, const uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+  size_t i, j;
+  for (i = 0; i < na; i++) {
+    uint64_t c = 0;
+    for (j = 0; j < nb; j++) {
+      uint64_t t = (uint64_t)a[i] * b[j] + r[i + j] + c;
+      r[i + j] = (uint32_t)t;
+      c = t >> 32;
+    }
+    r[i + nb] = (uint32_t)c;
+  }
+}
+
+/* r has na + s / 32 + 1 limbs, zeroed */
+static void mag_shl(uint32_t *r, const uint32_t *a, size_t na, size_t s) {
+  size_t w = s / 32, i;
+  unsigned b = (unsigned)(s % 32);
+  for (i = 0; i < na; i++) {
+    uint64_t v = (uint64_t)a[i] << b;
+    r[i + w] |= (uint32_t)v;
+    r[i + w + 1] |= (uint32_t)(v >> 32);
+  }
+}
+
+/* r has na - s / 32 limbs (none when the shift takes them all) */
+static void mag_shr(uint32_t *r, const uint32_t *a, size_t na, size_t s) {
+  size_t w = s / 32, i;
+  unsigned b = (unsigned)(s % 32);
+  if (w >= na) return;
+  for (i = 0; i + w < na; i++) {
+    uint64_t lo = a[i + w], hi = i + w + 1 < na ? a[i + w + 1] : 0;
+    r[i] = (uint32_t)(((hi << 32) | lo) >> b);
+  }
+}
+
+/* whether any of the low s bits of a is set */
+static int mag_low_bits(const uint32_t *a, size_t na, size_t s) {
+  size_t i, w = s / 32;
+  for (i = 0; i < na && i < w; i++) if (a[i]) return 1;
+  if (w < na && (s % 32) && (a[w] & ((1u << (s % 32)) - 1))) return 1;
+  return 0;
+}
+
+/* q (na limbs) and r (nb + 1 limbs), both zeroed: the schoolbook division bit by bit (b is nonzero, trimmed) */
+static void mag_divmod(uint32_t *q, uint32_t *r, const uint32_t *a, size_t na, const uint32_t *b, size_t nb) {
+  size_t L = nb + 1, bit;
+  uint32_t *bb = calloc(L, sizeof(uint32_t));
+  size_t i;
+  if (bb == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memcpy(bb, b, sizeof(uint32_t) * nb);
+  for (bit = na * 32; bit-- > 0;) {
+    uint32_t carry = (a[bit / 32] >> (bit % 32)) & 1;
+    /* r = 2 r + bit */
+    for (i = 0; i < L; i++) {
+      uint32_t nc = r[i] >> 31;
+      r[i] = (r[i] << 1) | carry;
+      carry = nc;
+    }
+    /* if r >= b: r -= b, and the quotient bit is set */
+    if (mag_cmp(r, L, bb, L) >= 0) {
+      int64_t borrow = 0;
+      for (i = 0; i < L; i++) {
+        int64_t s = (int64_t)r[i] - (int64_t)bb[i] - borrow;
+        borrow = s < 0;
+        r[i] = (uint32_t)(s + (borrow ? ((int64_t)1 << 32) : 0));
+      }
+      q[bit / 32] |= (uint32_t)1 << (bit % 32);
+    }
+  }
+  free(bb);
+}
+
+/* signed operations on temporaries (the results are new temporaries; the operands are not changed) */
+static void bn_add(MBig *r, const MBig *a, const MBig *b) {
+  if (a->neg == b->neg) {
+    bn_zero(r, (a->n > b->n ? a->n : b->n) + 1);
+    mag_add(r->d, a->d, a->n, b->d, b->n);
+    r->neg = a->neg;
+  } else {
+    int c = mag_cmp(a->d, a->n, b->d, b->n);
+    if (c >= 0) {
+      bn_zero(r, a->n);
+      mag_sub(r->d, a->d, a->n, b->d, b->n);
+      r->neg = a->neg;
+    } else {
+      bn_zero(r, b->n);
+      mag_sub(r->d, b->d, b->n, a->d, a->n);
+      r->neg = b->neg;
+    }
+  }
+  bn_trim(r);
+}
+
+static void bn_sub(MBig *r, const MBig *a, const MBig *b) {
+  MBig nb;
+  bn_zero(&nb, b->n);
+  memcpy(nb.d, b->d, sizeof(uint32_t) * b->n);
+  nb.neg = !b->neg;
+  bn_trim(&nb);
+  bn_add(r, a, &nb);
+  bn_free(&nb);
+}
+
+static void bn_mul(MBig *r, const MBig *a, const MBig *b) {
+  bn_zero(r, a->n + b->n);
+  mag_mul(r->d, a->d, a->n, b->d, b->n);
+  r->neg = a->neg != b->neg;
+  bn_trim(r);
+}
+
+/* Ruby's floor division and modulo: the remainder takes the sign of the divisor */
+static void bn_divmod(MBig *q, MBig *r, const MBig *a, const MBig *b) {
+  MBig tq, tr, one;
+  bn_zero(&tq, a->n ? a->n : 1);
+  bn_zero(&tr, b->n + 1);
+  mag_divmod(tq.d, tr.d, a->d, a->n, b->d, b->n);
+  tq.neg = a->neg != b->neg;
+  tr.neg = a->neg;
+  bn_trim(&tq);
+  bn_trim(&tr);
+  if (tr.n != 0 && tr.neg != b->neg) {
+    MBig t;
+    bn_zero(&one, 1);
+    one.d[0] = 1;
+    bn_sub(&t, &tq, &one); /* q - 1 */
+    bn_free(&tq);
+    tq = t;
+    bn_add(&t, &tr, b);    /* r + b */
+    bn_free(&tr);
+    tr = t;
+    bn_free(&one);
+  }
+  *q = tq;
+  *r = tr;
+}
+
+/* two's complement over L limbs (L is more than the magnitudes need): the limbs of x */
+static void bn_twos(uint32_t *out, const MBig *x, size_t L) {
+  size_t i;
+  if (!x->neg) {
+    for (i = 0; i < L; i++) out[i] = i < x->n ? x->d[i] : 0;
+    return;
+  }
+  /* -m = ~(m - 1) */
+  {
+    uint64_t borrow = 1;
+    for (i = 0; i < L; i++) {
+      uint64_t v = (i < x->n ? x->d[i] : 0);
+      uint64_t s = v - borrow;
+      borrow = v < borrow;
+      out[i] = ~(uint32_t)s;
+    }
+  }
+}
+
+/* the two's complement limbs z (L of them) as a signed temporary */
+static void bn_from_twos(MBig *r, uint32_t *z, size_t L) {
+  int neg = (z[L - 1] >> 31) & 1;
+  bn_zero(r, L);
+  if (!neg) {
+    memcpy(r->d, z, sizeof(uint32_t) * L);
+  } else {
+    uint64_t carry = 1;
+    size_t i;
+    for (i = 0; i < L; i++) {
+      uint64_t s = (uint64_t)(uint32_t)~z[i] + carry;
+      r->d[i] = (uint32_t)s;
+      carry = s >> 32;
+    }
+    r->neg = 1;
+  }
+  bn_trim(r);
+}
+
+static void bn_bitop(MBig *r, const MBig *a, const MBig *b, int op) {
+  size_t L = (a->n > b->n ? a->n : b->n) + 1, i;
+  uint32_t *x = calloc(L, sizeof(uint32_t)), *y = calloc(L, sizeof(uint32_t));
+  if (x == NULL || y == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  bn_twos(x, a, L);
+  bn_twos(y, b, L);
+  for (i = 0; i < L; i++) {
+    if (op == MRBBC_OP_AND) x[i] &= y[i];
+    else if (op == MRBBC_OP_OR) x[i] |= y[i];
+    else x[i] ^= y[i];
+  }
+  bn_from_twos(r, x, L);
+  free(x);
+  free(y);
+}
+
+/* x << s (s >= 0), and x >> s (floor: a negative x rounds toward minus infinity) */
+static void bn_shl(MBig *r, const MBig *a, size_t s) {
+  bn_zero(r, a->n + s / 32 + 1);
+  mag_shl(r->d, a->d, a->n, s);
+  r->neg = a->neg;
+  bn_trim(r);
+}
+
+static void bn_shr(MBig *r, const MBig *a, size_t s) {
+  size_t n = a->n > s / 32 ? a->n - s / 32 : 0;
+  bn_zero(r, n);
+  mag_shr(r->d, a->d, a->n, s);
+  r->neg = a->neg;
+  bn_trim(r);
+  if (a->neg && mag_low_bits(a->d, a->n, s)) {
+    /* floor of a negative number with bits shifted out: one more away from zero */
+    MBig one, t;
+    bn_zero(&one, 1);
+    one.d[0] = 1;
+    bn_sub(&t, r, &one);
+    bn_free(r);
+    *r = t;
+    bn_free(&one);
+  }
+}
+
+/* the decimal text of x (a sign, then the digits; "0" for zero), written at the end of out (cap bytes, out[cap - 1] = NUL) */
+static void bn_text(char *out, size_t cap, const MBig *x) {
+  uint32_t *m = calloc(x->n ? x->n : 1, sizeof(uint32_t));
+  size_t n = x->n, pos = cap;
+  char *p;
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memcpy(m, x->d, sizeof(uint32_t) * n);
+  out[--pos] = '\0';
+  if (n == 0) {
+    out[--pos] = '0';
+  }
+  while (n > 0) {
+    uint64_t rem = 0;
+    size_t k;
+    for (k = n; k-- > 0;) {
+      uint64_t cur = (rem << 32) | m[k];
+      m[k] = (uint32_t)(cur / 1000000000u);
+      rem = cur % 1000000000u;
+    }
+    while (n > 0 && m[n - 1] == 0) n--;
+    for (k = 0; k < 9; k++) {
+      out[--pos] = (char)('0' + rem % 10);
+      rem /= 10;
+      if (n == 0 && rem == 0) break;
+    }
+  }
+  /* drop the zeros the last chunk padded, before the first digit */
+  while (pos + 1 < cap && out[pos] == '0' && out[pos + 1] != '\0') pos++;
+  if (x->neg) out[--pos] = '-';
+  p = out;
+  memmove(p, out + pos, cap - pos);
+  (void)p;
+  free(m);
+}
+
+static double bn_double(const MBig *x) {
+  double d = 0;
+  size_t i;
+  for (i = x->n; i-- > 0;) d = d * 4294967296.0 + (double)x->d[i];
+  return x->neg ? -d : d;
+}
+
+/* the bignum's value as a double (an INT or BIG value) */
+/* the decimal text of an Integer value (malloc'd; the caller frees it) */
+static char *big_text_of(const MV *v) {
+  MBig x;
+  size_t cap;
+  char *s;
+  bn_of(&x, v);
+  cap = x.n * 10 + 16;
+  s = malloc(cap);
+  if (s == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  bn_text(s, cap, &x);
+  bn_free(&x);
+  return s;
+}
+
+static double big_double_mv(const MV *v) {
+  MBig x;
+  double d;
+  bn_of(&x, v);
+  d = bn_double(&x);
+  bn_free(&x);
+  return d;
+}
+
+/* a <=> b of two Integers (INT or BIG) */
+static int big_cmp_mv(const MV *a, const MV *b) {
+  MBig x, y;
+  int c;
+  bn_of(&x, a);
+  bn_of(&y, b);
+  if (x.neg != y.neg) c = x.neg ? -1 : 1;
+  else c = mag_cmp(x.d, x.n, y.d, y.n) * (x.neg ? -1 : 1);
+  bn_free(&x);
+  bn_free(&y);
+  return c;
+}
+
+/* a << s for an Integer a (INT or BIG); a negative s shifts right (floor). The shift is limited to 2^24 bits: a larger
+ * result is not lowered (its memory is not a program's to choose). */
+static void big_shift_mv(MV *dst, const MV *a, int64_t s) {
+  MBig x, r;
+  uint64_t mag = s < 0 ? (uint64_t)0 - (uint64_t)s : (uint64_t)s;
+  if (mag > ((uint64_t)1 << 24)) mrbbc_raise("NotImplementedError", "a shift of this many bits is not lowered yet");
+  bn_of(&x, a);
+  if (s >= 0) bn_shl(&r, &x, (size_t)mag);
+  else bn_shr(&r, &x, (size_t)mag);
+  bn_to_mv(dst, &r);
+  bn_free(&x);
+  bn_free(&r);
+}
+
+/* the operators with a BIG operand, or an int64 result that overflows (a is an INT or BIG; b an INT, BIG or Float) */
+static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
+  MBig x, y, r, q;
+  char msg[160];
+  int cmp;
+  if (tag_of(b) == MRBBC_FLT) {
+    dbl_op(op, dst, big_double_mv(a), flt_of(b));
+    return;
+  }
+  if (tag_of(b) != MRBBC_INT && tag_of(b) != MRBBC_BIG) {
+    if (op == MRBBC_OP_EQ) { *dst = bool_value(0); return; }
+    if (op == MRBBC_OP_NEQ) { *dst = bool_value(1); return; }
+    if (op == MRBBC_OP_CMP) { *dst = nil_value(); return; }
+    if (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE) {
+      snprintf(msg, sizeof msg, "comparison of Integer with %s failed", class_name(b));
+      mrbbc_raise("ArgumentError", msg);
+    }
+    snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(b));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (op == MRBBC_OP_SHR) {
+    int64_t s;
+    if (tag_of(b) != MRBBC_INT) mrbbc_raise("NotImplementedError", "a shift by a Bignum is not lowered yet");
+    s = int_of(b);
+    if (s == INT64_MIN) mrbbc_raise("NotImplementedError", "a shift by this many bits is not lowered yet");
+    big_shift_mv(dst, a, -s);
+    return;
+  }
+  if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE)) {
+    cmp = big_cmp_mv(a, b);
+    if (op == MRBBC_OP_EQ) *dst = bool_value(cmp == 0);
+    else if (op == MRBBC_OP_NEQ) *dst = bool_value(cmp != 0);
+    else if (op == MRBBC_OP_CMP) *dst = int_value(cmp);
+    else if (op == MRBBC_OP_LT) *dst = bool_value(cmp < 0);
+    else if (op == MRBBC_OP_LE) *dst = bool_value(cmp <= 0);
+    else if (op == MRBBC_OP_GT) *dst = bool_value(cmp > 0);
+    else *dst = bool_value(cmp >= 0);
+    return;
+  }
+  if (op == MRBBC_OP_POW) mrbbc_raise("NotImplementedError", "Integer ** past 64 bits is not lowered yet");
+  bn_of(&x, a);
+  bn_of(&y, b);
+  switch (op) {
+    case MRBBC_OP_ADD: bn_add(&r, &x, &y); bn_to_mv(dst, &r); bn_free(&r); break;
+    case MRBBC_OP_SUB: bn_sub(&r, &x, &y); bn_to_mv(dst, &r); bn_free(&r); break;
+    case MRBBC_OP_MUL: bn_mul(&r, &x, &y); bn_to_mv(dst, &r); bn_free(&r); break;
+    case MRBBC_OP_DIV:
+    case MRBBC_OP_MOD:
+      if (y.n == 0) {
+        bn_free(&x);
+        bn_free(&y);
+        mrbbc_raise("ZeroDivisionError", "divided by 0");
+      }
+      bn_divmod(&q, &r, &x, &y);
+      bn_to_mv(dst, op == MRBBC_OP_DIV ? &q : &r);
+      bn_free(&q);
+      bn_free(&r);
+      break;
+    case MRBBC_OP_AND:
+    case MRBBC_OP_OR:
+    case MRBBC_OP_XOR:
+      bn_bitop(&r, &x, &y, op);
+      bn_to_mv(dst, &r);
+      bn_free(&r);
+      break;
+    default:
+      bn_free(&x);
+      bn_free(&y);
+      mrbbc_raise("NotImplementedError", "this Integer operator is not lowered for a Bignum yet");
+  }
+  bn_free(&x);
+  bn_free(&y);
 }
 
 /* Integer on the left. The integer operators are exact up to overflow, which traps (see the header). */
@@ -2864,14 +3356,8 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   int64_t r = 0;
   MV out;
 
-  if (op == MRBBC_OP_SHR) {
-    /* x >> y is x shifted right by y (floor); a negative y shifts left */
-    int64_t y;
-    if (tag_of(b) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer >> a non-Integer is not lowered yet");
-    y = int_of(b);
-    *dst = int_value(y == INT64_MIN ? (int_of(a) < 0 ? -1 : 0) : int_shift(int_of(a), -y));
-    return;
-  }
+  if (tag_of(b) == MRBBC_BIG) { big_binop(op, dst, a, b); return; }
+  if (op == MRBBC_OP_SHR) { big_binop(op, dst, a, b); return; }
 
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
@@ -2941,8 +3427,8 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
       *dst = out;
       return;
   }
-  /* Only an integer overflow gets here. mruby promotes it to a Bignum (or a Float); this producer does not. */
-  mrbbc_raise("NotImplementedError", "integer overflow: mrbbc does not promote to Bignum");
+  /* Only an integer overflow gets here: the result is a Bignum */
+  big_binop(op, dst, a, b);
 }
 
 /* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible) */
@@ -3151,6 +3637,14 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
   }
   if (tag_of(a) == MRBBC_OBJ) {
     obj_op(op, dst, a, b);
+    return;
+  }
+  if (tag_of(a) == MRBBC_BIG || (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_BIG)) {
+    big_binop(op, dst, a, b);
+    return;
+  }
+  if (tag_of(a) == MRBBC_FLT && tag_of(b) == MRBBC_BIG) {
+    dbl_op(op, dst, flt_of(a), big_double_mv(b));
     return;
   }
   if (op == MRBBC_OP_CMP) {
@@ -4114,6 +4608,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_TRUE: return builtin_cls(BC_TRUE);
     case MRBBC_FALSE: return builtin_cls(BC_FALSE);
     case MRBBC_INT: return builtin_cls(BC_INTEGER);
+    case MRBBC_BIG: return builtin_cls(BC_INTEGER);
     case MRBBC_FLT: return builtin_cls(BC_FLOAT);
     case MRBBC_STR: return builtin_cls(BC_STRING);
     case MRBBC_ARY: return builtin_cls(BC_ARRAY);
@@ -4433,10 +4928,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else no_method("nan?", recv);
       break;
     case MRBBC_M_UMINUS:
-      /* -x for an Integer (an overflow of the most negative int64 is not lowered) and a Float */
-      if (tag_of(recv) == MRBBC_INT) {
-        if (int_of(recv) == INT64_MIN) mrbbc_raise("NotImplementedError", "-@ of the most negative Integer is not lowered yet");
+      /* -x for an Integer and a Float; the most negative int64 and a Bignum are 0 - x (a Bignum result) */
+      if (tag_of(recv) == MRBBC_INT && int_of(recv) != INT64_MIN) {
         r = int_value(-int_of(recv));
+      } else if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) {
+        MV zero = int_value(0);
+        big_binop(MRBBC_OP_SUB, &r, &zero, recv);
       } else if (tag_of(recv) == MRBBC_FLT) r = flt_value(-flt_of(recv));
       else no_method("-@", recv);
       break;
@@ -4594,6 +5091,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         r = *recv;
       } else if (tag_of(recv) == MRBBC_FLT) {
         r = flo_to_int(flt_of(recv));
+      } else if (tag_of(recv) == MRBBC_STR) {
+        str_to_i(&r, str_of(recv));
       } else {
         char msg[160];
         snprintf(msg, sizeof msg, "to_i of %s is not lowered yet", class_name(recv));
@@ -6721,13 +7220,31 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
 /* Integer(string, base) of a String: an optional sign, surrounding ASCII whitespace, a base prefix (0x, 0b, 0o, 0 for octal,
  * or a prefix matching the given base), and digits with single underscores between them. A base of 0 (none given) is
  * decimal unless a prefix says otherwise. Anything else is ArgumentError, as CRuby's message gives it. Values outside int64
- * are not lowered (there are no bignums here). */
+ * are a Bignum. */
+/* x = x * m + a, in place (a temporary of the bignum core) */
+static void bn_muladd(MBig *x, uint32_t m, uint32_t a) {
+  MBig t;
+  uint64_t c = a;
+  size_t i;
+  bn_zero(&t, x->n + 1);
+  for (i = 0; i < x->n; i++) {
+    uint64_t v = (uint64_t)x->d[i] * m + c;
+    t.d[i] = (uint32_t)v;
+    c = v >> 32;
+  }
+  t.d[x->n] = (uint32_t)c;
+  bn_trim(&t);
+  bn_free(x);
+  *x = t;
+}
+
 static void kernel_integer_str(MV *dst, const MV *str, long base) {
   const MStr *s = str_of(str);
   long i = 0, end = s->len, digits = 0;
   int neg = 0;
-  unsigned long long acc = 0;
+  MBig acc;
   char text[160];
+  bn_zero(&acc, 0);
   while (i < end && awk_space(s->p[i])) i++;
   while (end > i && awk_space(s->p[end - 1])) end--;
   if (i < end && (s->p[i] == '+' || s->p[i] == '-')) { neg = s->p[i] == '-'; i++; }
@@ -6747,16 +7264,41 @@ static void kernel_integer_str(MV *dst, const MV *str, long base) {
     else if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') d = (c | 0x20) - 'a' + 10;
     else break;
     if (d >= base) break;
-    if (acc > (9223372036854775807ULL - (unsigned long long)d) / (unsigned long long)base) mrbbc_raise("NotImplementedError", "Integer() out of int64 range is not lowered yet");
-    acc = acc * (unsigned long long)base + (unsigned long long)d;
+    bn_muladd(&acc, (uint32_t)base, (uint32_t)d);
     digits++;
   }
   if (digits == 0 || i != end) {
     size_t n = (size_t)s->len < sizeof text - 32 ? (size_t)s->len : sizeof text - 32;
     snprintf(text, sizeof text, "invalid value for Integer(): \"%.*s\"", (int)n, s->p);
+    bn_free(&acc);
     mrbbc_raise("ArgumentError", text);
   }
-  *dst = int_value(neg ? -(long long)acc : (long long)acc);
+  acc.neg = neg;
+  bn_trim(&acc);
+  bn_to_mv(dst, &acc);
+  bn_free(&acc);
+}
+
+/* String#to_i (base 10): leading whitespace, an optional sign, then digits with single underscores between them;
+ * the first other character ends the number, and a string with no digits is 0. */
+static void str_to_i(MV *dst, const MStr *s) {
+  long i = 0, end = s->len, digits = 0;
+  int neg = 0;
+  MBig acc;
+  bn_zero(&acc, 0);
+  while (i < end && awk_space(s->p[i])) i++;
+  if (i < end && (s->p[i] == '+' || s->p[i] == '-')) { neg = s->p[i] == '-'; i++; }
+  for (; i < end; i++) {
+    char c = (char)s->p[i];
+    if (c == '_' && digits > 0 && i + 1 < end && s->p[i + 1] >= '0' && s->p[i + 1] <= '9') continue;
+    if (c < '0' || c > '9') break;
+    bn_muladd(&acc, 10, (uint32_t)(c - '0'));
+    digits++;
+  }
+  acc.neg = neg;
+  bn_trim(&acc);
+  bn_to_mv(dst, &acc);
+  bn_free(&acc);
 }
 
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc) {
@@ -7170,9 +7712,9 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
     return;
   }
   if (tag_of(&roots[0]) != MRBBC_STR) {
-    if (tag_of(&roots[0]) == MRBBC_INT) {
+    if (tag_of(&roots[0]) == MRBBC_INT || tag_of(&roots[0]) == MRBBC_BIG) {
       if (tag_of(&roots[1]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#<< a non-Integer is not lowered yet");
-      *dst = int_value(int_shift(int_of(&roots[0]), int_of(&roots[1])));
+      big_shift_mv(dst, &roots[0], int_of(&roots[1]));
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -7828,7 +8370,7 @@ static void set_remove(const void *p) {
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
 /* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
-#define GC_KIND_LIMIT 16
+#define GC_KIND_LIMIT 17
 static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
 static void *gc_alloc(uint8_t kind, size_t size) {
@@ -7896,7 +8438,8 @@ static void mark_value(const MV *v) {
     case MRBBC_REGEXP:
     case MRBBC_MATCH:
     case MRBBC_FOREIGN:
-    case MRBBC_RANGE: mark_obj(ptr_of(v)); break;
+    case MRBBC_RANGE:
+    case MRBBC_BIG: mark_obj(ptr_of(v)); break;
 #if MRBBC_VALUE != 16
     case MRBBC_INT:
       if (!(v->w & 1)) mark_obj(ptr_of(v)); /* a boxed integer */
@@ -8085,6 +8628,7 @@ static void free_object(GCHdr *h) {
       free(((MHash *)p)->keys);
       free(((MHash *)p)->vals);
       break;
+    case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS: free(((MClass *)p)->owned_name); break;
     case GC_REGEX:
       if (((MRegex *)p)->re != NULL) onig_free(((MRegex *)p)->re);
