@@ -2488,6 +2488,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return nullptr;
   };
+  // The code of a rescue clause is [rt, clause_end): for a single rescue, the body's exit jump at re goes past the clause, to
+  // the code after the begin block, which is where the clause ends (0 when the body has no such jump, and the clause is not
+  // known); with two regions (a rescue inside an ensure), the clause ends at the ensure clause. A bare `raise` in the clause
+  // re-raises the rescued error (rerr, which mrbbc_protect recorded), as CRuby's raise re-raises $!.
+  std::size_t clause_end = 0;
+  if (two) {
+    clause_end = ens;
+  } else if (rescue) {
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == re && in.op == mrb::OP_JMP) clause_end = jump_target(in, s16(in.args[0]));
+    }
+    if (clause_end <= rt) clause_end = 0;
+  }
 
   // The protect call of a region (in oc): the data record gets the status (0) and the function's frame, ret, argv, blk, argc
   // and kw, then mrbbc_protect runs the region. A raise goes to r.fail; otherwise dispatch (r.dispatch, after the loop).
@@ -3287,6 +3300,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
           if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
           if (n > 2) refuse_method(name, "with more than two arguments is not lowered yet");
+          if (n == 0 && rescue && clause_end != 0 && in.pc >= rt && in.pc < clause_end) {
+            // a bare raise in a rescue clause re-raises the rescued error (rerr, the error mrbbc_protect recorded); with two
+            // regions the clause's register is cleared on entry (rsave holds the error), which is not lowered yet
+            if (two) refuse_method(name, "in a rescue clause of a rescue inside an ensure is not lowered yet");
+            c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
+            break;
+          }
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
           const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
           c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");

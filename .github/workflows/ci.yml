@@ -1067,6 +1067,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_derived.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_slices.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_errors.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_rescue_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lexical_consts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_map.rb
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
