@@ -78,6 +78,8 @@ constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, 
                 kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
 // byteslice, index and rindex (enum mrbbc_str_idx).
 constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
+// center, ljust and rjust (enum mrbbc_str_just): one argument (the width) or two (the width and a pad String).
+constexpr int kStrCenter = 0, kStrLjust = 1, kStrRjust = 2;
 // The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
 constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
 // The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
@@ -717,6 +719,15 @@ bool str_idx_method(const std::string &name, int &which) {
   if (name == "byteslice") which = kStrByteslice;
   else if (name == "index") which = kStrIndex;
   else if (name == "rindex") which = kStrRindex;
+  else return false;
+  return true;
+}
+
+// center, ljust and rjust (mrbbc_str_justify, by its code), one or two arguments. False for any other name.
+bool str_just_method(const std::string &name, int &which) {
+  if (name == "center") which = kStrCenter;
+  else if (name == "ljust") which = kStrLjust;
+  else if (name == "rjust") which = kStrRjust;
   else return false;
   return true;
 }
@@ -1612,6 +1623,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (name == "join" && n <= 1) return true;
   if ((name == "chomp" || name == "chomp!") && n <= 1) return true;
   if (n >= 1 && n <= 2 && str_idx_method(name, which)) return true;
+  if (n >= 1 && n <= 2 && str_just_method(name, which)) return true;
   if (n == 2 && name == "setbyte") return true;
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
@@ -1685,6 +1697,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_mut = !has_blk && n == 0 && k == 0 && str_mut_method(name, which);
   // byteslice, index and rindex take one or two arguments (mrbbc_str_idx, by its code)
   const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
+  // center, ljust and rjust take the width and an optional pad String (mrbbc_str_justify, by its code)
+  const bool str_just = !has_blk && (n == 1 || n == 2) && k == 0 && str_just_method(name, which);
   // scrub interprets UTF-8 bytes, with the default replacement or one explicit String/nil replacement
   const bool str_scrub = !has_blk && k == 0 && n <= 1 && name == "scrub";
   // scrub! is scrub in place (mrbbc_str_scrub_bang)
@@ -1763,7 +1777,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (name == "puts" && n <= 1));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub &&!str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !between && !chars_plain)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
@@ -1853,6 +1867,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (str_idx) {
     // byteslice, index and rindex of R[a] (one or two arguments; the second is R[a] itself when absent, as round's is)
     c.line("(eval (call void &\"mrbbc_str_idx\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
+           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
+    emit_unwind_check(c);
+  } else if (str_just) {
+    // center, ljust and rjust of R[a] with the width R[a+1] and the pad R[a+2] (R[a] stands in when absent, as byteslice's does)
+    c.line("(eval (call void &\"mrbbc_str_justify\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
     emit_unwind_check(c);
   } else if (str_scrub) {
@@ -2028,7 +2047,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "respond_to?", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
-                        "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "setbyte", "fetch", "delete",
+                        "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "center", "ljust", "rjust", "setbyte", "fetch", "delete",
                         "[]", "reverse", "key?"}) {
     if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
   }
@@ -2061,6 +2080,7 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "chop" || name == "chop!") return n == 0;
   if (str_mut_method(name, which)) return n == 0;
   if (str_idx_method(name, which)) return n == 1 || n == 2;
+  if (str_just_method(name, which)) return n == 1 || n == 2;
   if (name == "setbyte") return n == 2;
   if (mod_query_method(name, which)) return n == 1 || (n == 2 && name == "const_defined?");
   if (name == "tap") return n == 0;

@@ -216,8 +216,7 @@ patched file, guard included, and its `build_cache_key` matches CRuby's (48 comp
 `tests/bc2cpp/mrbbc_encoding.rb` covers limited encodings: a String carries an encoding tag (`MStr.enc`: UTF-8, ASCII-8BIT or
 US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
 (BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks
-the bytes under the tag. Limitation: a derived String (a slice, a concatenation, a copy) takes UTF-8 rather than its
-receiver's tag; the test only checks receivers tagged directly.
+the bytes under the tag. Derived Strings take their receiver's tag (see the derived-string notes below).
 
 `tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
 constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name` and `to_s` of an Encoding object give its name (`tests/bc2cpp/mrbbc_encoding_names.rb`, 6 probes, 6 comparisons).
@@ -231,7 +230,7 @@ own name (`rescue Encoding::UndefinedConversionError`), by `EncodingError` and b
 passes them on, and `rescue Encoding::X => e` with `e.message` works (the message text is not CRuby's). The scoped names resolve
 through `mrbbc_getmcnst`; the runtime still raises them by name (`mrbbc_raise`), and `mrbbc_rescue_class` maps the name to the class
 (`tests/bc2cpp/mrbbc_encoding_errors.rb`, 12 probes, 3 layouts, default/stress GC). `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
-(one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`) and the other String builders still take UTF-8 tags; that is the next gap.
+(one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`), the case mappings, the MatchData substrings and a Hash key snapshot keep the receiver's tag; `reverse`, `center`, `ljust` and `rjust` are lowered and take it too (`tests/bc2cpp/mrbbc_string_builders.rb`). `center`, `ljust` and `rjust` count characters in a UTF-8 result and bytes otherwise, and the pad is cycled by its characters. A non-ASCII pad with an ASCII-only receiver takes the pad's tag, and two different non-ASCII tags raise `Encoding::CompatibilityError`, as CRuby does. A pad with a `to_str` coercion is refused at run time (NotImplementedError); a non-String pad is a TypeError.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
@@ -489,7 +488,7 @@ says "for nil" and the pinned mruby "for NilClass".
 
 The world needed five primitives, each added narrowly:
 
-- `Array#reverse` (a new Array; String#reverse stays refused at run time).
+- `Array#reverse` (a new Array). `String#reverse` is lowered too, as of the string builders work (see the derived-string notes).
 - `Array#reverse_each` and `Array#each_with_index` with a block. Each yields the elements live and returns the receiver,
   as mruby's versions do (the pinned mruby's reverse_each reads the same Array, so an index past a shrunk end is nil).
 - `Hash#key?`.
