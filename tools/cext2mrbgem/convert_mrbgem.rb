@@ -24,6 +24,7 @@ require 'json'
 require 'fileutils'
 require 'open3'
 require 'set'
+require 'pathname'
 require_relative 'decl_scan'
 
 # nfcx_st.h and nfcx_st.c: CRuby's st_table API (ruby/st.h) on a plain C hash table, written only for a gem that uses st_*
@@ -1029,6 +1030,9 @@ def map_types(s, types)
   s
 end
 
+# the start of a refusal marker's text (refuse() writes `/* BC2CPP-MRBGEM REFUSED: <api> */ `)
+REFUSED_MARK = '/* BC2CPP-MRBGEM REFUSED: '.freeze
+
 class Edits
   def initialize
     @items = []
@@ -1074,6 +1078,14 @@ class Edits
   def apply(text)
     # stable sort: edits at the same position keep their insertion order, as Python's sorted() does
     items = @items.each_with_index.sort_by { |(s, e, _), i| [s, e, i] }.map(&:first)
+    # A refusal marker (zero-width) strictly inside another edit's span is not written: that span replaces the text the marker
+    # sits in, so the marker would be lost or conflict with the replacement. The refusal itself stays recorded (REFUSALS.txt)
+    # and the output stays NOT BUILDABLE, as refuse() does for a marker inside a declaration header. Any other edit that
+    # overlaps a span still raises.
+    spans = items.select { |s, e, _| s < e }
+    items = items.reject do |s, e, t|
+      s == e && t.to_s.start_with?(REFUSED_MARK) && spans.any? { |a, b, _| a < s && s < b }
+    end
     items.each_cons(2) do |p, q|
       raise "internal: overlapping edits at #{q[0]}" if q[0] < p[1]
     end
@@ -1200,9 +1212,16 @@ class Converter
 
   # A header included by exactly one converted source file: its function bodies are compiled as part of that source, so a use in
   # it is a use in the including file's text (the same rules apply).
+  # a header included by exactly one source: the include names it by its path from the includer (bigdecimal's missing.c includes
+  # "missing/dtoa.c"), so the include resolves to rel from the includer's directory
   def single_src_header?(rel)
     base = File.basename(rel)
-    srcs = @files.select { |r, f| f['kind'] == 'src' && f['text'] =~ /^[ \t]*#[ \t]*include[ \t]*"#{Regexp.escape(base)}"/ }
+    srcs = @files.select do |r, f|
+      next false unless f['kind'] == 'src'
+      f['text'].scan(/^[ \t]*#[ \t]*include[ \t]*"([^"]+)"/).any? do |(inc)|
+        File.basename(inc) == base && Pathname.new(File.join(File.dirname(r), inc)).cleanpath.to_s == rel
+      end
+    end
     srcs.size == 1
   end
 
@@ -1673,7 +1692,9 @@ expand_decorator_macros(texts)
         !d['proto'] && d['brace'] && inactive.any? { |a, z| a < d['brace'] && d['brace'] < z }
       end
       decls.each do |d|
-        next if f['kind'] != 'src' && !d['proto'] && !d['storage'].split.include?('static') # a header body is converted only when it is static (inline or not): it is local to each includer
+        # a header body is converted only when it is static (inline or not): it is local to each includer; a non-static body of a
+        # header that one source includes is that source's own (bigdecimal's missing/dtoa.c, included by missing.c)
+        next if f['kind'] != 'src' && !d['proto'] && !d['storage'].split.include?('static') && !single_src_header?(rel)
         next if NON_FUNC_WORDS.include?(d['name']) || NON_FUNC_WORDS.include?(py_split_ws(d['ret']).last)
         unless d['proto']
           (@defs[d['name']] ||= []) << d
@@ -5250,17 +5271,28 @@ use_problem = lambda do |name, use|
     @files.each_key do |rel|
       mv = @files[rel]['masked']
       fs_values = file_scope_value_names(rel)
-      mv.to_enum(:scan, /(?<![!=<>\w$.>])!(?!=)\s*([A-Za-z_]\w*)\s*(\()?/).each do
+      mv.to_enum(:scan, /(?<![!=<>\w$.>])!(?!=)\s*([A-Za-z_]\w*)((?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*(\()?/).each do
         m = Regexp.last_match
         nm = m[1]
-        if m[2]
+        # !p->field (a struct member that is a VALUE): !mrb_test(p->field), the same truth test (nil and false are false)
+        if m[2] && !m[2].empty? && !m[3]
+          field = m[2].scan(/[A-Za-z_]\w*/).last
+          next unless value_field_names.include?(field)
+          next if @edits[rel].overlapping(m.begin(1), m.end(2)).any?
+          @edits[rel].add(m.begin(1), m.begin(1), 'mrb_test(')
+          @edits[rel].add(m.end(2), m.end(2), ')')
+          rewrite(rel, m.begin(0), field, "!mrb_test(#{m[1]}#{m[2].strip})", TRUTH_TEST_CAVEAT)
+          next
+        end
+        next if m[2] && !m[2].empty? && m[3]
+        if m[3]
           defs = (@defs[nm] || []).reject { |x| x['proto'] }
           next unless (defs.any? && defs.all? { |x| x['ret'].to_s.strip == 'VALUE' }) || value_call_name?(nm)
         else
           next unless (local_value_at?(rel, m.begin(1), nm) || fs_values.include?(nm)) && !@class_vars.include?(nm)
         end
         next if @edits[rel].overlaps(m.begin(0), m.begin(0) + 1)
-        if m[2]
+        if m[3]
           # !f(...) of a VALUE-returning call: mrb_test of the result (nil and false are false)
           close = match_close(mv, m.end(0) - 1)
           # an earlier pass may have wrapped this call already (value_condition_operand_pass: the call next to !): one wrap
@@ -5273,14 +5305,14 @@ use_problem = lambda do |name, use|
             next
           end
         end
-        if !m[2]
+        if !m[3]
           # !v of a plain VALUE: !mrb_test(v), the same truth test (nil and false are false)
           @edits[rel].add(m.begin(1), m.begin(1), 'mrb_test(')
           @edits[rel].add(m.end(1), m.end(1), ')')
           rewrite(rel, m.begin(0), nm, "!mrb_test(#{nm})", TRUTH_TEST_CAVEAT)
           next
         end
-        refuse(rel, m.begin(0), nm, "stuck point (VALUE truth test): !#{nm}#{m[2] ? '(...)' : ''} tests a VALUE, a struct in the fork (include/mruby/boxing_no.h); CRuby's ! tests the word (Qfalse is zero), which has no exact struct test")
+        refuse(rel, m.begin(0), nm, "stuck point (VALUE truth test): !#{nm}#{m[3] ? '(...)' : ''} tests a VALUE, a struct in the fork (include/mruby/boxing_no.h); CRuby's ! tests the word (Qfalse is zero), which has no exact struct test")
       end
     end
   end
@@ -6206,6 +6238,27 @@ use_problem = lambda do |name, use|
     end
   end
 
+  # A tracked class variable (struct RClass *) used as a whole value on the right of an assignment to a VALUE (a mrb_value declaration
+  # or a non-class variable) is the class's VALUE: mrb_obj_value(name) (ffi's StructLayout.c: mrb_value ffi_Type = rbffi_TypeClass).
+  def class_as_value_pass
+    @files.each_key do |rel|
+      masked = @files[rel]['masked']
+      masked.to_enum(:scan, /(\bmrb_value[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*|(?<![\w$.>*])([A-Za-z_]\w*)[ \t]*=(?![=]))[ \t]*([A-Za-z_]\w*)[ \t]*;/).each do
+        m = Regexp.last_match
+        lhs = m[2] || m[3]
+        rhs = m[4]
+        next unless @class_vars.include?(rhs)
+        next if lhs && @class_vars.include?(lhs)
+        next if in_dead_init(rel, m.begin(0))
+        r0 = m.begin(4)
+        next if @edits[rel].overlapping(r0, m.end(4)).any?
+        @edits[rel].add(r0, r0, 'mrb_obj_value(')
+        @edits[rel].add(m.end(4), m.end(4), ')')
+        rewrite(rel, r0, rhs, "mrb_obj_value(#{rhs})", 'a class variable (struct RClass *) as a VALUE: its class value (mrb_obj_value)')
+      end
+    end
+  end
+
   # `v ? a : b` with a VALUE condition (a local, parameter or struct member, as json's `state->indent ? state->indent : ...`): CRuby
   # tests the word, which the fork's VALUE (a struct, include/mruby/boxing_no.h) has no form for. Refused, not converted. Only a
   # condition that starts its expression (after ( , = ! & | : ? or return) is judged: the condition is then the whole operand.
@@ -6918,6 +6971,8 @@ use_problem = lambda do |name, use|
       # rewrite covers it: check_refs marks an identifier of the header name (ruby/encoding.h has the name encoding) as a
       # direct use of a registered method called encoding, and that marker would otherwise overlap this rewrite (apply
       # raises on any overlap, so only inputs that already failed are changed)
+      # extconf.h is the build's configuration header, written by running the gem's extconf.rb (create_header): it is not in the
+      # gem. Its defines are the corpus flags (--define), so the directive is replaced by a comment (ffi's Thread.h, Struct.h).
       if @includes.key?(inc) || DROP_INCLUDES.key?(inc) || inc == 'ruby/encoding.h'
         ed.drop(ed.overlapping(m.begin(0), m.end(0)))
       end
@@ -6946,6 +7001,13 @@ use_problem = lambda do |name, use|
           end
         end
       end
+    end
+    # 1a. extconf.h: the build's configuration header, written by running the gem's extconf.rb (create_header); not in the gem. Its
+    # defines are corpus flags (--define), so the directive is a comment (ffi's Thread.h, Struct.h).
+    finditer(/#[ \t]*include[ \t]*"extconf\.h"/, text).each do |m|
+      next if masked[m.begin(0)] != '#' || include_in_tree?(rel, 'extconf.h')
+      ed.drop(ed.overlapping(m.begin(0), m.end(0)))
+      ed.add(m.begin(0), m.end(0), '/* extconf.h: the build configuration, written by extconf.rb; its defines are corpus flags */')
     end
     # 1b. a quoted include that names a header outside the extension directory ("../json.h": the converter reads only the
     # extension root, so the header is not in the output tree). The compile check stops at the first such include, so the
@@ -7059,6 +7121,17 @@ end
         @decl_name_pos << [rel, d[:start]]
         rewrite(rel, d[:start], "VALUE #{d[:name]}", "struct RClass *#{d[:name]}")
       end
+    end
+    # 3b. an extern declaration of a tracked class variable (ffi's Type.h: extern VALUE rbffi_TypeClass) is the class's struct
+    # RClass * everywhere the variable is defined and used as a class: the header declares the same type as its definition
+    @files[rel]['masked'].to_enum(:scan, /\bextern[ \t]+VALUE[ \t]+([A-Za-z_]\w*)[ \t]*;/).each do
+      m = Regexp.last_match
+      name = m[1]
+      next unless @class_vars.include?(name)
+      next if @edits[rel].overlapping(m.begin(0), m.end(0)).any?
+      @decl_name_pos << [rel, m.begin(0)]
+      ed.add(m.begin(0), m.end(0), "extern struct RClass *#{name};")
+      rewrite(rel, m.begin(0), "VALUE #{name}", "struct RClass *#{name}")
     end
     # 4. helper call sites get the mrb argument
     header_spans = @decls.select { |d| d['file'] == rel }.map { |d| [d['hstart'], d['hend']] }
@@ -9459,7 +9532,8 @@ end
       (@warnings ||= []) << { 'file' => rel, 'line' => line_of(text, s), 'api' => 'rb_require',
                               'reason' => "feature '#{feature}' has no providing gem in api_map.json require_gems: it must be provided by a built gem" }
     end
-    ed.add(nxt + 1, nxt + 1, 'mrb, ')
+    # the state of this context (the global in a function without a state parameter, as ffi's bigdecimal_load)
+    ed.add(nxt + 1, nxt + 1, "#{mrb_tok(rel, s)}, ")
     rewrite(rel, s, 'rb_require', 'rb_require', "the fork's require (mrbgems/mruby-require): feature '#{feature}'#{gem ? " is provided by #{gem}" : ''}")
   end
 
@@ -10581,6 +10655,7 @@ end
     value_cast_integer_stuck_pass
     value_cast_int_param_stuck_pass
     value_ternary_operand_pass
+    class_as_value_pass
     value_logical_operand_pass
     io_field_stuck_pass
     value_cast_zero_pass

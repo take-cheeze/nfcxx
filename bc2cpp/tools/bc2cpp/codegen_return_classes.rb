@@ -1085,7 +1085,9 @@ class CodeGen
 
     bits.map do |bit|
       klass = return_class_name_of_bit(bit)
-      candidate = closed_world_exact_target(name, klass)
+      candidate = closed_world_exact_target(name, klass) ||
+                  closed_world_inherited_target(name, klass) ||
+                  class_world_exact_target(name, klass)
       return nil unless direct_callable?(candidate, argc)
       return nil if @only_owners && !@only_owners.include?(candidate.owner) && !@other_owners&.include?(candidate.owner)
 

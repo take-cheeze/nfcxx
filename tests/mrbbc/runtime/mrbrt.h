@@ -110,6 +110,7 @@ void mrbbc_errinfo_get(MV *dst);
 void mrbbc_errinfo_push(const MV *exc);
 void mrbbc_errinfo_pop(void);
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
+void mrbbc_ensure_enter(MV *dst, const MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
@@ -134,8 +135,21 @@ typedef struct MrbbcGCFrame {
   long n;
   void *pin;
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
+  void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
+  void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
 } MrbbcGCFrame;
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
+/* A frame on the heap of n values, nil-filled: it is registered like mrbbc_gc_enter and its owner is kept by the record, so a
+ * closure made in it (mrbbc_clo_own_top) can outlive the call. Returns the frame. */
+MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n);
+/* The closure blk keeps the frame of the innermost record, when that record is the frame blk was made in. */
+void mrbbc_clo_own_top(const MV *blk);
+/* A block's heap frame: as mrbbc_gc_enter_heap, and the record keeps the closure entered last by mrbbc_blk_enter. */
+MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n);
+void mrbbc_blk_enter(const MV *blk);
+/* A block made by a block, with its owners taken from the running block (the record's closure): the frame of the record,
+ * the running block's home and frame, and its disp owners (nd of them). */
+void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
@@ -458,6 +472,9 @@ enum mrbbc_ivar_op { MRBBC_IVAR_GET, MRBBC_IVAR_SET, MRBBC_IVAR_DEFINED };
 int mrbbc_name_is(const MV *name, const char *s);
 int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw);
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((noreturn));
+/* A call to a builtin of one class (String or Array) at a count outside its arity: ArgumentError for that class, NoMethodError for
+ * any other receiver (mrbbc_arity_fail in mrbrt.c). */
+void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);

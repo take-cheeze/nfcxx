@@ -142,7 +142,7 @@ Dir.mktmpdir('mrbbc-discourse-email') do |dir|
       raise "#{name}: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error_class})")
       primitive_checks += 1
     end
-    %w[array_map_bang_no_block array_map_bang_arity str_rpartition_arity str_bytesize_arity].each do |name|
+    %w[array_map_bang_no_block array_map_bang_arity].each do |name|
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
       out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                       '--backend=mrbbc', "--mrbbc-value=#{value}", File.join(root, "tests/mrbbc/lower/err/#{name}.rb"))

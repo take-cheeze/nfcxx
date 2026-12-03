@@ -78,9 +78,10 @@ module ShardColocate
     namers = Hash.new { |h, k| h[k] = Set.new }
     refs = Hash.new { |h, k| h[k] = [] }
     wrapper_names = items.each_with_object(Set.new) { |it, s| s << it[:name] if it[:function] && !it[:impl] }
-    items.each { |it| scan(it, defs, refs, namers, wrapper_names) }
-    outside = outside_names(prelude, hooks)
     local = unit_local_names(units, items)
+    local_names = local[:types] | local[:inline]
+    items.each { |it| scan(it, defs, refs, namers, wrapper_names, local_names) }
+    outside = outside_names(prelude, hooks)
     eligible = {}
     defs.each do |name, d|
       next if keep.include?(name) || outside.include?(name) || !copy_safe?(d)
@@ -187,12 +188,12 @@ module ShardColocate
   end
 
   # Records each reference to a compiled `_impl` (refs) and, for wrapper names, the items naming them (namers).
-  def scan(item, defs, refs, namers, wrapper_names = nil)
+  def scan(item, defs, refs, namers, wrapper_names = nil, local_names = nil)
     ids = item[:impl] ? item[:ids] : nil
     iname = item[:name]
     item[:code].each_with_index do |line, k|
       line.scan(ShardOutput::IDENT_NOCAP) do |name|
-        ids << name if ids
+        ids << name if ids && (!local_names || local_names.include?(name))
         namers[name] << iname if name != iname && (!wrapper_names || wrapper_names.include?(name))
         next unless defs.key?(name)
         next if name == iname && k.zero?

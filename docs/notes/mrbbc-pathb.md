@@ -535,7 +535,8 @@ unchanged when no handler is active.
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
-Refused: an `ensure` with a `break` or `next` out of its body, a rescue or ensure in a class body (a block's is lowered, see
+An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
+jumps" below). Refused: a rescue or ensure in a class body (a block's is lowered, see
 tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
 a region from outside it other than to its first instruction, `Exception.new` and custom
 exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
@@ -555,17 +556,25 @@ subclasses; a bare `rescue` catches StandardError, and a clause for a subclass l
 `rescue Exception => e`, and `rescue XErr => e` with a custom message. A bare `raise` in a rescue clause re-raises the rescued
 error (its class and message, through `mrbbc_reraise` of the region's `rerr`), and a `raise` outside any rescue clause is
 RuntimeError with an empty message, as CRuby's. The clause's code is [rt, end) of a single rescue, where end is the target of
-the body's exit jump. Still refused: a rescue nested in a rescue clause or in
-a body (two or more catch entries: "refused: NAME has a catch table (N entries)"); a bare `raise` in a rescue clause of a
-rescue inside an ensure ("... in a rescue clause of a rescue inside an ensure is not lowered yet").
+the body's exit jump. Nested rescue (a rescue in a rescue clause, in a body, or in a block) is lowered; see "Nested rescue"
+below. Still refused: a bare `raise` in a rescue clause of a rescue inside an ensure ("... in a rescue clause of a rescue
+inside an ensure is not lowered yet").
 
 `$!` (`tests/bc2cpp/mrbbc_rescue_gaps.rb`, tests/mrbbc/rescue_gaps/program.rb). A single rescue's clause pushes its exception
 when EXCEPT matches it (`mrbbc_errinfo_push`) and pops on every edge that leaves it: the fall-through at its end, a jump to a pc
 outside [rt, end), a return, a break and a block's return; mrbbc_protect restores the depth a raise leaves behind. So `$!` is
 the rescued exception inside the clause, in the rescue modifier, and in any method or block the clause calls (a bare `raise`
-there re-raises it, as CRuby does); it is nil after the clause and at the top level. Refused: `$!` in a rescue clause of a rescue inside an ensure, in an ensure clause, and in a single rescue whose clause end is
-not known (no jump past the clause); assignment to `$!` stays refused ("refused: global '$!' is not lowered yet"). Known
-difference: `$!` in an ensure clause is refused rather than the pending exception.
+there re-raises it, as CRuby does); it is nil after the clause and at the top level. Refused: `$!` in a rescue clause of a rescue inside an ensure, in a block's ensure clause, and in a single rescue whose clause end is
+not known (no jump past the clause); assignment to `$!` stays refused ("refused: global '$!' is not lowered yet").
+
+An ensure alone (a method or the main program; `tests/bc2cpp/mrbbc_ensure_errinfo.rb`, tests/mrbbc/ensure_errinfo/program.rb) is
+the same kind of clause: [rt, the end of its RAISEIF). EXCEPT there calls `mrbbc_ensure_enter`, which pushes the pending error's
+exception when the body raised (`mrbbc_rescue_class` makes it), or the current `$!` when it did not, so `$!` is the pending
+exception during an exception, nil on a normal exit, and the enclosing rescue's exception when a rescue clause calls the method.
+The push is popped on each edge that leaves the clause (a return, a break, a jump out, the fall-through past the RAISEIF); a
+raise out of it is undone by mrbbc_protect. A block's ensure is still refused ("refused: $! in a rescue clause of a rescue
+inside an ensure, or in a block's ensure clause, is not lowered yet"), because its pending exits (retpend) are held in the
+block's frame. Still refused: `$!` in a rescue clause of a rescue inside an ensure (two regions).
 
 `Class#name` (Module#name, frozen) returns the name of a class or module: builtin (`ArgumentError`), nested (`Outer::Inner`),
 the encoding errors (`Encoding::UndefinedConversionError`) and the program's own; nil for a Struct class no constant has named yet.
@@ -577,8 +586,11 @@ target (the code point has at least four hex digits); `"\xC3" on US-ASCII` for a
 `"\x80" on UTF-8` for a lone UTF-8 byte that no sequence starts with; `"\xC3" from ASCII-8BIT to UTF-8` for the first BINARY
 byte converted to UTF-8, and `"\xC3" to UTF-8 in conversion from ASCII-8BIT to UTF-8 to US-ASCII` to US-ASCII;
 `incompatible character encodings: UTF-8 and BINARY (ASCII-8BIT)` (in the operands' order) for `+` and the pad of
-center/ljust/rjust. Not matched, and still the generic text ("invalid byte sequence in UTF-8"): an incomplete UTF-8 sequence
-(CRuby: `incomplete "\xE3\x81" on UTF-8`) and a truncated one followed by another byte (`"\xE3\x81" followed by "x" on UTF-8`).
+center/ljust/rjust. A UTF-8 lead byte whose sequence breaks is matched too: `incomplete "\xE3\x81" on UTF-8` when the string ends
+inside the sequence, and `"\xE3\x81" followed by "A" on UTF-8` when the next byte breaks it (the subpart as the lead byte takes
+it, then that one byte dumped as String#dump would: `"\n"`, `"\""`, `"\x01"`, `"\xE3"`). Both are checked exactly by
+`tests/bc2cpp/mrbbc_encoding_errors.rb` (the probe's `invalid_text` forms in tests/mrbbc/encoding_errors/program.rb, US-ASCII
+target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-ASCII (the source is always named UTF-8).
 
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
@@ -1200,9 +1212,54 @@ with `io.read`, and the Array/Hash primitives `reverse`, `reverse_each`, `each_w
 closed default proc are lowered here too. A block call's fall-through out of a protected region goes through the region's
 exit trampoline, as every other exit does.
 
-Still refused: nested rescue clauses (a rescue inside another rescue's region, or a `break` out of a region in a loop),
-an `ensure` with a `rescue` in the same method (two catch entries, which needs nested regions), an `ensure` with a jump out
-of its body, and catch tables with several handlers. `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
+Nested rescue regions are lowered (see "Nested rescue" below). Still refused: an `ensure` with a `rescue` in the same method
+and a rescue nested in one (its catch tables are not all rescues, which the nested mode needs), a `retry` out of a rescue clause
+inside an ensure, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+`ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
+
+### Ensure jumps
+
+An `ensure` alone (a catch table of one type 1 entry) in a method or the main program lowers a `break` or `next` out of its body
+past the clause, as the rescue inside an ensure does: the jump is held in retpend as target + 2 (0 is the normal exit and 1 a
+return), the clause runs, and its exit (the instruction after the clause's RAISEIF, a JMP or the code that follows) takes the
+held jump. A `return` out of the body holds retpend 1, and the clause's exit goes to the trailing RETURN of the handler, which
+returns the value in ret. This fixes a silent wrong value: a `return` from an ensure body in a `while` loop used to fall
+through the clause's back edge and the loop went on (CRuby returns). The same exit check now applies to a rescue inside an
+ensure in a method, which had the same loop bug. Covered by `ensure_jumps` in `tests/bc2cpp/mrbbc_rescue_regions.rb` (break,
+next, return in loops, the main program's loop, and a rescue-in-ensure return in a loop), compared with CRuby in 3 layouts,
+default/stress GC. A `retry` out of a rescue clause inside an ensure stays refused ("refused: a jump out of an ensure-protected
+body"). A rescue nested in an ensure's body is still refused by its catch table count.
+
+### Nested rescue
+
+A method, the main program or a block whose catch table has several `rescue` (type 0) handlers is lowered with one protected
+region per handler (`nested_regions` in mrb_lower.cpp). The regions nest as their ranges do: a region inside another is run by the
+outer region's own function, with its own record, and its handler (in the outer region's clause, or in the body of the
+outer region) reads the shared error record (word 64 of each record; word 88 in a block, whose words 40 to 80 are its argc,
+frame, home, disp, retval and rethome). An exit from a nested region goes out through the trampolines of its parent.
+
+Each rescue clause pushes its exception as `$!` when it starts (EXCEPT) and pops on every edge that leaves it, as a single
+rescue does. The pops are counted per edge (`pops` in lower_irep): an edge leaves each clause that holds its source and not its
+target, so an inner clause's exit inside an outer clause pops one, and a return or a `break` out of both pops both. A raise out
+of a region restores the `$!` stack to the value the region started with (mrbbc_protect); a region that completes keeps what its
+body left, because a body inside an enclosing clause pops that clause on its own exit edges. A bare `raise` in a nested clause
+re-raises `$!`, the innermost exception (`mrbbc_raise_call`), not the single rescue's recorded error.
+
+A block's pending return or break out of a nested region is held by the region's epilogue (status 2 or 3, `mrbbc_unwind_hold`),
+and the nested dispatch releases it into the parent (`mrbbc_unwind_release`), as a single block region does. Regions that start at
+the same pc nest: a jump from outside to that pc enters the outermost of them, whose protect call is in the code that jumps
+(a `break if` in front of a `begin` that opens two of them, for example).
+
+Covered by `tests/bc2cpp/mrbbc_nested_rescue.rb` (tests/mrbbc/nested_rescue/program.rb, compared with CRuby 4.0.6 in 3 layouts,
+default/stress GC): a rescue inside a rescue clause (the inner clause's own class, `$!` restored to the outer exception after
+it, an exception raised from it reaching the outer region, a `return` and a bare `raise` from it), a rescue in a rescue's body,
+the same in a block (including `return` from the block out of a nested region, `break` out of one, `next`), `retry` in a nested
+rescue, a `break` out of a loop from nested clauses, and a `$!` read in a method called from a nested clause.
+
+Still refused: a bare `raise` in a clause of a rescue whose end is not known (no jump past the clause), and `$!` in such a clause
+("refused: $! in a rescue clause whose end is not known is not lowered yet"); `$!` in a clause of a rescue inside an ensure (above).
+A catch table with an `ensure` and several rescues stays refused ("refused: a method NAME has a catch table (N entries ...)"; the
+same for a block or the main program, with its own wording), as does a rescue in a class body.
 
 ## Deviations from mruby
 

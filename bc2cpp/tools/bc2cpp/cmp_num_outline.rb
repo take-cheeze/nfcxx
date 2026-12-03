@@ -58,7 +58,12 @@ module CmpNumOutline
   CPP
 
   # `if (fixnum pair) {...} else ` is +fixnum_arm+; the helper's answer lands in `dest`, the fallback runs on undef.
-  def dispatch(fixnum_arm, sym, dest, left, right, fallback, negate: false)
+  # When +proven_numeric+ is true (ordering op with both operands proven Integer|Float), the helper never returns undef.
+  def dispatch(fixnum_arm, sym, dest, left, right, fallback, negate: false, proven_numeric: false)
+    if proven_numeric && !negate
+      return "#{fixnum_arm}{\n  #{dest} = #{helper(sym)}(M, #{left}, #{right});\n}\n"
+    end
+
     answer = negate ? 'mrb_bool_value(mrb_false_p(bc2cpp_nt))' : 'bc2cpp_nt'
     "{ mrb_value bc2cpp_nt;\n#{fixnum_arm}if (!mrb_undef_p(bc2cpp_nt = #{helper(sym)}(M, #{left}, #{right}))) {\n  " \
       "#{dest} = #{answer};\n} else {\n#{fallback.chomp}\n}\n}\n"

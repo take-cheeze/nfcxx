@@ -1389,6 +1389,9 @@ typedef struct Clo {
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
 
+/* The block mrbbc_blk_enter set for the block function it is about to call (consumed by mrbbc_gc_enter_block). */
+static Clo *entering_clo = NULL;
+
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
   Clo *c = gc_alloc(GC_CLO, sizeof(Clo));
   long k;
@@ -5443,6 +5446,43 @@ static long utf8_subpart(const char *p, long n) {
   return len;
 }
 
+/* The length of the UTF-8 sequence a lead byte starts (1 for a byte no sequence starts with). */
+static long utf8_need(unsigned char lead) {
+  if (lead >= 0xC2 && lead <= 0xDF) return 2;
+  if (lead >= 0xE0 && lead <= 0xEF) return 3;
+  if (lead >= 0xF0 && lead <= 0xF4) return 4;
+  return 1;
+}
+
+/* The len bytes at s as String#dump shows them in a message (the escapes of \" \\ \n \r \t \f \v \b \a \e, \xHH for the other
+ * bytes that are not printable ASCII), into dst. Each byte takes at most four characters, so dst holds up to 4 * len. */
+static void bytes_dump(char *dst, size_t cap, const char *s, long len) {
+  size_t o = 0;
+  long k;
+  for (k = 0; k < len; k++) {
+    unsigned char c = (unsigned char)s[k];
+    char tmp[8];
+    switch (c) {
+      case '"': case '\\': snprintf(tmp, sizeof tmp, "\\%c", c); break;
+      case '\n': snprintf(tmp, sizeof tmp, "\\n"); break;
+      case '\r': snprintf(tmp, sizeof tmp, "\\r"); break;
+      case '\t': snprintf(tmp, sizeof tmp, "\\t"); break;
+      case '\f': snprintf(tmp, sizeof tmp, "\\f"); break;
+      case '\v': snprintf(tmp, sizeof tmp, "\\v"); break;
+      case '\b': snprintf(tmp, sizeof tmp, "\\b"); break;
+      case '\a': snprintf(tmp, sizeof tmp, "\\a"); break;
+      case 033: snprintf(tmp, sizeof tmp, "\\e"); break;
+      default:
+        if (c >= 0x20 && c < 0x7F) snprintf(tmp, sizeof tmp, "%c", c);
+        else snprintf(tmp, sizeof tmp, "\\x%02X", c);
+    }
+    if (o + strlen(tmp) + 1 > cap) break;
+    memcpy(dst + o, tmp, strlen(tmp));
+    o += strlen(tmp);
+  }
+  dst[o] = '\0';
+}
+
 /* The code point of a well-formed UTF-8 sequence of len bytes (utf8_span checked it). */
 static unsigned long utf8_codepoint(const char *p, long len) {
   const unsigned char *u = (const unsigned char *)p;
@@ -5480,12 +5520,21 @@ static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, 
       if (span < 0) {
         /* an invalid subpart: replaced by the target's replacement (the one "?" per subpart, as U+FFFD cannot be stored) */
         if (!inv) {
-          /* CRuby's message for a lone byte that no sequence starts with ("\xFF" on UTF-8); the other invalid forms (an
-           * incomplete or a followed sequence) keep the generic text */
+          /* CRuby's texts: a lone byte that no sequence starts with ("\xFF" on UTF-8); a lead byte whose sequence the string
+           * ends inside (incomplete "\xE3\x81" on UTF-8); and a lead byte whose sequence the next byte breaks (the subpart
+           * followed by that byte, dumped as String#dump would: "\xE3\x81" followed by "A" on UTF-8) */
           unsigned char b = (unsigned char)p[i];
-          char msg[96];
-          if (utf8_subpart(p + i, n - i) == 1 && (b < 0xC2 || b > 0xF4)) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
-          else snprintf(msg, sizeof msg, "invalid byte sequence in UTF-8");
+          long len = utf8_subpart(p + i, n - i);
+          char msg[96], bytes[40], next[16];
+          if (b < 0xC2 || b > 0xF4) snprintf(msg, sizeof msg, "\"\\x%02X\" on UTF-8", b);
+          else if (i + len == n && len < utf8_need(b)) {
+            bytes_dump(bytes, sizeof bytes, p + i, len);
+            snprintf(msg, sizeof msg, "incomplete \"%s\" on UTF-8", bytes);
+          } else {
+            bytes_dump(bytes, sizeof bytes, p + i, len);
+            bytes_dump(next, sizeof next, p + i + len, 1);
+            snprintf(msg, sizeof msg, "\"%s\" followed by \"%s\" on UTF-8", bytes, next);
+          }
           mrbbc_raise("Encoding::InvalidByteSequenceError", msg);
         }
         buf_put(out, "?", 1);
@@ -6442,6 +6491,29 @@ static void send_fail(const MV *recv, const char *key, int pub) {
 }
 
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub); }
+
+/* The arities of the builtins that exist on one class only (the lowering sends a count outside them here, see lower_send). */
+void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
+  static const struct {
+    int tag;
+    const char *name;
+    long lo, hi; /* hi -1: any number from lo */
+  } tbl[] = {
+      {MRBBC_STR, "bytesize", 0, 0},   {MRBBC_STR, "byteslice", 1, 2}, {MRBBC_STR, "chomp", 0, 1},
+      {MRBBC_STR, "ord", 0, 0},        {MRBBC_STR, "rpartition", 1, 1}, {MRBBC_STR, "setbyte", 2, 2},
+      {MRBBC_STR, "split", 0, 2},      {MRBBC_STR, "strip", 0, 0},     {MRBBC_ARY, "join", 0, 1},
+      {MRBBC_ARY, "pop", 0, 1}};
+  size_t k;
+  for (k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {
+    char msg[96];
+    if (tag_of(recv) != tbl[k].tag || strcmp(tbl[k].name, name) != 0) continue;
+    if (tbl[k].lo == tbl[k].hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, tbl[k].lo);
+    else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", given, tbl[k].lo, tbl[k].hi);
+    if (given < tbl[k].lo || (tbl[k].hi >= 0 && given > tbl[k].hi)) mrbbc_raise("ArgumentError", msg);
+    break;
+  }
+  no_method(name, recv);
+}
 
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   char buf[256];
@@ -8717,7 +8789,54 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->n = n;
   f->pin = NULL;
   f->alias_owner = NULL;
+  f->own = NULL;
+  f->clo = NULL;
   gc_top = f;
+}
+
+MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
+  MV *fr = (MV *)mrbbc_frame_alloc(n);
+  mrbbc_gc_enter(f, fr, n);
+  f->own = fr;
+  return fr;
+}
+
+void mrbbc_clo_own_top(const MV *blk) {
+  Clo *c;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  if (gc_top == NULL || gc_top->own == NULL) return;
+  c = clo_of(blk);
+  if (c->frame != gc_top->base) return;
+  c->frame_o = gc_top->own;
+  c->home_o = gc_top->own;
+}
+
+void mrbbc_blk_enter(const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  entering_clo = clo_of(blk);
+}
+
+MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n) {
+  MV *fr = mrbbc_gc_enter_heap(f, n);
+  f->clo = entering_clo;
+  entering_clo = NULL;
+  return fr;
+}
+
+void mrbbc_clo_own_nested(const MV *blk, long nd) {
+  MrbbcGCFrame *f = gc_top;
+  Clo *run, *c;
+  long k;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  if (nd < 0 || nd + 1 > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
+  if (f == NULL || f->own == NULL || f->clo == NULL) return;
+  c = clo_of(blk);
+  if (c->frame != f->base) return;
+  run = (Clo *)f->clo;
+  c->frame_o = f->own;
+  c->home_o = run->home_o;
+  c->disp_o[0] = run->frame_o;
+  for (k = 0; k < nd; k++) c->disp_o[k + 1] = run->disp_o[k];
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
@@ -8783,6 +8902,21 @@ void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error) {
 
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
   if (mrbbc_truthy_ptr(pending)) mrbbc_reraise(error);
+}
+
+/* The start of an ensure alone (the lowering pops the push on each edge that leaves the clause, as a rescue clause does): $! is the
+ * pending error's exception while the clause runs with one (CRuby's $! in an ensure during an exception), and the $! the clause
+ * started with otherwise. flag gets the same EXCEPT value as mrbbc_ensure_flag. */
+void mrbbc_ensure_enter(MV *flag, const MrbbcCallError *error) {
+  errinfo_setup();
+  if (error->kind[0] == '\0') {
+    mrbbc_set_nil(flag);
+    mrbbc_errinfo_push(&errinfo_cur);
+    return;
+  }
+  mrbbc_rescue_class(flag, error);  /* flag is a register, so the exception is rooted while it is made */
+  mrbbc_errinfo_push(flag);
+  mrbbc_set_bool(flag, 1);
 }
 
 /* A rescue inside an ensure (mrb_lower.cpp): the rescue clause's region clears rerr when it starts, so the body's error is
@@ -9061,6 +9195,8 @@ static void scan_frames(void) {
     long k;
     for (k = 0; k < f->n; k++) mark_value(&f->base[k]);
     if (f->pin != NULL) mark_obj(f->pin);
+    if (f->own != NULL) mark_obj(f->own);
+    if (f->clo != NULL) mark_obj(f->clo);
   }
   for (i = 0; i < protect_n; i++) mark_value(protected[i]);
 }
@@ -9241,9 +9377,13 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   unwind_break = previous_break;
   unwind_home = previous_home;
   unwind_value = saved_value[0];
-  /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with */
-  errinfo_n = previous_errinfo_n;
-  errinfo_cur = saved_value[1];
+  /* a raise out of a rescue clause leaves it without its pops: $! is the value the region started with. A region that
+   * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
+   * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
+  if (failed) {
+    errinfo_n = previous_errinfo_n;
+    errinfo_cur = saved_value[1];
+  }
   return !failed;
 }
 

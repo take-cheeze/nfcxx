@@ -284,7 +284,9 @@ module PathbEgraph
   # Number of `let`s in a function, and how many of them are pure (removable when unused).
   def self.let_counts(efn)
     lets = efn.blocks.values.flat_map { |b| b[:instrs].select { |i| head(i) == "let" } }
-    [lets.size, lets.count { |i| pure_rv?(i[3]) }]
+    pure_n = 0
+    lets.each { |i| pure_n += 1 if pure_rv?(i[3]) }
+    [lets.size, pure_n]
   end
 
   # ---- the optimizer: one e-graph per basic block --------------------------------------------------------------
@@ -314,7 +316,13 @@ module PathbEgraph
       @fresh = 0
       @stats = Hash.new(0)
       @read_slots = {}  # slot keys that some instruction reads or takes the address of (see dead_stores)
-      fn.blocks.each_value { |blk| blk[:instrs].each { |i| collect_slot_reads(i, @read_slots) } }
+      @def_expr = {}    # register => RHS of its defining let (for cross-block branch fact extraction)
+      fn.blocks.each_value do |blk|
+        blk[:instrs].each do |i|
+          collect_slot_reads(i, @read_slots)
+          @def_expr[i[1]] = i[3] if head(i) == "let"
+        end
+      end
       analyze_addresses
     end
 
@@ -328,15 +336,40 @@ module PathbEgraph
       # Reverse postorder: a dominator is processed before the blocks it dominates, so a register it replaced
       # is already known (see reg_class).
       rpo = PathbEgraph.reverse_postorder(@fn)
-      preds, = PathbEgraph.idoms(@fn, rpo)
+      preds, idom = PathbEgraph.idoms(@fn, rpo)
       # A block with one predecessor starts with the memory the predecessor ends with: every path to it goes through
       # that predecessor, and it comes before the block in reverse postorder. A block with several predecessors starts
       # with the locations that all of them hold the same register for (merged_memory).
+      # Flow-sensitive contextual equalities (from condbr/switch) flow along unique-predecessor edges and
+      # immediate dominators in RPO.
       @mem_out = {}
+      @block_facts = { 0 => [] }
+      @edge_facts = {}
+      @edge_local_subst = {}
       rpo.each do |b|
         inherited = preds[b].size == 1 ? @mem_out[preds[b][0]] : merged_memory(preds[b])
-        out[b] = block(@fn.blocks[b], inherited)
+        facts = if b == 0
+                  []
+                elsif preds[b].size == 1
+                  p = preds[b][0]
+                  (@block_facts[p] || []) + (@edge_facts[[p, b]] || [])
+                else
+                  @block_facts[idom[b]] || []
+                end
+        @block_facts[b] = facts
+        out[b] = block(@fn.blocks[b], inherited, facts, b)
         @mem_out[b] = @mem
+        record_edge_facts(b, out[b][:term])
+      end
+      unless @edge_local_subst.empty?
+        out.each_value do |blk|
+          blk[:phis].each do |ph|
+            ph.inc.each do |p, v|
+              lsub = @edge_local_subst[p]
+              ph.inc[p] = subst_with(v, lsub) if lsub && !lsub.empty?
+            end
+          end
+        end
       end
       passes.each do |name|
         lets = lets_of(out)
@@ -373,7 +406,7 @@ module PathbEgraph
 
     # ---- per block ---------------------------------------------------------------------------------------------
 
-    def block(blk, inherited = nil)
+    def block(blk, inherited = nil, facts = [], blk_id = nil)
       @nodes = []
       @parent = []
       @cty = {}
@@ -391,17 +424,21 @@ module PathbEgraph
       dead = dead_stores(blk[:instrs])
       @stats[:stores_removed] += dead.size
       blk[:phis].each { |ph| @rc[ph.name] = leaf(ph.name) }
+      seed_facts(facts) unless facts.empty?
+      pre_leaves = {}
+      @rc.each_key { |r| pre_leaves[r] = true }
       blk[:instrs].each do |i|
         memory_step(i)
         classify(i) if head(i) == "let"
       end
       saturate
+      local_subst = build_local_subst(facts, pre_leaves)
       @memo_best = {}
       blk[:instrs].each_with_index do |ins, idx|
         next if dead[idx]
 
         unless head(ins) == "let"
-          @out << subst_deep(ins)
+          @out << subst_with(subst_deep(ins), local_subst)
           next
         end
         r, t, rv = ins[1], ins[2], ins[3]
@@ -409,14 +446,113 @@ module PathbEgraph
         # A checked let that is neither folded nor available here is emitted as it was written: it stays where it
         # is, and only its operands are rewritten.
         if @opaque[r] || (@checked[r] && !@cval.key?(c) && !@bound.key?(c))
-          @out << ["let", r, t, subst_deep(rv)]
+          @out << ["let", r, t, subst_with(subst_deep(rv), local_subst)]
           @bound[c] = r
         else
           ensure_let(r, c)
         end
       end
+      term = subst_with(subst_deep(blk[:term]), local_subst)
+      @edge_local_subst[blk_id] = local_subst if blk_id && !local_subst.empty?
       # The phis are copies: the control-flow pass changes them, and the input function may be optimized again.
-      { phis: blk[:phis].map { |ph| Phi.new(ph.var, ph.name, ph.type, ph.inc.dup) }, instrs: @out, term: blk[:term] }
+      { phis: blk[:phis].map { |ph| Phi.new(ph.var, ph.name, ph.type, ph.inc.dup) }, instrs: @out, term: term }
+    end
+
+    def seed_facts(facts)
+      merged = false
+      facts.each do |lhs, rhs|
+        next unless reg?(lhs) && @types.key?(lhs)
+
+        c1 = find(operand_class(lhs))
+        c2 = if rhs.is_a?(Array)
+               find(hashcons("const", rhs[0], nil, [], rhs[1]))
+             elsif reg?(rhs) && @types.key?(rhs)
+               find(operand_class(rhs))
+             end
+        next unless c2 && c1 != c2
+        next unless sx(@cty[c1]) == sx(@cty[c2])
+        next if @cval.key?(c1) && @cval.key?(c2) && @cval[c1] != @cval[c2]
+
+        merged |= merge(c1, c2)
+      end
+      rebuild if merged
+    end
+
+    def build_local_subst(facts, pre_leaves)
+      return {} if facts.empty?
+
+      lsub = {}
+      facts.each do |lhs, rhs|
+        [lhs, rhs].each do |r|
+          next unless r.is_a?(String) && reg?(r) && @rc.key?(r)
+
+          c = find(@rc[r])
+          if @cval.key?(c)
+            lsub[r] = const_op(@cty[c], @cval[c])
+          elsif @bound.key?(c) && @bound[c] != r && pre_leaves.key?(@bound[c])
+            lsub[r] = @bound[c]
+          end
+        end
+      end
+      lsub
+    end
+
+    def subst_with(x, lsub)
+      return x if lsub.empty?
+
+      case x
+      when Array then x.map { |y| subst_with(y, lsub) }
+      when String then lsub.fetch(x, x)
+      else x
+      end
+    end
+
+    def record_edge_facts(b, term)
+      case term[0]
+      when "condbr"
+        cond, t_arm, f_arm = term[1], term[2], term[3]
+        return if t_arm == f_arm || !reg?(cond)
+
+        t_facts = []
+        f_facts = []
+        cty = @types[cond]
+        t_facts << [cond, ["bool", 1]] if cty == "bool"
+        f_facts << [cond, [cty, 0]] if cty == "bool" || int_ty?(cty)
+        if (def_rv = @def_expr[cond]) && def_rv.is_a?(Array)
+          op = head(def_rv)
+          if (op == "eq" || op == "ne") && def_rv.size == 4 && (int_ty?(def_rv[1]) || def_rv[1] == "bool")
+            eq_fact = extract_eq_fact(def_rv[1], resolve(def_rv[2]), resolve(def_rv[3]))
+            if eq_fact
+              (op == "eq" ? t_facts : f_facts) << eq_fact
+            end
+          end
+        end
+        @edge_facts[[b, t_arm]] = t_facts unless t_facts.empty?
+        @edge_facts[[b, f_arm]] = f_facts unless f_facts.empty?
+      when "switch"
+        op, cases, dflt = term[1], term[2], term[3]
+        return unless reg?(op) && (int_ty?(@types[op]) || @types[op] == "bool")
+
+        counts = Hash.new(0)
+        cases.each { |_v, tgt| counts[tgt] += 1 }
+        counts[dflt] += 1
+        ty = @types[op]
+        cases.each do |v, tgt|
+          next unless counts[tgt] == 1 && tgt != dflt
+
+          @edge_facts[[b, tgt]] = [[op, [ty, canon(v, ty)]]]
+        end
+      end
+    end
+
+    def extract_eq_fact(ty, a, b)
+      if reg?(a) && reg?(b)
+        [a, b]
+      elsif reg?(a) && (cv = const_value(ty, b))
+        [a, cv]
+      elsif reg?(b) && (cv = const_value(ty, a))
+        [b, cv]
+      end
     end
 
     # Adds the let's value to the e-graph: a register copy shares its operand's class, a constant or a pure
@@ -511,23 +647,17 @@ module PathbEgraph
       elsif rv[0] == "const" && rv.size == 3 && rv[1] == t && float_type?(t) && rv[2].is_a?(String) &&
             float_literal?(rv[2])
         v = round_float(Float(rv[2]), t)
-        [t, v] if v.finite?
+        [t, v] if finite_float?(v)
       elsif rv[0] == "null" && rv.size == 2 && rv[1] == t && ptr_ty?(t)
         [t, 0]
       end
     end
 
+    def finite_float?(v) = v.is_a?(Float) && (v - v) == 0.0
+
     # A float constant's text: the shortest that reads back to the same value of its type (a `float` is read back
     # as single precision). Infinities have no text, so they are never constants.
-    def float_text(v, t)
-      return v.to_s if t == "double"
-
-      (1..9).each do |digits|
-        s = format("%.#{digits}g", v)
-        return s if round_float(Float(s), t) == v
-      end
-      format("%.9g", v)
-    end
+    def float_text(v, _t) = v.to_s
 
     def const_operand?(x)
       x.is_a?(Array) && %w[const null].include?(head(x)) && !const_value(x[1], x).nil?
@@ -604,7 +734,7 @@ module PathbEgraph
 
       a, b = b, a if b < a
       @parent[b] = a
-      @members[a].concat(@members.delete(b))
+      @members.delete(b).each { |nid| @members[a] << nid }
       if @cval.key?(b)
         raise Fail, "constants #{@cval[a]} and #{@cval[b]} merged" if @cval.key?(a) && @cval[a] != @cval[b]
 
@@ -650,7 +780,12 @@ module PathbEgraph
       status = :saturated
       loop do
         @changed = false
-        @nodes.size.times { |nid| apply_rules(nid) }
+        nid = 0
+        n_nodes = @nodes.size
+        while nid < n_nodes
+          apply_rules(nid)
+          nid += 1
+        end
         rebuild
         iters += 1
         break unless @changed
@@ -775,11 +910,12 @@ module PathbEgraph
       t = nd.ty
       case nd.op
       when "fadd", "fsub", "fmul", "fdiv"
-        return nil unless vals.size == 2 && float_type?(t) && nd.args[0] == t && vals.all?(Float)
+        return nil unless vals.size == 2 && float_type?(t) && nd.args[0] == t &&
+                          vals[0].is_a?(Float) && vals[1].is_a?(Float)
 
         a, b = vals
         r = round_float(a.send({ "fadd" => :+, "fsub" => :-, "fmul" => :*, "fdiv" => :/ }[nd.op], b), t)
-        r if r.finite?
+        r if finite_float?(r)
       when "fneg"
         return nil unless vals.size == 1 && float_type?(t) && nd.args[0] == t && vals[0].is_a?(Float)
 
@@ -788,16 +924,17 @@ module PathbEgraph
         return nil unless vals.size == 1 && float_type?(t) && vals[0].is_a?(Float)
 
         r = round_float(vals[0], t)
-        r if r.finite?
+        r if finite_float?(r)
       when "i2f", "u2f"
         return nil unless vals.size == 1 && float_type?(t) && int_ty?(cty(kids[0])) && vals[0].is_a?(Integer)
         return nil if vals[0].abs > 2**53
 
         r = round_float(vals[0], t)
-        r if r.finite?
+        r if finite_float?(r)
       when "lt.f", "le.f", "eq", "ne"
         ot = nd.args[0]
-        return nil unless vals.size == 2 && t == "bool" && float_type?(ot) && vals.all?(Float)
+        return nil unless vals.size == 2 && t == "bool" && float_type?(ot) &&
+                          vals[0].is_a?(Float) && vals[1].is_a?(Float)
 
         a, b = vals
         res = case nd.op
@@ -882,13 +1019,15 @@ module PathbEgraph
             m = @nodes[mid]
             next unless m.op == "wadd" && m.args[0] == t && m.kids.size == 2
 
-            2.times do |j|
+            j = 0
+            while j < 2
               inner = find(m.kids[1 - j])
               c1 = cval(m.kids[j])
-              next unless c1
-
-              n = const_class(t, canon(c1 + c2, t))
-              add_equal(c, hashcons("wadd", t, [t, KidRef.new(0), KidRef.new(1)], [inner, n])) if n
+              if c1
+                n = const_class(t, canon(c1 + c2, t))
+                add_equal(c, hashcons("wadd", t, [t, KidRef.new(0), KidRef.new(1)], [inner, n])) if n
+              end
+              j += 1
             end
           end
         end
@@ -946,7 +1085,13 @@ module PathbEgraph
     def analyze_addresses
       @roots = {}
       @escaping = {}
-      @all_escape = @fn.blocks.each_value.any? { |b| b[:instrs].any? { |i| calls_setjmp?(i) } }
+      @all_escape = false
+      @fn.blocks.each_value do |b|
+        if b[:instrs].any? { |i| calls_setjmp?(i) }
+          @all_escape = true
+          break
+        end
+      end
       changed = true
       while changed
         changed = false
@@ -1058,12 +1203,12 @@ module PathbEgraph
 
     # A store through an address of slot `root` may overlap any other location of that slot: those are forgotten.
     def kill_root(root, keep)
-      @mem.delete_if { |k, _| k != keep && root_key(k) == root }
+      @mem.keys.each { |k| @mem.delete(k) if k != keep && root_key(k) == root }
     end
 
     # The slots that escape lose their remembered values (a call or a pointer write may write them).
     def forget_escaping
-      @mem.delete_if { |k, _| @all_escape || @escaping.key?(root_key(k)) }
+      @mem.keys.each { |k| @mem.delete(k) if @all_escape || @escaping.key?(root_key(k)) }
     end
 
     # True when an instruction contains a read of memory (a load of any kind, a call).
@@ -1247,7 +1392,12 @@ module PathbEgraph
         v = cval(x)
         next unless v.is_a?(Integer) && v.positive?
 
-        k = v.bit_length - 1
+        k = -1
+        tmp = v
+        while tmp > 0
+          tmp >>= 1
+          k += 1
+        end
         next unless v == (1 << k) && k >= 1 && k <= w - 2
 
         n = const_class("int", k)
@@ -1376,7 +1526,7 @@ module PathbEgraph
           next if body.include?(b)
 
           body << b
-          stack.concat(preds[b] || [])
+          (preds[b] || []).each { |p| stack << p }
         end
         outside = (preds[h] || []).reject { |p| body.include?(p) }
         next unless outside.size == 1
@@ -1533,7 +1683,24 @@ module PathbEgraph
       return Integer(s, 10) if decimal_literal?(s)
       return nil unless hex_literal?(s)
 
-      s.start_with?("-") ? -s.delete("-")[2..].hex : s[2..].hex
+      neg = s.start_with?("-")
+      digits = neg ? s[3..] : s[2..]
+      val = 0
+      i = 0
+      n = digits.bytesize
+      while i < n
+        b = digits.getbyte(i)
+        d = if b >= 48 && b <= 57
+              b - 48
+            elsif b >= 97 && b <= 102
+              b - 87
+            else
+              b - 55
+            end
+        val = (val << 4) | d
+        i += 1
+      end
+      neg ? -val : val
     end
 
     # The br that a constant condbr or switch selects: a condbr takes its true arm when the value is nonzero; a
@@ -1590,7 +1757,7 @@ module PathbEgraph
       out.each do |b, blk|
         blk[:phis].each do |ph|
           before = ph.inc.size
-          ph.inc.select! { |p, _| preds[b].include?(p) }
+          ph.inc.keys.each { |p| ph.inc.delete(p) unless preds[b].include?(p) }
           changed ||= ph.inc.size != before
         end
       end
@@ -1765,13 +1932,18 @@ module PathbEgraph
           body << F("(store #{sx(types[i[1]])} #{slot_ref.call(i[1])} #{i[1]})")
         end
       end
+      prepend = []
       if id == 0
         fn.params[1..].each do |p|
-          body.unshift(F("(store #{sx(p[3])} #{slot_ref.call(p[1])} #{p[1]})")) if demoted[p[1]]
+          prepend << F("(store #{sx(p[3])} #{slot_ref.call(p[1])} #{p[1]})") if demoted[p[1]]
         end
       end
-      blk[:phis].each do |ph|
-        body.unshift(F("(let #{ph.name} #{sx(ph.type)} (load #{sx(ph.type)} #{slot_ref.call(ph.name)}))"))
+      blk[:phis].reverse_each do |ph|
+        prepend << F("(let #{ph.name} #{sx(ph.type)} (load #{sx(ph.type)} #{slot_ref.call(ph.name)}))")
+      end
+      unless prepend.empty?
+        body.each { |x| prepend << x }
+        body = prepend
       end
       blocks.each_value do |succ|
         succ[:phis].each do |ph|

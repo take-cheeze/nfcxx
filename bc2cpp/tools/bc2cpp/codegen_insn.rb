@@ -1243,7 +1243,11 @@ class CodeGen
     fixnum_pair = BranchHints.likely(fixnum_pair) unless op == :EQ
     fixnum_arm = "if (#{fixnum_pair}) {\n  #{RegName[d]} = mrb_bool_value(#{TaggedFixnum.compare("#{RegName[d]}", sym, "#{RegName[s]}")});\n} else "
     # CMP_NUM_OUTLINE: the arms below run in the shared helper; the fallback stays here.
-    return CmpNumOutline.dispatch(fixnum_arm, sym, RegName[d], RegName[d], RegName[s], fallback) if CmpNumOutline.on?
+    proven_numeric = (op != :EQ && fallback.include?('NUMERIC_OPERAND_PROOF')) ||
+                     (op == :EQ && eqq_literal_devirt_safe? && numeric_op_native?('==') &&
+                      numeric_operand_mask(irep, idx, unshift_proof_reg(d, reg_offset), owner_def) &&
+                      numeric_operand_mask(irep, idx, unshift_proof_reg(s, reg_offset), owner_def))
+    return CmpNumOutline.dispatch(fixnum_arm, sym, RegName[d], RegName[d], RegName[s], fallback, proven_numeric: proven_numeric) if CmpNumOutline.on?
 
     numeric_dispatch = <<~CPP
       #{op == :EQ ? '' : fixnum_arm}if (#{pair}) {

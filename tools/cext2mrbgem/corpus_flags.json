@@ -50,7 +50,9 @@
     "--undefine",
     "RUBY_ATOMIC_PTR_CAS",
     "--replace",
-    "VpInit(0UL);=rb_cBigDecimal = rb_define_class(\"BigDecimal\", rb_cNumeric); VpInit(0UL);"
+    "VpInit(0UL);=rb_cBigDecimal = rb_define_class(\"BigDecimal\", rb_cNumeric); VpInit(0UL);",
+    "--replace",
+    "NO_SANITIZE(\"unsigned-integer-overflow\", double strtod(const char *s00, char **se));=>double strtod(const char *s00, char **se);"
   ],
   "puma": [
     "--undefine",
@@ -356,5 +358,18 @@
     "--define",
     "HAVE_RUBY_THREAD_H=1",
     "--thread-sync"
+  ],
+  "ffi": [
+    "--thread-sync",
+    "--define",
+    "HAVE_FFI_PREP_CIF_VAR",
+    "--define",
+    "HAVE_FFI_RAW_CALL",
+    "--define",
+    "HAVE_FFI_PREP_RAW_CLOSURE",
+    "--define",
+    "HAVE_RAW_API",
+    "--define",
+    "HAVE_RB_GC_MARK_MOVABLE"
   ]
 }

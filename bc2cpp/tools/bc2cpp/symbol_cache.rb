@@ -468,16 +468,8 @@ module SymbolCache
   # lookup, the Proc#call test and the kept-call hit, in the same order as before. BC2CPP_OWNER_CALL_CORE=0 keeps one
   # argv body per gem.
   OWNER_CORE_EDITS = [
-    ['static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c) {
-  if (*t.epoch != bc2cpp_owner_epoch) {
-    for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
-    *t.epoch = bc2cpp_owner_epoch;
-  }',
-     'static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c, unsigned epoch) {
-  if (*t.epoch != epoch) {
-    for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
-    *t.epoch = epoch;
-  }'],
+    ['if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != bc2cpp_owner_epoch);',
+     'if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != *g->epoch);'],
     ['BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_value recv, const bc2cpp_owner_desc* d, mrb_value blk, mrb_int argc, const mrb_value* argv,
                                         mrb_value caller_self = mrb_nil_value()) {
   bc2cpp_owner_set scratch;
@@ -508,7 +500,6 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_core(mrb_state* M, mrb_
   ++bc2cpp_owner_icache_misses;
 #endif
 ', ''],
-    ['  if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c);', '  if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, *g->epoch);'],
     ['  if (s.epoch != bc2cpp_owner_epoch) {
     s.epoch = bc2cpp_owner_epoch;', '  if (s.epoch != *g->epoch) {
     s.epoch = *g->epoch;'],
@@ -920,12 +911,11 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
       mrb_func_t func;
       uint32_t flags;
     };
-    // OWNER_CALL_DESC: what never changes is const (rodata); `cls` and `epoch` point at the zeroed run-time state.
-    // The epoch alone dates `cls`: bc2cpp_sym bumps it for another VM, and gem_final for a reused one.
+    // OWNER_CALL_DESC: what never changes is const (rodata); `cls` points at the zeroed run-time state, dated by
+    // the site's `bc2cpp_owner_set::epoch`.
     struct bc2cpp_owner_directs {
       const bc2cpp_owner_direct* rows;
       struct RClass** cls;
-      unsigned* epoch;
       int count;
     };
     // The run-time state of an owner set. OWNER_SET_LAZY: a site keeps only a pointer (.bss), and the set is allocated
@@ -1013,7 +1003,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     #define BC2CPP_OWNERS(I, L, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, nullptr, &s, I, L }; return &d; }())
     // OWNER_CALL_DIRECT: DIRECTS is a run of BC2CPP_OWNER_DIRECT(owner, entry, aspec, visibility), no commas between.
     #define BC2CPP_OWNER_DIRECT(owner, fn, aspec, vis) { owner, fn, (uint32_t)(aspec) | (uint32_t)(vis) },
-    #define BC2CPP_OWNERS_D(I, L, DIRECTS, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static const bc2cpp_owner_direct rows[] = { DIRECTS }; static struct RClass* cls[sizeof rows / sizeof rows[0]]; static unsigned ep; static const bc2cpp_owner_directs dr = { rows, cls, &ep, (int)(sizeof rows / sizeof rows[0]) }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, &dr, &s, I, L }; return &d; }())
+    #define BC2CPP_OWNERS_D(I, L, DIRECTS, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static const bc2cpp_owner_direct rows[] = { DIRECTS }; static struct RClass* cls[sizeof rows / sizeof rows[0]]; static const bc2cpp_owner_directs dr = { rows, cls, (int)(sizeof rows / sizeof rows[0]) }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, &dr, &s, I, L }; return &d; }())
     // OWNER_SET_SHARE (owner_set_share.rb): the descriptor every site with key K shares, defined once below; the
     // site's slot, level and owner list stay spelled for the reader.
     #define BC2CPP_SHARED(K, ...) (&bc2cpp_owner_sd_##K)
@@ -1105,10 +1095,9 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     // ancestors are walked in lookup order up to where the table lookup found the name (`*c`; the whole chain when it
     // found none): the first direct owner met there answers with its entry, as its registration would have. A
     // prepended class keeps the table lookup (its origin reorders the chain; the closed world prepends into none).
-    static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c) {
-      if (*t.epoch != bc2cpp_owner_epoch) {
+    static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c, bool refresh) {
+      if (refresh) {
         for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
-        *t.epoch = bc2cpp_owner_epoch;
       }
       struct RClass* found = MRB_METHOD_UNDEF_P(*m) ? nullptr : *c;
       for (struct RClass* k = klass; k; k = k->super) {
@@ -1148,7 +1137,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     #endif
       struct RClass* c = klass;
       mrb_method_t m = bc2cpp_find_proven(M, &c, mid);
-      if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c);
+      if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != bc2cpp_owner_epoch);
       if (MRB_METHOD_UNDEF_P(m)) {
         if (mrb_nil_p(blk)) bc2cpp_funcall_argv(M, recv, mid, argc, argv);
         else mrb_funcall_with_block(M, recv, mid, argc, argv, blk);

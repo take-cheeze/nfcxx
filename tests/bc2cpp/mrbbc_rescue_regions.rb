@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # Main-program rescue, exception objects (rescue => e, e.message, re-raise), Struct.new of literal members, File.open with a
-# block and io.read. Each program's stdout, exit status and last stderr line are compared with CRuby in all value layouts,
-# with normal and stress GC. An ensure clause remains refused.
+# block and io.read, and break, next and return out of an ensure body in a loop (ensure_jumps). Each program's stdout, exit
+# status and last stderr line are compared with CRuby in all value layouts, with normal and stress GC. A top-level ensure
+# with a raise remains refused.
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
@@ -82,6 +83,105 @@ programs = {
     rescue ArgumentError => e
       $stdout.write(e.message + "\n")
     end
+    0
+  RUBY
+  'ensure_jumps' => <<~'RUBY',
+    $log = []
+    def brk(n)
+      i = 0
+      while true
+        i += 1
+        begin
+          break if i == n
+          $log << i
+        ensure
+          $log << "e#{i}"
+        end
+      end
+      "after #{i}"
+    end
+
+    def nxt(n)
+      out = []
+      i = 0
+      while i < 4
+        i += 1
+        begin
+          next if i == n
+          out << i
+        ensure
+          out << "e#{i}"
+        end
+        out << "t#{i}"
+      end
+      out.join(",")
+    end
+
+    def brk_ret(n)
+      i = 0
+      while true
+        i += 1
+        begin
+          return "ret#{i}" if i == n
+          break if i > 5
+        ensure
+          $log << "r#{i}"
+        end
+      end
+      "exit#{i}"
+    end
+
+    def ret_loop(n)
+      i = 0
+      while i < 3
+        i += 1
+        begin
+          return "r#{i}" if i == n
+        ensure
+          $log << i
+        end
+      end
+      "none"
+    end
+
+    $stdout.write(brk(2) + "\n")
+    $stdout.write(brk(1) + "\n")
+    $stdout.write(nxt(2) + "\n")
+    $stdout.write(nxt(9) + "\n")
+    $stdout.write(brk_ret(2) + " " + brk_ret(9) + "\n")
+    $stdout.write(ret_loop(2) + " " + ret_loop(9) + "\n")
+    $stdout.write($log.join(",") + "\n")
+    $log = []
+    def ret_rescue_loop(n)
+      i = 0
+      while i < 3
+        i += 1
+        begin
+          begin
+            raise "x" if i == 1
+            return "r#{i}" if i == n
+          rescue => e
+            $log << "resc"
+          end
+        ensure
+          $log << i
+        end
+      end
+      "none"
+    end
+    $stdout.write(ret_rescue_loop(2) + " " + ret_rescue_loop(9) + "\n")
+    $stdout.write($log.join(",") + "\n")
+    j = 0
+    while true
+      j += 1
+      begin
+        break if j == 2
+        $stdout.write("m#{j}\n")
+      ensure
+        $stdout.write("mE#{j}\n")
+      end
+    end
+    $stdout.write("main #{j}\n")
     0
   RUBY
 }

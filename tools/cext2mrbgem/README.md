@@ -165,6 +165,29 @@ What differs from the regex scan, and why:
   refusals go from 29 to 5 (4 PRIsVALUE outside a format string, 1 T_STRUCT, which the fork has no tag for). Mapped:
   rb_proc_arity (mrb_proc_arity), RB_BUILTIN_TYPE (mrb_type, as TYPE), RB_FLONUM_P (the float type: the fork boxes no
   floats). Fixtures api_value_truth and api_value_not_decimal now check the rewrites.
+- ffi round: `rb_ary_dup` is `mrb_ary_new_from_values` over RARRAY_LEN and RARRAY_PTR; `ruby_native_thread_p` and
+  `ruby_thread_has_gvl_p` are true (one thread, no GVL: the direct-call model); `rb_require` takes the state of its context
+  (it hard-coded `mrb`, which a function without a state parameter does not have: ffi's bigdecimal_load). ffi is configured for the
+  direct-call thread model (`--thread-sync`). Refusals 107 -> 103. Its remaining compile errors are its `extconf.h` (written by
+  running extconf.rb, not run here) and the NOT BUILDABLE marker. The big family is the macro-generated registrations
+  (AbstractMemory.c's `INT(type)` with `memory_put_##type`), which needs macro expansion.
+  `api_init_drop` now uses rb_eFatal as its refused Init statement.
+- `extconf.h` (the build's configuration header, written by running the gem's extconf.rb, not in the gem): a quoted include of it
+  is a comment, and its defines are corpus flags. ffi's extconf.rb was read and run in a scratch copy (its checks are
+  mkmf's: libffi, rb_gc_mark_movable, -pthread); its extconf.h defines HAVE_FFI_PREP_CIF_VAR, HAVE_FFI_RAW_CALL,
+  HAVE_FFI_PREP_RAW_CLOSURE, HAVE_RAW_API and HAVE_RB_GC_MARK_MOVABLE, which are ffi's corpus defines. Fixture
+  `api_extconf_header`. Once the header is no longer masking them, ffi's real compile errors show (12: VALUE struct
+  comparisons, conditionals and an initializer in Struct.c, StructLayout.c and AbstractMemory.c).
+- Macro expansion of token-pasting macros was tried and reverted. A pre-pass that expands a function-like macro whose body uses
+  `##` (ffi's INT(type) and NUM_OP) at each invocation produced good registrations, but: the expansion joins a macro body onto one
+  line, which breaks a `//` comment in the body; the generated functions' registrations refer to definitions a nested macro
+  would generate, which the expansion does not produce (119 "registered function has no definition"); and ffi went from 103 to
+  531 refusals. It needs comment-safe joining and nested expansion before it can be enabled. Two existing fixtures
+  (api_paste_macro, fn_macro) depend on the converter's current handling of ## macros, so the pass would be opt-in.
+- An `extern VALUE name;` in a header, where `name` is a tracked class variable, is `extern struct RClass *name;` (ffi's Type.h
+  declares rbffi_TypeClass that its .c files define and use as a class). A file-scope definition of such a variable is left to
+  its owner (owns_class_var?): making it uniform broke value uses (`mrb_value x = SymbolClass`), which need the class-as-value
+  wrap first, so that stays open. ffi: compile errors 11 -> 9; refusals unchanged.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
