@@ -1338,10 +1338,34 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
   let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
   all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
 
+/-- A proposition (a theorem, or a definition of type `Prop`) becomes the Bool `n._decide := decide p`, with the
+`Decidable` instance Lean synthesizes: the backend then runs the check. `none` for anything else. -/
+private def decideAux (n : Name) : CoreM (Option Name) := do
+  let info ← getConstInfo n
+  let prop? : Option Expr :=
+    match info with
+    | .thmInfo v => some v.type
+    | .defnInfo v => if v.type == .sort .zero then some v.value else none
+    | _ => none
+  let some prop := prop? | return none
+  if !info.levelParams.isEmpty then return none
+  let aux := Name.str n "_decide"
+  if (← getEnv).contains aux then return some aux
+  let value? ← Meta.MetaM.run' do
+    let some inst ← Meta.synthInstance? (mkApp (mkConst ``Decidable) prop) | return none
+    return some (mkApp2 (mkConst ``Decidable.decide) prop inst)
+  let some value := value? | throwError s!"refused: {n} has no Decidable instance to run it"
+  let tyBool : Expr := mkConst ``Bool
+  let defn : DefinitionVal := { name := aux, levelParams := [], type := tyBool, value := value, hints := .abbrev, safety := .safe, all := [aux] }
+  addDecl (Declaration.defnDecl defn)
+  return some aux
+
 /-- Compile `names` plus every auxiliary they reference, and write the dump to
 `out`. Throws `refused: <reason>` for anything outside the subset. -/
 partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0)
     (cache : Std.HashMap Name Decl := {}) : CoreM Unit := do
+  -- A proposition is exported as its decision (`decideAux`); other names are unchanged.
+  let names ← names.mapM fun n => do return (← decideAux n).getD n
   let mut cache := cache
   let mut unit : CompUnit := {}
   let mut todo := names.toList
