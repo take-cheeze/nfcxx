@@ -1074,13 +1074,13 @@ module PathbEgraph
       end
       @stats[:merges] += 1
       @changed = true
-      @merged_old = true if a < @scope_node_mark || b < @scope_node_mark
+      @merged_old = true if b < @scope_node_mark
       true
     end
 
     # Congruence closure: nodes with equal operators and canonical operands are merged, until nothing changes.
     def rebuild
-      if !@merged_old
+      if !@merged_old || @nodes.size > 512
         loop do
           progressed = false
           nid = @scope_node_mark
@@ -1169,12 +1169,17 @@ module PathbEgraph
       return if %w[leaf opaque const].include?(nd.op)
 
       c = find(nd.cls)
+      return if @cval.key?(c) && !CHECKED_OPS.include?(nd.op)
+
       kids = nd.kids.map { |k| find(k) }
+      v = fold_value(nd, kids)
+      unless v.nil?
+        merge_const(c, nd.ty, v)
+        return unless CHECKED_OPS.include?(nd.op)
+      end
       if COMMUTATIVE.include?(nd.op) && kids.size == 2 && kids[0] != kids[1]
         add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse))
       end
-      v = fold_value(nd, kids)
-      merge_const(c, nd.ty, v) unless v.nil?
       identities(nd, c, kids)
       checked_identities(nd, c, kids) if CHECKED_OPS.include?(nd.op)
       reassoc(nd, c, kids)
@@ -1455,7 +1460,7 @@ module PathbEgraph
       elsif nd.op == "wadd"
         [[a, b], [b, a]].each do |base, addend|
           c2 = cval(addend)
-          next unless c2
+          next unless c2 && !cval(base)
 
           @members[find(base)].dup.each do |mid|
             m = @nodes[mid]
