@@ -1379,7 +1379,7 @@ module PathbEgraph
       reassoc(nd, c, kids)
       multiply_to_shift(nd, c, kids) if nd.op == "wmul"
       offset_algebra(nd, c, kids) if nd.op == "offset"
-      interval_step(nd, c, kids)
+      interval_step(nid, nd, c, kids)
       kb_step(nd, c, kids)
       pointer_null_step(nd, c, kids)
     end
@@ -1498,7 +1498,7 @@ module PathbEgraph
       t = nd.ty
       case nd.op
       when "and", "or", "xor"
-        return unless kids.size == 2 && int_ty?(t) && nd.args[0] == t
+        return unless kids.size == 2 && int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
 
         k0 = class_kb(kids[0])
         k1 = class_kb(kids[1])
@@ -1512,13 +1512,13 @@ module PathbEgraph
         when "xor" then refine_kb(c, (z0 & z1) | (o0 & o1), (z0 & o1) | (o0 & z1))
         end
       when "not"
-        return unless kids.size == 1 && int_ty?(t) && nd.args[0] == t
+        return unless kids.size == 1 && int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t
 
         k0 = class_kb(kids[0])
         refine_kb(c, k0[1], k0[0]) if k0
       when "eq", "ne"
         ot = nd.args[0]
-        return unless kids.size == 2 && t == "bool" && int_ty?(ot)
+        return unless kids.size == 2 && t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
 
         k0 = class_kb(kids[0])
         k1 = class_kb(kids[1])
@@ -1530,9 +1530,9 @@ module PathbEgraph
       end
     end
 
-    def interval_step(nd, c, kids)
+    def interval_step(nid, nd, c, kids)
       t = nd.ty
-      if CHECKED_OPS.include?(nd.op) && kids.size == 2 && int_ty?(t)
+      if CHECKED_OPS.include?(nd.op) && kids.size == 2 && int_ty?(t) && cty(kids[1]) == t
         iv1 = class_iv(kids[1])
         if iv1
           w, signed = INT_TYPES[t]
@@ -1543,12 +1543,12 @@ module PathbEgraph
                  else
                    false
                  end
-          if safe
+          if safe && nid >= @scope_node_mark
             site = nd.args.find { |a| a.is_a?(String) && a.start_with?("site:") }
             @safe_checked[site[5..]] = true if site
           end
         end
-        if nd.op == "cshr" && (iv0 = class_iv(kids[0])) && iv1 && iv0[0] >= 0 && iv1[0] >= 0 && iv1[1] < INT_TYPES[t][0]
+        if nd.op == "cshr" && cty(kids[0]) == t && (iv0 = class_iv(kids[0])) && iv1 && iv0[0] >= 0 && iv1[0] >= 0 && iv1[1] < INT_TYPES[t][0]
           refine_iv(c, iv0[0] >> iv1[1], iv0[1] >> iv1[0])
         end
         return
@@ -1558,7 +1558,7 @@ module PathbEgraph
 
       case nd.op
       when "wadd", "wsub"
-        return unless int_ty?(t) && nd.args[0] == t
+        return unless int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
 
         iv0 = class_iv(kids[0])
         iv1 = class_iv(kids[1])
@@ -1571,7 +1571,7 @@ module PathbEgraph
         hi = nd.op == "wadd" ? iv0[1] + iv1[1] : iv0[1] - iv1[0]
         refine_iv(c, lo, hi) if lo >= bnds[0] && hi <= bnds[1]
       when "and"
-        return unless int_ty?(t) && nd.args[0] == t
+        return unless int_ty?(t) && nd.args[0] == t && cty(kids[0]) == t && cty(kids[1]) == t
 
         iv0 = class_iv(kids[0])
         iv1 = class_iv(kids[1])
@@ -1584,7 +1584,7 @@ module PathbEgraph
         end
       when "lt.s", "le.s", "lt.u", "le.u"
         ot = nd.args[0]
-        return unless t == "bool" && int_ty?(ot)
+        return unless t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
         return unless (nd.op == "lt.s" || nd.op == "le.s") == INT_TYPES[ot][1]
 
         iv0 = class_iv(kids[0])
@@ -1600,7 +1600,7 @@ module PathbEgraph
         end
       when "eq", "ne"
         ot = nd.args[0]
-        return unless t == "bool" && int_ty?(ot)
+        return unless t == "bool" && int_ty?(ot) && cty(kids[0]) == ot && cty(kids[1]) == ot
 
         iv0 = class_iv(kids[0])
         iv1 = class_iv(kids[1])
