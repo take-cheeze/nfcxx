@@ -6464,7 +6464,11 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
       {MRBBC_STR, "bytesize", 0, 0},   {MRBBC_STR, "byteslice", 1, 2}, {MRBBC_STR, "chomp", 0, 1},
       {MRBBC_STR, "ord", 0, 0},        {MRBBC_STR, "rpartition", 1, 1}, {MRBBC_STR, "setbyte", 2, 2},
       {MRBBC_STR, "split", 0, 2},      {MRBBC_STR, "strip", 0, 0},     {MRBBC_ARY, "join", 0, 1},
-      {MRBBC_ARY, "pop", 0, 1}};
+      {MRBBC_ARY, "pop", 0, 1},
+      /* include? takes one argument on each receiver that has it (a Module's too); fetch and delete on Array and Hash */
+      {MRBBC_STR, "include?", 1, 1},   {MRBBC_ARY, "include?", 1, 1},   {MRBBC_HASH, "include?", 1, 1},
+      {MRBBC_RANGE, "include?", 1, 1}, {MRBBC_CLS, "include?", 1, 1},   {MRBBC_ARY, "fetch", 1, 2},
+      {MRBBC_HASH, "fetch", 1, 2},     {MRBBC_ARY, "delete", 1, 1},     {MRBBC_HASH, "delete", 1, 1}};
   size_t k;
   for (k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {
     char msg[96];

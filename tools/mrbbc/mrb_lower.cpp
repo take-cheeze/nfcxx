@@ -853,7 +853,8 @@ bool builtin_arity_out(const std::string &name, long n) {
   };
   static const Arity table[] = {
       {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
-      {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1}};
+      {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1},
+      {"include?", 1, 1}, {"fetch", 1, 2},     {"delete", 1, 1}};
   for (const Arity &a : table) {
     if (name == a.name) return n < a.lo || (a.hi >= 0 && n > a.hi);
   }
