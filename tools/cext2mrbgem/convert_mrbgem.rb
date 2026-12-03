@@ -6244,6 +6244,12 @@ use_problem = lambda do |name, use|
   end
 
   # a name declared as extern VALUE in any file of the extension (a header's declaration of a class variable, single or in a list)
+  # a struct or union member declaration (not a file-scope variable): its name is a field, not a class variable
+  def struct_member_at?(rel, pos)
+    open = enclosing_open_brace(@files[rel]['masked'], pos)
+    !!(open && @files[rel]['masked'][[open - 60, 0].max...open].to_s.match?(/\b(?:struct|union)[ \t\n]*[A-Za-z_]?\w*[ \t\n]*\z/))
+  end
+
   def extern_class_decl?(name)
     @extern_class_names ||= begin
       names = Set.new
@@ -7160,7 +7166,7 @@ end
         next false unless d[:name] && @class_vars.include?(d[:name]) && !is_param(rel, d[:start], d[:name])
         # a file-scope definition of a name that a header declares as an extern VALUE class pointer (extern_class_decl?) is the
         # class's struct RClass * (the header and the definition agree); otherwise the owner decides
-        (enclosing_func(rel, d[:start]).nil? && extern_class_decl?(d[:name])) || owns_class_var?(rel, d[:start], d[:name])
+        (enclosing_func(rel, d[:start]).nil? && !struct_member_at?(rel, d[:start]) && extern_class_decl?(d[:name])) || owns_class_var?(rel, d[:start], d[:name])
       end
       next if decls.zip(cls).any? { |d, c| c && d[:ptr] }
       ed.add(st, kw_end, 'struct RClass') if cls[0]
