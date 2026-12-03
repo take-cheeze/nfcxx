@@ -2243,6 +2243,7 @@ static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 
 /* a == b (mruby's ==, for these values). Arrays compare element by element. An instance is equal to itself (rb_equal checks
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
+static long hash_index(const MHash *h, const MV *key);
 static int value_eq(const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
     MV r = nil_value();
@@ -2278,7 +2279,17 @@ static int value_eq(const MV *a, const MV *b) {
   }
   if (tag_of(a) != tag_of(b)) return 0;
   switch (tag_of(a)) {
-    case MRBBC_HASH: mrbbc_raise("NotImplementedError", "== of a Hash is not lowered yet");
+    case MRBBC_HASH: {
+      const MHash *x = hash_of(a), *y = hash_of(b);
+      long k;
+      if (x == y) return 1;
+      if (x->len != y->len) return 0;
+      for (k = 0; k < x->len; k++) {
+        long j = hash_index(y, &x->keys[k]);
+        if (j < 0 || !value_eq(&x->vals[k], &y->vals[j])) return 0;
+      }
+      return 1;
+    }
     case MRBBC_INT: return int_of(a) == int_of(b);
     case MRBBC_STR: return str_of(a)->len == str_of(b)->len && memcmp(str_of(a)->p, str_of(b)->p, (size_t)str_of(a)->len) == 0;
     case MRBBC_SYM: return strcmp(sym_of(a), sym_of(b)) == 0;
@@ -2714,6 +2725,28 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
     for (k = start; k < len; k++) mrbbc_ary_push(&result, &ary_of(recv)->items[k]);
     gc_unprotect(mark);
     *dst = result;
+    return;
+  }
+  if (which == MRBBC_A_SLICE && tag_of(recv) == MRBBC_STR && (argc == 1 || argc == 2) && tag_of(&args[0]) == MRBBC_INT &&
+      (argc == 1 || tag_of(&args[1]) == MRBBC_INT)) {
+    /* String#[index] and String#[start, length] of an ASCII-only String (the characters are the bytes); a non-ASCII String
+     * is not lowered (its characters are not bytes) */
+    const MStr *t = str_of(recv);
+    long i, len = t->len, start, count;
+    for (i = 0; i < len; i++)
+      if ((unsigned char)t->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#[] of a non-ASCII String is not lowered yet");
+    start = (long)int_arg(&args[0]);
+    if (argc == 1) {
+      if (start < 0) start += len;
+      if (start < 0 || start >= len) { *dst = nil_value(); return; }
+      *dst = new_str_enc(t->enc, t->p + start, 1);
+      return;
+    }
+    count = (long)int_arg(&args[1]);
+    if (start < 0) start += len;
+    if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
+    if (count > len - start) count = len - start;
+    *dst = new_str_enc(t->enc, t->p + start, count);
     return;
   }
   if (which == MRBBC_A_SLICE && argc == 1) {
@@ -3545,6 +3578,20 @@ static void ary_op(int op, MV *dst, const MV *a, const MV *b) {
     *dst = r;
     return;
   }
+  if (op == MRBBC_OP_MUL && tag_of(b) == MRBBC_INT) {
+    MV r;
+    MAry *z;
+    long k, rep, len = ary_of(a)->len;
+    int64_t times = int_of(b);
+    if (times < 0) mrbbc_raise("ArgumentError", "negative argument");
+    if (len > 0 && times > (1LL << 24) / len) mrbbc_raise("NotImplementedError", "Array#* of this size is not lowered yet");
+    r = new_ary_value(len * (long)times);
+    z = ary_of(&r);
+    for (rep = 0; rep < (long)times; rep++)
+      for (k = 0; k < len; k++) z->items[z->len++] = ary_of(a)->items[k];
+    *dst = r;
+    return;
+  }
   if (op == MRBBC_OP_SUB || op == MRBBC_OP_MUL) {
     snprintf(msg, sizeof msg, "Array#%s is not implemented by mrbbc", op_method(op));
     mrbbc_raise("NotImplementedError", msg);
@@ -3598,6 +3645,30 @@ static MV flo_to_int(double f) {
   return int_value((int64_t)f);
 }
 
+/* a ** e for an Integer a and e >= 0 when the power is past 64 bits: repeated squaring with mrbbc_binop (Bignum-promoting) */
+static void big_pow(MV *dst, const MV *a, int64_t e) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MV t;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *a;
+  roots[1] = int_value(1);  /* the result */
+  roots[2] = *a;            /* the square of the base */
+  while (e > 0) {
+    if (e & 1) {
+      mrbbc_binop(MRBBC_OP_MUL, &t, &roots[1], &roots[2]);
+      roots[1] = t;
+    }
+    e >>= 1;
+    if (e > 0) {
+      mrbbc_binop(MRBBC_OP_MUL, &t, &roots[2], &roots[2]);
+      roots[2] = t;
+    }
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 /* a ** b (integral_pow in mruby's numeric.c): an Integer power is exact while it fits 64 bits, and a negative exponent gives a
  * Float. A Float receiver, or a Float exponent, is pow of the two doubles. */
 static void pow_op(MV *dst, const MV *a, const MV *b) {
@@ -3620,7 +3691,10 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
         break;
       }
     }
-    if (overflow) mrbbc_raise("NotImplementedError", "integer power overflow: mrbbc does not promote to Bignum");
+    if (overflow) {
+      big_pow(dst, a, int_of(b));  /* the exact power, by squaring with Bignum multiplication */
+      return;
+    }
     *dst = int_value(result);
     return;
   }
@@ -8017,15 +8091,65 @@ void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dfl
 }
 
 /* Integer#to_s(base) for an Integer receiver: the digits in base 2 to 36 (lowercase), a leading "-" when negative. */
+static void big_to_s_base(MV *dst, const MV *recv, int64_t b) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  MV t, bv, zero;
+  Buf out = BUF_INIT;
+  long i, len;
+  int neg;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = int_value(b);
+  zero = int_value(0);
+  mrbbc_binop(MRBBC_OP_LT, &t, &roots[0], &zero);
+  neg = mrbbc_truthy_ptr(&t);
+  if (neg) {
+    MV minus_one = int_value(-1);
+    mrbbc_binop(MRBBC_OP_MUL, &t, &roots[0], &minus_one);
+    roots[0] = t;
+  }
+  bv = roots[1];
+  for (;;) {
+    int d;
+    mrbbc_binop(MRBBC_OP_EQ, &t, &roots[0], &zero);
+    if (mrbbc_truthy_ptr(&t)) break;
+    mrbbc_binop(MRBBC_OP_MOD, &t, &roots[0], &bv);
+    if (tag_of(&t) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s of this Bignum is not lowered yet");
+    d = (int)int_of(&t);
+    buf_char(&out, (char)(d < 10 ? '0' + d : 'a' + d - 10));
+    mrbbc_binop(MRBBC_OP_DIV, &t, &roots[0], &bv);
+    roots[0] = t;
+  }
+  if (out.n == 0) buf_char(&out, '0');
+  len = (long)out.n;
+  for (i = 0; i < len / 2; i++) { char c = out.p[i]; out.p[i] = out.p[len - 1 - i]; out.p[len - 1 - i] = c; }
+  if (neg) {
+    Buf sgn = BUF_INIT;
+    buf_char(&sgn, '-');
+    buf_put(&sgn, out.p, out.n);
+    *dst = new_str_value(sgn.p, (long)sgn.n);
+    buf_release(&sgn);
+  } else {
+    *dst = new_str_value(out.p, len);
+  }
+  buf_release(&out);
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base) {
   char buf[72];
   int64_t b, v;
   uint64_t u;
   long pos = (long)sizeof buf;
-  if (tag_of(recv) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s with a base of a receiver other than an Integer is not lowered yet");
   if (tag_of(base) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s with a base of this kind is not lowered yet");
   b = int_of(base);
   if (b < 2 || b > 36) mrbbc_raise("ArgumentError", "invalid radix");
+  if (tag_of(recv) == MRBBC_BIG) {
+    big_to_s_base(dst, recv, b);
+    return;
+  }
+  if (tag_of(recv) != MRBBC_INT) mrbbc_raise("NotImplementedError", "to_s with a base of a receiver other than an Integer is not lowered yet");
   v = int_of(recv);
   u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
   do {
@@ -8629,6 +8753,41 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
 }
 
 #if MRBBC_LIBUV
+/* File.open(path, "w" | "wb") { |io| io.write(s) ... }: the block's writes collect in the IO's buffer, and the file is written
+ * (created or truncated) when the block returns. The value is the block's value. */
+static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  const char *path;
+  MObj *o;
+  MV closed, data;
+  int fd;
+  path = host_string(path_arg, 1);
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[1] = *blk;
+  roots[2] = new_str_value("", 0);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = host_class("File");
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[3], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  roots[4] = nil_value();
+  roots[5] = roots[3];
+  mrbbc_yield(dst, &roots[1], &roots[4], 1);
+  closed = bool_value(1);
+  mrbbc_setiv(&roots[3], "file_closed", &closed);
+  mrbbc_getiv(&data, &roots[3], "file_data");
+  roots[2] = data;
+  fd = mrbbc_uv_open(path, 1);
+  if (fd < 0) host_open_error(fd, path);
+  {
+    MV written;
+    host_write(&written, fd, &roots[2], 1);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 /* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
  * content (io.read, once: a second read is ""). The block's value is the result. The IO is closed when the block returns, so a
  * read after it raises IOError, as CRuby does. */
@@ -8643,6 +8802,11 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   if (n < 1 || n > 2) mrbbc_raise("NotImplementedError", "this File.open form is not lowered yet");
   if (n == 2) {
     const MStr *m = tag_of(&args[1]) == MRBBC_STR ? str_of(&args[1]) : NULL;
+    if (m != NULL && ((m->len == 1 && m->p[0] == 'w') || (m->len == 2 && m->p[0] == 'w' && m->p[1] == 'b'))) {
+      if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
+      mrbbc_file_open_write(dst, &args[0], blk);
+      return;
+    }
     if (m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b')))
       mrbbc_raise("NotImplementedError", "File.open with this mode is not lowered yet");
   }
@@ -8669,8 +8833,28 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
 }
 
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
-static void host_file_read(MV *dst, const MV *io, const char *name, long argc) {
+static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
+  if (strcmp(name, "write") == 0 && argc == 1) {
+    /* io.write(s) of a writing File.open: the bytes are appended to the IO's buffer (written when the block returns) */
+    long la, lb;
+    char *buf;
+    host_string(arg, 0);
+    mrbbc_getiv(&closed, io, "file_closed");
+    if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+    mrbbc_getiv(&data, io, "file_data");
+    la = str_of(&data)->len;
+    lb = str_of(arg)->len;
+    buf = malloc((size_t)(la + lb + 1));
+    if (buf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(buf, str_of(&data)->p, (size_t)la);
+    memcpy(buf + la, str_of(arg)->p, (size_t)lb);
+    empty = new_str_value(buf, la + lb);
+    free(buf);
+    mrbbc_setiv(io, "file_data", &empty);
+    *dst = int_value(lb);
+    return;
+  }
   if (strcmp(name, "read") != 0 || argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
   mrbbc_getiv(&closed, io, "file_closed");
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
@@ -8714,7 +8898,7 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
       *dst = bool_value(mrbbc_uv_test(path, is_file ? name : "directory?"));
     } else no_method(name, &roots[0]);
   } else if (tag_of(&roots[0]) == MRBBC_OBJ && ivar_defined(&roots[0], "file_data")) {
-    host_file_read(dst, &roots[0], name, argc);
+    host_file_read(dst, &roots[0], &roots[1], name, argc);
   } else {
     for (i = 0; i < 3; i++) {
       if (tag_of(&host_streams[i]) != MRBBC_NIL && same_value(&roots[0], &host_streams[i])) fd = i;
