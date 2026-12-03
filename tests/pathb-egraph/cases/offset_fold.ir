@@ -1,0 +1,13 @@
+(ir-module "t.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "main"
+  (ret int)
+  (params (param %0 "v" int))
+  (slot "a" (array 4 int) 16 4)
+  (block
+    (let %p0 (ptr int) (addr $"a"))
+    (let %p1 (ptr int) (offset %p0 4))
+    (let %p2 (ptr int) (offset %p1 8))
+    (let %p3 (ptr int) (offset %p2 0))
+    (store int %p3 %0)
+    (let %q (ptr int) (offset %p0 12))
+    (return (load int %q))))
