@@ -360,6 +360,16 @@
     "--thread-sync"
   ],
   "ffi": [
-    "--thread-sync"
+    "--thread-sync",
+    "--define",
+    "HAVE_FFI_PREP_CIF_VAR",
+    "--define",
+    "HAVE_FFI_RAW_CALL",
+    "--define",
+    "HAVE_FFI_PREP_RAW_CLOSURE",
+    "--define",
+    "HAVE_RAW_API",
+    "--define",
+    "HAVE_RB_GC_MARK_MOVABLE"
   ]
 }

@@ -6939,6 +6939,8 @@ use_problem = lambda do |name, use|
       # rewrite covers it: check_refs marks an identifier of the header name (ruby/encoding.h has the name encoding) as a
       # direct use of a registered method called encoding, and that marker would otherwise overlap this rewrite (apply
       # raises on any overlap, so only inputs that already failed are changed)
+      # extconf.h is the build's configuration header, written by running the gem's extconf.rb (create_header): it is not in the
+      # gem. Its defines are the corpus flags (--define), so the directive is replaced by a comment (ffi's Thread.h, Struct.h).
       if @includes.key?(inc) || DROP_INCLUDES.key?(inc) || inc == 'ruby/encoding.h'
         ed.drop(ed.overlapping(m.begin(0), m.end(0)))
       end
@@ -6967,6 +6969,13 @@ use_problem = lambda do |name, use|
           end
         end
       end
+    end
+    # 1a. extconf.h: the build's configuration header, written by running the gem's extconf.rb (create_header); not in the gem. Its
+    # defines are corpus flags (--define), so the directive is a comment (ffi's Thread.h, Struct.h).
+    finditer(/#[ \t]*include[ \t]*"extconf\.h"/, text).each do |m|
+      next if masked[m.begin(0)] != '#' || include_in_tree?(rel, 'extconf.h')
+      ed.drop(ed.overlapping(m.begin(0), m.end(0)))
+      ed.add(m.begin(0), m.end(0), '/* extconf.h: the build configuration, written by extconf.rb; its defines are corpus flags */')
     end
     # 1b. a quoted include that names a header outside the extension directory ("../json.h": the converter reads only the
     # extension root, so the header is not in the output tree). The compile check stops at the first such include, so the

@@ -1416,6 +1416,13 @@ else
   echo "SKIP [$leg] api_io_fptr syntax check: no fork at $enc_mr"
 fi
 
+# 2j2. extconf.h, written by the gem's extconf.rb and not in the gem: the directive becomes a comment (its defines are corpus flags)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_extconf_header --define HAVE_FFI_PREP_CIF_VAR tools/cext2mrbgem/fixtures/api_extconf_header/ext/api_extconf_header "$work/api_extconf_header" > "$work/api_extconf_header.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check grep -qF '/* extconf.h: the build configuration, written by extconf.rb' "$work/api_extconf_header/src/api_extconf_header.c"
+check test "$(grep -c '#include "extconf.h"' "$work/api_extconf_header/src/api_extconf_header.c")" -eq 0
+check grep -qF '#define HAS_VAR 1' "$work/api_extconf_header/src/api_extconf_header.c"
+
 # 2k. rb_io_set_nonblock (nio4r's sockets): a template over the fork's descriptor (nfcx_io_set_nonblock in nfcx_io.h), with
 # the header included on its own (no GetOpenFile elsewhere), checked by a syntax-only compile against the fork when present
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_io_nonblock tools/cext2mrbgem/fixtures/api_io_nonblock/ext/api_io_nonblock "$work/api_io_nonblock" > "$work/api_io_nonblock.log" 2>&1 || rc=$?
