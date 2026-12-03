@@ -184,6 +184,10 @@ What differs from the regex scan, and why:
   would generate, which the expansion does not produce (119 "registered function has no definition"); and ffi went from 103 to
   531 refusals. It needs comment-safe joining and nested expansion before it can be enabled. Two existing fixtures
   (api_paste_macro, fn_macro) depend on the converter's current handling of ## macros, so the pass would be opt-in.
+- An `extern VALUE name;` in a header, where `name` is a tracked class variable, is `extern struct RClass *name;` (ffi's Type.h
+  declares rbffi_TypeClass that its .c files define and use as a class). A file-scope definition of such a variable is left to
+  its owner (owns_class_var?): making it uniform broke value uses (`mrb_value x = SymbolClass`), which need the class-as-value
+  wrap first, so that stays open. ffi: compile errors 11 -> 9; refusals unchanged.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
