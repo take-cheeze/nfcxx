@@ -1,0 +1,26 @@
+(ir-module "t.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "main"
+  (ret int)
+  (params (param %0 "a" int) (param %1 "c" int))
+  (slot "r" int 4 4)
+  (block
+    (let %2 bool (lt.s int (const int 0) %0))
+    (if %2
+      (then
+        (if %1
+          (then
+            (let %3 bool (lt.s int %0 (const int 5)))
+            (if %3
+              (then (store int $"r" %0))
+              (else (return (const int -1)))))
+          (else
+            (let %4 bool (lt.s int %0 (const int 8)))
+            (if %4
+              (then (store int $"r" %0))
+              (else (return (const int -2))))))
+        (let %5 bool (lt.s int %0 (const int 10)))
+        (if %5
+          (then (return (load int $"r")))
+          (else (return (const int 99)))))
+      (else
+        (return (const int 0))))))
