@@ -1,2 +1,0 @@
-mrb_irep_0: refused: TDEF of method 'f' has a block parameter (&b) (not lowered yet) (pc 0)
-mrb_m0 (f): refused: mrb_m0 has a block parameter (&b), which is not lowered yet
