@@ -177,6 +177,10 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
+/* A heap frame of n values (see mrbbc_frame_alloc in mrbrt.c): its owner, whose data are the frame. mrbbc_clo_own records the
+ * owners a block value keeps: its frame and home and its disp frames (nd). */
+void *mrbbc_frame_alloc(long n);
+void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd);
 void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long max);
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
