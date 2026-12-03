@@ -477,6 +477,7 @@ long long mrbbc_flt_bits(const MV *v) {
 static int big_cmp_mv(const MV *a, const MV *b);
 static double big_double_mv(const MV *v);
 static char *big_text_of(const MV *v);
+static void str_to_i(MV *dst, const MStr *s);
 static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
 static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
 
@@ -5087,6 +5088,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         r = *recv;
       } else if (tag_of(recv) == MRBBC_FLT) {
         r = flo_to_int(flt_of(recv));
+      } else if (tag_of(recv) == MRBBC_STR) {
+        str_to_i(&r, str_of(recv));
       } else {
         char msg[160];
         snprintf(msg, sizeof msg, "to_i of %s is not lowered yet", class_name(recv));
@@ -7220,6 +7223,28 @@ static void kernel_integer_str(MV *dst, const MV *str, long base) {
     snprintf(text, sizeof text, "invalid value for Integer(): \"%.*s\"", (int)n, s->p);
     bn_free(&acc);
     mrbbc_raise("ArgumentError", text);
+  }
+  acc.neg = neg;
+  bn_trim(&acc);
+  bn_to_mv(dst, &acc);
+  bn_free(&acc);
+}
+
+/* String#to_i (base 10): leading whitespace, an optional sign, then digits with single underscores between them;
+ * the first other character ends the number, and a string with no digits is 0. */
+static void str_to_i(MV *dst, const MStr *s) {
+  long i = 0, end = s->len, digits = 0;
+  int neg = 0;
+  MBig acc;
+  bn_zero(&acc, 0);
+  while (i < end && awk_space(s->p[i])) i++;
+  if (i < end && (s->p[i] == '+' || s->p[i] == '-')) { neg = s->p[i] == '-'; i++; }
+  for (; i < end; i++) {
+    char c = (char)s->p[i];
+    if (c == '_' && digits > 0 && i + 1 < end && s->p[i + 1] >= '0' && s->p[i + 1] <= '9') continue;
+    if (c < '0' || c > '9') break;
+    bn_muladd(&acc, 10, (uint32_t)(c - '0'));
+    digits++;
   }
   acc.neg = neg;
   bn_trim(&acc);
