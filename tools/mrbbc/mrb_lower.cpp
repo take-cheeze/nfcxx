@@ -62,7 +62,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -642,6 +642,11 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "nan?") code = kMNanP;
   else if (name == "truncate") code = kMTruncate;
   else if (name == "clear") code = kMClear;
+  else if (name == "shift") code = kMShift;
+  else if (name == "keys") code = kMKeys;
+  else if (name == "values") code = kMValues;
+  else if (name == "sort") code = kMSort;
+  else if (name == "tally") code = kMTally;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -1740,7 +1745,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" ||
+                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" || name == "take_while" || name == "each_key" || name == "each_value" || name == "each_index" ||
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
@@ -1764,9 +1769,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 14 && !dispatch;
   // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
   const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
+  // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
+  const bool int_step = has_blk && n == 1 && k == 0 && (name == "upto" || name == "downto");
   const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
   // [x].pack(fmt) and str.unpack1(fmt): only the "f" format (a float32 of a double; mrbbc_pack, mrbbc_unpack1)
   const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
+  // Array#first(n): a new Array of the first n elements (mrbbc_ary_first)
+  const bool first_n = !has_blk && n == 1 && k == 0 && name == "first";
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
@@ -1784,8 +1793,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (name == "puts" && n <= 1));
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub &&!str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !between && !chars_plain)
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !between && !chars_plain && !int_step)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1952,7 +1961,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
-                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : 11;
+                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : name == "take_while" ? 17 : name == "each_key" ? 18 : name == "each_value" ? 19 : name == "each_index" ? 20 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1969,6 +1978,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_has_key\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (to_h_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_to_h\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (int_step) {
+    c.line("(eval (call void &\"mrbbc_int_step\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) +
+           " (const int " + std::string(name == "upto" ? "1" : "0") + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (fetch_blk) {
     c.line("(eval (call void &\"mrbbc_hash_fetch_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1976,6 +1989,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (between) {
     c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (first_n) {
+    c.line("(eval (call void &\"mrbbc_ary_first\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (pack_one) {
     c.line("(eval (call void &\"" + std::string(name == "pack" ? "mrbbc_pack" : "mrbbc_unpack1") + "\" " + c.reg(a) + " " +
            c.reg(a) + " " + c.reg(a + 1) + "))");
@@ -2200,6 +2215,24 @@ bool rescue_region(const mrb::Irep &irep, Kind kind) {
   return (kind == Kind::Method || kind == Kind::Main || kind == Kind::Block) && irep.catches.size() == 1 &&
          (irep.catches[0].type == 0 || irep.catches[0].type == 1);
 }
+// Several rescue catches (type 0) of a method or the main program, each a protected region (lower_irep). Their ranges are nested
+// or disjoint with distinct starts, and each handler is at or after its body's end. A region nested in another is protected by
+// the outer region's own function (nested mode).
+bool nested_regions(const mrb::Irep &irep, Kind kind) {
+  if (!((kind == Kind::Method || kind == Kind::Main) && irep.catches.size() >= 2)) return false;
+  for (const mrb::Catch &h : irep.catches) {
+    if (h.type != 0 || h.begin >= h.end || h.target < h.end) return false;
+  }
+  for (const mrb::Catch &a : irep.catches) {
+    for (const mrb::Catch &b : irep.catches) {
+      if (&a == &b) continue;
+      const bool disjoint = a.end <= b.begin || b.end <= a.begin;
+      const bool nested = (b.begin <= a.begin && a.end <= b.end) || (a.begin <= b.begin && b.end <= a.end);
+      if (!disjoint && !nested) return false;
+    }
+  }
+  return true;
+}
 // The region's handler is an ensure clause (type 1): it runs on every exit of the body and re-raises the body's error.
 bool ensure_region(const mrb::Irep &irep, Kind kind) {
   return rescue_region(irep, kind) && irep.catches[0].type == 1;
@@ -2287,7 +2320,20 @@ struct Region {
   std::string fn, dispatch;
   std::set<std::size_t> exits;
   std::unique_ptr<Ctx> ctx;
+  // nested mode (nested_regions): the record slot of this region's protect call (in its parent's function), the local that
+  // holds the shared error record in its own function, its parent region (nullptr: the function), and its depth
+  std::string rec, errp;
+  Region *parent = nullptr;
+  std::size_t depth = 0;
 };
+
+// Whether region `inner` is inside region `outer` (strictly): outer is an ancestor of inner.
+bool region_inside(const Region *inner, const Region *outer) {
+  for (const Region *p = inner->parent; p != nullptr; p = p->parent) {
+    if (p == outer) return true;
+  }
+  return false;
+}
 
 // Whether a lambda body can be a strict closure (mrbbc_lambda): it reads or writes no local, block or RETURN_BLK of its creator,
 // has no catch table, and takes only required and optional parameters.
@@ -2309,9 +2355,9 @@ bool lambda_is_strict(const mrb::Irep &body) {
 void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
   auto name_it = sh.method_names.find(&irep);
   const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
-  if (!irep.catches.empty() && !rescue_region(irep, kind) && !rescue_ensure_region(irep, kind)) {
+  if (!irep.catches.empty() && !rescue_region(irep, kind) && !rescue_ensure_region(irep, kind) && !nested_regions(irep, kind)) {
     const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
-    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries)");
+    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries" + [&] { std::string d; for (const mrb::Catch &h : irep.catches) d += " [" + std::to_string(h.type) + " " + std::to_string(h.begin) + "-" + std::to_string(h.end) + " to " + std::to_string(h.target) + "]"; return d; }() + ")");
   }
   // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
   // single array argument, see the prologue); a class body takes none and has no ENTER
@@ -2365,6 +2411,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       two = false;
     }
   }
+  // Nested mode: several rescue catches, one region each (nested_regions), with the regions of catches inside others nested.
+  const bool nest = nested_regions(irep, kind);
   // The protected regions. A rescue (or an ensure) of the method is region 1: the body [rb, re), whose handler is at rt. Its
   // code is a separate function (fname_r) that mrbbc_protect runs. With two, region 2 is the rescue clause's [rb2, re2) (fname_r2),
   // which the handler starts before. The ensure clause is at ens (for an ensure alone, ens is the handler, rt).
@@ -2492,6 +2540,33 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rc->kdict = c.kdict;
   }
   std::vector<Region *> regions;  // the regions of this irep, in pc order
+  // nested mode: one region per catch; its parent is the smallest region containing it (none: the function), and its depth the
+  // number of its ancestors. The record slot of its protect call is rec (rdata_<begin>), its error pointer local is errp.
+  std::vector<std::unique_ptr<Region>> owned;
+  if (nest) {
+    for (const mrb::Catch &h : irep.catches) {
+      auto r = std::make_unique<Region>();
+      r->begin = h.begin;
+      r->end = h.end;
+      r->fail = h.target;
+      r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
+      r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
+      r->rec = "rdata_" + std::to_string(h.begin);
+      r->errp = "%" + std::to_string(80000 + h.begin);  // a local of the region's own function (numbered apart from registers)
+      r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+      r->ctx->given = c.given;
+      r->ctx->kdict = c.kdict;
+      owned.push_back(std::move(r));
+    }
+    for (auto &r : owned) {
+      for (auto &p : owned) {
+        if (p.get() == r.get() || !(p->begin <= r->begin && r->end <= p->end)) continue;
+        if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p.get();
+      }
+      for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
+      regions.push_back(r.get());
+    }
+  }
   if (rescue) {
     reg1.begin = rb;
     reg1.end = re;
@@ -2510,10 +2585,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
   // The region holding pc, or nullptr for the code of the function (oc).
   auto region_at = [&](std::size_t pc) -> Region * {
+    Region *best = nullptr;
     for (Region *r : regions) {
-      if (pc >= r->begin && pc < r->end) return r;
+      if (pc >= r->begin && pc < r->end && (best == nullptr || r->end - r->begin < best->end - best->begin)) best = r;
     }
-    return nullptr;
+    return best;
   };
   // The code of a rescue clause is [rt, clause_end): for a single rescue, the body's exit jump at re goes past the clause, to
   // the code after the begin block, which is where the clause ends (0 when the body has no such jump, and the clause is not
@@ -2579,6 +2655,42 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     oc.line("(goto " + lbl(r.fail) + ")");
   };
 
+  // nested mode: the protect call of region r is in its parent's function (the outer function, or the parent region's own
+  // function, whose record r's words are copied into the parent's %0..%4 by emit_protect). The error record is the outer
+  // function's rerr, handed down as word 64 of each record, so a region's handler reads the same record (errp).
+  auto emit_protect_nested = [&](const Region &r) {
+    Ctx &pc = r.parent != nullptr ? *r.parent->ctx : oc;
+    const bool in_fn = r.parent == nullptr;
+    if (region_at(r.fail) != r.parent) {
+      throw Refused("refused: a handler outside its protected region's parent (pc " + std::to_string(r.fail) + ")");
+    }
+    auto at = [&](std::size_t off) {
+      const std::string q = pc.fresh();
+      pc.line("(let " + q + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + num(off) + "))");
+      return q;
+    };
+    pc.line("(store long " + at(0) + " (const long 0))");
+    const std::string fr = pc.fresh();
+    pc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
+    pc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
+    pc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
+    const bool top = kind == Kind::Main;
+    pc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
+    pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+    pc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+    pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    const std::string errsrc = in_fn ? std::string("$\"rerr\"") : r.parent->errp;
+    const std::string pd = pc.fresh(), pe = pc.fresh(), ps = pc.fresh(), okf = pc.fresh(), eword = pc.fresh();
+    pc.line("(let " + pd + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
+    pc.line("(let " + pe + " (ptr unsigned_char) (offset " + errsrc + " 0))");
+    pc.line("(let " + eword + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 64))");
+    pc.line("(store (ptr unsigned_char) " + eword + " " + pe + ")");
+    pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
+    pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
+    pc.line("(goto " + lbl(r.fail) + ")");
+  };
+
   // A RETURN (or RETURN_BLK in a method). In a region it leaves the region's function with its status set (the dispatch
   // takes it). In the ensure clause it is the clause's own return, which clears retpend, unless it is the trailing RETURN,
   // which keeps the value already in ret when a return out of the body is pending. Elsewhere it is the copy.
@@ -2630,8 +2742,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     for (Region *r : regions) {
       if (in.pc == r->begin) {
         // a jump from outside to the region's first instruction lands here, before the protect call (jump_to)
-        oc.body << "  (label \"p" << r->begin << "\")\n";
-        emit_protect(*r);
+        Ctx &pc = nest && r->parent != nullptr ? *r->parent->ctx : oc;
+        pc.body << "  (label \"p" << r->begin << "\")\n";
+        if (nest) emit_protect_nested(*r);
+        else emit_protect(*r);
       }
     }
     Region *here = region_at(in.pc);
@@ -2651,6 +2765,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                  ", not an instruction");
       }
       Region *to = region_at(target);
+      if (nest) {
+        // a jump inside the region of this instruction, or out of a region to its parent's code (an exit, through the
+        // trampolines of finish_region), or into a nested region at its first instruction (its protect call is in this
+        // function); anything else is refused
+        if (to == here) return lbl(target);
+        if (here != nullptr && to != nullptr && to->parent == here && target == to->begin) {
+          return std::string("\"p") + std::to_string(to->begin) + "\"";
+        }
+        if (here != nullptr && (to == nullptr || region_inside(here, to))) {
+          here->exits.insert(target);
+          return std::string("\"x") + std::to_string(target) + "\"";
+        }
+        if (here == nullptr && to != nullptr && to->parent == nullptr && target == to->begin) {
+          return std::string("\"p") + std::to_string(to->begin) + "\"";
+        }
+        throw Refused("refused: a jump into a nested protected region (pc " + std::to_string(in.pc) + " to " +
+                      std::to_string(target) + ")");
+      }
       if (to != here) {
         if (here != nullptr) {
           // a region's exit goes through a trampoline that records the target as its status (finish_region). An ensure
@@ -3715,7 +3847,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_EXCEPT:
       case mrb::OP_RESCUE:
       case mrb::OP_RAISEIF:
-        if (!rescue) {
+        if (!rescue && !nest) {
           throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
         }
         if (ensure && in.pc >= ens) {
@@ -3724,8 +3856,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
           else c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"rerr\"))");
+        } else if (nest) {
+          // nested mode: the handler of a region is in its parent's function (or in the function), and it reads the shared
+          // error record (the $"rerr" token is the region's errp there, see the region functions)
+          if (in.op == mrb::OP_EXCEPT) {
+            c.line("(eval (call void &\"mrbbc_rescue_class\" " + c.reg(x[0]) + " $\"rerr\"))");
+          } else if (in.op == mrb::OP_RESCUE) {
+            c.line("(eval (call void &\"mrbbc_rescue_match\" " + c.reg(x[1]) + " " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
+          } else {
+            c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
+          }
         } else if (here != nullptr) {
-          if (!(two && here == &reg2 && in.op == mrb::OP_RESCUE)) {
+          if (!nest && !(two && here == &reg2 && in.op == mrb::OP_RESCUE)) {
             throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
           }
           // R[b] = R[a] is a subclass of R[b] (R[a] is the class EXCEPT loaded)
@@ -3774,7 +3916,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       rc.line("(return)");
     }
   };
-  for (Region *r : regions) finish_region(*r);
+  if (!nest) for (Region *r : regions) finish_region(*r);
 
   // A jump to the end of the iseq returns; the ret slot keeps the nil the driver put there.
   c.body << "  (label " << lbl(irep.iseq.size()) << ")\n";
@@ -3782,7 +3924,59 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // The dispatch after a protect call (emit_protect): a return left status 1 with ret written, which runs the ensure clause
   // (with retpend set) or returns; -1 goes to the region's end; each exit pc is taken from its status. A status that no exit
   // set falls to the region's end.
-  for (Region *r : regions) {
+  if (nest) {
+    // nested mode: a region's dispatch is in its parent's function. The deepest regions go first: a dispatch can add an exit
+    // to its parent, whose trampolines are written last.
+    std::set<const Region *> terminated;  // the parents whose body already ends (before their first nested dispatch)
+    auto emit_dispatch_nested = [&](Region &r) {
+      Region *par = r.parent;
+      Ctx &dc = par != nullptr ? *par->ctx : oc;
+      if (par != nullptr && terminated.insert(par).second) {
+        // a region's body must not fall through into a dispatch: its end is a fall-out (status -1, as finish_region's tail)
+        const std::string sp = dc.fresh();
+        dc.line("(let " + sp + " (ptr unsigned_char) (offset " + kData + " 0))");
+        dc.line("(store long " + sp + " (const long -1))");
+        dc.line("(return)");
+      }
+      // the label of a target pc, valid in the parent's function: its own code, a nested region's entry, or an exit
+      auto go = [&](std::size_t pc) -> std::string {
+        Region *t = region_at(pc);
+        if (t == par) return lbl(pc);
+        if (t != nullptr && t->parent == par && pc == t->begin) return std::string("\"p") + std::to_string(pc) + "\"";
+        if (par == nullptr) throw Refused("refused: a nested region's exit to pc " + std::to_string(pc) + " is not lowered yet");
+        par->exits.insert(pc);
+        return std::string("\"x") + std::to_string(pc) + "\"";
+      };
+      dc.body << "  (label " << r.dispatch << ")\n";
+      const std::string sp = dc.fresh(), st = dc.fresh(), back = dc.fresh();
+      dc.line("(let " + sp + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
+      dc.line("(let " + st + " long (load long " + sp + "))");
+      dc.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
+      if (par == nullptr) {
+        dc.line("(if " + back + " (then (return)))");
+      } else {
+        // a return out of the nested region is a return out of its parent: its status is 1 (the region's epilogue keeps it)
+        const std::string pp = dc.fresh();
+        dc.line("(let " + pp + " (ptr unsigned_char) (offset " + kData + " 0))");
+        dc.line("(if " + back + " (then (store long " + pp + " (const long 1)) (return)))");
+      }
+      const std::string fell = dc.fresh();
+      dc.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
+      dc.line("(if " + fell + " (then (goto " + go(r.end) + ")))");
+      for (std::size_t k : r.exits) {
+        if (k == r.end) continue;
+        const std::string hit = dc.fresh();
+        dc.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
+        dc.line("(if " + hit + " (then (goto " + go(k) + ")))");
+      }
+      dc.line("(goto " + go(r.end) + ")");
+    };
+    std::vector<Region *> order(regions.begin(), regions.end());
+    std::stable_sort(order.begin(), order.end(), [](const Region *a, const Region *b) { return a->depth > b->depth; });
+    for (Region *r : order) emit_dispatch_nested(*r);
+    for (Region *r : regions) finish_region(*r);
+  }
+  for (Region *r : nest ? std::vector<Region *>() : regions) {
     c.body << "  (label " << r->dispatch << ")\n";
     const std::string sp = c.fresh(), st = c.fresh(), back = c.fresh(), fell = c.fresh();
     c.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
@@ -3860,6 +4054,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (two) fn << "  (slot \"rsave\" (struct \"MV\") 352 8)\n";
     if (kind == Kind::Block) fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
   }
+  if (nest) {
+    fn << "  (slot \"rerr\" (struct \"MV\") 352 8)\n";
+    for (const Region *ch : regions) {
+      if (ch->parent == nullptr) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
+    }
+  }
   fn << body << ")\n";
   sh.functions += fn.str();
 
@@ -3890,6 +4090,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       word(48, "%3", "long");
       word(56, "%4", "long");
     }
+    if (nest) {
+      pre << "  (let " << r->errp << " (ptr unsigned_char) (load (ptr unsigned_char) (offset " << kData << " 64)))\n";
+    }
     for (unsigned i = 0; i < frame_regs; ++i) {
       pre << "  (let %" << (kFirstReg + static_cast<int>(i)) << " (ptr unsigned_char) (offset " << fpv << " " << kV() * i
           << "))\n";
@@ -3899,12 +4102,23 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
     rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+    if (nest) {
+      for (const Region *ch : regions) {
+        if (ch->parent == r) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
+      }
+    }
     rfn << pre.str();
     // the body's `$"frame"` is the function's register frame (fpv, see above); the region's own slot named frame is its roots
     std::string rbody = rc.body.str();
     const std::string frame_tok = "$\"frame\"";
     for (std::size_t at = rbody.find(frame_tok); at != std::string::npos; at = rbody.find(frame_tok, at + fpv.size())) {
       rbody.replace(at, frame_tok.size(), fpv);
+    }
+    if (nest) {
+      const std::string rerr_tok = "$\"rerr\"";
+      for (std::size_t at = rbody.find(rerr_tok); at != std::string::npos; at = rbody.find(rerr_tok, at + r->errp.size())) {
+        rbody.replace(at, rerr_tok.size(), r->errp);
+      }
     }
     rfn << expand_copies(rc, root_frame(rc, 0, rbody, kData)) << ")\n";
     sh.functions += rfn.str();
