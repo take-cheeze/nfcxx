@@ -154,7 +154,11 @@ What differs from the regex scan, and why:
   gem helper, so its calls got the state argument). (c) A reference in such a branch is not a use of a registered method
   (the same header names a parameter `incr`). raindrops is configured for the `rb_thread_call_without_gvl` branch
   (`HAVE_RB_THREAD_CALL_WITHOUT_GVL`, `HAVE_RUBY_THREAD_H=1`, direct-call model as for nio4r): refusals 28 -> 27 and compile
-  errors 3 -> 0 (only the NOT BUILDABLE marker).
+  errors 3 -> 0 (only the NOT BUILDABLE marker). io-console's definitions of `console_input_events`,
+  `console_check_winsize_changed` and `console_key_pressed_p` are in a branch this build excludes (the `#else` aliases them to
+  `rb_f_notimplement`), so their registrations are now stubbed as having no definition: refusals 71 -> 74, the three new ones
+  being the registrations of the same names (each listed twice), and the NotImplementedError stubs are the behaviour of
+  `rb_f_notimplement`.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.
