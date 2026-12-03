@@ -2,6 +2,7 @@
 
 require 'digest'
 require 'set'
+require_relative 'compact_output'
 require_relative 'world_root'
 
 # COLD_COMPACT: in a method the sweep profile lists as cold (sig/bc2cpp/cold_methods.txt in the world), the text of an
@@ -193,14 +194,18 @@ module ColdCompact
   def outline(text)
     lines = text.lines.map { |l| l.gsub(%r{/\*.*?\*/}, '').sub(%r{//.*}, '').rstrip }.reject { |l| l.strip.empty? }
     code = lines.reject { |l| l.match?(DIRECTIVE) }.join("\n")
-    refusal = outline_refusal(lines, code)
+    scan_code = code.gsub(CompactOutput::TOKENS, ' ')
+    refusal = outline_refusal(lines, scan_code)
     stats[refusal || :outlined] += 1
     return nil if refusal
 
-    regs = code.scan(/\br\d+\b/).uniq
-    dest = assigned(code).grep(/\Ar\d+\z/).first
+    regs = scan_code.scan(/\br\d+\b/).uniq
+    dest = assigned(scan_code).grep(/\Ar\d+\z/).first
     params = regs.each_with_index.to_h { |r, i| [r, "a#{i}"] }
-    body = lines.join("\n").gsub(/\br\d+\b/) { |r| params.fetch(r) }
+    rename_re = Regexp.union(CompactOutput::TOKENS, /\br\d+\b/)
+    body = lines.join("\n").gsub(rename_re) do |tok|
+      tok[0] == 'r' && tok.match?(/\Ar\d+\z/) ? params.fetch(tok) : tok
+    end
     name = "bc2cpp_compact_#{Digest::SHA256.hexdigest(body)[0, 16]}"
     source = "static __attribute__((noinline, cold)) mrb_value #{name}(mrb_state* M, " \
              "#{params.values.map { |p| "mrb_value #{p}" }.join(', ')}) {\n#{body}\n  return #{params.fetch(dest)};\n}\n\n"
@@ -212,7 +217,7 @@ module ColdCompact
   # `->`/`.`, and a temporary the text declares itself. Only the one destination register (and that temporary) may be
   # written, and no keyword but if/else leaves room for a jump: control only falls off the end.
   def outline_refusal(lines, code)
-    return :string if code.include?('"') || code.include?("'") || code.include?('/*')
+    return :string if code.include?('/*')
     return :directive if lines.any? { |l| l.lstrip.start_with?('#') && !l.match?(DIRECTIVE) }
     return :braces unless balanced?(lines)
     return :address if code.match?(/(?<![&\w)\]])&\s*[A-Za-z_]/) || code.match?(/\+\+|--|(?:[-+*\/%&|^]|<<|>>)=/)
