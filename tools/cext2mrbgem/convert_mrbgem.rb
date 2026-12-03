@@ -6238,6 +6238,27 @@ use_problem = lambda do |name, use|
     end
   end
 
+  # A tracked class variable (struct RClass *) used as a whole value on the right of an assignment to a VALUE (a mrb_value declaration
+  # or a non-class variable) is the class's VALUE: mrb_obj_value(name) (ffi's StructLayout.c: mrb_value ffi_Type = rbffi_TypeClass).
+  def class_as_value_pass
+    @files.each_key do |rel|
+      masked = @files[rel]['masked']
+      masked.to_enum(:scan, /(\bmrb_value[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*|(?<![\w$.>*])([A-Za-z_]\w*)[ \t]*=(?![=]))[ \t]*([A-Za-z_]\w*)[ \t]*;/).each do
+        m = Regexp.last_match
+        lhs = m[2] || m[3]
+        rhs = m[4]
+        next unless @class_vars.include?(rhs)
+        next if lhs && @class_vars.include?(lhs)
+        next if in_dead_init(rel, m.begin(0))
+        r0 = m.begin(4)
+        next if @edits[rel].overlapping(r0, m.end(4)).any?
+        @edits[rel].add(r0, r0, 'mrb_obj_value(')
+        @edits[rel].add(m.end(4), m.end(4), ')')
+        rewrite(rel, r0, rhs, "mrb_obj_value(#{rhs})", 'a class variable (struct RClass *) as a VALUE: its class value (mrb_obj_value)')
+      end
+    end
+  end
+
   # `v ? a : b` with a VALUE condition (a local, parameter or struct member, as json's `state->indent ? state->indent : ...`): CRuby
   # tests the word, which the fork's VALUE (a struct, include/mruby/boxing_no.h) has no form for. Refused, not converted. Only a
   # condition that starts its expression (after ( , = ! & | : ? or return) is judged: the condition is then the whole operand.
@@ -10634,6 +10655,7 @@ end
     value_cast_integer_stuck_pass
     value_cast_int_param_stuck_pass
     value_ternary_operand_pass
+    class_as_value_pass
     value_logical_operand_pass
     io_field_stuck_pass
     value_cast_zero_pass
