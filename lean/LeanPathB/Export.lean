@@ -1179,6 +1179,75 @@ private partial def hasInstBinder : Expr → Bool
   | .forallE _ _ b bi => bi.isInstImplicit || hasInstBinder b
   | _ => false
 
+/-- Specialize a lifted lambda to the instance constant bound to one of its arguments. A `let f := g x ..` where `g`
+is a lambda of the batch and an argument is an instance constant (`instMulNat` and friends) gets a copy of `g`
+with that parameter bound to the constant, so arithmetic inside sees a known instance. The original stays for
+other uses. -/
+private partial def specCode (lams : Std.HashMap Name Decl) (insts : Std.HashMap FVarId Name) (code : Code) :
+    StateM (Array Decl × Std.HashMap String Name) Code := do
+  match code with
+  | .let decl k =>
+    let insts := match decl.value with
+      | .const n _ args => if args.isEmpty && isErasedInstance n then insts.insert decl.fvarId n else insts
+      | _ => insts
+    let k' ← specCode lams insts k
+    match decl.value with
+    | .const g us args =>
+      match lams[g]? with
+      | none => return .let decl k'
+      | some gd =>
+        let mut subst : Array (Nat × Name) := #[]
+        for i in [0:args.size] do
+          if i < gd.params.size then
+            match args[i]! with
+            | .fvar x => if let some n := insts[x]? then subst := subst.push (i, n)
+            | _ => pure ()
+        if subst.isEmpty then return .let decl k'
+        let idxs := subst.map (·.1)
+        let key := g.toString ++ "|" ++ ",".intercalate (subst.toList.map fun (i, n) => s!"{i}:{n}")
+        let (specs, byKey) ← get
+        let specName ← match byKey[key]? with
+          | some n => pure n
+          | none => do
+            let n := Name.mkStr g ("_spec_" ++ toString (hash key))
+            let kept := (gd.params.toList.enum.filter fun (i, _) => !idxs.contains i).map (·.2) |>.toArray
+            let body := subst.foldr (fun (i, inst) c =>
+              let p := gd.params[i]!
+              Code.let { fvarId := p.fvarId, binderName := p.binderName, type := p.type,
+                         value := .const inst [] #[] } c) gd.value
+            set (specs.push { gd with name := n, params := kept, value := body }, byKey.insert key n)
+            pure n
+        let keptArgs := (args.toList.enum.filter fun (i, _) => !idxs.contains i).map (·.2) |>.toArray
+        return .let { decl with value := .const specName us keptArgs } k'
+    | _ => return .let decl k'
+  | .fun d k =>
+    let d' ← specCode lams insts d.value
+    return .fun { d with value := d' } (← specCode lams insts k)
+  | .jp d k =>
+    let d' ← specCode lams insts d.value
+    return .jp { d with value := d' } (← specCode lams insts k)
+  | .cases c => do
+    let alts ← c.alts.mapM fun
+      | .alt n ps k => return .alt n ps (← specCode lams insts k)
+      | .default k => return .default (← specCode lams insts k)
+    return .cases { c with alts := alts }
+  | c => return c
+
+/-- The batch's declarations, with each lifted lambda specialized to the instance constants it is called with.
+Declarations nothing refers to any more (the originals of fully specialized lambdas) are dropped, except the
+requested names `keep`. -/
+private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Decl :=
+  let lams : Std.HashMap Name Decl := decls.foldl (fun m d => m.insert d.name d) {}
+  let act : StateM (Array Decl × Std.HashMap String Name) (Array Decl) := do
+    let outs ← decls.mapM fun d => do
+      let v ← specCode lams {} d.value
+      return { d with value := v }
+    let (specs, _) ← get
+    return outs ++ specs
+  let all := (act.run (#[], {})).1
+  let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
+  all.filter fun d => keep.contains d.name || refs.contains d.name
+
 /-- Compile `names` plus every auxiliary they reference, and write the dump to
 `out`. Throws `refused: <reason>` for anything outside the subset. -/
 partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attempt : Nat := 0) : CoreM Unit := do
@@ -1197,7 +1266,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     for n in fresh do
       seen := seen.insert n
     if fresh.isEmpty then break
-    let decls ← LCNF.compile fresh
+    let decls := specializeBatch fresh (← LCNF.compile fresh)
     let got := decls.map (·.name)
     for n in fresh do
       if !got.contains n then
