@@ -52,3 +52,68 @@ Occurrence counts by text match, so they are approximate: comments and strings a
   boot path cut below them. Neither is in scope for the current mrbbc work.
 - The 1,121 regex-literal sites in Discourse's files are not a blocker by themselves (Onigmo covers them), but they need
   the regex runtime to pass their own tests.
+
+## cext production-mode refusals: triage
+
+The cext2mrbgem converter (`tools/cext2mrbgem/convert_mrbgem.rb`) refuses 15 gems of the production set with
+`NOT BUILDABLE`. The recorded run output is in the scratchpad of the triage session (per-gem `REFUSALS.txt`); no
+committed manifest holds it. The counts below are from the current converter on each gem's extension directory, with
+the recorded count (from the first run, which passed the gem root) in parentheses where it differs.
+
+Categories: (a) a C API symbol or builtin the converter has no entry for (`api_map.json`) and the runtime could provide;
+(b) a build step the driver does not run; (c) eval-generated or dynamic code the closed-world audit cannot see; (d) an
+unsupported feature or a converter design limit (state threading, VALUE truth tests, C++ or libxml callbacks, rb_block_call).
+No refusal in this set is category (c): the eval-generated code above is in the Discourse boot, not in the extensions.
+
+| Gem | Refusals (recorded) | Dominant reasons | Category | Status |
+|---|---:|---|---|---|
+| bigdecimal | 85 (85) | helper needs mruby state (macro-decorated or file-scope callers, Balloc) | d | documented |
+| cbor | 168 (168) | rb_rescue2 with a VALUE data array; Data_Wrap_Struct; state threading | d (a for 4) | documented |
+| cgi | 15 (50) | recorded run passed `ext/cgi`, so `Init_cgi` was not found (b); from `ext/cgi/escape`: rb_call_super, rb_prepend_module, rb_extend_object (a/d), VALUE truth tests (d) | b, a, d | b fixed by input; rb_cvar_get added to api_map (a) |
+| digest | 218 (221) | T_MASK and rb_digest_metadata_t (a, type macros); helper state threading (d) | a, d | rb_obj_clone added (a); rest documented |
+| erb | 1 (12) | `ruby_malloc_size_overflow` (a); the rest was the recorded `ext/erb` root (b) | b, a | b fixed by input; one a left |
+| io_console | 72 (345) | recorded run passed the gem root (b); from `ext/io/console`: rb_io_wait, rb_scan_args, rb_yield (a/d), rb_w32_* and ractor/fiber headers (Windows and CRuby-only, d) | b, a, d | b fixed by input; rb_const_remove added (a) |
+| landlock | 11 (11) | `bin/safe_exec_helper.c` is a separate program the extconf builds, its RLIMIT_* constants are not in api_map; `rb_reserved_fd_p`, `NUM2PIDT`, a seccomp constant | b, a | documented; the helper build is not run by the driver |
+| mini_racer | 67 (70) | C++ V8 embedding (`mini_racer_v8.cc`), helper state threading | d | rb_hash_size_num added (a); rest documented |
+| nokogiri | 94 (94) | libxml2 callbacks and handler invokers (d); rb_cEncoding, rb_str_split, rb_block_proc, ruby_strdup (a) | d, a | documented |
+| oj | 181 (183) | helper state threading (d) | d | documented |
+| openssl | 464 (469) | OpenSSL library surface (OBJ_*, RSA_*, no mruby binding) (d); rb_attr, rb_str_catf, rb_block_call (a/d) | d, a | rb_str_new4 and rb_check_array_type added (a); rest documented |
+| prism | 24 (24) | Init-level state threading (d); rb_enc_find (a) | d, a | documented |
+| racc | 15 (66) | recorded run passed the gem root (b); from `ext/racc/cparse`: rb_block_call, rb_catch, rb_iter_break (d), rb_ary_subseq (a) | b, d, a | b fixed by input |
+| smarter_json | 1 (1) | rb_hash_bulk_insert at file scope (needs state) | d | documented |
+| stackprof | 63 (63) | profiler VM internals: rb_tracepoint_*, rb_profile_frames, postponed jobs (no mruby equivalent) | d | documented |
+
+**Category (b) was an input error, not a driver gap.** The recorded run passed the gem root for cgi, erb, racc and
+io_console. Their `extconf.rb` lives in a subdirectory (`ext/cgi/escape`, `ext/erb/escape`, `ext/racc/cparse`,
+`ext/io/console`), and `tools/cext2mrbgem/run_corpus.sh` already passes that directory. Re-running from it removes the
+`Init_<name>` refusal and most of the rest. The landlock helper is the one real (b) left: the driver converts only the
+extension, not `bin/`.
+
+**Api-map additions (category a), verified by `tests/cext2mrbgem/run.sh` check 2zzz50 (fixture
+`tools/cext2mrbgem/fixtures/api_gap_entries`):** `rb_str_new4` (alias of `rb_str_new_frozen`), `rb_obj_clone`,
+`rb_check_array_type`, `rb_hash_size_num`, `rb_ary_resize`, `rb_cvar_get`, `rb_const_remove` (value lost, as with
+`rb_ivar_set`). Each maps to a function the fork's headers declare. Refusals removed in the current counts, by mapping:
+cgi -1 (rb_cvar_get), digest -3 (rb_obj_clone), io_console -2 (rb_const_remove), mini_racer -3 (rb_hash_size_num),
+openssl -5 (rb_str_new4 x3, rb_check_array_type x2); the rest unchanged.
+
+**Not fixed, and why.** The remaining (a) items need either a new runtime function (`rb_extend_object`,
+`rb_prepend_module` with class-argument handling, `rb_block_call`, OpenSSL bindings) or a converter design change
+(state threading for file-scope callers). Those are larger than a triage fix and are left as documented.
+
+### google-protobuf: a converter crash, not a timeout
+
+`google-protobuf` is not in the 15 refused gems. The recorded log for it (`google_protobuf.log`) is empty, so the
+timeout cannot be attributed from recorded data. A fresh conversion of its `ext/google/protobuf_c` (44,545 lines of
+C and headers, 11 `.c` files) on this host did not time out. It stopped after **327 s** with:
+
+```
+internal: overlapping edits at 2815 (RuntimeError)   (convert_mrbgem.rb:1078, Edits#apply, from write_outputs)
+```
+
+The failing file is `defs.c` (1,292 edits). The refusal marker `/* BC2CPP-MRBGEM REFUSED: DescriptorPool_mark */` is a
+zero-width insertion at 2815, inside the rewritten span 2768..2933 of the `{ "Google::Protobuf::DescriptorPool", NULL,
+NULL }` entry of a file-scope type table. `apply` rejects any edit that starts inside another edit's span. The same
+pattern occurs for `Descriptor` and `FileDescriptor`. This is a converter bug in how refusal markers are placed inside a
+type-table initializer. It is not fixed here: correcting it changes the edit model, and the converter's test suite has
+no fixture for it. The gem's own C compile was not measured, so the question "our step or the gem's compile" is answered
+for the conversion only: our step fails in about 5.5 minutes before it reaches the gem's compile.

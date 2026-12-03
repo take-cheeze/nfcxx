@@ -643,6 +643,55 @@
       "needs_mrb": true,
       "caveat": "returns a copy; the copy is not frozen"
     },
+    "rb_str_new4": {
+      "kind": "call",
+      "mruby": "mrb_str_dup",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "CRuby's rb_str_new4 is an alias of rb_str_new_frozen; the same mapping: a copy, not frozen"
+    },
+    "rb_obj_clone": {
+      "kind": "call",
+      "mruby": "mrb_obj_clone",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "the frozen state and singleton-class copy follow the fork's clone, not verified against CRuby's rb_obj_clone"
+    },
+    "rb_check_array_type": {
+      "kind": "call",
+      "mruby": "mrb_check_array_type",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "the array itself or nil (to_ary conversion), as CRuby"
+    },
+    "rb_hash_size_num": {
+      "kind": "call",
+      "mruby": "mrb_hash_size",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "returns mrb_int, where CRuby returns st_index_t (the entry count)"
+    },
+    "rb_ary_resize": {
+      "kind": "call",
+      "mruby": "mrb_ary_resize",
+      "inject_mrb": true,
+      "needs_mrb": true
+    },
+    "rb_cvar_get": {
+      "kind": "call",
+      "mruby": "mrb_cv_get",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "the class is a VALUE, as mrb_cv_get takes an mrb_value; the ID is an mrb_sym"
+    },
+    "rb_const_remove": {
+      "kind": "call",
+      "mruby": "mrb_const_remove",
+      "inject_mrb": true,
+      "needs_mrb": true,
+      "caveat": "mruby returns void; the CRuby return value (the removed value) is not available",
+      "value_lost": true
+    },
     "RB_GC_GUARD": {
       "kind": "special",
       "handler": "gc_guard",

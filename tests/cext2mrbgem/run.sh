@@ -428,6 +428,18 @@ check grep -qF 'if (mrb_str_equal(mrb, s, mrb_str_new_cstr(mrb, "add"))) return 
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_ary_freeze tools/cext2mrbgem/fixtures/api_ary_freeze/ext/api_ary_freeze "$work/api_ary_freeze" > "$work/api_ary_freeze.log" 2>&1 || rc=$?
 check test "$rc" -eq 0
 check grep -qF 'mrb_obj_freeze(mrb, ary);' "$work/api_ary_freeze/src/api_ary_freeze.c"
+# 2zzz50. api_map entries added for the cext production refusals (Discourse gems): clone, array type check, hash size,
+# rb_str_new4 (alias of rb_str_new_frozen), class variable read, array resize, constant removal (value lost, as its use is refused)
+rc=0; "$rb" "$conv" --scanner "$scanner" --name api_gap_entries tools/cext2mrbgem/fixtures/api_gap_entries/ext/api_gap_entries "$work/api_gap_entries" > "$work/api_gap_entries.log" 2>&1 || rc=$?
+check test "$rc" -eq 0
+check test ! -e "$work/api_gap_entries/NOT_BUILDABLE"
+check grep -qF 'return mrb_obj_clone(mrb, obj);' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'return mrb_check_array_type(mrb, obj);' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'mrb_hash_size(mrb, h)' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'return mrb_str_dup(mrb, s);' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'return mrb_cv_get(mrb, klass,' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'return mrb_ary_resize(mrb, a, 2);' "$work/api_gap_entries/src/api_gap_entries.c"
+check grep -qF 'mrb_const_remove(mrb, m,' "$work/api_gap_entries/src/api_gap_entries.c"
 # 2zzz49. an object-like alias of a callback (#define alias real_cb) is not a use in its own define line: its invocations are.
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_macro_ret_cb tools/cext2mrbgem/fixtures/api_macro_ret_cb/ext/api_macro_ret_cb "$work/api_macro_ret_cb" > "$work/api_macro_ret_cb.log" 2>&1 || rc=$?
 # a truth test of an int call (return mr_run2(...) ? Qtrue : Qfalse) is not an int returned as a VALUE: it converts (no refusal)
