@@ -1903,7 +1903,7 @@ BC2CPP_MAIN = lambda do
   print CalleeArena.runtime
   puts <<~'CPP'
     // Drop the arena entries a body made, then root its result: what the by-name call leaves.
-    static inline mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
       mrb_gc_arena_restore(M, ai);
       bc2cpp_root(M, v);
       return v;
