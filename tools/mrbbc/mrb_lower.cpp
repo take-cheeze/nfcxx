@@ -951,6 +951,8 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   for (const mrb::Insn &in : insns) {
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
     if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
+    // the method returns its block parameter: the value is the block itself, which keeps its frames (see mrbbc_clo_own_top)
+    if (call_ok && in.op == mrb::OP_RETURN && holding(in.args.at(0), in.pc)) continue;
     if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && call_result.count(in.args[0]) != 0 &&
         call_result.at(in.args[0]) == in.pc) {
       // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
@@ -2477,10 +2479,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
 
   Ctx c(sh, irep, kind, frame_regs);
-  // a method, the main program or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
+  // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
   // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
   // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
-  c.heap = kind != Kind::Class && makes_frame_closure(irep);
+  c.heap = makes_frame_closure(irep);
   if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
   for (unsigned i = 0; i < frame_regs; ++i) {
     c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
