@@ -5273,6 +5273,13 @@ use_problem = lambda do |name, use|
             next
           end
         end
+        if !m[2]
+          # !v of a plain VALUE: !mrb_test(v), the same truth test (nil and false are false)
+          @edits[rel].add(m.begin(1), m.begin(1), 'mrb_test(')
+          @edits[rel].add(m.end(1), m.end(1), ')')
+          rewrite(rel, m.begin(0), nm, "!mrb_test(#{nm})", TRUTH_TEST_CAVEAT)
+          next
+        end
         refuse(rel, m.begin(0), nm, "stuck point (VALUE truth test): !#{nm}#{m[2] ? '(...)' : ''} tests a VALUE, a struct in the fork (include/mruby/boxing_no.h); CRuby's ! tests the word (Qfalse is zero), which has no exact struct test")
       end
     end
@@ -6183,7 +6190,10 @@ use_problem = lambda do |name, use|
         names = (fn ? value_names_of(fn) : Set.new) | file_scope_value_names(rel)
         next unless value_operand?(cond, names, vfields, rel, pos)
         next if @edits[rel].overlapping(pos, pos + cond.length).any?
-        refuse(rel, pos, cond, "stuck point (VALUE truth test): the condition #{cond.strip} of ?: is a VALUE, a struct in the fork (include/mruby/boxing_no.h), and the C test of its word has no mruby form")
+        # CRuby's test of the word (nil and false are the false values) is mrb_test's on the fork's VALUE: the condition is wrapped
+        @edits[rel].add(pos, pos, 'mrb_test(')
+        @edits[rel].add(pos + cond.length, pos + cond.length, ')')
+        rewrite(rel, pos, cond, "mrb_test(#{cond.strip})", TRUTH_TEST_CAVEAT)
       end
     end
   end
@@ -8626,8 +8636,11 @@ end
         varg = vmasked[(vopen + 1)...vclose]
         vfn = enclosing_func(rel, s)
         vnames = (vfn ? value_names_of(vfn) : Set.new) | file_scope_value_names(rel)
-        if value_operand?(varg, vnames, value_field_names, rel, s)
-          refuse(rel, s, name, "stuck point (VALUE truth test): #{name}(#{varg.strip}) tests a VALUE, a struct in the fork (include/mruby/boxing_no.h), and the C test of its word has no mruby form")
+        if value_operand?(varg, vnames, value_field_names, rel, s) && !@edits[rel].overlapping(s, vclose + 1).any?
+          # the hint of a CRuby truth test on a VALUE: the test is mrb_test of the value (the hint is dropped)
+          arg_text = @files[rel]['text'][(vopen + 1)...vclose]
+          ed.add(s, vclose + 1, "(mrb_test(#{arg_text}))")
+          rewrite(rel, s, name, "(mrb_test(#{arg_text.strip}))", TRUTH_TEST_CAVEAT)
           return
         end
       end
