@@ -1151,6 +1151,7 @@ void leanrt_int_neg(LO *dst, LO *argv) {
 
 void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
 void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
 void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
 void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
