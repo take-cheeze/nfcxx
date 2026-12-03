@@ -2472,7 +2472,7 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   if (k < 0) {
     /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. */
     if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1])) {
-      roots[3] = new_str_value(str_of(&roots[1])->p, str_of(&roots[1])->len);
+      roots[3] = new_str_enc(str_of(&roots[1])->enc, str_of(&roots[1])->p, str_of(&roots[1])->len);
       HDR(ptr_of(&roots[3]))->frozen = 1;
     } else roots[3] = roots[1];
     hash_grow(h);
@@ -3118,7 +3118,7 @@ static long regex_search(const MRegex *rx, const MV *s, long start, OnigRegion *
 
 /* A MatchData of the subject s (a String) and the groups of region: it keeps a copy of the subject's bytes. */
 static MV new_match(const MV *s, const OnigRegion *region) {
-  MV str = new_str_value(str_of(s)->p, str_of(s)->len);
+  MV str = new_str_enc(str_of(s)->enc, str_of(s)->p, str_of(s)->len);
   MMatch *m;
   int mark = gc_protect(&str);
   long k, n = region->num_regs;
@@ -3138,7 +3138,7 @@ static MV new_match(const MV *s, const OnigRegion *region) {
 static MV match_group(const MV *m, long k) {
   const MMatch *x = match_of(m);
   if (x->pos[2 * k] < 0) return nil_value();
-  return new_str_value(str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
+  return new_str_enc(str_of(&x->str)->enc, str_of(&x->str)->p + x->pos[2 * k], x->pos[2 * k + 1] - x->pos[2 * k]);
 }
 
 static const char *regex_name(int which) {
@@ -3345,6 +3345,41 @@ void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n) {
   }
   *dst = new_str_enc(s->enc, out.p ? out.p : "", (long)out.n);
   buf_release(&out);
+}
+
+/* One character of s at byte i under the receiver's tag: a UTF-8 character is its span; a broken UTF-8 byte and every
+ * BINARY or US-ASCII byte is one character (as CRuby's character walk counts them). */
+static long str_char_span(const MStr *s, long i) {
+  long span;
+  if (s->enc != MRBBC_ENC_UTF8) return 1;
+  span = utf8_span(s->p + i, s->len - i);
+  return span > 0 ? span : 1;
+}
+
+static long str_char_count(const MStr *s) {
+  long i = 0, n = 0;
+  while (i < s->len) {
+    i += str_char_span(s, i);
+    n++;
+  }
+  return n;
+}
+
+/* String#reverse: the characters of recv in reverse order, tagged as recv. */
+static MV str_reverse(const MV *recv) {
+  const MStr *s = str_of(recv);
+  MStr *t = new_str_storage(s->len);
+  MV v;
+  long i = 0, o = s->len;
+  while (i < s->len) {
+    long span = str_char_span(s, i);
+    o -= span;
+    memcpy(t->p + o, s->p + i, (size_t)span);
+    i += span;
+  }
+  t->enc = s->enc;
+  set_obj(&v, MRBBC_STR, t);
+  return v;
 }
 
 /* The pattern a String stands for, escaped for Onigmo (the metacharacters are backslashed); the caller frees it. */
@@ -4323,10 +4358,13 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_REVERSE: {
-      /* Array#reverse: a new Array of the elements from the last, unfrozen; String#reverse is not lowered */
+      /* Array#reverse: a new Array of the elements from the last, unfrozen; String#reverse: the characters reversed */
       int mark;
       long k;
-      if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#reverse is not lowered yet");
+      if (tag_of(recv) == MRBBC_STR) {
+        r = str_reverse(recv);
+        break;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method("reverse", recv);
       r = new_ary_value(ary_of(recv)->len);
       mark = gc_protect(&r);
@@ -4461,7 +4499,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       s = str_of(&x->str);
       from = m == MRBBC_M_PRE_MATCH ? 0 : x->pos[1];
       to = m == MRBBC_M_PRE_MATCH ? x->pos[0] : s->len;
-      r = new_str_value(s->p + from, to - from);
+      r = new_str_enc(s->enc, s->p + from, to - from);
       break;
     }
     default: mrbbc_raise("RuntimeError", "unknown method code");
@@ -5344,6 +5382,71 @@ static void array_index(MV *dst, const MV *recv, const MV *arg) {
     }
   }
   mrbbc_gc_leave(&frame);
+}
+
+/* Append count characters of the pad (p, pl bytes, tagged penc), cycled from its start. */
+static void justify_fill(Buf *out, const char *p, long pl, unsigned char penc, long count) {
+  long i = 0, k;
+  for (k = 0; k < count; k++) {
+    long span = 1;
+    if (penc == MRBBC_ENC_UTF8) {
+      span = utf8_span(p + i, pl - i);
+      if (span < 0) span = 1;
+    }
+    buf_put(out, p + i, (size_t)span);
+    i += span;
+    if (i >= pl) i = 0;
+  }
+}
+
+/* center, ljust and rjust (lower_send's str_just): the width (converted as byteslice's is) and an optional pad String
+ * (default " "). The width and the padding count characters under the result's tag, and a broken UTF-8 byte is one
+ * character. The result is the receiver's tag, except that an ASCII-only receiver takes a non-ASCII pad's, as String#+
+ * takes the common encoding; two non-ASCII operands of different tags raise Encoding::CompatibilityError (first, even
+ * when nothing is padded). A receiver the width does not pad is copied with its own tag. */
+void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which) {
+  const MStr *s;
+  const char *pp = " ";
+  long pl = 1, width, len, need, left, right, k;
+  unsigned char penc = MRBBC_ENC_UTF8, enc;
+  int recv_hi = 0, pad_hi = 0;
+  Buf out = BUF_INIT;
+  MV r;
+  char msg[160];
+  const char *name = which == MRBBC_S_CENTER ? "center" : which == MRBBC_S_LJUST ? "ljust" : "rjust";
+  if (tag_of(recv) != MRBBC_STR) no_method(name, recv);
+  width = (long)str_to_index(first);
+  if (n == 2) {
+    if (tag_of(second) != MRBBC_STR) {
+      if (user_method(second, "to_str", 0) >= 0)
+        mrbbc_raise("NotImplementedError", "justify pad to_str coercion is not lowered yet");
+      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(second));
+      mrbbc_raise("TypeError", msg);
+    }
+    pp = str_of(second)->p;
+    pl = str_of(second)->len;
+    penc = str_of(second)->enc;
+  }
+  if (pl == 0) mrbbc_raise("ArgumentError", "zero width padding");
+  s = str_of(recv);
+  for (k = 0; k < s->len; k++) if ((unsigned char)s->p[k] >= 0x80) { recv_hi = 1; break; }
+  for (k = 0; k < pl; k++) if ((unsigned char)pp[k] >= 0x80) { pad_hi = 1; break; }
+  if (recv_hi && pad_hi && s->enc != penc) mrbbc_raise("Encoding::CompatibilityError", "incompatible character encodings");
+  len = str_char_count(s);
+  if (width < 0 || len >= width) {
+    *dst = new_str_enc(s->enc, s->p, s->len);
+    return;
+  }
+  enc = (!recv_hi && pad_hi) ? penc : s->enc;
+  need = width - len;
+  left = which == MRBBC_S_RJUST ? need : which == MRBBC_S_CENTER ? need / 2 : 0;
+  right = need - left;
+  justify_fill(&out, pp, pl, penc, left);
+  buf_put(&out, s->p, (size_t)s->len);
+  justify_fill(&out, pp, pl, penc, right);
+  r = new_str_enc(enc, out.p ? out.p : "", (long)out.n);
+  buf_release(&out);
+  *dst = r;
 }
 
 /* byteslice, index and rindex (lower_send's str_idx): the first argument is the index or pattern, the second (when n is

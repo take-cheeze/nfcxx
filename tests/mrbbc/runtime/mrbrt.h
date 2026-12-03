@@ -317,6 +317,9 @@ enum mrbbc_str_mut { MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_STRI
                      MRBBC_S_RSTRIP_BANG, MRBBC_S_DOWNCASE, MRBBC_S_UPCASE, MRBBC_S_CAPITALIZE, MRBBC_S_SWAPCASE,
                      MRBBC_S_DOWNCASE_BANG, MRBBC_S_UPCASE_BANG, MRBBC_S_CAPITALIZE_BANG, MRBBC_S_SWAPCASE_BANG };
 enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
+/* center, ljust and rjust (mrbbc_str_justify; the codes of mrb_lower.cpp): n is 1 (the width) or 2 (the width and a pad) */
+enum mrbbc_str_just { MRBBC_S_CENTER, MRBBC_S_LJUST, MRBBC_S_RJUST };
+void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);

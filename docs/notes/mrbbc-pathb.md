@@ -216,8 +216,7 @@ patched file, guard included, and its `build_cache_key` matches CRuby's (48 comp
 `tests/bc2cpp/mrbbc_encoding.rb` covers limited encodings: a String carries an encoding tag (`MStr.enc`: UTF-8, ASCII-8BIT or
 US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
 (BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks
-the bytes under the tag. Limitation: a derived String (a slice, a concatenation, a copy) takes UTF-8 rather than its
-receiver's tag; the test only checks receivers tagged directly.
+the bytes under the tag. Derived Strings take their receiver's tag (see the derived-string notes below).
 
 `tests/bc2cpp/mrbbc_encoding_objects.rb` adds the `Encoding` class: `String#encoding` gives the object of the string's tag, and the
 constants `Encoding::UTF_8`, `ASCII_8BIT`, `BINARY` and `US_ASCII` are those objects (identity comparison). `name` and `to_s` of an Encoding object give its name (`tests/bc2cpp/mrbbc_encoding_names.rb`, 6 probes, 6 comparisons).
@@ -231,7 +230,7 @@ own name (`rescue Encoding::UndefinedConversionError`), by `EncodingError` and b
 passes them on, and `rescue Encoding::X => e` with `e.message` works (the message text is not CRuby's). The scoped names resolve
 through `mrbbc_getmcnst`; the runtime still raises them by name (`mrbbc_raise`), and `mrbbc_rescue_class` maps the name to the class
 (`tests/bc2cpp/mrbbc_encoding_errors.rb`, 12 probes, 3 layouts, default/stress GC). `String#b` now tags its copy BINARY, as CRuby does. `tests/bc2cpp/mrbbc_encoding_encode.rb` compares stdout and exit status
-(one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`) and the other String builders still take UTF-8 tags; that is the next gap.
+(one program, 6 comparisons). `encode` and `encode!` take the `invalid:` and `undef:` options with `:replace` (nil or absent raises; any other value is an ArgumentError; unknown keys are ignored): an invalid UTF-8 subpart, or a US-ASCII high byte, becomes U+FFFD into UTF-8 and `?` otherwise; an undefined character or byte becomes U+FFFD into UTF-8 and `?` otherwise. `scrub!` is lowered in place. Both are checked by `tests/bc2cpp/mrbbc_encoding_options.rb` (6 comparisons), which runs Discourse's `HttpUserAgentEncoder.ensure_utf8` and compares it with CRuby. The no-option `encode` still raises for a non-ASCII conversion that has no replacement. Derived strings: `dup` and `clone` keep the receiver's tag, and `+` takes the common encoding, or the non-ASCII operand's, and raises `Encoding::CompatibilityError` for two different non-ASCII encodings (`tests/bc2cpp/mrbbc_encoding_derived.rb`, 6 comparisons). Slices (`byteslice`, `[]`), the case mappings, the MatchData substrings and a Hash key snapshot keep the receiver's tag; `reverse`, `center`, `ljust` and `rjust` are lowered and take it too (`tests/bc2cpp/mrbbc_string_builders.rb`). `center`, `ljust` and `rjust` count characters in a UTF-8 result and bytes otherwise, and the pad is cycled by its characters. A non-ASCII pad with an ASCII-only receiver takes the pad's tag, and two different non-ASCII tags raise `Encoding::CompatibilityError`, as CRuby does. A pad with a `to_str` coercion is refused at run time (NotImplementedError); a non-String pad is a TypeError.
 10 probes, 6 comparisons over the layouts and GC modes.
 
 `tests/bc2cpp/mrbbc_discourse_site.rb` compiles `normalize_site_path` (with `parse_uri` as a fixture and ActiveSupport
@@ -489,7 +488,7 @@ says "for nil" and the pinned mruby "for NilClass".
 
 The world needed five primitives, each added narrowly:
 
-- `Array#reverse` (a new Array; String#reverse stays refused at run time).
+- `Array#reverse` (a new Array). `String#reverse` is lowered too, as of the string builders work (see the derived-string notes).
 - `Array#reverse_each` and `Array#each_with_index` with a block. Each yields the elements live and returns the receiver,
   as mruby's versions do (the pinned mruby's reverse_each reads the same Array, so an index past a shrunk end is nil).
 - `Hash#key?`.
@@ -536,7 +535,8 @@ unchanged when no handler is active.
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
-Refused: an `ensure` with a `break` or `next` out of its body, a rescue or ensure in a block or a class body, a jump into
+Refused: an `ensure` with a `break` or `next` out of its body, a rescue or ensure in a class body (a block's is lowered, see
+tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
 a region from outside it other than to its first instruction, `Exception.new` and custom
 exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
 inside a begin/rescue returns from the method; that is the pinned fork's codegen, which the lowering follows (CRuby differs).
@@ -546,6 +546,20 @@ numbers fixed by the lowering, as attr_accessor's are), and `new` takes the memb
 many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
 inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError. Other modes and a blockless open are refused.
+
+`tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
+default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
+subclasses; a bare `rescue` catches StandardError, and a clause for a subclass lets an unlisted error through), a bare
+`rescue` in a block and in the main program, multi-class clauses (`rescue ArgumentError, TypeError`, also with `=> e`, and
+`rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError => e`), the rescue modifier (`x rescue y`),
+`rescue Exception => e`, and `rescue XErr => e` with a custom message. A bare `raise` in a rescue clause re-raises the rescued
+error (its class and message, through `mrbbc_reraise` of the region's `rerr`), and a `raise` outside any rescue clause is
+RuntimeError with an empty message, as CRuby's. The clause's code is [rt, end) of a single rescue, where end is the target of
+the body's exit jump. Still refused: `$!` ("refused: global '$!' is not lowered yet"); a rescue nested in a rescue clause or in
+a body (two or more catch entries: "refused: NAME has a catch table (N entries)"); a bare `raise` in a rescue clause of a
+rescue inside an ensure ("... in a rescue clause of a rescue inside an ensure is not lowered yet"). Not done: a bare `raise`
+in a method or block that a rescue clause calls (CRuby re-raises $! there; mrbbc raises RuntimeError), and `Class#name`
+(`e.class.name` raises NoMethodError at run time; `"#{e.class}"` works).
 
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
@@ -1095,8 +1109,8 @@ class alone then).
 world), and any other first argument is `exception class/object expected` (TypeError), as `mrb_make_exception` gives. The
 `.new` is still arity-checked: the instance is made and its initialize counted, but never run, so a wrong count is
 mruby's ArgumentError. A program-defined `raise` keeps its normal dispatch for explicit receiver calls; a self call to
-one the program also defines is refused, as any redefined Object method is (see "Methods"). There is no rescue yet, no
-exception objects, and no initialize side effects on this path; keyword, splat, block and longer forms are refused, as is
+one the program also defines is refused, as any redefined Object method is (see "Methods"). On this path there are no
+initialize side effects (rescue of the raised object is lowered; see "Rescue, exception objects" below); keyword, splat, block and longer forms are refused, as is
 an explicit receiver call (private in mruby). `raise_*.rb` and their refusal cases check these paths.
 
 Messages the runtime does not reproduce as mruby does are not in the table: an integer overflow (see the deviations),
