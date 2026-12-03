@@ -239,6 +239,21 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
     n == ``inferInstanceAs || isIntName n
 
+/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int: its helper), if it has one. -/
+private def arithWrapperHelper (iname : Name) : Option String :=
+  match natArithOp iname with
+  | some op => some s!"leanrt_nat_{op}_w"
+  | none => intArithHelper iname
+
+/-- The wrapper fun name for a runtime helper (a pap target standing for the operation as a closure). -/
+private def arithWrapperName (helper : String) : Name := Name.mkSimple s!"__wrap_{helper}"
+
+/-- Arithmetic wrappers: arity 2, each calls its helper with the two operands (the closure of `instHOp inst`). -/
+private def arithWrappers : Array (Name × String) :=
+  #["leanrt_nat_add_w", "leanrt_nat_sub_w", "leanrt_nat_mul_w", "leanrt_nat_div_w", "leanrt_nat_mod_w",
+    "leanrt_int_add", "leanrt_int_sub", "leanrt_int_mul", "leanrt_int_ediv", "leanrt_int_emod"].map
+    fun h => (arithWrapperName h, h)
+
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
 private def ioWrappers : Array (Name × String) :=
@@ -246,6 +261,9 @@ private def ioWrappers : Array (Name × String) :=
     (``IO.getEnv, "leanrt_io_getenv"), (``IO.sleep, "leanrt_io_sleep"),
     -- DecidableEq Nat as a function value (pap target); appended, so the indices above stay.
     (``instDecidableEqNat, "leanrt_nat_deceq")]
+
+/-- Every synthetic wrapper: the IO ones (fixed indices) then the arithmetic ones. -/
+private def allWrappers : Array (Name × String) := ioWrappers ++ arithWrappers
 
 /-- Full value-arity including the trailing world (for pap arity checks). -/
 private def ioPrimitiveArity (n : Name) : Option Nat :=
@@ -465,6 +483,17 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
         notNat
         return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
       throwError s!"refused: {n} at instance {iname} not lowered yet"
+    | #[inst] =>
+      -- `instHOp inst` alone is the one-field class value: a closure over the instance's operation, a 2-ary wrapper.
+      let some iname := (← get).instNames[inst]?
+        | throwError s!"refused: {n} as a value with an instance that is not a known constant not lowered yet"
+      let some helper := arithWrapperHelper iname
+        | throwError s!"refused: {n} as a value at instance {iname} not lowered yet"
+      let some (wi, wa) := calls (arithWrapperName helper)
+        | throwError s!"refused: internal error (missing wrapper {helper})"
+      let d ← slotOf fvar
+      if (natArithOp iname).isNone then notNat
+      return #[s!"(pap {d} {wi} {wa} )"]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Nat.decLt then
     match fvarArgs with
@@ -1395,7 +1424,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     idx := idx.insert m i
     i := i + 1
   let mut arity := unit.arity
-  for w in ioWrappers do
+  for w in allWrappers do
     arity := arity.insert w.1 2
   -- Resolve wrapper pap targets: the `calls` map only knows real funs, so pass
   -- a resolver that maps wrapper names to their reserved indices.
@@ -1405,6 +1434,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     else if n == ``IO.getEnv then some (wrapBase + 2, 2)
     else if n == ``IO.sleep then some (wrapBase + 3, 2)
     else if n == ``instDecidableEqNat then some (wrapBase + 4, 2)
+    else if let some i := allWrappers.findIdx? (·.1 == n) then some (wrapBase + i, 2)
     else
       match idx[n]?, arity[n]? with
       | some ii, some a => some (ii, a)
@@ -1425,7 +1455,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       catch e =>
         throwError "in {m}: {e.toMessageData}"
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
-  for w in ioWrappers do
+  for w in allWrappers do
     forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 

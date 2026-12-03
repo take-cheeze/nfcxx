@@ -1937,6 +1937,13 @@ LO leanrt_nat_sub_v(LO a, LO b) { LO d; leanrt_nat_sub(&d, &a, &b); return d; }
 LO leanrt_nat_mul_v(LO a, LO b) { LO d; leanrt_nat_mul(&d, &a, &b); return d; }
 LO leanrt_nat_div_v(LO a, LO b) { LO d; leanrt_nat_div(&d, &a, &b); return d; }
 LO leanrt_nat_mod_v(LO a, LO b) { LO d; leanrt_nat_mod(&d, &a, &b); return d; }
+
+/* Extern-convention wrappers (dst, argv) for the Nat operations, the targets of an arithmetic instance used as a closure. */
+void leanrt_nat_add_w(LO *dst, LO *argv) { leanrt_nat_add(dst, &argv[0], &argv[1]); }
+void leanrt_nat_sub_w(LO *dst, LO *argv) { leanrt_nat_sub(dst, &argv[0], &argv[1]); }
+void leanrt_nat_mul_w(LO *dst, LO *argv) { leanrt_nat_mul(dst, &argv[0], &argv[1]); }
+void leanrt_nat_div_w(LO *dst, LO *argv) { leanrt_nat_div(dst, &argv[0], &argv[1]); }
+void leanrt_nat_mod_w(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[0], &argv[1]); }
 LO leanrt_nat_eq_v(LO a, LO b) { LO d; leanrt_nat_eq(&d, &a, &b); return d; }
 LO leanrt_nat_lt_v(LO a, LO b) { LO d; leanrt_nat_lt(&d, &a, &b); return d; }
 LO leanrt_ctor1_v(long tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }
