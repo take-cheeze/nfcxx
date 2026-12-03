@@ -205,7 +205,7 @@ static MClass *object_cls(void);
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
-       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_COUNT };
+       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1070,7 +1070,14 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Hash") == 0) return builtin_cls(BC_HASH);
   if (strcmp(name, "Range") == 0) return builtin_cls(BC_RANGE);
   if (strcmp(name, "String") == 0) return builtin_cls(BC_STRING);
+  if (strcmp(name, "Integer") == 0) return builtin_cls(BC_INTEGER);
+  if (strcmp(name, "Float") == 0) return builtin_cls(BC_FLOAT);
+  if (strcmp(name, "Numeric") == 0) return builtin_cls(BC_NUMERIC);
+  if (strcmp(name, "Symbol") == 0) return builtin_cls(BC_SYMBOL);
+  if (strcmp(name, "Proc") == 0) return builtin_cls(BC_PROC);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
+  if (strcmp(name, "Class") == 0) return builtin_cls(BC_CLASS);
+  if (strcmp(name, "Module") == 0) return builtin_cls(BC_MODULE);
   if (strcmp(name, "MatchData") == 0) return builtin_cls(BC_MATCH);
   if (strcmp(name, "NameError") == 0) return builtin_cls(BC_NAME_ERROR);
   if (strcmp(name, "NoMethodError") == 0) return builtin_cls(BC_NO_METHOD_ERROR);
@@ -1120,6 +1127,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   e->val = *val;
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
     cls_of(val)->name = name;
+    cls_of(val)->key = name;
     cls_of(val)->anon = 0;
   }
 }
@@ -4009,10 +4017,10 @@ static MClass *builtin_cls(int k) {
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
-                                               "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError"};
+                                               "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
-  sup = k == BC_INTEGER ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  sup = k == BC_INTEGER || k == BC_FLOAT ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
       k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR)
@@ -4044,6 +4052,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_TRUE: return builtin_cls(BC_TRUE);
     case MRBBC_FALSE: return builtin_cls(BC_FALSE);
     case MRBBC_INT: return builtin_cls(BC_INTEGER);
+    case MRBBC_FLT: return builtin_cls(BC_FLOAT);
     case MRBBC_STR: return builtin_cls(BC_STRING);
     case MRBBC_ARY: return builtin_cls(BC_ARRAY);
     case MRBBC_HASH: return builtin_cls(BC_HASH);
@@ -4222,6 +4231,42 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_EVEN_P:
+    case MRBBC_M_ODD_P:
+      /* Integer#even? and odd? (an Integer only; a Float has neither) */
+      if (tag_of(recv) != MRBBC_INT) no_method(m == MRBBC_M_EVEN_P ? "even?" : "odd?", recv);
+      r = bool_value(((int_of(recv) % 2) == 0) == (m == MRBBC_M_EVEN_P));
+      break;
+    case MRBBC_M_UNIQ: {
+      /* Array#uniq without a block: the elements in order, each one kept only at its first == occurrence */
+      MV roots[4];
+      MrbbcGCFrame uframe;
+      long i, j;
+      int dup;
+      if (tag_of(recv) != MRBBC_ARY) no_method("uniq", recv);
+      mrbbc_gc_enter(&uframe, roots, 4);
+      roots[0] = *recv;
+      roots[1] = new_ary_value(0);
+      for (i = 0; i < ary_of(&roots[0])->len; i++) {
+        dup = 0;
+        for (j = 0; j < ary_of(&roots[1])->len && !dup; j++) {
+          roots[2] = ary_of(&roots[1])->items[j];
+          roots[3] = ary_of(&roots[0])->items[i];
+          {
+            MV eq = nil_value();
+            mrbbc_binop(MRBBC_OP_EQ, &eq, &roots[2], &roots[3]);
+            dup = mrbbc_truthy_ptr(&eq);
+          }
+        }
+        if (!dup) {
+          roots[2] = ary_of(&roots[0])->items[i];
+          mrbbc_ary_push(&roots[1], &roots[2]);
+        }
+      }
+      r = roots[1];
+      mrbbc_gc_leave(&uframe);
+      break;
+    }
     case MRBBC_M_TALLY: {
       /* Array#tally: a Hash from each element to the count of its occurrences, in order of first appearance */
       MV roots[4];
@@ -6241,6 +6286,61 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     mrbbc_gc_leave(&mframe);
     return;
   }
+  if (method == MRBBC_I_TRANSFORM_VALUES_BANG && tag_of(recv) == MRBBC_HASH && tag_of(blk) == MRBBC_BLK) {
+    /* Hash#transform_values! { |v| ... }: each value is replaced by the block's value, in place; the result is the Hash */
+    MV r4[6];
+    MrbbcGCFrame f4;
+    long i, n;
+    mrbbc_gc_enter(&f4, r4, 6);
+    r4[0] = *recv;
+    r4[1] = *blk;
+    n = hash_of(&r4[0])->len;
+    for (i = 0; i < n; i++) {
+      r4[5] = hash_of(&r4[0])->vals[i];
+      mrbbc_yield(&r4[3], &r4[1], &r4[4], 1);
+      if (mrbbc_unwinding()) break;
+      hash_of(&r4[0])->vals[i] = r4[3];
+    }
+    *dst = r4[0];
+    mrbbc_gc_leave(&f4);
+    return;
+  }
+  if (method == MRBBC_I_REJECT_BANG && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+    /* Array#reject! { |x| ... }: the elements whose block result is falsy stay, in order; the result is the Array, or nil when
+     * nothing was rejected. The kept elements are collected first (rooted), then written back. */
+    MV r3[6];
+    MrbbcGCFrame f3;
+    long i, n, rejected = 0;
+    mrbbc_gc_enter(&f3, r3, 6);
+    r3[0] = *recv;
+    r3[1] = *blk;
+    r3[2] = new_ary_value(0);
+    n = ary_of(&r3[0])->len;
+    for (i = 0; i < n; i++) {
+      r3[5] = ary_of(&r3[0])->items[i];
+      mrbbc_yield(&r3[3], &r3[1], &r3[4], 1);
+      if (mrbbc_unwinding()) break;
+      if (tag_of(&r3[3]) == MRBBC_NIL || tag_of(&r3[3]) == MRBBC_FALSE) {
+        mrbbc_ary_push(&r3[2], &r3[5]);
+      } else {
+        rejected++;
+      }
+    }
+    if (rejected == 0) {
+      *dst = nil_value();
+    } else {
+      MAry *a = ary_of(&r3[0]);
+      long k;
+      a->len = 0;
+      for (k = 0; k < ary_of(&r3[2])->len; k++) {
+        r3[5] = ary_of(&r3[2])->items[k];
+        mrbbc_ary_push(&r3[0], &r3[5]);
+      }
+      *dst = r3[0];
+    }
+    mrbbc_gc_leave(&f3);
+    return;
+  }
   if (method == MRBBC_I_EACH_INDEX && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
     /* Array#each_index { |i| ... }: each index from a count taken first; the result is the Array */
     MV r2[5];
@@ -6610,6 +6710,98 @@ void mrbbc_between(MV *dst, const MV *recv, const MV *lo, const MV *hi) {
     truth = mrbbc_truthy_ptr(&roots[3]);
   }
   mrbbc_set_bool(dst, truth);
+  mrbbc_gc_leave(&frame);
+}
+
+int mrbbc_is_class_new(const MV *recv) {
+  return tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_CLASS);
+}
+
+void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
+  MClass *c, *sup = object_cls();
+  (void)recv;
+  if (argc == 1) {
+    if (tag_of(superclass) != MRBBC_CLS || cls_of(superclass)->is_module) mrbbc_raise("TypeError", "superclass must be a Class");
+    sup = cls_of(superclass);
+  }
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = "Class";
+  c->super = sup;
+  c->anon = 1;
+  /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
+  c->next = class_registry;
+  class_registry = c;
+  set_obj(dst, MRBBC_CLS, c);
+}
+
+void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "merge!");
+  if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge! of a non-Hash is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = *other;
+  for (i = 0; i < hash_of(&roots[1])->len; i++) {
+    roots[2] = hash_of(&roots[1])->keys[i];
+    roots[3] = hash_of(&roots[1])->vals[i];
+    mrbbc_hash_set(&roots[0], &roots[2], &roots[3]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int64_t idx, len;
+  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "insert");
+  if (tag_of(index) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#insert with an index of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *value;
+  len = ary_of(&roots[0])->len;
+  idx = int_of(index);
+  if (idx < 0) {
+    idx = len + idx + 1;
+    if (idx < 0) mrbbc_raise("IndexError", "index is out of array");
+  }
+  while (ary_of(&roots[0])->len < idx) {
+    roots[2] = nil_value();
+    mrbbc_ary_push(&roots[0], &roots[2]);
+  }
+  mrbbc_ary_push(&roots[0], &roots[1]);
+  {
+    MAry *a = ary_of(&roots[0]);
+    int64_t last = a->len - 1;
+    for (int64_t j = last; j > idx; j--) a->items[j] = a->items[j - 1];
+    a->items[idx] = roots[1];
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "key");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  roots[1] = *value;
+  roots[2] = nil_value();
+  for (i = 0; i < hash_of(&roots[0])->len; i++) {
+    roots[3] = hash_of(&roots[0])->vals[i];
+    mrbbc_binop(MRBBC_OP_EQ, &roots[2], &roots[3], &roots[1]);
+    if (mrbbc_truthy_ptr(&roots[2])) {
+      roots[2] = hash_of(&roots[0])->keys[i];
+      *dst = roots[2];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
+  *dst = nil_value();
   mrbbc_gc_leave(&frame);
 }
 

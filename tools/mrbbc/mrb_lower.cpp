@@ -62,7 +62,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToSym = 24, kMIntern = 25, kMPop = 26, kMBytesize = 27, kMMax = 28, kMBinary = 29,
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
-    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54;
+    kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54, kMUniq = 55, kMEvenP = 56, kMOddP = 57;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
 // bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte.
 constexpr int kStrInclude = 0, kStrDelPrefix = 1, kStrDelSuffix = 2, kStrPartition = 3, kStrRpartition = 4,
@@ -647,6 +647,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "values") code = kMValues;
   else if (name == "sort") code = kMSort;
   else if (name == "tally") code = kMTally;
+  else if (name == "uniq") code = kMUniq;
+  else if (name == "even?") code = kMEvenP;
+  else if (name == "odd?") code = kMOddP;
   else if (name == "pop") code = kMPop;
   else return false;
   return true;
@@ -757,7 +760,7 @@ bool reflection_method(const std::string &name, int &which) {
 // The method of a SEND with one argument that mrbbc_regex_send runs (=~, ===, match? and match); false for any other name.
 bool regex_method(const std::string &name, int &which) {
   if (name == "=~") which = kRxMatchOp;
-  else if (name == "===") which = kRxEqq;
+  else if (name == "===" || name == "__case_eqq") which = kRxEqq;  // mruby's case/when tests with __case_eqq
   else if (name == "match?") which = kRxMatchP;
   else if (name == "match") which = kRxMatch;
   else return false;
@@ -1494,6 +1497,31 @@ void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
 void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag) {
   const std::string argv = "newargv" + tag;
   c.add_slot(argv, kV() * argv_slots(n, k));
+  // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
+  if (k == 0 && n <= 1) {
+    const std::string isc = c.fresh();
+    c.line("(let " + isc + " int (call int &\"mrbbc_is_class_new\" " + c.reg(a) + "))");
+    const std::string iscb = c.fresh();
+    c.line("(let " + iscb + " bool (eq int " + isc + " (const int 1)))");
+    c.line("(if " + iscb + " (then");
+    c.line("(eval (call void &\"mrbbc_class_new\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
+           c.reg(n == 1 ? a + 1 : a) + "))");
+    c.line(") (else");
+    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
+    emit_args(c, argv, a, n);
+    const std::string kw0 = kw_flag(c, k, a + n + 1);
+    std::string id0 = c.fresh();
+    c.line("(let " + id0 + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw0 + "))");
+    const std::string nb0 = nil_block(c, "newnil" + tag);
+    emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
+    if (sh.native_names.count("initialize") != 0)
+      c.line("(eval (call void &\"mrbbc_native_user_call\" " + id0 + " " + c.reg(a) + " $\"" + argv + "\" " + nb0 + " (const long " +
+             num(n) + ")))");
+    emit_unwind_check(c);
+    c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+    c.line("))");
+    return;
+  }
   c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
   emit_args(c, argv, a, n);
   if (k != 0) emit_kwargs(c, argv, n, a + n + 1, k);
@@ -1745,7 +1773,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool join_sep = k == 0 && n == 1 && name == "join";
   const bool round = !has_blk && k == 0 && (n == 0 || n == 1) && name == "round";
   const bool iterate = has_blk && n == 0 && k == 0 && (name == "map" || name == "find" || name == "each" || name == "reject" || name == "map!" || name == "filter" ||
-                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" || name == "take_while" || name == "each_key" || name == "each_value" || name == "each_index" ||
+                          name == "group_by" || name == "transform_values" || name == "to_h" || name == "all?" || name == "take_while" || name == "each_key" || name == "each_value" || name == "each_index" || name == "reject!" || name == "transform_values!" ||
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?");
   // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
@@ -1776,6 +1804,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack1");
   // Array#first(n): a new Array of the first n elements (mrbbc_ary_first)
   const bool first_n = !has_blk && n == 1 && k == 0 && name == "first";
+  // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
+  const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
+  // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
+  // element; an index past the end pads with nil) (mrbbc_ary_insert)
+  const bool ary_insert = !has_blk && n == 2 && k == 0 && name == "insert" && !dispatch;
+  // Hash#merge!(other): the pairs of other are set into the receiver (existing keys keep their place) (mrbbc_hash_merge_bang)
+  const bool hash_merge = !has_blk && n == 1 && k == 0 && name == "merge!" && !dispatch;
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
@@ -1794,7 +1829,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !between && !chars_plain && !int_step)
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !hash_merge && !between && !chars_plain && !int_step)
     refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
@@ -1961,7 +1996,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
-                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : name == "take_while" ? 17 : name == "each_key" ? 18 : name == "each_value" ? 19 : name == "each_index" ? 20 : 11;
+                       name == "group_by" ? 13 : name == "transform_values" ? 14 : name == "to_h" ? 15 : name == "all?" ? 16 : name == "take_while" ? 17 : name == "each_key" ? 18 : name == "each_value" ? 19 : name == "each_index" ? 20 : name == "reject!" ? 21 : name == "transform_values!" ? 22 : 11;
     c.line("(eval (call void &\"mrbbc_iter\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) +
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -1989,6 +2024,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (between) {
     c.line("(eval (call void &\"mrbbc_between\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (hash_merge) {
+    c.line("(eval (call void &\"mrbbc_hash_merge_bang\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (ary_insert) {
+    c.line("(eval (call void &\"mrbbc_ary_insert\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
+  } else if (key_of) {
+    c.line("(eval (call void &\"mrbbc_hash_key_of\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (first_n) {
     c.line("(eval (call void &\"mrbbc_ary_first\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (pack_one) {

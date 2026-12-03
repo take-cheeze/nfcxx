@@ -34,7 +34,7 @@ StepLimit = Class.new(Unsupported)
 Fail = Class.new(StandardError)
 Trap = Class.new(StandardError)
 # A longjmp: the jump buffer's address and the value. The frame that holds the matching _setjmp resumes there.
-LongJump = Class.new(StandardError) do
+class LongJump < StandardError
   attr_reader :buf, :value
 
   def initialize(buf, value)
