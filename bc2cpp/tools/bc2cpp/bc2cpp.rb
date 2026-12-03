@@ -1903,7 +1903,7 @@ BC2CPP_MAIN = lambda do
   print CalleeArena.runtime
   puts <<~'CPP'
     // Drop the arena entries a body made, then root its result: what the by-name call leaves.
-    static inline mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
       mrb_gc_arena_restore(M, ai);
       bc2cpp_root(M, v);
       return v;
@@ -1917,7 +1917,7 @@ BC2CPP_MAIN = lambda do
     #define bc2cpp_funcall_keep(M, ...) bc2cpp_keep_call(M, [&] { return mrb_funcall(M, __VA_ARGS__); })
     // STACK_TUPLES promotion: a placed array's buffer becomes a heap Array at the instruction where it escapes. Rooted
     // like any new object, since the escaping store or return holds it only in a C local until then.
-    static inline mrb_value bc2cpp_promote_array(mrb_state* M, const mrb_value* v, mrb_int n) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_promote_array(mrb_state* M, const mrb_value* v, mrb_int n) {
       mrb_value a = mrb_ary_new_from_values(M, n, v);
       bc2cpp_root(M, a);
       return a;
@@ -3159,13 +3159,13 @@ BC2CPP_MAIN = lambda do
     static inline bool bc2cpp_kwsplat_has(mrb_state* M, mrb_value h, const char* name) {
       return mrb_hash_key_p(M, h, mrb_symbol_value(mrb_intern_cstr(M, name)));
     }
-    static inline mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, const char* name, bool required) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, const char* name, bool required) {
       mrb_value key = mrb_symbol_value(mrb_intern_cstr(M, name));
       if (mrb_hash_key_p(M, h, key)) return mrb_hash_get(M, h, key);
       if (required) mrb_raisef(M, mrb_class_get(M, "ArgumentError"), "missing keyword: :%s", name);
       return mrb_nil_value();
     }
-    static inline void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const char* const* names, mrb_int count) {
+    [[maybe_unused, gnu::noinline]] static void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const char* const* names, mrb_int count) {
       mrb_value keys = mrb_hash_keys(M, h);
       for (mrb_int i = 0; i < RARRAY_LEN(keys); i++) {
         mrb_value k = mrb_ary_ref(M, keys, i);
