@@ -8,12 +8,16 @@ module BytecodeIR
   class Types
     LITERAL_TYPES = {
       :LOADNIL => :NilClass, :LOADTRUE => :TrueClass, :LOADFALSE => :FalseClass,
-      :LOADSYM => :Symbol, :SYMBOL => :Symbol, :INTERN => :Symbol, :STRING => :String,
-      :ARRAY => :Array, :ARRAY2 => :Array, :HASH => :Hash,
+      :LOADSYM => :Symbol, :SYMBOL => :Symbol, :INTERN => :Symbol, :STRING => :String, :STRCAT => :String,
+      :ARRAY => :Array, :ARRAY2 => :Array, :ARYDUP => :Array, :ARYSPLAT => :Array,
+      :ARYPUSH => :Array, :ARYCAT => :Array,
+      :HASH => :Hash, :HASHADD => :Hash, :HASHCAT => :Hash,
       :RANGE_INC => :Range, :RANGE_EXC => :Range, :LAMBDA => :Proc, :BLOCK => :Proc
     }.freeze
     POOL_TYPES = { int32: :Integer, int64: :Integer, bigint: :Integer, float: :Float }.freeze
     ENTER_TYPES = { rest: [:Array], hash: [:Hash], block: [:Proc, :NilClass], local: [:NilClass] }.transform_values(&:freeze).freeze
+    SOURCE_OPS = Set[:GETIV, :GETCONST, :GETMCNST, :KARG, :GETUPVAR].freeze
+    ELEM_SOURCE_OPS = Set[:GETIDX, :GETIDX0, :AREF].freeze
 
     CALL_DEPTH_CAP = 24
     QUERY_CACHE_CAP = 2048
@@ -112,7 +116,7 @@ module BytecodeIR
     # literal, its +value+.
     Exact = Struct.new(:klass, :value)
 
-    EXACT_LITERAL_CLASSES = LITERAL_TYPES.except(:LAMBDA, :BLOCK).freeze
+    EXACT_LITERAL_CLASSES = LITERAL_TYPES.except(:LAMBDA, :BLOCK, :STRCAT, :ARYDUP, :ARYSPLAT, :ARYPUSH, :ARYCAT, :HASHADD, :HASHCAT).freeze
     # Ops that add to the container R(a) already holds, so its class stays (vm.c OP_ARYPUSH and the rest).
     # OP_ARYCAT stores a fresh Array over a nil R(a): requiring the result class rules that out.
     EXACT_EXTEND_OPS = { :ARYPUSH => :Array, :ARYCAT => :Array, :HASHADD => :Hash, :HASHCAT => :Hash,
@@ -247,10 +251,14 @@ module BytecodeIR
       return nil unless definitions
       return unknown(refusal, :no_definition) if definitions.empty?
 
+      elem_types = ENV['BC2CPP_IR_ELEMENT_TYPES'] != '0'
       source = definitions.any? do |definition|
-        definition.entry? || definition.built == :arg ||
-          (%i[GETIV GETCONST GETMCNST KARG GETUPVAR].include?(ir_program.source_at(definition.index).op) ||
-           ENV['BC2CPP_IR_ELEMENT_TYPES'] != '0' && %i[GETIDX GETIDX0 AREF].include?(ir_program.source_at(definition.index).op))
+        if definition.entry? || definition.built == :arg
+          true
+        else
+          op = ir_program.source_at(definition.index).op
+          SOURCE_OPS.include?(op) || (elem_types && ELEM_SOURCE_OPS.include?(op))
+        end
       end
       if source && @source_resolver && (resolved = @source_resolver.call(index, reg))
         if resolved.is_a?(Fact)
@@ -291,7 +299,8 @@ module BytecodeIR
 
         types.merge(values)
       end
-      Fact.new(classes: types.freeze, declared: !contracts.empty?, contracts: contracts.to_a.sort.freeze).freeze
+      contract_list = contracts.empty? ? [].freeze : contracts.to_a.sort.freeze
+      Fact.new(classes: types.freeze, declared: !contract_list.empty?, contracts: contract_list).freeze
     end
 
     # A keyword's value is its call-site join (an optional one's join already holds the default's class), unless the
