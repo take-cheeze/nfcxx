@@ -1823,7 +1823,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
-  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new" && closed_blk;
+  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
@@ -2616,7 +2616,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
   std::size_t pend_leave = 0;
   std::set<std::size_t> pend_targets;
-  if (two && kind == Kind::Method) {
+  if ((two || ensure) && (kind == Kind::Method || kind == Kind::Block)) {
     for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
       if (insns[i].pc == ensure_raise && insns[i + 1].op == mrb::OP_JMP) pend_leave = insns[i + 1].pc;
     }
