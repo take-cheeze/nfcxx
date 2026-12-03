@@ -440,6 +440,18 @@ check grep -qF 'return mrb_str_dup(mrb, s);' "$work/api_gap_entries/src/api_gap_
 check grep -qF 'return mrb_cv_get(mrb, klass,' "$work/api_gap_entries/src/api_gap_entries.c"
 check grep -qF 'return mrb_ary_resize(mrb, a, 2);' "$work/api_gap_entries/src/api_gap_entries.c"
 check grep -qF 'mrb_const_remove(mrb, m,' "$work/api_gap_entries/src/api_gap_entries.c"
+# 2zzz48a. the lines 1-88 of google-protobuf's defs.c (DescriptorPool): the rb_data_type_t {name, {mark, free, NULL}, .flags}
+# is stubbed as one edit, and the refusal marker of its mark function falls inside that span (used to raise "internal:
+# overlapping edits", exit 1). Now the marker is dropped from the span: the gem is refused (exit 2, NOT BUILDABLE, the
+# refusal in REFUSALS.txt), and no overlap is raised.
+rc=0; "$rb" "$conv" --scanner "$scanner" --name dtype_stub_marker tools/cext2mrbgem/fixtures/dtype_stub_marker/ext/dtype_stub_marker "$work/dtype_stub_marker" > "$work/dtype_stub_marker.log" 2>&1 || rc=$?
+check ok_rc "$rc"
+check sh -c "! grep -q 'overlapping edits\\|Traceback' '$work/dtype_stub_marker.log'"
+check test -e "$work/dtype_stub_marker/NOT_BUILDABLE"
+# the refusal of the mark function inside the stubbed span is still recorded (not silently accepted)
+check grep -q 'DescriptorPool_mark  helper needs the mruby state threaded in, but is used outside a direct call' "$work/dtype_stub_marker/REFUSALS.txt"
+check grep -q 'rb_data_type_t  the initializer is not CRuby' "$work/dtype_stub_marker/REFUSALS.txt"
+check grep -q '^STATUS: NOT BUILDABLE' "$work/dtype_stub_marker/REFUSALS.txt"
 # 2zzz49. an object-like alias of a callback (#define alias real_cb) is not a use in its own define line: its invocations are.
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_macro_ret_cb tools/cext2mrbgem/fixtures/api_macro_ret_cb/ext/api_macro_ret_cb "$work/api_macro_ret_cb" > "$work/api_macro_ret_cb.log" 2>&1 || rc=$?
 # a truth test of an int call (return mr_run2(...) ? Qtrue : Qfalse) is not an int returned as a VALUE: it converts (no refusal)
