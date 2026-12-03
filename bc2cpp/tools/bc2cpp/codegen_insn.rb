@@ -314,14 +314,18 @@ class CodeGen
                       else
                         ''
                       end
+        fallback = compile_operator_fallback('+', d, nil, "mrb_fixnum_value(#{lit})", irep, idx, owner_def, reg_offset)
+        integer_arm = if fallback.include?('NUMERIC_OPERAND_PROOF')
+                        ''
+                      else
+                        "} else if (mrb_integer_p(#{RegName[d]})) {\n  #{RegName[d]} = mrb_num_add(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));\n"
+                      end
         # HEAP_INTEGER_PAIR: OP_MATHI computes any Integer in place, whatever Integer#+ is (here, SUBI and *ILV).
         <<~CPP
           #{guarded_arm}  if (#{BranchHints.likely("mrb_fixnum_p(r#{d})")}) {
             #{fixnum_exact_tier('+', d, lit)}
-          } else if (mrb_integer_p(#{RegName[d]})) {
-            #{RegName[d]} = mrb_num_add(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));
-          } else {
-            #{compile_operator_fallback('+', d, nil, "mrb_fixnum_value(#{lit})", irep, idx, owner_def, reg_offset)}
+          #{integer_arm}} else {
+            #{fallback}
           }
           #{guarded ? '  }' : ''}
         CPP
@@ -344,18 +348,22 @@ class CodeGen
                       else
                         ''
                       end
+        fallback = compile_operator_fallback('+', d, s, nil, irep, idx, owner_def, reg_offset)
+        integer_arm = if fallback.include?('NUMERIC_OPERAND_PROOF')
+                        ''
+                      else
+                        "} else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {\n  #{RegName[d]} = mrb_num_add(M, #{RegName[d]}, #{RegName[s]});\n"
+                      end
         # HEAP_INTEGER_PAIR (here and in SUB/MUL): OP_MATH computes any Integer pair in place, a heap Integer
         # included, whatever Integer#+ is; only the other shapes send.
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
             #{fixnum_exact_tier('+', d, "r#{s}")}
-          } else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {
-            #{RegName[d]} = mrb_num_add(M, #{RegName[d]}, #{RegName[s]});
-          } else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_add_float(M, #{RegName[d]}, #{RegName[s]}))) {
+          #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_add_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
-            #{compile_operator_fallback('+', d, s, nil, irep, idx, owner_def, reg_offset)}
+            #{fallback}
           }
           #{guarded ? '  }' : ''}
           }
@@ -379,13 +387,17 @@ class CodeGen
                       else
                         ''
                       end
+        fallback = compile_operator_fallback('-', d, nil, "mrb_fixnum_value(#{lit})", irep, idx, owner_def, reg_offset)
+        integer_arm = if fallback.include?('NUMERIC_OPERAND_PROOF')
+                        ''
+                      else
+                        "} else if (mrb_integer_p(#{RegName[d]})) {\n  #{RegName[d]} = mrb_num_sub(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));\n"
+                      end
         <<~CPP
           #{guarded_arm}  if (#{BranchHints.likely("mrb_fixnum_p(r#{d})")}) {
             #{fixnum_exact_tier('-', d, lit)}
-          } else if (mrb_integer_p(#{RegName[d]})) {
-            #{RegName[d]} = mrb_num_sub(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));
-          } else {
-            #{compile_operator_fallback('-', d, nil, "mrb_fixnum_value(#{lit})", irep, idx, owner_def, reg_offset)}
+          #{integer_arm}} else {
+            #{fallback}
           }
           #{guarded ? '  }' : ''}
         CPP
@@ -408,16 +420,20 @@ class CodeGen
                       else
                         ''
                       end
+        fallback = compile_operator_fallback('-', d, s, nil, irep, idx, owner_def, reg_offset)
+        integer_arm = if fallback.include?('NUMERIC_OPERAND_PROOF')
+                        ''
+                      else
+                        "} else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {\n  #{RegName[d]} = mrb_num_sub(M, #{RegName[d]}, #{RegName[s]});\n"
+                      end
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
             #{fixnum_exact_tier('-', d, "r#{s}")}
-          } else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {
-            #{RegName[d]} = mrb_num_sub(M, #{RegName[d]}, #{RegName[s]});
-          } else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_sub_float(M, #{RegName[d]}, #{RegName[s]}))) {
+          #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_sub_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
-            #{compile_operator_fallback('-', d, s, nil, irep, idx, owner_def, reg_offset)}
+            #{fallback}
           }
           #{guarded ? '  }' : ''}
           }
@@ -443,16 +459,20 @@ class CodeGen
                       else
                         ''
                       end
+        fallback = compile_operator_fallback('*', d, s, nil, irep, idx, owner_def, reg_offset)
+        integer_arm = if fallback.include?('NUMERIC_OPERAND_PROOF')
+                        ''
+                      else
+                        "} else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {\n  #{RegName[d]} = mrb_num_mul(M, #{RegName[d]}, #{RegName[s]});\n"
+                      end
         <<~CPP
           { mrb_value bc2cpp_nt;
           #{guarded_arm}  if (#{BranchHints.likely(TaggedFixnum.pair("r#{d}", "r#{s}"))}) {
             #{fixnum_exact_tier('*', d, "r#{s}")}
-          } else if (mrb_integer_p(#{RegName[d]}) && mrb_integer_p(#{RegName[s]})) {
-            #{RegName[d]} = mrb_num_mul(M, #{RegName[d]}, #{RegName[s]});
-          } else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_mul_float(M, #{RegName[d]}, #{RegName[s]}))) {
+          #{integer_arm}} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_mul_float(M, #{RegName[d]}, #{RegName[s]}))) {
             #{RegName[d]} = bc2cpp_nt;
           } else {
-            #{compile_operator_fallback('*', d, s, nil, irep, idx, owner_def, reg_offset)}
+            #{fallback}
           }
           #{guarded ? '  }' : ''}
           }

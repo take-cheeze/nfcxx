@@ -97,7 +97,9 @@ module ColdCompact
                       tier[4] == dest && tier[5] == rhs
 
     integer = pair ? "mrb_integer_p(#{dest}) && mrb_integer_p(#{rhs})" : "mrb_integer_p(#{dest})"
-    return nil unless lines[2] == "} else if (#{integer}) {\n" && lines[3].to_s.strip == "#{dest} = mrb_num_#{op}(M, #{dest}, #{rhs});"
+    has_int_arm = lines[2] == "} else if (#{integer}) {\n" && lines[3].to_s.strip == "#{dest} = mrb_num_#{op}(M, #{dest}, #{rhs});"
+    has_float_arm = pair && lines[2].to_s.start_with?("} else if (!mrb_undef_p(bc2cpp_nt = bc2cpp_num_#{op}_float(")
+    return nil unless has_int_arm || has_float_arm
 
     chain = whole_chain("  if #{lines[2..].join.delete_prefix('} else if ')}", pair)
     return nil unless chain
