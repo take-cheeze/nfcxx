@@ -1498,7 +1498,7 @@ class CodeGen
       cw_site = closed_world_site(recv, irep, idx, owner_def, trace_idx: trace_idx,
                                   trace_insn: insn, trace_reg_offset: trace_reg_offset)
       # SUBTREE_DISPATCH: a receiver hinted to one closed subtree dispatches over that subtree only.
-      unless self_implicit || via_element || known_class || exact_site
+      unless self_implicit || via_element || exact_site
         subtree_reg = unshift_proof_reg(trace_receiver_reg || d, trace_reg_offset)
         subtree = compile_subtree_dispatch(name, n, d, recv, argv, irep, idx || trace_idx, subtree_reg, owner_def,
                                            cw_site)
@@ -2102,8 +2102,8 @@ class CodeGen
     seen = Set.new
     loop do
       return nil unless seen.add?(klass)
-      return nil if @unknown_mixins.include?(klass) || !Array(@included_modules[klass]).empty? ||
-                    !Array(@prepended_modules[klass]).empty?
+      return nil if @unknown_mixins.include?(klass) ||
+                    Array(@prepended_modules[klass]).any? { |mod| cha_module_may_define?(name, mod, Set.new) }
 
       here = @registry.fetch(name, []).select { |definition| definition.owner == klass }
       unless here.empty?
@@ -2111,6 +2111,7 @@ class CodeGen
 
         return nil
       end
+      return nil if Array(@included_modules[klass]).any? { |mod| cha_module_may_define?(name, mod, Set.new) }
 
       superclass = @superclass_of[klass]
       return nil if superclass.nil? || superclass == :none
