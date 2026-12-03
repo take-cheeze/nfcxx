@@ -316,6 +316,7 @@ module PathbEgraph
       @fresh = 0
       @stats = Hash.new(0)
       @read_slots = {}  # slot keys that some instruction reads or takes the address of (see dead_stores)
+      @safe_checked = {} # checked let registers proven non-trapping by interval analysis
       @def_expr = {}    # register => RHS of its defining let (for cross-block branch fact extraction)
       fn.blocks.each_value do |blk|
         blk[:instrs].each do |i|
@@ -345,6 +346,8 @@ module PathbEgraph
       @mem_out = {}
       @block_facts = { 0 => [] }
       @edge_facts = {}
+      @block_ivs = { 0 => {} }
+      @edge_ivs = {}
       @edge_local_subst = {}
       rpo.each do |b|
         inherited = preds[b].size == 1 ? @mem_out[preds[b][0]] : merged_memory(preds[b])
@@ -356,8 +359,17 @@ module PathbEgraph
                 else
                   @block_facts[idom[b]] || []
                 end
+        ivs = if b == 0
+                {}
+              elsif preds[b].size == 1
+                p = preds[b][0]
+                merge_iv_maps(@block_ivs[p], @edge_ivs[[p, b]])
+              else
+                @block_ivs[idom[b]] || {}
+              end
         @block_facts[b] = facts
-        out[b] = block(@fn.blocks[b], inherited, facts, b)
+        @block_ivs[b] = ivs
+        out[b] = block(@fn.blocks[b], inherited, facts, ivs, b)
         @mem_out[b] = @mem
         record_edge_facts(b, out[b][:term])
       end
@@ -406,11 +418,12 @@ module PathbEgraph
 
     # ---- per block ---------------------------------------------------------------------------------------------
 
-    def block(blk, inherited = nil, facts = [], blk_id = nil)
+    def block(blk, inherited = nil, facts = [], ivs = {}, blk_id = nil)
       @nodes = []
       @parent = []
       @cty = {}
       @cval = {}
+      @iv = {}         # class => [lo, hi] interval abstract domain
       @members = {}
       @memo = {}
       @bound = {}      # class => register that holds its value here (phis, parameters, emitted lets)
@@ -425,6 +438,7 @@ module PathbEgraph
       @stats[:stores_removed] += dead.size
       blk[:phis].each { |ph| @rc[ph.name] = leaf(ph.name) }
       seed_facts(facts) unless facts.empty?
+      seed_ivs(ivs) unless ivs.empty?
       pre_leaves = {}
       @rc.each_key { |r| pre_leaves[r] = true }
       blk[:instrs].each do |i|
@@ -473,7 +487,7 @@ module PathbEgraph
         next unless sx(@cty[c1]) == sx(@cty[c2])
         next if @cval.key?(c1) && @cval.key?(c2) && @cval[c1] != @cval[c2]
 
-        merged |= merge(c1, c2)
+        merged = true if merge(c1, c2)
       end
       rebuild if merged
     end
@@ -525,6 +539,8 @@ module PathbEgraph
             if eq_fact
               (op == "eq" ? t_facts : f_facts) << eq_fact
             end
+          elsif %w[lt.s le.s lt.u le.u].include?(op) && def_rv.size == 4 && int_ty?(def_rv[1])
+            record_cmp_ivs(b, op, def_rv[1], resolve(def_rv[2]), resolve(def_rv[3]), t_arm, f_arm)
           end
         end
         @edge_facts[[b, t_arm]] = t_facts unless t_facts.empty?
@@ -553,6 +569,108 @@ module PathbEgraph
       elsif reg?(b) && (cv = const_value(ty, a))
         [b, cv]
       end
+    end
+
+    def int_bounds(ty)
+      return nil unless int_ty?(ty)
+
+      w, signed = INT_TYPES[ty]
+      return nil if w > 32
+
+      if signed
+        h = 1 << (w - 1)
+        [-h, h - 1]
+      else
+        [0, (1 << w) - 1]
+      end
+    end
+
+    def merge_iv_maps(base, extra)
+      out = base ? base.dup : {}
+      return out unless extra
+
+      extra.each do |r, pair|
+        if out.key?(r)
+          lo = out[r][0] > pair[0] ? out[r][0] : pair[0]
+          hi = out[r][1] < pair[1] ? out[r][1] : pair[1]
+          out[r] = [lo, hi] if lo <= hi
+        else
+          out[r] = pair
+        end
+      end
+      out
+    end
+
+    def operand_iv_in_block(ty, x)
+      if (cv = const_value(ty, x))
+        [cv[1], cv[1]]
+      elsif reg?(x) && @rc.key?(x)
+        class_iv(find(@rc[x]))
+      end
+    end
+
+    def record_cmp_ivs(b, op, ty, a, b_op, t_arm, f_arm)
+      signed_op = op == "lt.s" || op == "le.s"
+      return unless INT_TYPES[ty][1] == signed_op
+
+      bnds = int_bounds(ty)
+      return unless bnds
+
+      t_ivs = {}
+      f_ivs = {}
+      strict = op == "lt.s" || op == "lt.u"
+      if reg?(a) && (biv = operand_iv_in_block(ty, b_op))
+        t_hi = strict ? biv[1] - 1 : biv[1]
+        f_lo = strict ? biv[0] : biv[0] + 1
+        t_ivs[a] = [bnds[0], t_hi] if t_hi >= bnds[0] && t_hi < bnds[1]
+        f_ivs[a] = [f_lo, bnds[1]] if f_lo > bnds[0] && f_lo <= bnds[1]
+      end
+      if reg?(b_op) && (aiv = operand_iv_in_block(ty, a))
+        t_lo = strict ? aiv[0] + 1 : aiv[0]
+        f_hi = strict ? aiv[1] : aiv[1] - 1
+        t_ivs[b_op] = [t_lo, bnds[1]] if t_lo > bnds[0] && t_lo <= bnds[1]
+        f_ivs[b_op] = [bnds[0], f_hi] if f_hi >= bnds[0] && f_hi < bnds[1]
+      end
+      @edge_ivs[[b, t_arm]] = merge_iv_maps(@edge_ivs[[b, t_arm]], t_ivs) unless t_ivs.empty?
+      @edge_ivs[[b, f_arm]] = merge_iv_maps(@edge_ivs[[b, f_arm]], f_ivs) unless f_ivs.empty?
+    end
+
+    def seed_ivs(ivs)
+      ivs.each do |r, pair|
+        next unless reg?(r) && @types.key?(r)
+
+        c = find(operand_class(r))
+        refine_iv(c, pair[0], pair[1])
+      end
+      rebuild
+    end
+
+    def class_iv(c)
+      c = find(c)
+      return [@cval[c], @cval[c]] if @cval.key?(c)
+      return @iv[c] if @iv.key?(c)
+
+      int_bounds(@cty[c])
+    end
+
+    def refine_iv(c, lo, hi)
+      c = find(c)
+      bnds = int_bounds(@cty[c])
+      return unless bnds
+
+      lo = bnds[0] if lo < bnds[0]
+      hi = bnds[1] if hi > bnds[1]
+      return if lo > hi
+
+      if @iv.key?(c)
+        lo = @iv[c][0] if @iv[c][0] > lo
+        hi = @iv[c][1] if @iv[c][1] < hi
+        return if lo > hi
+        return if @iv[c][0] == lo && @iv[c][1] == hi
+      end
+      @iv[c] = [lo, hi]
+      @changed = true
+      merge_const(c, @cty[c], lo) if lo == hi && !@cval.key?(c)
     end
 
     # Adds the let's value to the e-graph: a register copy shares its operand's class, a constant or a pure
@@ -741,6 +859,14 @@ module PathbEgraph
         @cval[a] = @cval[b]
       end
       @bound[a] = @bound.delete(b) if @bound.key?(b) && !@bound.key?(a)
+      if @iv.key?(a) && @iv.key?(b)
+        biv = @iv.delete(b)
+        lo = @iv[a][0] > biv[0] ? @iv[a][0] : biv[0]
+        hi = @iv[a][1] < biv[1] ? @iv[a][1] : biv[1]
+        @iv[a] = [lo, hi] if lo <= hi
+      elsif @iv.key?(b)
+        @iv[a] = @iv.delete(b)
+      end
       @stats[:merges] += 1
       @changed = true
       true
@@ -820,6 +946,89 @@ module PathbEgraph
       checked_identities(nd, c, kids) if CHECKED_OPS.include?(nd.op)
       reassoc(nd, c, kids)
       multiply_to_shift(nd, c, kids) if nd.op == "wmul"
+      interval_step(nd, c, kids)
+    end
+
+    def interval_step(nd, c, kids)
+      t = nd.ty
+      if CHECKED_OPS.include?(nd.op) && kids.size == 2 && int_ty?(t)
+        iv1 = class_iv(kids[1])
+        if iv1
+          w, signed = INT_TYPES[t]
+          safe = if nd.op == "cshl" || nd.op == "cshr"
+                   iv1[0] >= 0 && iv1[1] < w
+                 elsif nd.op == "cdiv" || nd.op == "crem"
+                   iv1[0] > 0 || (signed && iv1[1] < -1)
+                 else
+                   false
+                 end
+          if safe
+            site = nd.args.find { |a| a.is_a?(String) && a.start_with?("site:") }
+            @safe_checked[site[5..]] = true if site
+          end
+        end
+        if nd.op == "cshr" && (iv0 = class_iv(kids[0])) && iv1 && iv0[0] >= 0 && iv1[0] >= 0 && iv1[1] < INT_TYPES[t][0]
+          refine_iv(c, iv0[0] >> iv1[1], iv0[1] >> iv1[0])
+        end
+        return
+      end
+
+      return unless kids.size == 2
+
+      case nd.op
+      when "wadd", "wsub"
+        return unless int_ty?(t) && nd.args[0] == t
+
+        iv0 = class_iv(kids[0])
+        iv1 = class_iv(kids[1])
+        return unless iv0 && iv1
+
+        bnds = int_bounds(t)
+        return unless bnds
+
+        lo = nd.op == "wadd" ? iv0[0] + iv1[0] : iv0[0] - iv1[1]
+        hi = nd.op == "wadd" ? iv0[1] + iv1[1] : iv0[1] - iv1[0]
+        refine_iv(c, lo, hi) if lo >= bnds[0] && hi <= bnds[1]
+      when "and"
+        return unless int_ty?(t) && nd.args[0] == t
+
+        iv0 = class_iv(kids[0])
+        iv1 = class_iv(kids[1])
+        if iv0 && iv1 && iv0[0] >= 0 && iv1[0] >= 0
+          refine_iv(c, 0, iv0[1] < iv1[1] ? iv0[1] : iv1[1])
+        elsif (c0 = cval(kids[0])) && c0 >= 0
+          refine_iv(c, 0, c0)
+        elsif (c1 = cval(kids[1])) && c1 >= 0
+          refine_iv(c, 0, c1)
+        end
+      when "lt.s", "le.s", "lt.u", "le.u"
+        ot = nd.args[0]
+        return unless t == "bool" && int_ty?(ot)
+        return unless (nd.op == "lt.s" || nd.op == "le.s") == INT_TYPES[ot][1]
+
+        iv0 = class_iv(kids[0])
+        iv1 = class_iv(kids[1])
+        return unless iv0 && iv1
+
+        if nd.op == "lt.s" || nd.op == "lt.u"
+          merge_const(c, "bool", 1) if iv0[1] < iv1[0]
+          merge_const(c, "bool", 0) if iv0[0] >= iv1[1]
+        else
+          merge_const(c, "bool", 1) if iv0[1] <= iv1[0]
+          merge_const(c, "bool", 0) if iv0[0] > iv1[1]
+        end
+      when "eq", "ne"
+        ot = nd.args[0]
+        return unless t == "bool" && int_ty?(ot)
+
+        iv0 = class_iv(kids[0])
+        iv1 = class_iv(kids[1])
+        return unless iv0 && iv1
+
+        if iv0[1] < iv1[0] || iv1[1] < iv0[0]
+          merge_const(c, "bool", nd.op == "eq" ? 0 : 1)
+        end
+      end
     end
 
     # The value of a node whose operands are all constants, with the interpreter's semantics (canon wraps to the
@@ -1592,7 +1801,7 @@ module PathbEgraph
         removed = false
         out.each_value do |blk|
           blk[:instrs].reject! do |i|
-            dead = head(i) == "let" && uses[i[1]].zero? && pure_rv?(i[3])
+            dead = head(i) == "let" && uses[i[1]].zero? && (pure_rv?(i[3]) || @safe_checked[i[1]])
             removed ||= dead
             dead
           end
@@ -1620,11 +1829,11 @@ module PathbEgraph
     def fold_control(out)
       loop do
         changed = fold_branches(out)
-        changed |= remove_unreachable(out)
-        changed |= prune_phi_args(out)
-        changed |= replace_phis(out)
+        changed = true if remove_unreachable(out)
+        changed = true if prune_phi_args(out)
+        changed = true if replace_phis(out)
         apply_subst(out)
-        changed |= remove_dead_phis(out)
+        changed = true if remove_dead_phis(out)
         break unless changed
       end
     end
