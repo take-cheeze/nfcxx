@@ -472,6 +472,9 @@ enum mrbbc_ivar_op { MRBBC_IVAR_GET, MRBBC_IVAR_SET, MRBBC_IVAR_DEFINED };
 int mrbbc_name_is(const MV *name, const char *s);
 int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw);
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((noreturn));
+/* A call to a builtin of one class (String or Array) at a count outside its arity: ArgumentError for that class, NoMethodError for
+ * any other receiver (mrbbc_arity_fail in mrbrt.c). */
+void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
