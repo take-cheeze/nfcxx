@@ -159,6 +159,12 @@ What differs from the regex scan, and why:
   `rb_f_notimplement`), so their registrations are now stubbed as having no definition: refusals 71 -> 74, the three new ones
   being the registrations of the same names (each listed twice), and the NotImplementedError stubs are the behaviour of
   `rb_f_notimplement`.
+- VALUE truth tests are `mrb_test` of the value (refusal round 3). CRuby's word test on a VALUE (nil and false are false) is
+  mrb_test's exactly: `RB_(UN)LIKELY(v)` on a VALUE becomes `(mrb_test(v))`, `v ? a : b` on a VALUE wraps the condition, and
+  `!v` on a plain VALUE becomes `!mrb_test(v)`, each with the TRUTH_TEST_CAVEAT (the calls already did this). json-generator's
+  refusals go from 29 to 5 (4 PRIsVALUE outside a format string, 1 T_STRUCT, which the fork has no tag for). Mapped:
+  rb_proc_arity (mrb_proc_arity), RB_BUILTIN_TYPE (mrb_type, as TYPE), RB_FLONUM_P (the float type: the fork boxes no
+  floats). Fixtures api_value_truth and api_value_not_decimal now check the rewrites.
 - A refused function whose body has CRuby code left in it (refusals other than its own threading refusal) and no mruby state
   to raise with is replaced by `#error "BC2CPP-MRBGEM refused NAME: REASON"` at its opening brace. Before, the CRuby text stayed
   and failed to compile with a cascade of errors. Fixture `api_unbalanced_if` checks it.

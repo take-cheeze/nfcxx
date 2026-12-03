@@ -1382,13 +1382,14 @@ rc=0; "$rb" "$conv" --scanner "$scanner" --name include_flag_c_noflag tools/cext
 check test "$rc" -eq 2
 check grep -q 'include outside the extension directory: ../side/side_impl.c' "$work/include_flag_c_noflag/REFUSALS.txt"
 
-# 2j. a VALUE as a C truth value (RB_UNLIKELY(VALUE), a ?: condition on a VALUE) is refused, since the fork's VALUE is a struct;
-# an integer condition converts; memcpy gets string.h (CRuby's ruby.h declared it in the original)
+# 2j. a VALUE as a C truth value (RB_UNLIKELY(VALUE), a ?: condition on a VALUE) is mrb_test of it (the fork's VALUE is a struct,
+# and mrb_test is CRuby's test of the word: nil and false are false); an integer condition converts; memcpy gets string.h
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_value_truth tools/cext2mrbgem/fixtures/api_value_truth/ext/api_value_truth "$work/api_value_truth" > "$work/api_value_truth.log" 2>&1 || rc=$?
-check test "$rc" -eq 2
-check grep -q 'api_value_truth.c:17  RB_UNLIKELY  stuck point (VALUE truth test): RB_UNLIKELY(st.name)' "$work/api_value_truth/REFUSALS.txt"
-check grep -q 'the condition st.name of ?: is a VALUE' "$work/api_value_truth/REFUSALS.txt"
-check test "$(grep -c 'RB_UNLIKELY(st.count)' "$work/api_value_truth/REFUSALS.txt")" -eq 0
+check test "$rc" -eq 0
+# a VALUE truth test is mrb_test of the value (nil and false are the false values, as CRuby's word test): RB_UNLIKELY(VALUE), ?: and !v
+check grep -qF 'if ((mrb_test(st.name)))' "$work/api_value_truth/src/api_value_truth.c"
+check grep -qF 'return mrb_test(st.name) ? st.name : mrb_nil_value();' "$work/api_value_truth/src/api_value_truth.c"
+check test "$(grep -c 'RB_UNLIKELY' "$work/api_value_truth/src/api_value_truth.c")" -eq 0
 check grep -qF '#include <string.h>' "$work/api_value_truth/src/api_value_truth.c"
 
 # 2i. GetOpenFile and rb_io_t (nio4r's fptr->fd): converted to nfcx_io_fptr, which the fork's IO data type backs. The generated
@@ -2406,7 +2407,7 @@ check grep -qF '    rb_encoding *enc;' "$work/api_rb_encoding_field/src/api_rb_e
 # 2zzz156. !v on a VALUE is a stuck point (VALUE truth test); DECIMAL_SIZE_OF_BITS(n) is its arithmetic ((n * 146 / 485) + 1); a
 # symbol VALUE passed to rb_id2name is read with mrb_symbol.
 rc=0; "$rb" "$conv" --scanner "$scanner" --name api_value_not_decimal tools/cext2mrbgem/fixtures/api_value_not_decimal/ext/api_value_not_decimal "$work/api_value_not_decimal" > "$work/api_value_not_decimal.log" 2>&1 || rc=$?
-check grep -qF 'stuck point (VALUE truth test): !v tests a VALUE' "$work/api_value_not_decimal/REFUSALS.txt"
+check grep -qF 'if (!mrb_test(v)) return mrb_true_value();' "$work/api_value_not_decimal/src/api_value_not_decimal.c"
 check grep -qF '((64) * 146 / 485) + 1' "$work/api_value_not_decimal/src/api_value_not_decimal.c"
 check grep -qF 'mrb_symbol(sym)' "$work/api_value_not_decimal/src/api_value_not_decimal.c"
 # 2zzz157. --thread-sync: the work run without the GVL is a direct call on the calling thread (mruby has no GVL to release); the
