@@ -1009,6 +1009,66 @@ static int int_cmp(const LO *a, const LO *b) {
   mpz_clears(px, py, NULL);
   return c;
 }
+/* Euclidean division (Lean's Int `/` and `%`): the remainder is never negative. x / 0 = 0 and x % 0 = x. */
+static void int_divmod(LO *dst, const LO *a, const LO *b, int want_mod) {
+  int_check(a);
+  int_check(b);
+  mpz_t px, py, q, r;
+  mpz_inits(px, py, q, r, NULL);
+  to_mpz(px, a);
+  to_mpz(py, b);
+  if (mpz_sgn(py) == 0) {
+    mpz_set(r, px);
+    mpz_set_ui(q, 0);
+  } else {
+    mpz_tdiv_qr(q, r, px, py);
+    if (mpz_sgn(r) < 0) {
+      if (mpz_sgn(py) > 0) {
+        mpz_add(r, r, py);
+        mpz_sub_ui(q, q, 1);
+      } else {
+        mpz_sub(r, r, py);
+        mpz_add_ui(q, q, 1);
+      }
+    }
+  }
+  set_mpz(dst, want_mod ? r : q);
+  mpz_clears(px, py, q, r, NULL);
+}
+
+static int int_negative(const LO *a) {
+  int_check(a);
+  mpz_t p;
+  mpz_init(p);
+  to_mpz(p, a);
+  int neg = mpz_sgn(p) < 0;
+  mpz_clear(p);
+  return neg;
+}
+
+/* Int.toNat: a negative value is 0; a non-negative one is the same Nat word (borrowed, so incremented). */
+static void int_tonat(LO *dst, const LO *a) {
+  if (int_negative(a)) {
+    *dst = LEANRT_BOX(0);
+    return;
+  }
+  *dst = *a;
+  leanrt_inc(dst);
+}
+
+/* Int.natAbs: the magnitude, as a Nat. */
+static void int_natabs(LO *dst, const LO *a) {
+  if (!int_negative(a)) {
+    int_tonat(dst, a);
+    return;
+  }
+  mpz_t p;
+  mpz_init(p);
+  to_mpz(p, a);
+  mpz_abs(p, p);
+  set_mpz(dst, p);
+  mpz_clear(p);
+}
 #else
 static __int128 int_value(const LO *o) {
   int_check(o);
@@ -1043,6 +1103,41 @@ static int int_cmp(const LO *a, const LO *b) {
   __int128 x = int_value(a), y = int_value(b);
   return x < y ? -1 : x > y;
 }
+/* Euclidean division (Lean's Int `/` and `%`): the remainder is never negative. x / 0 = 0 and x % 0 = x. */
+static void int_divmod(LO *dst, const LO *a, const LO *b, int want_mod) {
+  __int128 x = int_value(a), y = int_value(b);
+  __int128 q = 0, r = x;
+  if (y != 0) {
+    q = x / y;
+    r = x % y;
+    if (r < 0) {
+      if (y > 0) {
+        r += y;
+        q -= 1;
+      } else {
+        r -= y;
+        q += 1;
+      }
+    }
+  }
+  int_store(dst, want_mod ? r : q);
+}
+
+static int int_negative(const LO *a) { return int_value(a) < 0; }
+
+static void int_tonat(LO *dst, const LO *a) {
+  if (int_negative(a)) {
+    *dst = LEANRT_BOX(0);
+    return;
+  }
+  *dst = *a;
+  leanrt_inc(dst);
+}
+
+static void int_natabs(LO *dst, const LO *a) {
+  __int128 x = int_value(a);
+  int_store(dst, x < 0 ? -x : x);
+}
 #endif
 
 void leanrt_int_add(LO *dst, LO *argv) { int_binop(dst, &argv[0], &argv[1], '+'); }
@@ -1056,6 +1151,11 @@ void leanrt_int_neg(LO *dst, LO *argv) {
 
 void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
+void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
+void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
+void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
+void leanrt_int_natabs(LO *dst, LO *argv) { int_natabs(dst, &argv[0]); }
 
 void leanrt_panic(const char *msg) {
   fprintf(stderr, "panic: %s\n", msg);

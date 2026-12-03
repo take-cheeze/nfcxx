@@ -181,6 +181,8 @@ private def intPrimOf : Name → Option (Nat × String)
   | ``Int.sub => some (2, "leanrt_int_sub")
   | ``Int.mul => some (2, "leanrt_int_mul")
   | ``Int.neg => some (1, "leanrt_int_neg")
+  | ``Int.toNat => some (1, "leanrt_int_tonat")
+  | ``Int.natAbs => some (1, "leanrt_int_natabs")
   | ``Int.instNegInt => some (1, "leanrt_int_neg")
   | ``Int.decLt => some (2, "leanrt_int_lt")
   | ``Int.decEq => some (2, "leanrt_int_eq")
@@ -200,6 +202,8 @@ private def intArithHelper : Name → Option String
   | ``Int.instAdd => some "leanrt_int_add"
   | ``Int.instSub => some "leanrt_int_sub"
   | ``Int.instMul => some "leanrt_int_mul"
+  | ``Int.instDiv => some "leanrt_int_ediv"
+  | ``Int.instMod => some "leanrt_int_emod"
   | _ => none
 
 /-- Int names that are lowered at emission, never compiled as units: the primitives above, the literal
@@ -251,7 +255,7 @@ flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
   n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
-  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul
+  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -975,7 +979,38 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
     | .alt n _ _ => some n
     | .default _ => none
   if ctorNames.any (fun | some n => n == ``Int.ofNat || n == ``Int.negSucc | none => false) then
-    throwError "refused: cases on Int (Int.ofNat/Int.negSucc) not lowered yet"
+    -- Int: a value is `ofNat n` when it is not negative (n is the value, the Nat word) and `negSucc n` when it is
+    -- (n is its magnitude minus one). The switch is on the runtime's negativity test.
+    let mut ofArm : Option (Array String) := none
+    let mut negArm : Option (Array String) := none
+    let mut dOps : Option (Array String) := none
+    for alt in c.alts do
+      match alt with
+      | .alt n ps k =>
+        if n == ``Int.ofNat then
+          let p ← match ps with
+            | #[p] => slotOf p.fvarId
+            | _ => throwError "refused: malformed Int.ofNat arm not lowered yet"
+          let body ← emitCode calls k
+          ofArm := some (#[s!"(extern {p} \"leanrt_int_tonat\" {d})"] ++ body)
+        else if n == ``Int.negSucc then
+          let p ← match ps with
+            | #[p] => slotOf p.fvarId
+            | _ => throwError "refused: malformed Int.negSucc arm not lowered yet"
+          let body ← emitCode calls k
+          let a ← freshSlot
+          let one ← freshSlot
+          negArm := some (#[s!"(extern {a} \"leanrt_int_natabs\" {d})", s!"(const {one} 1)", s!"(sub {p} {a} {one})"] ++ body)
+        else
+          throwError s!"refused: constructor {n} of Int not lowered yet"
+      | .default k => dOps := some (← emitCode calls k)
+    let neg ← freshSlot
+    let f := ofArm.orElse (fun _ => dOps)
+    let g := negArm.orElse (fun _ => dOps)
+    match f, g with
+    | some f, some g =>
+      return #[s!"(extern {neg} \"leanrt_int_isneg\" {d})", s!"(switch {neg} (body (case 0"] ++ f ++ #[s!") (case 1"] ++ g ++ #[s!") (default (unreachable))))"]
+    | _, _ => throwError "refused: Int cases without both arms not lowered yet"
   let isNat := ctorNames.all (fun | some n => n == ``Nat.zero || n == ``Nat.succ | none => true)
   let isBool := ctorNames.all (fun | some n => n == ``Bool.false || n == ``Bool.true | none => true)
   if isNat && !isBool then
