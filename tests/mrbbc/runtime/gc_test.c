@@ -53,6 +53,40 @@ void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc) {
 #define cls fr[8]
 #define o fr[9]
 
+/* A heap frame that a block value owns (mrbbc_clo_own) outlives the collections, with the values it holds; the block keeps
+ * the frame and its home (the same frame here) and a second block made with no owner keeps nothing of its own. */
+static void owned_frames(void) {
+  MV fr[3], self;
+  MrbbcGCFrame gf;
+  void *fo;
+  MV *f;
+  long i;
+  mrbbc_gc_enter(&gf, fr, 3);
+  mrbbc_set_nil(&self);
+  /* the block is made first and rooted in fr[0]: the frame is owned as soon as it exists, before anything else allocates
+   * (a collection in between would sweep the frame, which nothing else refers to) */
+  mrbbc_block(&fr[0], NULL, 0, &self, NULL, NULL);
+  fo = mrbbc_frame_alloc(2);
+  mrbbc_clo_own(&fr[0], fo, NULL, NULL, 0); /* the frame only: no home owner masks a missing mark */
+  f = fo;
+  item_str(&f[0], 41);
+  fo = NULL;
+  for (i = 0; i < 300; i++) {
+    void *g = mrbbc_frame_alloc(1);
+    item_str((MV *)g, i); /* garbage: frames nothing owns */
+  }
+  mrbbc_gc_collect();
+  /* a freed frame's memory is reused by frames of the same size (so a frame the collector wrongly freed reads as garbage) */
+  for (i = 0; i < 20000; i++) {
+    void *g = mrbbc_frame_alloc(2);
+    item_str(&((MV *)g)[0], i + 1000);
+  }
+  item_str(&fr[1], 41);
+  mrbbc_binop(MRBBC_OP_EQ, &fr[2], &f[0], &fr[1]);
+  check(mrbbc_tag(&fr[2]) == MRBBC_TRUE, "the owned frame kept its value", 0);
+  mrbbc_gc_leave(&gf);
+}
+
 static void body(MV *ret) {
   MV fr[10];
   MrbbcGCFrame gf;
@@ -119,6 +153,7 @@ static void body(MV *ret) {
   mrbbc_binop(MRBBC_OP_EQ, &eq, &got, &t);
   check(mrbbc_tag(&eq) == MRBBC_TRUE, "the instance variable survived", 0);
 
+  owned_frames();
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }

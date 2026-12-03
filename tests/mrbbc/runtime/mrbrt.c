@@ -1348,18 +1348,49 @@ typedef struct Clo {
    * frame the block was made in). A block made by a method or the main program has none. A block made by a block takes its
    * creator's own creator frame (the creator's %3) first, then the creator's disp (see mrbbc_block_nested). */
   MV *disp[MRBBC_MAX_DEPTH];
+  /* The heap frames the closure refers to (their owners: the GC_VEC objects of mrbbc_frame_alloc, whose data are the frames
+   * above). The collector marks them, so a frame made on the heap outlives its creator while a closure keeps it. */
+  void *frame_o, *home_o, *disp_o[MRBBC_MAX_DEPTH];
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
 
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home) {
   Clo *c = gc_alloc(GC_CLO, sizeof(Clo));
+  long k;
   (void)clo;
   c->id = id;
   c->self = *self;
   c->frame = frame;
   c->home = home;
+  c->frame_o = NULL;
+  c->home_o = NULL;
+  for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
+}
+
+/* A heap frame of n values (n >= 1), nil-filled: a GC_VEC object whose data are the frame. The object is its owner (the value
+ * a closure keeps, see mrbbc_clo_own), and it is traced as the values it holds. */
+void *mrbbc_frame_alloc(long n) {
+  MV *f;
+  long k;
+  if (n < 1) mrbbc_raise("ArgumentError", "a frame has at least one value");
+  f = gc_alloc(GC_VEC, (size_t)n * sizeof(MV));
+  for (k = 0; k < n; k++) f[k] = nil_value();
+  return f;
+}
+
+/* The owners of a block value's frames: its frame and home (frame_o, home_o, NULL when none), and its disp frames (nd of them,
+ * disp_o[0..nd-1]). The collector marks them, so a block that outlives its creator keeps these frames. */
+void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp_o, long nd) {
+  Clo *c;
+  long k;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
+  if (nd < 0 || nd > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
+  c = clo_of(blk);
+  c->frame_o = frame_o;
+  c->home_o = home_o;
+  for (k = 0; k < nd; k++) c->disp_o[k] = disp_o[k];
 }
 
 /* A lambda: a closure that keeps no frame of its creator, so it may outlive the creator's frame, with the arity lambda checks
@@ -7404,7 +7435,15 @@ static void traverse(const void *p) {
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
       break;
     }
-    case GC_CLO: mark_value(&((const Clo *)p)->self); break;
+    case GC_CLO: {
+      const Clo *c = p;
+      long k;
+      mark_value(&c->self);
+      mark_obj(c->frame_o);
+      mark_obj(c->home_o);
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) mark_obj(c->disp_o[k]);
+      break;
+    }
     case GC_FOREIGN: {
       const MForeign *f = p;
       if (f->mark != NULL) f->mark(f->data);
