@@ -317,8 +317,21 @@ module ColdCompactCalls
   end
 
   def member_at?(plain, at)
-    before = plain[0...at].rstrip
-    before.end_with?('->') || (before.end_with?('.') && !before.end_with?('..')) || before.end_with?('::')
+    i = at - 1
+    while i >= 0
+      b = plain.getbyte(i)
+      break unless b == 32 || b == 9 || b == 10 || b == 13
+
+      i -= 1
+    end
+    return false if i < 0
+
+    b = plain.getbyte(i)
+    return i >= 1 && plain.getbyte(i - 1) == 45 if b == 62 # '->'
+    return i.zero? || plain.getbyte(i - 1) != 46 if b == 46 # '.' (not '..')
+    return i >= 1 && plain.getbyte(i - 1) == 58 if b == 58 # '::'
+
+    false
   end
 
   # Why `body` (its literal-blanked form `plain`) must stay inline, or nil.
@@ -332,17 +345,20 @@ module ColdCompactCalls
     return :compound_write if plain.match?(/\+\+|--|(?:[-+*\/%&|^]|<<|>>)=(?!=)/)
 
     declared = declared_names(plain)
-    return :shadow unless declared.all? { |n, at| plain.index(/(?<![\w$])#{n}(?![\w$])/) == at }
+    unless declared.empty?
+      return :shadow unless declared.all? { |n, at| plain.index(/(?<![\w$])#{n}(?![\w$])/) == at }
+    end
 
     called = Set.new
+    sym_ranges = nil
     plain.scan(IDENT) do |id|
       at = Regexp.last_match.begin(0)
-      rest = plain[(at + id.size)..]
+      after = at + id.size
       next if member_at?(plain, at)
       return :"control #{id}" if CONTROL.include?(id)
       next if KEYWORDS.include?(id) || id == 'M'
 
-      if rest.match?(/\A\s*\(/)
+      if plain.match?(/\G\s*\(/, after)
         return :"local call #{id}" if scope[:other].include?(id) || scope[:values].include?(id)
 
         called << id
@@ -352,9 +368,16 @@ module ColdCompactCalls
       return :"local #{id}" if scope[:other].include?(id)
       next if DECL_TYPES.include?(id) || id == 'struct' || id == 'const'
       next if id.match?(/\A[A-Z][A-Z0-9_]+\z/) # macro and enum constants (MRB_TT_*, BC2CPP_COLD_ARM)
-      next if rest.match?(/\A\s*\*+\s*\)/) || plain[0...at].match?(/(?<![\w$])struct\s+\z/) # a type
-      next if GLOBALS.include?(id) || rest.match?(/\A::/) # a namespace qualifier is never a local
-      next if symbol_spelling?(plain, at)
+      next if plain.match?(/\G\s*\*+\s*\)/, after) || struct_before?(plain, at) # a type
+      next if GLOBALS.include?(id) || plain.match?(/\G::/, after) # a namespace qualifier is never a local
+
+      if sym_ranges.nil?
+        sym_ranges = []
+        if plain.include?('bc2cpp_sym') || plain.include?('SYM')
+          plain.scan(SYM_MACRO) { sym_ranges << [Regexp.last_match.begin(0), Regexp.last_match.end(0)] }
+        end
+      end
+      next if sym_ranges.any? { |s, e| s < at && at < e }
 
       return :"name #{id}"
     end
@@ -380,6 +403,22 @@ module ColdCompactCalls
     out = {}
     plain.scan(DECLARATION) { |(n)| out[n] ||= Regexp.last_match.begin(1) }
     out
+  end
+
+  def struct_before?(plain, at)
+    i = at - 1
+    while i >= 0
+      b = plain.getbyte(i)
+      break unless b == 32 || b == 9 || b == 10 || b == 13
+
+      i -= 1
+    end
+    return false if i == at - 1 || i < 5
+    return false unless plain.byteslice(i - 5, 6) == 'struct'
+    return true if i == 5
+
+    prev = plain.getbyte(i - 6)
+    !((prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) || prev == 95 || prev == 36)
   end
 
   def symbol_spelling?(plain, at)

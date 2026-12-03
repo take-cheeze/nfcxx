@@ -724,8 +724,8 @@ class CodeGen
     fallback = strict_hint_wrap('poly_table', d, recv, name, argv, nil, listed: table[:entries].map(&:first)) do
       guarded_fallback_line(d, recv, name, argv, table[:entries].map(&:first), closed_world_site)
     end
-    "#{diag}#{note}  if (bc2cpp_poly_fn bc2cpp_pfn = bc2cpp_poly_lookup(M, #{obj_class_expr(recv)}, " \
-      "#{table[:symbol]})) {\n" \
+    "#{diag}#{note}  bc2cpp_poly_fn bc2cpp_pfn = nullptr;\n" \
+      "  if (#{BranchHints.likely("(bc2cpp_pfn = bc2cpp_poly_lookup(M, #{obj_class_expr(recv)}, #{table[:symbol]}))")}) {\n" \
       "    r#{d} = reinterpret_cast<#{fn_type}>(bc2cpp_pfn)(M, #{([recv] + argv).join(', ')});\n" \
       "  } else {\n" \
       "    #{fallback}" \
@@ -806,12 +806,12 @@ class CodeGen
       // the getter only while that slot is empty. Out of line: one copy per
       // file is the point of the table.
       [[gnu::noinline]] static bc2cpp_poly_fn bc2cpp_poly_lookup(mrb_state* M, struct RClass* c, const bc2cpp_poly_table& t) {
+        uintptr_t h = reinterpret_cast<uintptr_t>(c);
+        bc2cpp_poly_memo& m = t.memo[((h >> 4) ^ (h >> 10)) & #{POLY_TABLE_MEMO - 1}];
+        if (mrb_likely(m.c == c)) return m.fn;
         // `Graphics.update`: a class or module receiver is never a row
         // (POLY_TABLE_NO_CLASS_ROW), so skip the scan.
         if (c == M->class_class || c == M->module_class) return nullptr;
-        uintptr_t h = reinterpret_cast<uintptr_t>(c);
-        bc2cpp_poly_memo& m = t.memo[((h >> 4) ^ (h >> 10)) & #{POLY_TABLE_MEMO - 1}];
-        if (m.c == c) return m.fn;
         bc2cpp_poly_fn fn = nullptr;
         for (int i = 0; i < t.n; ++i) {
           struct RClass* k = #{owner_slot_ref('t.rows[i].slot')};
