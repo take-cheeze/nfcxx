@@ -6454,6 +6454,29 @@ static void send_fail(const MV *recv, const char *key, int pub) {
 
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub); }
 
+/* The arities of the builtins that exist on one class only (the lowering sends a count outside them here, see lower_send). */
+void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
+  static const struct {
+    int tag;
+    const char *name;
+    long lo, hi; /* hi -1: any number from lo */
+  } tbl[] = {
+      {MRBBC_STR, "bytesize", 0, 0},   {MRBBC_STR, "byteslice", 1, 2}, {MRBBC_STR, "chomp", 0, 1},
+      {MRBBC_STR, "ord", 0, 0},        {MRBBC_STR, "rpartition", 1, 1}, {MRBBC_STR, "setbyte", 2, 2},
+      {MRBBC_STR, "split", 0, 2},      {MRBBC_STR, "strip", 0, 0},     {MRBBC_ARY, "join", 0, 1},
+      {MRBBC_ARY, "pop", 0, 1}};
+  size_t k;
+  for (k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {
+    char msg[96];
+    if (tag_of(recv) != tbl[k].tag || strcmp(tbl[k].name, name) != 0) continue;
+    if (tbl[k].lo == tbl[k].hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, tbl[k].lo);
+    else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", given, tbl[k].lo, tbl[k].hi);
+    if (given < tbl[k].lo || (tbl[k].hi >= 0 && given > tbl[k].hi)) mrbbc_raise("ArgumentError", msg);
+    break;
+  }
+  no_method(name, recv);
+}
+
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   char buf[256];
   send_fail(recv, name_cstr(name, buf, sizeof buf), pub);

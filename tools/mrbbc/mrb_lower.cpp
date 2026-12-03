@@ -844,6 +844,22 @@ bool binary_method(const std::string &name, int &op) {
   return true;
 }
 
+// The arities of the builtins that exist on one builtin class only (mrbbc_arity_fail in the runtime): whether a count is outside
+// the arity of the name.
+bool builtin_arity_out(const std::string &name, long n) {
+  struct Arity {
+    const char *name;
+    long lo, hi;  // hi -1: any number from lo
+  };
+  static const Arity table[] = {
+      {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
+      {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1}};
+  for (const Arity &a : table) {
+    if (name == a.name) return n < a.lo || (a.hi >= 0 && n > a.hi);
+  }
+  return false;
+}
+
 // Methods of Object and Kernel that a self call may name. A self call to one of these is refused even when the program
 // defines the name too: mruby calls the program's method only once its TDEF has run, and the call before it reaches the
 // inherited one, which the runtime does not have.
@@ -1867,6 +1883,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")) ||
        (name == "puts" && n <= 1));
+  // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
+  // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
+  if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n)) {
+    c.line("(eval (call void &\"mrbbc_arity_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const long " + num(n) + ")))");
+    return;
+  }
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
