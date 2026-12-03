@@ -107,6 +107,7 @@ void mrbbc_errinfo_get(MV *dst);
 void mrbbc_errinfo_push(const MV *exc);
 void mrbbc_errinfo_pop(void);
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
+void mrbbc_ensure_enter(MV *dst, const MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
