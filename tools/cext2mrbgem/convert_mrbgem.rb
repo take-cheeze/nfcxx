@@ -7101,6 +7101,17 @@ end
         rewrite(rel, d[:start], "VALUE #{d[:name]}", "struct RClass *#{d[:name]}")
       end
     end
+    # 3b. an extern declaration of a tracked class variable (ffi's Type.h: extern VALUE rbffi_TypeClass) is the class's struct
+    # RClass * everywhere the variable is defined and used as a class: the header declares the same type as its definition
+    @files[rel]['masked'].to_enum(:scan, /\bextern[ \t]+VALUE[ \t]+([A-Za-z_]\w*)[ \t]*;/).each do
+      m = Regexp.last_match
+      name = m[1]
+      next unless @class_vars.include?(name)
+      next if @edits[rel].overlapping(m.begin(0), m.end(0)).any?
+      @decl_name_pos << [rel, m.begin(0)]
+      ed.add(m.begin(0), m.end(0), "extern struct RClass *#{name};")
+      rewrite(rel, m.begin(0), "VALUE #{name}", "struct RClass *#{name}")
+    end
     # 4. helper call sites get the mrb argument
     header_spans = @decls.select { |d| d['file'] == rel }.map { |d| [d['hstart'], d['hend']] }
     # an object-like alias of a threaded helper (#define NewX helper) is called as the helper: its calls get the argument too
