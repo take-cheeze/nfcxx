@@ -1344,7 +1344,7 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
   -- The originals of lambdas that were specialized are dropped when nothing refers to them; the rest stay.
   let specialized : Std.HashSet Name := all.foldl (fun s d =>
     match d.name.getPrefix with
-    | p => if d.name.isInternal then s else if p != Name.anonymous && (all.any fun e => e.name != d.name && e.name.getPrefix == d.name) then s.insert d.name else s) {}
+    | p => if p != Name.anonymous && (all.any fun e => e.name != d.name && e.name.getPrefix == d.name) then s.insert d.name else s) {}
   let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
   all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
 
