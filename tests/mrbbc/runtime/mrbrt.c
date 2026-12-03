@@ -6853,7 +6853,13 @@ void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
   mrbbc_set_bool(dst, hit);
 }
 
-void mrbbc_reraise(const MrbbcCallError *error) { mrbbc_raise(error->kind, error->message); }
+/* The error is copied first: a raise writes the record it is given, which may be the record (the one of the enclosing protected
+ * region, when a nested region's handler re-raises its error), and the copy must not overlap the write. */
+void mrbbc_reraise(const MrbbcCallError *error) {
+  MrbbcCallError copy;
+  memcpy(&copy, error, sizeof copy);
+  mrbbc_raise(copy.kind, copy.message);
+}
 
 /* The ensure clause of the lowering (mrb_lower.cpp): EXCEPT loads true when the protected body raised (its error is in
  * rerr, which mrbbc_protect sets only then) and nil when the body completed; RAISEIF re-raises that error when it is set. */
