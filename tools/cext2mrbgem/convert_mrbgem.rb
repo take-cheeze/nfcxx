@@ -5271,17 +5271,28 @@ use_problem = lambda do |name, use|
     @files.each_key do |rel|
       mv = @files[rel]['masked']
       fs_values = file_scope_value_names(rel)
-      mv.to_enum(:scan, /(?<![!=<>\w$.>])!(?!=)\s*([A-Za-z_]\w*)\s*(\()?/).each do
+      mv.to_enum(:scan, /(?<![!=<>\w$.>])!(?!=)\s*([A-Za-z_]\w*)((?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*(\()?/).each do
         m = Regexp.last_match
         nm = m[1]
-        if m[2]
+        # !p->field (a struct member that is a VALUE): !mrb_test(p->field), the same truth test (nil and false are false)
+        if m[2] && !m[2].empty? && !m[3]
+          field = m[2].scan(/[A-Za-z_]\w*/).last
+          next unless value_field_names.include?(field)
+          next if @edits[rel].overlapping(m.begin(1), m.end(2)).any?
+          @edits[rel].add(m.begin(1), m.begin(1), 'mrb_test(')
+          @edits[rel].add(m.end(2), m.end(2), ')')
+          rewrite(rel, m.begin(0), field, "!mrb_test(#{m[1]}#{m[2].strip})", TRUTH_TEST_CAVEAT)
+          next
+        end
+        next if m[2] && !m[2].empty? && m[3]
+        if m[3]
           defs = (@defs[nm] || []).reject { |x| x['proto'] }
           next unless (defs.any? && defs.all? { |x| x['ret'].to_s.strip == 'VALUE' }) || value_call_name?(nm)
         else
           next unless (local_value_at?(rel, m.begin(1), nm) || fs_values.include?(nm)) && !@class_vars.include?(nm)
         end
         next if @edits[rel].overlaps(m.begin(0), m.begin(0) + 1)
-        if m[2]
+        if m[3]
           # !f(...) of a VALUE-returning call: mrb_test of the result (nil and false are false)
           close = match_close(mv, m.end(0) - 1)
           # an earlier pass may have wrapped this call already (value_condition_operand_pass: the call next to !): one wrap
@@ -5294,14 +5305,14 @@ use_problem = lambda do |name, use|
             next
           end
         end
-        if !m[2]
+        if !m[3]
           # !v of a plain VALUE: !mrb_test(v), the same truth test (nil and false are false)
           @edits[rel].add(m.begin(1), m.begin(1), 'mrb_test(')
           @edits[rel].add(m.end(1), m.end(1), ')')
           rewrite(rel, m.begin(0), nm, "!mrb_test(#{nm})", TRUTH_TEST_CAVEAT)
           next
         end
-        refuse(rel, m.begin(0), nm, "stuck point (VALUE truth test): !#{nm}#{m[2] ? '(...)' : ''} tests a VALUE, a struct in the fork (include/mruby/boxing_no.h); CRuby's ! tests the word (Qfalse is zero), which has no exact struct test")
+        refuse(rel, m.begin(0), nm, "stuck point (VALUE truth test): !#{nm}#{m[3] ? '(...)' : ''} tests a VALUE, a struct in the fork (include/mruby/boxing_no.h); CRuby's ! tests the word (Qfalse is zero), which has no exact struct test")
       end
     end
   end
