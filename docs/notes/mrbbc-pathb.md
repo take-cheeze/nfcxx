@@ -739,6 +739,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `partition`, `rpartition` (one argument) | `[head, separator, tail]` around the first/last argument (a String, else a TypeError), or the whole string and two empty ones |
 | `casecmp` (one argument), `casecmp?` (one argument) | `-1`, `0` or `1` (ASCII case-insensitive), or `true`/`false`; a non-String is nil, as mruby answers it |
 | `equal?` (one argument) | identity (same value, same bits, same object) |
+| `String#[]=(start, length, value)` | replaces a byte-indexed slice with a String, preserving aliases and the receiver's encoding; other String assignment forms remain unsupported |
 | `getbyte` (one argument) | the byte at the index (negative wraps), or nil past the ends; the index converts as `mrb_as_int` does |
 | `start_with?`, `end_with?` (any number of arguments, none: false) | whether the string starts/ends with any prefix (each a String, else a TypeError in order) |
 | `chomp`, `chop` (zero or one argument for `chomp`) | the string without one trailing record separator (`chomp("")` strips all trailing newlines; `chop` removes one byte, `\r\n` counting as one), or a copy |
