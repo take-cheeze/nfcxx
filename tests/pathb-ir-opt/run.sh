@@ -156,4 +156,13 @@ if [ "$(grep -o '(label "fail")' "$out/unroll_label.ir" | wc -l)" = 1 ] && [ "$(
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa sroa_group_types.ir > "$out/sroa_group_types.ir" || fail=1
 if grep -q '(slot "q" (struct "fp4x4") 2 2)' "$out/sroa_group_types.ir" && ! grep -q '"q.f0"' "$out/sroa_group_types.ir"; then
   echo "sroa group field types: ok"; else echo "sroa group field types: FAIL"; fail=1; fi
+# --device-module: an object filled by a 16-byte copy of alignment 16 stays whole (pathb-ptx-emit moves it with one ld.v4);
+# a copy in of alignment 8 into unsigned short fields loads one 8-byte word and takes each field's bits from it. Without
+# --device-module both are split field by field.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module sroa_wide_copy.ir > "$out/sroa_wide_dev.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa sroa_wide_copy.ir > "$out/sroa_wide_host.ir" || fail=1
+if grep -q '(copy 16 $"t" %0 16)' "$out/sroa_wide_dev.ir" && [ "$(grep -o '(load unsigned_long ' "$out/sroa_wide_dev.ir" | wc -l)" = 1 ] \
+   && ! grep '^(function "k8"' "$out/sroa_wide_dev.ir" | grep -q '(load unsigned_short %' && grep -q '"t.f0"' "$out/sroa_wide_host.ir" \
+   && ! grep -q 'unsigned_long' "$out/sroa_wide_host.ir"; then
+  echo "sroa wide copy in: ok"; else echo "sroa wide copy in: FAIL"; fail=1; fi
 exit $fail
