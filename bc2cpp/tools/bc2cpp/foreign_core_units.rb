@@ -57,8 +57,22 @@ module ForeignCoreUnits
       args = node.arguments&.arguments || []
       return nil unless node.receiver.nil? && !reader.nil? && !args.empty? && args.all?(Prism::SymbolNode)
 
-      syms = args.map { |sym| "mrb_symbol_value(mrb_intern_cstr(M, \"#{sym.unescaped}\"))" }
-      "  (void)bc2cpp_mod_attr(M, self, #{reader}, #{writer}, {#{syms.join(', ')}});\n"
+      if SymbolCache.presym_all && args.all? { |sym| sym.unescaped.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) }
+        out = +''
+        [false, true].each do |w|
+          next unless w ? writer : reader
+
+          args.each do |sym|
+            base = sym.unescaped
+            msym = w ? "MRB_SYM_E(#{base})" : "MRB_SYM(#{base})"
+            out << "  bc2cpp_mod_attr_sym(M, self, #{w}, #{msym}, MRB_IVSYM(#{base}));\n"
+          end
+        end
+        out
+      else
+        syms = args.map { |sym| "mrb_symbol_value(mrb_intern_cstr(M, \"#{sym.unescaped}\"))" }
+        "  (void)bc2cpp_mod_attr(M, self, #{reader}, #{writer}, {#{syms.join(', ')}});\n"
+      end
     when Prism::DefNode
       return nil unless node.receiver.nil? && redefined.call(path, node.name.to_s)
 

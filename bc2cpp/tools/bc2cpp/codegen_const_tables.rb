@@ -65,7 +65,27 @@ class CodeGen
     end
   end
 
-  # The offset of +owner_path+'s row in bc2cpp_const_scopes: its segment count, then each segment's string.
+  def static_const_presym?
+    SymbolCache.presym_all
+  end
+
+  def static_const_name_type
+    static_const_presym? ? 'mrb_sym' : 'uint16_t'
+  end
+
+  def static_const_name_expr(name)
+    if static_const_presym? && (macro = PresymSpelling.key(name))
+      "(mrb_sym)#{macro}"
+    else
+      static_const_string(name).to_s
+    end
+  end
+
+  def static_const_name_sym(expr)
+    static_const_presym? ? expr : "mrb_intern_cstr(M, bc2cpp_const_strings + #{expr})"
+  end
+
+  # The offset of +owner_path+'s row in bc2cpp_const_scopes: its segment count, then each segment's string or sym.
   # ['Object'] is the top level (no segments: the lookup is mrb_const_get on Object, as const_lookup_block's).
   def static_const_scope(owner_path)
     @static_const_scopes ||= { words: [], at: {} }
@@ -74,7 +94,7 @@ class CodeGen
       segs = owner_path == ['Object'] ? [] : owner_path
       at = table[:words].size
       table[:words] << segs.size
-      segs.each { |seg| table[:words] << static_const_string(seg) }
+      segs.each { |seg| table[:words] << static_const_name_expr(seg) }
       raise 'STATIC_CONSTANTS: the scope table outgrew a uint16_t offset' if table[:words].size > 0xfff0
 
       at
@@ -104,19 +124,20 @@ class CodeGen
     return out unless scopes || @static_const_pool
 
     depth = [(scopes ? scope_depths(scopes[:at].keys).max : 0).to_i, 1].max
-    out << "static const char bc2cpp_const_strings[] =\n#{static_const_pool_text};\n"
+    out << "static const char bc2cpp_const_strings[] =\n#{static_const_pool_text};\n" if @static_const_pool
     words = scopes ? scopes[:words] : [0]
-    out << "static const uint16_t bc2cpp_const_scopes[] = {\n#{static_const_words(words)}};\n"
+    scope_type = static_const_name_type
+    out << "static const #{scope_type} bc2cpp_const_scopes[] = {\n#{static_const_words(words)}};\n"
     # The order of the generated scope helper (see emit_const_scope_helpers): resolve every segment from Object first,
     # then each own table innermost first, Object's, and the innermost scope's ancestors.
     out << "[[maybe_unused]] [[gnu::noinline]] static mrb_value bc2cpp_const_lookup(mrb_state* M, int at, mrb_sym name) {\n" \
-           "  const uint16_t* row = bc2cpp_const_scopes + at;\n" \
-           "  int n = *row++;\n" \
+           "  const #{scope_type}* row = bc2cpp_const_scopes + at;\n" \
+           "  int n = (int)*row++;\n" \
            "  if (n == 0) return mrb_const_get(M, mrb_obj_value(M->object_class), name);\n"
     if @const_lookup_helper_used
       out << "  mrb_value scope[#{depth}];\n" \
              "  mrb_value current = mrb_obj_value(M->object_class);\n" \
-             "  for (int i = 0; i < n; ++i) current = scope[i] = mrb_const_get(M, current, mrb_intern_cstr(M, bc2cpp_const_strings + row[i]));\n" \
+             "  for (int i = 0; i < n; ++i) current = scope[i] = mrb_const_get(M, current, #{static_const_name_sym('row[i]')});\n" \
              "  mrb_value result;\n" \
              "  for (int i = n - 1; i >= 0; --i) if (bc2cpp_const_own(M, scope[i], name, &result)) return result;\n" \
              "  if (bc2cpp_const_own(M, mrb_obj_value(M->object_class), name, &result)) return result;\n" \
@@ -189,23 +210,23 @@ class CodeGen
              end
       raise 'STATIC_CONSTANTS: the test table outgrew a uint16_t offset' if tests.size >= STATIC_CONST_DROP_TEST
 
-      "{#{static_const_scope(slot[:scope])}, #{static_const_string(slot[:name])}, #{test}},"
+      "{#{static_const_scope(slot[:scope])}, #{static_const_name_expr(slot[:name])}, #{test}},"
     end
     unless live.empty?
       paths = live.any? { |slot| slot[:paths] }
       out << emit_const_path_test if paths
-      out << "struct bc2cpp_cconst_row { uint16_t scope, name, test; };\n"
+      out << "struct bc2cpp_cconst_row { uint16_t scope; #{static_const_name_type} name; uint16_t test; };\n"
       out << "static const bc2cpp_cconst_row bc2cpp_cconst_rows[] = {\n#{rows.map { |r| "  #{r}\n" }.join}};\n"
       if paths
         out << "static const uint16_t bc2cpp_cconst_tests[] = {\n#{static_const_words(tests)}};\n"
         # CONST_BINDING_CACHE's scope test: the lexical scope's path exists, each segment in its outer's own table.
         out << "static bool bc2cpp_const_scope_has(mrb_state* M, int at) {\n" \
-               "  const uint16_t* row = bc2cpp_const_scopes + at;\n" \
-               "  int n = *row++;\n" \
+               "  const #{static_const_name_type}* row = bc2cpp_const_scopes + at;\n" \
+               "  int n = (int)*row++;\n" \
                "  mrb_value scope = mrb_obj_value(M->object_class);\n" \
                "  for (int i = 0; i < n; ++i) {\n" \
                "    if (i > 0 && !mrb_class_p(scope) && !mrb_module_p(scope)) return false;\n" \
-               "    mrb_sym seg = mrb_intern_cstr(M, bc2cpp_const_strings + row[i]);\n" \
+               "    mrb_sym seg = #{static_const_name_sym('row[i]')};\n" \
                "    if (!mrb_iv_defined(M, scope, seg)) return false;\n" \
                "    scope = mrb_iv_get(M, scope, seg);\n" \
                "  }\n" \
@@ -235,7 +256,7 @@ class CodeGen
       out << "[[gnu::noinline]] static mrb_value bc2cpp_cconst_fill(mrb_state* M, int i) {\n" \
              "  bc2cpp_cconst_bind(M);\n" \
              "  const bc2cpp_cconst_row& row = bc2cpp_cconst_rows[i];\n" \
-             "  mrb_sym name = mrb_intern_cstr(M, bc2cpp_const_strings + row.name);\n" \
+             "  mrb_sym name = #{static_const_name_sym('row.name')};\n" \
              "#{drop_fill}" \
              "  mrb_value r0 = bc2cpp_const_lookup(M, row.scope, name);\n" \
              "  bool keep;\n" \
@@ -290,15 +311,15 @@ class CodeGen
     raise 'ROM_CLASS_CELLS: the owner universe outgrew a uint16_t' if @program_class_universe.size > 0xffff
 
     rows = cell_rows.map do |slot|
-      "  {#{const_class_cell(slot)}, #{static_const_scope(slot[:scope])}, #{static_const_string(slot[:name])}},\n"
+      "  {#{const_class_cell(slot)}, #{static_const_scope(slot[:scope])}, #{static_const_name_expr(slot[:name])}},\n"
     end
-    out = +"struct bc2cpp_cconst_cell_row { uint16_t owner, scope, name; };\n" \
+    out = +"struct bc2cpp_cconst_cell_row { uint16_t owner, scope; #{static_const_name_type} name; };\n" \
            "static const bc2cpp_cconst_cell_row bc2cpp_cconst_cell_rows[] = {\n#{rows.join}};\n" \
            "[[gnu::noinline]] static mrb_value bc2cpp_cconst_cell(mrb_state* M, int i) {\n" \
            "  const bc2cpp_cconst_cell_row& row = bc2cpp_cconst_cell_rows[i];\n" \
            "  if (struct RClass* c = bc2cpp_owner_class_slot(row.owner)) return mrb_obj_value(c);\n" \
            "  bc2cpp_owner_class_bind(M);\n" \
-           "  mrb_value r0 = bc2cpp_const_lookup(M, row.scope, mrb_intern_cstr(M, bc2cpp_const_strings + row.name));\n" \
+           "  mrb_value r0 = bc2cpp_const_lookup(M, row.scope, #{static_const_name_sym('row.name')});\n" \
            "  if (mrb_type(r0) == MRB_TT_CLASS || mrb_type(r0) == MRB_TT_MODULE) bc2cpp_owner_class_slot(row.owner) = mrb_class_ptr(r0);\n" \
            "  return r0;\n" \
            "}\n"
@@ -312,11 +333,11 @@ class CodeGen
   def emit_const_member_cache_table(member_live)
     return +'' if member_live.empty?
 
-    names = member_live.map { |name, _| static_const_string(name) }
-    out = +"static const uint16_t bc2cpp_mcnst_names[] = {\n#{static_const_words(names)}};\n"
+    names = member_live.map { |name, _| static_const_name_expr(name) }
+    out = +"static const #{static_const_name_type} bc2cpp_mcnst_names[] = {\n#{static_const_words(names)}};\n"
     out << "[[gnu::noinline]] static mrb_value bc2cpp_mcnst_fill(mrb_state* M, int i, mrb_value recv) {\n" \
            "  bc2cpp_cconst_bind(M);\n" \
-           "  mrb_sym name = mrb_intern_cstr(M, bc2cpp_const_strings + bc2cpp_mcnst_names[i]);\n" \
+           "  mrb_sym name = #{static_const_name_sym('bc2cpp_mcnst_names[i]')};\n" \
            "  mrb_value r0 = mrb_const_get(M, recv, name);\n" \
            "  if ((mrb_class_p(recv) || mrb_module_p(recv)) && mrb_const_defined_at(M, recv, name)) {\n" \
            "    bc2cpp_mcnst_from[i] = mrb_class_ptr(recv);\n" \
@@ -354,8 +375,8 @@ class CodeGen
   def emit_member_cell_rows(cells)
     return +'' if cells.empty?
 
-    rows = cells.map { |name, _| "  {#{member_class_cell(name).join(', ')}, #{static_const_string(name)}},\n" }
-    out = +"struct bc2cpp_mcnst_cell_row { uint16_t outer, owner, name; };\n" \
+    rows = cells.map { |name, _| "  {#{member_class_cell(name).join(', ')}, #{static_const_name_expr(name)}},\n" }
+    out = +"struct bc2cpp_mcnst_cell_row { uint16_t outer, owner; #{static_const_name_type} name; };\n" \
            "static const bc2cpp_mcnst_cell_row bc2cpp_mcnst_cell_rows[] = {\n#{rows.join}};\n" \
            "[[gnu::noinline]] static mrb_value bc2cpp_mcnst_cell(mrb_state* M, int i, mrb_value recv) {\n" \
            "  const bc2cpp_mcnst_cell_row& row = bc2cpp_mcnst_cell_rows[i];\n" \
@@ -364,7 +385,7 @@ class CodeGen
            "    if (struct RClass* c = bc2cpp_owner_class_slot(row.owner)) return mrb_obj_value(c);\n" \
            "  }\n" \
            "  bc2cpp_owner_class_bind(M);\n" \
-           "  mrb_sym name = mrb_intern_cstr(M, bc2cpp_const_strings + row.name);\n" \
+           "  mrb_sym name = #{static_const_name_sym('row.name')};\n" \
            "  mrb_value r0 = mrb_const_get(M, recv, name);\n" \
            "  if (cls && (mrb_type(r0) == MRB_TT_CLASS || mrb_type(r0) == MRB_TT_MODULE) && mrb_const_defined_at(M, recv, name)) {\n" \
            "    struct RClass*& outer = bc2cpp_owner_class_slot(row.outer);\n" \
@@ -459,9 +480,9 @@ class CodeGen
       fuse = class_test_fuse?
       rows = defs.map do |_, row|
         slot = fuse ? @owner_class_cache.fetch(row[:owner])[:index] : 0
-        "  {#{row[:k]}, #{slot}, #{static_const_string(row[:name])}},\n"
+        "  {#{row[:k]}, #{slot}, #{static_const_name_expr(row[:name])}},\n"
       end
-      out << "struct bc2cpp_cdef_def { uint16_t k, owner, name; };\n"
+      out << "struct bc2cpp_cdef_def { uint16_t k, owner; #{static_const_name_type} name; };\n"
       out << "static const bc2cpp_cdef_def bc2cpp_cdef_defs[] = {\n#{rows.join}};\n"
       # mrb_const_set's effects: FrozenError for a frozen owner (mrb_obj_iv_set), and a class or module value is
       # still bound, which names it. The const_added hook is ruled out (ConstDefElide::REFLECTION).
@@ -472,7 +493,7 @@ class CodeGen
              "#{fuse ? "  struct RClass* c = bc2cpp_owner_class_at(M, d.owner);\n" : ''}" \
              "  mrb_check_frozen(M, c);\n" \
              "  if (mrb_type(v) == MRB_TT_CLASS || mrb_type(v) == MRB_TT_MODULE) {\n" \
-             "    mrb_const_set(M, mrb_obj_value(c), mrb_intern_cstr(M, bc2cpp_const_strings + d.name), v);\n" \
+             "    mrb_const_set(M, mrb_obj_value(c), #{static_const_name_sym('d.name')}, v);\n" \
              "  }\n" \
              "  bc2cpp_cdef_put(M, d.k, v);\n" \
              "}\n"
@@ -482,8 +503,8 @@ class CodeGen
       end
     end
     unless reads.empty?
-      rows = reads.map { |_, row| "  {#{row[:k]}, #{static_const_string(row[:name])}},\n" }
-      out << "struct bc2cpp_cdef_read { uint16_t k, name; };\n"
+      rows = reads.map { |_, row| "  {#{row[:k]}, #{static_const_name_expr(row[:name])}},\n" }
+      out << "struct bc2cpp_cdef_read { uint16_t k; #{static_const_name_type} name; };\n"
       out << "static const bc2cpp_cdef_read bc2cpp_cdef_reads[] = {\n#{rows.join}};\n"
       out << "[[gnu::noinline]] static mrb_value bc2cpp_cdef_mget(mrb_state* M, int i, mrb_value recv) {\n" \
              "  if (#{const_slot_full('bc2cpp_cdef_mslots', 'bc2cpp_cdef_mhave', 'i')}) return bc2cpp_cdef_mslots[i];\n" \
@@ -493,7 +514,7 @@ class CodeGen
              "#{const_slot_store('bc2cpp_cdef_mslots', 'bc2cpp_cdef_mhave', 'i', 'v', '    ')}" \
              "    return v;\n" \
              "  }\n" \
-             "  return mrb_const_get(M, recv, mrb_intern_cstr(M, bc2cpp_const_strings + bc2cpp_cdef_reads[i].name));\n" \
+             "  return mrb_const_get(M, recv, #{static_const_name_sym('bc2cpp_cdef_reads[i].name')});\n" \
              "}\n"
       reads.each_with_index do |(index, _), i|
         out << "[[gnu::always_inline]] static inline mrb_value bc2cpp_cdef_mget_#{index}(mrb_state* M, mrb_value recv) " \
