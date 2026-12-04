@@ -116,7 +116,8 @@ A lowered program calls such a method when its name is listed as a native name: 
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
 block parameters; `print` and `puts` are the exception: listed, a call without a receiver stays `Kernel#print` or `puts`
-unless the program defines the name. Forwarding also works through loops and splatted positional arguments.
+unless the program defines the name. Ruby `print`/`puts` definitions dispatch on the receiver;
+an unrelated class defining them does not disable implicit Kernel output. Forwarding also works through loops and splatted positional arguments.
 Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
 A send of a listed name with keyword arguments is refused. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
