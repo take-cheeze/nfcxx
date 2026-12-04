@@ -247,9 +247,14 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 /* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
  * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
  * site's own name string. */
-#define MRBBC_IVAR_IC_BYTES 32
+#define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+/* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
+ * cell of MRBBC_SEND_IC_BYTES the site owns (the class of the last object receiver and the method found on it, while no
+ * method table has changed). name is the site's own name string. */
+#define MRBBC_SEND_IC_BYTES 48
+int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));

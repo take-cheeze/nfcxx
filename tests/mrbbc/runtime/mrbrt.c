@@ -1808,24 +1808,46 @@ void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   *dst = out;
 }
 
-/* The inline cache of an ivar site (mrbbc_getiv_ic): the list (the address of the object's head pointer), the node found
- * on it, and the ivar epoch then. A node stays on its list until a collection frees it (nothing unlinks one), so a hit is
- * the node of the name whatever was set since; a collection bumps the epoch, so an entry never names a freed node or a
- * list of a freed object whose memory came back as another object's. */
-typedef struct IvarIC { MIvar **head; MIvar *node; unsigned long epoch; } IvarIC;
+/* The inline cache of an ivar site (mrbbc_getiv_ic): the object (its value), the node of the name found on its list, and
+ * the ivar epoch then. A node stays on its list until a collection frees it (nothing unlinks one), so a hit is the node of
+ * the name whatever was set since; a collection bumps the epoch, so an entry never names a freed node, nor a freed object
+ * whose memory came back as another object. */
+typedef struct IvarIC { MV self; MIvar *node; long epoch; const long *eptr; } IvarIC;
 typedef char ivar_ic_fits[sizeof(IvarIC) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
+/* In the word layouts the lowering reads a cell itself (mrb_lower.cpp's emit_getiv): a hit is self's word at offset 0, a
+ * nonzero epoch equal to *eptr, and the value at the node's val. These are the offsets it assumes (pointer size P, word
+ * size W: node at W rounded up to P, epoch and eptr after it, val at P rounded up to W). */
+#if MRBBC_VALUE != 16
+#define IC_P sizeof(void *)
+#define IC_W sizeof(MV)
+#define IC_UP(x, a) (((x) + (a) - 1) / (a) * (a))
+typedef char ivar_ic_layout[offsetof(IvarIC, node) == IC_UP(IC_W, IC_P) && offsetof(IvarIC, epoch) == IC_UP(IC_W, IC_P) + IC_P &&
+                                    offsetof(IvarIC, eptr) == IC_UP(IC_W, IC_P) + 2 * IC_P &&
+                                    offsetof(MIvar, val) == IC_UP(IC_P, IC_W) && sizeof(long) == IC_P
+                                ? 1 : -1];
+#undef IC_P
+#undef IC_W
+#undef IC_UP
+#endif
+
+/* the cell is keyed by self itself (same_value: the object's word), so a hit reads no tag and no header */
+static void ivar_ic_fill(IvarIC *ic, const MV *self, MIvar *v) {
+  ic->self = *self;
+  ic->node = v;
+  ic->epoch = (long)ivar_epoch;
+  ic->eptr = (const long *)&ivar_epoch;
+}
 
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
   IvarIC *ic = cell;
-  MIvar **head = ivars_of(self), *v;
-  if (head != NULL && ic->head == head && ic->epoch == ivar_epoch) {
+  MIvar **head, *v;
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
     *dst = ic->node->val;
     return;
   }
+  head = ivars_of(self);
   if (head != NULL && (v = ivar_node(head, name)) != NULL) {
-    ic->head = head;
-    ic->node = v;
-    ic->epoch = ivar_epoch;
+    ivar_ic_fill(ic, self, v);
     *dst = v->val;
     return;
   }
@@ -1834,18 +1856,16 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
 
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
   IvarIC *ic = cell;
-  MIvar **head = ivars_of(self), *v;
-  check_mutable(self);
-  if (head != NULL && ic->head == head && ic->epoch == ivar_epoch) {
+  MIvar **head, *v;
+  /* a cached object can still be frozen since */
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
     ic->node->val = *val;
     return;
   }
+  check_mutable(self);
   mrbbc_setiv(self, name, val);
-  if (head != NULL && (v = ivar_node(head, name)) != NULL) {
-    ic->head = head;
-    ic->node = v;
-    ic->epoch = ivar_epoch;
-  }
+  head = ivars_of(self);
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) ivar_ic_fill(ic, self, v);
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
@@ -3067,8 +3087,9 @@ void mrbbc_splat(MV *dst, const MV *v) {
   long k;
   if (tag_of(&src) == MRBBC_ARY) {
     const MAry *a = ary_of(&src);
-    out = new_ary_value(a->len);
-    for (k = 0; k < a->len; k++) mrbbc_ary_push(&out, &a->items[k]);
+    out = new_ary_value(a->len);  /* reserves a->len items (the collector does not move a) */
+    if (a->len > 0) memcpy(ary_of(&out)->items, a->items, (size_t)a->len * sizeof(MV));
+    ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
   } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH) {
@@ -3132,7 +3153,21 @@ long mrbbc_ary_len(const MV *ary) {
  * when two or more parameters take it. A count short of the required ones leaves nil (a block) or is checked by the caller
  * (a method). The optional parameters that are given are the first ones after the required; the rest takes the middle, and
  * the post parameters the last m2 of the arguments. */
+static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict,
+                      long fast) __attribute__((noinline));
+/* the common case here (a small frame): required parameters only, as many arguments (so no Array argument is spread: that
+ * needs one argument and two parameters), no keywords */
 long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict, long fast) {
+  if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
+    long k;
+    for (k = 0; k < m1; k++) r1[k] = argv[1 + k];
+    return 0;
+  }
+  return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd, strict, fast);
+}
+
+static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict,
+                      long fast) {
   const long len = m1 + o + r + m2;
   const MV *src = argv + 1;
   long n = argc, k, mlen, g;
@@ -5407,7 +5442,20 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
   mrbbc_gc_leave(&frame);
 }
 
+static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
+/* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
+    const MAry *a = ary_of(recv);
+    long i = (long)int_of(idx);
+    if (i < 0) i += a->len;
+    *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
+    return;
+  }
+  getidx_full(dst, recv, idx);
+}
+
+static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   MV r;
   int id;
   r = nil_value();
@@ -7693,6 +7741,39 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
 
 /* send of a name known at run time (a Symbol or a String): the number of the receiver's program method of the name, by
  * send's lookup (mrbbc_find_any: private and top-level methods too) or public_send's (mrbbc_find_send, pub), or -1. */
+/* The inline cache of a send site (mrbbc_find_ic): an object receiver with no singleton methods and no extended modules
+ * finds the method of its class (find_chain), whichever the finder, so the site keeps that class and the method under the
+ * method epoch (bumped by every change of a method list, include list or superclass, and by a collection). A hit checks
+ * the count (and the visibility for mrbbc_find_send) as the lookup does; anything else takes the finder. */
+typedef struct SendIC { MClass *cls; MDef *def; unsigned long epoch; MV recv; } SendIC;
+typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
+
+/* (the receiver the cell was filled for is checked first, by its value: in the same method epoch neither its class, nor its
+ * singleton methods, nor its extended modules have changed, since a def or an extend bumps the epoch) */
+int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
+  SendIC *ic = cell;
+  int plain, id;
+  if (ic->epoch == meth_epoch && same_value(&ic->recv, recv))
+    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+  plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
+  if (plain && ic->cls == obj_of(recv)->cls && ic->epoch == meth_epoch) {
+    ic->recv = *recv;
+    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+  }
+  id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? mrbbc_find_send(recv, name, argc, kw)
+                                                     : mrbbc_find_any(recv, name, argc, kw);
+  if (plain && id >= 0) {
+    MDef *d = find_chain(obj_of(recv)->cls, name, NULL);
+    if (d != NULL) {
+      ic->cls = obj_of(recv)->cls;
+      ic->def = d;
+      ic->epoch = meth_epoch;
+      ic->recv = *recv;
+    }
+  }
+  return id;
+}
+
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
@@ -7760,6 +7841,19 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   n = a->len - 1;
   id = pub ? mrbbc_find_send(recv, key, n, 0) : mrbbc_find_any(recv, key, n, 0);
   if (id < 0) return 0;
+  if (n < 8) {
+    /* a few arguments (optcarrot's `send(*DISPATCH[op])` per instruction): the vector is a GC frame on this stack, left
+     * when the method returns (an error's longjmp restores gc_top past it) */
+    MV local[8];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, local, n + 1);
+    a = ary_of(ary);
+    local[0] = *recv;
+    for (k = 0; k < n; k++) local[k + 1] = a->items[k + 1];
+    mrbbc_user_call(id, ret, local, blk, n);
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
   argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
   a = ary_of(ary);
   argv[0] = *recv;
@@ -13495,6 +13589,19 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
     mrbbc_raise("IndexError", msg);
   }
   if (st > (1L << 28)) mrbbc_raise("NotImplementedError", "Array#[]= this far past the end is not lowered yet");
+  if (st <= len && tag_of(value) == MRBBC_ARY && !same_value(value, recv)) {
+    /* in place (optcarrot's `@bg_pixels[@scroll_xfine, 8] = lut` per tile): the tail moves to its new place and the
+     * value's elements are copied in; the receiver grows first (no collection moves the value's items) */
+    MAry *a = ary_of(recv);
+    const MAry *v = ary_of(value);
+    int64_t cut = st + ln > len ? len - st : ln, vlen = v->len, tail = len - st - cut, nlen = st + vlen + tail;
+    ary_reserve(a, (long)nlen);
+    memmove(&a->items[st + vlen], &a->items[st + cut], (size_t)tail * sizeof(MV));
+    memcpy(&a->items[st], v->items, (size_t)vlen * sizeof(MV));
+    a->len = (long)nlen;
+    *dst = *value;
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 4);
   roots[0] = *recv;
   roots[1] = *value;

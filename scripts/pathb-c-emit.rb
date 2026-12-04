@@ -709,6 +709,11 @@ class CEmit
       raise Refused, "shift by #{x[2]} of a #{width}-bit value" unless n >= 0 && n < width && x[2] == n.to_s
       return n.to_s
     end
+    # a count in a wider register (the lowering's >> of two small Integers shifts by a word it has checked) is checked
+    # whole, before it narrows
+    if reg?(x) && %w[long long_long].include?(text_of(reg_type(x)))
+      return "mrbbc_c_count_ll((long long)#{reg_ref(x)}, #{width})"
+    end
     "mrbbc_c_count(#{operand(x, "int")}, #{width})"
   end
 
@@ -829,6 +834,7 @@ MRBBC_C_SAR(l, long)
 MRBBC_C_SAR(ll, long long)
 /* a shift count that is not below the width aborts, as the IR's checked shift traps */
 MRBBC_C_INLINE int mrbbc_c_count(int n, int width) { if (n < 0 || n >= width) abort(); return n; }
+MRBBC_C_INLINE int mrbbc_c_count_ll(long long n, int width) { if (n < 0 || n >= width) abort(); return (int)n; }
 /* the checked add, subtract and multiply: abort() when the result does not fit */
 #if defined(__GNUC__)
 #define MRBBC_C_CHECKED(sfx, T, UT, MIN, MAX) \

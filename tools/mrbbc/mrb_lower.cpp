@@ -533,13 +533,74 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
 
 // R[a] = R[a] OP R[b]. + - * and the four comparisons have the integer fast path of emit_int_op; the others always call
 // the runtime (EQ and NEQ are identity or content equality there, DIV floors and raises ZeroDivisionError).
-void emit_binary(Ctx &c, int op, unsigned a, unsigned b) {
-  std::string dst = c.reg(a), lhs = c.reg(a), rhs = c.reg(b);
-  if (op == kOpDiv || op == kOpEq || op == kOpNeq) {
+// A binary operator of two registers, with the integer fast paths: emit_int_op's (+ - * and the orderings) and, in a word
+// layout, == != & | ^ and >> of two small integers, which work on the tagged words themselves (equal integers have equal
+// words; & and | keep the tag bit, ^ clears it; >> takes the integer out and shifts it by 0 up to the word's bits). The
+// others, and any other operand, call mrbbc_binop.
+void emit_binop_fast(Ctx &c, int op, const std::string &dst, const std::string &lhs, const std::string &rhs) {
+  if (op == kOpAdd || op == kOpSub || op == kOpMul || op == kOpLt || op == kOpLe || op == kOpGt || op == kOpGe) {
+    emit_int_op(c, op, dst, lhs, rhs, 0);
+    return;
+  }
+  const bool word_op = op == kOpEq || op == kOpNeq || op == kOpAnd || op == kOpOr || op == kOpXor || op == kOpShr;
+  if (!word_layout() || !word_op) {
     call_binop(c, op, dst, lhs, rhs);
     return;
   }
-  emit_int_op(c, op, dst, lhs, rhs, 0);
+  const std::string w = wty();
+  const std::string va = load_word(c, lhs), vb = load_word(c, rhs);
+  std::string done = c.fresh(), both = c.fresh();
+  c.line("(let " + done + " bool (const bool 0))");
+  c.line("(let " + both + " bool (const bool 0))");
+  const std::string oka = word_is_int(c, va);
+  c.line("(if " + oka + " (then (set " + both + " " + word_is_int(c, vb) + ")))");
+  c.line("(if " + both + " (then");
+  if (op == kOpEq || op == kOpNeq) {
+    std::string r = c.fresh();
+    c.line("(let " + r + " bool (" + (op == kOpEq ? "eq " : "ne ") + w + " " + va + " " + vb + "))");
+    c.line("(if " + r + " (then");
+    store_tag(c, dst, kTagTrue);
+    c.line(") (else");
+    store_tag(c, dst, kTagFalse);
+    c.line("))");
+    c.line("(set " + done + " (const bool 1))");
+  } else if (op == kOpShr) {
+    std::string y = c.fresh(), g1 = c.fresh(), g2 = c.fresh(), x = c.fresh(), r = c.fresh();
+    c.line("(let " + y + " " + w + " (cshr " + w + " " + vb + " " + wconst(1) + "))");
+    c.line("(let " + g1 + " bool (le.s " + w + " " + wconst(0) + " " + y + "))");
+    c.line("(if " + g1 + " (then");
+    c.line("(let " + g2 + " bool (lt.s " + w + " " + y + " " + wconst(g_value_bytes * 8 - 1) + "))");
+    c.line("(if " + g2 + " (then");
+    c.line("(let " + x + " " + w + " (cshr " + w + " " + va + " " + wconst(1) + "))");
+    c.line("(let " + r + " " + w + " (cshr " + w + " " + x + " " + y + "))");
+    store_small(c, dst, r);
+    c.line("(set " + done + " (const bool 1))))))");
+  } else {
+    std::string r = c.fresh(), p = c.fresh();
+    if (op == kOpXor) {
+      std::string t = c.fresh();
+      c.line("(let " + t + " " + w + " (xor " + w + " " + va + " " + vb + "))");
+      c.line("(let " + r + " " + w + " (or " + w + " " + t + " " + wconst(1) + "))");
+    } else {
+      c.line("(let " + r + " " + w + " (" + (op == kOpAnd ? "and " : "or ") + w + " " + va + " " + vb + "))");
+    }
+    c.line("(let " + p + " (ptr " + w + ") (offset " + dst + " 0))");
+    c.line("(store " + w + " " + p + " " + r + ")");
+    c.line("(set " + done + " (const bool 1))");
+  }
+  c.line("))");
+  c.line("(if " + done + " (then) (else");
+  call_binop(c, op, dst, lhs, rhs);
+  c.line("))");
+}
+
+void emit_binary(Ctx &c, int op, unsigned a, unsigned b) {
+  std::string dst = c.reg(a), lhs = c.reg(a), rhs = c.reg(b);
+  if (op == kOpDiv) {
+    call_binop(c, op, dst, lhs, rhs);
+    return;
+  }
+  emit_binop_fast(c, op, dst, lhs, rhs);
 }
 
 // R[a] = R[a] OP imm, with the immediate as the right operand.
@@ -622,11 +683,59 @@ std::string symbol_data(Shared &sh, const std::string &name) {
 }
 
 // A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
-// MRBBC_IVAR_IC_BYTES (32) bytes, its operand returned.
+// MRBBC_IVAR_IC_BYTES (48) bytes, its operand returned.
+// A new inline-cache cell for a send site (mrbbc_find_ic): a zeroed static global of MRBBC_SEND_IC_BYTES (48) bytes.
+std::string send_ic(Shared &sh) {
+  std::string item = "mrbbc_sendic" + std::to_string(sh.ivar_ics++);
+  sh.data << "(global \"" << item << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
+  return "@\"" + item + "\"";
+}
+
 std::string ivar_ic(Shared &sh) {
   std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
-  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  sh.data << "(global \"" << item << "\" (array 48 char) 48 8 (static) (init (zero 0 48)))\n";
   return "@\"" + item + "\"";
+}
+
+// GETIV at a site with the inline-cache cell ic (mrbbc_getiv_ic). In the word layouts the cell's hit is read here: self's
+// word at offset 0, a nonzero epoch equal to the runtime's (through the pointer the cell keeps), and the value is the node's
+// val; the offsets are the runtime's IvarIC and MIvar (mrbrt.c checks them). Anything else, and the 16-byte layout, calls.
+void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std::string &self, const std::string &sym) {
+  const std::string call = "(eval (call void &\"mrbbc_getiv_ic\" " + dst + " " + self + " " + sym + " " + ic + "))";
+  if (!word_layout()) {
+    c.line(call);
+    return;
+  }
+  const long P = g_pointer_bytes, W = g_value_bytes;
+  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = (P + W - 1) / W * W;
+  const std::string w = wty();
+  const std::string sw = load_word(c, self);
+  std::string cp = c.fresh(), cw = c.fresh(), same = c.fresh(), hit = c.fresh();
+  c.line("(let " + hit + " bool (const bool 0))");
+  c.line("(let " + cp + " (ptr " + w + ") (offset " + ic + " 0))");
+  c.line("(let " + cw + " " + w + " (load " + w + " " + cp + "))");
+  c.line("(let " + same + " bool (eq " + w + " " + sw + " " + cw + "))");
+  c.line("(if " + same + " (then");
+  std::string sp = c.fresh(), snap = c.fresh(), nz = c.fresh();
+  c.line("  (let " + sp + " (ptr long) (offset " + ic + " " + std::to_string(epoch_off) + "))");
+  c.line("  (let " + snap + " long (load long " + sp + "))");
+  c.line("  (let " + nz + " bool (ne long " + snap + " (const long 0)))");
+  c.line("  (if " + nz + " (then");
+  std::string epp = c.fresh(), ep = c.fresh(), cur = c.fresh(), now = c.fresh();
+  c.line("    (let " + epp + " (ptr (ptr long)) (offset " + ic + " " + std::to_string(eptr_off) + "))");
+  c.line("    (let " + ep + " (ptr long) (load (ptr long) " + epp + "))");
+  c.line("    (let " + cur + " long (load long " + ep + "))");
+  c.line("    (let " + now + " bool (eq long " + cur + " " + snap + "))");
+  c.line("    (if " + now + " (then");
+  std::string np = c.fresh(), node = c.fresh(), vp = c.fresh(), v = c.fresh(), dp = c.fresh();
+  c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
+  c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
+  c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
+  c.line("      (let " + v + " " + w + " (load " + w + " " + vp + "))");
+  c.line("      (let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
+  c.line("      (store " + w + " " + dp + " " + v + ")");
+  c.line("      (set " + hit + " (const bool 1))))))))");
+  c.line("(if " + hit + " (then) (else " + call + "))");
 }
 
 // A symbol that prints as :NAME with no quotes: an identifier, optionally ending in ?, ! or =.
@@ -2329,9 +2438,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
-    const char *finder = mode == SendMode::kSend || mode == SendMode::kSelf ? "mrbbc_find_any" : "mrbbc_find_send";
-    c.line("(let " + id + " int (call int &\"" + finder + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc +
-           " " + ca.kw + "))");
+    // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
+    const char *finder = mode == SendMode::kSend || mode == SendMode::kSelf ? "2" : "1";
+    c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int " + finder + ") " + c.reg(a) + " @\"" +
+           symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
     emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
     // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
@@ -2630,7 +2740,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (const_get) {
     c.line("(eval (call void &\"mrbbc_const_get\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (binary) {
-    call_binop(c, op, c.reg(a), c.reg(a), c.reg(a + 1));
+    emit_binop_fast(c, op, c.reg(a), c.reg(a), c.reg(a + 1));
   } else if (round_half) {
     c.line("(eval (call void &\"mrbbc_round_half\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + " " + c.reg(a + n + 1) + " " + c.reg(a + n + 2) + "))");
@@ -4545,8 +4655,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
         // the runtime checks the count and gives the method's number; the call is one branch per method of the name
         const std::string id = c.fresh();
-        c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc +
-               " " + ca.kw + "))");
+        c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 0) " + c.reg(0) + " @\"" + symbol_data(sh, name) +
+               "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
         if (in.op == mrb::OP_SSENDB) {
           emit_block_site(c, c.reg(x[0]), in.pc + in.len);
@@ -4677,7 +4787,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         const std::string ic = ivar_ic(sh);
         if (in.op == mrb::OP_GETIV) {
-          c.line("(eval (call void &\"mrbbc_getiv_ic\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))");
+          emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
         } else {
           c.line("(eval (call void &\"mrbbc_setiv_ic\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))");
         }
