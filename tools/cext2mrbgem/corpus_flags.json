@@ -370,6 +370,10 @@
     "--define",
     "HAVE_RAW_API",
     "--define",
-    "HAVE_RB_GC_MARK_MOVABLE"
+    "HAVE_RB_GC_MARK_MOVABLE",
+    "--replace",
+    "FIELD_CACHE_LOOKUP(layout, fieldName)=>FIELD_CACHE_LOOKUP(layout, mrb_symbol(fieldName))",
+    "--replace",
+    "RB_OBJ_WRITTEN(self, Qundef, &dst->rbReferences[index])=>RB_OBJ_WRITTEN(self, Qundef, dst->rbReferences[index])"
   ]
 }
