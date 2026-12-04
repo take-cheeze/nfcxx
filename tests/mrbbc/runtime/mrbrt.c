@@ -230,7 +230,8 @@ static void thread_aref(MV *dst, const MV *key);
 static void thread_aset(const MV *key, const MV *v);
 static void sys_send0(MV *dst, const MV *recv, int m);
 static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id);
-static void slice_bang(MV *dst, const MV *recv, const MV *arg);
+static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
+static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
 
@@ -10853,7 +10854,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       sys_clock_gettime(dst, recv, arg);
       return;
     case MRBBC_S1_SLICE_BANG:
-      slice_bang(dst, recv, arg);
+      slice_bang1(dst, recv, arg);
       return;
     case MRBBC_S1_COVER:
       /* Range#cover? of an Integer: the bounds check of Range#=== */
@@ -12274,8 +12275,8 @@ void mrbbc_send_unknown_const(const MV *recv, const char *name) {
 
 /* Array#slice!(index) and slice!(range): the element (delete_at) or the elements of the range (range_slice's, a new Array,
  * nil when the start is outside), removed from the receiver. A String's slice! of a range removes those bytes (byte based,
- * as String#[] of a range). Other index kinds and slice!(start, length) are not lowered. */
-static void slice_bang(MV *dst, const MV *recv, const MV *arg) {
+ * as String#[] of a range). Another index goes to slice_bang, the form of any argument count. */
+static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t first, end, n;
@@ -12286,7 +12287,10 @@ static void slice_bang(MV *dst, const MV *recv, const MV *arg) {
     mrbbc_send1_more(dst, recv, arg, MRBBC_S1_DELETE_AT);
     return;
   }
-  if (tag_of(arg) != MRBBC_RANGE) mrbbc_raise("NotImplementedError", "slice! with an index of this kind is not lowered yet");
+  if (tag_of(arg) != MRBBC_RANGE) {
+    slice_bang(dst, recv, arg, 1); /* a String index: the general form */
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *arg;
