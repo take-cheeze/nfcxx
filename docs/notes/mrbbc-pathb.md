@@ -1691,15 +1691,60 @@ program 3.7 KB. RAM at run time is the heap: what is left of the 192 KiB after t
 
 ### An Arduino sketch for the Wio
 
-`build.sh` gives the files a Wio project links. The program's entry is `void mrb_irep_0(MV *ret)`, run under the collector
-by `mrbbc_run(mrb_irep_0, &ret)`; `mrbbc_print(&ret)` prints the program's value the way `p` does. The runtime writes with
-`printf`/`fwrite` to newlib's stdout and stderr, so route those to the USB serial port, and run the program once from
-`setup()` (a Ruby `loop do ... end` keeps it running; `mrbbc_run` is the whole program's run, not a call to repeat):
+`build.sh` gives the files a Wio project links. The program's entry is `void mrb_irep_0(MV *ret)`. The hosted drivers run
+it with `mrbbc_run(mrb_irep_0, &ret)`, which prints an uncaught Ruby error on stderr and calls `exit(1)` (the lower suite
+compares that with mruby). A sketch runs it with
+
+```c
+int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
+```
+
+instead: the same run under the collector, but an error the program does not rescue returns 0, prints nothing, sets `*ret`
+to nil and leaves the error's class name and message in `error->kind` and `error->message` (`MrbbcCallError`, `mrbrt.h`;
+96 and 256 bytes, truncated past that); a run that ends normally returns 1 with the program's value in `*ret`. It may be
+called again after either, so `loop()` decides whether to report the error and go on, run the program again or halt. The
+runtime's state outlives a run: classes, methods, constants and globals stay, so a second run of the same program redefines
+its methods and sees the globals the first one left. `Kernel#exit` still ends the process.
+
+The Arduino API is a native binding, `tests/mrbbc/wio/mrbbc_arduino.c` (`mrbbc_arduino.h`): `pinMode`, `digitalWrite`,
+`digitalRead`, `analogRead`, `analogWrite`, `delay`, `millis` and `micros` are native methods (`mrbrt.h`,
+`MRBBC_NATIVE_ID_BASE`, as `tests/mrbbc/runtime/mruby_compat` registers a gem's) that call the Arduino core's C functions
+of those names. The Ruby side has two spellings, the same methods:
+
+- the Arduino C API's own names, without a receiver, as GR-CITRUS's mruby firmware has them: `pinMode(LED_BUILTIN, OUTPUT)`
+  (private methods of Object, so they also work inside any method);
+- module functions and constants of the module `Arduino`, as mruby-arduino has them:
+  `Arduino.digitalWrite(Arduino::LED_BUILTIN, Arduino::HIGH)`.
+
+`HIGH`, `LOW`, `INPUT`, `OUTPUT`, `INPUT_PULLUP` and `LED_BUILTIN` are constants at the top level and in `Arduino`, with the
+Seeed SAMD core's values (1, 0, 0, 1, 2, and 13 for the Wio's blue LED; `-DMRBBC_ARDUINO_LED_BUILTIN=n` and the like for
+another board). Each argument is an Integer (`TypeError`, "wrong argument type String (expected Integer)", otherwise; a
+wrong count is the runtime's `ArgumentError`); `digitalRead`, `analogRead`, `millis` and `micros` return an Integer, the
+others nil. `build.sh --arduino` lowers the program with the eight names as native methods
+(`mrbbc_lower --native-method=NAME`) and adds `mrbbc_arduino.o` to OUTDIR. `mrbbc_arduino_init()` defines the binding; it
+allocates, so it runs in the entry under the collector, before `mrb_irep_0`. It installs the runtime's one native method
+hook, so it does not combine with another native gem in the same program. Without `--arduino` nothing changes: the hosted
+builds and the lower suite do not see the binding.
+
+Output: `puts`, `print` and `p` write with `printf`/`fwrite` to newlib's stdout (and an error's report, with `mrbbc_run`,
+to stderr), so route those to the USB serial port with the core's `_write`:
+
+```ruby
+# blink.rb
+pinMode(LED_BUILTIN, OUTPUT)
+loop do
+  digitalWrite(LED_BUILTIN, HIGH)
+  delay(500)
+  digitalWrite(LED_BUILTIN, LOW)
+  delay(500)
+  puts "up #{millis / 1000} s, A0 = #{analogRead(0)}"
+end
+```
 
 ```cpp
-// sketch.ino (Seeed SAMD core, board "Seeeduino Wio Terminal")
+// sketch.ino (Seeed SAMD core, board "Seeeduino Wio Terminal"); tests/mrbbc/wio/build.sh --arduino blink.rb out
 #include <Arduino.h>
-#include "mrbrt.h"            // tests/mrbbc/runtime/mrbrt.h; it is extern "C" under C++
+#include "mrbbc_arduino.h"    // tests/mrbbc/wio/mrbbc_arduino.h and tests/mrbbc/runtime/mrbrt.h; extern "C" under C++
 
 extern "C" void mrb_irep_0(MV *ret);
 
@@ -1710,25 +1755,50 @@ extern "C" int _write(int fd, const char *buf, int len) {
   return len;
 }
 
+static void program(MV *ret) {
+  mrbbc_arduino_init();       // under the collector, before the program
+  mrb_irep_0(ret);
+}
+
 void setup() {
   Serial.begin(115200);
   while (!Serial) {}
-  MV ret = {};                // nil
-  mrbbc_run(mrb_irep_0, &ret);
-  mrbbc_print(&ret);
+  setvbuf(stdout, nullptr, _IONBF, 0);  // each puts reaches the port at once
 }
 
-void loop() {}
+void loop() {
+  MV ret = {};                // nil
+  MrbbcCallError error;
+  if (mrbbc_run_status(program, &ret, &error)) {
+    mrbbc_print(&ret);        // the program ended: print its value, as p does
+  } else {
+    Serial.print("uncaught ");
+    Serial.print(error.kind);
+    Serial.print(": ");
+    Serial.println(error.message);
+  }
+  delay(1000);                // then run it again; or halt: while (true) {}
+}
 ```
 
-Link `NAME.o`, `mrbrt.o`, `libonigmo.a` and `-lm` with the sketch. With the Arduino IDE, put them in a library folder
-(`libraries/mrbbc/src/cortex-m4/fpv4-sp-d16-hard/libmrbbc.a` made with `arm-none-eabi-ar rcs libmrbbc.a NAME.o mrbrt.o`,
-plus `libonigmo.a`, `mrbrt.h` in `src/`, and `library.properties` with `precompiled=true` and `ldflags=-lmrbbc -lonigmo`);
-with PlatformIO (`platform = atmelsam`, `board = seeed_wio_terminal`), add the objects through `build_flags`
-(`-Lpath -lmrbbc -lonigmo`) or copy `NAME.c` and `mrbrt.c` into `src/` with `-DMRBBC_VALUE=4` and Onigmo's include
-directory. The `MRBBC_VALUE` of every object must be the same. An uncaught Ruby error prints its message to stderr and
-calls `exit(1)`, which on the board stops the sketch. The program has no binding to the Arduino API yet (pins, the LCD):
-that is a native method, as `tests/mrbbc/runtime/mruby_compat` defines for hosted programs.
+Link `NAME.o`, `mrbbc_arduino.o`, `mrbrt.o`, `libonigmo.a` and `-lm` with the sketch. With the Arduino IDE, put them in a
+library folder (`libraries/mrbbc/src/cortex-m4/fpv4-sp-d16-hard/libmrbbc.a` made with
+`arm-none-eabi-ar rcs libmrbbc.a NAME.o mrbbc_arduino.o mrbrt.o`, plus `libonigmo.a`, `mrbrt.h` and `mrbbc_arduino.h` in
+`src/`, and `library.properties` with `precompiled=true` and `ldflags=-lmrbbc -lonigmo`); with PlatformIO
+(`platform = atmelsam`, `board = seeed_wio_terminal`), add the objects through `build_flags` (`-Lpath -lmrbbc -lonigmo`)
+or copy `NAME.c`, `mrbrt.c` and `mrbbc_arduino.c` into `src/` with `-DMRBBC_VALUE=4` and Onigmo's include directory. The
+`MRBBC_VALUE` of every object must be the same. The LCD and the other Wio peripherals have no binding yet; one is another
+native method in the same way.
+
+`tests/mrbbc/wio/arduino_test.sh` (CI's "lowering through C on 32-bit Arm (qemu)" leg, value 4 and 8) tests both on qemu:
+`build.sh --arduino --elf` links `arduino_stubs.c` in place of the core and the sketch. Its stubs print each call
+(`[digitalWrite(13, 1)]`) and keep a pretend board (a pin reads what was written to it, `INPUT_PULLUP` reads HIGH, A0 reads
+412, the clock moves only with `delay`), and its main calls `loop()` three times, each running
+`tests/mrbbc/wio/arduino/blink.rb` with `mrbbc_run_status`. The program blinks, reads a pin and A0, writes A0 / 4 with
+`Arduino.analogWrite`, rescues the `TypeError` of a String argument, and leaves the first run with a program class's error
+(`LevelError`) and the third with an `ArgumentError` of `Arduino.delay` without its argument; the second returns
+`[Arduino::LED_BUILTIN, Arduino.digitalRead(LED_BUILTIN), Arduino.millis]`. The output must be `arduino/blink.expected`,
+with exit status 0 and nothing on stderr.
 
 Limits: the C backend handles the IR the mrbbc lowering writes, not the general Path B IR (the C++ front end's IR still
 goes through QBE or wasm). On the Wio, Regexp has no Unicode properties by default, Float formatting and the transcendental

@@ -291,23 +291,56 @@ static int owners_n = 0;
  * the class of self, which is the object it was defined on) */
 enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
 static unsigned char *owner_kinds = NULL;
+/* the owners of the native methods (ids from MRBBC_NATIVE_ID_BASE on), by id - MRBBC_NATIVE_ID_BASE: kept apart, so the
+ * first one does not grow the program's table to MRBBC_NATIVE_ID_BASE entries (80 KB, much of a microcontroller's RAM) */
+static MClass **native_owners = NULL;
+static int native_owners_n = 0;
+static unsigned char *native_owner_kinds = NULL;
+
+static void owner_grow(MClass ***list, unsigned char **kinds, int *n, int k) {
+  int i;
+  if (k < *n) return;
+  {
+    MClass **p = realloc(*list, (size_t)(k + 1) * sizeof *p);
+    unsigned char *q;
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *list = p;
+    q = realloc(*kinds, (size_t)(k + 1) * sizeof *q);
+    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *kinds = q;
+  }
+  for (i = *n; i <= k; i++) {
+    (*list)[i] = NULL;
+    (*kinds)[i] = OWNER_INSTANCE;
+  }
+  *n = k + 1;
+}
 
 static void set_owner(int id, MClass *c, int kind) {
-  int k;
-  if (id >= owners_n) {
-    MClass **p = realloc(owners, (size_t)(id + 1) * sizeof *p);
-    unsigned char *q = realloc(owner_kinds, (size_t)(id + 1) * sizeof *q);
-    if (p == NULL || q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    owners = p;
-    owner_kinds = q;
-    for (k = owners_n; k <= id; k++) {
-      owners[k] = NULL;
-      owner_kinds[k] = OWNER_INSTANCE;
-    }
-    owners_n = id + 1;
+  if (id >= MRBBC_NATIVE_ID_BASE) {
+    int k = id - MRBBC_NATIVE_ID_BASE;
+    owner_grow(&native_owners, &native_owner_kinds, &native_owners_n, k);
+    native_owners[k] = c;
+    native_owner_kinds[k] = (unsigned char)kind;
+    return;
   }
+  owner_grow(&owners, &owner_kinds, &owners_n, id);
   owners[id] = c;
   owner_kinds[id] = (unsigned char)kind;
+}
+
+/* the owner of method number id and its kind (NULL and OWNER_INSTANCE for a number set_owner was not given) */
+static MClass *owner_of(int id, int *kind) {
+  if (id >= MRBBC_NATIVE_ID_BASE && id - MRBBC_NATIVE_ID_BASE < native_owners_n) {
+    *kind = native_owner_kinds[id - MRBBC_NATIVE_ID_BASE];
+    return native_owners[id - MRBBC_NATIVE_ID_BASE];
+  }
+  if (id >= 0 && id < owners_n) {
+    *kind = owner_kinds[id];
+    return owners[id];
+  }
+  *kind = OWNER_INSTANCE;
+  return NULL;
 }
 
 void mrbbc_raise(const char *cls, const char *message) {
@@ -1152,8 +1185,8 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
 }
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
-  MClass *owner = method >= 0 && method < owners_n ? owners[method] : NULL;
-  int kind = method >= 0 && method < owners_n ? owner_kinds[method] : OWNER_INSTANCE;
+  int kind;
+  MClass *owner = owner_of(method, &kind);
   MDef *d = NULL;
   MrbbcGCFrame *frame;
   for (frame = gc_top; frame != NULL; frame = frame->prev) {
@@ -8151,8 +8184,11 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
     c->mkd = d->kd;
     c->mfast = d->fast;
     c->malias = d->alias_owner;
-    c->mowner = d->id < owners_n ? owners[d->id] : NULL;
-    c->mowner_kind = d->id < owners_n ? owner_kinds[d->id] : OWNER_INSTANCE;
+    {
+      int kind;
+      c->mowner = owner_of(d->id, &kind);
+      c->mowner_kind = kind;
+    }
   }
   mrbbc_gc_leave(&frame);
 }
@@ -11088,6 +11124,7 @@ static void mark_roots(void) {
   mark_obj(gvar_head);
   mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
+  for (i = 0; i < (size_t)native_owners_n; i++) mark_obj(native_owners[i]);
   mark_value(&unwind_value);
   if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);
@@ -11226,6 +11263,38 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
   entry(ret);
   entry_ret = NULL;
   stack_base = NULL;
+}
+
+/* mrbbc_run for a target where the program must not end the process (a microcontroller sketch): an uncaught error returns
+ * 0 with its class name and message in *error instead of printing them and calling exit(1); 1 when the entry returned. */
+typedef struct RunEntry { void (*entry)(MV *ret); MV *ret; } RunEntry;
+static void run_entry(void *data) {
+  RunEntry *r = data;
+  r->entry(r->ret);
+}
+
+int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
+  static int stats_on = 0;
+  const char *env = getenv("MRBBC_GC_THRESHOLD");
+  const char *stats = getenv("MRBBC_GC_STATS");
+  MrbbcCallError local;
+  RunEntry r;
+  long n;
+  int ok;
+  if (env != NULL && (n = strtol(env, NULL, 10)) > 0) mrbbc_gc_set_threshold(n);
+  if (!stats_on && stats != NULL && *stats != '\0' && *stats != '0') {
+    stats_on = 1;
+    atexit(gc_report);
+  }
+  r.entry = entry;
+  r.ret = ret;
+  stack_base = __builtin_frame_address(0);
+  entry_ret = ret;
+  ok = mrbbc_protect(run_entry, &r, error != NULL ? error : &local);
+  entry_ret = NULL;
+  stack_base = NULL;
+  if (!ok) *ret = nil_value();
+  return ok;
 }
 
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
@@ -11888,6 +11957,7 @@ void mrbbc_obj_class(MV *dst, const MV *v) {
   set_obj(dst, MRBBC_CLS, c);
 }
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
+const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
 /* a value's identity word: equal for the same object (and for the same immediate value) */
 uintptr_t mrbbc_obj_identity(const MV *v) {

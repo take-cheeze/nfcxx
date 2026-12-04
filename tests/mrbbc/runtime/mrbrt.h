@@ -586,6 +586,12 @@ extern const char *mrbbc_progname;
  * mrbbc_gc_collect collects now (a no-op outside mrbbc_run), mrbbc_gc_count is the number of objects allocated and not yet
  * swept, and mrbbc_gc_set_threshold forces the threshold to bytes (0 gives it back to the automatic one). */
 void mrbbc_run(void (*entry)(MV *ret), MV *ret);
+/* mrbbc_run without the exit: for a program that must keep the process (an Arduino sketch's setup() or loop(); see
+ * docs/notes/mrbbc-pathb.md, "An Arduino sketch for the Wio"). It returns 1 when the entry returned (*ret is its value),
+ * and 0 when an error was not rescued: nothing is printed, *ret is nil and *error (when not NULL) holds the error's class
+ * name (kind) and message, so the caller reports it, runs the program again or halts. It may be called again after either.
+ * Kernel#exit still ends the process. mrbbc_run, the hosted drivers' call, prints the error and exits with status 1. */
+int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
 void mrbbc_gc_collect(void);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
@@ -607,6 +613,9 @@ void mrbbc_hash_key(MV *dst, const MV *hash, long i);
 void mrbbc_hash_val(MV *dst, const MV *hash, long i);
 void mrbbc_obj_class(MV *dst, const MV *v);
 const char *mrbbc_class_name(const MV *cls);
+/* the name of a value's type in an error message ("wrong argument type NAME (expected Integer)"): its class, or nil, true
+ * and false for those */
+const char *mrbbc_type_name(const MV *v);
 uintptr_t mrbbc_obj_identity(const MV *v);
 long mrbbc_ivar_count(const MV *self);
 const char *mrbbc_ivar_name(const MV *self, long i);
