@@ -110,7 +110,8 @@ The C subset covers native ROM methods, arguments, ivars, data and String operat
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
-block parameters. Forwarding also works through loops and splatted positional arguments.
+block parameters; `print` and `puts` are the exception: listed, a call without a receiver stays `Kernel#print` or `puts`
+unless the program defines the name. Forwarding also works through loops and splatted positional arguments.
 Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
 A send of a listed name with keyword arguments is refused. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
@@ -1737,12 +1738,23 @@ compares that with mruby). A sketch runs it with
 int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
 ```
 
-instead: the same run under the collector, but an error the program does not rescue returns 0, prints nothing, sets `*ret`
-to nil and leaves the error's class name and message in `error->kind` and `error->message` (`MrbbcCallError`, `mrbrt.h`;
-96 and 256 bytes, truncated past that); a run that ends normally returns 1 with the program's value in `*ret`. It may be
-called again after either, so `loop()` decides whether to report the error and go on, run the program again or halt. The
-runtime's state outlives a run: classes, methods, constants and globals stay, so a second run of the same program redefines
-its methods and sees the globals the first one left. `Kernel#exit` still ends the process.
+instead: the same run under the collector, but an error the program does not rescue returns `MRBBC_RUN_ERROR` (0), prints
+nothing, sets `*ret` to nil and leaves the error's class name and message in `error->kind` and `error->message`
+(`MrbbcCallError`, `mrbrt.h`; 96 and 256 bytes, truncated past that); a run that ends normally returns `MRBBC_RUN_OK` (1)
+with the program's value in `*ret`. It may be called again after either, so `loop()` decides whether to report the error
+and go on, run the program again or halt. The runtime's state outlives a run: classes, methods, constants and globals stay,
+so a second run of the same program redefines its methods and sees the globals the first one left.
+
+`Kernel#exit` and `exit!` end the run, not the board: under `mrbbc_run_status` they return `MRBBC_RUN_EXIT` (2), with
+`*ret` nil, `error->kind` `"SystemExit"` and `error->message` `"exit"`, and `mrbbc_run_exit_status()` gives the status
+(`exit(3)` 3; `exit` and `exit(true)` 0; `exit(false)` 1; `exit!` 1 and `exit!(n)` n). A sketch that only tests the result
+for truth sees an exit as a normal end with a nil value. `exit` raises `SystemExit` through the program, so every `ensure`
+clause it leaves runs, also through the blocks of an iterator, as in Ruby; no `rescue` clause takes it, not even
+`rescue Exception`, because the runtime has no `SystemExit` class (in Ruby `rescue Exception` would). `exit!` runs no
+`ensure` clause, as in Ruby: each protected region inside the run hands it straight on. `at_exit` is not lowered (the
+runtime has no at_exit handlers), so there is nothing else to run. Under `mrbbc_run` (the hosted drivers and the lower
+suite) nothing changed: `exit` flushes stdout and calls `exit()` at once, without the `ensure` clauses, and `exit!` flushes
+stdout and calls `_Exit()`.
 
 The Arduino API is a native binding, `tests/mrbbc/wio/mrbbc_arduino.c` (`mrbbc_arduino.h`): `pinMode`, `digitalWrite`,
 `digitalRead`, `analogRead`, `analogWrite`, `delay`, `millis` and `micros` are native methods (`mrbrt.h`,
@@ -1758,14 +1770,44 @@ of those names. The Ruby side has two spellings, the same methods:
 Seeed SAMD core's values (1, 0, 0, 1, 2, and 13 for the Wio's blue LED; `-DMRBBC_ARDUINO_LED_BUILTIN=n` and the like for
 another board). Each argument is an Integer (`TypeError`, "wrong argument type String (expected Integer)", otherwise; a
 wrong count is the runtime's `ArgumentError`); `digitalRead`, `analogRead`, `millis` and `micros` return an Integer, the
-others nil. `build.sh --arduino` lowers the program with the eight names as native methods
-(`mrbbc_lower --native-method=NAME`) and adds `mrbbc_arduino.o` to OUTDIR. `mrbbc_arduino_init()` defines the binding; it
-allocates, so it runs in the entry under the collector, before `mrb_irep_0`. It installs the runtime's one native method
-hook, so it does not combine with another native gem in the same program. Without `--arduino` nothing changes: the hosted
+others nil.
+
+`Serial` (also `Arduino::Serial`) is a module whose module functions are Arduino's `Serial` methods:
+
+- `Serial.begin(baud)` (nil);
+- `Serial.print(x)` and `Serial.println(x)`: `x.to_s`, the text Ruby's `print` gives (`nil` is empty, a Symbol its name,
+  `true`, `false`, an Integer, a Float as mruby writes it, `1.0e+20`; any other object its `to_s`), and `println` ends it
+  with `"\r\n"`, as Arduino's does (`Serial.println` alone writes only `"\r\n"`). Arduino's second argument (the base, or
+  a Float's digits) is not taken;
+- `Serial.write(x)`: an Integer is one byte (its low 8 bits, as `write(uint8_t)`), a String its bytes; anything else is a
+  `TypeError`;
+- `print`, `println` and `write` return the number of bytes written (an Integer);
+- `Serial.available` (an Integer), `Serial.read` (the next byte, or -1 when none is waiting, as Arduino's) and
+  `Serial.flush` (nil).
+
+The C side calls five shims with C linkage, which `mrbbc_arduino.h` declares and the sketch defines with the core's
+`Serial` (C++), as in the sketch below:
+
+```c
+void mrbbc_arduino_serial_begin(long baud);
+size_t mrbbc_arduino_serial_write(const char *data, size_t size);  /* the bytes taken */
+int mrbbc_arduino_serial_available(void);
+int mrbbc_arduino_serial_read(void);                               /* a byte, or -1 */
+void mrbbc_arduino_serial_flush(void);
+```
+
+`mrbbc_arduino.c` has weak definitions of them that do nothing (write takes nothing, available is 0, read is -1), so a
+sketch without them still links, and its Serial is silent. `build.sh --arduino` lowers the program with the fifteen names
+(the eight functions, and `begin`, `print`, `println`, `write`, `available`, `read` and `flush`) as native methods
+(`mrbbc_lower --native-method=NAME`) and adds `mrbbc_arduino.o` to OUTDIR. A native `print` or `puts` is reached with a
+receiver only: a call without one stays `Kernel#print` or `puts`, so `print "x"` still writes to stdout.
+`mrbbc_arduino_init()` defines the binding; it allocates, so it runs in the entry under the collector, before
+`mrb_irep_0`. It installs the runtime's one native method hook, so it does not combine with another native gem in the same
+program. Without `--arduino` nothing changes: the hosted
 builds and the lower suite do not see the binding.
 
 Output: `puts`, `print` and `p` write with `printf`/`fwrite` to newlib's stdout (and an error's report, with `mrbbc_run`,
-to stderr), so route those to the USB serial port with the core's `_write`:
+to stderr), so route those to the USB serial port with the core's `_write`, or write with `Serial` from Ruby:
 
 ```ruby
 # blink.rb
@@ -1775,7 +1817,8 @@ loop do
   delay(500)
   digitalWrite(LED_BUILTIN, LOW)
   delay(500)
-  puts "up #{millis / 1000} s, A0 = #{analogRead(0)}"
+  Serial.println("up #{millis / 1000} s, A0 = #{analogRead(0)}")
+  exit 3 if Serial.read == 113  # "q" typed on the port: end this run with status 3
 end
 ```
 
@@ -1793,6 +1836,15 @@ extern "C" int _write(int fd, const char *buf, int len) {
   return len;
 }
 
+// Ruby's Serial (mrbbc_arduino.h declares these extern "C")
+void mrbbc_arduino_serial_begin(long baud) { Serial.begin(baud); }
+size_t mrbbc_arduino_serial_write(const char *data, size_t size) {
+  return Serial.write(reinterpret_cast<const uint8_t *>(data), size);
+}
+int mrbbc_arduino_serial_available(void) { return Serial.available(); }
+int mrbbc_arduino_serial_read(void) { return Serial.read(); }
+void mrbbc_arduino_serial_flush(void) { Serial.flush(); }
+
 static void program(MV *ret) {
   mrbbc_arduino_init();       // under the collector, before the program
   mrb_irep_0(ret);
@@ -1807,13 +1859,20 @@ void setup() {
 void loop() {
   MV ret = {};                // nil
   MrbbcCallError error;
-  if (mrbbc_run_status(program, &ret, &error)) {
-    mrbbc_print(&ret);        // the program ended: print its value, as p does
-  } else {
-    Serial.print("uncaught ");
-    Serial.print(error.kind);
-    Serial.print(": ");
-    Serial.println(error.message);
+  switch (mrbbc_run_status(program, &ret, &error)) {
+    case MRBBC_RUN_OK:        // the program ended: print its value, as p does
+      mrbbc_print(&ret);
+      break;
+    case MRBBC_RUN_EXIT:      // exit or exit!: the board goes on
+      Serial.print("exit ");
+      Serial.println(mrbbc_run_exit_status());
+      break;
+    default:                  // MRBBC_RUN_ERROR: an uncaught error
+      Serial.print("uncaught ");
+      Serial.print(error.kind);
+      Serial.print(": ");
+      Serial.println(error.message);
+      break;
   }
   delay(1000);                // then run it again; or halt: while (true) {}
 }
@@ -1835,8 +1894,14 @@ native method in the same way.
 `tests/mrbbc/wio/arduino/blink.rb` with `mrbbc_run_status`. The program blinks, reads a pin and A0, writes A0 / 4 with
 `Arduino.analogWrite`, rescues the `TypeError` of a String argument, and leaves the first run with a program class's error
 (`LevelError`) and the third with an `ArgumentError` of `Arduino.delay` without its argument; the second returns
-`[Arduino::LED_BUILTIN, Arduino.digitalRead(LED_BUILTIN), Arduino.millis]`. The output must be `arduino/blink.expected`,
-with exit status 0 and nothing on stderr.
+`[Arduino::LED_BUILTIN, Arduino.digitalRead(LED_BUILTIN), Arduino.millis]`. The same main runs
+`tests/mrbbc/wio/arduino/serial.rb`: its serial shims print each write as a C string (`[Serial "3.25\r\n"]`) and feed the
+scripted input `"hi\n"` to `read`. The program prints each kind of value with `Serial.print` and `println`, writes bytes and
+a String, reads the input (then -1), and rescues the `TypeError` of `Serial.write(1.5)`; its first run leaves with
+`exit!(5)` from a method (its `ensure` does not run), its second with `exit 3` from a method called in a `times` block (the
+`ensure` clauses on the way out run, and its `rescue Exception` does not take it), and its third returns: the main prints
+`loop 1 exited with status 5 (SystemExit: exit)` and goes on. Each output must be its `arduino/NAME.expected`, with exit
+status 0 and nothing on stderr.
 
 Limits: the C backend handles the IR the mrbbc lowering writes, not the general Path B IR (the C++ front end's IR still
 goes through QBE or wasm). On the Wio, Regexp has no Unicode properties by default, Float formatting and the transcendental

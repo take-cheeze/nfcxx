@@ -1,8 +1,9 @@
 /* The test image's Arduino core and sketch (tests/mrbbc/wio/build.sh --arduino --elf; arduino_test.sh): stubs of the
  * functions mrbbc_arduino.c calls, which print each call on stdout (semihosting on qemu) and keep a pretend board, and a
  * main that does what a sketch does: setup() once, then loop() over and over, here three times. Each loop() runs the Ruby
- * program with mrbbc_run_status, so an uncaught error comes back as a status with its class and message (printed here) and
- * the next loop() runs; the last loop() halts. Only for the test: on a board the Arduino core defines the functions and
+ * program with mrbbc_run_status, so an uncaught error comes back as a status with its class and message (printed here), an
+ * exit or exit! as MRBBC_RUN_EXIT with its status, and the next loop() runs; the last loop() halts. It also defines the
+ * sketch's serial shims, with a scripted input. Only for the test: on a board the Arduino core defines the functions and
  * the sketch is the one of docs/notes/mrbbc-pathb.md. C99. */
 #include <stdint.h>
 #include <stdio.h>
@@ -56,6 +57,32 @@ void delay(unsigned long ms) {
 unsigned long millis(void) { return now_us / 1000; }
 unsigned long micros(void) { return now_us + 250; } /* 250 us past the last millisecond */
 
+/* the sketch's serial shims (mrbbc_arduino.h): each write prints its bytes as a C string literal ([Serial "ab\r\n"]), so
+ * the expected output shows every byte; the input is a scripted buffer that read takes one byte at a time */
+static const char serial_input[] = "hi\n";
+static size_t serial_pos = 0;
+
+void mrbbc_arduino_serial_begin(long baud) { printf("[Serial.begin(%ld)]\n", baud); }
+size_t mrbbc_arduino_serial_write(const char *data, size_t size) {
+  size_t i;
+  printf("[Serial \"");
+  for (i = 0; i < size; i++) {
+    unsigned char ch = (unsigned char)data[i];
+    if (ch == '\r') printf("\\r");
+    else if (ch == '\n') printf("\\n");
+    else if (ch == '"' || ch == '\\') printf("\\%c", ch);
+    else if (ch < 0x20 || ch >= 0x7f) printf("\\x%02x", ch);
+    else putchar(ch);
+  }
+  printf("\"]\n");
+  return size;
+}
+int mrbbc_arduino_serial_available(void) { return (int)(sizeof serial_input - 1 - serial_pos); }
+int mrbbc_arduino_serial_read(void) {
+  return serial_pos < sizeof serial_input - 1 ? (unsigned char)serial_input[serial_pos++] : -1;
+}
+void mrbbc_arduino_serial_flush(void) { printf("[Serial.flush]\n"); }
+
 /* the program under the binding (mrbbc_arduino_init needs the collector on: it runs in mrbbc_run_status's entry) */
 static void program(MV *ret) {
   mrbbc_arduino_init();
@@ -71,11 +98,17 @@ int main(int argc, char **argv) {
   for (pass = 1; pass <= 3; pass++) {
     MV ret = {0};
     printf("loop %d\n", pass);
-    if (mrbbc_run_status(program, &ret, &error)) {
-      printf("loop %d returned ", pass);
-      mrbbc_print(&ret);
-    } else {
-      printf("loop %d raised %s: %s\n", pass, error.kind, error.message);
+    switch (mrbbc_run_status(program, &ret, &error)) {
+      case MRBBC_RUN_OK:
+        printf("loop %d returned ", pass);
+        mrbbc_print(&ret);
+        break;
+      case MRBBC_RUN_EXIT:
+        printf("loop %d exited with status %d (%s: %s)\n", pass, mrbbc_run_exit_status(), error.kind, error.message);
+        break;
+      default:
+        printf("loop %d raised %s: %s\n", pass, error.kind, error.message);
+        break;
     }
   }
   printf("halt\n");

@@ -587,11 +587,18 @@ extern const char *mrbbc_progname;
  * swept, and mrbbc_gc_set_threshold forces the threshold to bytes (0 gives it back to the automatic one). */
 void mrbbc_run(void (*entry)(MV *ret), MV *ret);
 /* mrbbc_run without the exit: for a program that must keep the process (an Arduino sketch's setup() or loop(); see
- * docs/notes/mrbbc-pathb.md, "An Arduino sketch for the Wio"). It returns 1 when the entry returned (*ret is its value),
- * and 0 when an error was not rescued: nothing is printed, *ret is nil and *error (when not NULL) holds the error's class
- * name (kind) and message, so the caller reports it, runs the program again or halts. It may be called again after either.
- * Kernel#exit still ends the process. mrbbc_run, the hosted drivers' call, prints the error and exits with status 1. */
+ * docs/notes/mrbbc-pathb.md, "An Arduino sketch for the Wio"). It returns MRBBC_RUN_OK (1) when the entry returned (*ret is
+ * its value), MRBBC_RUN_ERROR (0) when an error was not rescued: nothing is printed, *ret is nil and *error (when not NULL)
+ * holds the error's class name (kind) and message, so the caller reports it, runs the program again or halts; and
+ * MRBBC_RUN_EXIT (2) when the program called Kernel#exit or exit!: *ret is nil, *error holds "SystemExit" and "exit", and
+ * mrbbc_run_exit_status() is the exit's status (exit(3): 3; exit and exit(true): 0; exit(false) and exit!: 1). exit runs
+ * the ensure clauses it leaves (no rescue clause takes it); exit! runs none. It may be called again after any of them.
+ * mrbbc_run, the hosted drivers' call, prints an error and exits with status 1, and its exit and exit! end the process. */
+#define MRBBC_RUN_ERROR 0
+#define MRBBC_RUN_OK 1
+#define MRBBC_RUN_EXIT 2
 int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
+int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
@@ -672,6 +679,8 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 /* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
 void mrbbc_exit(MV *dst, const MV *status);
+/* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
+void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
 void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base);
 /* Float#floor (no argument): the Integer at or below the receiver */
