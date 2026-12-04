@@ -9929,16 +9929,57 @@ void mrbbc_floor(MV *dst, const MV *recv) {
   *dst = int_value((int64_t)f);
 }
 
-/* Kernel#exit(status) at top level: the status is an Integer, true or false (no argument, or any other value, exits with 0).
- * It exits at once: no ensure clause runs and the exception handlers do not see it (a deviation of the lowered program). */
+/* The exit of a run of mrbbc_run_status (see there): run_status_depth counts the runs in progress, run_status_guard is the
+ * protected region the outermost run was called in (NULL for a plain call), exit_pending is set by exit and exit! during a
+ * run (exit_bang by exit! alone) and exit_code is their status. */
+static int run_status_depth = 0;
+static RuntimeGuard *run_status_guard = NULL;
+static int exit_pending = 0, exit_bang = 0, exit_code = 0;
+
+/* an exit status: an Integer is itself, false 1, true 0, anything else (no argument passes self) dflt */
+static int exit_status_of(const MV *status, int dflt) {
+  if (tag_of(status) == MRBBC_INT) return (int)int_of(status);
+  if (tag_of(status) == MRBBC_FALSE) return 1;
+  if (tag_of(status) == MRBBC_TRUE) return 0;
+  return dflt;
+}
+
+/* Kernel#exit(status): the status is an Integer, true or false (no argument, or any other value, exits with 0).
+ * Under mrbbc_run (a hosted program) it exits at once: no ensure clause runs and the exception handlers do not see it (a
+ * deviation of the lowered program). Under mrbbc_run_status (a sketch) it raises SystemExit ("exit"), which no rescue
+ * clause takes (the runtime has no SystemExit class, so not even `rescue Exception`) and for which each ensure clause on the
+ * way out runs; mrbbc_run_status then returns MRBBC_RUN_EXIT, and mrbbc_run_exit_status() is the status. */
 void mrbbc_exit(MV *dst, const MV *status) {
-  int code = 0;
-  if (tag_of(status) == MRBBC_INT) code = (int)int_of(status);
-  else if (tag_of(status) == MRBBC_FALSE) code = 1;
+  int code = exit_status_of(status, 0);
   *dst = nil_value();
+  if (run_status_depth > 0) {
+    exit_pending = 1;
+    exit_bang = 0;
+    exit_code = code;
+    mrbbc_raise("SystemExit", "exit");
+  }
   fflush(stdout);
   exit(code);
 }
+
+/* Kernel#exit!(status): exit without the at_exit handlers or ensure clauses; the status defaults to false (1). argc is the
+ * call's count (0 or 1; status is unused for 0). Under mrbbc_run it flushes stdout and ends the process with _Exit (the
+ * C atexit handlers do not run either); under mrbbc_run_status it ends the run as exit does, except that no ensure clause
+ * runs: each protected region it leaves inside the run raises it on at once (mrbbc_protect). */
+void mrbbc_exit_bang(MV *dst, const MV *status, long argc) {
+  int code = argc == 0 ? 1 : exit_status_of(status, 0);
+  *dst = nil_value();
+  if (run_status_depth > 0) {
+    exit_pending = 1;
+    exit_bang = 1;
+    exit_code = code;
+    mrbbc_raise("SystemExit", "exit");
+  }
+  fflush(stdout);
+  _Exit(code);
+}
+
+int mrbbc_run_exit_status(void) { return exit_code; }
 
 void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
   if (tag_of(&argv[0]) != MRBBC_BLK) mrbbc_no_method(&argv[0], "call");
@@ -11266,7 +11307,9 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
 }
 
 /* mrbbc_run for a target where the program must not end the process (a microcontroller sketch): an uncaught error returns
- * 0 with its class name and message in *error instead of printing them and calling exit(1); 1 when the entry returned. */
+ * MRBBC_RUN_ERROR (0) with its class name and message in *error instead of printing them and calling exit(1), Kernel#exit
+ * and exit! return MRBBC_RUN_EXIT (2) with "SystemExit" in *error and the status in mrbbc_run_exit_status() (mrbbc_exit),
+ * and MRBBC_RUN_OK (1) is the entry's return. */
 typedef struct RunEntry { void (*entry)(MV *ret); MV *ret; } RunEntry;
 static void run_entry(void *data) {
   RunEntry *r = data;
@@ -11277,10 +11320,11 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   static int stats_on = 0;
   const char *env = getenv("MRBBC_GC_THRESHOLD");
   const char *stats = getenv("MRBBC_GC_STATS");
-  MrbbcCallError local;
+  MrbbcCallError local, *err = error != NULL ? error : &local;
+  RuntimeGuard *previous_run_guard = run_status_guard;
   RunEntry r;
   long n;
-  int ok;
+  int ok, exited;
   if (env != NULL && (n = strtol(env, NULL, 10)) > 0) mrbbc_gc_set_threshold(n);
   if (!stats_on && stats != NULL && *stats != '\0' && *stats != '0') {
     stats_on = 1;
@@ -11290,11 +11334,19 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   r.ret = ret;
   stack_base = __builtin_frame_address(0);
   entry_ret = ret;
-  ok = mrbbc_protect(run_entry, &r, error != NULL ? error : &local);
+  if (run_status_depth++ == 0) run_status_guard = runtime_guard;
+  exit_pending = exit_bang = 0;
+  ok = mrbbc_protect(run_entry, &r, err);
+  run_status_guard = previous_run_guard;
+  run_status_depth--;
   entry_ret = NULL;
   stack_base = NULL;
-  if (!ok) *ret = nil_value();
-  return ok;
+  /* a SystemExit that exit or exit! raised (a rescue in C, mrbbc_protect, may have taken one and the run gone on) */
+  exited = !ok && exit_pending && strcmp(err->kind, "SystemExit") == 0;
+  exit_pending = exit_bang = 0;
+  if (ok) return MRBBC_RUN_OK;
+  *ret = nil_value();
+  return exited ? MRBBC_RUN_EXIT : MRBBC_RUN_ERROR;
 }
 
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
@@ -11339,6 +11391,11 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   if (failed) {
     errinfo_n = previous_errinfo_n;
     errinfo_cur = saved_value[1];
+    /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
+     * runs (a fiber's outermost region, whose previous is NULL, hands it to the resume, which raises it on in the resumer) */
+    if (exit_bang && run_status_depth > 0 && previous != NULL && previous != run_status_guard &&
+        strcmp(error->kind, "SystemExit") == 0)
+      mrbbc_reraise(error);
   }
   return !failed;
 }

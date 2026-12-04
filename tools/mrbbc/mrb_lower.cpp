@@ -4221,8 +4221,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           // h(&b) with self as the receiver: the block parameter is passed on (see OP_SENDB)
           c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
         }
-        // Native module functions are also called without an explicit receiver from Ruby methods of the module.
-        if (sh.native_names.count(name) != 0) {
+        // Native module functions are also called without an explicit receiver from Ruby methods of the module. A native
+        // print or puts (Serial.print of the Arduino binding) is reached with a receiver only: a self call of the name stays
+        // Kernel#print or puts (below) unless the program defines it.
+        if (sh.native_names.count(name) != 0 &&
+            !((name == "puts" || name == "print") && sh.defined.count(name) == 0)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -4444,9 +4447,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
-        // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once
+        // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under
+        // mrbbc_run_status, the run)
         if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_exit\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + "))");
+          break;
+        }
+        // exit! / exit!(status) of a program that does not define exit!: mrbbc_exit_bang (the status defaults to 1)
+        if (name == "exit!" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_exit_bang\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + " (const long " +
+                 num(n) + ")))");
           break;
         }
         // Kernel#Float of one argument (mrbbc_kernel_float): a number, or a String read strictly

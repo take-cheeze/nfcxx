@@ -11,9 +11,10 @@
 # mrbrt.o (the runtime) and libonigmo.a: the files an Arduino sketch or a PlatformIO project links (with -lm). With --elf
 # it also links NAME.elf, a test image for qemu-system-arm -M mps2-an386 with semihosting (startup.c and wio.ld hold it
 # to the Wio's flash and SRAM; tests/mrbbc/wio/qemu.sh runs it), and prints its size.
-# --arduino gives the program the Arduino API (mrbbc_arduino.c: pinMode, digitalWrite, ..., HIGH, LED_BUILTIN): the
-# lowering takes its eight functions as native methods, and OUTDIR also gets mrbbc_arduino.o, which calls the Arduino
-# core's functions (the sketch runs mrbbc_arduino_init before mrb_irep_0). With --elf the image's core and sketch are
+# --arduino gives the program the Arduino API (mrbbc_arduino.c: pinMode, digitalWrite, ..., HIGH, LED_BUILTIN, Serial):
+# the lowering takes its eight functions and Serial's seven methods as native methods, and OUTDIR also gets
+# mrbbc_arduino.o, which calls the Arduino core's functions and the sketch's serial shims (the sketch runs
+# mrbbc_arduino_init before mrb_irep_0). With --elf the image's core and sketch are
 # arduino_stubs.c (stubs that print each call, and a setup()/loop() main) instead of the runtime's driver.c.
 # MRBBC_VALUE is the value layout (4, the default here: a 32-bit word; or 8 or 16); WIO_CFLAGS adds compile flags (the
 # default optimization is -Os); MRBC names the Ruby compiler (bc2cpp/tools/mrbc_rb/bin/mrbc_rb).
@@ -74,7 +75,8 @@ cp "$onig_lib" "$out/libonigmo.a"
 "$MRBC" -o "$out/$name.rite" "$rb" > /dev/null
 native=
 if [ "$arduino" -eq 1 ]; then
-  for m in pinMode digitalWrite digitalRead analogRead analogWrite delay millis micros; do
+  for m in pinMode digitalWrite digitalRead analogRead analogWrite delay millis micros \
+    begin print println write available read flush; do
     native="$native --native-method=$m"
   done
 fi
