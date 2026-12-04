@@ -21,6 +21,13 @@
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address).
+# MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
+# as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
+# cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
+# and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=wio is the Wio Terminal's
+# Cortex-M4F (tests/mrbbc/wio): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode property tables, each
+# program linked to the Wio's 512 KiB flash and 192 KiB SRAM (wio.ld) and run on qemu-system-arm's mps2-an386 with
+# semihosting (wio/qemu.sh). QBE is not needed by the C backend.
 # NAME.want next to a program (lower/NAME.rb or lower/rterr/NAME.rb) is its expected output (for a value program, its stdout;
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
@@ -52,11 +59,53 @@ MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
 QBE=${QBE:-$root/build/qbe/qbe}
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
+TARGET=${MRBBC_TARGET:-host}
+BACKEND=${MRBBC_BACKEND:-qbe}
+C_CFLAGS=${MRBBC_C_CFLAGS:--O1}
+CC=${CC:-cc}
+POINTER=8
+RUN=
+case $TARGET in
+  host) ;;
+  armhf)
+    BACKEND=c
+    CC=arm-linux-gnueabihf-gcc
+    POINTER=4
+    RUN=qemu-arm
+    ARM_ARCH="-mthumb -march=armv7-a+fp -mfloat-abi=hard"
+    for tool in arm-linux-gnueabihf-gcc qemu-arm; do
+      if ! command -v "$tool" > /dev/null; then
+        echo "mrbbc-lower: skipped (MRBBC_TARGET=armhf needs $tool)"
+        exit 77
+      fi
+    done
+    ;;
+  wio)
+    BACKEND=c
+    CC=arm-none-eabi-gcc
+    POINTER=4
+    RUN=$root/tests/mrbbc/wio/qemu.sh
+    ARM_ARCH="-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -Os -ffunction-sections -fdata-sections"
+    C_CFLAGS=${MRBBC_C_CFLAGS:--Os}
+    for tool in arm-none-eabi-gcc qemu-system-arm; do
+      if ! command -v "$tool" > /dev/null; then
+        echo "mrbbc-lower: skipped (MRBBC_TARGET=wio needs $tool)"
+        exit 77
+      fi
+    done
+    ;;
+  *) echo "mrbbc-lower: MRBBC_TARGET is host, armhf or wio, not $TARGET" >&2; exit 2 ;;
+esac
+case $BACKEND in qbe | c) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is qbe or c, not $BACKEND" >&2; exit 2 ;; esac
+# the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
+TFLAGS=${ARM_ARCH:-}
+LFLAGS=
+[ "$TARGET" = armhf ] && LFLAGS=-static
 work=${TMPDIR:-/tmp}/mrbbc-lower.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || [ ! -x "$QBE" ]; then
+if [ ! -x "$MRBC" ] || [ ! -x "$MRUBY" ] || { [ "$BACKEND" = qbe ] && [ ! -x "$QBE" ]; }; then
   echo "mrbbc-lower: skipped (needs mrbc at $MRBC, the mruby interpreter at $MRUBY and QBE at $QBE)"
   exit 77
 fi
@@ -64,20 +113,42 @@ fi
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" \
   "$src/mrbbc_lower_main.cpp" || exit 1
 # Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
-onig_out=$("$rt/onigmo.sh") || exit 1
+if [ "$TARGET" = armhf ]; then
+  onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
+elif [ "$TARGET" = wio ]; then
+  # the Onigmo of tests/mrbbc/wio/build.sh
+  onig_out=$(MRBBC_ONIGMO_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" LDFLAGS="--specs=nosys.specs" \
+    MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-m4f") || exit 1
+  # shellcheck disable=SC2086
+  $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/wio/startup.c" || exit 1
+  LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/wio/wio.ld -Wl,--gc-sections $work/startup.o"
+else
+  onig_out=$("$rt/onigmo.sh") || exit 1
+fi
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 # shellcheck disable=SC2086
-cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
+$CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 # shellcheck disable=SC2086
-cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
+$CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c -o "$work/driver.o" "$rt/driver.c" || exit 1
 
 # build SRC NAME: the program binary in $work/NAME, or the failing step's message on stdout (status 1).
 build() {
   local rb=$1 base=$2
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
-  "$work/lower" --value="$VALUE" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
+  if [ "$BACKEND" = c ]; then
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \
+      || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
+      "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
+    # shellcheck disable=SC2086
+    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm \
+      || { echo "link"; return 1; }
+    return 0
+  fi
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$QBE" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
@@ -127,7 +198,7 @@ for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym"; do
   if ! report=$("$work/lower" --report-all "$work/$base.rite" 2> /dev/null) || [ -n "$report" ]; then
     echo "FAIL $base: --report-all lists [$(echo "$report" | head -n 1)]"; fail=1; continue
   fi
-  got=$("$work/$base") || { echo "FAIL $base: the program exited with status $?"; fail=1; continue; }
+  got=$($RUN "$work/$base") || { echo "FAIL $base: the program exited with status $?"; fail=1; continue; }
   if [ -f "${rb%.rb}.want" ]; then
     want=$(cat "${rb%.rb}.want")
   else
@@ -145,7 +216,7 @@ for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
-  "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
+  $RUN "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
   if [ -f "${rb%.rb}.want" ]; then
     mstatus=1
     want=$(cat "${rb%.rb}.want")
@@ -203,4 +274,5 @@ if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1
 fi
-echo "mrbbc-lower (value $VALUE): $n programs match mruby 4.0; $nr runtime errors match mruby; $ne programs refused (exit 3)"
+label=; [ "$BACKEND" = c ] && label=", C backend"; [ "$TARGET" != host ] && label="$label, $TARGET under ${RUN##*/}"
+echo "mrbbc-lower (value $VALUE$label): $n programs match mruby 4.0; $nr runtime errors match mruby; $ne programs refused (exit 3)"

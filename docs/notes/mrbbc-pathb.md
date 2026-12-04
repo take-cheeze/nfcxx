@@ -24,6 +24,8 @@ compiler is `build/mruby-tool/out/host/mrbc/bin/mrbc`, built by the same ninja r
 | `tests/mrbbc/runtime/onigmo.sh` | Builds the static Onigmo library that the runtime's Regexp links (see "Regexp and String patterns"). |
 | `tests/mrbbc/reader/run.sh` | The reader suite. |
 | `tests/mrbbc/lower/*.rb`, `lower/rterr/`, `lower/err/`, `lower/run.sh` | The end-to-end suite. |
+| `scripts/pathb-c-emit.rb` | The C backend: the lowering's IR as C99 (see "The C backend and the Wio Terminal"). |
+| `tests/mrbbc/wio/build.sh`, `startup.c`, `wio.ld`, `qemu.sh` | A program for the Wio Terminal's Cortex-M4F, and its test ELF on qemu-system-arm. |
 
 Run both suites from the repository root (they need `build/`, see docs/notes/mruby-scripting.md):
 
@@ -1559,6 +1561,179 @@ Still refused: a bare `raise` in a clause of a rescue whose end is not known (no
 ("refused: $! in a rescue clause whose end is not known is not lowered yet"); `$!` in a clause of a rescue inside an ensure (above).
 A catch table with an `ensure` and several rescues stays refused ("refused: a method NAME has a catch table (N entries ...)"; the
 same for a block or the main program, with its own wording), as does a rescue in a class body.
+
+## The C backend and the Wio Terminal
+
+QBE has no 32-bit Arm target, so a lowered program reaches 32-bit Arm, and any other target a C compiler has, through C:
+`scripts/pathb-c-emit.rb` (run by `scripts/mrb.rb`, in the mruby subset the other emitters use) turns the lowering's IR
+into C99, which the host's `cc`, `arm-linux-gnueabihf-gcc` or the `arm-none-eabi-gcc` of the Arduino and PlatformIO Wio
+toolchains compile.
+
+```
+mrbc_rb -o prog.rite prog.rb
+mrbbc_lower --value=4 --pointer=4 prog.rite > prog.ir      # --pointer=4: an ILP32 target
+scripts/mrb.rb scripts/pathb-c-emit.rb prog.ir > prog.c
+arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -std=c99 -Os -DMRBBC_VALUE=4 \
+  -Itests/mrbbc/runtime -c prog.c
+```
+
+### The data model
+
+The lowering's IR used to be LP64 only: its `(layout ...)` header said `(long 8) (pointer 8)` and the IR's `long` meant
+two things, the C `long` of the runtime's prototypes (argument counts, statuses, a method's `argc` and `kw`) and the 64-bit
+integer of a value (a word of the 8-byte layout, the int64 of the 16-byte one, and the integer fast paths on them). On
+ILP32 those differ. `mrbbc_lower --pointer=4` (`LowerOptions::pointer_bytes`) writes the header
+`(long 4) (long_long 8) (pointer 4)` and types the 64-bit integers `long_long` (`i64ty()`: the word type `wty()` of the
+8-byte layout, `load_int`/`store_int` and the int64 operations of the 16-byte layout, and the copy of a 16-byte value);
+`long` stays the C `long`. The 4-byte layout's word is `int` either way, so on ILP32 it holds a pointer directly (no arena
+below 2 GB is needed). The records the IR builds for itself (a protected region's 96-byte record, `retpend`, `rethome`)
+keep their 8-byte strides: a 4-byte pointer or `long` in an 8-byte cell is read back from the same offset, and the runtime
+writes only through typed pointers it is given (`mrbbc_unwind_hold`'s `long *` and `MV **`). Slots are over-sized on ILP32,
+never under-sized (the GC record is 56 bytes; `MrbbcGCFrame` is 28 there). Without `--pointer`, the IR is the LP64 IR of
+before, byte for byte, except that `mrbbc_user_yield`'s block parameter is now `(ptr (const (struct "MV")))`, as
+`mrbrt.h` declares it.
+
+### The emitter
+
+The emitter covers the IR the lowering writes, not the whole Path B IR, and refuses (exit 3) any other form, type or
+operand. Its choices:
+
+- Types are the IR's: `int`, C `long`, `long long`, `unsigned char`, `_Bool`; a pointer register is `void *`. The C starts
+  with compile-time checks (a negative array size) that `sizeof(long)` and `sizeof(void *)` are the header's and that
+  `sizeof(MV)` is the `(abi-type "MV" ...)`: LP64 IR built for armhf, or a runtime built with another `MRBBC_VALUE`, does
+  not compile. A constant that does not fit its type in the header's layout is refused.
+- Calls use the runtime's own prototypes: the C includes `mrbrt.h`, and the compiler converts each argument and result
+  (an IR `long` count into an `int` parameter, a `(ptr unsigned_char)` into `const MV *`), so a call has the runtime's ABI on
+  every target. The functions the IR defines are declared from their IR signatures, with `MV *` and `const MV *` for the
+  pointers to MV; where `mrbrt.h` declares them too (`mrbbc_user_call`, `mrbbc_user_yield`) a disagreement is a compile
+  error. `mrbrt.h` gained the one runtime function the lowering called without a declaration, `mrbbc_str_chars`.
+- Memory: every load and store is a `memcpy` of the IR type (inline helpers; a compiler makes one load or store of it), so
+  no object is read through a type it does not have and `-fno-strict-aliasing` is not needed. A slot is a union of its
+  bytes with `long long`, `double` and `void *` (alignment 8, C99 has no `_Alignas`); the slots other than the frame and the
+  GC record start zeroed. The lowering's static globals (`(global NAME TYPE SIZE ALIGN (static) (init (zero 0 SIZE)))`,
+  the inline-cache cells) are zeroed static unions of the same kind, and `@"NAME"` is their address.
+- Arithmetic: `wadd`, `wsub`, `wmul` and `wshl` are computed in the unsigned type and converted back (the conversion is
+  implementation-defined, modulo 2^n on every compiler in use; no signed overflow); `cadd`, `csub` and `cmul` call
+  `abort()` on overflow (`__builtin_*_overflow`, or portable checks without GCC or Clang); `cshr` is an arithmetic shift
+  that never shifts a negative number; a shift count must be a constant below the width or is checked at run time.
+- Registers are locals declared at the top of the function and initialized, so a `goto` skips no initialization. A `let` or
+  `set` whose register is never read (transitively) is dropped, but a call is kept for its effect, so the C has no unused
+  variables; it compiles with `-std=c99 -Wall -Wextra -Werror` at `-O1`, `-O2` and `-Os` with GCC (host, armhf and
+  arm-none-eabi).
+
+### Running the suite through C
+
+`tests/mrbbc/lower/run.sh` takes:
+
+- `MRBBC_BACKEND=c`: the C backend with the host's `cc` (`-O1`; `MRBBC_C_CFLAGS` replaces it). QBE is not needed.
+- `MRBBC_TARGET=armhf`: lowered with `--pointer=4`, the program, the runtime and Onigmo cross-built for 32-bit Arm Linux in
+  Thumb-2 (`-march=armv7-a+fp -mfloat-abi=hard`, static) and run under `qemu-arm`.
+- `MRBBC_TARGET=wio`: the Wio Terminal's Cortex-M4F (below), each program linked into the Wio's memory and run on
+  `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/wio/qemu.sh`).
+
+Counts (x86-64 host with GCC 13, armhf GCC 13 and qemu-arm 8.2, arm-none-eabi GCC 13.2 with newlib 4.4 and
+qemu-system-arm 8.2; the suite has 498 value programs, 234 runtime errors and 42 refusals):
+
+| Configuration | Result |
+| --- | --- |
+| `MRBBC_BACKEND=c`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
+| `MRBBC_TARGET=armhf`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
+| `MRBBC_TARGET=wio`, value 4 and 8 | all but 2 value programs pass (496 of 498; 234 runtime errors, 42 refusals) |
+
+The two on the Wio are `complex_ops` and `complex_palette`, whose printed Floats differ from CRuby's in the last digit (one
+Float of 126 and six of 1707; the palette's integers are the same). Their values come from `Complex.polar`, i.e. `cos` and
+`sin`, and newlib's libm differs from glibc's in the last bit (125 of 2000 cos/sin pairs on the same inputs, checked with a
+C program on both): it is the target's libm, not the lowering or the emitter. They stay failures in that configuration; CI
+runs the Wio leg on the fiber, GC, string, array, hash and runtime-error programs. The emitted C of all 729 programs also
+compiles for armhf at `-O2` with `-Wall -Wextra -Werror`.
+
+### The Wio Terminal
+
+The Wio Terminal's ATSAMD51P19 is a Cortex-M4F (Thumb-2, single-precision FPU) with 512 KiB of flash and 192 KiB of SRAM,
+no MMU, and newlib. `tests/mrbbc/wio/build.sh [--elf] PROGRAM.rb OUTDIR` builds a program for it with
+`-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -Os -ffunction-sections -fdata-sections`, in the 4-byte layout
+by default (`MRBBC_VALUE`; a 32-bit word is half the frames of the 8-byte one): OUTDIR gets `NAME.c`, `NAME.o`, `mrbrt.o`
+and `libonigmo.a`. With `--elf` it also links `NAME.elf` for qemu: `startup.c` (vector table, reset handler, FPU on,
+newlib's semihosting streams, the runtime's `driver.c` as main) and `wio.ld`, which holds the image to 512 KiB of flash at 0
+and 192 KiB of SRAM at 0x20000000, with the main stack (24 KiB, `MRBBC_WIO_STACK`) at its top and the heap below it.
+
+- Regexp: Onigmo cross-builds for `arm-none-eabi` (`onigmo.sh` with `MRBBC_ONIGMO_HOST=arm-none-eabi` and newlib's
+  `nosys.specs` for configure's link tests), so nothing is stubbed. Its Unicode property and age tables take about
+  270 KiB of flash in a program that uses Regexp, so the Wio build turns them off (`MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1`: `USE_UNICODE_PROPERTIES` and
+  `USE_UNICODE_AGE_PROPERTIES` undefined in the unpacked `regenc.h`); `\p{...}` past the POSIX classes is then a syntax
+  error, the rest of the Ruby syntax (classes, `\w`, `[[:alpha:]]`, case folding) is unchanged.
+  `MRBBC_WIO_UNICODE_PROPERTIES=1` keeps them for a part with more flash.
+- The heap: newlib's `_sbrk` (librdimon's, and the usual Arduino ones) refuses to grow the heap past the current stack
+  pointer, which is inside the heap while a fiber runs (a fiber's stack is `malloc`'d), so a fiber could not allocate.
+  `startup.c` links its own break (`-Wl,--wrap=_sbrk`) whose limit is the bottom of the main stack; a Wio project that uses
+  fibers needs the same from its core's `_sbrk`.
+- The collector (small, targeted changes in `mrbrt.c`): the threshold is max(2 * live, 4 MiB) on a hosted target, as
+  before, and max(live / 2, 32 KiB) elsewhere, where the heap is not much more than the live data
+  (`-DMRBBC_GC_MIN_THRESHOLD=bytes`, `-DMRBBC_GC_GROWTH_PERCENT=n`); an object allocation that finds no memory collects (at the point where the
+  threshold's collection would run) and tries once more; a fiber's stack (16 KiB on a non-hosted target) counts towards
+  the next collection, so dropped fibers are collected before the heap runs out.
+
+Footprint (`arm-none-eabi-size`, value 4, `-Os`, `--gc-sections`):
+
+| Program | Flash (.text + .data) | Static RAM (.data + .bss) |
+| --- | --- | --- |
+| `puts "hello, Wio"` | 113,372 B | 3,836 B |
+| `tests/mrbbc/lower/fiber_gc.rb` | 324,196 B | 3,876 B |
+| `raise ArgumentError, "boom"` with Onigmo's Unicode property tables | 558,684 B (past the 512 KiB flash) | 3,852 B |
+
+The hello world is newlib (printf, strtod and dtoa, malloc: about 60 KB) and the runtime's reachable part (about 39 KB);
+its static RAM is mostly newlib's (reent, stdio: 3.2 KB) and the runtime's roots (1.1 KB). A program that sends a method
+by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in: in `fiber_gc` it is 182 KB of the flash (the
+case-fold tables are 59 KB of it), newlib 60 KB, the runtime 58 KB by symbol (more with its static helpers inlined) and the
+program 3.7 KB. RAM at run time is the heap: what is left of the 192 KiB after the static data and the 24 KiB main stack
+(about 164 KiB), shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRBBC_FIBER_STACK`).
+
+### An Arduino sketch for the Wio
+
+`build.sh` gives the files a Wio project links. The program's entry is `void mrb_irep_0(MV *ret)`, run under the collector
+by `mrbbc_run(mrb_irep_0, &ret)`; `mrbbc_print(&ret)` prints the program's value the way `p` does. The runtime writes with
+`printf`/`fwrite` to newlib's stdout and stderr, so route those to the USB serial port, and run the program once from
+`setup()` (a Ruby `loop do ... end` keeps it running; `mrbbc_run` is the whole program's run, not a call to repeat):
+
+```cpp
+// sketch.ino (Seeed SAMD core, board "Seeeduino Wio Terminal")
+#include <Arduino.h>
+#include "mrbrt.h"            // tests/mrbbc/runtime/mrbrt.h; it is extern "C" under C++
+
+extern "C" void mrb_irep_0(MV *ret);
+
+// newlib's stdout and stderr: to the serial port (drop this if the core already routes _write)
+extern "C" int _write(int fd, const char *buf, int len) {
+  if (fd != 1 && fd != 2) return -1;
+  Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
+  return len;
+}
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial) {}
+  MV ret = {};                // nil
+  mrbbc_run(mrb_irep_0, &ret);
+  mrbbc_print(&ret);
+}
+
+void loop() {}
+```
+
+Link `NAME.o`, `mrbrt.o`, `libonigmo.a` and `-lm` with the sketch. With the Arduino IDE, put them in a library folder
+(`libraries/mrbbc/src/cortex-m4/fpv4-sp-d16-hard/libmrbbc.a` made with `arm-none-eabi-ar rcs libmrbbc.a NAME.o mrbrt.o`,
+plus `libonigmo.a`, `mrbrt.h` in `src/`, and `library.properties` with `precompiled=true` and `ldflags=-lmrbbc -lonigmo`);
+with PlatformIO (`platform = atmelsam`, `board = seeed_wio_terminal`), add the objects through `build_flags`
+(`-Lpath -lmrbbc -lonigmo`) or copy `NAME.c` and `mrbrt.c` into `src/` with `-DMRBBC_VALUE=4` and Onigmo's include
+directory. The `MRBBC_VALUE` of every object must be the same. An uncaught Ruby error prints its message to stderr and
+calls `exit(1)`, which on the board stops the sketch. The program has no binding to the Arduino API yet (pins, the LCD):
+that is a native method, as `tests/mrbbc/runtime/mruby_compat` defines for hosted programs.
+
+Limits: the C backend handles the IR the mrbbc lowering writes, not the general Path B IR (the C++ front end's IR still
+goes through QBE or wasm). On the Wio, Regexp has no Unicode properties by default, Float formatting and the transcendental
+functions are newlib's, `Process.clock_gettime` raises NotImplementedError, and only one program runs per image. The Wio
+route is tested on qemu's mps2-an386, not on a board: the SAMD51's own start-up, clocks and USB serial are the Arduino
+core's.
 
 ## Deviations from mruby
 
