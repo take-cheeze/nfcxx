@@ -584,8 +584,8 @@ static inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *na
 }
 
 /* errors: the class is named, so the runtime raises it by that name (mrbbc_raise) */
-static inline void mrb_raise(mrb_state *M, RClass *c, const char *msg) { (void)M; mrbbc_raise(c->name, msg); }
-static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va_list ap) {
+[[noreturn]] static inline void mrb_raise(mrb_state *M, RClass *c, const char *msg) { (void)M; mrbbc_raise(c->name, msg); }
+[[noreturn]] static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va_list ap) {
   char buf[512];
   size_t k = 0;
   (void)M;
@@ -619,7 +619,7 @@ static inline void nfcx_raisef_impl(mrb_state *M, RClass *c, const char *fmt, va
   buf[k] = 0;
   mrbbc_raise(c->name, buf);
 }
-static inline void mrb_raisef(mrb_state *M, RClass *c, const char *fmt, ...) {
+[[noreturn]] static inline void mrb_raisef(mrb_state *M, RClass *c, const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   nfcx_raisef_impl(M, c, fmt, ap);

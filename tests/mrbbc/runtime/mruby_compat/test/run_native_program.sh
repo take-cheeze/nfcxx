@@ -9,6 +9,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../../.." && pwd)
 rt=$root/tests/mrbbc/runtime
 ruby_cmd=${RUBY_CMD:-bundle exec ruby}
+value=${MRBBC_VALUE:-8}
+case "$value" in 8|4|16) ;; *) echo 'MRBBC_VALUE must be 8, 4 or 16' >&2; exit 2 ;; esac
 cd "$root"
 scripts/setup-mrbbc.sh >/dev/null
 scripts/setup-qbe.sh >/dev/null
@@ -18,14 +20,14 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 work=${TMPDIR:-/tmp}/native-program.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
-export BC2CPP_MRBBC_NATIVE=initialize,add,value
-OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc "$here/native_program/app.rb" > "$work/app.ir"
+export BC2CPP_MRBBC_NATIVE=initialize,add,value,visit
+OUT_DIR=$work OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --backend=mrbbc --mrbbc-value="$value" "$here/native_program/app.rb" > "$work/app.ir"
 $ruby_cmd scripts/pathb-qbe-emit.rb "$work/app.ir" > "$work/app.ssa"
 build/qbe/qbe "$work/app.ssa" > "$work/app.s"
 cc -c -x assembler "$work/app.s" -o "$work/app.o"
-c++ -std=c++17 -w -DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" -I"$rt/mruby_compat" \
+c++ -std=c++17 -w -DMRBBC_VALUE="$value" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" -I"$rt/mruby_compat" \
   -c "$here/native_program/driver.cpp" -o "$work/driver.o"
-cc -std=c99 -w -DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
+cc -std=c99 -w -DMRBBC_VALUE="$value" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
 c++ "$work/driver.o" "$work/app.o" "$work/mrbrt.o" "$onig_lib" -lm -o "$work/app"
 "$work/app" > "$work/out.txt"
 if diff -u "$here/native_program/expected.txt" "$work/out.txt"; then
