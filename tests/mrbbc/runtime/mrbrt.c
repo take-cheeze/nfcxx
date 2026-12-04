@@ -1496,6 +1496,7 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     if (strcmp(name, "NAN") == 0) { *dst = flt_value(NAN); return; }
     if (strcmp(name, "EPSILON") == 0) { *dst = flt_value(DBL_EPSILON); return; }
   }
+  if (c == object_cls() && host_constant(dst, name)) return;
   if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   snprintf(full, sizeof full, "%s::%s", c->name, name);
   c = find_full(full);
@@ -8023,7 +8024,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     } else {
       /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
       static const struct { const char *name; int code; } sym_methods[] = {
-        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"hash", MRBBC_M_HASH},
+        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
         {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
         {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
         {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
@@ -10388,6 +10389,7 @@ static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
   int fd;
   path = host_string(path_arg, 1);
   mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *path_arg;
   roots[1] = *blk;
   roots[2] = new_str_value("", 0);
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -10396,6 +10398,7 @@ static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  mrbbc_setiv(&roots[3], "@path", &roots[0]);
   roots[4] = nil_value();
   roots[5] = roots[3];
   mrbbc_yield(dst, &roots[1], &roots[4], 1);
@@ -10439,6 +10442,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
   mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = args[0];
   roots[1] = *blk;
   host_read(&roots[2], fd, 1);
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -10447,6 +10451,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  mrbbc_setiv(&roots[3], "@path", &roots[0]);
   /* the yield's argument vector: argv[0] is the block's self (mrbbc_blk_args), the argument is argv[1] */
   roots[4] = nil_value();
   roots[5] = roots[3];
@@ -11957,6 +11962,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     return;
   }
   switch (m) {
+    case MRBBC_M_PATH:
+      if (tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) no_method("path", recv);
+      mrbbc_getiv(dst, recv, "@path");
+      return;
     case MRBBC_M_HASH: {
       /* Match mruby's byte hash independently of the host word size. */
       uint32_t hash = UINT32_C(0x811c9dc5);
