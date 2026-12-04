@@ -1,0 +1,1 @@
+- mrbbc supports `String.new`, `String#hash` and `String#-@` for LCF buffers and string pools.

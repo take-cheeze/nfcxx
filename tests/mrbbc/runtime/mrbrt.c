@@ -940,8 +940,32 @@ static void struct_init(const MV *obj, long argc, long kw) {
   }
 }
 
+static const char *type_text(const MV *v);
+
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
+  if (tag_of(obj) == MRBBC_STR) {
+    long given = argc + (kw == 1);
+    if (given > 1) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (given == 1) {
+      const MV *src = &obj[1];
+      MStr *out = str_of(obj);
+      if (tag_of(src) != MRBBC_STR) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(src));
+        mrbbc_raise("TypeError", msg);
+      }
+      MV target = *obj;
+      mrbbc_str_resize(&target, str_of(src)->len);
+      memcpy(out->p, str_of(src)->p, (size_t)out->len);
+      out->enc = str_of(src)->enc;
+    }
+    return -1;
+  }
   if (tag_of(obj) == MRBBC_REGEXP) {
     /* Regexp.new: the arguments are the vector's after obj, and the builtin initialize has no program method */
     regex_init(obj, argc, kw);
@@ -1246,8 +1270,10 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
-  if (cls_of(cls) == builtin_cls(BC_STRING))
-    mrbbc_raise("NotImplementedError", "constructing core Strings is not lowered yet");
+  if (cls_of(cls) == builtin_cls(BC_STRING)) {
+    mrbbc_str_new(dst, "", 0);
+    return;
+  }
   if (cls_of(cls) == builtin_cls(BC_REGEXP)) {
     /* a Regexp is compiled by its initialize, regex_init (mrbbc_find_init) */
     set_obj(dst, MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
@@ -5174,6 +5200,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else no_method("nan?", recv);
       break;
     case MRBBC_M_UMINUS:
+      if (tag_of(recv) == MRBBC_STR) {
+        r = value_frozen(recv) ? *recv : new_str_enc(str_of(recv)->enc, str_of(recv)->p, str_of(recv)->len);
+        HDR(ptr_of(&r))->frozen = 1;
+        break;
+      }
       /* -x for an Integer and a Float; the most negative int64 and a Bignum are 0 - x (a Bignum result) */
       if (tag_of(recv) == MRBBC_INT && int_of(recv) != INT64_MIN) {
         r = int_value(-int_of(recv));
@@ -6726,7 +6757,7 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
     const char *name;
     long lo, hi; /* hi -1: any number from lo */
   } tbl[] = {
-      {MRBBC_STR, "bytesize", 0, 0},   {MRBBC_STR, "byteslice", 1, 2}, {MRBBC_STR, "chomp", 0, 1},
+      {MRBBC_STR, "hash", 0, 0},       {MRBBC_STR, "bytesize", 0, 0},   {MRBBC_STR, "byteslice", 1, 2}, {MRBBC_STR, "chomp", 0, 1},
       {MRBBC_STR, "ord", 0, 0},        {MRBBC_STR, "rpartition", 1, 1}, {MRBBC_STR, "setbyte", 2, 2},
       {MRBBC_STR, "split", 0, 2},      {MRBBC_STR, "strip", 0, 0},     {MRBBC_ARY, "join", 0, 1},
       {MRBBC_ARY, "pop", 0, 1},
@@ -6959,6 +6990,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       else if (strcmp(name, "pop") == 0) method = MRBBC_M_POP;
       else if (strcmp(name, "size") == 0) method = MRBBC_M_SIZE;
       else if (strcmp(name, "bytesize") == 0) method = MRBBC_M_BYTESIZE;
+      else if (strcmp(name, "hash") == 0) method = MRBBC_M_HASH;
       else if (strcmp(name, "b") == 0) method = MRBBC_M_BINARY;
       else if (strcmp(name, "last") == 0) method = MRBBC_M_LAST;
       else if (strcmp(name, "begin") == 0) method = MRBBC_M_RANGE_BEGIN;
@@ -9930,6 +9962,19 @@ static void send0_more(MV *dst, const MV *recv, int m) {
   MrbbcGCFrame frame;
   long i;
   switch (m) {
+    case MRBBC_M_HASH: {
+      /* Match mruby's byte hash independently of the host word size. */
+      uint32_t hash = UINT32_C(0x811c9dc5);
+      const MStr *str;
+      if (tag_of(recv) != MRBBC_STR) no_method("hash", recv);
+      str = str_of(recv);
+      for (i = 0; i < str->len; i++) {
+        hash *= UINT32_C(0x01000193);
+        hash ^= (unsigned char)str->p[i];
+      }
+      *dst = int_value((int64_t)hash);
+      return;
+    }
     case MRBBC_M_CURRENT:
     case MRBBC_M_STAT:
       sys_send0(dst, recv, m);
