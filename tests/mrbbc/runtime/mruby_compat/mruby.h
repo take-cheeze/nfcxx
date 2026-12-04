@@ -4,6 +4,11 @@
 #ifndef NFCX_MRUBY_COMPAT_H
 #define NFCX_MRUBY_COMPAT_H
 
+#include "mruby_types.h"
+#ifndef __cplusplus
+#include "mruby_c.h"
+#else
+
 /* the mruby version this layer follows (the fork's release); code that picks its types by version reads it */
 #ifndef MRUBY_VERSION
 #define MRUBY_VERSION "4.0.0"
@@ -21,15 +26,11 @@
 extern "C" {
 #endif
 
-typedef int64_t mrb_int;
-typedef long mrb_sym;
-typedef double mrb_float;  /* the type of a Float (mrb_float(v) is its value) */
-
 /* Symbols are ids (mrb_sym). The generated table (nfcx_presym.h, gen_presym.rb) names the presym ids; other names are interned
  * after it, at run time. A runtime symbol (an MV of the mrbbc runtime) is made from a name and read back to one. */
 #include "nfcx_presym.h"
-static char **nfcx_dyn_names = NULL;
-static size_t nfcx_dyn_n = 0, nfcx_dyn_cap = 0;
+inline char **nfcx_dyn_names = NULL;
+inline size_t nfcx_dyn_n = 0, nfcx_dyn_cap = 0;
 static inline const char *nfcx_sym_name(mrb_sym s) {
   if (s > 0 && s <= NFCX_PRESYM_COUNT) return nfcx_presym_names[s];
   if (s > NFCX_PRESYM_COUNT && (size_t)(s - NFCX_PRESYM_COUNT - 1) < nfcx_dyn_n)
@@ -55,26 +56,6 @@ static inline mrb_sym nfcx_intern(const char *name) {
   strcpy(nfcx_dyn_names[nfcx_dyn_n], name);
   return (mrb_sym)(NFCX_PRESYM_COUNT + 1 + nfcx_dyn_n++);
 }
-typedef MV mrb_value;
-/* A class, module or object: the value (an MV, nil until it is looked up) and, for a class, its name. The builtin classes
- * (String, Array, ...) have no program value: their RClass has a nil value and only a name. */
-struct RClass {
-  MV v;
-  const char *name;
-  int builtin;
-  int singleton;  /* the singleton class of a value (mrb_singleton_class_ptr): its methods are singleton methods */
-  struct RClass *next;
-  /* iclass fields (mruby's ancestry walk): a class is not an iclass, and has no super here */
-  int tt;
-  struct RClass *c;
-  struct RClass *super;
-};
-typedef struct RClass RClass;
-/* an object's common header: its value. RObject is the object mrb_obj_alloc makes. */
-/* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
-typedef struct RBasic { MV v; RClass *c; int tt; } RBasic;  /* tt: the object's type tag (mrb_type) */
-struct mrb_data_type;
-typedef struct RData { MV v; void *data; const struct mrb_data_type *type; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
 /* an RObject for a value: the object mrb_obj_ptr and mrb_iv_get take (its value is the one it was made with) */
 static inline RObject *nfcx_robject(MV v) {
   RObject *o = (RObject *)calloc(1, sizeof *o);
@@ -82,35 +63,10 @@ static inline RObject *nfcx_robject(MV v) {
   return o;
 }
 
-/* the interpreter state: one per process (mrbrt is a single runtime). The builtin classes are RClass values with no program
- * value; they are set up by nfcx_state_init. */
-typedef struct mrb_state {
-  RClass *object_class, *string_class, *array_class, *hash_class, *integer_class, *symbol_class,
-         *nil_class, *true_class, *false_class;
-  struct mrb_context *c;  /* the VM's context: this layer has no frames (mruby_native.h) */
-  /* the allocator's accounting, which a profiler reads: this layer keeps no heap counts */
-  struct {
-    int state;
-    size_t live;
-    int disabled;
-    int iterating;
-  } gc;
-  RClass *nomem_err;
-  /* the symbol table of the fork: this layer keeps its symbols in the runtime, so the table is empty */
-  mrb_sym symidx;
-  const char *const *symtbl;
-} mrb_state;
 #define MRB_GC_STATE_ROOT 0
 #define MRB_GC_STATE_MARK 1
 #define MRB_GC_STATE_SWEEP 2
 static inline struct mrb_context *nfcx_context_none(void);
-
-/* the value tags of mrbrt, under mruby's names where they differ */
-
-enum mrb_vtype {
-  MRB_TT_FALSE = 0, MRB_TT_TRUE, MRB_TT_SYMBOL, MRB_TT_INTEGER, MRB_TT_STRING, MRB_TT_ARRAY,
-  MRB_TT_HASH, MRB_TT_OBJECT, MRB_TT_CLASS, MRB_TT_MODULE, MRB_TT_PROC, MRB_TT_DATA, MRB_TT_FLOAT
-};
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
 static inline mrb_value mrb_nil_value(void) { mrb_value v; mrbbc_set_nil(&v); return v; }
@@ -217,6 +173,7 @@ static inline void nfcx_state_init(mrb_state *M) {
   M->nil_class = nfcx_class_named("NilClass", 1);
   M->true_class = nfcx_class_named("TrueClass", 1);
   M->false_class = nfcx_class_named("FalseClass", 1);
+  M->eStandardError_class = nfcx_class_named("StandardError", 1);
   M->c = nfcx_context_none();
   nfcx_native_install(M);
 }
@@ -386,8 +343,6 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
   }
 }
 
-/* the function type of a method (mruby's mrb_func_t): the registration and the calls are in mruby_native.h */
-typedef mrb_value (*mrb_func_t)(mrb_state *M, mrb_value self);
 /* GC protection: the runtime's collector scans its own frames, so a value held in C needs no registration here */
 static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v; }
 
@@ -395,18 +350,6 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
 #define MRB_INT_MAX INT64_MAX
-/* the aspec of a method (mruby 4.0's bits: a block 0, a block not taken 23, keywords 1-6, rest 12, post 7-11, optional 13-17,
- * required 18-22), so a native gem's MRB_ARGS_* arguments mean what they mean in mruby */
-typedef uint32_t mrb_aspec;
-#define MRB_ARGS_REQ(n) ((mrb_aspec)((n) & 0x1f) << 18)
-#define MRB_ARGS_OPT(n) ((mrb_aspec)((n) & 0x1f) << 13)
-#define MRB_ARGS_ARG(n1, n2) (MRB_ARGS_REQ(n1) | MRB_ARGS_OPT(n2))
-#define MRB_ARGS_REST() ((mrb_aspec)(1 << 12))
-#define MRB_ARGS_POST(n) ((mrb_aspec)((n) & 0x1f) << 7)
-#define MRB_ARGS_BLOCK() ((mrb_aspec)1)
-#define MRB_ARGS_NOBLOCK() ((mrb_aspec)(1 << 23))
-#define MRB_ARGS_ANY() MRB_ARGS_REST()
-#define MRB_ARGS_NONE() ((mrb_aspec)0)
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {
@@ -639,6 +582,7 @@ static inline mrb_int mrb_obj_id(mrb_value v) { return (mrb_int)(intptr_t)mrbbc_
 /* native mrbgems: method registration, mrb_get_args, yield, C data (see mruby_native.h) */
 #include "mruby_native.h"
 
-#endif
+#endif /* C++ declarations */
 
-#endif
+#endif /* __cplusplus */
+#endif /* NFCX_MRUBY_COMPAT_H */

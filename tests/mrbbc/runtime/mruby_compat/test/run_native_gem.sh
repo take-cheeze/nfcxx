@@ -18,8 +18,10 @@ cxx=${CXX:-g++}
 v=${MRBBC_VALUE:-8}
 "$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
   -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
+"$cc" -std=c11 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+  -I"$rt/mruby_compat" -c "$here/native_c_gem.c" -o "$work/native_c_gem.o"
 "$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
-  -I"$rt/mruby_compat" -I"$onig_inc" -o "$work/native_gem_test" "$here/native_gem_test.cpp" "$work/mrbrt.o" "$onig_lib" -lm
+  -I"$rt/mruby_compat" -I"$onig_inc" -o "$work/native_gem_test" "$here/native_gem_test.cpp" "$rt/mruby_compat/mruby_c.cpp" "$work/native_c_gem.o" "$work/mrbrt.o" "$onig_lib" -lm
 "$work/native_gem_test" > "$work/out.txt"  # NATIVE_GC_STRESS is read by the test itself
 cat "$work/out.txt"
 grep -q "native gem milestone OK" "$work/out.txt"

@@ -1002,9 +1002,9 @@ static int core_name(const char *name) {
   return 0;
 }
 
-static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module) {
+static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native) {
   MClass *outer = object_cls(), *c, *sup = NULL;
-  if (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0)
+  if (!native && (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0))
     mrbbc_raise("NotImplementedError", "reopening a host class is not lowered yet");
   if (tag_of(super) != MRBBC_NIL) {
     char msg[160];
@@ -1038,7 +1038,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (c == NULL) {
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
-    if (core_name(name)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
+    if (core_name(name) && !(native && strcmp(name, "IO") == 0)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
     c = gc_alloc(GC_CLS, sizeof *c);
     c->key = name;
     if (outer == object_cls()) {
@@ -1067,13 +1067,18 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
 }
 
 void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
-  define_type(dst, cbase, super, name, target, 0);
+  define_type(dst, cbase, super, name, target, 0, 0);
+}
+
+/* Native stream gems provide IO's constants; Ruby host I/O remains unsupported. */
+void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
+  define_type(dst, cbase, super, name, target, 0, 1);
 }
 
 /* MODULE: a module of the given name under the same outer scope as a class (it has no superclass) */
 void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) {
   MV nil = nil_value();
-  define_type(dst, cbase, &nil, name, target, 1);
+  define_type(dst, cbase, &nil, name, target, 1, 0);
 }
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
