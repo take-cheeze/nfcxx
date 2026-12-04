@@ -32,7 +32,11 @@
 # matched; rterr/transpose_size and rterr/tr_range: CRuby's error, which mruby gives without the sizes or does not raise),
 # a String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run), and the Method objects
 # (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
-# run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too).
+# run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too). The closed world's own
+# answers have a .want too: require_noop (a require is a no-op giving false), rterr/require_type, rterr/kernel_eval and
+# rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/file_binread_unhosted (host I/O
+# without the libuv runtime); optcarrot_core_more is CRuby's run (the pinned build has no Integer#[], String#sum or
+# Hash#compare_by_identity).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

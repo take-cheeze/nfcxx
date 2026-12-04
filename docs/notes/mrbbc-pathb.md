@@ -1333,6 +1333,54 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 - `File.extname` and `File.basename` of one path. `File` is a constant without the libuv runtime too (its I/O still raises
   NotImplementedError there).
 
+### Optcarrot's native route
+
+`tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
+(`bc2cpp/tools/optcarrot_probe/mrbbc_run.rb`): the bundle `build_bundle.rb` writes with `OPTCARROT_NATIVE=1`, compiled by
+mrbbc with the libuv runtime, runs 180 frames of `Lan_Master.nes` headless (the bundle's tail: video, audio and input
+`:none`, `print_fps`, `print_video_checksum`), and its checksum must be 59662 and CRuby's on the same bundle. It prints the
+hot-path frames per second of both. The native bundle is a closed program:
+
+- It has no VM shims. The interpreter's gaps they fill are not the runtime's: `File.binread`, `Process.clock_gettime`,
+  `Hash#compare_by_identity`, `String#sum` and `Integer#[]` are the runtime's own (below). The shims would compile too: a
+  self call in a method of a reopened core class is the core method of self (`(self >> i) & 1`, `each_byte { }`).
+- It inlines the mappers `rom.rb` requires (`lib/optcarrot/mapper/*.rb`, after `rom.rb`), so MMC1, UxROM, CNROM and MMC3
+  ROMs load; `require_relative` lines are stripped as before.
+- `require` and `require_relative` of a program that defines neither are a no-op whose value is false (`mrbbc_require`;
+  TypeError for a name that is not a String). Every source the program runs is compiled in, so a feature is loaded already,
+  or, when the program does not have it (`require "zlib"`), the constants it would define are NameErrors where they are read.
+- `eval(string[, binding[, file[, line]]])` raises NotImplementedError when it runs (TypeError for a source that is not a
+  String), as `class_eval` of a String does. It is a run-time raise rather than a refusal, by the closed-world rule: a
+  closed program compiles no code at run time, and the paths that would (optcarrot's `--opt-cpu`, `--opt-ppu`,
+  `--load-cpu`, `--load-ppu`) still compile, so the default run works and an option that evals stops the program.
+- A send whose receiver is a local variable every assignment of which is a value of a constant the program never defines
+  (`zs = Zlib::Inflate.new(-15); zs.inflate(data); zs.close` in `zip_extract`, a `.zip` ROM only), or a nested constant of
+  one (GETMCNST), is a run-time refusal as a direct send on the constant is: the constant's NameError comes first. Keyword
+  arguments of such a send are allowed (`StackProf.start(mode: ..., out: ..., raw: true)`).
+
+What the run needed of the runtime and the lowering:
+
+- File I/O (the libuv runtime; without it these raise NotImplementedError): `File.binread(path)` (an ASCII-8BIT String),
+  `File.binwrite(path, string)`, `File.readable?(path)` and `IO.read`/`IO.write`/`IO.binread`/`IO.binwrite` (IO's class
+  methods File inherits). `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
+- A class's lookup of an unqualified constant goes on to the superclasses of the innermost class after the lexical scopes
+  (`MAPPER_DB[0x04] = self` in `class MMC3 < ROM`), and `class X` in a scope reopens that scope's X (its full name), not
+  another scope's class of the plain name (CPU's and PPU's `OptimizedCodeBuilder` are two classes).
+- `class Integer` (Float, String, Symbol, Array, Hash, Range, NilClass, TrueClass, FalseClass) at the top level reopens
+  the core class: its methods are found for those values after the core methods of the name (a program method extends the
+  class and does not replace a core method the runtime has).
+- `Integer#[]`, a splat of a Range or a Hash in an Array literal (`[*0..4096]`, their `to_a`), `Hash#compare_by_identity`
+  (keys by identity), `String#sum` (16 bits) and `Array#sum` of Integers, and `Integer#step(limit[, step])` and
+  `Array#each_slice(n)` without a block (the Array of the values, the Enumerator's `to_a`). `step` with and without a block
+  is the Integer builtin also when the program defines a `step` of its own (optcarrot's `NES#step`).
+- `send` of a name known at run time (the CPU's `send(mode, ...)`, `send(instr)` per instruction) looks the name up once
+  (`mrbbc_find_dyn`) and calls the program method by its number through `mrbbc_user_call`, whose branches split the method
+  numbers in halves. It tested each program name in turn before, which made optcarrot's IR 20 MB and QBE run out of memory.
+
+Until the core methods, `include`, `send`/`new` with a splat and `instance_of?` that optcarrot also calls are lowered, the
+native bundle is refused at compile time (`mrbbc_lower --report-all build/bc2cpp/optcarrot.native.rb`'s `.mrb` lists
+them), and the route fails there.
+
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
 

@@ -200,7 +200,10 @@ notes say what each needed of the runtime):
 | `pathb_ssa_qbe` | 315 | `attr_accessor` of more than 14 names, a nested class shadowing a top-level constant, `Struct#to_s`, `Math`, `pack("H*")` and `pack("m0")`, `round(half: :even)`, Symbol blocks of more builtins |
 
 The bundle worlds (a script with the scripts it loads) are bundled by `tests/bc2cpp/bundle_script.rb` on both routes.
-They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. Not moved yet: `optcarrot`. Moving one is a compilation or parity failure until its whole corpus passes,
+They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. Not moved yet: `optcarrot`. Its
+native route is `SCRIPT_WORLD_BACKEND=mrbbc tests/bc2cpp/run_optcarrot.sh` (a closed native bundle, checksum 59662 and
+CRuby's; see "Optcarrot's native route" in `mrbbc-pathb.md`); it fails at compile time until the last builtins it calls are
+lowered. Moving one is a compilation or parity failure until its whole corpus passes,
 never a skip.
 
 The runtime follows CRuby where it and mruby differ, since every world compares with CRuby: `Array#-`, `&` and `|` by
