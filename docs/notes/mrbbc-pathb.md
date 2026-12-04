@@ -330,6 +330,19 @@ standard-stream `write(string)`, `File.read(path)`, `File.write(path, string)`, 
 mutable, rooted array; custom embedding drivers supply the borrowed process arguments with `mrbbc_set_args` before
 `mrbbc_run`. `ARGV` and the program-name globals do not require libuv.
 
+The standard streams do not require it either for output: `$stdout`/`$stderr` (and `STDOUT`/`STDERR`) are IO objects
+whose `puts` (Kernel#puts's lines, any count of arguments), `print` and `write` (each argument's `to_s`; `write` gives the
+byte count), `<<` (gives the stream) and `flush` (gives the stream) go through stdio, or through libuv in the hosted build;
+a splat of the arguments (`@io.write(*args)`) is lowered too (`mrbbc_host_send`, whose argument vector holds the receiver
+first). Only `$stdin.read` needs the host. The program may assign `$stdin`, `$stdout` and `$stderr` (`SETGV`): the global
+then reads as the value it set, any value, while `STDOUT` and `STDERR` stay the streams. rpg-maker-clone's
+`RGSS::ErrorReport.install` does `$stderr = Tee.new($stderr)`, a class of its own with `write`, `print`, `puts`, `<<` and
+`flush` that records the lines and forwards them; `$stderr.puts` is then the Tee's (a program method found first, the
+stream's builtin otherwise). Kernel#puts and print write `$stdout`, as mruby's do: once the program has set `$stdout` to
+another value, they call its `puts` or `print` (`stdout_redirect`; a program method, so the unwind check follows them).
+A self call of `puts` or `print` in a program that defines the name on some class (the Tee's) finds self's method of the
+name when it has one (`mrbbc_find_any`) and is Kernel's otherwise. `stdio_tee.rb` covers these.
+
 For example, compile the unchanged state library with an entry that consumes process arguments and binary stdin,
 writes records to the file named by its first argument, copies them to stdout, and reports checks on stderr:
 
@@ -900,10 +913,25 @@ program is `mrb_irep_0`, as before). `argv[0]` is self and `argv[1..argc]` are t
 copies them into R(1)..R(n), n the method's required and optional parameters, and sets the other registers to nil. `argc`
 is the count at the call site (a constant of the SEND, or the count of a runtime call), which the optional parameters need.
 `blk` is the block the call gave, or a nil value. The signature gained a `kw` argument (`long`, 1 when the call gave
-keyword arguments; the hash is then `argv[argc+1]`; `%4`). A method's ENTER must be its first instruction and must not have
-a block parameter (bit 0) only when the body never reads its register (`block_param_unread`: mruby copies it into the
-parameter's local with MOVE, which is allowed, and any other read, such as `b.call` or `return b`, is refused); `**`
-(aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block with a `&nil` parameter is refused.
+keyword arguments; the hash is then `argv[argc+1]`; `%4`). A method's ENTER must be its first instruction. A method's block
+parameter (`def m(&b)`, bit 0) is the block the call gave, in the parameter's register from the prologue on (`blk`, or nil
+when the call gave none): an ordinary value the body may test (`b.nil?`), call (`b.call(args)`, a yield of the block when
+the register holds it; on any other register, such as an instance variable read later, the value's call,
+`mrbbc_call_any`), pass on (`h(&b)`), return or keep in an instance variable, and that its blocks read as an outer local
+(`xs.sort { |a, b| cmp.call(a, b) }`). The block outlives the call: a closure is a heap object, and the frame of a function
+that makes one is on the heap, owned by its closures (`makes_frame_closure`, `mrbbc_clo_own_top`), so a block kept in an
+instance variable and called after its method returned, with collections in between, still reads its creator's locals
+(`blk_param_proc.rb`, under `MRBBC_GC_THRESHOLD=1` in the suite's GC run). A block given as `&:name` is the Symbol in the
+register: `b.call(x)` on the register runs the method (as a yield does), and a call of a copy of it is refused at run time
+(NoMethodError: the runtime has no Proc of a Symbol). A block's own block parameter is refused when its body reads it
+(`block_param_unread`); `**` (aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block with a
+`&nil` parameter is refused.
+
+A method of a builtin name defined on the core class of a primitive value (rpg-maker-clone's `class Array; def
+sort(&block)` and `sort!`, which normalize the comparator before calling a native sorter) replaces the builtin for that
+class: an explicit call's lookup (`mrbbc_find_send`, and send's `mrbbc_find_any`) takes the class's own method of the
+name before the builtin (`core_override`), and only the class's own: Object's or a module's method of a builtin name does
+not take the builtin's place (`blk_param_reopen.rb`).
 
 Parameters (vm.c's ENTER, mruby 4.0's layout): the required, optional, rest and post parameters fill R(1..len) in that
 order (len = req+opt+rest+post); with keyword parameters the keyword hash is R(len+1); the block slot is R(len+kd+1). The
@@ -999,7 +1027,8 @@ same way: the cbase is nil there too, so the class is defined under the body's s
 - `SCLASS a; METHOD a+1 c; DEF a b` is the same for a `def obj.b` (SDEF) past child 255, lowered as `SDEF a b c` (R[a] is obj).
 - A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
   splat included (an instance's self gives NoMethodError).
-  `METHOD` and `DEF` in any other sequence are refused.
+  `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
+  body, are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
   accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
 - `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
@@ -1201,9 +1230,10 @@ Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was 
 - A pending return that no frame takes is impossible in this subset: a block is only yielded during the call of the
   method it is passed to, so its home is on the stack while the block runs.
 
-Lifetime: a closure is valid while its frame is alive. A block is passed to a method and yielded there, and the program
-has no way to keep it (a block parameter is refused when the body reads it), so no closure outlives its frame. This is the producer's reading,
-and a program that kept a block would make the closure dangle.
+Lifetime: a closure is a heap object, and the frame of a function that makes a block is a heap frame owned by its closures
+(`makes_frame_closure`), so a closure the program keeps (a method's block parameter stored or returned, a Hash default
+proc) keeps the frames it reads alive; the collector traces them. A block may be called after its home returned; a
+`return` or `break` out of it then has no frame to take it.
 
 Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a bigint past 64 bits (`LOADL` never holds a string: mruby compiles a
 string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
@@ -1212,7 +1242,7 @@ block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVA
 cases above, `BLKPUSH` at a level other than those above (a yield in a block of depth 3, or in a block of depth 2 that names
 the block between), any other method name, `ASET`,
 `APOST`, `SYMBOL` (a quoted symbol), `LOADSYM` of a name with a NUL byte, a global variable that is special (`$~`, `$1`, ...), `TCLASS` and
-`CLASS` in a method or a block, a method or block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
+`CLASS` in a method or a block, a block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
 whose name is not plain and not an operator, a `def` inside a method or a block, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
 makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with such parameters are refused. A keyword or
 splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.

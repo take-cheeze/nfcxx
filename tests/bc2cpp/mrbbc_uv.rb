@@ -210,10 +210,11 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
       check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'
     end
-    src = fixture.call('unhosted', '$stdout.write("no")')
+    # without libuv the standard streams' output goes through stdio, as Kernel#puts does; their input and files need the host
+    src = fixture.call('unhosted', '$stdout.write("ok")' + "\n" + '$stdin.read')
     exe = build.call(value, "unhosted#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out.empty? && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_LIBUV=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"

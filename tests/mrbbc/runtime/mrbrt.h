@@ -224,8 +224,10 @@ void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
 void mrbbc_set_args(int argc, char **argv);
 void mrbbc_getglobal(MV *dst, const char *name);
-/* The optional hosted adapter (MRBBC_LIBUV=1); unsupported forms raise, never silently use libc I/O. */
-void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const char *name);
+/* argv[0].name(argv[1..argc]) for the host's objects: the standard streams' write, print, puts, << and flush (through
+ * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
+ * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
+void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
@@ -573,14 +575,15 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 /* round(half: mode) and round(digits, half: mode): key and mode are the call's keyword and its value */
 void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const MV *key, const MV *mode);
-/* print of the main object: each argument's to_s, no separator, no newline */
-void mrbbc_kernel_print(const MV *argv, long argc);
+/* print of the main object: each argument's to_s, no separator, no newline (or $stdout's print once the program set it;
+ * argv[0] is replaced by it) */
+void mrbbc_kernel_print(MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
 
-/* Kernel#puts of argv[1..n] (argv[0] is self): see mrbbc_puts in mrbrt.c. */
-void mrbbc_puts(const MV *argv, long n);
+/* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
+void mrbbc_puts(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
