@@ -25,3 +25,7 @@ pathb_wasm_emit     2
 pathb_ir_opt        1
 pathb_borrowck      4
 llvm_to_pathb       2
+pathb_egraph        2
+pathb_structure     2
+pathb_ssa_qbe       2
+pathb_qbe_emit      3

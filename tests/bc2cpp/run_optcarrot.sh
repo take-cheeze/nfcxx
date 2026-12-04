@@ -10,6 +10,7 @@
 #   OPTCARROT_MIN_VS_YJIT=X   also fail when the compiled build's hot-path fps is under X times CRuby + YJIT's (off by default)
 #   OPTCARROT_MIN_SPEEDUP=X   also fail when the compiled build's hot-path fps is under X times the interpreter's
 #   BC2CPP_RPG_DIR=dir        an existing rpg-maker-clone checkout instead of the pinned one (tests/bc2cpp/fetch.sh)
+#   SCRIPT_WORLD_BACKEND=mrbbc the native route instead (mrbbc; see below): the same checksum, compared with CRuby
 # Needs Ruby 4.0 (bc2cpp reads Prism 1.x and RBS 4.x; Ruby 4.0 ships both), rake, a C/C++ compiler, bison, and make
 # with a shell for Onigmo's ./configure. Without Ruby 4.0 it prints a skip.
 cd "$(dirname "$0")/../.."
@@ -31,6 +32,22 @@ tree=$root/bc2cpp
 export BC2CPP_TREE_ROOT=$tree BC2CPP_WORLD_ROOT=$bc2cpp_root
 
 mkdir -p "$root/build/bc2cpp" # the logs live here also when BC2CPP_RPG_DIR keeps the world elsewhere
+# The native route (SCRIPT_WORLD_BACKEND=mrbbc): the native bundle (build_bundle.rb with OPTCARROT_NATIVE=1: no VM shims, the
+# mappers inlined) is the program, compiled by mrbbc (bytecode -> QBE -> native, with the libuv runtime for the ROM's file
+# I/O), run headless for the frames and compared with CRuby running the same bundle (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb).
+# Needs QBE (scripts/setup-qbe.sh), the mrbbc lowerer (scripts/setup-mrbbc.sh) and libuv's development files.
+#   OPTCARROT_MRBBC_EXE=path  run this executable instead of compiling the bundle
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  command -v pkg-config >/dev/null && pkg-config --exists libuv ||
+    { echo "FAIL mrbbc optcarrot: needs libuv's development files (pkg-config libuv)"; exit 1; }
+  bundle=$root/build/bc2cpp/optcarrot.native.rb
+  OPTCARROT_NATIVE=1 ruby "$tree/tools/optcarrot_probe/build_bundle.rb" "$bundle" ||
+    { echo "FAIL mrbbc optcarrot: bundling failed"; exit 1; }
+  ruby "$tree/tools/optcarrot_probe/mrbbc_run.rb" "$bundle" "$bc2cpp_root/3rd/optcarrot/examples/Lan_Master.nes" "$frames" \
+    "$want" 2>&1 | tee "$root/build/bc2cpp/optcarrot.mrbbc.log"
+  [ "${PIPESTATUS[0]}" = 0 ] || { echo "FAIL mrbbc optcarrot"; exit 1; }
+  exit 0
+fi
 log=$root/build/bc2cpp/optcarrot.log
 jobs=$(nproc 2>/dev/null || echo 4)
 # The probe's host mrbc (3rd/mruby/bin/mrbc), from the probe's own build config (tools/optcarrot_probe/README.md); rake

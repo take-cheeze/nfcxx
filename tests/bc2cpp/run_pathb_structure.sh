@@ -15,6 +15,45 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE). A line starting with ! is an uncaught exception.
+world_cases() {
+  # The runner gives every case an empty stdin.
+  in=build/bc2cpp/pathb_structure_in
+  rm -rf "$in"; mkdir -p "$in"
+  # One function to a file: the optimizer's output for the first four functions of each module.
+  "${RUBY:-ruby}" -e '
+    require "./scripts/pathb-egraph"
+    dir = ARGV.shift
+    ARGV.each do |ir|
+      ssa, = IO.popen([RbConfig.ruby, "scripts/pathb-ssa.rb", ir], err: File::NULL) { |io| [io.read] }
+      next if ssa.nil? || ssa.empty?
+      read_forms(ssa).select { |f| head(f) == "ssa-function" }.first(4).each_with_index do |f, i|
+        out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(f))
+        File.write(File.join(dir, "#{File.basename(ir, ".ir")}.#{i}.ssa"), PathbEgraph.render(out) + "\n")
+      end
+    end' "$in" $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort) ||
+    { echo "FAIL bc2cpp pathb-structure: making the inputs failed"; exit 1; }
+  : > "$in/empty.ssa"
+  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do echo "$f"; done
+  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
+  echo "-"                                           # standard input, empty here: the usage line, status 1
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_structure: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  "$ruby_bin" tests/bc2cpp/bundle_script.rb build/bc2cpp/pathb-structure.bundle.rb scripts/pathb-structure.rb scripts/pathb-ssa.rb scripts/pathb-egraph.rb ||
+    { echo "FAIL mrbbc pathb_structure: bundling failed"; exit 1; }
+  cases=build/bc2cpp/pathb_structure.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-structure.bundle.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "$(ls -S build/bc2cpp/pathb_structure_in/*.ssa | head -1)" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_structure: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_structure"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-structure: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -36,29 +75,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-structure: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The runner gives every case an empty stdin.
-in=build/bc2cpp/pathb_structure_in
-rm -rf "$in"; mkdir -p "$in"
-# One function to a file: the optimizer's output for the first four functions of each module.
-ruby -e '
-  require "./scripts/pathb-egraph"
-  dir = ARGV.shift
-  ARGV.each do |ir|
-    ssa, = IO.popen(["ruby", "scripts/pathb-ssa.rb", ir], err: File::NULL) { |io| [io.read] }
-    next if ssa.nil? || ssa.empty?
-    read_forms(ssa).select { |f| head(f) == "ssa-function" }.first(4).each_with_index do |f, i|
-      out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(f))
-      File.write(File.join(dir, "#{File.basename(ir, ".ir")}.#{i}.ssa"), PathbEgraph.render(out) + "\n")
-    end
-  end' "$in" $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort) ||
-  { echo "FAIL bc2cpp pathb-structure: making the inputs failed"; exit 1; }
-: > "$in/empty.ssa"
 cases=build/bc2cpp/pathb_structure.cases
-{
-  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do echo "$f"; done
-  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
-  echo "-"                                           # standard input, empty here: the usage line, status 1
-} > "$cases"
+world_cases > "$cases"
 
 # The script world takes one file: the script and the scripts it loads with require_relative, bundled.
 bundle=build/bc2cpp/pathb-structure.bundle.rb

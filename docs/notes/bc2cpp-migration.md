@@ -194,11 +194,17 @@ notes say what each needed of the runtime):
 | `pathb_ir_opt` | 52 | `Array#[]=(start, length, value)` |
 | `pathb_borrowck` | 2829 | a `return` in `lambda do ... end` returns from the lambda |
 | `llvm_to_pathb` | 33 | `String#%` (sprintf); needs clang (`CLANG`, default `clang-18`) for its inputs |
+| `pathb_egraph` | 464 | Struct values as Hash keys (`eql?` and `hash` by members), CRuby's shortest `Float#to_s` (up to 17 digits), `Integer#abs` of a Bignum |
+| `pathb_structure` | 363 | a bare `module_function` (the defs after it are module functions) |
+| `pathb_qbe_emit` | 950 | `sort_by` with Array keys (`<=>`), `Integer#to_s(base)` where the program defines `to_s`, `nil.to_i`; the largest IR is about 3x slower native than CRuby |
+| `pathb_ssa_qbe` | 315 | `attr_accessor` of more than 14 names, a nested class shadowing a top-level constant, `Struct#to_s`, `Math`, `pack("H*")` and `pack("m0")`, `round(half: :even)`, Symbol blocks of more builtins |
 
-They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. Not moved yet: `pathb_qbe_emit`
-(about 200 lowering refusals), and the bundle worlds `optcarrot`, `pathb_egraph`, `pathb_structure` and `pathb_ssa_qbe`,
-which need a multi-file build the native runner does not do. Moving one is a compilation or parity failure until its whole
-corpus passes, never a skip.
+The bundle worlds (a script with the scripts it loads) are bundled by `tests/bc2cpp/bundle_script.rb` on both routes.
+They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. Not moved yet: `optcarrot`. Its
+native route is `SCRIPT_WORLD_BACKEND=mrbbc tests/bc2cpp/run_optcarrot.sh` (a closed native bundle, checksum 59662 and
+CRuby's; see "Optcarrot's native route" in `mrbbc-pathb.md`); it fails at compile time until the last builtins it calls are
+lowered. Moving one is a compilation or parity failure until its whole corpus passes,
+never a skip.
 
 The runtime follows CRuby where it and mruby differ, since every world compares with CRuby: `Array#-`, `&` and `|` by
 `eql?` and hash (`[1.0] - [1]` keeps the Float), `each_cons` returns the receiver, `Integer#~` of a Bignum (mruby 4.0 gives

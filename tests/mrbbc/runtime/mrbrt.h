@@ -45,7 +45,8 @@ enum mrbbc_tag {
   MRBBC_REGEXP = 13, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
   MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
-  MRBBC_BIG = 16 /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
+  MRBBC_BIG = 16, /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
+  MRBBC_CPX = 17 /* a Complex: its real and imaginary parts (Integers or Floats), collected */
 };
 
 #ifndef MRBBC_VALUE
@@ -199,6 +200,17 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
+/* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
+ * receiver and the body the lookup found (a program method, private ones included, or one of the few builtins the runtime
+ * lists: Array#[] and []=, Hash#[] and []=, String#[]). Yielding it (call, [], .(), &m) calls the method. NameError for a name
+ * nothing answers, NotImplementedError for a builtin the runtime does not list. */
+void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
+/* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
+enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
+void mrbbc_method_query(MV *dst, const MV *recv, int which);
+/* argv[0][] and argv[0][argv[1], ..., argv[argc]] for a count no builtin [] takes (0, or 3 and more): a Proc's or a Method's
+ * call; ArgumentError for an Array, a String or a Hash, NoMethodError for any other value. */
+void mrbbc_aref_any(MV *dst, MV *argv, long argc);
 /* A heap frame of n values (see mrbbc_frame_alloc in mrbrt.c): its owner, whose data are the frame. mrbbc_clo_own records the
  * owners a block value keeps: its frame and home and its disp frames (nd). */
 void *mrbbc_frame_alloc(long n);
@@ -232,6 +244,12 @@ void mrbbc_main_object(MV *dst);
 /* a global of the program ($name, unset globals read as nil); mrbbc_getglobal also reads $stdin, $stdout, $stderr, $0 */
 void mrbbc_setglobal(const char *name, const MV *val);
 void mrbbc_setiv(const MV *self, const char *name, const MV *v);
+/* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
+ * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
+ * site's own name string. */
+#define MRBBC_IVAR_IC_BYTES 32
+void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
+void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
@@ -328,7 +346,12 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
                     MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P,
                     MRBBC_M_CHR, MRBBC_M_MIN, MRBBC_M_FLATTEN, MRBBC_M_COMPACT, MRBBC_M_CHARS, MRBBC_M_BYTES, MRBBC_M_UPLUS, MRBBC_M_COUNT,
-                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_HASH };
+                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_HASH, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT,
+                    MRBBC_M_ANCESTORS,
+                    MRBBC_M_HASH_INVERT, MRBBC_M_UNIQ_BANG,
+                    /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
+                    MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
+                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -386,8 +409,8 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
 void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
-/* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
-enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
+/* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, respond_to? and instance_of?. */
+enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO, MRBBC_R_INSTANCE_OF };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
@@ -461,16 +484,53 @@ void mrbbc_strcat(MV *dst, const MV *src);
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
-enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME };
+enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
+                       MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
+                       MRBBC_S1_EACH_SLICE };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
-                      MRBBC_B_STEP };
+                      MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
+                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
+ * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
+ * tr_s and tr_s!, Array#zip and transpose, File.extname, File.basename, and sub! and gsub! with a String replacement. */
+enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, MRBBC_X_UNSHIFT, MRBBC_X_UNSHIFT_SPLAT, MRBBC_X_TR,
+                       MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
+                       MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
+                       MRBBC_X_CPX_POLAR, MRBBC_X_CPX_RECT,
+                       MRBBC_X_STEP };
+void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
+/* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
+void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
+/* recv.KIND.with_index(offset) { |x, i| } and recv.KIND.each_with_index { |x, i| } of a blockless map, each, select,
+ * filter, reject, filter_map or flat_map (the lowering fuses the two calls; no Enumerator is made): the block gets each
+ * element of an Array (a Hash's [key, value] pairs, a Range's Integers) and its index plus the offset (nil: 0). */
+enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP };
+void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind);
+/* The last match of a Regexp ($~ and the globals made from it), which =~, match, ===, and the block forms of sub, gsub,
+ * sub!, gsub! and scan set (one state for the program, as mruby-onig-regexp's globals are, not one per frame as CRuby's):
+ * which is a group number 0..9 ($& is 0), or one of enum mrbbc_match_global. */
+enum mrbbc_match_global { MRBBC_MG_MATCH = -1, MRBBC_MG_PRE = -2, MRBBC_MG_POST = -3, MRBBC_MG_LAST_GROUP = -4 };
+void mrbbc_match_global(MV *dst, int which);
 
-/* dst = recv.is_a?(arg) or recv.respond_to?(arg) (which: enum mrbbc_reflection). is_a? takes a class or a module (a
- * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
- * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
+/* dst = recv.is_a?(arg), recv.respond_to?(arg) or recv.instance_of?(arg) (which: enum mrbbc_reflection). is_a? takes a
+ * class or a module (a module is an ancestor when the class or a superclass includes it, see mrbbc_include); respond_to?
+ * answers for a name the program defines (true, as mruby's public top-level defs are) and is an error for any other name,
+ * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+/* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
+void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
+/* send, __send__ (pub 0) and public_send (pub 1) of a splat: ary is [name, args...]. The program method of the name on recv
+ * runs with the other elements as its arguments and blk as its block, its value in *ret, and the result is 1; 0 when no
+ * program method of recv has the name (the caller then tries the builtins, see mrbbc_splat_shift). */
+int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
+/* The name of a splat send (ary[0], into *name) and its first argument (ary[1], into *arg1, when there is one); the count of
+ * the arguments after the name. An empty splat is mruby's ArgumentError (given 0, expected 1+). */
+long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary);
+/* new with a splat: the instance of cls in *dst (mrbbc_alloc), refusing the builtin classes whose new takes arguments the
+ * lowering runs only with a fixed count (Class, Hash, Array). */
+void mrbbc_alloc_splat(MV *dst, const MV *cls);
 
 /* Method names known at run time (mrbrt.c, "Method names known only at run time"). mrbbc_name_is is true when the name
  * value (a Symbol or a String, a TypeError for any other) is the name s. mrbbc_find_any is send's lookup: the method of
@@ -487,10 +547,21 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
+/* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
+ * accessors are the lowering's run-time reader and writer bodies (rid, wid), whose instance variable the lookup hands to
+ * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c. */
+void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
+                    const char *shadow);
+void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);
+int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
  * dst may alias recv. */
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
+/* round(half: mode) and round(digits, half: mode): key and mode are the call's keyword and its value */
+void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const MV *key, const MV *mode);
+/* print of the main object: each argument's to_s, no separator, no newline */
+void mrbbc_kernel_print(const MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
@@ -561,8 +632,14 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 /* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
-/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class). */
+/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class), or
+ * Fiber.new { block }: a new fiber whose body is blk (the receiver the builtin Fiber class). */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Fiber (mrbrt.c, "Fiber"): recv.resume(args) and Fiber.yield(args), argv[0] the receiver and argv[1..argc] the arguments;
+ * dst = recv.alive? */
+void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
+void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
+void mrbbc_fiber_alive(MV *dst, const MV *recv);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
 /* Kernel#Integer(value) or Integer(string, base): argv[0] is self, argv[1] the value, argv[2] the base when given */
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);
@@ -609,6 +686,10 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
 void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
+void mrbbc_require(MV *dst, const MV *feature);
+int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
+/* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
+void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The runtime's own tests (tests/mrbbc/runtime): gc_test.c checks the collector of mrbrt.c under mrbbc_run. The test sets its
+# The runtime's own tests (tests/mrbbc/runtime): gc_test.c checks the collector of mrbrt.c under mrbbc_run, fiber_test.c its
+# fibers. The test sets its
 # own thresholds, so the two runs here differ only before its body starts; MRBBC_GC_THRESHOLD=1 over the whole programs is
 # what tests/mrbbc/lower/run.sh exercises.
 #
@@ -28,6 +29,32 @@ for th in "" 1; do
   fi
   echo "gc_test (threshold $label): $got"
 done
+
+# The fibers (fiber_test.c): heap stacks (the default), mmap with a guard page, and swapcontext; a fiber that overflows its
+# stack must abort with "fiber stack overflow". 32-bit Arm (the Thumb-2 switch) is fiber_arm.sh's, under qemu-arm.
+for cfg in "" -DMRBBC_FIBER_GUARD_PAGE=1 -DMRBBC_FIBER_UCONTEXT=1; do
+  label=${cfg:-heap stacks}
+  # shellcheck disable=SC2086
+  if ! cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" $cfg -I"$onig_inc" -o "$work/fiber_test" \
+       "$rt/fiber_test.c" "$rt/mrbrt.c" "$onig_lib" -lm; then
+    echo "FAIL fiber_test ($label): the build failed"
+    fail=1
+    continue
+  fi
+  for th in "" 1; do
+    if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/fiber_test" 2>&1); then
+      echo "FAIL fiber_test ($label, threshold ${th:-default}): $got"
+      fail=1
+    fi
+  done
+done
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_FIBER_STACK=16384 \
+  -DMRBBC_FIBER_TEST_STACK=16384 -I"$onig_inc" -o "$work/fiber_overflow" "$rt/fiber_test.c" "$rt/mrbrt.c" "$onig_lib" -lm ||
+  fail=1
+case "$("$work/fiber_overflow" overflow 2>&1)" in
+  *"fiber stack overflow"*) echo "fiber_test: ok (heap stacks, guard page, ucontext; the overflow is found)" ;;
+  *) echo "FAIL fiber_test overflow: the overflow was not reported"; fail=1 ;;
+esac
 
 # The native mrbgem methods (mruby_compat): the C++ test in this value layout, and under forced collection
 for stress in "" 1; do
