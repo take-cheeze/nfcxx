@@ -36,7 +36,11 @@ if ! grep -q '^import LeanPathB' "$work/Run.lean"; then
   sed -i '1i import LeanPathB' "$work/Run.lean"
 fi
 
-LEAN_PATH="$lean_path" lean "$work/Run.lean" >/dev/null
+dynlib_flag=()
+if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
+  dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
+fi
+LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >/dev/null
 
 cache="${TMPDIR:-/tmp}/lean-pathb-cache-$(id -u)"
 mkdir -p "$cache"
