@@ -177,7 +177,11 @@ placeholders, and each device module is registered with the runtime.
 - **Device image.** `cuda-rewrite --device` extracts the file's `__global__` and `__device__` functions into a
   device-only translation unit, with `threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x` (and y, z) rewritten to the
   intrinsic calls `__nfcxx_tid_x()` and the rest. `scripts/pathb-dump --ir` lowers it, `tools/pathb-ptx-emit`
-  lowers the IR to PTX, and `ptxas -arch=sm_$NFCXX_SM` (default 75) assembles it. `pathb-ptx-emit --embed` then appends
+  lowers the IR to PTX, and `ptxas -arch=sm_$NFCXX_SM` assembles it. With
+  `NFCXX_SM` unset the driver uses the machine's GPU (`nvidia-smi --query-gpu=compute_cap`, as nvcc's `-arch=native`;
+  9.0 and later get the arch-specific target, 12.0 is `120a`), and 75 when there is no GPU or `NFCXX_SM_DETECT=0`: a
+  cubin runs only on its own architecture family, so an sm_75 image did not load on newer GPUs ("no device kernel ...
+  in the device image"). `pathb-ptx-emit --embed` then appends
   a registration tail to the host copy: the cubin (an assembler `.incbin` of the file), the table of host function to entry name (the
   kernel's IR function, the name itself or `_Z<len><name>`), and a static object whose constructor calls
   `cudaLibraryLoadData` and `cudaLibraryGetKernel` before `main`.
