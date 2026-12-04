@@ -289,25 +289,26 @@ enum {
   MRB_SYM__trace_stop = 284,
   MRB_SYM__unpack = 285,
   MRB_SYM__unpack_double = 286,
-  MRB_SYM__unpack_int32 = 287,
-  MRB_SYM__update = 288,
-  MRB_SYM__utf8_to_cp932 = 289,
-  MRB_SYM__visible = 290,
-  MRB_SYM__vx_table_leg_quads = 291,
-  MRB_SYM__vx_tile_quads = 292,
-  MRB_SYM__warn_stub = 293,
-  MRB_SYM__wave_blt = 294,
-  MRB_SYM__width = 295,
-  MRB_SYM__window_title = 296,
-  MRB_SYM__x = 297,
-  MRB_SYM__xsize = 298,
-  MRB_SYM__y = 299,
-  MRB_SYM__ysize = 300,
-  MRB_SYM__zlib_inflate = 301,
-  MRB_SYM__zsize = 302,
+  MRB_SYM__unpack_int16 = 287,
+  MRB_SYM__unpack_int32 = 288,
+  MRB_SYM__update = 289,
+  MRB_SYM__utf8_to_cp932 = 290,
+  MRB_SYM__visible = 291,
+  MRB_SYM__vx_table_leg_quads = 292,
+  MRB_SYM__vx_tile_quads = 293,
+  MRB_SYM__warn_stub = 294,
+  MRB_SYM__wave_blt = 295,
+  MRB_SYM__width = 296,
+  MRB_SYM__window_title = 297,
+  MRB_SYM__x = 298,
+  MRB_SYM__xsize = 299,
+  MRB_SYM__y = 300,
+  MRB_SYM__ysize = 301,
+  MRB_SYM__zlib_inflate = 302,
+  MRB_SYM__zsize = 303,
 };
 
-#define NFCX_PRESYM_COUNT 302
+#define NFCX_PRESYM_COUNT 303
 
 static const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {
   NULL,
@@ -597,6 +598,7 @@ static const char *const nfcx_presym_names[NFCX_PRESYM_COUNT + 1] = {
   "trace_stop", /* MRB_SYM__trace_stop */
   "unpack", /* MRB_SYM__unpack */
   "unpack_double", /* MRB_SYM__unpack_double */
+  "unpack_int16", /* MRB_SYM__unpack_int16 */
   "unpack_int32", /* MRB_SYM__unpack_int32 */
   "update", /* MRB_SYM__update */
   "utf8_to_cp932", /* MRB_SYM__utf8_to_cp932 */

@@ -3664,6 +3664,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           // h(&b) with self as the receiver: the block parameter is passed on (see OP_SENDB)
           c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
         }
+        // Native module functions are also called without an explicit receiver from Ruby methods of the module.
+        if (sh.native_names.count(name) != 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
+          break;
+        }
         // block_given? is the Kernel method that reads the frame's block: the frame's own block, or none at the top level
         // defined?(@@x) is __defined_cvar_scope.class_variable_defined?(:@@x): the scope is self (see GETCV)
         if (name == "__defined_cvar_scope" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {

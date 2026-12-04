@@ -102,7 +102,9 @@ with `mrb_data_object_alloc` and `DATA_PTR`. A native method is a runtime method
 
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
-when `initialize` is listed. A send of a listed name with keyword arguments is refused. The embedding defines the class
+when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
+block parameters. Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
+A send of a listed name with keyword arguments is refused. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 

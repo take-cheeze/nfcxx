@@ -413,7 +413,7 @@ static inline void nfcx_data_release(void *box_v) {
 static inline void nfcx_data_mark(void *box_v) {
   const nfcx_data_box *b = (const nfcx_data_box *)box_v;
   size_t i;
-  if (b->t == NULL || b->t->ivars == NULL) return;
+  if (b->t == NULL || b->t->ivars == NULL || *b->slot == NULL) return;
   for (i = 0; i < b->t->ivar_count; i++)
     if (b->t->ivars[i].kind == MRB_DATA_IVAR_VALUE)
       mrbbc_gc_mark((const MV *)((const char *)(*b->slot) + b->t->ivars[i].offset));
@@ -426,7 +426,13 @@ static inline nfcx_data_box *nfcx_data_box_of(mrb_value v) {
 }
 
 static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
-  nfcx_data_box *b = (nfcx_data_box *)malloc(sizeof *b);
+  nfcx_data_box *b = nfcx_data_box_of(v);
+  if (b != NULL) {
+    *b->slot = p;
+    b->t = t;
+    return;
+  }
+  b = (nfcx_data_box *)malloc(sizeof *b);
   mrb_value box;
   if (b == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   b->own = p;
@@ -464,7 +470,11 @@ static inline void *nfcx_data_ptr(RObject *o) { return nfcx_data_ptr(o->v); }
 /* DATA_PTR(d) = p works: it is a reference to the pointer the object holds */
 static inline void *&nfcx_data_ptr_ref(mrb_value v) {
   nfcx_data_box *b = nfcx_data_box_of(v);
-  if (b == NULL) mrbbc_raise("TypeError", "wrong argument type (not C data)");
+  // A data class's initialize may read or assign DATA_PTR before installing its type with mrb_data_init.
+  if (b == NULL) {
+    mrb_data_init(v, NULL, NULL);
+    b = nfcx_data_box_of(v);
+  }
   return (*b->slot);
 }
 static inline void *&nfcx_data_ptr_ref(RObject *o) { return nfcx_data_ptr_ref(o->v); }
@@ -637,6 +647,7 @@ static inline mrb_bool mrb_array_p(mrb_value v) { return mrb_type(v) == MRB_TT_A
 static inline mrb_bool mrb_hash_p(mrb_value v) { return mrb_type(v) == MRB_TT_HASH; }
 static inline mrb_bool mrb_data_p(mrb_value v) { return mrb_data_check_get_ptr(nfcx_M, v, NULL) != NULL; }
 static inline mrb_int mrb_get_argc(mrb_state *M) { (void)M; return nfcx_top_frame()->argc; }
+static inline const mrb_value *mrb_get_argv(mrb_state *M) { (void)M; return nfcx_top_frame()->argv; }
 
 /* memory: the C heap (a gem's own buffers) */
 static inline void *mrb_malloc(mrb_state *M, size_t n) {
