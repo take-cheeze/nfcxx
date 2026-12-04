@@ -1,9 +1,10 @@
 // mrbbc_lower: prints the Path B IR module of an mruby 4.0 RITE file on stdout (tools/mrbbc/mrb_lower.hpp).
 //
-//   mrbbc_lower [--value=8|4|16] [--export-i64=NAME ...] program.rite > program.ir
+//   mrbbc_lower [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...] program.rite > program.ir
 //   mrbbc_lower --report-all program.rite
 //
 // --value is the layout of a register (mrb_lower.hpp, LowerOptions); the runtime is built with the same MRBBC_VALUE.
+// --pointer=4 lowers for an ILP32 target (LowerOptions::pointer_bytes; the C emitter, scripts/pathb-c-emit.rb).
 //
 // Exit status: 0 with the IR written; 3 with "refused: ..." on stderr when the program uses something not lowered yet
 // (nothing is written to stdout); 1 for a file that does not read (the reader's message on stderr); 2 for usage.
@@ -28,6 +29,8 @@ int main(int argc, char **argv) {
     const std::string arg = argv[i];
     if (arg == "--value=8" || arg == "--value=4" || arg == "--value=16") {
       options.value_bytes = std::stoi(arg.substr(8));
+    } else if (arg == "--pointer=8" || arg == "--pointer=4") {
+      options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -41,7 +44,7 @@ int main(int argc, char **argv) {
     }
   }
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--export-i64=NAME ...] [--native-method=NAME ...] [--report-all] program.rite\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...] [--native-method=NAME ...] [--report-all] program.rite\n", argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);

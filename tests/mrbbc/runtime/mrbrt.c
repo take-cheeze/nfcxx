@@ -291,23 +291,56 @@ static int owners_n = 0;
  * the class of self, which is the object it was defined on) */
 enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
 static unsigned char *owner_kinds = NULL;
+/* the owners of the native methods (ids from MRBBC_NATIVE_ID_BASE on), by id - MRBBC_NATIVE_ID_BASE: kept apart, so the
+ * first one does not grow the program's table to MRBBC_NATIVE_ID_BASE entries (80 KB, much of a microcontroller's RAM) */
+static MClass **native_owners = NULL;
+static int native_owners_n = 0;
+static unsigned char *native_owner_kinds = NULL;
+
+static void owner_grow(MClass ***list, unsigned char **kinds, int *n, int k) {
+  int i;
+  if (k < *n) return;
+  {
+    MClass **p = realloc(*list, (size_t)(k + 1) * sizeof *p);
+    unsigned char *q;
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *list = p;
+    q = realloc(*kinds, (size_t)(k + 1) * sizeof *q);
+    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *kinds = q;
+  }
+  for (i = *n; i <= k; i++) {
+    (*list)[i] = NULL;
+    (*kinds)[i] = OWNER_INSTANCE;
+  }
+  *n = k + 1;
+}
 
 static void set_owner(int id, MClass *c, int kind) {
-  int k;
-  if (id >= owners_n) {
-    MClass **p = realloc(owners, (size_t)(id + 1) * sizeof *p);
-    unsigned char *q = realloc(owner_kinds, (size_t)(id + 1) * sizeof *q);
-    if (p == NULL || q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    owners = p;
-    owner_kinds = q;
-    for (k = owners_n; k <= id; k++) {
-      owners[k] = NULL;
-      owner_kinds[k] = OWNER_INSTANCE;
-    }
-    owners_n = id + 1;
+  if (id >= MRBBC_NATIVE_ID_BASE) {
+    int k = id - MRBBC_NATIVE_ID_BASE;
+    owner_grow(&native_owners, &native_owner_kinds, &native_owners_n, k);
+    native_owners[k] = c;
+    native_owner_kinds[k] = (unsigned char)kind;
+    return;
   }
+  owner_grow(&owners, &owner_kinds, &owners_n, id);
   owners[id] = c;
   owner_kinds[id] = (unsigned char)kind;
+}
+
+/* the owner of method number id and its kind (NULL and OWNER_INSTANCE for a number set_owner was not given) */
+static MClass *owner_of(int id, int *kind) {
+  if (id >= MRBBC_NATIVE_ID_BASE && id - MRBBC_NATIVE_ID_BASE < native_owners_n) {
+    *kind = native_owner_kinds[id - MRBBC_NATIVE_ID_BASE];
+    return native_owners[id - MRBBC_NATIVE_ID_BASE];
+  }
+  if (id >= 0 && id < owners_n) {
+    *kind = owner_kinds[id];
+    return owners[id];
+  }
+  *kind = OWNER_INSTANCE;
+  return NULL;
 }
 
 void mrbbc_raise(const char *cls, const char *message) {
@@ -707,8 +740,18 @@ static const char *class_name(const MV *v);
 static unsigned long ivar_epoch = 1, meth_epoch = 1;
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
 typedef struct MethCache { const void *cls; const char *name; MDef *def; struct MClass *where; unsigned long epoch; } MethCache;
+/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables), 64 on a microcontroller, whose SRAM
+ * (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
+#ifdef MRBBC_LOOKUP_CACHE
+#define IVAR_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
+#define METH_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
 #define METH_CACHE_SIZE 4096
+#else
+#define IVAR_CACHE_SIZE 64
+#define METH_CACHE_SIZE 64
+#endif
 static IvarCache ivar_cache[IVAR_CACHE_SIZE];
 static MethCache meth_cache[METH_CACHE_SIZE];
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
@@ -1142,8 +1185,8 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
 }
 
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
-  MClass *owner = method >= 0 && method < owners_n ? owners[method] : NULL;
-  int kind = method >= 0 && method < owners_n ? owner_kinds[method] : OWNER_INSTANCE;
+  int kind;
+  MClass *owner = owner_of(method, &kind);
   MDef *d = NULL;
   MrbbcGCFrame *frame;
   for (frame = gc_top; frame != NULL; frame = frame->prev) {
@@ -1547,7 +1590,11 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
  * of the site (the lowered code's static strings), valid while meth_epoch holds (a constant set, a class made or named, an
  * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
 typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 1024
+#else
+#define CONST_CACHE_SIZE 32
+#endif
 static ConstCache const_cache[CONST_CACHE_SIZE];
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
@@ -8137,8 +8184,11 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
     c->mkd = d->kd;
     c->mfast = d->fast;
     c->malias = d->alias_owner;
-    c->mowner = d->id < owners_n ? owners[d->id] : NULL;
-    c->mowner_kind = d->id < owners_n ? owner_kinds[d->id] : OWNER_INSTANCE;
+    {
+      int kind;
+      c->mowner = owner_of(d->id, &kind);
+      c->mowner_kind = kind;
+    }
   }
   mrbbc_gc_leave(&frame);
 }
@@ -10575,10 +10625,28 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
  * object's class and instance variables, an instance variable's value and next, a method's next, a class's methods,
  * instance variables, superclass and next; a closure's self. Symbols are interned names and immediates hold no pointer.
  * The threshold: a collection runs before an allocation once the bytes allocated since the last one would pass it. By default
- * it is max(2 * live, 4 MiB). MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects before every
- * allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
+ * it is max(2 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 4 MiB on a hosted Unix or Windows target, and max(live / 2,
+ * 32 KiB) elsewhere (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM; -DMRBBC_GC_MIN_THRESHOLD=bytes and
+ * -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory collects and tries once more, and a
+ * fiber's stack counts towards the threshold. MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects
+ * before every allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
  * starts the entry, and again after it returns (the result is printed then, and nothing there can move or free it). */
+#ifdef MRBBC_GC_MIN_THRESHOLD
+#define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_MIN_THRESHOLD ((size_t)4 << 20)
+#else
+#define GC_MIN_THRESHOLD ((size_t)32 << 10)
+#endif
+/* the threshold's growth with the live bytes: 2 * live on a hosted target, live / 2 elsewhere, where the heap is not much
+ * more than the live data (-DMRBBC_GC_GROWTH_PERCENT=n sets it) */
+#ifdef MRBBC_GC_GROWTH_PERCENT
+#define GC_GROWTH_PERCENT ((size_t)(MRBBC_GC_GROWTH_PERCENT))
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define GC_GROWTH_PERCENT ((size_t)200)
+#else
+#define GC_GROWTH_PERCENT ((size_t)50)
+#endif
 #define GC_TOMB ((void *)1)
 
 static GCHdr *all_objects = NULL;
@@ -10814,6 +10882,11 @@ static void *gc_alloc(uint8_t kind, size_t size) {
   if (stack_base != NULL && !gc_busy && gc_allocated + need > gc_threshold) gc_collect();
   if (need > UINT32_MAX) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   h = raw_alloc(need, &block);
+  if (h == NULL && stack_base != NULL && !gc_busy) {
+    /* out of memory before the threshold (a small heap): collect here, where the threshold's collection would run */
+    gc_collect();
+    h = raw_alloc(need, &block);
+  }
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memset(h, 0, need);
   h->block = (uint16_t)block;
@@ -11051,6 +11124,7 @@ static void mark_roots(void) {
   mark_obj(gvar_head);
   mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
+  for (i = 0; i < (size_t)native_owners_n; i++) mark_obj(native_owners[i]);
   mark_value(&unwind_value);
   if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);
@@ -11141,7 +11215,10 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   live[12] = kind_live[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
-static size_t auto_threshold(void) { return gc_live * 2 > GC_MIN_THRESHOLD ? gc_live * 2 : GC_MIN_THRESHOLD; }
+static size_t auto_threshold(void) {
+  size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? gc_live * (GC_GROWTH_PERCENT / 100) : gc_live / 100 * GC_GROWTH_PERCENT;
+  return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
+}
 
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
@@ -11186,6 +11263,38 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
   entry(ret);
   entry_ret = NULL;
   stack_base = NULL;
+}
+
+/* mrbbc_run for a target where the program must not end the process (a microcontroller sketch): an uncaught error returns
+ * 0 with its class name and message in *error instead of printing them and calling exit(1); 1 when the entry returned. */
+typedef struct RunEntry { void (*entry)(MV *ret); MV *ret; } RunEntry;
+static void run_entry(void *data) {
+  RunEntry *r = data;
+  r->entry(r->ret);
+}
+
+int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
+  static int stats_on = 0;
+  const char *env = getenv("MRBBC_GC_THRESHOLD");
+  const char *stats = getenv("MRBBC_GC_STATS");
+  MrbbcCallError local;
+  RunEntry r;
+  long n;
+  int ok;
+  if (env != NULL && (n = strtol(env, NULL, 10)) > 0) mrbbc_gc_set_threshold(n);
+  if (!stats_on && stats != NULL && *stats != '\0' && *stats != '0') {
+    stats_on = 1;
+    atexit(gc_report);
+  }
+  r.entry = entry;
+  r.ret = ret;
+  stack_base = __builtin_frame_address(0);
+  entry_ret = ret;
+  ok = mrbbc_protect(run_entry, &r, error != NULL ? error : &local);
+  entry_ret = NULL;
+  stack_base = NULL;
+  if (!ok) *ret = nil_value();
+  return ok;
 }
 
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
@@ -11706,6 +11815,7 @@ static void fiber_ctx_init(Fiber *f) {
   char *m = malloc(canary + usable);
   int i;
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
+  gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
   f->mem = m;
   f->mem_size = canary + usable;
@@ -11847,6 +11957,7 @@ void mrbbc_obj_class(MV *dst, const MV *v) {
   set_obj(dst, MRBBC_CLS, c);
 }
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
+const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
 /* a value's identity word: equal for the same object (and for the same immediate value) */
 uintptr_t mrbbc_obj_identity(const MV *v) {

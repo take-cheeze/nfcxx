@@ -20,6 +20,11 @@ struct Refused : std::runtime_error {
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
   int value_bytes = 8;
+  // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
+  // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
+  // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the
+  // runtime's prototypes (argument counts, statuses).
+  int pointer_bytes = 8;
   std::vector<std::string> i64_exports;
   // Methods a native mrbgem provides (mrb_define_method in the embedding, see tests/mrbbc/runtime/mruby_compat): a send of one
   // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
