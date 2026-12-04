@@ -67,7 +67,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67,
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
-    kMCompareByIdentity = 83, kMSum = 84;
+    kMCompareByIdentity = 83, kMSum = 84, kMMinmax = 85;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8;
@@ -144,6 +144,9 @@ struct Shared {
   // the with_index and each_with_index calls (with a block) that a blockless map, each, select, ... is fused into, by their
   // site: the kind of the blockless call (kWiMap, ...; see the fusion at its SEND0)
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> with_index_sites;
+  // the blockless with_index calls of an each_char chain whose pairs a to_h makes a Hash of (`s.each_char.with_index.to_h`,
+  // see the each_char check at its SEND0): lowered as the [char, index] pairs a blockless each_with_index gives
+  std::set<std::pair<const mrb::Irep *, std::size_t>> char_index_sites;
   // The run-time accessors: attr_reader, attr_writer and attr_accessor whose names are known only at run time (a class body's
   // call of other arguments than literal symbols, or any such call in a block, as `names.each { |n| attr_reader n }`). Every
   // such reader is the one method number dyn_reader (every writer dyn_writer; -1 when the program has none), a body that
@@ -760,6 +763,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "pop") code = kMPop;
   else if (name == "chr") code = kMChr;
   else if (name == "min") code = kMMin;
+  else if (name == "minmax") code = kMMinmax;  // Array#minmax with no block: [min, max]
   else if (name == "flatten") code = kMFlatten;
   else if (name == "compact") code = kMCompact;
   else if (name == "chars") code = kMChars;
@@ -2083,7 +2087,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool first_kw = n == 0 && k != 0 && name == "first";
   // a block decides the result of these (max, min, sort, uniq, count; chars and bytes yield), so a call with one is not
   // the zero-argument builtin: it is lowered by its block form below, or refused
-  const bool blk_matters = name == "max" || name == "min" || name == "sort" || name == "uniq" || name == "count" ||
+  const bool blk_matters = name == "max" || name == "min" || name == "minmax" || name == "sort" || name == "uniq" || name == "count" ||
                            name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!";
   const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code) && (!blk_matters || !has_blk);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
@@ -2104,6 +2108,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // strip, lstrip, rstrip and their bang forms, and the case mappings downcase, upcase, capitalize, swapcase and their
   // bang forms (mrbbc_str_mut, by its code)
   const bool str_mut = !has_blk && n == 0 && k == 0 && str_mut_method(name, which);
+  // the case mappings with option arguments (downcase(:turkic), upcase(:ascii), ...; any count, so that CRuby's "too many
+  // options" is raised at run time): mrbbc_str_case_opts, with the receiver and the options in an argument vector
+  const bool str_case_opt = !has_blk && k == 0 && n >= 1 && n != 15 && str_mut_method(name, which) && which >= kStrDowncase;
   // byteslice, index and rindex take one or two arguments (mrbbc_str_idx, by its code)
   const bool str_idx = !has_blk && (n == 1 || n == 2) && k == 0 && str_idx_method(name, which);
   // center, ljust and rjust take the width and an optional pad String (mrbbc_str_justify, by its code)
@@ -2182,7 +2189,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // to_h of an Array of [key, value] pairs (or a Hash, which is its own to_h), and a blockless each_with_index, which is
   // the array of [element, index] pairs here (mrbbc_ary_to_h, mrbbc_ary_each_with_index); see the runtime for the limit
   const bool to_h_pairs = !has_blk && n == 0 && k == 0 && name == "to_h";
-  const bool enum_pairs = !has_blk && n == 0 && k == 0 && name == "each_with_index";
+  const bool enum_pairs = !has_blk && n == 0 && k == 0 &&
+      (name == "each_with_index" || (name == "with_index" && sh.char_index_sites.count({&c.irep, in.pc}) != 0));
   // any? without a block: a truthy element of an Array, or a non-empty Hash (mrbbc_any)
   const bool any_plain = !has_blk && n == 0 && k == 0 && name == "any?";
   // call (and .()) with positional arguments on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
@@ -2297,7 +2305,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
+      !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
@@ -2412,6 +2420,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (str_mut) {
     // strip, lstrip, rstrip and the case mappings of R[a], and their bang forms, which mutate the receiver in place
     c.line("(eval (call void &\"mrbbc_str_mut\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(which) + ")))");
+  } else if (str_case_opt) {
+    // a case mapping of R[a] with its options R[a+1..a+n] (a vector, the receiver first, as start_with?'s)
+    const CallArgs ca = emit_call_args(c, "caseargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_str_case_opts\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
+           ") (const int " + num(which) + ")))");
   } else if (str_idx) {
     // byteslice, index and rindex of R[a] (one or two arguments; the second is R[a] itself when absent, as round's is)
     c.line("(eval (call void &\"mrbbc_str_idx\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
@@ -4618,9 +4631,29 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
         }
         // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
-        // select of the same register, the chains of the native worlds). Any other use is refused, not approximated.
+        // select of the same register, the chains of the native worlds). Any other use is refused, not approximated. A
+        // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
+        // Hash of with to_h (`KEYS.each_char.with_index.to_h`), consumes it too: the three are the [char, index] pairs
+        // and their Hash (char_index_sites, enum_pairs).
         if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
           bool consumed = false;
+          auto send0_on = [&](std::size_t j, const char *want) {
+            return j < insns.size() && insns[j].op == mrb::OP_SEND0 && insns[j].args.size() >= 2 &&
+                   insns[j].args[0] == x[0] && method_name(insns[j].args[1]) == want && sh.defined.count(want) == 0;
+          };
+          if ((send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) && send0_on(idx + 2, "to_h")) {
+            bool landing = false;
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[idx + 2].pc) landing = true;
+            }
+            if (!landing) {
+              consumed = true;
+              if (method_name(insns[idx + 1].args[1]) == "with_index") sh.char_index_sites.insert({&irep, insns[idx + 1].pc});
+            }
+          }
           // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
           for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
             const mrb::Insn &nx = insns[j];

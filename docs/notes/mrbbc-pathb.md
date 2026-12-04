@@ -264,6 +264,28 @@ predicates replaced by named helpers) and `Email.site_title` against the complet
 204 comparisons. The references pin UTF-8, since the locale changes how CRuby reads ARGV; see
 `tests/mrbbc/discourse/README.md`.
 
+`tests/bc2cpp/mrbbc_discourse_numeric.rb` and `tests/bc2cpp/mrbbc_discourse_text.rb` compile four more pinned files whole and
+unchanged, with no method extracted or adapted: `lib/color_math.rb`, `lib/base62.rb` and `lib/gaps.rb` (129 cases, 774
+comparisons) and `lib/text_cleaner.rb` (112 cases, 672 comparisons, with a `SiteSetting` configuration fixture, plus 3
+native checks of the case-mapping boundary). Both compare typed, length-prefixed output with CRuby on the same files in three
+layouts with default/stress GC. They needed:
+- Blockless `Array#minmax`: `[min, max]` by the blockless `min`'s and `max`'s comparisons (`tests/mrbbc/lower/ary_minmax.rb`).
+- `s.each_char.with_index.to_h` (and `each_char.each_with_index.to_h`): the blockless `each_char` is accepted when the next two
+  instructions are that blockless `with_index`/`each_with_index` and `to_h` on its register, with no jump landing between;
+  the three give the Hash of each character and its index (`char_index_sites`; `each_char_with_index_to_h.rb`). Any other
+  use of a blockless `with_index` or `each_char` is still refused.
+- `Regexp::IGNORECASE`, `EXTENDED` and `MULTILINE` (1, 2, 4), the option bits `Regexp.new` reads (`regexp_option_consts.rb`).
+  The other Onigmo option constants are not provided.
+- The case mappings with CRuby's options (`downcase(:turkic)`, `upcase(:ascii)`, `downcase(:fold)`, `capitalize(:turkic,
+  :lithuanian)`, the bang forms; `mrbbc_str_case_opts`). Options are checked with CRuby's messages before a bang form's
+  FrozenError. `:ascii`, or a receiver that is not UTF-8, maps ASCII letters only. Otherwise the receiver must be valid UTF-8
+  ("input string invalid"), ASCII letters map with `:turkic`'s dotted/dotless I, U+0130 and U+0131 map as CRuby maps them,
+  characters of caseless blocks (checked against CRuby 4.0.6 for every option) are unchanged, and any other non-ASCII
+  character raises NotImplementedError rather than being left unmapped (`str_case_options.rb`, `rterr/str_case_option_*`).
+  The case mappings without an option stay ASCII-only, as the pinned mruby's are, so TextCleaner's inputs change case only
+  in ASCII letters and in U+0130/U+0131.
+Unicode case mapping in general, Enumerators, and the Rails-dependent `Slug`, `Enum` and `ImageSizer` remain outside.
+
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated
 upstream builder: 8 cases, 48 comparisons. The patched class-variable guard is compiled too (see above); see `tests/mrbbc/discourse/README.md`.

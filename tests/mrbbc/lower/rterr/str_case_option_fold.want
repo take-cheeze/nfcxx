@@ -1,0 +1,1 @@
+option :fold only allowed for downcasing (ArgumentError)

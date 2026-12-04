@@ -1,0 +1,1 @@
+String#downcase with an option of the character U+00C9 is not lowered yet (NotImplementedError)

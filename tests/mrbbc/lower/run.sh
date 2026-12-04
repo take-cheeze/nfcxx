@@ -45,7 +45,10 @@
 # answers have a .want too: require_noop (a require is a no-op giving false), rterr/require_type, rterr/kernel_eval and
 # rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/file_binread_unhosted (host I/O
 # without the libuv runtime); optcarrot_core_more is CRuby's run (the pinned build has no Integer#[], String#sum or
-# Hash#compare_by_identity).
+# Hash#compare_by_identity). The case-mapping options (str_case_options and rterr/str_case_option_*: the pinned mruby's
+# case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
+# NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
+# FrozenError text.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
