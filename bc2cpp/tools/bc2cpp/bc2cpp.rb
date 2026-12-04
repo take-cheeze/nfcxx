@@ -2373,6 +2373,10 @@ BC2CPP_MAIN = lambda do
     #endif
       bc2cpp_declaration_violation(M, mrb_format(M, "declaration violation: %s was assigned %T, declared %s", ivar, value, declared));
     }
+    [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_nil_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
+      if (mrb_nil_p(value)) return;
+      bc2cpp_declared_ivar_violation(M, value, ivar, declared);
+    }
     // Kernel#lambda flags a copy of the RProc strict after the block was built.
     static inline bool bc2cpp_proc_strict_p(mrb_state* M) {
       const struct RProc* p = M->c->ci->proc;
