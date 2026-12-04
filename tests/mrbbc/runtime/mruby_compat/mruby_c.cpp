@@ -88,6 +88,12 @@ mrb_value nfcx_c_string_type(mrb_state *M, mrb_value v) {
   if (mrb_nil_p(result)) nfcx_type_error(v, "String");
   return result;
 }
+const char *nfcx_c_sym_name(mrb_sym sym) { return nfcx_sym_name(sym); }
+mrb_value nfcx_c_type_convert(mrb_state *M, mrb_value v, int tag, mrb_sym method) {
+  const char *type = tag == MRB_TT_DATA ? "Data" : tag == MRB_TT_STRING ? "String" : tag == MRB_TT_ARRAY ? "Array"
+                     : tag == MRB_TT_HASH ? "Hash" : "Object";
+  return nfcx_c_convert_type(M, v, tag, type, nfcx_sym_name(method));
+}
 mrb_value nfcx_c_convert_type(mrb_state *M, mrb_value v, int tag, const char *type, const char *method) {
   if (mrb_type(v) == tag || (tag == MRB_TT_DATA && mrb_data_p(v))) return v;
   v = mrb_funcall(M, v, method, 0);
