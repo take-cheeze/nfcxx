@@ -43,8 +43,8 @@ long mrbbc_uv_write(int fd, const char *data, unsigned int size) {
 int mrbbc_uv_test(const char *path, const char *method) {
   uv_fs_t req;
   int result;
-  if (strcmp(method, "executable?") == 0) {
-    result = uv_fs_access(NULL, &req, path, 1 /* X_OK */, NULL);
+  if (strcmp(method, "executable?") == 0 || strcmp(method, "readable?") == 0) {
+    result = uv_fs_access(NULL, &req, path, strcmp(method, "readable?") == 0 ? 4 /* R_OK */ : 1 /* X_OK */, NULL);
     uv_fs_req_cleanup(&req);
     return result == 0;
   }

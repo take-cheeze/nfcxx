@@ -14,18 +14,27 @@ if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! c
   exit 77
 fi
 (cd "$root/lean" && lake build NfcxxIR LeanPathB >/dev/null) || { echo "FAIL: lake build"; exit 1; }
+export LEANPATHB_SKIP_LAKE=1
 
-fail=0
-n=0
+resdir=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-proofs-XXXXXX")
+trap 'rm -rf "$resdir"' EXIT
+pids=()
+entries=()
+
 check_entry() {
-  local entry=$1 want=$2 got
-  got=$(QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" "$src/Proofs.lean" "$entry" 2>&1) || {
-    echo "FAIL $entry: $got"; fail=1; return
-  }
-  if [ "$got" != "$want" ]; then
-    echo "FAIL $entry: got [$got], want [$want]"; fail=1; return
-  fi
-  n=$((n + 1))
+  local entry=$1 want=$2
+  entries+=("$entry")
+  (
+    local got
+    if ! got=$(QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" "$src/Proofs.lean" "$entry" 2>&1); then
+      echo "FAIL $entry: $got" > "$resdir/$entry.fail"; exit 0
+    fi
+    if [ "$got" != "$want" ]; then
+      echo "FAIL $entry: got [$got], want [$want]" > "$resdir/$entry.fail"; exit 0
+    fi
+    : > "$resdir/$entry.ok"
+  ) &
+  pids+=($!)
 }
 
 check_entry runDecComb 1169
@@ -42,6 +51,23 @@ check_entry runUInt 21400
 check_entry runJitIntSelfhost 32
 check_entry runParseRoundtrip 1
 check_entry runDecodeSelfhost 1113
+check_entry runSemSelfhost 42
+check_entry runJitTypedSelfhost 1
+
+for p in "${pids[@]}"; do wait "$p"; done
+fail=0
+n=0
+for entry in "${entries[@]}"; do
+  if [ -f "$resdir/$entry.fail" ]; then
+    cat "$resdir/$entry.fail"
+    fail=1
+  elif [ -f "$resdir/$entry.ok" ]; then
+    n=$((n + 1))
+  else
+    echo "FAIL $entry: missing result"
+    fail=1
+  fi
+done
 
 if [ "$fail" -ne 0 ]; then
   echo "lean-pathb/proofs: FAILED"

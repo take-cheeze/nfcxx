@@ -795,6 +795,14 @@ jobs:
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+          # The fibers' Thumb-2 switch and heap stacks (microcontrollers such as the Cortex-M4F): armhf under qemu-arm, and
+          # the runtime compiled for bare-metal Cortex-M with newlib.
+          - name: fibers on 32-bit Arm (qemu)
+            run: |
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user \
+                gcc-arm-none-eabi libnewlib-arm-none-eabi
+              tests/mrbbc/runtime/fiber_arm.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -834,7 +842,7 @@ jobs:
 
       - name: Summary
         if: always()
-        run: grep -E '^(mrbbc-[a-z]+|gc_test)' "$RUNNER_TEMP/mrbbc.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+        run: grep -E '^(mrbbc-[a-z-]+|gc_test|fiber_test)' "$RUNNER_TEMP/mrbbc.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
 
   # The bc2cpp jobs below run when a path they build from changes, as the bc2cpp workflow's own path filter did, and on a manual
   # run; the weekly run is mrbc-snapshot alone. `changed` is true on the schedule and dispatch events, and on a push or pull
@@ -1029,6 +1037,10 @@ jobs:
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
+          # The native worlds run serially within a shard and are the longest commands: three shards, started first.
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/3
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/3
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/3
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
@@ -1077,7 +1089,6 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_errinfo.rb
           bundle exec ruby tests/bc2cpp/mrbbc_lexical_consts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hash_map.rb
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc
           bundle exec ruby tests/bc2cpp/mrbbc_world_runner.rb
           NFCXX_SANITIZE_BACKEND=mrbbc bash tests/driver-sanitize/run.sh
           NFCXX_SANITIZE_BACKEND=ruby bash tests/driver-sanitize/run.sh
@@ -1201,7 +1212,7 @@ jobs:
       - name: World checkout
         run: tests/bc2cpp/world.sh
 
-      - uses: nixbuild/nix-quick-install-action@v35
+      - uses: nixbuild/nix-quick-install-action@v36
       - name: Restore and cache Nix store
         uses: nix-community/cache-nix-action@v7
         with:
