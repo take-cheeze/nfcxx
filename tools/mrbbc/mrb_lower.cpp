@@ -4506,15 +4506,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_str_new\" " + c.reg(x[0]) + " @\"" + item + "\" (const long 4)))");
           break;
         }
-        // Kernel#puts of a self call the program does not define: the arguments are printed by the runtime (mrbbc_puts),
-        // and the call is nil. Once $stdout is set to a value of the program's, they are its puts or print (a program method:
-        // the unwind check follows)
-        if ((name == "puts" || name == "print") && sh.defined.count(name) == 0 && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+        // A receiver's print/puts overrides Kernel output only on that receiver; once $stdout is set to a program value,
+        // they dispatch to its puts/print (a program method: the unwind check follows).
+        if ((name == "puts" || name == "print") && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const bool dispatch = sh.defined.count(name) != 0;
+          if (dispatch) {
+            const std::string id = c.fresh();
+            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
+                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "outnil" + std::to_string(in.pc)), ca.argc, ca.kw);
+            emit_unwind_check(c);
+            const std::string missing = c.fresh();
+            c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + missing + " (then");
+          }
           c.line("(eval (call void &\"" + std::string(name == "puts" ? "mrbbc_puts" : "mrbbc_kernel_print") + "\" " + ca.argv + " " +
                  ca.argc + "))");
           emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
+          if (dispatch) c.line("))");
           break;
         }
         // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the
