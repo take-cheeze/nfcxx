@@ -82,7 +82,8 @@ suite.check('lists without core_undef_left_out read it as empty', lists.core_und
 
 # The helpers as the generated code has them (codegen_emit.rb's template), compiled without the verify branch.
 template = File.read(File.expand_path('../../tools/bc2cpp/codegen_emit.rb', __dir__))
-helper = template[%r{^( *)// UNDEF_LEFT_OUT: removes.*?\n\1\[\[maybe_unused\]\] static void bc2cpp_left_out_undef.*?\n\1\}\n}m]
+# The helper and the macro after it that names it (NAME_LITERALS: the name is a symbol at the call).
+helper = template[%r{^( *)// UNDEF_LEFT_OUT: removes.*?\n\1\[\[maybe_unused\]\] static void bc2cpp_left_out_undef.*?\n\1\}\n\1#define bc2cpp_left_out_undef\(.*?\n}m]
 suite.check('the codegen template defines bc2cpp_left_out_undef', !helper.nil?)
 
 runtime = Bc2cppFixtureRuntime

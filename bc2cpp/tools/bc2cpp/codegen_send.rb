@@ -2226,11 +2226,11 @@ class CodeGen
     out << vm_cache_bind('bc2cpp_owner_class_bind', state, 'OWNER_CLASS_CACHE')
     unless entries.empty?
       out << <<~CPP
-        [[gnu::noinline]] static struct RClass* bc2cpp_owner_class_lookup(mrb_state* M, const char* const* path, int n) {
+        [[gnu::noinline]] static struct RClass* bc2cpp_owner_class_lookup(mrb_state* M, #{owner_path_elem}* path, int n) {
           bc2cpp_owner_class_bind(M);
           mrb_value v = mrb_obj_value(M->object_class);
           for (int i = 0; i < n; ++i) {
-            mrb_sym s = mrb_intern_cstr(M, path[i]);
+            mrb_sym s = #{SymbolCache.sym_tables? ? 'path[i]' : 'mrb_intern_cstr(M, path[i])'};
             if (!#{defined}(M, v, s)) return nullptr;
             v = mrb_const_get(M, v, s);
           }
@@ -2247,7 +2247,7 @@ class CodeGen
         static inline struct RClass* bc2cpp_owner_class_#{i}(mrb_state* M) {
           struct RClass* c = #{owner_slot_ref(i)};
           if (!c) {
-            static const char* const path[] = {#{path.map { |seg| "\"#{seg}\"" }.join(', ')}};
+            #{owner_path_decl('path', path)};
             c = #{owner_slot_ref(i)} = bc2cpp_owner_class_lookup(M, path, #{path.size});
           }
           return c;
@@ -2293,6 +2293,17 @@ class CodeGen
     [ProgramClassSlots.state_name(digest), clear]
   end
 
+  # SYM_TABLES (SymbolCache.sym_tables?): an owner's path is symbols, spelled MRB_PRESYM_CE("Seg") so the names stay
+  # in the text StaticDispatchRegistrations#guarded_owner_calls reads; otherwise strings, interned on lookup.
+  def owner_path_elem
+    SymbolCache.sym_tables? ? 'const mrb_sym' : 'const char* const'
+  end
+
+  def owner_path_decl(name, path)
+    segs = path.map { |seg| SymbolCache.sym_tables? ? SymbolCache.ce_expr(seg) : "\"#{seg}\"" }
+    "static #{owner_path_elem} #{name}[] = {#{segs.join(', ')}}"
+  end
+
   # CLASS_TEST_FUSE: a getter per owner made each guard two calls (the getter -Os keeps out of line, then
   # bc2cpp_class_is). Here bc2cpp_owner_class_N(M) is a bc2cpp_owner_ref naming slot N: passed to bc2cpp_class_is it
   # selects the overload that makes one indexed call (bc2cpp_is_owner, the same slot fill then the same test), and
@@ -2309,9 +2320,9 @@ class CodeGen
     raise 'CLASS_TEST_FUSE: owner slots are not 0...n' unless entries.all? { |_, slot| slot[:index] < paths.size }
 
     paths.each do |i, path|
-      out << "static const char* const bc2cpp_owner_class_path_#{i}[] = {#{path.map { |seg| "\"#{seg}\"" }.join(', ')}};\n"
+      out << "#{owner_path_decl("bc2cpp_owner_class_path_#{i}", path)};\n"
     end
-    out << "static const char* const* const bc2cpp_owner_class_paths[] = {" \
+    out << "static #{owner_path_elem}* const bc2cpp_owner_class_paths[] = {" \
            "#{paths.map { |i, _| "bc2cpp_owner_class_path_#{i}" }.join(', ')}};\n"
     out << "static const unsigned char bc2cpp_owner_class_path_lens[] = {#{paths.map { |_, path| path.size }.join(', ')}};\n"
     out << <<~CPP
@@ -2501,10 +2512,10 @@ class CodeGen
       # A value entry (CONST_VALUE_CACHE) stores whatever the one binding holds.
       fill = if slot[:paths]
                sym = "mrb_intern_cstr(M, \"#{slot[:name]}\")"
-               tests = slot[:paths].map { |path| "bc2cpp_const_path_has(M, \"#{path}\", #{sym})" }
+               tests = slot[:paths].map { |path| "bc2cpp_const_path_has(M, #{const_path_arg(path)}, #{sym})" }
                scope = slot[:scope] == ['Object'] ? [] : slot[:scope]
                unless scope.empty?
-                 tests << "bc2cpp_const_path_has(M, \"#{scope[0...-1].join('::')}\", mrb_intern_cstr(M, \"#{scope.last}\"))"
+                 tests << "bc2cpp_const_path_has(M, #{const_path_arg(scope[0...-1].join('::'))}, mrb_intern_cstr(M, \"#{scope.last}\"))"
                end
                tests.join(' && ')
              elsif slot[:value]
@@ -2527,7 +2538,29 @@ class CodeGen
 
   # CONST_BINDING_CACHE's path test: the binding at +path+ ("" is Object) exists, each segment and the name read from
   # its scope's own table only (mrb_const_defined_at on Object would also search Object's mixins).
+  # SYM_TABLES: bc2cpp_const_path_has's path as its symbols (`{}` is Object) instead of an "A::B" string to split.
+  def const_path_arg(path)
+    return "\"#{path}\"" unless SymbolCache.sym_tables?
+
+    "{#{path.split('::').map { |seg| SymbolCache.sym_expr(seg) }.join(', ')}}"
+  end
+
   def emit_const_path_test
+    if SymbolCache.sym_tables?
+      return <<~CPP
+        #include <initializer_list>
+        static bool bc2cpp_const_path_has(mrb_state* M, std::initializer_list<mrb_sym> path, mrb_sym name) {
+          mrb_value scope = mrb_obj_value(M->object_class);
+          for (mrb_sym seg : path) {
+            if (!mrb_iv_defined(M, scope, seg)) return false;
+            scope = mrb_iv_get(M, scope, seg);
+            if (!mrb_class_p(scope) && !mrb_module_p(scope)) return false;
+          }
+          return mrb_iv_defined(M, scope, name);
+        }
+      CPP
+    end
+
     <<~CPP
       static bool bc2cpp_const_path_has(mrb_state* M, const char* path, mrb_sym name) {
         mrb_value scope = mrb_obj_value(M->object_class);

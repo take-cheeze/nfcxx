@@ -204,7 +204,7 @@ static mrb_value bc2cpp_sort_dyn(mrb_state* M,
     return;
   done = true;
   bc2cpp_catch_builtins(M);
-  mrb_func_t sort_bang = bc2cpp_fiber_cfunc(M, M->array_class, "sort!");
+  mrb_func_t sort_bang = bc2cpp_fiber_cfunc(M, M->array_class, mrb_intern_lit(M, "sort!"));
   if (sort_bang)
     bc2cpp_dyn_register((void*)sort_bang, bc2cpp_sort_dyn, 0, 0);
 }

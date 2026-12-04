@@ -212,16 +212,19 @@ class CodeGen
     out = +"// OWNER_METHOD_REGISTRATION -- see bc2cpp.rb's own emit_owner_registrations comment.\n"
     if needs_private_class_method
       out << <<~CPP
-        [[maybe_unused]] static void bc2cpp_define_private_class_method(mrb_state* M, struct RClass* c, const char* name, mrb_func_t func, mrb_aspec aspec) {
+        [[maybe_unused]] static void bc2cpp_define_private_class_method_id(mrb_state* M, struct RClass* c, mrb_sym name, mrb_func_t func, mrb_aspec aspec) {
           int ai = mrb_gc_arena_save(M);
           struct RClass* sc = mrb_singleton_class_ptr(M, mrb_obj_value(c));
           mrb_method_t m;
           MRB_METHOD_FROM_FUNC(m, func);
           m.flags |= aspec;
           MRB_METHOD_SET_VISIBILITY(m, MRB_METHOD_PRIVATE_FL);
-          mrb_define_method_raw(M, sc, mrb_intern_cstr(M, name), m);
+          mrb_define_method_raw(M, sc, name, m);
           mrb_gc_arena_restore(M, ai);
         }
+        // NAME_LITERALS: a literal name is a symbol at the call (mrb_intern_lit: a constant without presym names).
+        #define bc2cpp_define_private_class_method(M, c, name, func, aspec) \\
+          bc2cpp_define_private_class_method_id(M, c, mrb_intern_lit(M, name), func, aspec)
       CPP
     end
     # LEFT_OUT: what stands in for an entry the build leaves out of the tables. A verify build registers the stub
@@ -246,22 +249,21 @@ class CodeGen
         }
         #endif
         // LEFT_OUT_NATIVES: the class at `path` under Object, or NULL when some segment is not defined.
-        [[maybe_unused]] static struct RClass* bc2cpp_native_owner(mrb_state* M, const char* const* path, int n) {
+        [[maybe_unused]] static struct RClass* bc2cpp_native_owner(mrb_state* M, const mrb_sym* path, int n) {
           mrb_value v = mrb_obj_value(M->object_class);
           for (int i = 0; i < n; i++) {
-            mrb_sym id = mrb_intern_cstr(M, path[i]);
+            mrb_sym id = path[i];
             if (!mrb_const_defined_at(M, v, id)) return NULL;
             v = mrb_const_get(M, v, id);
           }
           return mrb_class_ptr(v);
         }
-        [[maybe_unused]] static void bc2cpp_left_out(mrb_state* M, struct RClass* c, const char* name, mrb_bool singleton) {
+        [[maybe_unused]] static void bc2cpp_left_out_id(mrb_state* M, struct RClass* c, mrb_sym id, mrb_bool singleton) {
         #if defined(BC2CPP_UNREGISTERED_VERIFY)
-          if (singleton) mrb_define_class_method(M, c, name, bc2cpp_unregistered_stub, MRB_ARGS_ANY());
-          else mrb_define_method(M, c, name, bc2cpp_unregistered_stub, MRB_ARGS_ANY());
+          if (singleton) mrb_define_class_method_id(M, c, id, bc2cpp_unregistered_stub, MRB_ARGS_ANY());
+          else mrb_define_method_id(M, c, id, bc2cpp_unregistered_stub, MRB_ARGS_ANY());
         #else
           struct RClass* owner = singleton ? mrb_class_ptr(mrb_singleton_class(M, mrb_obj_value(c))) : c;
-          mrb_sym id = mrb_intern_cstr(M, name);
           // Only a definition on the owner itself: an inherited one belongs to another entry.
           struct RClass* definer = owner;
           mrb_method_t m = bc2cpp_find_method(M, &definer, id);
@@ -271,6 +273,7 @@ class CodeGen
         #endif
         #endif
         }
+        #define bc2cpp_left_out(M, c, name, singleton) bc2cpp_left_out_id(M, c, mrb_intern_lit(M, name), singleton)
         // LEFT_OUT_TABLE (CodeGen#left_out_table): what the bc2cpp_left_out calls of one registration half did, as one
         // const stream. Per owner: {flags, n, n path syms, count, count name syms}; flags 1 a singleton entry, 2 an
         // owner the build may not define (a native's, as bc2cpp_native_owner); 0xffff ends it.
@@ -326,17 +329,17 @@ class CodeGen
           *want = MRB_METHOD_UNDEF_P(m) ? 0 : id;
           return 1;
         }
-        [[maybe_unused]] static void bc2cpp_left_out_undef(mrb_state* M, struct RClass* c, const char* name, mrb_bool singleton) {
+        [[maybe_unused]] static void bc2cpp_left_out_undef_id(mrb_state* M, struct RClass* c, mrb_sym id, mrb_bool singleton) {
         #if defined(BC2CPP_UNREGISTERED_VERIFY)
-          bc2cpp_left_out(M, c, name, singleton);
+          bc2cpp_left_out_id(M, c, id, singleton);
         #else
           struct RClass* owner = singleton ? mrb_class_ptr(mrb_singleton_class(M, mrb_obj_value(c))) : c;
-          mrb_sym id = mrb_intern_cstr(M, name);
           mrb_sym found = id;
           mrb_mt_foreach(M, owner, bc2cpp_own_undef_cb, &found);
           if (found == 0) mrb_remove_method(M, owner, id);
         #endif
         }
+        #define bc2cpp_left_out_undef(M, c, name, singleton) bc2cpp_left_out_undef_id(M, c, mrb_intern_lit(M, name), singleton)
       CPP
     end
     # REGISTRATION_SPLIT: the `core_owners` half resolves only classes that exist before any program class body
@@ -700,8 +703,8 @@ class CodeGen
       entries = entries.reject { |_, name| table && call == 'bc2cpp_left_out' && left_out_row(owner, name, optional: true) }
       next if entries.empty?
 
-      path = lexical_scope_path(owner).map { |seg| c_string_literal(seg) }
-      out << "  {\n    static const char* const path[] = {#{path.join(', ')}};\n"
+      path = lexical_scope_path(owner).map { |seg| "mrb_intern_lit(M, #{c_string_literal(seg)})" }
+      out << "  {\n    const mrb_sym path[] = {#{path.join(', ')}};\n"
       out << "    if (struct RClass* c = bc2cpp_native_owner(M, path, #{path.size})) {\n"
       entries.each do |_, name|
         out << "      // #{owner}##{name} (native) left unregistered: statically dispatched only (docs/adr/0203).\n"
@@ -930,7 +933,14 @@ class CodeGen
       segments
     end
     flat = ENV['BC2CPP_INSTANCE_TT_FLAT'] != '0'
-    if flat
+    # SYM_TABLES (SymbolCache.sym_expr): the segments are symbols, 0-ended, when every one has a compile-time spelling.
+    syms = flat && paths.flatten.map { |seg| SymbolCache.sym_expr(seg) }
+    syms = nil unless syms&.all?
+    if syms
+      out << "static const mrb_sym bc2cpp_instance_tt_paths[] = {\n"
+      paths.each { |segments| out << "  #{(segments.map { |seg| SymbolCache.sym_expr(seg) } + ['0']).join(', ')},\n" }
+      out << "  0,\n};\n"
+    elsif flat
       out << "static const char* const bc2cpp_instance_tt_paths[] = {\n"
       paths.each { |segments| out << "  #{(segments.map { |seg| "\"#{seg}\"" } + ['nullptr']).join(', ')},\n" }
       out << "  nullptr,\n};\n"
@@ -946,12 +956,12 @@ class CodeGen
                     struct RClass* found_classes[#{[paths.size, 1].max}];
                     Bc2cppInstanceTtRoots roots = { found_classes, 0 };
                     bool switched = false, inherited = false;
-                    for (const char* const* path = bc2cpp_instance_tt_paths; *path; ++path) {
+                    for (#{syms ? 'const mrb_sym*' : 'const char* const*'} path = bc2cpp_instance_tt_paths; *path; ++path) {
                       mrb_value scope = mrb_obj_value(M->object_class);
                       bool found = true;
                       for (; *path; ++path) {
                         if (!found) continue;
-                        mrb_sym name = mrb_intern_cstr(M, *path);
+                        mrb_sym name = #{syms ? '*path' : 'mrb_intern_cstr(M, *path)'};
                         if (!mrb_const_defined_at(M, scope, name)) { found = false; continue; }
                         scope = mrb_const_get(M, scope, name);
                       }

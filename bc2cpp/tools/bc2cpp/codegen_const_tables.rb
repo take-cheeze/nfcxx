@@ -69,12 +69,17 @@ class CodeGen
     SymbolCache.presym_all
   end
 
+  # SYM_TABLES: the path tests read symbol rows (bc2cpp_const_row_has) instead of interning pooled strings.
+  def const_row_tests?
+    static_const_presym? && SymbolCache.sym_tables?
+  end
+
   def static_const_name_type
     static_const_presym? ? 'mrb_sym' : 'uint16_t'
   end
 
   def static_const_name_expr(name)
-    if static_const_presym? && (macro = PresymSpelling.key(name))
+    if static_const_presym? && (macro = PresymSpelling.key(name) || (SymbolCache.sym_tables? && SymbolCache.ce_expr(name)))
       "(mrb_sym)#{macro}"
     else
       static_const_string(name).to_s
@@ -200,7 +205,10 @@ class CodeGen
                lists[slot[:paths]] ||= begin
                  at = tests.size
                  tests << slot[:paths].size
-                 slot[:paths].each { |path| tests << static_const_string(path) }
+                 # SYM_TABLES: a path is a scope row of symbols (static_const_scope), not a pooled "A::B" string.
+                 slot[:paths].each do |path|
+                   tests << (const_row_tests? ? static_const_scope(path.empty? ? ['Object'] : path.split('::')) : static_const_string(path))
+                 end
                  at
                end
              elsif slot[:value]
@@ -232,11 +240,26 @@ class CodeGen
                "  }\n" \
                "  return true;\n" \
                "}\n"
+        if const_row_tests?
+          # CONST_BINDING_CACHE's path test over a scope row: as bc2cpp_const_path_has, the binding at the row's path.
+          out << "static bool bc2cpp_const_row_has(mrb_state* M, int at, mrb_sym name) {\n" \
+                 "  const #{static_const_name_type}* row = bc2cpp_const_scopes + at;\n" \
+                 "  int n = (int)*row++;\n" \
+                 "  mrb_value scope = mrb_obj_value(M->object_class);\n" \
+                 "  for (int i = 0; i < n; ++i) {\n" \
+                 "    mrb_sym seg = #{static_const_name_sym('row[i]')};\n" \
+                 "    if (!mrb_iv_defined(M, scope, seg)) return false;\n" \
+                 "    scope = mrb_iv_get(M, scope, seg);\n" \
+                 "    if (!mrb_class_p(scope) && !mrb_module_p(scope)) return false;\n" \
+                 "  }\n" \
+                 "  return mrb_iv_defined(M, scope, name);\n" \
+                 "}\n"
+        end
       end
       path_test = if paths
                     "    const uint16_t* t = bc2cpp_cconst_tests + row.test;\n" \
                     "    keep = true;\n" \
-                    "    for (int n = *t++; keep && n > 0; --n) keep = bc2cpp_const_path_has(M, bc2cpp_const_strings + *t++, name);\n" \
+                    "    for (int n = *t++; keep && n > 0; --n) keep = #{const_row_tests? ? 'bc2cpp_const_row_has(M, *t++, name)' : 'bc2cpp_const_path_has(M, bc2cpp_const_strings + *t++, name)'};\n" \
                     "    keep = keep && bc2cpp_const_scope_has(M, row.scope);\n"
                   else
                     "    keep = false;\n"

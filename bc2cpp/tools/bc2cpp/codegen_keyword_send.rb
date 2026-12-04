@@ -124,7 +124,8 @@ class CodeGen
     # "not passed" arm applies only to optional keywords.
     kw_args = kw_table.flat_map do |kw|
       if splat
-        key = c_string_literal(kw[:name].to_s)
+        # NAME_LITERALS: the key is a symbol at the call (mrb_intern_lit: a constant without presym names).
+        key = "mrb_intern_lit(M, #{c_string_literal(kw[:name].to_s)})"
         req = kw[:required] ? 'true' : 'false'
         val = "bc2cpp_kwsplat_value(M, bc2cpp_kwd, #{key}, #{req})"
         next kw[:required] ? [val] : [val, "bc2cpp_kwsplat_has(M, bc2cpp_kwd, #{key})"]
@@ -185,9 +186,9 @@ class CodeGen
 
     # The hash is converted once, and every key must be one the callee declares (an unknown key is the ArgumentError
     # the interpreter raises).
-    names = kw_table.map { |k| c_string_literal(k[:name].to_s) }
+    names = kw_table.map { |k| "mrb_intern_lit(M, #{c_string_literal(k[:name].to_s)})" }
     check_names = names.empty? ? 'nullptr' : 'bc2cpp_kwsplat_names'
-    decl = names.empty? ? '' : "    const char* const bc2cpp_kwsplat_names[] = {#{names.join(', ')}};\n"
+    decl = names.empty? ? '' : "    const mrb_sym bc2cpp_kwsplat_names[] = {#{names.join(', ')}};\n"
     "  {\n    mrb_value bc2cpp_kwd = bc2cpp_kwsplat_hash(M, #{splat});\n#{decl}" \
       "    bc2cpp_kwsplat_check(M, bc2cpp_kwd, #{check_names}, #{names.size});\n" \
       "#{note}  #{call}\n  }\n"

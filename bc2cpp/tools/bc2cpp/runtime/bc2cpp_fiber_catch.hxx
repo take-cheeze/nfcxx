@@ -121,7 +121,7 @@ static mrb_value bc2cpp_throw_dyn(mrb_state* M,
   if (!MRB_METHOD_UNDEF_P(method) && MRB_METHOD_PROC_P(method) &&
       !MRB_PROC_CFUNC_P(MRB_METHOD_PROC(method)))
     bc2cpp_dyn_register((void*)MRB_METHOD_PROC(method), bc2cpp_catch_dyn, 0, 1);
-  mrb_func_t throw_func = bc2cpp_fiber_cfunc(M, kernel, "throw");
+  mrb_func_t throw_func = bc2cpp_fiber_cfunc(M, kernel, mrb_intern_lit(M, "throw"));
   if (throw_func)
     bc2cpp_dyn_register((void*)throw_func, bc2cpp_throw_dyn, 1, 2);
 }

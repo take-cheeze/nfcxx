@@ -66,9 +66,12 @@ module OwnerSetShare
 
   def definitions(key, mid, level, list)
     k = "0x#{key}"
-    "inline const char* const bc2cpp_owner_sn_#{k}[] = { #{list}, nullptr };\n" \
+    # OWNER_SYM_PATHS (symbol_cache.rb): the list as owner paths, parsed while compiling.
+    names, at = defined?(SymbolCache) && SymbolCache.sym_tables? ? ["inline constexpr auto bc2cpp_owner_sn_#{k} = bc2cpp_owner_paths(#{list});\n", '.data()'] :
+                                          ["inline const char* const bc2cpp_owner_sn_#{k}[] = { #{list}, nullptr };\n", '']
+    "#{names}" \
       "inline bc2cpp_owner_set* bc2cpp_owner_ss_#{k}{};\n" \
-      "inline const bc2cpp_owner_desc bc2cpp_owner_sd_#{k} = { bc2cpp_owner_sn_#{k}, nullptr, &bc2cpp_owner_ss_#{k}, #{mid}, #{level} };\n"
+      "inline const bc2cpp_owner_desc bc2cpp_owner_sd_#{k} = { bc2cpp_owner_sn_#{k}#{at}, nullptr, &bc2cpp_owner_ss_#{k}, #{mid}, #{level} };\n"
   end
 
   def capture_stdout(salt)

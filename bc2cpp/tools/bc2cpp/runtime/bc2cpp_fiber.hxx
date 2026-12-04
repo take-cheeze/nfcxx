@@ -341,17 +341,18 @@ struct Bc2cppRunArgs {
       result;  // the fiber's result when an unwind finished its last frame
 };
 
+// The names are symbols at the call (mrb_intern_lit: a constant in a build without presym names).
 static mrb_value bc2cpp_fiber_iv(mrb_state* M,
                                  mrb_value obj,
-                                 const char* name) {
-  return mrb_iv_get(M, obj, mrb_intern_cstr(M, name));
+                                 mrb_sym name) {
+  return mrb_iv_get(M, obj, name);
 }
 
 static void bc2cpp_fiber_iv_set(mrb_state* M,
                                 mrb_value obj,
-                                const char* name,
+                                mrb_sym name,
                                 mrb_value v) {
-  mrb_iv_set(M, obj, mrb_intern_cstr(M, name), v);
+  mrb_iv_set(M, obj, name, v);
 }
 
 // A break, return or throw passing frames with handlers travels as an exception
@@ -371,10 +372,10 @@ static mrb_value bc2cpp_unwind_new(mrb_state* M,
                                    mrb_value value,
                                    bool to_return) {
   mrb_value u = mrb_obj_new(M, bc2cpp_unwind_class(M), 0, nullptr);
-  bc2cpp_fiber_iv_set(M, u, "__target__", mrb_cptr_value(M, target));
-  bc2cpp_fiber_iv_set(M, u, "__value__", value);
-  bc2cpp_fiber_iv_set(M, u, "__return__", mrb_bool_value(to_return));
-  bc2cpp_fiber_iv_set(M, u, "__ran__", mrb_false_value());
+  bc2cpp_fiber_iv_set(M, u, mrb_intern_lit(M, "__target__"), mrb_cptr_value(M, target));
+  bc2cpp_fiber_iv_set(M, u, mrb_intern_lit(M, "__value__"), value);
+  bc2cpp_fiber_iv_set(M, u, mrb_intern_lit(M, "__return__"), mrb_bool_value(to_return));
+  bc2cpp_fiber_iv_set(M, u, mrb_intern_lit(M, "__ran__"), mrb_false_value());
   return u;
 }
 
@@ -392,9 +393,9 @@ static struct RClass* bc2cpp_exit_class(mrb_state* M) {
                                                   mrb_value value,
                                                   mrb_int target) {
   mrb_value e = mrb_obj_new(M, bc2cpp_exit_class(M), 0, nullptr);
-  bc2cpp_fiber_iv_set(M, e, "__site__", mrb_int_value(M, site));
-  bc2cpp_fiber_iv_set(M, e, "__value__", value);
-  bc2cpp_fiber_iv_set(M, e, "__target__", mrb_int_value(M, target));
+  bc2cpp_fiber_iv_set(M, e, mrb_intern_lit(M, "__site__"), mrb_int_value(M, site));
+  bc2cpp_fiber_iv_set(M, e, mrb_intern_lit(M, "__value__"), value);
+  bc2cpp_fiber_iv_set(M, e, mrb_intern_lit(M, "__target__"), mrb_int_value(M, target));
   return e;
 }
 
@@ -403,15 +404,15 @@ static struct RClass* bc2cpp_exit_class(mrb_state* M) {
 }
 
 [[maybe_unused]] static mrb_int bc2cpp_exit_site(mrb_state* M, mrb_value e) {
-  return mrb_integer(bc2cpp_fiber_iv(M, e, "__site__"));
+  return mrb_integer(bc2cpp_fiber_iv(M, e, mrb_intern_lit(M, "__site__")));
 }
 
 [[maybe_unused]] static mrb_int bc2cpp_exit_target(mrb_state* M, mrb_value e) {
-  return mrb_integer(bc2cpp_fiber_iv(M, e, "__target__"));
+  return mrb_integer(bc2cpp_fiber_iv(M, e, mrb_intern_lit(M, "__target__")));
 }
 
 [[maybe_unused]] static mrb_value bc2cpp_exit_value(mrb_state* M, mrb_value e) {
-  return bc2cpp_fiber_iv(M, e, "__value__");
+  return bc2cpp_fiber_iv(M, e, mrb_intern_lit(M, "__value__"));
 }
 
 static bool bc2cpp_frame_is(Bc2cppFiberFrame* frame, const void* target) {
@@ -533,17 +534,17 @@ static int bc2cpp_fiber_unwind(mrb_state* M,
     Bc2cppFiberFrame* frame = fiber->top;
     bool ends_here =
         is_unwind &&
-        bc2cpp_frame_is(frame, mrb_cptr(bc2cpp_fiber_iv(M, exc, "__target__")));
+        bc2cpp_frame_is(frame, mrb_cptr(bc2cpp_fiber_iv(M, exc, mrb_intern_lit(M, "__target__"))));
     mrb_value value =
-        ends_here ? bc2cpp_fiber_iv(M, exc, "__value__") : mrb_nil_value();
-    if (ends_here && !mrb_test(bc2cpp_fiber_iv(M, exc, "__return__"))) {
+        ends_here ? bc2cpp_fiber_iv(M, exc, mrb_intern_lit(M, "__value__")) : mrb_nil_value();
+    if (ends_here && !mrb_test(bc2cpp_fiber_iv(M, exc, mrb_intern_lit(M, "__return__")))) {
       args->resume = value;
       return BC2CPP_UNWIND_CONTINUE;
     }
     // The target's own handlers get one go at the unwind.
-    bool offer = !ends_here || !mrb_test(bc2cpp_fiber_iv(M, exc, "__ran__"));
+    bool offer = !ends_here || !mrb_test(bc2cpp_fiber_iv(M, exc, mrb_intern_lit(M, "__ran__")));
     if (ends_here && offer)
-      bc2cpp_fiber_iv_set(M, exc, "__ran__", mrb_true_value());
+      bc2cpp_fiber_iv_set(M, exc, mrb_intern_lit(M, "__ran__"), mrb_true_value());
     if (offer && frame->unwind_into && frame->unwind_into(M, frame, exc)) {
       args->resume = exc;
       return BC2CPP_UNWIND_CONTINUE;
@@ -869,8 +870,8 @@ static mrb_value bc2cpp_fiber_m_alive_p(mrb_state* M, mrb_value self) {
 
 static mrb_func_t bc2cpp_fiber_cfunc(mrb_state* M,
                                      struct RClass* klass,
-                                     const char* name) {
-  mrb_method_t method = bc2cpp_find_method(M, &klass, mrb_intern_cstr(M, name));
+                                     mrb_sym name) {
+  mrb_method_t method = bc2cpp_find_method(M, &klass, name);
   return !MRB_METHOD_UNDEF_P(method) && MRB_METHOD_CFUNC_P(method)
              ? MRB_METHOD_CFUNC(method)
              : nullptr;
@@ -925,7 +926,7 @@ static mrb_value bc2cpp_fiber_s_new(mrb_state* M, mrb_value self) {
 
 static void bc2cpp_fiber_define(mrb_state* M) {
   struct RClass* klass = mrb_define_class(M, "Fiber", M->object_class);
-  mrb_func_t resume = bc2cpp_fiber_cfunc(M, klass, "resume");
+  mrb_func_t resume = bc2cpp_fiber_cfunc(M, klass, mrb_intern_lit(M, "resume"));
   if (resume == bc2cpp_fiber_m_resume)
     return;
   // Without mruby-fiber the runtime is the whole Fiber: its error class and
@@ -934,12 +935,12 @@ static void bc2cpp_fiber_define(mrb_state* M) {
                             mrb_intern_lit(M, "FiberError")))
     mrb_define_class(M, "FiberError", M->eStandardError_class);
   struct RClass* meta = mrb_singleton_class_ptr(M, mrb_obj_value(klass));
-  bc2cpp_fiber_orig_yield = bc2cpp_fiber_cfunc(M, meta, "yield");
+  bc2cpp_fiber_orig_yield = bc2cpp_fiber_cfunc(M, meta, mrb_intern_lit(M, "yield"));
   bc2cpp_fiber_orig_resume = resume;
-  bc2cpp_fiber_orig_alive_p = bc2cpp_fiber_cfunc(M, klass, "alive?");
-  bc2cpp_fiber_orig_transfer = bc2cpp_fiber_cfunc(M, klass, "transfer");
-  bc2cpp_fiber_orig_current = bc2cpp_fiber_cfunc(M, meta, "current");
-  bc2cpp_fiber_orig_new = bc2cpp_fiber_cfunc(M, meta, "new");
+  bc2cpp_fiber_orig_alive_p = bc2cpp_fiber_cfunc(M, klass, mrb_intern_lit(M, "alive?"));
+  bc2cpp_fiber_orig_transfer = bc2cpp_fiber_cfunc(M, klass, mrb_intern_lit(M, "transfer"));
+  bc2cpp_fiber_orig_current = bc2cpp_fiber_cfunc(M, meta, mrb_intern_lit(M, "current"));
+  bc2cpp_fiber_orig_new = bc2cpp_fiber_cfunc(M, meta, mrb_intern_lit(M, "new"));
 #ifdef BC2CPP_ROM_METHOD_TABLES
   // ROM_METHOD_TABLES: the same definitions as const tables (codegen_emit.rb).
   // clang-format off

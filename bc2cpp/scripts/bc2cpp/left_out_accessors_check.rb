@@ -55,7 +55,7 @@ suite.check('an unlisted accessor stays', !left_out.map(&:first).include?('kept'
 suite.check('another gem\'s owner is not this gem\'s to remove', out.scan('bc2cpp_owner_acc_VOther').empty?)
 suite.check('a compiled entry\'s key goes through the compiled entry, once',
             left_out.count { |name, _| name == 'compiled' } == 1)
-suite.check('the left-out runtime is emitted for accessors alone', out.include?('static void bc2cpp_left_out('))
+suite.check('the left-out runtime is emitted for accessors alone', out.include?('static void bc2cpp_left_out_id('))
 suite.check('without ONLY_OWNERS no accessor is touched', !registration.call(nil).include?('bc2cpp_owner_acc_'))
 
 units = lambda do |only_owners|
