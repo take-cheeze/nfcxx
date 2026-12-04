@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,11 @@ typedef struct BigNum {
 } BigNum;
 #endif
 
+typedef struct Flt {
+  Hdr h;
+  double v;
+} Flt;
+
 static Hdr *hdr_of(LO w) { return (Hdr *)(uintptr_t)w; }
 
 static int is_kind(LO w, int64_t kind) { return LEANRT_IS_HEAP(w) && hdr_of(w)->kind == kind; }
@@ -89,11 +95,38 @@ typedef struct FreeCell {
 FreeCell *leanrt_pool_ctor[CELL_MAX_SLOTS + 1];  /* exported: the lowered code pops cells from it inline */
 static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
 
+typedef struct CellSlab {
+  struct CellSlab *next;
+} CellSlab;
+static CellSlab *g_cell_slabs = NULL;
+static char *g_cell_slab = NULL;
+static size_t g_cell_rem = 0;
+#define CELL_SLAB_BYTES ((size_t)1 << 20)
+
 static void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
-  if (slots <= CELL_MAX_SLOTS && lists[slots]) {
-    FreeCell *c = lists[slots];
-    lists[slots] = c->next;
-    return c;
+  if (slots <= CELL_MAX_SLOTS) {
+    if (lists[slots]) {
+      FreeCell *c = lists[slots];
+      lists[slots] = c->next;
+      return c;
+    }
+    size_t aligned = (bytes + 7u) & ~(size_t)7u;
+    if (aligned <= g_cell_rem) {
+      void *p = g_cell_slab;
+      g_cell_slab += aligned;
+      g_cell_rem -= aligned;
+      return p;
+    }
+    char *slab = malloc(CELL_SLAB_BYTES);
+    if (slab) {
+      CellSlab *hdr = (CellSlab *)slab;
+      hdr->next = g_cell_slabs;
+      g_cell_slabs = hdr;
+      size_t hdr_sz = (sizeof(CellSlab) + 7u) & ~(size_t)7u;
+      g_cell_slab = slab + hdr_sz + aligned;
+      g_cell_rem = CELL_SLAB_BYTES - hdr_sz - aligned;
+      return slab + hdr_sz;
+    }
   }
   return malloc(bytes);
 }
@@ -187,7 +220,7 @@ tail_free:;
       if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
     }
     free(a);
-  } else if (h->kind == LEANRT_STRING) {
+  } else if (h->kind == LEANRT_STRING || h->kind == LEANRT_FLOAT) {
     free(h);
   }
 }
@@ -705,6 +738,9 @@ void leanrt_print_value(LO v) {
     case LEANRT_STRING:
       fwrite(str_chars(v), 1, (size_t)str_len(v), stdout);
       break;
+    case LEANRT_FLOAT:
+      printf("%g", ((const Flt *)(uintptr_t)v)->v);
+      break;
     case LEANRT_BIGNUM:
 #ifdef LEANRT_HAVE_GMP
     {
@@ -751,6 +787,87 @@ void leanrt_io_println(LO *dst, LO *argv) {
   fputc('\n', stdout);
   LO unit = LEANRT_BOX(0);
   make_ok(dst, &unit, &world);
+}
+
+void leanrt_io_eprintln(LO *dst, LO *argv) {
+  LO msg = argv[0], world = argv[1];
+  if (is_kind(msg, LEANRT_STRING)) {
+    fwrite(str_chars(msg), 1, (size_t)str_len(msg), stderr);
+    fputc('\n', stderr);
+  } else {
+    leanrt_print_value(msg);
+    fputc('\n', stdout);
+  }
+  LO unit = LEANRT_BOX(0);
+  make_ok(dst, &unit, &world);
+}
+
+static int g_cli_argc = 0;
+static char **g_cli_argv = NULL;
+
+void leanrt_set_cli_args(int argc, char **argv) {
+  g_cli_argc = argc;
+  g_cli_argv = argv;
+}
+
+void leanrt_cli_args(LO *dst, LO *argv) {
+  (void)argv;
+  LO head = LEANRT_BOX(0); /* List.nil */
+  for (int i = g_cli_argc - 1; i >= 1; i--) {
+    const char *s = g_cli_argv[i] ? g_cli_argv[i] : "";
+    LO str = new_str(s, (long)strlen(s), "", 0);
+    Ctor *node = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
+    if (!node) leanrt_panic("out of memory");
+    node->h.rc = 1;
+    node->h.kind = LEANRT_CTOR;
+    node->tag = 1; /* List.cons */
+    node->nfields = 2;
+    node->fields[0] = str;
+    node->fields[1] = head;
+    head = (LO)(uintptr_t)node;
+  }
+  *dst = head;
+}
+
+void leanrt_io_read_file(LO *dst, LO *argv) {
+  LO path_obj = argv[0], world = argv[1];
+  if (is_kind(path_obj, LEANRT_CTOR)) {
+    Ctor *c = (Ctor *)(uintptr_t)path_obj;
+    if (c->nfields >= 1) path_obj = c->fields[0];
+  }
+  if (!is_kind(path_obj, LEANRT_STRING)) leanrt_panic("IO.FS.readFile on a non-String path");
+  const char *path = str_chars(path_obj);
+  FILE *fp = fopen(path, "rb");
+  if (!fp) {
+    const char *msg = strerror(errno);
+    LO emsg = new_str(msg, (long)strlen(msg), "", 0);
+    Ctor *err = (Ctor *)malloc(sizeof(Ctor) + sizeof(LO));
+    Ctor *res = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
+    if (!err || !res) leanrt_panic("out of memory");
+    err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->tag = 18; err->nfields = 1; err->fields[0] = emsg;
+    res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->tag = 1; res->nfields = 2;
+    res->fields[0] = (LO)(uintptr_t)err;
+    res->fields[1] = world;
+    leanrt_inc(&res->fields[1]);
+    *dst = (LO)(uintptr_t)res;
+    return;
+  }
+  if (fseek(fp, 0, SEEK_END) != 0) leanrt_panic("IO.FS.readFile fseek failed");
+  long sz = ftell(fp);
+  if (sz < 0) leanrt_panic("IO.FS.readFile ftell failed");
+  rewind(fp);
+  Str *s = (Str *)malloc(sizeof(Str) + (size_t)sz + 1);
+  if (!s) leanrt_panic("out of memory");
+  s->h.rc = 1;
+  s->h.kind = LEANRT_STRING;
+  s->len = sz;
+  size_t got = sz > 0 ? fread(s->chars, 1, (size_t)sz, fp) : 0;
+  s->chars[got] = '\0';
+  s->len = (long)got;
+  fclose(fp);
+  LO str = (LO)(uintptr_t)s;
+  make_ok(dst, &str, &world);
+  leanrt_dec(&str);
 }
 
 /* IO.sleep: sleep ms milliseconds (a scalar), then return `ok ((), world)`. EINTR retries. */
@@ -814,6 +931,44 @@ void leanrt_capture(LO *dst, long i, LO *v) {
   leanrt_dec(&c->caps[i]);  // release any previous value (UNBOUND is a no-op)
   c->caps[i] = *v;
   leanrt_inc(&c->caps[i]);  // the closure owns a reference now
+}
+
+static inline __attribute__((always_inline)) Clo *fresh_clo(long fn_id, long arity, long ncap) {
+  Clo *c = cell_alloc(g_free_clo, sizeof(Clo) + (size_t)ncap * sizeof(LO), (size_t)ncap);
+  if (!c) leanrt_panic("out of memory");
+  c->h.rc = 1;
+  c->h.kind = LEANRT_CLOSURE;
+  c->fn = fn_id;
+  c->arity = arity;
+  c->ncaps = ncap;
+  return c;
+}
+
+LO leanrt_pap1_v(long fn_id, long arity, LO a) {
+  Clo *c = fresh_clo(fn_id, arity, 1);
+  c->caps[0] = a;
+  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  return (LO)(uintptr_t)c;
+}
+
+LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b) {
+  Clo *c = fresh_clo(fn_id, arity, 2);
+  c->caps[0] = a;
+  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  c->caps[1] = b;
+  if (LEANRT_IS_HEAP(b)) hdr_of(b)->rc++;
+  return (LO)(uintptr_t)c;
+}
+
+LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
+  Clo *c = fresh_clo(fn_id, arity, 3);
+  c->caps[0] = a;
+  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  c->caps[1] = b;
+  if (LEANRT_IS_HEAP(b)) hdr_of(b)->rc++;
+  c->caps[2] = d;
+  if (LEANRT_IS_HEAP(d)) hdr_of(d)->rc++;
+  return (LO)(uintptr_t)c;
 }
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
@@ -1625,6 +1780,62 @@ void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0)
 void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
 void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
 void leanrt_int_natabs(LO *dst, LO *argv) { int_natabs(dst, &argv[0]); }
+
+/* Float helpers (IEEE 754 double boxed as LEANRT_FLOAT). */
+static LO new_flt(double v) {
+  Flt *f = (Flt *)malloc(sizeof(Flt));
+  if (!f) leanrt_panic("out of memory");
+  f->h.rc = 1;
+  f->h.kind = LEANRT_FLOAT;
+  f->v = v;
+  return (LO)(uintptr_t)f;
+}
+
+static double flt_of_lo(LO w) {
+  if (!is_kind(w, LEANRT_FLOAT)) leanrt_panic("float operation on a non-Float value");
+  return ((const Flt *)(uintptr_t)w)->v;
+}
+
+static double int_to_double(const LO *o) {
+  int64_t x;
+  if (small_nat(o, &x)) return (double)x;
+#ifdef LEANRT_HAVE_GMP
+  mpz_t mx;
+  mpz_init(mx);
+  to_mpz(mx, o);
+  double d = mpz_get_d(mx);
+  mpz_clear(mx);
+  return d;
+#else
+  if (is_kind(*o, LEANRT_BIGNUM)) return (double)((const BigNum *)(uintptr_t)*o)->i64;
+  return 0.0;
+#endif
+}
+
+void leanrt_float_add(LO *dst, LO *argv) { *dst = new_flt(flt_of_lo(argv[0]) + flt_of_lo(argv[1])); }
+void leanrt_float_sub(LO *dst, LO *argv) { *dst = new_flt(flt_of_lo(argv[0]) - flt_of_lo(argv[1])); }
+void leanrt_float_mul(LO *dst, LO *argv) { *dst = new_flt(flt_of_lo(argv[0]) * flt_of_lo(argv[1])); }
+void leanrt_float_div(LO *dst, LO *argv) { *dst = new_flt(flt_of_lo(argv[0]) / flt_of_lo(argv[1])); }
+void leanrt_float_pow(LO *dst, LO *argv) { *dst = new_flt(pow(flt_of_lo(argv[0]), flt_of_lo(argv[1]))); }
+void leanrt_float_fmod(LO *dst, LO *argv) { *dst = new_flt(fmod(flt_of_lo(argv[0]), flt_of_lo(argv[1]))); }
+void leanrt_float_floor(LO *dst, LO *argv) { *dst = new_flt(floor(flt_of_lo(argv[0]))); }
+void leanrt_float_neg(LO *dst, LO *argv) { *dst = new_flt(-flt_of_lo(argv[0])); }
+void leanrt_float_ofint(LO *dst, LO *argv) { *dst = new_flt(int_to_double(&argv[0])); }
+void leanrt_float_ofnat(LO *dst, LO *argv) { *dst = new_flt(int_to_double(&argv[0])); }
+void leanrt_float_ofscientific(LO *dst, LO *argv) {
+  double m = int_to_double(&argv[0]);
+  int neg_exp = LEANRT_IS_SCALAR(argv[1]) && LEANRT_UNBOX(argv[1]) != 0;
+  double e = int_to_double(&argv[2]);
+  *dst = new_flt(neg_exp ? (m / pow(10.0, e)) : (m * pow(10.0, e)));
+}
+void leanrt_float_beq(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) == flt_of_lo(argv[1])); }
+void leanrt_float_lt(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) < flt_of_lo(argv[1])); }
+void leanrt_float_le(LO *dst, LO *argv) { set_small(dst, flt_of_lo(argv[0]) <= flt_of_lo(argv[1])); }
+void leanrt_float_tostring(LO *dst, LO *argv) {
+  char buf[64];
+  int n = snprintf(buf, sizeof buf, "%g", flt_of_lo(argv[0]));
+  *dst = new_str(buf, n < 0 ? 0 : (n >= (int)sizeof buf ? (int)sizeof buf - 1 : n), "", 0);
+}
 
 void leanrt_int_tostring(LO *dst, LO *argv) {
   if (!int_negative(&argv[0])) {

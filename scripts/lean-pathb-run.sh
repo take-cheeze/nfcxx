@@ -48,5 +48,5 @@ cc -std=c99 -O2 -pthread $gmp_cflags -c -o "$work/driver.o" "$root/tests/lean-pa
 "$work/lean_lower" "$work/out.lcnf" > "$work/out.ir"
 ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
-cc -rdynamic -o "$work/out.bin" "$work/out.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread
+cc -rdynamic -o "$work/out.bin" "$work/out.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread -lm
 exec "$work/out.bin"

@@ -1885,18 +1885,38 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         refuse("pap of " + tgt.name + " with more captures than parameters not lowered yet");
       std::string dst = reg();
       locp(o.dst, dst);
-      out << "  (eval (call void &\"leanrt_closure\" " << dst << " (const long " << o.a << ") (const long "
-          << tgt.params.size() << ") (const long " << o.args.size() << ")))\n";
-      for (std::size_t i = 0; i < o.args.size(); ++i) {
-        std::string si = reg();
-        if (o.args[i] < 0) {
-          out << "  (let " << si << " (ptr (struct \"LO\")) $\"tmp\")\n";
-          std::string t = reg(), a = reg(), b = reg();
-          out << "  (store long " << si << " (const long 1))\n";
-        } else {
-          locp(o.args[i], si);
+      if (o.args.size() >= 1 && o.args.size() <= 3) {
+        std::vector<std::string> vals;
+        vals.reserve(o.args.size());
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          if (o.args[i] < 0) {
+            vals.push_back("(const long 1)");
+          } else {
+            std::string si = reg(), vi = reg();
+            locp(o.args[i], si);
+            out << "  (let " << vi << " long (load long " << si << "))\n";
+            vals.push_back(vi);
+          }
         }
-        out << "  (eval (call void &\"leanrt_capture\" " << dst << " (const long " << i << ") " << si << "))\n";
+        std::string hn = reg();
+        out << "  (let " << hn << " long (call long &\"leanrt_pap" << o.args.size() << "_v\" (const long "
+            << o.a << ") (const long " << tgt.params.size() << ")";
+        for (const auto &v : vals) out << " " << v;
+        out << "))\n";
+        out << "  (store long " << dst << " " << hn << ")\n";
+      } else {
+        out << "  (eval (call void &\"leanrt_closure\" " << dst << " (const long " << o.a << ") (const long "
+            << tgt.params.size() << ") (const long " << o.args.size() << ")))\n";
+        for (std::size_t i = 0; i < o.args.size(); ++i) {
+          std::string si = reg();
+          if (o.args[i] < 0) {
+            out << "  (let " << si << " (ptr (struct \"LO\")) $\"tmp\")\n";
+            out << "  (store long " << si << " (const long 1))\n";
+          } else {
+            locp(o.args[i], si);
+          }
+          out << "  (eval (call void &\"leanrt_capture\" " << dst << " (const long " << i << ") " << si << "))\n";
+        }
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Apply) {
