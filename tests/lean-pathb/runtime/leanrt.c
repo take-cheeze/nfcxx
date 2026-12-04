@@ -375,6 +375,14 @@ void leanrt_string_bytesize(LO *dst, LO *argv) {
   set_small(dst, str_len(argv[0]));
 }
 
+void leanrt_string_startswith(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING) || !is_kind(argv[1], LEANRT_STRING))
+    leanrt_panic("String.startsWith of a non-String value");
+  long la = str_len(argv[0]), lb = str_len(argv[1]);
+  int ok = la >= lb && (lb == 0 || memcmp(str_chars(argv[0]), str_chars(argv[1]), (size_t)lb) == 0);
+  set_small(dst, ok);
+}
+
 void leanrt_char_tostring(LO *dst, LO *argv) {
   LO empty = new_str("", 0, "", 0);
   LO args[2] = { empty, argv[0] };
@@ -1054,6 +1062,28 @@ void leanrt_string_tonat(LO *dst, LO *argv) {
 #endif
 }
 
+void leanrt_string_toint(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toInt? of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  if (n > 0 && p[0] == '-') {
+    if (n == 1) { *dst = LEANRT_BOX(0); return; }
+    LO rest = new_str(p + 1, n - 1, "", 0);
+    LO opt = 0;
+    leanrt_string_tonat(&opt, &rest);
+    leanrt_dec(&rest);
+    if (!is_kind(opt, LEANRT_CTOR)) { *dst = LEANRT_BOX(0); return; }
+    Ctor *c = (Ctor *)(uintptr_t)opt;
+    LO neg = 0;
+    leanrt_int_neg(&neg, &c->fields[0]);
+    leanrt_dec(&opt);
+    leanrt_ctor1(dst, 1, &neg);
+    leanrt_dec(&neg);
+    return;
+  }
+  leanrt_string_tonat(dst, argv);
+}
+
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
   mpz_t x, y, r;
   mpz_inits(x, y, r, NULL);
@@ -1492,6 +1522,64 @@ void leanrt_nat_shl(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '<')
 void leanrt_nat_shr(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '>'); }
 void leanrt_nat_gcd(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], 'g'); }
 
+void leanrt_nat_pow(LO *dst, LO *argv) {
+  int64_t a, b;
+  if (small_nat(&argv[0], &a) && small_nat(&argv[1], &b)) {
+    if (b == 0) { set_small(dst, 1); return; }
+    if (a == 0) { set_small(dst, 0); return; }
+    if (a == 1) { set_small(dst, 1); return; }
+    __int128 res = 1, base = a;
+    int64_t exp = b;
+    int ok = 1;
+    while (exp > 0) {
+      if (exp & 1) {
+        if (res > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        res *= base;
+      }
+      exp >>= 1;
+      if (exp > 0) {
+        if (base > LEANRT_SMALL_MAX / base) { ok = 0; break; }
+        base *= base;
+      }
+    }
+    if (ok && res <= LEANRT_SMALL_MAX) { set_small(dst, (int64_t)res); return; }
+  }
+#ifdef LEANRT_HAVE_GMP
+  int64_t eb = 0;
+  if (!small_nat(&argv[1], &eb)) leanrt_panic("Nat.pow exponent too large");
+  mpz_t mx, mr;
+  mpz_inits(mx, mr, NULL);
+  to_mpz(mx, &argv[0]);
+  mpz_pow_ui(mr, mx, (unsigned long)eb);
+  set_mpz(dst, mr);
+  mpz_clears(mx, mr, NULL);
+#else
+  set_small(dst, 0);
+#endif
+}
+
+void leanrt_int_pow(LO *dst, LO *argv) {
+  int64_t eb = 0;
+  if (!small_nat(&argv[1], &eb)) leanrt_panic("Int.pow exponent too large");
+  if (eb == 0) { set_small(dst, 1); return; }
+  if (!int_negative(&argv[0])) {
+    leanrt_nat_pow(dst, argv);
+    return;
+  }
+  LO abs_a = 0;
+  int_natabs(&abs_a, &argv[0]);
+  LO p = 0;
+  LO args[2] = { abs_a, argv[1] };
+  leanrt_nat_pow(&p, args);
+  leanrt_dec(&abs_a);
+  if (eb & 1) {
+    leanrt_int_neg(dst, &p);
+    leanrt_dec(&p);
+  } else {
+    *dst = p;
+  }
+}
+
 /* Fixed-width unsigned integer helpers (UInt8/UInt16/UInt32: always fit in small Nat). */
 static uint64_t uint_of_lo(const LO *o, uint64_t mask) {
   int64_t x;
@@ -1537,6 +1625,22 @@ void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0)
 void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
 void leanrt_int_tonat(LO *dst, LO *argv) { int_tonat(dst, &argv[0]); }
 void leanrt_int_natabs(LO *dst, LO *argv) { int_natabs(dst, &argv[0]); }
+
+void leanrt_int_tostring(LO *dst, LO *argv) {
+  if (!int_negative(&argv[0])) {
+    leanrt_usize_repr(dst, argv);
+    return;
+  }
+  LO pos = 0, s = 0;
+  int_natabs(&pos, &argv[0]);
+  leanrt_usize_repr(&s, &pos);
+  leanrt_dec(&pos);
+  LO minus = new_str("-", 1, "", 0);
+  LO args[2] = { minus, s };
+  leanrt_string_append(dst, args);
+  leanrt_dec(&minus);
+  leanrt_dec(&s);
+}
 
 void leanrt_panic(const char *msg) {
   fprintf(stderr, "panic: %s\n", msg);
