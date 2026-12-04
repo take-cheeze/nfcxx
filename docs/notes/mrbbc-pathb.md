@@ -1419,9 +1419,31 @@ What the run needed of the runtime and the lowering:
   (`mrbbc_find_dyn`) and calls the program method by its number through `mrbbc_user_call`, whose branches split the method
   numbers in halves. It tested each program name in turn before, which made optcarrot's IR 20 MB and QBE run out of memory.
 
-Until the core methods, `include`, `send`/`new` with a splat and `instance_of?` that optcarrot also calls are lowered, the
-native bundle is refused at compile time (`mrbbc_lower --report-all build/bc2cpp/optcarrot.native.rb`'s `.mrb` lists
-them), and the route fails there.
+`mrbbc_lower --report-all build/bc2cpp/optcarrot.native.rb` lists what the native bundle would be refused for; nothing now.
+
+#### Lookup speed
+
+optcarrot reads about two million instance variables a frame, sends as many methods by name, and looks up Array keys
+in Hashes of several hundred entries (the CPU's and PPU's tables). The runtime looked each of them up by walking a list or
+the Hash's pairs with `strcmp`, which ran the bundle at about 4 frames per second. Four caches make it about eight times
+faster (CRuby with its JIT off runs about 60):
+
+- Each `@ivar` read or write site of the lowered code has an inline cache: a zeroed 32-byte static cell the lowering
+  emits beside the site (`(global "mrbbc_ivicN" (array 32 char) 32 8 (static) (init (zero 0 32)))`), passed to
+  `mrbbc_getiv_ic` and `mrbbc_setiv_ic`. It holds the object's ivar list and the node the last lookup found there; a hit
+  reads the node with no lookup. An ivar node stays on its list until a collection frees it, and every collection bumps
+  the ivar epoch, which the cell must match.
+- The ivar lookups without a site (`instance_variable_get`, attribute methods) and the method lookup (`find_chain`) go
+  through two direct-mapped tables keyed by the list's or class's address and the name's pointer: the lowering passes one
+  static string per name (`symbol_data`), so a hit compares no bytes. Only a match of the name pointer is cached. The
+  method table's epoch is bumped by every change of a method list, include list, superclass or constant, and by a
+  collection.
+- `mrbbc_getconst_lex` caches a constant by its scope and name strings, under the method epoch.
+- A Hash of 16 keys or more is looked up through an index (open addressing over the pairs' positions) built when it is
+  first looked up and extended by appends. A key's code is computed from its value for nil, true, false, Integer,
+  Symbol, String, Float (`-0.0` as `0.0`) and Arrays of those (eight levels deep); a Hash holding any other key is
+  searched in order as before. A delete, `clear`, `delete_if` or `compare_by_identity` drops the index. As in CRuby and
+  mruby, an Array key changed after it was stored is not found by its new value until the Hash is rebuilt.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.

@@ -244,6 +244,12 @@ void mrbbc_main_object(MV *dst);
 /* a global of the program ($name, unset globals read as nil); mrbbc_getglobal also reads $stdin, $stdout, $stderr, $0 */
 void mrbbc_setglobal(const char *name, const MV *val);
 void mrbbc_setiv(const MV *self, const char *name, const MV *v);
+/* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
+ * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
+ * site's own name string. */
+#define MRBBC_IVAR_IC_BYTES 32
+void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
+void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));

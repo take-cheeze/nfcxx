@@ -183,7 +183,14 @@ typedef struct MHash {
   MV dflt_val; /* the default value of Hash.new(x), when has_dflt */
   int has_dflt;
   int ident;    /* compare_by_identity: the keys are compared by identity, not by eql? */
+  /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
+   * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
+   * code (an object, a bignum, ...), so the hash is searched in order until it changes. */
+  long *idx;
+  long idx_cap, idx_n;
+  int idx_off;
 } MHash;
+static void hash_dirty(MHash *h);
 static MHash *hash_of(const MV *v);
 
 /* Classes and objects. A method of the program is an MDef in the list of its class (newest first, so a redefinition wins),
@@ -399,29 +406,17 @@ static void raw_free(void *p, unsigned block) {
 
 #if MRBBC_VALUE != 16
 /* The tag of the values that point to an object of a kind (only these kinds are values). */
-static int kind_tag(int kind) {
-  switch (kind) {
-    case GC_STR: return MRBBC_STR;
-    case GC_ARY: return MRBBC_ARY;
-    case GC_HASH: return MRBBC_HASH;
-    case GC_OBJ: return MRBBC_OBJ;
-    case GC_CLS: return MRBBC_CLS;
-    case GC_CLO: return MRBBC_BLK;
-    case GC_FOREIGN: return MRBBC_FOREIGN;
-    case GC_FLT: return MRBBC_FLT;
-    case GC_BIG: return MRBBC_BIG;
-    case GC_REGEX: return MRBBC_REGEXP;
-    case GC_MATCH: return MRBBC_MATCH;
-    case GC_RANGE: return MRBBC_RANGE;
-    case GC_CPX: return MRBBC_CPX;
-    default: return MRBBC_INT;
-  }
-}
+/* the tag of an object's kind: a table, since tag_of runs on nearly every value the runtime touches (a kind that is not a
+ * value's, and GC_INT, read as MRBBC_INT) */
+static const unsigned char kind_tags[GC_CPX + 1] = {
+    MRBBC_INT,     MRBBC_STR, MRBBC_ARY,   MRBBC_HASH,    MRBBC_INT, MRBBC_OBJ,   MRBBC_INT,   MRBBC_INT,  MRBBC_CLS,
+    MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX};
+static inline int kind_tag(int kind) { return (unsigned)kind <= GC_CPX ? kind_tags[kind] : MRBBC_INT; }
 #endif
 
 /* The value representation (mrbrt.h, MRBBC_VALUE). The rest of the runtime reads and makes values only through these. */
 #if MRBBC_VALUE == 16
-static int tag_of(const MV *v) { return v->tag; }
+static inline int tag_of(const MV *v) { return v->tag; }
 static int64_t int_of(const MV *v) { return v->i; }
 static void *ptr_of(const MV *v) { return (void *)(intptr_t)v->i; }
 static int same_value(const MV *a, const MV *b) { return a->tag == b->tag && a->i == b->i; }
@@ -456,7 +451,7 @@ typedef MRBBC_SWORD SWord;
 #define SMALL_BITS (MRBBC_VALUE * 8 - 1)
 #define SMALL_MAX (((int64_t)1 << (SMALL_BITS - 1)) - 1)
 #define SMALL_MIN (-((int64_t)1 << (SMALL_BITS - 1)))
-static int tag_of(const MV *v) {
+static inline int tag_of(const MV *v) {
   MRBBC_WORD w = v->w;
   if (w & 1) return MRBBC_INT;
   if ((w & 3) == 2) return MRBBC_SYM;
@@ -701,8 +696,29 @@ static const char *class_name(const MV *v);
  * ArgumentError and a name nothing defines a NoMethodError. */
 /* A redefinition of a name in the same list takes the entry's place: find_def returns the first entry of a name, so the
  * newest definition is what a lookup gets either way, and a program that defines a method in a loop does not grow the list. */
+/* ---- lookup caches ----
+ * The method lookup (find_chain) and the instance variable lookup (ivar_node) walk lists of names. Two direct-mapped caches
+ * keep their recent hits, keyed by the pointers involved (the class where the lookup starts, or the object's ivar list, and
+ * the name the caller passes: the lowered code passes the same static string for a name at every site, so a cached entry is
+ * hit without comparing a byte). An entry is only made for a match of the name pointer itself (a node found by strcmp is not
+ * cached), so a name buffer that changes under the same pointer never hits an entry made for another name. Each cache has an
+ * epoch that its entries must match: a collection (it may free an object, its ivar nodes, or a class) bumps both, and a
+ * change of any method table, include list or superclass bumps the method cache's. */
+static unsigned long ivar_epoch = 1, meth_epoch = 1;
+typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
+typedef struct MethCache { const void *cls; const char *name; MDef *def; struct MClass *where; unsigned long epoch; } MethCache;
+#define IVAR_CACHE_SIZE 4096
+#define METH_CACHE_SIZE 4096
+static IvarCache ivar_cache[IVAR_CACHE_SIZE];
+static MethCache meth_cache[METH_CACHE_SIZE];
+static size_t lookup_slot(const void *a, const char *b, size_t size) {
+  uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
+  return (size_t)(h >> 40) & (size - 1);
+}
+
 static void add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
   MDef *d;
+  meth_epoch++;
   for (d = *head; d != NULL && strcmp(d->name, name) != 0; d = d->next) {
   }
   if (d == NULL) {
@@ -723,6 +739,11 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
 }
 
 static MDef *find_def(MDef *d, const char *name) {
+  MDef *e;
+  /* the same static string first (no byte compared), then the names */
+  for (e = d; e != NULL; e = e->next) {
+    if (e->name == name) return e;
+  }
   for (; d != NULL; d = d->next) {
     if (strcmp(d->name, name) == 0) return d;
   }
@@ -774,7 +795,7 @@ static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
 
 /* The first method of the name on c, the modules it includes, or its superclasses (every chain ends at Object). where gets the
  * class (or module) it is found in. */
-static MDef *find_chain(MClass *c, const char *name, MClass **where) {
+static MDef *find_chain_walk(MClass *c, const char *name, MClass **where) {
   for (; c != NULL; c = c->super) {
     MDef *d = find_def(c->defs, name);
     if (d != NULL) {
@@ -784,6 +805,27 @@ static MDef *find_chain(MClass *c, const char *name, MClass **where) {
     if (c->ninc != 0 && (d = find_in_incs(c, name, where)) != NULL) return d;
   }
   return NULL;
+}
+
+/* find_chain_walk through the method cache (see "lookup caches") */
+static MDef *find_chain(MClass *c, const char *name, MClass **where) {
+  MethCache *e = &meth_cache[lookup_slot(c, name, METH_CACHE_SIZE)];
+  MClass *at = NULL;
+  MDef *d;
+  if (e->cls == c && e->name == name && e->epoch == meth_epoch) {
+    if (where != NULL) *where = e->where;
+    return e->def;
+  }
+  d = find_chain_walk(c, name, &at);
+  if (d != NULL && d->name == name) {
+    e->cls = c;
+    e->name = name;
+    e->def = d;
+    e->where = at;
+    e->epoch = meth_epoch;
+  }
+  if (d != NULL && where != NULL) *where = at;
+  return d;
 }
 
 /* The ancestors of c that a method lookup visits, in order (Ruby's ancestors): each class, then the modules it includes (the
@@ -952,6 +994,7 @@ static int extends_module(const MV *v, MClass *m) {
 }
 
 static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m) {
+  meth_epoch++; /* an include or extend changes the method lookup */
   if (*n == *cap) {
     long ncap = *cap ? 2 * *cap : 4;
     MClass **p = realloc(*v, (size_t)ncap * sizeof *p);
@@ -1349,6 +1392,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->defs = NULL;
     c->ivars = NULL;
     c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
+    meth_epoch++;
     c->is_module = is_module;
     c->consts = NULL;
     c->next = class_registry;
@@ -1472,6 +1516,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
   MConst *e = const_find(c, name);
+  meth_epoch++; /* the constant cache (and a class this names) */
   if (e == NULL) {
     e = alloc(sizeof *e);
     e->name = name;
@@ -1496,7 +1541,30 @@ void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
  * the top level (mrbbc_getconst). A scope that names no class is skipped. */
+static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
+
+/* A constant read in a lexical scope, through the constant cache (see "lookup caches"): keyed by the scope and name strings
+ * of the site (the lowered code's static strings), valid while meth_epoch holds (a constant set, a class made or named, an
+ * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
+typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
+#define CONST_CACHE_SIZE 1024
+static ConstCache const_cache[CONST_CACHE_SIZE];
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
+  ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
+  MV v;
+  if (e->scope == scope && e->name == name && e->epoch == meth_epoch) {
+    *dst = e->val;
+    return;
+  }
+  getconst_lex_walk(&v, scope, name);
+  e->scope = scope;
+  e->name = name;
+  e->val = v;
+  e->epoch = meth_epoch;
+  *dst = v;
+}
+
+static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   char path[512];
   size_t n = strlen(scope);
   if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
@@ -1637,19 +1705,72 @@ static MIvar **ivars_of(const MV *self) {
   return NULL;
 }
 
+/* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
+static MIvar *ivar_node(MIvar **head, const char *name) {
+  IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
+  MIvar *v;
+  if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+  for (v = *head; v != NULL; v = v->next) {
+    if (v->name == name) {
+      e->owner = head;
+      e->name = name;
+      e->node = v;
+      e->epoch = ivar_epoch;
+      return v;
+    }
+  }
+  for (v = *head; v != NULL; v = v->next) {
+    if (strcmp(v->name, name) == 0) return v;
+  }
+  return NULL;
+}
+
 void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
   MIvar **head = ivars_of(self), *v;
   MV out;
   out = nil_value();
-  if (head != NULL) {
-    for (v = *head; v != NULL; v = v->next) {
-      if (strcmp(v->name, name) == 0) {
-        out = v->val;
-        break;
-      }
-    }
-  }
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = v->val;
   *dst = out;
+}
+
+/* The inline cache of an ivar site (mrbbc_getiv_ic): the list (the address of the object's head pointer), the node found
+ * on it, and the ivar epoch then. A node stays on its list until a collection frees it (nothing unlinks one), so a hit is
+ * the node of the name whatever was set since; a collection bumps the epoch, so an entry never names a freed node or a
+ * list of a freed object whose memory came back as another object's. */
+typedef struct IvarIC { MIvar **head; MIvar *node; unsigned long epoch; } IvarIC;
+typedef char ivar_ic_fits[sizeof(IvarIC) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
+
+void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
+  IvarIC *ic = cell;
+  MIvar **head = ivars_of(self), *v;
+  if (head != NULL && ic->head == head && ic->epoch == ivar_epoch) {
+    *dst = ic->node->val;
+    return;
+  }
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) {
+    ic->head = head;
+    ic->node = v;
+    ic->epoch = ivar_epoch;
+    *dst = v->val;
+    return;
+  }
+  *dst = nil_value();
+}
+
+void mrbbc_setiv_ic(const MV *self, const char *name, const MV *val, void *cell) {
+  IvarIC *ic = cell;
+  MIvar **head = ivars_of(self), *v;
+  check_mutable(self);
+  if (head != NULL && ic->head == head && ic->epoch == ivar_epoch) {
+    ic->node->val = *val;
+    return;
+  }
+  mrbbc_setiv(self, name, val);
+  if (head != NULL && (v = ivar_node(head, name)) != NULL) {
+    ic->head = head;
+    ic->node = v;
+    ic->epoch = ivar_epoch;
+  }
 }
 
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
@@ -1743,11 +1864,9 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   check_mutable(self);
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
-  for (v = *head; v != NULL; v = v->next) {
-    if (strcmp(v->name, name) == 0) {
-      v->val = *val;
-      return;
-    }
+  if ((v = ivar_node(head, name)) != NULL) {
+    v->val = *val;
+    return;
   }
   v = gc_alloc(GC_IVAR, sizeof *v);
   v->name = name;
@@ -3025,7 +3144,108 @@ static int key_eql(const MV *x, const MV *y) {
   }
 }
 
-static long hash_index(const MHash *h, const MV *key) {
+/* the code of a key for the index, the same for keys that key_eql (an Array's from its elements); 0 when the key has no
+ * code (its kind, or nesting past 8) */
+#define HASH_INDEX_MIN 16
+static uint64_t mix64(uint64_t x) {
+  x ^= x >> 33;
+  x *= UINT64_C(0xff51afd7ed558ccd);
+  x ^= x >> 33;
+  return x;
+}
+static uint64_t bytes_code(const char *p, size_t n) {
+  uint64_t c = UINT64_C(14695981039346656037);
+  size_t i;
+  for (i = 0; i < n; i++) c = (c ^ (unsigned char)p[i]) * UINT64_C(1099511628211);
+  return c;
+}
+static int key_code(const MV *x, uint64_t *out, int depth) {
+  int t = tag_of(x);
+  uint64_t c;
+  switch (t) {
+    case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: c = 0; break;
+    case MRBBC_INT: c = (uint64_t)int_of(x); break;
+    case MRBBC_SYM: c = bytes_code(sym_of(x), strlen(sym_of(x))); break;
+    case MRBBC_STR: c = bytes_code(str_of(x)->p, (size_t)str_of(x)->len); break;
+    case MRBBC_FLT: {
+      double d = flt_of(x);
+      if (d == 0) d = 0; /* -0.0 == 0.0 */
+      memcpy(&c, &d, sizeof c);
+      break;
+    }
+    case MRBBC_ARY: {
+      const MAry *a = ary_of(x);
+      long i;
+      if (depth >= 8) return 0;
+      c = (uint64_t)a->len;
+      for (i = 0; i < a->len; i++) {
+        uint64_t e;
+        if (!key_code(&a->items[i], &e, depth + 1)) return 0;
+        c = mix64(c * 31 + e);
+      }
+      break;
+    }
+    default: return 0;
+  }
+  *out = mix64(c + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
+  return 1;
+}
+
+static void hash_dirty(MHash *h) {
+  free(h->idx);
+  h->idx = NULL;
+  h->idx_cap = h->idx_n = 0;
+  h->idx_off = 0;
+}
+
+/* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
+static int hash_index_sync(MHash *h) {
+  long k;
+  if (h->idx_off) return 0;
+  if (h->idx_n == h->len && h->idx) return 1;
+  if (h->idx_cap < 2 * h->len) {
+    /* at most half full; rebuilt from the first key at twice the size */
+    long cap = 64;
+    while (cap < 4 * h->len) cap *= 2;
+    free(h->idx);
+    h->idx = calloc((size_t)cap, sizeof(long));
+    if (h->idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    h->idx_cap = cap;
+    h->idx_n = 0;
+  }
+  for (k = h->idx_n; k < h->len; k++) {
+    uint64_t c;
+    size_t m = (size_t)h->idx_cap - 1, i;
+    if (!key_code(&h->keys[k], &c, 0)) {
+      hash_dirty(h);
+      h->idx_off = 1;
+      return 0;
+    }
+    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {}
+    h->idx[i] = k + 1;
+  }
+  h->idx_n = h->len;
+  return 1;
+}
+
+static long hash_index_linear(const MHash *h, const MV *key);
+static long hash_index(const MHash *ch, const MV *key) {
+  MHash *h = (MHash *)ch;
+  if (!h->ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+    uint64_t c;
+    size_t m = (size_t)h->idx_cap - 1, i;
+    /* a key with no code equals none of the keys, which all have one */
+    if (!key_code(key, &c, 0)) return -1;
+    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {
+      long k = h->idx[i] - 1;
+      if (key_eql(&h->keys[k], key)) return k;
+    }
+    return -1;
+  }
+  return hash_index_linear(h, key);
+}
+
+static long hash_index_linear(const MHash *h, const MV *key) {
   long k;
   if (h->ident) {
     for (k = 0; k < h->len; k++) {
@@ -3103,6 +3323,7 @@ void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
     mrbbc_raise("ArgumentError", msg);
   }
   *dst = h->vals[k];
+  hash_dirty(h);
   memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
   h->len--;
@@ -3347,6 +3568,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
           return;
         }
         out = h->vals[k];
+        hash_dirty(h);
         memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
         h->len--;
@@ -5389,6 +5611,7 @@ static MClass *builtin_cls(int k) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
   c->super = sup;
+  meth_epoch++;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
   return c;
@@ -5799,7 +6022,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
     case MRBBC_M_CLEAR:
       /* Array#clear and Hash#clear: empty, and the receiver is the result */
       if (tag_of(recv) == MRBBC_ARY) ary_of(recv)->len = 0;
-      else if (tag_of(recv) == MRBBC_HASH) hash_of(recv)->len = 0;
+      else if (tag_of(recv) == MRBBC_HASH) {
+        hash_of(recv)->len = 0;
+        hash_dirty(hash_of(recv));
+      }
       else no_method("clear", recv);
       r = *recv;
       break;
@@ -9217,6 +9443,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = "Class";
   c->super = sup;
+  meth_epoch++;
   c->anon = 1;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
   c->next = class_registry;
@@ -9419,6 +9646,7 @@ void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk
   k = hash_index(h, key);
   if (k >= 0) {
     MV out = h->vals[k];
+    hash_dirty(h);
     memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
     memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
     h->len--;
@@ -9963,6 +10191,7 @@ static MClass *host_class(const char *name) {
     c->key = c->name = name;
     /* Errno::X (the host's errors) is a SystemCallError */
     c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
+    meth_epoch++;
     c->next = class_registry;
     class_registry = c;
   }
@@ -10128,6 +10357,7 @@ void mrbbc_struct_new(MV *dst) {
   MClass *c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = "Struct";
   c->super = builtin_cls(BC_STRUCT);
+  meth_epoch++;
   c->is_struct = 1;
   c->anon = 1;
   set_obj(dst, MRBBC_CLS, c);
@@ -10857,6 +11087,7 @@ static void free_object(GCHdr *h) {
     case GC_HASH:
       free(((MHash *)p)->keys);
       free(((MHash *)p)->vals);
+      free(((MHash *)p)->idx);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:
@@ -10916,6 +11147,8 @@ static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
   gc_runs++;
+  ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
+  meth_epoch++;
   gray_n = 0;
   mark_roots();
   sweep();
@@ -11773,6 +12006,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_HASH) no_method("compare_by_identity", recv);
       check_mutable(recv);
       hash_of(recv)->ident = 1;
+      hash_dirty(hash_of(recv));
       *dst = *recv;
       return;
     case MRBBC_M_SUM:
@@ -12832,15 +13066,18 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
           if (mrbbc_unwinding()) { stop = 1; break; }
           h = hash_of(&roots[0]);
           if (!mrbbc_truthy_ptr(&roots[3])) {
+            if (w != i) hash_dirty(h);
             h->keys[w] = h->keys[i];
             h->vals[w] = h->vals[i];
             w++;
           }
         }
+        hash_dirty(hash_of(&roots[0]));
         if (!stop) hash_of(&roots[0])->len = w;
         else {
           /* the entries not yet visited stay, after the kept ones */
           MHash *h2 = hash_of(&roots[0]);
+          hash_dirty(h2);
           for (; i < h2->len; i++, w++) { h2->keys[w] = h2->keys[i]; h2->vals[w] = h2->vals[i]; }
           h2->len = w;
         }
@@ -13376,6 +13613,7 @@ static MClass *sys_class(const char *name) {
     c->key = c->name = sys_names[i];
     c->is_module = strcmp(name, "Math") == 0 || strcmp(name, "Process") == 0 || strcmp(name, "GC") == 0;
     c->super = object_cls();
+    meth_epoch++;
     c->next = class_registry;
     class_registry = c;
   }

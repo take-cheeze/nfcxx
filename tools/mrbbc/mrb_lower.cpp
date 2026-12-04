@@ -125,6 +125,7 @@ struct Shared {
   std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
+  int ivar_ics = 0;                              // the inline-cache cells of the ivar sites (ivar_ic)
   std::map<const mrb::Irep *, int> method_ids;   // a method body -> its number (the function mrb_m<number>)
   std::vector<const mrb::Irep *> methods;        // the method bodies by number
   std::map<const mrb::Irep *, std::string> method_names;  // a method body -> the name its TDEF gives (SUPER has no name operand)
@@ -613,6 +614,14 @@ std::string symbol_data(Shared &sh, const std::string &name) {
   sh.symbols[name] = item;
   add_data(sh, item, name);
   return item;
+}
+
+// A new inline-cache cell for an instance variable site (mrbbc_getiv_ic, mrbbc_setiv_ic): a zeroed static global of
+// MRBBC_IVAR_IC_BYTES (32) bytes, its operand returned.
+std::string ivar_ic(Shared &sh) {
+  std::string item = "mrbbc_ivic" + std::to_string(sh.ivar_ics++);
+  sh.data << "(global \"" << item << "\" (array 32 char) 32 8 (static) (init (zero 0 32)))\n";
+  return "@\"" + item + "\"";
 }
 
 // A symbol that prints as :NAME with no quotes: an identifier, optionally ending in ?, ! or =.
@@ -4591,10 +4600,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_SETIV: {
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        const std::string ic = ivar_ic(sh);
         if (in.op == mrb::OP_GETIV) {
-          c.line("(eval (call void &\"mrbbc_getiv\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + "))");
+          c.line("(eval (call void &\"mrbbc_getiv_ic\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym + " " + ic + "))");
         } else {
-          c.line("(eval (call void &\"mrbbc_setiv\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + "))");
+          c.line("(eval (call void &\"mrbbc_setiv_ic\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))");
         }
         break;
       }
