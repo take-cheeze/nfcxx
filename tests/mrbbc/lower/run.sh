@@ -25,9 +25,11 @@
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
-# same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs (int_invert_big, ary_splice, format_more: CRuby's value), and a
-# String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run).
+# same result for a public method), checked by hand where the rewrite does not apply. Three more kinds: a program whose
+# value the runtime takes from CRuby where mruby differs (int_invert_big, ary_splice, format_more: CRuby's value), a
+# String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run), and the Method objects
+# (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
+# run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

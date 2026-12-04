@@ -1026,6 +1026,20 @@ for a closure. Symbol blocks such as `map(&:first)` call a program-defined metho
 on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError`. Lowered modules now export
 both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating the runtime.
 
+Method objects: `method(:name)` (a self call of a program that does not define `method`) and `recv.method(:name)` (a Symbol
+or String name) make a Method (`mrbbc_method_new`): a block value (class `Method`) that keeps the receiver and the body the
+lookup finds when it runs, as a call would look it up, private methods included (an object's singleton methods and class
+chain, a class's singleton methods then Object's, the top-level methods for any other value). A later redefinition of the
+name does not change the Method, as in Ruby. The builtins it takes are Array#[] and #[]=, Hash#[] and #[]=, and String#[]
+(`method_builtins`); another builtin name raises NotImplementedError, and a name nothing answers NameError (mruby-method's
+`undefined method 'x' for class 'C'`). `mrbbc_yield` calls a Method (the arity is checked, then `mrbbc_user_call` or the
+builtin), so `m.call(...)`, `m.(...)`, `m[...]` (GETIDX, the two-argument `[]` of `mrbbc_acc_fn`, and `mrbbc_aref_any` for
+no argument or three and more; these reach a Proc too) and `&m` work wherever a block value does. `arity`, `owner` (an
+instance method or a builtin; a singleton method's is NotImplementedError), `receiver`, `name` and `to_proc` (itself) are
+lowered; `==` and Hash keys compare the receiver (identity) and the body, so optcarrot's `@peeks[peek] ||= peek` finds the
+Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was equal to any Proc). Tests:
+`method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
+
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
 - `SSENDB a b c` is a self call with the block R[a+n+1] (see "Methods"; `blk` is that register, or nil for SSEND).
