@@ -1,0 +1,1 @@
+String.new('a', 'b')
