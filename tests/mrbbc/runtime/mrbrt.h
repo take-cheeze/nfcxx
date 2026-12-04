@@ -45,7 +45,8 @@ enum mrbbc_tag {
   MRBBC_REGEXP = 13, /* a Regexp: its compiled Onigmo pattern (the Ruby syntax), its source and its flags (1, 2, 4) */
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
   MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
-  MRBBC_BIG = 16 /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
+  MRBBC_BIG = 16, /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
+  MRBBC_CPX = 17 /* a Complex: its real and imaginary parts (Integers or Floats), collected */
 };
 
 #ifndef MRBBC_VALUE
@@ -339,7 +340,11 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
                     MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P,
                     MRBBC_M_CHR, MRBBC_M_MIN, MRBBC_M_FLATTEN, MRBBC_M_COMPACT, MRBBC_M_CHARS, MRBBC_M_BYTES, MRBBC_M_UPLUS, MRBBC_M_COUNT,
-                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT };
+                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT,
+                    MRBBC_M_HASH_INVERT, MRBBC_M_UNIQ_BANG,
+                    /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
+                    MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
+                    MRBBC_M_REAL_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -476,15 +481,24 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
-                      MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP };
+                      MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
+                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
  * tr_s and tr_s!, Array#zip and transpose, File.extname, File.basename, and sub! and gsub! with a String replacement. */
 enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, MRBBC_X_UNSHIFT, MRBBC_X_UNSHIFT_SPLAT, MRBBC_X_TR,
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
-                       MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG };
+                       MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
+                       MRBBC_X_CPX_POLAR, MRBBC_X_CPX_RECT };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
+/* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
+void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
+/* recv.KIND.with_index(offset) { |x, i| } and recv.KIND.each_with_index { |x, i| } of a blockless map, each, select,
+ * filter, reject, filter_map or flat_map (the lowering fuses the two calls; no Enumerator is made): the block gets each
+ * element of an Array (a Hash's [key, value] pairs, a Range's Integers) and its index plus the offset (nil: 0). */
+enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP };
+void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind);
 /* The last match of a Regexp ($~ and the globals made from it), which =~, match, ===, and the block forms of sub, gsub,
  * sub!, gsub! and scan set (one state for the program, as mruby-onig-regexp's globals are, not one per frame as CRuby's):
  * which is a group number 0..9 ($& is 0), or one of enum mrbbc_match_global. */

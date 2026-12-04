@@ -49,7 +49,7 @@ typedef struct GCHdr {
 #define HDR(p) (((GCHdr *)(p)) - 1)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -60,6 +60,8 @@ typedef struct MForeign { const void *domain; void *data; void (*release)(void *
 typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
 typedef struct MMatch { MV str; long n; long *pos; } MMatch;
 typedef struct MRange { MV first, last; int exclude; } MRange;
+/* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
+typedef struct MCpx { MV re, im; } MCpx;
 
 static void *gc_alloc(uint8_t kind, size_t size);
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
@@ -140,6 +142,20 @@ static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
 /* An Integer argument (mrb_as_int), defined with the String builtins below. */
 static int64_t int_arg(const MV *v);
+/* Complex (the section at the end) */
+static void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
+static int cpx_send0(MV *dst, const MV *recv, int m);
+static void cpx_format(Buf *b, const MV *v);
+static int cpx_eq(const MV *a, const MV *b);
+static void num_complex_send0(MV *dst, const MV *recv, int m);
+static void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
+/* grep, fill, uniq with a block, uniq! and Hash#invert (the section at the end) */
+static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int invert);
+static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
+static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
+static void hash_invert(MV *dst, const MV *recv);
+static MV enum_elements(const MV *recv, const char *name);
+static int ary_spaceship(const MV *a, const MV *b);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
 static void regex_init(const MV *obj, long argc, long kw);
@@ -219,7 +235,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COUNT };
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -380,6 +396,7 @@ static int kind_tag(int kind) {
     case GC_REGEX: return MRBBC_REGEXP;
     case GC_MATCH: return MRBBC_MATCH;
     case GC_RANGE: return MRBBC_RANGE;
+    case GC_CPX: return MRBBC_CPX;
     default: return MRBBC_INT;
   }
 }
@@ -1013,7 +1030,7 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError"};
+      "EncodingError", "Fiber", "FiberError", "Complex"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -1135,6 +1152,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Math::DomainError") == 0) return builtin_cls(BC_MATH_DOMAIN_ERROR);
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
+  if (strcmp(name, "Complex") == 0) return builtin_cls(BC_COMPLEX);
   return NULL;
 }
 
@@ -1706,6 +1724,7 @@ static const char *class_name(const MV *v) {
     case MRBBC_REGEXP: return "Regexp";
     case MRBBC_MATCH: return "MatchData";
     case MRBBC_RANGE: return "Range";
+    case MRBBC_CPX: return "Complex";
     default: return "Integer";
   }
 }
@@ -2197,6 +2216,11 @@ static void inspect_value(Buf *b, const MV *v) {
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;
     case MRBBC_REGEXP: regex_inspect(b, v); break;
     case MRBBC_MATCH: match_inspect(b, v); break;
+    case MRBBC_CPX:
+      buf_char(b, '(');
+      cpx_format(b, v);
+      buf_char(b, ')');
+      break;
     case MRBBC_OBJ: {
       /* the main object prints as "main"; else the program's inspect, as the p of an instance calls it (the default one
        * prints an address, which is not lowered) */
@@ -2320,6 +2344,7 @@ static int puts_value(Buf *b, const MV *v) {
       return 1;
     }
     case MRBBC_FLT: flo_format(h, flt_of(v)); buf_str(b, h); buf_char(b, '\n'); return 1;
+    case MRBBC_CPX: cpx_format(b, v); buf_char(b, '\n'); return 1;
     case MRBBC_SYM: buf_str(b, sym_of(v)); buf_char(b, '\n'); return 1;
     case MRBBC_ARY: {
       long k;
@@ -2372,6 +2397,7 @@ static int method_eq(const MV *a, const MV *b) {
   return x->mid >= 0 ? x->mid == y->mid : y->mid < 0 && x->mbuiltin == y->mbuiltin;
 }
 static int value_eq(const MV *a, const MV *b) {
+  if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
     MV r = nil_value();
     int id;
@@ -2666,6 +2692,9 @@ static int key_eql(const MV *x, const MV *y) {
     case MRBBC_STR: return str_of(x)->len == str_of(y)->len && memcmp(str_of(x)->p, str_of(y)->p, (size_t)str_of(y)->len) == 0;
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: return 1;
     case MRBBC_RANGE: return value_eq(x, y);
+    case MRBBC_CPX: /* Complex#eql?: the parts eql? */
+      return key_eql(&((const MCpx *)ptr_of(x))->re, &((const MCpx *)ptr_of(y))->re) &&
+             key_eql(&((const MCpx *)ptr_of(x))->im, &((const MCpx *)ptr_of(y))->im);
     case MRBBC_OBJ:
       /* Struct#eql?: the same class and every member eql? (a Struct class with its own eql? or hash is compared by
        * identity, as any other instance is: a program's eql? and hash are not called for a key) */
@@ -2716,6 +2745,7 @@ static long hash_index(const MHash *h, const MV *key) {
       case MRBBC_TRUE:
       case MRBBC_FALSE: return k;
       case MRBBC_OBJ:
+      case MRBBC_CPX:
         if (key_eql(x, key)) return k;
         break;
       case MRBBC_BLK:
@@ -3942,6 +3972,11 @@ static int builtin_op(const MV *a, int op) {
 }
 
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ &&
+      (tag_of(a) == MRBBC_CPX || tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT || tag_of(a) == MRBBC_BIG)) {
+    cpx_binop(op, dst, a, b);
+    return;
+  }
   if (op == MRBBC_OP_POW) {
     pow_op(dst, a, b);
     return;
@@ -4170,7 +4205,22 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   if (tag_of(recv) == MRBBC_RANGE && which == MRBBC_RX_EQQ) {
     const MRange *range = (const MRange *)ptr_of(recv);
     int64_t value;
-    if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Range membership requires an Integer");
+    if (tag_of(arg) == MRBBC_FLT) {
+      /* a Float against the Integer bounds (cover?); NaN is outside */
+      double f = flt_of(arg);
+      *dst = bool_value((tag_of(&range->first) != MRBBC_NIL || tag_of(&range->last) != MRBBC_NIL) &&
+                       (tag_of(&range->first) == MRBBC_NIL || f >= (double)int_of(&range->first)) &&
+                       (tag_of(&range->last) == MRBBC_NIL ||
+                        (range->exclude ? f < (double)int_of(&range->last) : f <= (double)int_of(&range->last))));
+      return;
+    }
+    if (tag_of(arg) != MRBBC_INT) {
+      /* a value <=> does not compare with an Integer (nil, a String, ...) is outside */
+      if (tag_of(arg) == MRBBC_OBJ || tag_of(arg) == MRBBC_BIG || tag_of(arg) == MRBBC_CPX)
+        mrbbc_raise("NotImplementedError", "Range membership requires an Integer");
+      *dst = bool_value(0);
+      return;
+    }
     value = int_of(arg);
     *dst = bool_value((tag_of(&range->first) != MRBBC_NIL || tag_of(&range->last) != MRBBC_NIL) &&
                      (tag_of(&range->first) == MRBBC_NIL || value >= int_of(&range->first)) &&
@@ -4816,6 +4866,16 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_STR) {
     mrbbc_raise("NotImplementedError", "[] with a non-integer index is not implemented by mrbbc");
   }
+  if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) {
+    /* Integer#[](n): the bit n of the two's complement (0 below bit 0, the sign bit past the 64 bits) */
+    int64_t x, n;
+    if (tag_of(recv) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "Integer#[] of a Bignum is not lowered yet");
+    if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#[] of a non-Integer index is not lowered yet");
+    x = int_of(recv);
+    n = int_of(idx);
+    *dst = int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1));
+    return;
+  }
   if (tag_of(recv) == MRBBC_BLK) {
     /* Proc#[] and Method#[]: the call with the index */
     MV argv[2];
@@ -4957,10 +5017,10 @@ static MClass *builtin_cls(int k) {
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
-                                               "Math::DomainError", "Method", "Fiber", "FiberError"};
+                                               "Math::DomainError", "Method", "Fiber", "FiberError", "Complex"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
-  sup = k == BC_INTEGER || k == BC_FLOAT ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
       k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR || k == BC_FIBER_ERROR)
@@ -5003,6 +5063,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_REGEXP: return builtin_cls(BC_REGEXP);
     case MRBBC_MATCH: return builtin_cls(BC_MATCH);
     case MRBBC_RANGE: return builtin_cls(BC_RANGE);
+    case MRBBC_CPX: return builtin_cls(BC_COMPLEX);
     default: return NULL;
   }
 }
@@ -5047,6 +5108,7 @@ static double str_to_f(const MStr *s) {
 static void send0_more(MV *dst, const MV *recv, int m);
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
   MV r;
+  if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
     return;
@@ -5305,12 +5367,19 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_SORT: {
-      /* Array#sort without a block: Integers and Floats compare as numbers, Strings bytewise; any other pair (or a mix of a
-       * String with a number) is an ArgumentError, as CRuby's comparison failure. A stable insertion sort of a copy. */
-      MV out = new_ary_value(0);
+      /* Array#sort without a block: Integers and Floats compare as numbers, Strings bytewise, Arrays element by element
+       * (<=>); any other pair (or a mix of a String with a number) is an ArgumentError, as CRuby's comparison failure. A
+       * stable insertion sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
+      MV out, src;
       long i, j;
-      if (tag_of(recv) != MRBBC_ARY) no_method("sort", recv);
-      for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
+      int mark;
+      if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method("sort", recv);
+      src = enum_elements(recv, "sort");
+      mark = gc_protect(&src);
+      out = new_ary_value(0);
+      gc_unprotect(mark);
+      if (tag_of(recv) == MRBBC_HASH) out = src;
+      else for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
       for (i = 1; i < ary_of(&out)->len; i++) {
         MV key = ary_of(&out)->items[i];
         j = i;
@@ -5326,6 +5395,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             long common = sa->len < sb->len ? sa->len : sb->len;
             int c = memcmp(sa->p, sb->p, (size_t)common);
             gt = c > 0 || (c == 0 && sa->len > sb->len);
+          } else if (tag_of(&prev) == MRBBC_ARY && tag_of(&key) == MRBBC_ARY) {
+            int c = ary_spaceship(&prev, &key);
+            if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
+            gt = c > 0;
           } else {
             char message[160];
             snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
@@ -10067,7 +10140,7 @@ static void set_remove(const void *p) {
 /* Allocates an object of kind with size bytes, zeroed. A collection runs first when the threshold is passed. The object
  * is in the set before the caller fills it: the caller fills it before any other allocation. */
 /* The collector's counts per kind: objects alive now, and objects ever allocated (mrbbc_gc_type_counts). */
-#define GC_KIND_LIMIT 17
+#define GC_KIND_LIMIT 18
 static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
 static void *gc_alloc(uint8_t kind, size_t size) {
@@ -10136,6 +10209,7 @@ static void mark_value(const MV *v) {
     case MRBBC_MATCH:
     case MRBBC_FOREIGN:
     case MRBBC_RANGE:
+    case MRBBC_CPX:
     case MRBBC_BIG: mark_obj(ptr_of(v)); break;
 #if MRBBC_VALUE != 16
     case MRBBC_INT:
@@ -10156,6 +10230,10 @@ static void traverse(const void *p) {
       mark_value(&range->last);
       break;
     }
+    case GC_CPX:
+      mark_value(&((const MCpx *)p)->re);
+      mark_value(&((const MCpx *)p)->im);
+      break;
     case GC_ARY: {
       const MAry *a = p;
       long k;
@@ -11057,7 +11135,17 @@ static void send0_more(MV *dst, const MV *recv, int m) {
   MV roots[3];
   MrbbcGCFrame frame;
   long i;
+  if (m >= MRBBC_M_REAL && m <= MRBBC_M_REAL_P) {
+    num_complex_send0(dst, recv, m);
+    return;
+  }
   switch (m) {
+    case MRBBC_M_HASH_INVERT:
+      hash_invert(dst, recv);
+      return;
+    case MRBBC_M_UNIQ_BANG:
+      ary_uniq_by(dst, recv, NULL, 1);
+      return;
     case MRBBC_M_CURRENT:
     case MRBBC_M_STAT:
       sys_send0(dst, recv, m);
@@ -11964,6 +12052,17 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       check_mutable(recv);
       str_sub_core(dst, recv, &args[0], &args[1], NULL, which == MRBBC_X_GSUB_BANG, 1);
       return;
+    case MRBBC_X_GREP:
+    case MRBBC_X_GREP_V:
+      enum_grep(dst, recv, &args[0], NULL, which == MRBBC_X_GREP_V);
+      return;
+    case MRBBC_X_FILL:
+      ary_fill(dst, recv, args, nargs, NULL);
+      return;
+    case MRBBC_X_CPX_POLAR:
+    case MRBBC_X_CPX_RECT:
+      cpx_class_new(dst, recv, args, nargs, which == MRBBC_X_CPX_POLAR);
+      return;
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }
@@ -11992,7 +12091,8 @@ static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
  * block site takes over. */
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
-                                      "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip"};
+                                      "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
+                                      "uniq", "uniq!"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
@@ -12004,6 +12104,14 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   }
   if (which == MRBBC_B_ZIP) {
     ary_zip(dst, recv, args, nargs, blk);
+    return;
+  }
+  if (which >= MRBBC_B_GREP) {
+    /* grep and grep_v with a block, fill with a block, uniq and uniq! with a block */
+    iter_block_check(blk);
+    if (which == MRBBC_B_GREP || which == MRBBC_B_GREP_V) enum_grep(dst, recv, &args[0], blk, which == MRBBC_B_GREP_V);
+    else if (which == MRBBC_B_FILL) ary_fill(dst, recv, args, nargs, blk);
+    else ary_uniq_by(dst, recv, blk, which == MRBBC_B_UNIQ_BANG);
     return;
   }
   if (tag_of(blk) != MRBBC_BLK) {
@@ -12793,5 +12901,820 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
     }
   }
   *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* ---- Complex ----
+ * A Complex is an object of tag MRBBC_CPX holding its real and imaginary parts (Integers or Floats; a Rational part is not
+ * lowered). The arithmetic follows CRuby's complex.c, so a Float result has CRuby's bits: f_add's exact-zero shortcuts
+ * (0 + y is y, x + 0 is x), comp_mul's safe_mul (a zero part times an infinite one is a signed zero, not NaN), f_divide's
+ * scaled quotient, and Complex.polar's special angles (0, PI/2, PI and PI/2 + PI). Integer-only division gives Integers when it is
+ * exact (CRuby's Rational canonicalized) and NotImplementedError when the quotient is a Rational. */
+static MCpx *cpx_of(const MV *v) { return (MCpx *)ptr_of(v); }
+static int is_real(const MV *v) { int t = tag_of(v); return t == MRBBC_INT || t == MRBBC_FLT || t == MRBBC_BIG; }
+/* f_zero_p: an Integer 0 or a Float zero (either sign) */
+static int r_zero(const MV *v) {
+  return (tag_of(v) == MRBBC_INT && int_of(v) == 0) || (tag_of(v) == MRBBC_FLT && flt_of(v) == 0.0);
+}
+static int r_exact_zero(const MV *v) { return tag_of(v) == MRBBC_INT && int_of(v) == 0; }
+
+static MV cpx_new(MV re, MV im) {
+  int mark = gc_protect(&re);
+  MCpx *c;
+  gc_protect(&im);
+  c = gc_alloc(GC_CPX, sizeof *c);
+  c->re = re;
+  c->im = im;
+  HDR(c)->frozen = 1;
+  gc_unprotect(mark);
+  return ptr_value(MRBBC_CPX, c);
+}
+
+/* the parts of a numeric value: a real one is itself and an Integer 0 */
+static void cpx_parts(const MV *v, MV *re, MV *im) {
+  if (tag_of(v) == MRBBC_CPX) {
+    *re = cpx_of(v)->re;
+    *im = cpx_of(v)->im;
+  } else {
+    *re = *v;
+    *im = int_value(0);
+  }
+}
+
+/* complex.c's f_add, f_sub and f_mul on real parts */
+static void r_add(MV *dst, const MV *x, const MV *y) {
+  if (r_exact_zero(x)) { *dst = *y; return; }
+  if ((tag_of(x) == MRBBC_INT || tag_of(x) == MRBBC_FLT) && r_exact_zero(y)) { *dst = *x; return; }
+  mrbbc_binop(MRBBC_OP_ADD, dst, x, y);
+}
+static void r_sub(MV *dst, const MV *x, const MV *y) {
+  if (r_exact_zero(y)) { *dst = *x; return; }
+  mrbbc_binop(MRBBC_OP_SUB, dst, x, y);
+}
+static void r_mul(MV *dst, const MV *x, const MV *y) { mrbbc_binop(MRBBC_OP_MUL, dst, x, y); }
+/* safe_mul: a non-zero Float times a zero is its sign times the zero (so Infinity * 0 is a signed zero, not NaN) */
+static void r_safe_mul(MV *dst, const MV *a, const MV *b) {
+  int az = r_zero(a), bz = r_zero(b);
+  if (!az && bz && tag_of(a) == MRBBC_FLT && !isnan(flt_of(a))) {
+    *dst = flt_value((signbit(flt_of(a)) ? -1.0 : 1.0) * num_double(b));
+    return;
+  }
+  if (!bz && az && tag_of(b) == MRBBC_FLT && !isnan(flt_of(b))) {
+    *dst = flt_value(num_double(a) * (signbit(flt_of(b)) ? -1.0 : 1.0));
+    return;
+  }
+  r_mul(dst, a, b);
+}
+/* x.quo(y): a Float quotient when either is a Float; of two Integers, the Integer quotient when it is exact (a Rational
+ * otherwise, which is not lowered, unless inexact is set: the Float division then, for a step of a Float result) */
+static void r_quo(MV *dst, const MV *x, const MV *y, int inexact) {
+  if (tag_of(x) == MRBBC_FLT || tag_of(y) == MRBBC_FLT) {
+    *dst = flt_value(num_double(x) / num_double(y));
+    return;
+  }
+  if (tag_of(x) == MRBBC_INT && tag_of(y) == MRBBC_INT) {
+    if (int_of(y) == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+    if (int_of(y) == -1 || int_of(x) % int_of(y) == 0) {
+      mrbbc_binop(MRBBC_OP_DIV, dst, x, y);
+      return;
+    }
+  }
+  if (inexact) {
+    *dst = flt_value(num_double(x) / num_double(y));
+    return;
+  }
+  mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
+}
+static void r_neg(MV *dst, const MV *x) { mrbbc_send0(dst, x, MRBBC_M_UMINUS); }
+static void r_abs(MV *dst, const MV *x) { mrbbc_send0(dst, x, MRBBC_M_ABS); }
+/* f_tpositive_p: not negative (a NaN is positive, -0.0 is not) */
+static int r_tpositive(const MV *v) {
+  if (tag_of(v) == MRBBC_FLT) return isnan(flt_of(v)) || !signbit(flt_of(v));
+  if (tag_of(v) == MRBBC_BIG) return big_double_mv(v) > 0;
+  return int_of(v) >= 0;
+}
+/* the comparison of two reals: -1, 0, 1, or 2 when they are unordered (a NaN) */
+static int r_cmp(const MV *x, const MV *y) {
+  double a, b;
+  if (tag_of(x) == MRBBC_INT && tag_of(y) == MRBBC_INT) return int_of(x) < int_of(y) ? -1 : int_of(x) > int_of(y);
+  if ((tag_of(x) == MRBBC_BIG || tag_of(x) == MRBBC_INT) && (tag_of(y) == MRBBC_BIG || tag_of(y) == MRBBC_INT)) {
+    int c = big_cmp_mv(x, y);
+    return c < 0 ? -1 : c > 0;
+  }
+  a = num_double(x);
+  b = num_double(y);
+  if (isnan(a) || isnan(b)) return 2;
+  return a < b ? -1 : a > b;
+}
+
+static void real_check(const MV *v) {
+  if (!is_real(v)) mrbbc_raise("TypeError", "not a real");
+}
+
+/* f_complex_polar_real: abs and arg are reals */
+static void cpx_polar(MV *dst, const MV *abs, const MV *arg) {
+  MV r[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 3);
+  r[0] = *abs;
+  r[1] = *arg;
+  if (r_zero(&r[0]) || r_zero(&r[1])) {
+    r[2] = flt_value(0.0);
+    *dst = cpx_new(r[0], r[2]);
+  } else if (tag_of(&r[1]) == MRBBC_FLT) {
+    const double a = flt_of(&r[1]);
+    if (a == M_PI) {
+      r_neg(&r[1], &r[0]);
+      r[2] = flt_value(0.0);
+      *dst = cpx_new(r[1], r[2]);
+    } else if (a == M_PI_2) {
+      r[2] = flt_value(0.0);
+      *dst = cpx_new(r[2], r[0]);
+    } else if (a == M_PI_2 + M_PI) {
+      r_neg(&r[1], &r[0]);
+      r[2] = flt_value(0.0);
+      *dst = cpx_new(r[2], r[1]);
+    } else if (tag_of(&r[0]) == MRBBC_FLT) {
+      const double m = flt_of(&r[0]), re = m * cos(a), im = m * sin(a);
+      r[1] = flt_value(re);
+      r[2] = flt_value(im);
+      *dst = cpx_new(r[1], r[2]);
+    } else {
+      const double ax = sin(a), ay = cos(a);
+      r[2] = flt_value(ax);
+      r_mul(&r[2], &r[0], &r[2]);
+      r[1] = flt_value(ay);
+      r_mul(&r[1], &r[0], &r[1]);
+      *dst = cpx_new(r[1], r[2]);
+    }
+  } else {
+    /* an Integer angle: abs * cos(arg) and abs * sin(arg) of the Float functions */
+    const double a = num_double(&r[1]);
+    r[1] = flt_value(cos(a));
+    r_mul(&r[1], &r[0], &r[1]);
+    r[2] = flt_value(sin(a));
+    r_mul(&r[2], &r[0], &r[2]);
+    *dst = cpx_new(r[1], r[2]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* a / b of two Complex values given by their parts (f_divide with quo) */
+static void cpx_divide(MV *dst, const MV *ar, const MV *ai, const MV *br, const MV *bi) {
+  MV r[10];
+  MrbbcGCFrame frame;
+  int flo = tag_of(ar) == MRBBC_FLT || tag_of(ai) == MRBBC_FLT || tag_of(br) == MRBBC_FLT || tag_of(bi) == MRBBC_FLT;
+  mrbbc_gc_enter(&frame, r, 10);
+  r[0] = *ar; r[1] = *ai; r[2] = *br; r[3] = *bi;
+  if (!flo) {
+    /* Integers: ((ac + bd) + (bc - ad)i) / (c*c + d*d), exact or not lowered (CRuby's Rational parts) */
+    int64_t a, b, c, d, ac, bd, bc, ad, cc, dd, n, x, y;
+    if (tag_of(&r[0]) != MRBBC_INT || tag_of(&r[1]) != MRBBC_INT || tag_of(&r[2]) != MRBBC_INT || tag_of(&r[3]) != MRBBC_INT)
+      mrbbc_raise("NotImplementedError", "Complex division of Bignum parts is not lowered yet");
+    a = int_of(&r[0]); b = int_of(&r[1]); c = int_of(&r[2]); d = int_of(&r[3]);
+    if (c == 0 && d == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+    if (__builtin_mul_overflow(a, c, &ac) || __builtin_mul_overflow(b, d, &bd) || __builtin_mul_overflow(b, c, &bc) ||
+        __builtin_mul_overflow(a, d, &ad) || __builtin_mul_overflow(c, c, &cc) || __builtin_mul_overflow(d, d, &dd) ||
+        __builtin_add_overflow(cc, dd, &n) || __builtin_add_overflow(ac, bd, &x) || __builtin_sub_overflow(bc, ad, &y))
+      mrbbc_raise("NotImplementedError", "Complex division past 64 bits is not lowered yet");
+    if (x % n != 0 || y % n != 0) mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
+    r[4] = int_value(x / n);
+    r[5] = int_value(y / n);
+    *dst = cpx_new(r[4], r[5]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  r_abs(&r[4], &r[2]);
+  r_abs(&r[5], &r[3]);
+  r[9] = int_value(1);
+  if (r_cmp(&r[4], &r[5]) == 1) {
+    /* r = bi / br; n = br * (1 + r*r); x = (ar + ai*r) / n; y = (ai - ar*r) / n */
+    r_quo(&r[4], &r[3], &r[2], 1);
+    r_mul(&r[5], &r[4], &r[4]);
+    r_add(&r[5], &r[9], &r[5]);
+    r_mul(&r[5], &r[2], &r[5]);
+    r_mul(&r[6], &r[1], &r[4]);
+    r_add(&r[6], &r[0], &r[6]);
+    r_quo(&r[7], &r[6], &r[5], 1);
+    r_mul(&r[6], &r[0], &r[4]);
+    r_sub(&r[6], &r[1], &r[6]);
+    r_quo(&r[8], &r[6], &r[5], 1);
+  } else {
+    /* r = br / bi; n = bi * (1 + r*r); x = (ar*r + ai) / n; y = (ai*r - ar) / n */
+    r_quo(&r[4], &r[2], &r[3], 1);
+    r_mul(&r[5], &r[4], &r[4]);
+    r_add(&r[5], &r[9], &r[5]);
+    r_mul(&r[5], &r[3], &r[5]);
+    r_mul(&r[6], &r[0], &r[4]);
+    r_add(&r[6], &r[6], &r[1]);
+    r_quo(&r[7], &r[6], &r[5], 1);
+    r_mul(&r[6], &r[1], &r[4]);
+    r_sub(&r[6], &r[6], &r[0]);
+    r_quo(&r[8], &r[6], &r[5], 1);
+  }
+  *dst = cpx_new(r[7], r[8]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* Complex == other (nucomp_eqeq_p), with one Complex operand */
+static int cpx_eq(const MV *a, const MV *b) {
+  const MV *c = tag_of(a) == MRBBC_CPX ? a : b, *o = c == a ? b : a;
+  if (tag_of(o) == MRBBC_CPX) return value_eq(&cpx_of(c)->re, &cpx_of(o)->re) && value_eq(&cpx_of(c)->im, &cpx_of(o)->im);
+  if (is_real(o)) return value_eq(&cpx_of(c)->re, o) && r_zero(&cpx_of(c)->im);
+  return 0;
+}
+
+/* the binary operators with a Complex operand (the other an Integer, a Float or a Complex; mrbbc_binop) */
+static void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  const MV *c = tag_of(a) == MRBBC_CPX ? a : b;
+  int ac = tag_of(a) == MRBBC_CPX, bc = tag_of(b) == MRBBC_CPX;
+  if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
+    int eq = cpx_eq(a, b);
+    *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
+    return;
+  }
+  if (op == MRBBC_OP_CMP) {
+    /* nucomp_cmp: only between values whose imaginary parts are zero; nil otherwise */
+    int k;
+    if ((!is_real(a) && !ac) || (!is_real(b) && !bc) || (ac && !r_zero(&cpx_of(a)->im)) || (bc && !r_zero(&cpx_of(b)->im))) {
+      *dst = nil_value();
+      return;
+    }
+    k = r_cmp(ac ? &cpx_of(a)->re : a, bc ? &cpx_of(b)->re : b);
+    *dst = k == 2 ? nil_value() : int_value(k);
+    return;
+  }
+  if (op != MRBBC_OP_ADD && op != MRBBC_OP_SUB && op != MRBBC_OP_MUL && op != MRBBC_OP_DIV) {
+    if (op == MRBBC_OP_POW) mrbbc_raise("NotImplementedError", "Complex#** is not lowered yet");
+    no_method(op_method(op), c);
+  }
+  if (!ac || !bc) {
+    const MV *o = ac ? b : a;
+    if (!is_real(o)) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "%s can't be coerced into Complex", type_text(o));
+      mrbbc_raise("TypeError", msg);
+    }
+  }
+  mrbbc_gc_enter(&frame, r, 8);
+  cpx_parts(a, &r[0], &r[1]);
+  cpx_parts(b, &r[2], &r[3]);
+  switch (op) {
+    case MRBBC_OP_ADD:
+      /* Complex + real is (re + x, im); real + Complex is the same sum (Integer#+ and Float#+ of a Complex) */
+      if (ac && bc) { r_add(&r[4], &r[0], &r[2]); r_add(&r[5], &r[1], &r[3]); }
+      else if (ac) { r_add(&r[4], &r[0], &r[2]); r[5] = r[1]; }
+      else { r_add(&r[4], &r[2], &r[0]); r[5] = r[3]; }
+      break;
+    case MRBBC_OP_SUB:
+      /* real - Complex is Complex(real, 0) - Complex (the coerced subtraction) */
+      if (ac && !bc) { r_sub(&r[4], &r[0], &r[2]); r[5] = r[1]; }
+      else { r_sub(&r[4], &r[0], &r[2]); r_sub(&r[5], &r[1], &r[3]); }
+      break;
+    case MRBBC_OP_MUL:
+      if (ac && bc) {
+        /* comp_mul */
+        r_safe_mul(&r[6], &r[0], &r[2]);
+        r_safe_mul(&r[7], &r[1], &r[3]);
+        r_sub(&r[4], &r[6], &r[7]);
+        r_safe_mul(&r[6], &r[0], &r[3]);
+        r_safe_mul(&r[7], &r[1], &r[2]);
+        r_add(&r[5], &r[6], &r[7]);
+      } else if (ac) {
+        r_mul(&r[4], &r[0], &r[2]);
+        r_mul(&r[5], &r[1], &r[2]);
+      } else {
+        r_mul(&r[4], &r[2], &r[0]);
+        r_mul(&r[5], &r[3], &r[0]);
+      }
+      break;
+    default: /* MRBBC_OP_DIV */
+      if (ac && !bc) {
+        r_quo(&r[4], &r[0], &r[2], 0);
+        r_quo(&r[5], &r[1], &r[2], 0);
+      } else {
+        cpx_divide(&r[6], &r[0], &r[1], &r[2], &r[3]);
+        *dst = r[6];
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      break;
+  }
+  *dst = cpx_new(r[4], r[5]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* f_format: the real part, the sign of the imaginary part, its magnitude ("*" after a non-digit) and "i" */
+static void cpx_format(Buf *b, const MV *v) {
+  const MV *re = &cpx_of(v)->re, *im = &cpx_of(v)->im;
+  char h[96];
+  char last;
+  inspect_value(b, re);
+  buf_char(b, r_tpositive(im) ? '+' : '-');
+  if (tag_of(im) == MRBBC_FLT) {
+    flo_format(h, fabs(flt_of(im)));
+    buf_str(b, h);
+    last = h[strlen(h) - 1];
+  } else if (tag_of(im) == MRBBC_BIG) {
+    char *s = big_text_of(im);
+    buf_str(b, s[0] == '-' ? s + 1 : s);
+    free(s);
+    last = '0';
+  } else {
+    snprintf(h, sizeof h, "%llu", (unsigned long long)(int_of(im) < 0 ? -(uint64_t)int_of(im) : (uint64_t)int_of(im)));
+    buf_str(b, h);
+    last = '0';
+  }
+  if (!(last >= '0' && last <= '9')) buf_char(b, '*');
+  buf_char(b, 'i');
+}
+
+/* Math.atan2(y, x) as CRuby's (the signed zeros first) */
+static double ruby_atan2(double y, double x) {
+  if (x == 0.0 && y == 0.0) {
+    if (!signbit(x)) return y;
+    if (!signbit(y)) return M_PI;
+    return -M_PI;
+  }
+  return atan2(y, x);
+}
+
+/* Complex#abs */
+static void cpx_abs(MV *dst, const MV *v) {
+  MV r[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 3);
+  r[0] = cpx_of(v)->re;
+  r[1] = cpx_of(v)->im;
+  if (r_zero(&r[0])) {
+    r_abs(&r[2], &r[1]);
+    if (tag_of(&r[0]) == MRBBC_FLT && tag_of(&r[1]) != MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
+  } else if (r_zero(&r[1])) {
+    r_abs(&r[2], &r[0]);
+    if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
+  } else {
+    r[2] = flt_value(hypot(num_double(&r[0]), num_double(&r[1])));
+  }
+  *dst = r[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* the methods of SEND0 that a Complex answers itself; 0 for the others (class, frozen?, dup, ...: the general ones) */
+static int cpx_send0(MV *dst, const MV *recv, int m) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  switch (m) {
+    case MRBBC_M_TO_S:
+    case MRBBC_M_INSPECT: {
+      Buf b = BUF_INIT;
+      if (m == MRBBC_M_INSPECT) buf_char(&b, '(');
+      cpx_format(&b, recv);
+      if (m == MRBBC_M_INSPECT) buf_char(&b, ')');
+      *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+      buf_release(&b);
+      return 1;
+    }
+    case MRBBC_M_ABS:
+      cpx_abs(dst, recv);
+      return 1;
+    case MRBBC_M_UPLUS:
+      *dst = *recv;
+      return 1;
+    case MRBBC_M_ZERO_P:
+      *dst = bool_value(r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im));
+      return 1;
+    case MRBBC_M_NONZERO_P:
+      if (r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)) *dst = nil_value();
+      else *dst = *recv;
+      return 1;
+    case MRBBC_M_TO_F:
+    case MRBBC_M_TO_I:
+      /* only of an exact-zero imaginary part (a Float one, even 0.0, is RangeError, as CRuby's) */
+      if (!r_exact_zero(&cpx_of(recv)->im)) {
+        Buf b = BUF_INIT;
+        char msg[200];
+        cpx_format(&b, recv);
+        snprintf(msg, sizeof msg, "can't convert %.*s into %s", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "",
+                 m == MRBBC_M_TO_F ? "Float" : "Integer");
+        buf_release(&b);
+        mrbbc_raise("RangeError", msg);
+      }
+      mrbbc_send0(dst, &cpx_of(recv)->re, m);
+      return 1;
+    case MRBBC_M_UMINUS:
+    case MRBBC_M_CONJ:
+      mrbbc_gc_enter(&frame, r, 4);
+      r[0] = *recv;
+      if (m == MRBBC_M_UMINUS) r_neg(&r[1], &cpx_of(&r[0])->re);
+      else r[1] = cpx_of(&r[0])->re;
+      r_neg(&r[2], &cpx_of(&r[0])->im);
+      *dst = cpx_new(r[1], r[2]);
+      mrbbc_gc_leave(&frame);
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* real, imaginary (imag), conjugate (conj), arg (angle, phase), abs2, rectangular (rect), polar and real? of a Complex or
+ * a real Integer or Float (Numeric's: itself, 0, itself, 0 or PI, ...); polar of the Complex class is its arity error */
+static void num_complex_send0(MV *dst, const MV *recv, int m) {
+  static const char *const names[] = {"real", "imaginary", "conjugate", "arg", "abs2", "rectangular", "polar", "real?"};
+  MV r[4];
+  MrbbcGCFrame frame;
+  int cpx = tag_of(recv) == MRBBC_CPX;
+  if (m == MRBBC_M_POLAR && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_COMPLEX))
+    mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1..2)");
+  if (!cpx && !is_real(recv)) no_method(names[m - MRBBC_M_REAL], recv);
+  mrbbc_gc_enter(&frame, r, 4);
+  r[0] = *recv;
+  cpx_parts(&r[0], &r[1], &r[2]);
+  switch (m) {
+    case MRBBC_M_REAL: r[3] = r[1]; break;
+    case MRBBC_M_IMAG: r[3] = r[2]; break;
+    case MRBBC_M_CONJ:
+      if (cpx) cpx_send0(&r[3], &r[0], MRBBC_M_CONJ);
+      else r[3] = r[0];
+      break;
+    case MRBBC_M_ARG:
+      if (cpx) r[3] = flt_value(ruby_atan2(num_double(&r[2]), num_double(&r[1])));
+      else if (tag_of(&r[0]) == MRBBC_FLT && isnan(flt_of(&r[0]))) r[3] = r[0];
+      else if (r_tpositive(&r[0])) r[3] = int_value(0);
+      else r[3] = flt_value(M_PI);
+      break;
+    case MRBBC_M_ABS2:
+      r_mul(&r[3], &r[1], &r[1]);
+      if (cpx) {
+        r_mul(&r[2], &r[2], &r[2]);
+        r_add(&r[3], &r[3], &r[2]);
+      }
+      break;
+    case MRBBC_M_RECT:
+    case MRBBC_M_POLAR:
+      if (m == MRBBC_M_POLAR) {
+        if (cpx) {
+          cpx_abs(&r[1], &r[0]);
+          r[2] = flt_value(ruby_atan2(num_double(&cpx_of(&r[0])->im), num_double(&cpx_of(&r[0])->re)));
+        } else {
+          r_abs(&r[1], &r[0]);
+          num_complex_send0(&r[2], &r[0], MRBBC_M_ARG);
+        }
+      }
+      r[3] = new_ary_value(2);
+      mrbbc_ary_push(&r[3], &r[1]);
+      mrbbc_ary_push(&r[3], &r[2]);
+      break;
+    default: /* MRBBC_M_REAL_P */
+      r[3] = bool_value(!cpx);
+      break;
+  }
+  *dst = r[3];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Complex.polar(abs[, arg]) and Complex.rect(real[, imag]) (and rectangular) of the Complex class (mrbbc_send_more) */
+static void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar) {
+  MV zero = int_value(0);
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_COMPLEX)) {
+    if (tag_of(recv) == MRBBC_CPX) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", nargs);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    no_method(polar ? "polar" : "rect", recv);
+  }
+  if (nargs < 1 || nargs > 2) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  real_check(&args[0]);
+  if (nargs == 2) real_check(&args[1]);
+  if (polar) cpx_polar(dst, &args[0], nargs == 2 ? &args[1] : &zero);
+  else *dst = cpx_new(args[0], nargs == 2 ? args[1] : zero);
+}
+
+/* Kernel#Complex(a[, b]) (nucomp_convert) of numbers; a String is not lowered */
+void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  long i;
+  if (argc < 1 || argc > 2) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  for (i = 1; i <= argc; i++) {
+    if (tag_of(&argv[i]) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Complex");
+    if (tag_of(&argv[i]) == MRBBC_STR) mrbbc_raise("NotImplementedError", "Complex() of a String is not lowered yet");
+    if (!is_real(&argv[i]) && tag_of(&argv[i]) != MRBBC_CPX) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "can't convert %s into Complex", type_text(&argv[i]));
+      mrbbc_raise("TypeError", msg);
+    }
+  }
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = argv[1];
+  r[1] = argc == 2 ? argv[2] : int_value(0);
+  /* a Complex argument of an exact-zero imaginary part is its real part */
+  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) r[0] = cpx_of(&r[0])->re;
+  if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) r[1] = cpx_of(&r[1])->re;
+  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&r[1])) {
+    r[4] = r[0];
+  } else if (tag_of(&r[0]) != MRBBC_CPX && tag_of(&r[1]) != MRBBC_CPX) {
+    r[4] = cpx_new(r[0], r[1]);
+  } else {
+    /* a + b * i */
+    r[2] = cpx_new(int_value(0), int_value(1));
+    mrbbc_binop(MRBBC_OP_MUL, &r[3], &r[1], &r[2]);
+    mrbbc_binop(MRBBC_OP_ADD, &r[4], &r[0], &r[3]);
+  }
+  *dst = r[4];
+  mrbbc_gc_leave(&frame);
+}
+
+/* ---- grep, fill, uniq with a block, uniq!, Hash#invert and the fused with_index ---- */
+
+/* The elements an Enumerable method of these iterates: an Array itself, a Hash's [key, value] pairs (new Arrays), a
+ * Range's Integers (bounded, as mrbbc_iter's). Any other receiver has no such method. */
+static MV enum_elements(const MV *recv, const char *name) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) == MRBBC_ARY) return *recv;
+  if (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) no_method(name, recv);
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  if (tag_of(recv) == MRBBC_HASH) {
+    roots[1] = new_ary_value(hash_of(&roots[0])->len);
+    for (i = 0; i < hash_of(&roots[0])->len; i++) {
+      roots[2] = new_ary_value(2);
+      mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->keys[i]);
+      mrbbc_ary_push(&roots[2], &hash_of(&roots[0])->vals[i]);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+    }
+  } else {
+    const MRange *range = (const MRange *)ptr_of(&roots[0]);
+    int64_t from, to, k;
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+      mrbbc_raise("NotImplementedError", "iterating a Range of non-Integer bounds is not lowered yet");
+    from = int_of(&range->first);
+    to = int_of(&range->last) - (range->exclude ? 1 : 0);
+    if (to >= from && to - from >= (1LL << 20))
+      mrbbc_raise("NotImplementedError", "iterating a Range of more than 2**20 values is not lowered yet");
+    roots[1] = new_ary_value(to >= from ? (long)(to - from + 1) : 0);
+    for (k = from; k <= to; k++) {
+      roots[2] = int_value(k);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+    }
+  }
+  {
+    MV out = roots[1];
+    mrbbc_gc_leave(&frame);
+    return out;
+  }
+}
+
+/* pattern === x for grep: a program's === of an instance, else the builtin one (Regexp, Class, Range, ==) */
+static void pattern_eqq(MV *dst, const MV *pat, const MV *x) {
+  int id;
+  if (tag_of(pat) == MRBBC_OBJ && (id = user_method(pat, "===", 1)) >= 0) {
+    call_user(dst, id, pat, x);
+    return;
+  }
+  mrbbc_regex_send(dst, pat, x, MRBBC_RX_EQQ);
+}
+
+/* Enumerable#grep(pattern) and grep_v (invert): the elements pattern === matches (does not match), or the block's values
+ * of them when blk is not NULL */
+static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int invert) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 8);
+  r[0] = enum_elements(recv, invert ? "grep_v" : "grep");
+  r[1] = *pat;
+  r[2] = blk != NULL ? *blk : nil_value();
+  r[3] = new_ary_value(0);
+  r[4] = nil_value(); /* argv[0] of a yield; the element is r[5] */
+  for (i = 0; i < ary_of(&r[0])->len; i++) {
+    r[5] = ary_of(&r[0])->items[i];
+    pattern_eqq(&r[6], &r[1], &r[5]);
+    if (mrbbc_unwinding()) break;
+    if (mrbbc_truthy_ptr(&r[6]) == !invert) {
+      if (blk != NULL) {
+        mrbbc_yield(&r[7], &r[2], &r[4], 1);
+        if (mrbbc_unwinding()) break;
+        mrbbc_ary_push(&r[3], &r[7]);
+      } else {
+        mrbbc_ary_push(&r[3], &r[5]);
+      }
+    }
+  }
+  *dst = r[3];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#fill(obj[, start[, length]]), fill(obj, range) and the block forms fill { |i| }, fill(start[, length]) { |i| } and
+ * fill(range) { |i| } (blk not NULL), as CRuby's rb_ary_fill: a negative start counts from the end (before the first
+ * element is 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil first), a
+ * negative length fills nothing. The block gets each index and its value is stored. The receiver. */
+static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  const MV *rest = blk != NULL ? args : args + 1;
+  long nrest = blk != NULL ? nargs : nargs - 1, len, i;
+  int64_t beg, n, end;
+  char msg[200];
+  if (tag_of(recv) != MRBBC_ARY) no_method("fill", recv);
+  if (blk != NULL ? nargs > 2 : (nargs < 1 || nargs > 3)) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %s)", nargs, blk != NULL ? "0..2" : "1..3");
+    mrbbc_raise("ArgumentError", msg);
+  }
+  len = ary_of(recv)->len;
+  if (nrest == 0) {
+    beg = 0;
+    n = len;
+  } else if (nrest == 1 && tag_of(&rest[0]) == MRBBC_RANGE) {
+    /* rb_range_beg_len with err 1: a start before the first element is RangeError; the end is not clamped */
+    const MRange *range = (const MRange *)ptr_of(&rest[0]);
+    int64_t e;
+    beg = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
+    e = tag_of(&range->last) == MRBBC_NIL ? -1 : int_of(&range->last);
+    if (beg < 0) {
+      beg += len;
+      if (beg < 0) {
+        Buf b = BUF_INIT;
+        inspect_value(&b, &rest[0]);
+        snprintf(msg, sizeof msg, "%.*s out of range", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "");
+        buf_release(&b);
+        mrbbc_raise("RangeError", msg);
+      }
+    }
+    if (e < 0) e += len;
+    if (!range->exclude || tag_of(&range->last) == MRBBC_NIL) e++;
+    n = e - beg;
+    if (n < 0) n = 0;
+  } else {
+    beg = tag_of(&rest[0]) == MRBBC_NIL ? 0 : int_arg(&rest[0]);
+    if (beg < 0) {
+      beg += len;
+      if (beg < 0) beg = 0;
+    }
+    n = (nrest == 2 && tag_of(&rest[1]) != MRBBC_NIL) ? int_arg(&rest[1]) : len - beg;
+  }
+  check_mutable(recv);
+  if (n < 0) {
+    *dst = *recv;
+    return;
+  }
+  if (beg >= (1LL << 28) || n > (1LL << 28) - beg) mrbbc_raise("ArgumentError", "argument too big");
+  end = beg + n;
+  mrbbc_gc_enter(&frame, r, 6);
+  r[0] = *recv;
+  r[1] = blk != NULL ? *blk : args[0];
+  if (ary_of(&r[0])->len < end) {
+    MAry *a = ary_of(&r[0]);
+    ary_reserve(a, (long)end);
+    for (i = a->len; i < end; i++) a->items[i] = nil_value();
+    a->len = (long)end;
+  }
+  if (blk == NULL) {
+    for (i = (long)beg; i < end; i++) ary_of(&r[0])->items[i] = r[1];
+  } else {
+    r[2] = nil_value(); /* argv[0] of a yield; the index is r[3] */
+    for (i = (long)beg; i < end; i++) {
+      r[3] = int_value(i);
+      mrbbc_yield(&r[4], &r[1], &r[2], 1);
+      if (mrbbc_unwinding()) break;
+      if (i >= ary_of(&r[0])->len) break;
+      ary_of(&r[0])->items[i] = r[4];
+    }
+  }
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#uniq { |x| }, uniq! and uniq! { |x| }: the elements whose key (the block's value, or the element) is the first eql?
+ * one (a Hash's key comparison, as CRuby's); uniq! keeps them in the receiver and is nil when nothing was removed */
+static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  long i, j, n;
+  if (tag_of(recv) != MRBBC_ARY) no_method(bang ? "uniq!" : "uniq", recv);
+  if (bang) check_mutable(recv);
+  mrbbc_gc_enter(&frame, r, 8);
+  r[0] = *recv;
+  r[1] = blk != NULL ? *blk : nil_value();
+  r[2] = new_ary_value(0); /* the keys kept */
+  r[3] = new_ary_value(0); /* the elements kept */
+  r[4] = nil_value();      /* argv[0] of a yield; the element is r[5] */
+  n = ary_of(&r[0])->len;
+  for (i = 0; i < n && i < ary_of(&r[0])->len; i++) {
+    int dup = 0;
+    r[5] = ary_of(&r[0])->items[i];
+    if (blk != NULL) {
+      mrbbc_yield(&r[6], &r[1], &r[4], 1);
+      if (mrbbc_unwinding()) break;
+    } else {
+      r[6] = r[5];
+    }
+    for (j = 0; j < ary_of(&r[2])->len && !dup; j++) dup = key_eql(&ary_of(&r[2])->items[j], &r[6]);
+    if (!dup) {
+      mrbbc_ary_push(&r[2], &r[6]);
+      mrbbc_ary_push(&r[3], &r[5]);
+    }
+  }
+  if (!bang || mrbbc_unwinding()) {
+    *dst = r[3];
+  } else if (ary_of(&r[3])->len == ary_of(&r[0])->len) {
+    *dst = nil_value();
+  } else {
+    MAry *a = ary_of(&r[0]);
+    for (i = 0; i < ary_of(&r[3])->len; i++) a->items[i] = ary_of(&r[3])->items[i];
+    a->len = ary_of(&r[3])->len;
+    *dst = r[0];
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* Hash#invert: a new Hash of each value to its key (a later pair's key wins for a repeated value) */
+static void hash_invert(MV *dst, const MV *recv) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_HASH) no_method("invert", recv);
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *recv;
+  mrbbc_hash_new(&r[1], hash_of(&r[0])->len);
+  for (i = 0; i < hash_of(&r[0])->len; i++) {
+    MV k = hash_of(&r[0])->vals[i], v = hash_of(&r[0])->keys[i];
+    mrbbc_hash_set(&r[1], &k, &v);
+  }
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind) {
+  static const char *const names[] = {"map", "each", "select", "reject", "filter_map", "flat_map"};
+  MV r[9];
+  MrbbcGCFrame frame;
+  int64_t off = 0;
+  long i;
+  int hash_out = tag_of(recv) == MRBBC_HASH && (kind == MRBBC_WI_SELECT || kind == MRBBC_WI_REJECT);
+  if (tag_of(offset) != MRBBC_NIL) {
+    if (tag_of(offset) != MRBBC_INT) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(offset));
+      mrbbc_raise("TypeError", msg);
+    }
+    off = int_of(offset);
+  }
+  iter_block_check(blk);
+  mrbbc_gc_enter(&frame, r, 9);
+  r[0] = *recv;
+  r[1] = *blk;
+  r[2] = enum_elements(&r[0], names[kind]);
+  if (hash_out) mrbbc_hash_new(&r[3], 0);
+  else r[3] = new_ary_value(0);
+  r[4] = nil_value(); /* argv[0] of a yield; the element is r[5], the index r[6] */
+  for (i = 0; i < ary_of(&r[2])->len; i++) {
+    int keep;
+    r[5] = ary_of(&r[2])->items[i];
+    r[6] = int_value(off + i);
+    mrbbc_yield(&r[7], &r[1], &r[4], 2);
+    if (mrbbc_unwinding()) break;
+    switch (kind) {
+      case MRBBC_WI_MAP:
+        mrbbc_ary_push(&r[3], &r[7]);
+        break;
+      case MRBBC_WI_SELECT:
+      case MRBBC_WI_REJECT:
+        keep = mrbbc_truthy_ptr(&r[7]) == (kind == MRBBC_WI_SELECT);
+        if (!keep) break;
+        if (hash_out) mrbbc_hash_set(&r[3], &ary_of(&r[5])->items[0], &ary_of(&r[5])->items[1]);
+        else mrbbc_ary_push(&r[3], &r[5]);
+        break;
+      case MRBBC_WI_FILTER_MAP:
+        if (mrbbc_truthy_ptr(&r[7])) mrbbc_ary_push(&r[3], &r[7]);
+        break;
+      case MRBBC_WI_FLAT_MAP:
+        if (tag_of(&r[7]) == MRBBC_ARY) {
+          long j;
+          for (j = 0; j < ary_of(&r[7])->len; j++) {
+            r[8] = ary_of(&r[7])->items[j];
+            mrbbc_ary_push(&r[3], &r[8]);
+          }
+        } else {
+          mrbbc_ary_push(&r[3], &r[7]);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  *dst = kind == MRBBC_WI_EACH ? r[0] : r[3];
   mrbbc_gc_leave(&frame);
 }

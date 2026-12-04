@@ -1336,6 +1336,58 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
 
+The builtins optcarrot's CPU and PPU code generators and its NTSC palette use (CRuby's semantics; the `.want` files are
+CRuby's where the pinned mruby differs or has no such method):
+
+- `grep(pattern)` and `grep_v` of an Array, a Hash (its `[key, value]` pairs) or an Integer Range, with and without a block
+  (`mrbbc_send_more`, `mrbbc_blk_misc`): `pattern === x` is a program's `===` of an instance, else the builtin one (a
+  Regexp of a String or a Symbol, a class of its instances, an Integer Range of an Integer or a Float, `==`); the block
+  gets each match (with `$~` set by a Regexp). `grep_forms.rb`.
+- `Array#fill(obj)`, `fill(obj, start[, length])`, `fill(obj, range)` and the block forms `fill { |i| }`,
+  `fill(start[, length]) { |i| }` and `fill(range) { |i| }`, as `rb_ary_fill`: a negative start counts from the end
+  (clamped to 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil-padded), a
+  negative length fills nothing, and a Range starting before the first element is `a..b out of range` (RangeError).
+  `ary_fill.rb`, `rterr/fill_range.rb`.
+- `Array#uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the element),
+  keys compared as Hash keys (`eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was removed. `uniq_block.rb`.
+- `Hash#invert` (a later key wins for a repeated value), and `Hash#sort` (the sort of its pairs); `Array#sort` compares
+  Arrays element by element (`<=>`), as optcarrot's `clauses.invert.sort` needs. `hash_invert.rb`.
+- `Integer#[](n)`: the bit n of the two's complement (0 for a negative n, the sign past bit 63); a Bignum receiver and a
+  non-Integer index (a Range) raise NotImplementedError. `int_bitref.rb`.
+- A blockless `map`, `each`, `select`/`filter`, `reject`, `filter_map` or `flat_map` followed by `with_index(offset)` or
+  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). There is no Enumerator object: the lowering
+  fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
+  other registers, with no jump landing between, is that with_index on the same register) into one loop,
+  `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
+  before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
+  `with_index_fused.rb`.
+
+### Complex
+
+Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
+following CRuby's `complex.c` so that a Float result has CRuby's bits (optcarrot's `nestopia_palette`, `complex_palette.rb`,
+gives the same 1536 Floats before rounding as CRuby):
+
+- `Complex(a[, b])` (a Complex argument of an exact-zero imaginary part is its real part, `Complex(c, d)` of Complex values is
+  `c + d * i`; nil is TypeError, a String NotImplementedError), `Complex.rect`/`rectangular(re[, im])` and
+  `Complex.polar(abs[, arg])` (`not a real` (TypeError) for another argument). `polar` has CRuby's special angles: a zero
+  abs or arg gives `(abs, 0.0)`, and an arg of exactly `PI/2`, `PI` or `PI/2 + PI` gives exact parts; otherwise
+  `abs * cos(arg)` and `abs * sin(arg)`.
+- `+`, `-`, `*` and `/` with an Integer, a Float or a Complex on either side: `f_add`'s exact-zero shortcuts (`0 + y` is y,
+  so signed zeros are kept), `comp_mul`'s `safe_mul` (a zero part times an infinite one is a signed zero), and `f_divide`'s
+  scaled quotient. A real on the left adds and multiplies as Complex#+ and #* do, and subtracts and divides as
+  `Complex(x, 0)`. Integer-only division gives Integers when exact and raises NotImplementedError when CRuby's result has a
+  Rational part (a Float division uses the Float quotient for its Integer steps, where CRuby keeps a Rational).
+- `==` (with a real: the real part `==` and a zero imaginary part), `<=>` (nil unless both imaginary parts are zero),
+  `eql?` and Hash keys, `abs` (an Integer when a part is exactly zero, else `hypot`), `abs2`, `arg`/`angle`/`phase`
+  (`Math.atan2` with CRuby's signed-zero cases), `conjugate`/`conj`, `real`, `imaginary`/`imag`, `rectangular`/`rect`,
+  `polar`, `real?`, `-@`, `+@`, `zero?`, `nonzero?`, `to_i` and `to_f` (RangeError unless the imaginary part is an exact
+  zero), `to_s` and `inspect` (`1+2i`, `(1.0-0.0i)`, `1+NaN*i`), `puts`, `class`. Integer and Float answer `real`, `imag`,
+  `conjugate`, `arg`, `abs2`, `rect`, `polar` and `real?` as Numeric does.
+- Not lowered: Rational parts, `**`, `Complex("1+2i")`, `fdiv`, `quo`, `finite?`/`infinite?`, and `<`, `%` and the other
+  operators Complex does not have (NoMethodError). `complex_ops.rb`, `rterr/complex_not_real.rb`.
+
 ### Main-program rescue, exception objects, Struct and File.open
 
 A single `rescue` clause in the main program lowers as a protected region too (the same mechanism as a method's). The

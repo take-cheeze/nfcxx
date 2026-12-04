@@ -65,15 +65,19 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
     kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54, kMUniq = 55, kMEvenP = 56, kMOddP = 57,
     kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67,
-    kMEachIndex = 68, kMBitLength = 69, kMSplit = 70;
+    kMEachIndex = 68, kMBitLength = 69, kMSplit = 70, kMHashInvert = 71, kMUniqBang = 72, kMReal = 73, kMImag = 74,
+    kMConj = 75, kMArg = 76, kMAbs2 = 77, kMRect = 78, kMPolar = 79, kMRealP = 80;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
-              kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14;
+              kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
+              kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
-              kXGsubBang = 14;
+              kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19;
+// The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
+constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
 constexpr int kMgMatch = -1, kMgPre = -2, kMgPost = -3, kMgLastGroup = -4;
 // The one-argument String (and Array) builtins (enum mrbbc_str_one): include?, delete_prefix, delete_suffix and their
@@ -134,6 +138,9 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, bool>>> attr_sites;
   // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
+  // the with_index and each_with_index calls (with a block) that a blockless map, each, select, ... is fused into, by their
+  // site: the kind of the blockless call (kWiMap, ...; see the fusion at its SEND0)
+  std::map<std::pair<const mrb::Irep *, std::size_t>, int> with_index_sites;
   // The run-time accessors: attr_reader, attr_writer and attr_accessor whose names are known only at run time (a class body's
   // call of other arguments than literal symbols, or any such call in a block, as `names.each { |n| attr_reader n }`). Every
   // such reader is the one method number dyn_reader (every writer dyn_writer; -1 when the program has none), a body that
@@ -747,6 +754,17 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "each_index") code = kMEachIndex;  // without a block: the Array of the indices
   else if (name == "bit_length") code = kMBitLength;
   else if (name == "split") code = kMSplit;           // no argument: awk-style, as split(" ")
+  else if (name == "invert") code = kMHashInvert;     // Hash#invert
+  else if (name == "uniq!") code = kMUniqBang;
+  // the parts of a Complex (and Numeric's of an Integer or a Float)
+  else if (name == "real") code = kMReal;
+  else if (name == "imaginary" || name == "imag") code = kMImag;
+  else if (name == "conjugate" || name == "conj") code = kMConj;
+  else if (name == "arg" || name == "angle" || name == "phase") code = kMArg;
+  else if (name == "abs2") code = kMAbs2;
+  else if (name == "rectangular" || name == "rect") code = kMRect;
+  else if (name == "polar") code = kMPolar;
+  else if (name == "real?") code = kMRealP;
   else return false;
   return true;
 }
@@ -1934,7 +1952,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a block decides the result of these (max, min, sort, uniq, count; chars and bytes yield), so a call with one is not
   // the zero-argument builtin: it is lowered by its block form below, or refused
   const bool blk_matters = name == "max" || name == "min" || name == "sort" || name == "uniq" || name == "count" ||
-                           name == "chars" || name == "bytes" || name == "each_index" || name == "split";
+                           name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!";
   const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code) && (!blk_matters || !has_blk);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
@@ -2001,7 +2019,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
   // reverse_each and each_with_index of an Array take a block and return the receiver (mrbbc_reverse_each, mrbbc_each_with_index)
   const bool reverse_each = has_blk && n == 0 && k == 0 && name == "reverse_each";
-  const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index";
+  // with_index(offset) and each_with_index with a block that a blockless map, each, select, ... was fused into (its kind;
+  // -1 for any other call): mrbbc_with_index
+  int wi_kind = -1;
+  if (has_blk && k == 0 && ((name == "with_index" && n <= 1) || (name == "each_with_index" && n == 0))) {
+    const auto wi = sh.with_index_sites.find({&c.irep, in.pc});
+    if (wi != sh.with_index_sites.end()) wi_kind = wi->second;
+  }
+  const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
@@ -2059,9 +2084,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "each_cons" ? kBEachCons : (n == 1 || n == 2) && name == "step" ? kBStep :
          n == 1 && name == "sub" ? kBSub : n == 1 && name == "gsub" ? kBGsub : n == 1 && name == "sub!" ? kBSubBang :
          n == 1 && name == "gsub!" ? kBGsubBang : n == 1 && name == "scan" ? kBScan : n <= 14 && name == "zip" ? kBZip :
-         n == 1 && name == "each_slice" ? kBEachSlice : -1) : -1;
+         n == 1 && name == "each_slice" ? kBEachSlice : n == 1 && name == "grep" ? kBGrep :
+         n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
+         n == 0 && name == "uniq!" ? kBUniqBang : -1) : -1;
+  // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
+  // uniq! with a block (mrbbc_blk_misc)
   // slice!, rotate and rotate!, unshift and prepend (a splat too), tr, tr!, tr_s and tr_s!, zip and transpose, File.extname
-  // and File.basename, and sub! and gsub! with a String replacement (mrbbc_send_more)
+  // and File.basename, sub! and gsub! with a String replacement, grep and grep_v, fill, and Complex.polar and Complex.rect
+  // (rectangular) (mrbbc_send_more)
   const int send_more = (!has_blk && k == 0 && !dispatch)
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
@@ -2069,7 +2099,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 2 && name == "tr" ? kXTr : n == 2 && name == "tr!" ? kXTrBang : n == 2 && name == "tr_s" ? kXTrS :
          n == 2 && name == "tr_s!" ? kXTrSBang : n <= 14 && name == "zip" ? kXZip : n == 0 && name == "transpose" ? kXTranspose :
          n == 1 && name == "extname" ? kXExtname : n == 1 && name == "basename" ? kXBasename :
-         n == 2 && name == "sub!" ? kXSubBang : n == 2 && name == "gsub!" ? kXGsubBang : -1) : -1;
+         n == 2 && name == "sub!" ? kXSubBang : n == 2 && name == "gsub!" ? kXGsubBang :
+         n == 1 && name == "grep" ? kXGrep : n == 1 && name == "grep_v" ? kXGrepV : n >= 1 && n <= 3 && name == "fill" ? kXFill :
+         n >= 1 && n <= 2 && name == "polar" ? kXCpxPolar :
+         n >= 1 && n <= 2 && (name == "rect" || name == "rectangular") ? kXCpxRect : -1) : -1;
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
@@ -2127,7 +2160,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_yield && !fiber_alive)
+      !fiber_resume && !fiber_yield && !fiber_alive && wi_kind < 0)
   {
     if (sh.unknown_const_recv == in.pc && k == 0 && n != 15) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -2326,6 +2359,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
+  } else if (wi_kind >= 0) {
+    // recv.map.with_index(offset) { |x, i| } and the other fused forms: the offset is R[a+1] (nil when there is none)
+    const std::string off = n == 1 ? c.reg(a + 1) : nil_block(c, "wioff" + pc);
+    c.line("(eval (call void &\"mrbbc_with_index\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + off +
+           " (const int " + num(wi_kind) + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (iterate) {
     const int method = name == "map" ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
@@ -4191,6 +4230,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_kernel_float\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
+        // Kernel#Complex of one or two numbers (mrbbc_kernel_complex)
+        if (name == "Complex" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_complex\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
         // Kernel#Integer of one or two arguments (a String with an optional base, or a number): mrbbc_kernel_integer
         if (name == "Integer" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -4264,6 +4309,45 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           sh.shadow.insert(name);
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
+        }
+        // A blockless map, each, select, filter, reject, filter_map or flat_map is an Enumerator in CRuby. Where the next call
+        // on it is with_index(offset) or each_with_index with a block (`xs.map.with_index { |x, i| }`), the two are one loop
+        // (mrbbc_with_index, at the with_index's site): the blockless call emits nothing, its register keeps the receiver. Only
+        // the block literal and loads of other registers may come between, with no jump landing there. Any other use of the
+        // blockless call is refused, as before.
+        if ((in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && n == 0)) && k == 0 && sh.defined.count(name) == 0) {
+          const int wk = name == "map" ? kWiMap : name == "each" ? kWiEach : (name == "select" || name == "filter") ? kWiSelect :
+                         name == "reject" ? kWiReject : name == "filter_map" ? kWiFilterMap : name == "flat_map" ? kWiFlatMap : -1;
+          std::size_t fused = SIZE_MAX;
+          for (std::size_t j = idx + 1; wk >= 0 && j < insns.size() && j <= idx + 8; ++j) {
+            const mrb::Insn &nx = insns[j];
+            if (nx.args.empty()) break;
+            if (nx.op == mrb::OP_BLOCK || is_load_or_move(nx.op)) {
+              if (nx.args[0] == x[0]) break;
+              continue;
+            }
+            if (nx.op == mrb::OP_SENDB && nx.args.size() >= 3 && nx.args[0] == x[0]) {
+              const std::string nn = method_name(nx.args[1]);
+              const unsigned nn_n = nx.args[2] & 0x0f, nn_k = nx.args[2] >> 4;
+              if (nn_k == 0 && ((nn == "with_index" && nn_n <= 1) || (nn == "each_with_index" && nn_n == 0)) &&
+                  sh.defined.count(nn) == 0)
+                fused = j;
+            }
+            break;
+          }
+          if (fused != SIZE_MAX) {
+            for (const mrb::Insn &jmp : insns) {
+              if (!is_jump_op(jmp.op)) continue;
+              const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+              const std::size_t t = jump_target(jmp, s16(off));
+              if (t > in.pc && t <= insns[fused].pc) fused = SIZE_MAX;
+            }
+          }
+          if (fused != SIZE_MAX) {
+            sh.shadow.insert(name);
+            sh.with_index_sites[{&irep, insns[fused].pc}] = wk;
+            break;
+          }
         }
         // A blockless each_char is an Enumerator in CRuby; it is lowered only where the next call consumes it (all?, map or
         // select of the same register, the chains of the native worlds). Any other use is refused, not approximated.

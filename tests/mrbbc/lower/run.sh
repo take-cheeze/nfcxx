@@ -28,8 +28,10 @@
 # same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
 # float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
-# bool_ops_struct_keys, regex_block_forms: CRuby's value; regex_block_forms is CRuby's run, whose $+ is the last group that
-# matched; rterr/transpose_size and rterr/tr_range: CRuby's error, which mruby gives without the sizes or does not raise),
+# bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette: CRuby's value; regex_block_forms
+# is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no Complex, and its fill runs
+# out of memory on a Range past the end; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
+# CRuby's error, which mruby gives without the sizes or does not raise or have),
 # a String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run), and the Method objects
 # (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
 # run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too).
