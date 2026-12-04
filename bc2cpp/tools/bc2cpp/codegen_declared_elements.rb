@@ -441,9 +441,9 @@ class CodeGen
            when :hash then "mrb_hash_p(#{var})"
            when :class then exact_class_guard(owner_class_ptr_expr(entry[:klass]), var)
            end
-    ok = nil_ok ? "mrb_nil_p(#{var}) || (#{cond})" : cond
-    "  if (mrb_unlikely(!(#{ok}))) " \
-      "bc2cpp_declared_ivar_violation(M, #{var}, \"#{quote.call(entry[:subject] || "#{entry[:owner]}#@#{entry[:name]}[]")}\", " \
+    helper = nil_ok ? 'bc2cpp_declared_ivar_nil_violation' : 'bc2cpp_declared_ivar_violation'
+    "  if (mrb_unlikely(!(#{cond}))) " \
+      "#{helper}(M, #{var}, \"#{quote.call(entry[:subject] || "#{entry[:owner]}#@#{entry[:name]}[]")}\", " \
       "\"#{quote.call(entry[:text])}\"); /* DECLARED_ELEMENT_GUARD #{entry[:marker] || "#{entry[:owner]}##{entry[:name]}"} #{verb} */\n"
   end
 
