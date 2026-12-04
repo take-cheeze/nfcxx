@@ -98,12 +98,8 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     else binary_values.call(value).inspect
     end
   end
-  # CRuby prints byte escapes in uppercase, mruby in lowercase. Preserve escaped literal backslashes.
-  inspect_bytes = lambda do |value|
-    inspect_form.call(value).gsub(/((?<!\\)(?:\\\\)*)\\x([0-9A-Fa-f]{2})/) do
-      "#{Regexp.last_match(1)}\\x#{Regexp.last_match(2).downcase}"
-    end + "\n"
-  end
+  # The runtime prints a String's byte escapes in CRuby's upper case (\xFF), so CRuby's inspect is compared unchanged.
+  inspect_bytes = ->(value) { inspect_form.call(value) + "\n" }
   driver_source = File.join(root, 'scripts/nfcxx-state.rb')
   harness = File.join(root, 'tests/mrbbc/nfcxx/state_entry.rb')
   scenario = File.read(harness)

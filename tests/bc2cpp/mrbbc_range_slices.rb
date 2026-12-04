@@ -59,10 +59,10 @@ Dir.mktmpdir('mrbbc-range-slices') do |dir|
       'subclass' => 'class RangeChild < Range; end', 'membership' => '(1..3) === 1.5',
       'min_begin' => '"abcd"[(-9223372036854775808)..2]',
       'min_end' => '[0, 1][0..(-9223372036854775808)]',
-      'enumeration' => '(1..3).to_a' }.each do |name, body|
+      'enumeration' => '("a".."c").to_a' }.each do |name, body|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")
-      # `to_a` compiles for any receiver and dispatches at run time; a Range is not lowered, so (1..3).to_a raises
+      # `to_a` compiles for any receiver and dispatches at run time; a Range of Strings is not lowered, so ("a".."c").to_a raises
       exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "Range #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?(name.start_with?('min_') ? '(RangeError)' : '(NotImplementedError)')

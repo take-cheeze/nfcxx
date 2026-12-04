@@ -14,6 +14,33 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE). A line starting with ! is an uncaught exception.
+world_cases() {
+  # The cases, one command line each. The runner gives every case an empty stdin.
+    for ir in $(find tests/pathb-ir-opt -name '*.ir' | LC_ALL=C sort); do
+      echo "--inline $ir"
+      echo "--inline --sroa $ir"
+    done
+    echo "--bogus tests/pathb-ir-opt/helper_inline.golden.ir"  # the usage line, status 1
+    echo "--inline"                                              # no file: the runner's empty stdin
+    echo "--inline -"                                            # stdin, explicitly
+    echo "!tests/pathb-ir-opt/no_such_file.ir"                   # an uncaught exception: the report without its backtrace
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_ir_opt: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/pathb_ir_opt.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-ir-opt.rb \
+    --tail 'unless $pathb_ir_opt_lib\n  rc = main(ARGV)\n  exit(rc) if rc != 0\nend\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "--inline --sroa tests/pathb-ir-opt/helper.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ir_opt: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_ir_opt"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-ir-opt: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -35,18 +62,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-ir-opt: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The runner gives every case an empty stdin.
 cases=build/bc2cpp/pathb_ir_opt.cases
-{
-  for ir in $(find tests/pathb-ir-opt -name '*.ir' | LC_ALL=C sort); do
-    echo "--inline $ir"
-    echo "--inline --sroa $ir"
-  done
-  echo "--bogus tests/pathb-ir-opt/helper_inline.golden.ir"  # the usage line, status 1
-  echo "--inline"                                              # no file: the runner's empty stdin
-  echo "--inline -"                                            # stdin, explicitly
-  echo "!tests/pathb-ir-opt/no_such_file.ir"                   # an uncaught exception: the report without its backtrace
-} > "$cases"
+world_cases > "$cases"
 
 log=build/bc2cpp/pathb_ir_opt.log
 bench=${PATHB_IR_OPT_BENCH_IR:-tests/pathb-ir-opt/helper.ir}

@@ -1,0 +1,1 @@
+[[1, :b, 4], :b, [7, 8, 9, :b, 4], [7, 8, 0, 9, :b, 4], [7, :b, 4], [7, :b, 5], [7, :b, 5, nil, nil, nil, 1], "index -20 too small for array; minimum: -7", "negative length (-1)"]
