@@ -312,6 +312,19 @@ void leanrt_string_next(LO *dst, LO *argv) {
   set_small(dst, p + utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp));
 }
 
+void leanrt_string_prev(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.prev of a non-String value");
+  int64_t p = 0;
+  if (!small_nat(&argv[1], &p)) leanrt_panic("String.prev at a non-Nat position");
+  const unsigned char *s = (const unsigned char *)str_chars(argv[0]);
+  if (p > str_len(argv[0])) p = str_len(argv[0]);
+  if (p > 0) {
+    p--;
+    while (p > 0 && (s[p] & 0xC0) == 0x80) p--;
+  }
+  set_small(dst, p);
+}
+
 /* String.atEnd s p: the position p is at or past the end of the string (as a Bool). */
 void leanrt_string_atend(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.atEnd of a non-String value");
@@ -341,6 +354,65 @@ void leanrt_string_data(LO *dst, LO *argv) {
     i += adv > 0 ? adv : 1;
   }
   *dst = head;
+}
+
+void leanrt_string_length(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.length of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  long i = 0, count = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    i += adv > 0 ? adv : 1;
+    count++;
+  }
+  set_small(dst, count);
+}
+
+void leanrt_string_bytesize(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.utf8ByteSize of a non-String value");
+  set_small(dst, str_len(argv[0]));
+}
+
+void leanrt_char_tostring(LO *dst, LO *argv) {
+  LO empty = new_str("", 0, "", 0);
+  LO args[2] = { empty, argv[0] };
+  leanrt_string_push(dst, args);
+  leanrt_dec(&empty);
+}
+
+void leanrt_string_drop(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.drop of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  int64_t k = 0;
+  if (!small_nat(&argv[1], &k)) {
+    *dst = new_str("", 0, "", 0);
+    return;
+  }
+  long i = 0;
+  while (i < n && k > 0) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    i += adv > 0 ? adv : 1;
+    k--;
+  }
+  *dst = new_str(p + i, n - i, "", 0);
+}
+
+void leanrt_list_reverse(LO *dst, LO *argv) {
+  LO xs = argv[0], cur = LEANRT_BOX(0);
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *src = (Ctor *)(uintptr_t)xs;
+    if (src->tag != 1 || src->nfields != 2) break;
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, src->fields[0]);
+    node->fields[1] = cur;
+    cur = (LO)(uintptr_t)node;
+    xs = src->fields[1];
+  }
+  *dst = cur;
 }
 
 void leanrt_string_append(LO *dst, LO *argv) {
@@ -942,6 +1014,44 @@ static void set_mpz(LO *dst, const mpz_t v) {
 const void *leanrt_bignum_mpz(const LO *o) {
   if (!is_bignum(o)) return NULL;
   return ((const BigNum *)(uintptr_t)*o)->v;
+}
+
+void leanrt_string_tonat(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toNat? of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  if (n <= 0) { *dst = LEANRT_BOX(0); return; }
+  for (long i = 0; i < n; i++) {
+    if (p[i] < '0' || p[i] > '9') { *dst = LEANRT_BOX(0); return; }
+  }
+  uint64_t v = 0;
+  int overflow = 0;
+  for (long i = 0; i < n; i++) {
+    uint64_t d = (uint64_t)(p[i] - '0');
+    if (v > ((uint64_t)LEANRT_SMALL_MAX - d) / 10) { overflow = 1; break; }
+    v = v * 10 + d;
+  }
+  if (!overflow) {
+    LO nv = LEANRT_BOX((int64_t)v);
+    leanrt_ctor1(dst, 1, &nv);
+    return;
+  }
+#ifdef LEANRT_HAVE_GMP
+  char *buf = malloc((size_t)n + 1);
+  if (!buf) leanrt_panic("out of memory");
+  memcpy(buf, p, (size_t)n);
+  buf[n] = '\0';
+  mpz_t mz;
+  mpz_init_set_str(mz, buf, 10);
+  free(buf);
+  LO nv = 0;
+  set_mpz(&nv, mz);
+  mpz_clear(mz);
+  leanrt_ctor1(dst, 1, &nv);
+  leanrt_dec(&nv);
+#else
+  *dst = LEANRT_BOX(0);
+#endif
 }
 
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
@@ -2139,3 +2249,5 @@ LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag
 LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
 void leanrt_free_heap_v(LO v) { free_obj(v); }
+void leanrt_inc_v(LO v) { leanrt_inc(&v); }
+void leanrt_dec_v(LO v) { leanrt_dec(&v); }

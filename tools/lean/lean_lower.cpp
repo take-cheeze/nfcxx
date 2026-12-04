@@ -460,7 +460,7 @@ Lcnf load_lcnf(const std::vector<std::uint8_t> &bytes) {
       }
     }
     if (f.nlocals < (long)f.params.size()) fail("lcnf: fewer locals than params in fun " + f.name);
-    if (f.nlocals > 256) refuse("fun " + f.name + " has too many locals (spilling not lowered yet)");
+    if (f.nlocals > 4096) refuse("fun " + f.name + " has too many locals (spilling not lowered yet)");
     std::function<Op()> parse_op;
     std::function<std::vector<Op>()> parse_ops = [&]() {
       std::vector<Op> out;
@@ -1145,8 +1145,14 @@ static bool terminal_block(const std::vector<Op> &ops) {
 // Inline reference counting: the tag test runs in the emitted code, and the runtime is called only for a
 // heap value (tags CTOR..STRING, 4..7) with a non-null pointer. Scalars, unit, bool, world, result and
 // UNBOUND cost one unsigned range check. The layout is the 24-byte LO: tag at offset 0, pointer at 8.
+static bool g_outline_rc = false;
+
 static void emit_rc_val(std::ostringstream &o, const std::string &t, bool inc, const std::function<std::string()> &reg,
                         bool known_bound = false) {
+  if (g_outline_rc) {
+    o << "  (eval (call void &\"" << (inc ? "leanrt_inc_v" : "leanrt_dec_v") << "\" " << t << "))\n";
+    return;
+  }
   // Nested branches, not a materialized conjunction: a scalar costs one test and one branch.
   // The count is updated inline (the word is the header pointer, rc is its first field); the runtime is
   // called only to free an object whose count reached zero.
@@ -1176,6 +1182,10 @@ static void emit_rc_val(std::ostringstream &o, const std::string &t, bool inc, c
 
 static void emit_rc(std::ostringstream &o, const std::string &p, bool inc, const std::function<std::string()> &reg,
                     bool known_bound = false) {
+  if (g_outline_rc) {
+    o << "  (eval (call void &\"" << (inc ? "leanrt_inc" : "leanrt_dec") << "\" " << p << "))\n";
+    return;
+  }
   std::string t = reg();
   o << "  (let " << t << " long (load long " << p << "))\n";
   emit_rc_val(o, t, inc, reg, known_bound);
@@ -1413,6 +1423,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // Unboxed-ness per slot: small consts are small; unboxed call results land in
   // lloc. Params are NOT trusted here (boxed callers are untrusted); the ub call
   // sites below check LO tags at run time, so soundness never depends on tracking.
+  // Large functions use out-of-line RC calls so deep match trees don't blow up QBE's CFG.
+  g_outline_rc = (nloc > 128);
   std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
   // Borrowed parameters: the caller keeps each argument alive until the call returns (its argv copy is
   // released only after the call), so a parameter that no self tail call overwrites needs no entry inc and

@@ -125,3 +125,19 @@ def runParseRoundtrip : Nat :=
   | .ok forms =>
     let out := " ".intercalate (forms.toList.map Nfcxx.IR.SExp.render)
     if out == src then forms.size else 999
+
+def runDecodeSelfhost : Nat :=
+  let src := "(ir-module \"m\" (layout (int 4))) (function \"f\" (ret int) (params (param %0 \"x\" int)) (slot \"s\" int 4 4) (store int $\"s\" %0) (let %1 int (load int $\"s\")) (return %1))"
+  match Nfcxx.IR.parseFile src with
+  | .error _ => 0
+  | .ok forms =>
+    let topOk := match Nfcxx.IR.decodeFile forms with
+      | .ok (modName, counts) => if modName == "m" then counts.functions * 10 else 0
+      | .error _ => 0
+    let fnOk := match forms[1]? with
+      | some fnForm =>
+        match Nfcxx.IR.decodeFunc fnForm with
+        | .ok fn => fn.params.length * 100 + fn.slots.length * 1000 + fn.body.length
+        | .error _ => 0
+      | _ => 0
+    topOk + fnOk
