@@ -233,6 +233,10 @@ struct Ctx {
 // other values (a symbol, an address) left to the runtime. Every access to a value's bits in the lowering goes through
 // the helpers below.
 int g_value_bytes = 8;
+// The target's data model (LowerOptions::pointer_bytes): 8 (LP64) or 4 (ILP32). Under ILP32 a C long is 4 bytes, so the
+// 64-bit integers of the lowering (a word of the 8-byte layout, the int64 of the 16-byte one) are long_long; long stays the
+// C long that the runtime's prototypes take (counts, statuses, the argc of a method).
+int g_pointer_bytes = 8;
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
 // Records a refusal of fname (the method's name when it has one) in report mode, or throws it.
@@ -245,7 +249,8 @@ std::string vsize() { return std::to_string(g_value_bytes); }
 int kAlign() { return g_value_bytes == 4 ? 4 : 8; }
 bool word_layout() { return g_value_bytes != 16; }
 // The IR type of a word, and the small integers' range (the runtime's SMALL_MIN and SMALL_MAX).
-std::string wty() { return g_value_bytes == 4 ? "int" : "long"; }
+std::string i64ty() { return g_pointer_bytes == 8 ? "long" : "long_long"; }
+std::string wty() { return g_value_bytes == 4 ? "int" : i64ty(); }
 long long small_max() { return (1LL << (g_value_bytes * 8 - 2)) - 1; }
 long long small_min() { return -(1LL << (g_value_bytes * 8 - 2)); }
 // The word of nil, false and true.
@@ -334,8 +339,8 @@ void store_tag(Ctx &c, const std::string &dst, int tag) {
 // The int64 of a value: its address plus 8, loaded (the 16-byte layout).
 std::string load_int(Ctx &c, const std::string &addr) {
   std::string p = c.fresh(), v = c.fresh();
-  c.line("(let " + p + " (ptr long) (offset " + addr + " 8))");
-  c.line("(let " + v + " long (load long " + p + "))");
+  c.line("(let " + p + " (ptr " + i64ty() + ") (offset " + addr + " 8))");
+  c.line("(let " + v + " " + i64ty() + " (load " + i64ty() + " " + p + "))");
   return v;
 }
 
@@ -343,8 +348,8 @@ std::string load_int(Ctx &c, const std::string &addr) {
 void store_int(Ctx &c, const std::string &dst, const std::string &value) {
   store_tag(c, dst, kTagInt);
   std::string p = c.fresh();
-  c.line("(let " + p + " (ptr long) (offset " + dst + " 8))");
-  c.line("(store long " + p + " " + value + ")");
+  c.line("(let " + p + " (ptr " + i64ty() + ") (offset " + dst + " 8))");
+  c.line("(store " + i64ty() + " " + p + " " + value + ")");
 }
 
 // dst = the small integer in the word register r (word layouts; r is in the small range).
@@ -359,7 +364,7 @@ void store_small(Ctx &c, const std::string &dst, const std::string &r) {
 // dst = the integer constant v: inline when the layout holds it, else a boxed integer made by the runtime.
 void store_int_const(Ctx &c, const std::string &dst, long long v) {
   if (!word_layout()) {
-    store_int(c, dst, "(const long " + num(v) + ")");
+    store_int(c, dst, "(const " + i64ty() + " " + num(v) + ")");
     return;
   }
   if (v < small_min() || v > small_max()) {
@@ -478,7 +483,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
   c.line("(if " + ok + " (then");
   {
     std::string x = load_int(c, lhs);
-    std::string y = is_imm ? "(const long " + num(imm) + ")" : load_int(c, rhs_addr);
+    std::string y = is_imm ? "(const " + i64ty() + " " + num(imm) + ")" : load_int(c, rhs_addr);
     if (op == kOpAdd || op == kOpSub || op == kOpMul) {
       const char *cop = op == kOpAdd ? "cadd" : op == kOpSub ? "csub" : "cmul";
       if (g_value_bytes == 16) {
@@ -489,14 +494,14 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
         c.line("(let " + g + " bool (const bool 1))");
         for (const std::string &v : {x, y}) {
           const std::string lo = c.fresh(), hi = c.fresh();
-          c.line("(let " + lo + " bool (le.s long (const long " + num(-half) + ") " + v + "))");
-          c.line("(let " + hi + " bool (le.s long " + v + " (const long " + num(half) + ")))");
+          c.line("(let " + lo + " bool (le.s " + i64ty() + " (const " + i64ty() + " " + num(-half) + ") " + v + "))");
+          c.line("(let " + hi + " bool (le.s " + i64ty() + " " + v + " (const " + i64ty() + " " + num(half) + ")))");
           c.line("(if " + lo + " (then) (else (set " + g + " (const bool 0))))");
           c.line("(if " + hi + " (then) (else (set " + g + " (const bool 0))))");
         }
         c.line("(if " + g + " (then");
         std::string r = c.fresh();
-        c.line("(let " + r + " long (" + cop + " long " + x + " " + y + "))");
+        c.line("(let " + r + " " + i64ty() + " (" + cop + " " + i64ty() + " " + x + " " + y + "))");
         store_int(c, dst, r);
         c.line(") (else");
         if (is_imm) store_int_const(c, imm_slot, imm);
@@ -504,7 +509,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
         c.line("))");
       } else {
         std::string r = c.fresh();
-        c.line("(let " + r + " long (" + cop + " long " + x + " " + y + "))");
+        c.line("(let " + r + " " + i64ty() + " (" + cop + " " + i64ty() + " " + x + " " + y + "))");
         store_int(c, dst, r);
       }
     } else {
@@ -512,7 +517,7 @@ void emit_int_op(Ctx &c, int op, const std::string &dst, const std::string &lhs,
       const bool swap = op == kOpGt || op == kOpGe;
       const char *cop = (op == kOpLt || op == kOpGt) ? "lt.s" : "le.s";
       std::string r = c.fresh();
-      c.line("(let " + r + " bool (" + cop + " long " + (swap ? y : x) + " " + (swap ? x : y) + "))");
+      c.line("(let " + r + " bool (" + cop + " " + i64ty() + " " + (swap ? y : x) + " " + (swap ? x : y) + "))");
       c.line("(if " + r + " (then");
       store_tag(c, dst, kTagTrue);
       c.line(") (else");
@@ -2760,7 +2765,7 @@ std::string expand_copies(Ctx &c, const std::string &body) {
   std::string line;
   const std::string head = "  (copy " + vsize() + " ";
   const int words = word_layout() ? 1 : 2;
-  const std::string ty = word_layout() ? wty() : "long";
+  const std::string ty = word_layout() ? wty() : i64ty();
   while (std::getline(in, line)) {
     std::size_t sp = line.find(' ', head.size());
     if (line.compare(0, head.size(), head) != 0 || line.empty() || line.back() != ')' || sp == std::string::npos ||
@@ -5243,7 +5248,9 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
   }
+  if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
   g_value_bytes = options.value_bytes;
+  g_pointer_bytes = options.pointer_bytes;
   std::vector<std::string> out;
   struct Reset {
     ~Reset() { g_report = nullptr; }
@@ -5274,7 +5281,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
   }
+  if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
   g_value_bytes = options.value_bytes;
+  g_pointer_bytes = options.pointer_bytes;
   const mrb::Irep &root = module.root;
   Shared sh;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
@@ -5367,7 +5376,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   {
     std::ostringstream bc;
     bc << "(function \"mrbbc_user_yield\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
-       << " (param %1 \"blk\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
+       << " (param %1 \"blk\" (ptr (const (struct \"MV\")))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"argc\" long))\n"
        << "  (let %4 long (call long &\"mrbbc_blk_id\" %1))\n"
        << "  (let %5 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %1))\n"
@@ -5393,7 +5402,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_i64_exports(sh, options);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
-      << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))\n";
+      << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes
+      << ") (float 4) (double 8) (long_double " << (g_pointer_bytes == 8 ? 16 : 8) << ")))\n";
   out << "(producer \"mruby-4.0\")\n";
   out << "(abi-type \"MV\" " << kV() << " " << kAlign() << " (memory))\n";
   out << sh.data.str();

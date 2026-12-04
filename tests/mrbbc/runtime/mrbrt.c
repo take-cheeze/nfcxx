@@ -10575,10 +10575,28 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
  * object's class and instance variables, an instance variable's value and next, a method's next, a class's methods,
  * instance variables, superclass and next; a closure's self. Symbols are interned names and immediates hold no pointer.
  * The threshold: a collection runs before an allocation once the bytes allocated since the last one would pass it. By default
- * it is max(2 * live, 4 MiB). MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects before every
- * allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
+ * it is max(2 * live, GC_MIN_THRESHOLD) with GC_MIN_THRESHOLD 4 MiB on a hosted Unix or Windows target, and max(live / 2,
+ * 32 KiB) elsewhere (a microcontroller such as the Wio Terminal's, with 192 KiB of SRAM; -DMRBBC_GC_MIN_THRESHOLD=bytes and
+ * -DMRBBC_GC_GROWTH_PERCENT=n set them). An object allocation that finds no memory collects and tries once more, and a
+ * fiber's stack counts towards the threshold. MRBBC_GC_THRESHOLD=N in the environment forces it to N bytes, so 1 collects
+ * before every allocation (the tests use it); mrbbc_gc_set_threshold does the same from the program. The collector is off until mrbbc_run
  * starts the entry, and again after it returns (the result is printed then, and nothing there can move or free it). */
+#ifdef MRBBC_GC_MIN_THRESHOLD
+#define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_MIN_THRESHOLD ((size_t)4 << 20)
+#else
+#define GC_MIN_THRESHOLD ((size_t)32 << 10)
+#endif
+/* the threshold's growth with the live bytes: 2 * live on a hosted target, live / 2 elsewhere, where the heap is not much
+ * more than the live data (-DMRBBC_GC_GROWTH_PERCENT=n sets it) */
+#ifdef MRBBC_GC_GROWTH_PERCENT
+#define GC_GROWTH_PERCENT ((size_t)(MRBBC_GC_GROWTH_PERCENT))
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define GC_GROWTH_PERCENT ((size_t)200)
+#else
+#define GC_GROWTH_PERCENT ((size_t)50)
+#endif
 #define GC_TOMB ((void *)1)
 
 static GCHdr *all_objects = NULL;
@@ -10814,6 +10832,11 @@ static void *gc_alloc(uint8_t kind, size_t size) {
   if (stack_base != NULL && !gc_busy && gc_allocated + need > gc_threshold) gc_collect();
   if (need > UINT32_MAX) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   h = raw_alloc(need, &block);
+  if (h == NULL && stack_base != NULL && !gc_busy) {
+    /* out of memory before the threshold (a small heap): collect here, where the threshold's collection would run */
+    gc_collect();
+    h = raw_alloc(need, &block);
+  }
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memset(h, 0, need);
   h->block = (uint16_t)block;
@@ -11141,7 +11164,10 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   live[12] = kind_live[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
-static size_t auto_threshold(void) { return gc_live * 2 > GC_MIN_THRESHOLD ? gc_live * 2 : GC_MIN_THRESHOLD; }
+static size_t auto_threshold(void) {
+  size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? gc_live * (GC_GROWTH_PERCENT / 100) : gc_live / 100 * GC_GROWTH_PERCENT;
+  return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
+}
 
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
@@ -11706,6 +11732,7 @@ static void fiber_ctx_init(Fiber *f) {
   char *m = malloc(canary + usable);
   int i;
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
+  gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
   f->mem = m;
   f->mem_size = canary + usable;
