@@ -1191,6 +1191,14 @@ static int visible_arity(const MDef *d, const MV *recv, const char *name, long a
   return check_arity(d, argc, kw);
 }
 
+/* The program's method of a builtin name on the core class of a primitive value (`class Array; def sort(&b)`): a def on the
+ * class itself replaces the builtin, as reopening the class does in mruby. Only the class's own methods count: a builtin of
+ * the class precedes the methods of its superclasses and modules (Object's, Comparable's) of the same name. */
+static MDef *core_override(const MV *recv, const char *name) {
+  MClass *c = class_of_value(recv);
+  return c != NULL && c != object_cls() ? find_def(c->defs, name) : NULL;
+}
+
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   MDef *d = NULL;
   if (tag_of(recv) == MRBBC_OBJ) {
@@ -1202,6 +1210,8 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   } else if (!builtin_name(name)) {
     /* a value of a core class: the program's methods of a reopened core class, then Object's */
     d = find_chain(class_of_value(recv) != NULL ? class_of_value(recv) : object_cls(), name, NULL);
+  } else if ((d = core_override(recv, name)) != NULL) {
+    return visible_arity(d, recv, name, argc, kw);
   } else {
     d = find_chain(object_cls(), name, NULL);
     if (d != NULL && d->visibility == 0)
@@ -2081,7 +2091,8 @@ static void no_method(const char *name, const MV *recv) __attribute__((noreturn)
 
 /* b.call(args) on a block parameter (a method's &b): the block is yielded; a nil block is NoMethodError, as mruby's call on nil. */
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc) {
-  if (tag_of(blk) != MRBBC_BLK) no_method("call", blk);
+  /* a block given as &:name is a Symbol here, called as the Proc Symbol#to_proc makes (mrbbc_yield) */
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) no_method("call", blk);
   mrbbc_yield(ret, blk, argv, argc);
 }
 
@@ -2886,11 +2897,35 @@ static int puts_value(Buf *b, const MV *v) {
   }
 }
 
+/* Kernel#puts and print write to $stdout, as mruby's do ($stdout.puts(*args)): while $stdout is the standard output they
+ * write it here; once the program has set $stdout to another value (mrbbc_setglobal), the call is that value's method of
+ * the name: a program method (`$stdout = Tee.new($stdout)`), or another standard stream's. argv[0] (self) is replaced by
+ * the receiver. Returns 0 when $stdout is the standard output. */
+static int host_stream_fd(const MV *v);
+static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name);
+static int stdout_redirect(MV *argv, long argc, const char *name) {
+  MIvar *g = gvar_find("$stdout");
+  MV ret, nil = nil_value();
+  int fd, id;
+  if (g == NULL || host_stream_fd(&g->val) == 1) return 0;
+  argv[0] = g->val;
+  fd = host_stream_fd(&argv[0]);
+  if (fd >= 0) {
+    stream_send(&ret, fd, argv, argc, name);
+    return 1;
+  }
+  id = user_method(&argv[0], name, argc);
+  if (id < 0) no_method(name, &argv[0]);
+  mrbbc_user_call(id, &ret, argv, &nil, argc);
+  return 1;
+}
+
 /* Kernel#puts of the arguments argv[1..n] (argv[0] is self, not printed). Each argument is written by puts_value; an object
  * is not lowered, so puts raises for it before anything is written. */
-void mrbbc_puts(const MV *argv, long n) {
+void mrbbc_puts(MV *argv, long n) {
   Buf b = BUF_INIT;
   long i;
+  if (stdout_redirect(argv, n, "puts")) return;
   for (i = 1; i <= n; i++) {
     if (!puts_value(&b, &argv[i])) {
       buf_release(&b);
@@ -2904,8 +2939,9 @@ void mrbbc_puts(const MV *argv, long n) {
 
 /* Kernel#print of the arguments argv[1..argc] (argv[0] is self): each one's to_s, with no separator and no newline. Each is
  * written as it is made, so an error in a later one leaves the earlier ones written, as CRuby's does. */
-void mrbbc_kernel_print(const MV *argv, long argc) {
+void mrbbc_kernel_print(MV *argv, long argc) {
   long i;
+  if (stdout_redirect(argv, argc, "print")) return;
   for (i = 1; i <= argc; i++) {
     MV s = to_s_string(&argv[i]);
     if (mrbbc_unwinding()) return;
@@ -7869,8 +7905,10 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
     if (s != NULL) return check_arity(s, argc, kw);
     start = obj_of(recv)->cls;
   }
-  if (tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_CLS && class_of_value(recv) != NULL && !builtin_name(name))
-    start = class_of_value(recv);
+  if (tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_CLS && class_of_value(recv) != NULL) {
+    if (!builtin_name(name)) start = class_of_value(recv);
+    else if ((d = core_override(recv, name)) != NULL) return check_arity(d, argc, kw);
+  }
   d = find_chain(start, name, NULL);
   if (d != NULL) return check_arity(d, argc, kw);
   return -1;
@@ -8312,6 +8350,7 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
 
 static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
 
+static int frame_live(const MV *home);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   MV roots[1];
   MrbbcGCFrame frame;
@@ -8375,6 +8414,14 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     if (clo_of(&roots[0])->returns_here && unwind_pending && !unwind_break && unwind_home == clo_of(&roots[0])->home) {
       *ret = unwind_value;
       unwind_pending = 0;
+    }
+    /* a block kept past its home's call (a method's block parameter stored, then called): a return or break out of it has
+     * no frame to take it, mruby's LocalJumpError */
+    if (unwind_pending && !frame_live(unwind_home)) {
+      int was_break = unwind_break;
+      unwind_pending = 0;
+      unwind_break = 0;
+      mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
     }
   }
   mrbbc_gc_leave(&frame);
@@ -10409,6 +10456,7 @@ void mrbbc_concat(MV *dst, const MV *recv, const MV *other) {
   mrbbc_gc_leave(&frame);
 }
 
+static int stream_append(MV *dst, const MV *recv, const MV *value);
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   MV roots[3];
   MrbbcGCFrame frame;
@@ -10429,6 +10477,10 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
     if (tag_of(&roots[0]) == MRBBC_INT || tag_of(&roots[0]) == MRBBC_BIG) {
       if (tag_of(&roots[1]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#<< a non-Integer is not lowered yet");
       big_shift_mv(dst, &roots[0], int_of(&roots[1]));
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (stream_append(dst, &roots[0], &roots[1])) {
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -10548,9 +10600,31 @@ static MClass *host_class(const char *name) {
   return c;
 }
 
+/* The standard stream fd (0, 1 or 2) as an IO object: made once, and kept (a root, host_streams). STDIN, STDOUT and STDERR
+ * are these, and $stdin, $stdout and $stderr until the program assigns another value to them (mrbbc_setglobal). */
+static void host_stream(MV *dst, int fd) {
+  if (tag_of(&host_streams[fd]) == MRBBC_NIL) {
+    MClass *cls = host_class("IO");
+    MObj *stream = gc_alloc(GC_OBJ, sizeof *stream);
+    stream->cls = cls;
+    stream->sdefs = NULL;
+    set_obj(&host_streams[fd], MRBBC_OBJ, stream);
+  }
+  *dst = host_streams[fd];
+}
+
+/* The fd of a standard stream object (host_stream), or -1 for any other value. */
+static int host_stream_fd(const MV *v) {
+  int i;
+  for (i = 0; i < 3; i++) {
+    if (tag_of(&host_streams[i]) != MRBBC_NIL && same_value(v, &host_streams[i])) return i;
+  }
+  return -1;
+}
+
 static int host_constant(MV *dst, const char *name) {
   if (strcmp(name, "STDIN") == 0 || strcmp(name, "STDOUT") == 0 || strcmp(name, "STDERR") == 0) {
-    mrbbc_getglobal(dst, strcmp(name, "STDIN") == 0 ? "$stdin" : strcmp(name, "STDOUT") == 0 ? "$stdout" : "$stderr");
+    host_stream(dst, strcmp(name, "STDIN") == 0 ? 0 : strcmp(name, "STDOUT") == 0 ? 1 : 2);
     return 1;
   }
   if (strcmp(name, "ARGV") == 0) {
@@ -10584,31 +10658,27 @@ static int host_constant(MV *dst, const char *name) {
   return 1;
 }
 
+/* A global: the program's ($name, nil until set), $0, or a standard stream. $stdin, $stdout and $stderr are the streams
+ * (host_stream) until the program sets them (`$stderr = Tee.new($stderr)`): then the value it set, which is any value, as
+ * mruby's are. */
 void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
+  MIvar *g;
   if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
     *dst = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
     return;
   }
   fd = strcmp(name, "$stdin") == 0 ? 0 : strcmp(name, "$stdout") == 0 ? 1 : strcmp(name, "$stderr") == 0 ? 2 : -1;
-  if (fd < 0) {
-    MIvar *g = gvar_find(name);
-    *dst = g != NULL ? g->val : nil_value();
+  g = gvar_find(name);
+  if (g != NULL) {
+    *dst = g->val;
     return;
   }
-#if MRBBC_LIBUV
-  if (tag_of(&host_streams[fd]) == MRBBC_NIL) {
-    MClass *cls = host_class("IO");
-    MObj *stream = gc_alloc(GC_OBJ, sizeof *stream);
-    stream->cls = cls;
-    stream->sdefs = NULL;
-    set_obj(&host_streams[fd], MRBBC_OBJ, stream);
+  if (fd < 0) {
+    *dst = nil_value();
+    return;
   }
-  *dst = host_streams[fd];
-#else
-  (void)dst;
-  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
-#endif
+  host_stream(dst, fd);
 }
 
 #if MRBBC_LIBUV
@@ -10641,8 +10711,7 @@ static const char *host_string(const MV *v, int path) {
   return str_of(v)->p;
 }
 
-/* IO#puts of a standard stream: each argument on a line of its own (a String that ends in a newline gets none, nil is an
- * empty line), nothing for no argument. Any other value is not lowered (its to_s may be the program's). The result is nil. */
+/* Bytes to a standard stream through libuv (stream_put). */
 static void host_put_bytes(int fd, const char *p, long len) {
   long sent = 0;
   /* Kernel#puts writes through stdio (buffered): flush it first, so the output keeps the order of the calls */
@@ -10654,21 +10723,6 @@ static void host_put_bytes(int fd, const char *p, long len) {
     sent += n;
   }
 }
-static void host_puts(MV *dst, int fd, const MV *arg) {
-  if (arg == NULL) {
-    host_put_bytes(fd, "\n", 1);
-  } else if (tag_of(arg) == MRBBC_NIL) {
-    host_put_bytes(fd, "\n", 1);
-  } else if (tag_of(arg) == MRBBC_STR) {
-    const MStr *s = str_of(arg);
-    host_put_bytes(fd, s->p, s->len);
-    if (s->len == 0 || s->p[s->len - 1] != '\n') host_put_bytes(fd, "\n", 1);
-  } else {
-    mrbbc_raise("NotImplementedError", "puts of this value is not lowered yet");
-  }
-  *dst = nil_value();
-}
-
 static void host_read(MV *dst, int fd, int owned) {
   Buf b = BUF_INIT;
   char chunk[16384];
@@ -10854,11 +10908,87 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
 }
 #endif
 
-void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const char *name) {
+/* Bytes to the standard stream fd (1 or 2). Kernel#puts and print write through stdio (stdout, buffered); a write of
+ * $stdout goes after what they left in the buffer, so the output keeps the order of the calls. With libuv the bytes go
+ * through it (host_put_bytes); without, through stdio. */
+static void stream_put(int fd, const char *p, long len) {
+#if MRBBC_LIBUV
+  host_put_bytes(fd, p, len);
+#else
+  if (fd == 2) fflush(stdout);
+  fwrite(p, 1, (size_t)len, fd == 1 ? stdout : stderr);
+  if (fd == 2) fflush(stderr);
+#endif
+}
+
+/* A method of a standard stream (fd 1 or 2; $stdin's read needs libuv): IO's write (each argument's to_s; the count of
+ * bytes), print (the same; nil), puts (Kernel#puts's lines: puts_value; nil), << (one argument's to_s; the stream) and flush
+ * (the stream). An argument whose to_s is the program's may unwind (an exception), and then nothing more is written. */
+static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) {
+  long i, total = 0;
+  if (fd == 0) {
+    if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0 || strcmp(name, "<<") == 0)
+      mrbbc_raise("IOError", "not opened for writing");
+  }
+  if (strcmp(name, "flush") == 0 && argc == 0) {
+    if (fd == 1) fflush(stdout);
+    *dst = argv[0];
+  } else if (strcmp(name, "puts") == 0) {
+    Buf b = BUF_INIT;
+    for (i = 1; i <= argc; i++) {
+      if (!puts_value(&b, &argv[i])) {
+        buf_release(&b);
+        mrbbc_raise("NotImplementedError", "puts of this value is not lowered yet");
+      }
+    }
+    if (argc == 0) buf_char(&b, '\n');
+    stream_put(fd, b.p, (long)b.n);
+    buf_release(&b);
+    *dst = nil_value();
+  } else if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || (strcmp(name, "<<") == 0 && argc == 1)) {
+    MV roots[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, roots, 2);
+    roots[0] = argv[0];
+    for (i = 1; i <= argc; i++) {
+      roots[1] = to_s_string(&argv[i]);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      stream_put(fd, str_of(&roots[1])->p, str_of(&roots[1])->len);
+      total += str_of(&roots[1])->len;
+    }
+    *dst = name[0] == 'w' ? int_value(total) : name[0] == 'p' ? nil_value() : roots[0];
+    mrbbc_gc_leave(&frame);
+  } else {
+    no_method(name, &argv[0]);
+  }
+}
+
+/* IO#<< of a standard stream (mrbbc_append's receiver that is no String, Array or Integer): 1 when it wrote. */
+static int stream_append(MV *dst, const MV *recv, const MV *value) {
+  MV argv[2];
+  int fd = host_stream_fd(recv);
+  if (fd < 0) return 0;
+  argv[0] = *recv;
+  argv[1] = *value;
+  stream_send(dst, fd, argv, 1, "<<");
+  return 1;
+}
+
+void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
+  int fd = host_stream_fd(&argv[0]);
+  if (fd >= 0 && strcmp(name, "read") != 0) {
+    stream_send(dst, fd, argv, argc, name);
+    return;
+  }
+  {
 #if MRBBC_LIBUV
   MV roots[3];
   MrbbcGCFrame frame;
-  int fd = -1, i;
+  int i;
+  const MV *recv = &argv[0], *args = &argv[1];
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
@@ -10889,27 +11019,21 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
   } else if (tag_of(&roots[0]) == MRBBC_OBJ && ivar_defined(&roots[0], "file_data")) {
     host_file_read(dst, &roots[0], &roots[1], name, argc);
   } else {
-    for (i = 0; i < 3; i++) {
-      if (tag_of(&host_streams[i]) != MRBBC_NIL && same_value(&roots[0], &host_streams[i])) fd = i;
-    }
+    int fd = host_stream_fd(&roots[0]);
     if (fd < 0) no_method(name, &roots[0]);
-    if (strcmp(name, "read") == 0 && argc == 0) {
-      if (fd != 0) mrbbc_raise("IOError", "not opened for reading");
-      host_read(dst, fd, 0);
-    } else if (strcmp(name, "write") == 0 && argc == 1) {
-      if (fd == 0) mrbbc_raise("IOError", "not opened for writing");
-      host_string(&roots[1], 0);
-      host_write(dst, fd, &roots[1], 0);
-    } else if (strcmp(name, "puts") == 0 && argc <= 1) {
-      if (fd == 0) mrbbc_raise("IOError", "not opened for writing");
-      host_puts(dst, fd, argc == 1 ? &roots[1] : NULL);
-    } else mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
+    if (argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
+    if (fd != 0) mrbbc_raise("IOError", "not opened for reading");
+    host_read(dst, fd, 0);
   }
   mrbbc_gc_leave(&frame);
 #else
-  (void)dst; (void)recv; (void)args; (void)argc; (void)name;
+  /* the standard streams' methods are above; anything else (File, IO.read, $stdin.read) needs the host */
+  if (fd < 0 && !(tag_of(&argv[0]) == MRBBC_CLS || (tag_of(&argv[0]) == MRBBC_OBJ && ivar_defined(&argv[0], "file_data"))))
+    no_method(name, &argv[0]);
+  (void)dst; (void)argc;
   mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
 #endif
+  }
 }
 
 /* ---- the collector: mark and sweep (the design of lua54rt.c's collector) ----
@@ -11809,6 +11933,22 @@ typedef struct Fiber {
 
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
+
+/* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
+ * resumed this fiber (and waits for it). */
+static int frame_live(const MV *home) {
+  const ExecCtx *c;
+  const MrbbcGCFrame *f;
+  for (f = gc_top; f != NULL; f = f->prev) {
+    if (f->base == home) return 1;
+  }
+  for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
+    for (f = c->gc_top; f != NULL; f = f->prev) {
+      if (f->base == home) return 1;
+    }
+  }
+  return 0;
+}
 static ExecCtx *switch_from; /* the context the last switch left (ASan's fiber annotations) */
 static const char fiber_domain = 'F';
 
