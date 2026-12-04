@@ -109,6 +109,23 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     $stdout.write(File.read(original))
   RUBY
+  # IO#each_line of a File.open's IO (rpg-maker-clone's ini reader): the lines it has not read, then nothing is left
+  file_lines = fixture.call('file_lines', <<~'RUBY')
+    lines = []
+    rest = File.open(ARGV[0], "r") do |file|
+      file.each_line { |line| lines << line }
+      file.each_line { |line| lines << :again }
+      file.read
+    end
+    chomped = []
+    File.open(ARGV[0]) { |file| file.each_line(chomp: true) { |line| chomped << line } }
+    title = File.open(ARGV[0]) do |file|
+      file.each_line { |line| break line[10..-1] if line.start_with?("GameTitle=") }
+    end
+    $stdout.write([lines, rest, chomped, title].inspect)
+  RUBY
+  lines_file = File.join(dir, 'lines.ini')
+  File.write(lines_file, "[RPG_RT]\r\nGameTitle=Quest\n\nlast")
   predicates = fixture.call('predicates', <<~'RUBY')
     $stdout.write([File.exist?(ARGV[0]), File.file?(ARGV[0]), File.directory?(ARGV[0]), Dir.exist?(ARGV[0]),
                    File.exist?(ARGV[1]), File.file?(ARGV[1]), File.directory?(ARGV[1]), Dir.exist?(ARGV[1]),
@@ -156,7 +173,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
-     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]]].each do |src, name, args2|
+     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
+     [file_lines, "file_lines#{value}", [lines_file]]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")

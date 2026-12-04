@@ -73,11 +73,12 @@ constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace
               kS1EachSlice = 8;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
-              kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19;
+              kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
-              kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20;
+              kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
+              kXInject = 21, kXReduce = 22;
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
 constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
@@ -95,8 +96,8 @@ constexpr int kStrChomp = 0, kStrChompBang = 1, kStrChop = 2, kStrChopBang = 3;
 constexpr int kStrStrip = 0, kStrLstrip = 1, kStrRstrip = 2, kStrStripBang = 3, kStrLstripBang = 4, kStrRstripBang = 5,
                 kStrDowncase = 6, kStrUpcase = 7, kStrCapitalize = 8, kStrSwapcase = 9, kStrDowncaseBang = 10,
                 kStrUpcaseBang = 11, kStrCapitalizeBang = 12, kStrSwapcaseBang = 13;
-// byteslice, index and rindex (enum mrbbc_str_idx).
-constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2;
+// byteslice, index, rindex and find_index (enum mrbbc_str_idx).
+constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2, kStrFindIndex = 3;
 // center, ljust and rjust (enum mrbbc_str_just): one argument (the width) or two (the width and a pad String).
 constexpr int kStrCenter = 0, kStrLjust = 1, kStrRjust = 2;
 // The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
@@ -970,11 +971,12 @@ bool metadef_method(const std::string &name, int &which) {
   return true;
 }
 
-// byteslice, index and rindex (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
+// byteslice, index, rindex and find_index (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
 bool str_idx_method(const std::string &name, int &which) {
   if (name == "byteslice") which = kStrByteslice;
   else if (name == "index") which = kStrIndex;
   else if (name == "rindex") which = kStrRindex;
+  else if (name == "find_index") which = kStrFindIndex;
   else return false;
   return true;
 }
@@ -2292,6 +2294,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
+  // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
+  const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index" && !dispatch;
+  // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
+  // one, is R[a+n+1] and R[a+n+2]
+  const bool each_line = has_blk && n <= 1 && k <= 1 && name == "each_line" && !dispatch;
   // Hash#delete(key) with a block (mrbbc_hash_delete_blk): the removed value, or the block's value for a missing key
   const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete" && !dispatch;
   // Array.new(size) with a closed block: each element is the block's value for its index (mrbbc_array_new_blk)
@@ -2328,13 +2335,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
          name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice : -1) : -1;
-  // count, none?, delete_if, sort, sort! and inject with a block, each_cons(n) and Integer#step(limit[, step]) (mrbbc_blk_misc)
+  // count, none?, delete_if, sort, sort! and inject and reduce with a block, each_cons(n) and Integer#step(limit[, step])
+  // (mrbbc_blk_misc)
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block (mrbbc_blk_misc)
   const int blk_misc = (has_blk && k == 0 && !dispatch)
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
+         n <= 1 && name == "reduce" ? kBReduce :
          n == 1 && name == "each_cons" ? kBEachCons : (n == 1 || n == 2) && name == "step" ? kBStep :
          n == 1 && name == "sub" ? kBSub : n == 1 && name == "gsub" ? kBGsub : n == 1 && name == "sub!" ? kBSubBang :
          n == 1 && name == "gsub!" ? kBGsubBang : n == 1 && name == "scan" ? kBScan : n <= 14 && name == "zip" ? kBZip :
@@ -2358,7 +2367,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "grep" ? kXGrep : n == 1 && name == "grep_v" ? kXGrepV : n >= 1 && n <= 3 && name == "fill" ? kXFill :
          n >= 1 && n <= 2 && name == "polar" ? kXCpxPolar :
          n >= 1 && n <= 2 && (name == "rect" || name == "rectangular") ? kXCpxRect :
-         (n == 1 || n == 2) && name == "step" ? kXStep : -1)
+         (n == 1 || n == 2) && name == "step" ? kXStep : (n == 1 || n == 2) && name == "inject" ? kXInject :
+         (n == 1 || n == 2) && name == "reduce" ? kXReduce : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
@@ -2416,7 +2426,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
   {
@@ -2434,7 +2444,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !round_half) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !round_half && !each_line) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !is_new && !include_call)
     refuse("with a splat of arguments is not lowered yet");
@@ -2662,10 +2672,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const long nargs = send_more == kXUnshiftSplat ? 1 : static_cast<long>(n);
     c.line("(eval (call void &\"mrbbc_send_more\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(nargs ? a + 1 : a) +
            " (const long " + num(nargs) + ") (const int " + num(send_more) + ")))");
+    // inject(:sym) may call the program's operator method
+    if (send_more == kXInject || send_more == kXReduce) emit_unwind_check(c);
   } else if (blk_misc >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read)
     c.line("(eval (call void &\"mrbbc_blk_misc\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
            c.reg(n ? a + 1 : a) + " (const long " + num(n) + ") (const int " + num(blk_misc) + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (find_index_blk) {
+    c.line("(eval (call void &\"mrbbc_find_index_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (each_line) {
+    // the separator is R[a+1] when given, the keyword pair R[a+n+1] and R[a+n+2] (R[a] when absent: not read)
+    c.line("(eval (call void &\"mrbbc_each_line\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
+           c.reg(n ? a + 1 : a) + " (const long " + num(n) + ") " + c.reg(k ? a + n + 1 : a) + " (const long " + num(k) +
+           ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (concat_one) {
     c.line("(eval (call void &\"mrbbc_concat\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");

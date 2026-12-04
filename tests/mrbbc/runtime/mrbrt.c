@@ -190,6 +190,7 @@ static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const 
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
 static void hash_invert(MV *dst, const MV *recv);
 static MV enum_elements(const MV *recv, const char *name);
+static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, const MV *op, const char *name);
 static int ary_spaceship(const MV *a, const MV *b);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
@@ -7681,9 +7682,19 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
 /* byteslice, index and rindex (lower_send's str_idx): the first argument is the index or pattern, the second (when n is
  * 2) the length or offset. A non-String pattern is a TypeError; an index converts as mrb_as_int does. */
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which) {
-  if (tag_of(recv) == MRBBC_ARY && which == MRBBC_S_INDEX) {
+  if ((tag_of(recv) == MRBBC_ARY && which == MRBBC_S_INDEX) || which == MRBBC_S_FIND_INDEX) {
+    /* Array#index(value), and find_index(value) of an Array, a Hash (its pairs) or a Range of Integers */
+    MV r[1];
+    MrbbcGCFrame frame;
     if (n != 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 2, expected 0..1)");
-    array_index(dst, recv, first);
+    if (tag_of(recv) == MRBBC_ARY) {
+      array_index(dst, recv, first);
+      return;
+    }
+    mrbbc_gc_enter(&frame, r, 1);
+    r[0] = enum_elements(recv, "find_index");
+    array_index(dst, &r[0], first);
+    mrbbc_gc_leave(&frame);
     return;
   }
   const char *p;
@@ -13266,6 +13277,17 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
   char msg[160];
   long i, n;
   switch (which) {
+    case MRBBC_X_INJECT:
+    case MRBBC_X_REDUCE: {
+      /* inject(:sym) and inject(init, :sym) (reduce too): the method sym names combines the accumulator with each element */
+      const char *name = which == MRBBC_X_INJECT ? "inject" : "reduce";
+      if (nargs < 1 || nargs > 2) {
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..2)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      enum_inject(dst, recv, NULL, nargs == 2 ? &args[0] : NULL, &args[nargs - 1], name);
+      return;
+    }
     case MRBBC_X_STEP: {
       /* Integer#step(limit, step = 1) without a block: the Array of the integers the block form yields (the Enumerator's
        * to_a: the lowering takes an Array for the Enumerator, as each_slice's) */
@@ -13457,7 +13479,7 @@ static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
-                                      "uniq", "uniq!"};
+                                      "uniq", "uniq!", "reduce"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
@@ -13469,6 +13491,11 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   }
   if (which == MRBBC_B_ZIP) {
     ary_zip(dst, recv, args, nargs, blk);
+    return;
+  }
+  if (which == MRBBC_B_INJECT || which == MRBBC_B_REDUCE) {
+    /* inject(init) { |acc, x| } and inject { |acc, x| } (reduce too) of an Array, a Hash or a Range */
+    enum_inject(dst, recv, blk, nargs == 1 ? &args[0] : NULL, NULL, names[which]);
     return;
   }
   if (which >= MRBBC_B_GREP) {
@@ -13595,19 +13622,6 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       }
       break;
     }
-    case MRBBC_B_INJECT:
-      /* inject(init) { |acc, x| } and inject { |acc, x| } (the first element is the start; an empty Array gives nil) */
-      i = 0;
-      if (nargs == 1) roots[2] = args[0];
-      else if (ary_of(&roots[0])->len) { roots[2] = ary_of(&roots[0])->items[0]; i = 1; }
-      for (; i < ary_of(&roots[0])->len; i++) {
-        roots[5] = roots[2];
-        roots[6] = ary_of(&roots[0])->items[i];
-        mrbbc_yield(&roots[3], &roots[1], &roots[4], 2);
-        if (mrbbc_unwinding()) break;
-        roots[2] = roots[3];
-      }
-      break;
     case MRBBC_B_EACH_CONS: {
       /* each_cons(k) { |slice| }: each run of k consecutive elements as a new Array; the receiver */
       int64_t k;
@@ -15170,5 +15184,236 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
     }
   }
   *dst = kind == MRBBC_WI_EACH ? r[0] : r[3];
+  mrbbc_gc_leave(&frame);
+}
+
+/* ---- inject and reduce, find_index, and each_line ---- */
+
+/* recv.name(arg) for the operator a Symbol (or String) names, as inject(:sym) and a Symbol block of inject call it: the
+ * program's method of an instance, else the builtin operators (+, -, *, /, %, **, &, |, ^, <=>, the comparisons, ==, !=,
+ * >> and <<). Any other name is not lowered. */
+static void sym_call2(MV *dst, const char *name, const MV *recv, const MV *arg) {
+  static const struct { const char *name; int op; } ops[] = {
+    {"+", MRBBC_OP_ADD}, {"-", MRBBC_OP_SUB}, {"*", MRBBC_OP_MUL}, {"/", MRBBC_OP_DIV}, {"%", MRBBC_OP_MOD},
+    {"**", MRBBC_OP_POW}, {"&", MRBBC_OP_AND}, {"|", MRBBC_OP_OR}, {"^", MRBBC_OP_XOR}, {"<=>", MRBBC_OP_CMP},
+    {"<", MRBBC_OP_LT}, {"<=", MRBBC_OP_LE}, {">", MRBBC_OP_GT}, {">=", MRBBC_OP_GE}, {"==", MRBBC_OP_EQ},
+    {"!=", MRBBC_OP_NEQ}, {">>", MRBBC_OP_SHR}};
+  char msg[160];
+  size_t t;
+  int id = user_method(recv, name, 1);
+  if (id >= 0) {
+    call_user(dst, id, recv, arg);
+    return;
+  }
+  if (strcmp(name, "<<") == 0) {
+    mrbbc_append(dst, recv, arg);
+    return;
+  }
+  for (t = 0; t < sizeof ops / sizeof ops[0]; t++) {
+    if (strcmp(name, ops[t].name) == 0) {
+      mrbbc_binop(ops[t].op, dst, recv, arg);
+      return;
+    }
+  }
+  if (tag_of(recv) == MRBBC_OBJ) no_method(name, recv);
+  snprintf(msg, sizeof msg, "inject of the method %.64s is not lowered yet", name);
+  mrbbc_raise("NotImplementedError", msg);
+}
+
+/* Enumerable#inject and reduce of an Array, a Hash (its [key, value] pairs) or a Range of Integers: init is the start (NULL
+ * for none: the first element is the start, and an empty receiver gives nil). op names the method that combines the
+ * accumulator with each element (inject(:sym), inject(init, :sym)); without op the block (or a Symbol block, which names
+ * the method) is given the two. */
+static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, const MV *op, const char *name) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  long i = 0;
+  char msg[160];
+  mrbbc_gc_enter(&frame, r, 8);
+  if (op != NULL && tag_of(op) != MRBBC_SYM && tag_of(op) != MRBBC_STR) {
+    mrbbc_send0(&r[7], op, MRBBC_M_INSPECT);
+    snprintf(msg, sizeof msg, "%.100s is not a symbol nor a string", str_of(&r[7])->p);
+    mrbbc_raise("TypeError", msg);
+  }
+  if (op == NULL && tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
+    snprintf(msg, sizeof msg, "%s with a block of this kind is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  r[0] = enum_elements(recv, name);
+  r[1] = op != NULL ? *op : *blk;
+  if (init != NULL) {
+    r[2] = *init;
+  } else if (ary_of(&r[0])->len) {
+    r[2] = ary_of(&r[0])->items[0];
+    i = 1;
+  }
+  for (; i < ary_of(&r[0])->len; i++) {
+    r[5] = r[2];
+    r[6] = ary_of(&r[0])->items[i];
+    if (tag_of(&r[1]) == MRBBC_BLK) {
+      r[4] = nil_value();  /* argv[0] of the yield: the receiver slot; the accumulator and the element follow */
+      mrbbc_yield(&r[3], &r[1], &r[4], 2);
+    } else {
+      sym_call2(&r[3], tag_of(&r[1]) == MRBBC_SYM ? sym_of(&r[1]) : str_of(&r[1])->p, &r[5], &r[6]);
+    }
+    if (mrbbc_unwinding()) break;
+    r[2] = r[3];
+  }
+  *dst = r[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers: the index of the first element the block is
+ * truthy for, or nil */
+void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  if (tag_of(recv) == MRBBC_ARY) {
+    mrbbc_ary_index_blk(dst, recv, blk);
+    return;
+  }
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = enum_elements(recv, "find_index");
+  r[1] = *blk;
+  mrbbc_ary_index_blk(dst, &r[0], &r[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The end of a line [start, end) without its newline ("\n", or "\r\n"), as CRuby's chomp_newline */
+static long chomp_newline_at(const char *p, long start, long end) {
+  if (end > start && p[end - 1] == '\n') {
+    end--;
+    if (end > start && p[end - 1] == '\r') end--;
+  }
+  return end;
+}
+
+static void lines_push(MV *out, const MV *src, long start, long n) {
+  MV line = new_str_enc(str_of(src)->enc, str_of(src)->p + start, n);
+  mrbbc_ary_push(out, &line);
+}
+
+/* The lines of the String src as CRuby's each_line splits it (rb_str_enumerate_lines), appended to the Array *out (both
+ * rooted by the caller): sep is the separator String (each line keeps it, unless chomp; chomp of the "\n" separator also
+ * drops a "\r" before it). An empty separator is paragraph mode: a run of two or more newlines ends a paragraph, which
+ * keeps two of them, and the rest are skipped. */
+static void str_split_lines(MV *out, const MV *src, const MV *sep, int chomp) {
+  long len = str_of(src)->len, seplen = str_of(sep)->len, pos = 0;
+  int rsnewline = seplen == 1 && str_of(sep)->p[0] == '\n';
+  if (len == 0) return;
+  if (seplen == 0) {
+    long subptr = 0, subend = 0, eol = -1;
+    int has_sub = 1;
+    while (subend < len) {
+      long chomp_rslen = 0, rslen = 0;
+      const char *p = str_of(src)->p;
+      do {
+        /* a "\r\n" is one newline; any other byte is one step (a UTF-8 continuation byte is never a newline) */
+        long nn = p[subend] == '\r' && subend + 1 < len ? 1 : 0;
+        rslen = nn + 1;
+        if (p[subend + nn] == '\n') {
+          if (eol == subend) break;
+          subend += rslen;
+          if (has_sub) {
+            eol = subend;
+            chomp_rslen = -rslen;
+          }
+        } else {
+          if (!has_sub) {
+            has_sub = 1;
+            subptr = subend;
+          }
+          subend += rslen;
+        }
+        rslen = 0;
+      } while (subend < len);
+      if (!has_sub) break;
+      if (rslen == 0) chomp_rslen = 0;
+      lines_push(out, src, subptr, subend - subptr + (chomp ? chomp_rslen : rslen));
+      has_sub = 0;
+      eol = -1;
+    }
+    return;
+  }
+  while (pos < len) {
+    const char *p = str_of(src)->p, *sp = str_of(sep)->p;
+    long k, end, sub_end;
+    for (k = pos; k + seplen <= len; k++)
+      if (memcmp(p + k, sp, (size_t)seplen) == 0) break;
+    if (k + seplen > len) break;
+    end = sub_end = k + seplen;
+    if (chomp) sub_end = rsnewline ? chomp_newline_at(p, pos, end) : end - seplen;
+    lines_push(out, src, pos, sub_end - pos);
+    pos = end;
+  }
+  if (pos < len) {
+    const char *p = str_of(src)->p;
+    long end = len;
+    if (chomp) {
+      if (rsnewline) end = chomp_newline_at(p, pos, len);
+      else if (len - pos >= seplen && memcmp(p + len - seplen, str_of(sep)->p, (size_t)seplen) == 0) end -= seplen;
+    }
+    lines_push(out, src, pos, end - pos);
+  }
+}
+
+/* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO, over the content it has not read
+ * yet, which it then has read): each line, as str_split_lines makes them, is yielded in turn; the result is the receiver.
+ * A nil separator yields the whole String. args are the positional arguments (nargs of them, at most one) and kw the
+ * keyword pairs, key and value (nkw pairs). */
+void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const MV *kw, long nkw) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  char msg[160];
+  int chomp = 0, io = 0;
+  long i;
+  if (tag_of(recv) != MRBBC_STR) {
+#if MRBBC_LIBUV
+    io = tag_of(recv) == MRBBC_OBJ && strcmp(obj_of(recv)->cls->name, "File") == 0;
+#endif
+    if (!io) no_method("each_line", recv);
+  }
+  if (nargs > 1) mrbbc_raise("NotImplementedError", "each_line with a limit is not lowered yet");
+  mrbbc_gc_enter(&frame, r, 8);
+  for (i = 0; i < nkw; i++) {
+    if (tag_of(&kw[2 * i]) != MRBBC_SYM || strcmp(sym_of(&kw[2 * i]), "chomp") != 0) {
+      mrbbc_send0(&r[0], &kw[2 * i], MRBBC_M_INSPECT);
+      snprintf(msg, sizeof msg, "unknown keyword: %.100s", str_of(&r[0])->p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    chomp = mrbbc_truthy_ptr(&kw[2 * i + 1]);
+  }
+  if (nargs == 1 && tag_of(&args[0]) != MRBBC_STR && tag_of(&args[0]) != MRBBC_NIL) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(&args[0]));
+    mrbbc_raise("TypeError", msg);
+  }
+  iter_block_check(blk);
+  r[0] = *recv;
+  r[1] = *blk;
+  r[3] = nargs == 1 ? args[0] : new_str_value("\n", 1);
+  if (io) {
+#if MRBBC_LIBUV
+    MV closed, empty;
+    mrbbc_getiv(&closed, &r[0], "file_closed");
+    if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+    mrbbc_getiv(&r[2], &r[0], "file_data");
+    if (tag_of(&r[2]) != MRBBC_STR) mrbbc_raise("IOError", "not opened for reading");
+    empty = new_str_value("", 0);
+    mrbbc_setiv(&r[0], "file_data", &empty);
+#endif
+  } else {
+    /* the lines are taken from a copy: the block may change the receiver */
+    r[2] = new_str_enc(str_of(&r[0])->enc, str_of(&r[0])->p, str_of(&r[0])->len);
+  }
+  r[4] = new_ary_value(0);
+  if (tag_of(&r[3]) == MRBBC_NIL) mrbbc_ary_push(&r[4], io ? &r[2] : &r[0]);
+  else str_split_lines(&r[4], &r[2], &r[3], chomp);
+  for (i = 0; i < ary_of(&r[4])->len; i++) {
+    r[6] = nil_value();  /* argv[0] of the yield: the receiver slot; the line follows */
+    r[7] = ary_of(&r[4])->items[i];
+    mrbbc_yield(&r[5], &r[1], &r[6], 1);
+    if (mrbbc_unwinding()) break;
+  }
+  *dst = r[0];
   mrbbc_gc_leave(&frame);
 }

@@ -1516,6 +1516,25 @@ CRuby's where the pinned mruby differs or has no such method):
   before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
 
+The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
+
+- `reduce` and `inject`, of an Array, a Hash (its `[key, value]` pairs, which a block destructures) or an Integer Range:
+  `reduce { |acc, x| }`, `reduce(init) { |acc, x| }` and a Symbol block (`reduce(&:+)`) (`mrbbc_blk_misc`), and the
+  blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
+  the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
+  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`); another name raises NotImplementedError, and a
+  start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
+- `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
+  `mrbbc_str_idx`); `index { }` and `index(value)` of an Array were lowered already. `reduce_forms.rb`.
+- `String#each_line { |line| }`, `each_line(sep) { }` (a String separator; nil yields the whole String; `""` is CRuby's
+  paragraph mode, whose run of newlines ends a paragraph keeping two of them) and `chomp: true` (each line without its
+  separator; with `"\n"` a `"\r\n"` goes too), as `rb_str_enumerate_lines`; the lines keep their separator otherwise, come
+  from a copy of the receiver, and the value is the receiver (`mrbbc_each_line`). A limit argument is a NotImplementedError,
+  a separator of another class CRuby's TypeError. With the libuv runtime, `each_line` of a `File.open` block's IO yields the
+  lines of the content it has not read yet (then nothing is left to read). `each_line_forms.rb`, `each_line_chomp.rb`
+  (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
+  `tests/bc2cpp/mrbbc_uv.rb`.
+
 ### Complex
 
 Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
