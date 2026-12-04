@@ -176,15 +176,21 @@ module MainReachability
 
     clean = StaticDispatchRegistrations.strip_c_comments(text)
     refusals = []
-    clean.to_enum(:scan, /\b(?:#{MainRoots::BRIDGES.join('|')})\b/).each do
+    bridge = /\b(?:#{MainRoots::BRIDGES.join('|')})\b/
+    # `#define mrb_funcall_id mrb_funcall`: one bridge named as another, so each use is a bridge call checked where it is.
+    alias_line = /^[ \t]*#[ \t]*define[ \t]+(?:#{MainRoots::BRIDGES.join('|')})[ \t]+(?:#{MainRoots::BRIDGES.join('|')})[ \t]*$/
+    aliases = clean.to_enum(:scan, alias_line).map { Regexp.last_match.begin(0)...Regexp.last_match.end(0) }
+    clean.to_enum(:scan, bridge).each do
       token = Regexp.last_match
+      next if aliases.any? { |r| r.cover?(token.begin(0)) }
+
       opening = token.end(0)
       opening += 1 while clean[opening]&.match?(/\s/)
       call = clean[opening] == '(' && NativeOwnerMap.call_args(clean, opening)
       if call && NativeOwnerMap.definition?(clean, token.begin(0), call.last)
         next
       end
-      name = call && call.first[MainRoots::NAME_ARGUMENT.fetch(token[0], 2)]
+      name = call ? call.first[MainRoots::NAME_ARGUMENT.fetch(token[0], 2)] : nil
       literal = name && NativeOwnerMap.name_of(name)
       if !literal && name&.match?(/\Amrb_intern_(?:lit|cstr)\s*\(/)
         args = NativeOwnerMap.call_args(name, name.index('('))
