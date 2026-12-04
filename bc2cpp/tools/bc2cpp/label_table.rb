@@ -165,6 +165,13 @@ module LabelTable
         if (mrb_nil_p(value)) return;
         bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), bc2cpp_label_texts[declared]);
       }
+      // TRUST_DECLARED (bc2cpp.rb): the row forms too.
+      #ifdef BC2CPP_TRUST_DECLARED
+      #define bc2cpp_declared_return_violation_at(...) __builtin_unreachable()
+      #define bc2cpp_declared_param_violation_at(...) __builtin_unreachable()
+      #define bc2cpp_declared_keyword_violation_at(...) __builtin_unreachable()
+      #define bc2cpp_declared_ivar_violation_at(...) __builtin_unreachable()
+      #endif
       [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_int_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, uint16_t declared) {
         if (mrb_bigint_p(value)) return;
         bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), bc2cpp_label_texts[declared]);

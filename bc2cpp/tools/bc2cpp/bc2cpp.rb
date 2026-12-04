@@ -2410,6 +2410,15 @@ BC2CPP_MAIN = lambda do
       if (mrb_nil_p(value)) return;
       bc2cpp_declared_ivar_violation(M, value, ivar, declared);
     }
+    // TRUST_DECLARED (BC2CPP_TRUST_DECLARED): a build that trusts its declarations takes each violation as one that
+    // cannot happen, so the guard is an assumption the compiler may use, not a check: a wrong declaration is undefined
+    // behaviour there, not this error.
+    #ifdef BC2CPP_TRUST_DECLARED
+    #define bc2cpp_declared_return_violation(...) __builtin_unreachable()
+    #define bc2cpp_declared_param_violation(...) __builtin_unreachable()
+    #define bc2cpp_declared_keyword_violation(...) __builtin_unreachable()
+    #define bc2cpp_declared_ivar_violation(...) __builtin_unreachable()
+    #endif
     [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_int_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
       if (mrb_bigint_p(value)) return;
       bc2cpp_declared_ivar_violation(M, value, ivar, declared);
