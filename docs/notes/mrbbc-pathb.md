@@ -1429,14 +1429,20 @@ What the run needed of the runtime and the lowering:
 
 optcarrot reads about two million instance variables a frame, sends as many methods by name, and looks up Array keys
 in Hashes of several hundred entries (the CPU's and PPU's tables). The runtime looked each of them up by walking a list or
-the Hash's pairs with `strcmp`, which ran the bundle at about 4 frames per second. Four caches make it about eight times
-faster (CRuby with its JIT off runs about 60):
+the Hash's pairs with `strcmp`, which ran the bundle at about 4 frames per second. Caches, inline caches and integer fast
+paths make it about ten times faster (CRuby with its JIT off runs about 60):
 
-- Each `@ivar` read or write site of the lowered code has an inline cache: a zeroed 32-byte static cell the lowering
-  emits beside the site (`(global "mrbbc_ivicN" (array 32 char) 32 8 (static) (init (zero 0 32)))`), passed to
-  `mrbbc_getiv_ic` and `mrbbc_setiv_ic`. It holds the object's ivar list and the node the last lookup found there; a hit
-  reads the node with no lookup. An ivar node stays on its list until a collection frees it, and every collection bumps
-  the ivar epoch, which the cell must match.
+- Each `@ivar` read or write site of the lowered code has an inline cache: a zeroed 48-byte static cell the lowering
+  emits beside the site (`(global "mrbbc_ivicN" (array 48 char) 48 8 (static) (init (zero 0 48)))`), passed to
+  `mrbbc_getiv_ic` and `mrbbc_setiv_ic`. It holds the object (its value), the node of the name on its list, the ivar
+  epoch then and a pointer to the runtime's epoch. An ivar node stays on its list until a collection frees it, and every
+  collection bumps the epoch, which the cell must match. In the word layouts a read checks the cell in the lowered code
+  itself (`emit_getiv`: self's word, a nonzero epoch equal to the runtime's, then the node's value) and calls only on a
+  miss; `mrbrt.c` checks at compile time the offsets that code assumes.
+- Each method send site that looks a program method up by name (`mrbbc_find`, `mrbbc_find_send`, `mrbbc_find_any`) has an
+  inline cache too (`mrbbc_find_ic`, a 48-byte cell): the receiver it was filled for, and for an object with no
+  singleton methods or extended modules its class, with the method found, under the method epoch. A hit checks the
+  argument count (and the visibility) as the lookup does.
 - The ivar lookups without a site (`instance_variable_get`, attribute methods) and the method lookup (`find_chain`) go
   through two direct-mapped tables keyed by the list's or class's address and the name's pointer: the lowering passes one
   static string per name (`symbol_data`), so a hit compares no bytes. Only a match of the name pointer is cached. The
@@ -1448,6 +1454,10 @@ faster (CRuby with its JIT off runs about 60):
   Symbol, String, Float (`-0.0` as `0.0`) and Arrays of those (eight levels deep); a Hash holding any other key is
   searched in order as before. A delete, `clear`, `delete_if` or `compare_by_identity` drops the index. As in CRuby and
   mruby, an Array key changed after it was stored is not found by its new value until the Hash is rebuilt.
+- In the word layouts `==`, `!=`, `&`, `|`, `^` and `>>` of two small Integers are computed in the lowered code on the
+  tagged words (as `+`, `-`, `*` and the orderings already were), also when they are sends (`a.&(b)`); anything else calls
+  `mrbbc_binop`. `mrbbc_getidx` (`Array#[]` of an Integer) and `mrbbc_bind` (a block's or method's required parameters
+  only, as many arguments) take their common case in a small frame before the full function.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
