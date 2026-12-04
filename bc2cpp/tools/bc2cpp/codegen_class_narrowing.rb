@@ -517,7 +517,8 @@ module ClassNarrowingGuard
 
       rest &= ~bit
       field = CodeGen::CLASS_TEST_CORE_FIELDS[name]
-      parts << (field ? exact_class_guard("M->#{field}", subject) : "mrb_nil_p(#{subject})")
+      cls_expr = name == 'Float' ? 'bc2cpp_float_class(M)' : "M->#{field}"
+      parts << (field ? exact_class_guard(cls_expr, subject) : "mrb_nil_p(#{subject})")
     end
     (@numeric_class_bits || {}).each do |klass, bit|
       next unless mask.anybits?(bit)
