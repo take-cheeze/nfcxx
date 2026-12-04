@@ -209,6 +209,10 @@ class CodeGen
           lines << attr_line
           next
         end
+        if !overridden && (attr_line = literal_attr_line(irep, idx, insn))
+          lines << attr_line
+          next
+        end
         call = case overridden ? '' : insn.sym.to_s
                when 'include' then "bc2cpp_mod_include(M, self, {#{args.join(', ')}})"
                when 'attr_reader', 'attr'
@@ -790,6 +794,26 @@ class CodeGen
     else
       out << "  (void)bc2cpp_mod_attr(M, self, #{site[:pass].zero?}, #{site[:pass] == 1}, {#{kept.map(&:last).join(', ')}});\n"
     end
+  end
+
+  # SYM_TABLES: an attr_* send whose names are literal symbols defines each accessor by its symbols
+  # (bc2cpp_mod_attr_sym), as the ROM and left-out forms do, instead of bc2cpp_mod_attr spelling "@name" at run time,
+  # which a build without presym names cannot intern.
+  def literal_attr_line(irep, idx, insn)
+    passes = ATTR_SEND_PASSES[insn.sym.to_s]
+    return nil unless passes && SymbolCache.sym_tables? && insn.op == :SSEND && insn.plain_fixed_argc?
+    return nil unless insn.argc.to_i.positive?
+
+    names = (1..insn.argc).map do |k|
+      irep.walk_dominating_writers(idx - 1, insn.reg + k, follow_moves: true) { |w| w.sym.to_s if w.op == :LOADSYM }
+    end
+    return nil unless names.all? { |n| n&.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) }
+
+    line = +''
+    passes.each_with_index do |on, pass|
+      line << attr_sym_lines(pass, names.map { |n| [pass.zero? ? n : "#{n}=", nil] }) if on
+    end
+    line << "  r#{insn.reg} = mrb_nil_value();\n"
   end
 
   def attr_sym_lines(pass, kept)

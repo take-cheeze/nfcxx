@@ -72,4 +72,10 @@ static inline mrb_sym bc2cpp_lit_sym(mrb_state* M,
     return bc2cpp_lit_sym(bc2cpp_lit_m, bc2cpp_lit_cache, (lit), \
                           sizeof(lit) - 1);                      \
   }(M))
+// Without presym names the literal is its symbol while compiling (3rd/mruby include/mruby/presym/strict.h): no cache,
+// and no name to intern.
+#ifdef MRB_NO_PRESYM_NAMES
+#undef BC2CPP_LIT_SYM
+#define BC2CPP_LIT_SYM(M, lit) mrb_intern_lit(M, lit)
+#endif
 #endif

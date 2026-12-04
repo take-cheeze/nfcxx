@@ -2,6 +2,7 @@
 
 require 'set'
 require_relative 'branch_hints'
+require_relative 'presym_spelling'
 
 # SYMBOL_CACHE: generated C++ used to spell every ivar/constant/method name and
 # symbol literal as `mrb_intern_cstr(M, "name")` (or a `mrb_funcall(M, r,
@@ -129,9 +130,29 @@ module SymbolCache
   def presym_macro(literal)
     name = literal[/\A"([^"\\]*)"\z/, 1] || literal[/\A"((?:\\x\h\h)+)"\z/, 1]&.scan(/\\x(\h\h)/)&.map { |(h)| h.hex }&.pack('C*')
     return nil unless name
-    return PresymSpelling.symbol(name) if SymbolCache.presym_all
+    # SYM_TABLES: a name the macros cannot spell is still a presym, by MRB_PRESYM_CE.
+    return PresymSpelling.symbol(name) || (sym_tables? ? ce_expr(name) : nil) if SymbolCache.presym_all
 
     "MRB_SYM(#{name})" if name.match?(/\A[A-Za-z_]\w*\z/) && SymbolCache.presym_names.include?(name)
+  end
+
+  # SYM_TABLES: `name` as a compile-time symbol under PRESYM_ALL, where the presym scan makes it a presym: its presym
+  # macro, or MRB_PRESYM_CE for one the macros cannot spell (3rd/mruby include/mruby/presym/ce.h). nil otherwise (a
+  # fixture, or BC2CPP_SYM_TABLES=0), where the caller interns its string at run time. A runtime path or name table of
+  # symbols leaves no name to intern, which a build without presym names (MRB_NO_PRESYM_NAMES) cannot do.
+  def sym_expr(name)
+    return nil unless sym_tables?
+
+    PresymSpelling.symbol(name) || ce_expr(name)
+  end
+
+  def sym_tables?
+    SymbolCache.presym_all && ENV['BC2CPP_SYM_TABLES'] != '0'
+  end
+
+  # `name` as MRB_PRESYM_CE("name"): a symbol whose text keeps the literal, for tables a check reads back by name.
+  def ce_expr(name)
+    "MRB_PRESYM_CE(\"#{name.gsub(/[^ -~]|["\\]/) { |c| c.bytes.map { |b| format('\\%03o', b) }.join }}\")"
   end
 
   # `mrb_funcall(M, RECV, "name", N, ...)` -> `bc2cpp_send(M, RECV, i, N, ...)`. RECV is an arbitrary C++ expression, so the
@@ -505,6 +526,7 @@ module SymbolCache
   def owner_call_source
     text = ENV['BC2CPP_OWNER_CALL_CORE'] == '0' ? OWNER_CALL : owner_call_core(OWNER_CALL)
     text = program_owner_sites(text) if program_sites?
+    text = owner_sym_paths(text) if sym_tables?
     ENV['BC2CPP_OWNER_ICACHE'] == '0' ? "#define BC2CPP_NO_OWNER_ICACHE 1\n#{text}" : text
   end
 
@@ -620,6 +642,149 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_
     return nil if owner_site && FIBER_RUNTIME_NAMES.include?(name)
 
     presym_macro(%("#{name}"))
+  end
+
+  # OWNER_SYM_PATHS (sym_tables?): an owner is a path of symbols, parsed from its "A::B[.singleton]" literal while
+  # compiling (bc2cpp_owner_path_of), and a listed owner is matched by the class its path names, not by the text of the
+  # class's name, which a build without presym names (MRB_NO_PRESYM_NAMES) does not have. The sites keep their text.
+  OWNER_PATH_TYPES = <<~CPP
+    #include <array>
+    // OWNER_SYM_PATHS: an owner's constant path from Object, and whether it means that object's singleton class.
+    // `never`: a segment no presym spells, so no constant of that name exists (every name a closed build makes is a
+    // presym) and the path names nothing.
+    struct bc2cpp_owner_path {
+      mrb_sym seg[6];
+      uint8_t n;
+      bool singleton;
+      bool never;
+    };
+    // Not constexpr: an owner path deeper than bc2cpp_owner_path holds does not compile.
+    void bc2cpp_owner_path_too_deep();
+    constexpr bc2cpp_owner_path bc2cpp_owner_path_of(const char* s) {
+      bc2cpp_owner_path p{};
+      size_t end = 0;
+      while (s[end]) ++end;
+      const char suffix[] = ".singleton";
+      bool single = end > 10;
+      for (size_t i = 0; single && i < 10; ++i) single = s[end - 10 + i] == suffix[i];
+      if (single) {
+        p.singleton = true;
+        end -= 10;
+      }
+      for (size_t pos = 0; pos < end;) {
+        size_t stop = pos;
+        while (stop < end && s[stop] != ':') ++stop;
+        if (p.n == 6) bc2cpp_owner_path_too_deep();
+        mrb_sym id = mrb_presym_ce_find_n(s + pos, stop - pos);
+        p.never = p.never || !id;
+        p.seg[p.n++] = id;
+        pos = stop + 2;
+      }
+      return p;
+    }
+    // An owner list, ended by an empty path.
+    template <class... S>
+    constexpr std::array<bc2cpp_owner_path, sizeof...(S) + 1> bc2cpp_owner_paths(S... s) {
+      return {{bc2cpp_owner_path_of(s)..., bc2cpp_owner_path{}}};
+    }
+    // The object at the path's constants (no const_missing: mrb_const_defined_at first), or undef.
+    static mrb_value bc2cpp_owner_path_value(mrb_state* M, const bc2cpp_owner_path& p) {
+      if (p.never) return mrb_undef_value();
+      mrb_value cur = mrb_obj_value(M->object_class);
+      for (int i = 0; i < p.n; ++i) {
+        if ((mrb_type(cur) != MRB_TT_CLASS && mrb_type(cur) != MRB_TT_MODULE) || !mrb_const_defined_at(M, cur, p.seg[i])) {
+          return mrb_undef_value();
+        }
+        cur = mrb_const_get(M, cur, p.seg[i]);
+      }
+      return cur;
+    }
+  CPP
+  OWNER_SYM_EDITS = [
+    ["    struct bc2cpp_owner_direct {\n      const char* owner;", "#{OWNER_PATH_TYPES}    struct bc2cpp_owner_direct {\n      bc2cpp_owner_path owner;"],
+    ["      const char* const* names;\n      const bc2cpp_owner_directs* direct;", "      const bc2cpp_owner_path* names;\n      const bc2cpp_owner_directs* direct;"],
+    ["#define BC2CPP_OWNER_DIRECT(owner, fn, aspec, vis) { owner, fn,", "#define BC2CPP_OWNER_DIRECT(owner, fn, aspec, vis) { bc2cpp_owner_path_of(owner), fn,"],
+    ["static const bc2cpp_owner_direct rows[] = { DIRECTS };", "static constexpr bc2cpp_owner_direct rows[] = { DIRECTS };"],
+    ["    static bool bc2cpp_owner_listed_object(mrb_state* M, mrb_value attached, const char* const* names) {
+      for (int k = 0; names[k]; ++k) {
+        size_t n = strlen(names[k]);
+        if (n <= 10 || strcmp(names[k] + n - 10, \".singleton\") != 0) continue;
+        size_t end = n - 10;
+        mrb_value cur = mrb_obj_value(M->object_class);
+        bool found = true;
+        for (size_t pos = 0; pos < end;) {
+          size_t stop = pos;
+          while (stop < end && names[k][stop] != ':') ++stop;
+          mrb_sym id = mrb_intern(M, names[k] + pos, stop - pos);
+          if ((mrb_type(cur) != MRB_TT_CLASS && mrb_type(cur) != MRB_TT_MODULE) || !mrb_const_defined_at(M, cur, id)) {
+            found = false;
+            break;
+          }
+          cur = mrb_const_get(M, cur, id);
+          pos = stop + 2;
+        }
+        if (found && mrb_obj_eq(M, cur, attached)) return true;
+      }
+      return false;
+    }", "    static bool bc2cpp_owner_listed_object(mrb_state* M, mrb_value attached, const bc2cpp_owner_path* names) {
+      for (const bc2cpp_owner_path* p = names; p->n; ++p) {
+        if (!p->singleton) continue;
+        mrb_value cur = bc2cpp_owner_path_value(M, *p);
+        if (!mrb_undef_p(cur) && mrb_obj_eq(M, cur, attached)) return true;
+      }
+      return false;
+    }"],
+    ["    static bool bc2cpp_owner_listed(mrb_state* M, struct RClass* c, const char* const* names) {", "    static bool bc2cpp_owner_listed(mrb_state* M, struct RClass* c, const bc2cpp_owner_path* names) {"],
+    ["      if (c->tt != MRB_TT_CLASS && c->tt != MRB_TT_MODULE) return false;
+      const char* path = mrb_class_name(M, c);
+      if (!path) return false;
+      size_t len = strlen(path);
+      for (int k = 0; names[k]; ++k) {
+        size_t n = strlen(names[k]);
+        bool listed_singleton = n > 10 && strcmp(names[k] + n - 10, \".singleton\") == 0;
+        if (listed_singleton != singleton) continue;
+        if ((listed_singleton ? n - 10 : n) == len && memcmp(names[k], path, len) == 0) return true;
+      }
+      return false;", "      if (c->tt != MRB_TT_CLASS && c->tt != MRB_TT_MODULE) return false;
+      for (const bc2cpp_owner_path* p = names; p->n; ++p) {
+        if (p->singleton != singleton) continue;
+        mrb_value v = bc2cpp_owner_path_value(M, *p);
+        if (!mrb_undef_p(v) && (mrb_type(v) == MRB_TT_CLASS || mrb_type(v) == MRB_TT_MODULE) && mrb_class_ptr(v) == c) return true;
+      }
+      return false;"],
+    ["    static struct RClass* bc2cpp_owner_direct_class(mrb_state* M, const char* path) {
+      size_t end = strlen(path);
+      bool singleton = end > 10 && strcmp(path + end - 10, \".singleton\") == 0;
+      if (singleton) end -= 10;
+      mrb_value cur = mrb_obj_value(M->object_class);
+      for (size_t pos = 0; pos < end;) {
+        size_t stop = pos;
+        while (stop < end && path[stop] != ':') ++stop;
+        mrb_sym id = mrb_intern(M, path + pos, stop - pos);
+        if ((mrb_type(cur) != MRB_TT_CLASS && mrb_type(cur) != MRB_TT_MODULE) || !mrb_const_defined_at(M, cur, id)) return nullptr;
+        cur = mrb_const_get(M, cur, id);
+        pos = stop + 2;
+      }
+      if (mrb_type(cur) != MRB_TT_CLASS && mrb_type(cur) != MRB_TT_MODULE) return nullptr;
+      return singleton ? mrb_class_ptr(mrb_singleton_class(M, cur)) : mrb_class_ptr(cur);", "    static struct RClass* bc2cpp_owner_direct_class(mrb_state* M, const bc2cpp_owner_path& path) {
+      mrb_value cur = bc2cpp_owner_path_value(M, path);
+      if (mrb_undef_p(cur) || (mrb_type(cur) != MRB_TT_CLASS && mrb_type(cur) != MRB_TT_MODULE)) return nullptr;
+      return path.singleton ? mrb_class_ptr(mrb_singleton_class(M, cur)) : mrb_class_ptr(cur);"],
+  ].freeze
+
+  # The owner-call text with OWNER_SYM_EDITS: each edit's text must be there once and, for the macros, at least once.
+  def owner_sym_paths(text)
+    OWNER_SYM_EDITS.each do |from, to|
+      # Spelled at this file's indentation; OWNER_CALL is a squiggly heredoc, four spaces in.
+      from = from.gsub(/^    /, '')
+      to = to.gsub(/^    /, '')
+      raise "OWNER_SYM_PATHS: the owner-call source no longer has #{from.lines.first.strip}" unless text.include?(from)
+
+      text = text.gsub(from) { to }
+    end
+    text.gsub(/static const char\* const names\[\] = \{ __VA_ARGS__, nullptr \}; (.*?)\{ names, /) do
+      "static constexpr auto names = bc2cpp_owner_paths(__VA_ARGS__); #{Regexp.last_match(1)}{ names.data(), "
+    end
   end
 
   # OWNER_SET_EPOCH holds for a program-wide site with the program's epoch in place of the gem's: the entry checks
