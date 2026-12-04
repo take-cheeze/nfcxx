@@ -34,11 +34,20 @@ fi
 cc -std=c99 -Wall -Wextra $gmp_cflags -c -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -pthread $gmp_cflags -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" || exit 1
 
+ruby_bin=${RUBY:-ruby}; ruby_yjit=""
+yjit_check='exit(defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? 0 : 1)'
+if ! "$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null; then
+  for r in /nix/store/*-ruby-4.*/bin/ruby /nix/store/*-ruby-3.*/bin/ruby; do
+    [ -x "$r" ] && "$r" --yjit -e "$yjit_check" 2>/dev/null && { ruby_bin=$r; break; }
+  done
+fi
+"$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null && ruby_yjit="--yjit"
+
 # build LCNF NAME: the program's binary in $work/NAME, or a failure message on stdout (status 1).
 build() {
   local lcnf=$1 base=$2
   "$work/lean_lower" "$lcnf" > "$work/$base.ir" 2> "$work/$base.err" || { echo "lowering refused: $(cat "$work/$base.err")"; return 1; }
-  ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
+  "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # -rdynamic: the tier .so (dlopen RTLD_LOCAL) resolves leanrt_nat_*/leanrt_panic against the main binary.

@@ -62,8 +62,23 @@ if [ ! -f "$driver_obj" ] || [ "$root/tests/lean-pathb/runtime/driver.c" -nt "$d
   mv -f "$driver_obj.tmp.$$" "$driver_obj"
 fi
 
+ruby_bin=${RUBY:-}
+yjit_check='exit(defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? 0 : 1)'
+if [ -z "$ruby_bin" ]; then
+  if ruby --yjit -e "$yjit_check" 2>/dev/null; then
+    ruby_bin=ruby
+  else
+    for r in /nix/store/*-ruby-4.*/bin/ruby /nix/store/*-ruby-3.*/bin/ruby; do
+      [ -x "$r" ] && "$r" --yjit -e "$yjit_check" 2>/dev/null && { ruby_bin=$r; break; }
+    done
+    [ -n "$ruby_bin" ] || ruby_bin=ruby
+  fi
+fi
+ruby_yjit=""
+"$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null && ruby_yjit="--yjit"
+
 "$lower_bin" "$work/out.lcnf" > "$work/out.ir"
-ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
+"$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
 cc -rdynamic -o "$work/out.bin" "$work/out.s" "$leanrt_obj" "$driver_obj" $gmp_ld -ldl -pthread -lm
 exec "$work/out.bin"
