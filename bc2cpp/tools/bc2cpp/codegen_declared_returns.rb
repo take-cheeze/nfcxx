@@ -380,12 +380,19 @@ class CodeGen
           "if (!((#{key}) && (#{val}))) { *static_cast<bool*>(p_) = false; return 1; } return 0; }, &ok_); " \
           "return ok_; }()))"
       when :array_of
-        # Every element is tested with the element kind; the loop runs in the expression, with M in scope.
+        # Every element is tested with the element kind; common kinds outline into shared helpers.
         ek, ec, en = cls
-        elem = declared_return_condition(ek, ec, en, 'e_')
-        "(mrb_array_p(#{var}) && ([&]() { mrb_value a_ = #{var}; mrb_int n_ = RARRAY_LEN(a_); " \
-          "for (mrb_int i_ = 0; i_ < n_; ++i_) { mrb_value e_ = mrb_ary_ref(M, a_, i_); if (!(#{elem})) return false; } " \
-          "return true; }()))"
+        kind_code = { fixnum: 0, float: 1, symbol: 2, string: 3, array: 4, hash: 5, bool: 6 }[ek]
+        if kind_code
+          "bc2cpp_ary_all_kind_p(M, #{var}, #{kind_code}, #{en ? 'true' : 'false'})"
+        elsif ek == :class
+          "bc2cpp_ary_all_class_p(M, #{var}, #{owner_class_ptr_expr(ec)}, #{en ? 'true' : 'false'})"
+        else
+          elem = declared_return_condition(ek, ec, en, 'e_')
+          "(mrb_array_p(#{var}) && ([&]() { mrb_value a_ = #{var}; mrb_int n_ = RARRAY_LEN(a_); " \
+            "for (mrb_int i_ = 0; i_ < n_; ++i_) { mrb_value e_ = mrb_ary_ref(M, a_, i_); if (!(#{elem})) return false; } " \
+            "return true; }()))"
+        end
       when :class
         exact = exact_class_guard(owner_class_ptr_expr(cls), var)
         return nilable ? "mrb_nil_p(#{var}) || #{exact}" : exact
