@@ -809,7 +809,8 @@ jobs:
             run: MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
           # The C backend for 32-bit Arm (mrbbc_lower --pointer=4): the whole suite for armhf Linux in Thumb-2 under qemu-arm,
           # and the Wio Terminal's Cortex-M4F (arm-none-eabi-gcc, newlib) on qemu-system-arm's mps2-an386 with semihosting:
-          # the fiber, GC, string, array and hash programs, in the Wio's 512 KiB flash and 192 KiB SRAM.
+          # the fiber, GC, string, array and hash programs, in the Wio's 512 KiB flash and 192 KiB SRAM; and the Arduino
+          # binding with the run status (a blink sketch on stubs of the core, its loop() going on past uncaught errors).
           - name: lowering through C on 32-bit Arm (qemu)
             run: |
               sudo apt-get update -qq
@@ -818,6 +819,8 @@ jobs:
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
               MRBBC_TARGET=wio MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+              bundle exec tests/mrbbc/wio/arduino_test.sh
+              MRBBC_VALUE=8 bundle exec tests/mrbbc/wio/arduino_test.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7

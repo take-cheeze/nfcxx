@@ -5,12 +5,16 @@
 # once for the Cortex-M4F) for -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 (docs/notes/mrbbc-pathb.md,
 # "Wio Terminal").
 #
-#   tests/mrbbc/wio/build.sh [--elf] PROGRAM.rb OUTDIR
+#   tests/mrbbc/wio/build.sh [--arduino] [--elf] PROGRAM.rb OUTDIR
 #
 # OUTDIR gets NAME.c (the program as C), NAME.o (its object: the entry is `void mrb_irep_0(MV *ret)`, run by mrbbc_run),
 # mrbrt.o (the runtime) and libonigmo.a: the files an Arduino sketch or a PlatformIO project links (with -lm). With --elf
 # it also links NAME.elf, a test image for qemu-system-arm -M mps2-an386 with semihosting (startup.c and wio.ld hold it
 # to the Wio's flash and SRAM; tests/mrbbc/wio/qemu.sh runs it), and prints its size.
+# --arduino gives the program the Arduino API (mrbbc_arduino.c: pinMode, digitalWrite, ..., HIGH, LED_BUILTIN): the
+# lowering takes its eight functions as native methods, and OUTDIR also gets mrbbc_arduino.o, which calls the Arduino
+# core's functions (the sketch runs mrbbc_arduino_init before mrb_irep_0). With --elf the image's core and sketch are
+# arduino_stubs.c (stubs that print each call, and a setup()/loop() main) instead of the runtime's driver.c.
 # MRBBC_VALUE is the value layout (4, the default here: a 32-bit word; or 8 or 16); WIO_CFLAGS adds compile flags (the
 # default optimization is -Os); MRBC names the Ruby compiler (bc2cpp/tools/mrbc_rb/bin/mrbc_rb).
 set -eu
@@ -18,12 +22,17 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 here=$root/tests/mrbbc/wio
 rt=$root/tests/mrbbc/runtime
 elf=0
-if [ "${1:-}" = --elf ]; then
-  elf=1
+arduino=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --elf) elf=1 ;;
+    --arduino) arduino=1 ;;
+    *) break ;;
+  esac
   shift
-fi
+done
 if [ $# -ne 2 ]; then
-  echo "usage: $0 [--elf] PROGRAM.rb OUTDIR" >&2
+  echo "usage: $0 [--arduino] [--elf] PROGRAM.rb OUTDIR" >&2
   exit 2
 fi
 rb=$1
@@ -63,19 +72,37 @@ onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 cp "$onig_lib" "$out/libonigmo.a"
 
 "$MRBC" -o "$out/$name.rite" "$rb" > /dev/null
-"$lower" --value="$VALUE" --pointer=4 "$out/$name.rite" > "$out/$name.ir"
+native=
+if [ "$arduino" -eq 1 ]; then
+  for m in pinMode digitalWrite digitalRead analogRead analogWrite delay millis micros; do
+    native="$native --native-method=$m"
+  done
+fi
+# shellcheck disable=SC2086
+"$lower" --value="$VALUE" --pointer=4 $native "$out/$name.rite" > "$out/$name.ir"
 "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$out/$name.ir" > "$out/$name.c"
 # shellcheck disable=SC2086
 $CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$rt" -c -o "$out/$name.o" "$out/$name.c"
 # shellcheck disable=SC2086
 $CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$onig_inc" -c -o "$out/mrbrt.o" "$rt/mrbrt.c"
+objs=
+if [ "$arduino" -eq 1 ]; then
+  # shellcheck disable=SC2086
+  $CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$rt" -c -o "$out/mrbbc_arduino.o" "$here/mrbbc_arduino.c"
+  objs=$out/mrbbc_arduino.o
+fi
 [ "$elf" -eq 1 ] || exit 0
 
-# shellcheck disable=SC2086
-$CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$rt" -c -o "$out/driver.o" "$rt/driver.c"
+if [ "$arduino" -eq 1 ]; then
+  # shellcheck disable=SC2086
+  $CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$rt" -c -o "$out/driver.o" "$here/arduino_stubs.c"
+else
+  # shellcheck disable=SC2086
+  $CC $CFLAGS -DMRBBC_VALUE="$VALUE" -I"$rt" -c -o "$out/driver.o" "$rt/driver.c"
+fi
 # shellcheck disable=SC2086
 $CC $CFLAGS -c -o "$out/startup.o" "$here/startup.c"
 # shellcheck disable=SC2086
 $CC $CPU --specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T "$here/wio.ld" -Wl,--gc-sections -o "$out/$name.elf" "$out/startup.o" \
-  "$out/driver.o" "$out/$name.o" "$out/mrbrt.o" "$out/libonigmo.a" -lm
+  "$out/driver.o" "$out/$name.o" $objs "$out/mrbrt.o" "$out/libonigmo.a" -lm
 arm-none-eabi-size "$out/$name.elf"
