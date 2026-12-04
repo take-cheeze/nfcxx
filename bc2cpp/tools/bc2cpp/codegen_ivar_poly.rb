@@ -808,7 +808,7 @@ class CodeGen
       [[gnu::noinline]] static bc2cpp_poly_fn bc2cpp_poly_lookup(mrb_state* M, struct RClass* c, const bc2cpp_poly_table& t) {
         uintptr_t h = reinterpret_cast<uintptr_t>(c);
         bc2cpp_poly_memo& m = t.memo[((h >> 4) ^ (h >> 10)) & #{POLY_TABLE_MEMO - 1}];
-        if (mrb_likely(m.c == c)) return m.fn;
+        if (#{BranchHints.likely('m.c == c')}) return m.fn;
         // `Graphics.update`: a class or module receiver is never a row
         // (POLY_TABLE_NO_CLASS_ROW), so skip the scan.
         if (c == M->class_class || c == M->module_class) return nullptr;
@@ -842,14 +842,23 @@ class CodeGen
   # Tables built for a method that was then dropped are not emitted.
   def poly_tables_used(codes)
     texts = codes.map { |c| c.is_a?(Hash) ? c[:code] : c }
-    (@poly_tables || {}).values.select { |t| texts.any? { |text| text.include?("#{t[:symbol]})) {") } }
+    (@poly_tables || {}).values.select do |table|
+      reference = poly_table_reference(table)
+      texts.any? { |text| text.match?(reference) }
+    end
+  end
+
+  # The lookup's last argument is stable when a branch hint wraps its condition.
+  def poly_table_reference(table)
+    /,\s*#{Regexp.escape(table[:symbol])}\s*\)/
   end
 
   # Sites per table name, for the stderr summary.
   def poly_table_site_counts(codes)
     texts = codes.map { |c| c.is_a?(Hash) ? c[:code] : c }
     poly_tables_used(codes).to_h do |t|
-      ["#{t[:name]} (#{t[:symbol]}, #{t[:entries].size} classes)", texts.sum { |text| text.scan("#{t[:symbol]})) {").size }]
+      reference = poly_table_reference(t)
+      ["#{t[:name]} (#{t[:symbol]}, #{t[:entries].size} classes)", texts.sum { |text| text.scan(reference).size }]
     end
   end
 
