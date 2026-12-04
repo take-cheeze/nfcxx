@@ -3,9 +3,11 @@
 # device unit, the emitter's sources, a ptxas stub, the toolkit's absence), the environment, the flags and the -D/-U words.
 # Environment words are NAME=VALUE, with @W@ for the case's tree.
 #
-# The expected keys are pinned: they are the keys the bash cu_device_key of the frozen driver (tests/nfcxx-cuda-device/
+# The expected keys are pinned: they were the keys the bash cu_device_key of the frozen driver (tests/nfcxx-cuda-device/
 # nfcxx-bash, origin/main c06e138fb) printed for each case, so the port is no longer checked against a copy of the bash
-# function. The keys hash file contents and the flags only, so they do not change from one run to the next.
+# function. They were pinned again when the key text gained the line of the float and check options (fmad, fast-math,
+# checks), which change the device code. The keys hash file contents and the flags only, so they do not change from one
+# run to the next.
 #
 # cpfe-missing is not pinned. Its key hashes a "missing <path>" line for the absent PATHB_CPFE, and that path is inside
 # this run's temporary tree, so the value differs on every run. The case checks its structure instead: the port exits 0,
@@ -20,20 +22,20 @@ pass=0; fail=0
 # pinned NAME: the key the frozen driver's cu_device_key prints for the case NAME
 pinned() {
   case $1 in
-    default) echo 3cdba39da0a57e99f68a8d94c5bb0effd511dfdf ;;
-    defines) echo a4095b3824a80ff46b21ef27c0556b3de2e2f949 ;;
-    quoted-defines) echo 13ebed1a72795d41acfcfd62c449ce14d60cf629 ;;
-    non-ascii-define) echo bf9872d37752776df8472e8cac2ecbe57d3360d9 ;;
-    empty-define) echo 75449e035869f9cfd8f3ede10ebcbfe903c230f3 ;;
-    ir-opt-off) echo 19e87ef792c44bd3a69f59759b1a58c8d7dc3524 ;;
-    ir-opt-inline) echo 2dd3efb132d1653eabd6152901bc78886b787ac8 ;;
-    ir-opt-empty) echo d06e65b052efa7faead2d7dae3a40e9a48851a24 ;;
-    promote-unroll-struct-0) echo b60b24dbdfeb8624c9068d3af33e56161dbac8ce ;;
-    sm-80-budgets) echo 811530faa3b98e018d2d59e0d3d53ef6b8fe39cb ;;
-    inline-device-0) echo dd7510628af79b51b6fcdb57e6129a4ae023cc39 ;;
-    jit-ptx) echo ee6b0ef6bbeb54a71a12421d336d1a6687046317 ;;
-    pathb-base-missing) echo 8dd49196b1ec269519f0690a7a530de550df9bc5 ;;
-    jit-no-ptxas-path) echo ba17d9483cef63549b54772faf3fbe39a5d6a516 ;;
+    default) echo 72be6344e3932881557df858648e6d77e0a4190e ;;
+    defines) echo 941c9377712b0904f5bf4a9c1f2f252c38ced738 ;;
+    quoted-defines) echo 9f9051590e43c68c8204033381e127b616911a23 ;;
+    non-ascii-define) echo a263692c2bee3b8321685c2a7a3019ba0d608a6f ;;
+    empty-define) echo fdad7cbef932197d66b217f0334ad0411994317a ;;
+    ir-opt-off) echo 183c00f47580a32c14e520cc4f8d65bb1371caeb ;;
+    ir-opt-inline) echo 390b1732becc40574a3bc56dc6fe3314b072a58e ;;
+    ir-opt-empty) echo 9b03f7933059f8a68958f32c7d6c939e8f7b2778 ;;
+    promote-unroll-struct-0) echo 7f61532b9886392df6de8ebf55d2bd5b6df3ff0d ;;
+    sm-80-budgets) echo e471f7e92ecacf9d3a7b49a31910e459203f7566 ;;
+    inline-device-0) echo 980ae7ff193d61f678dfc1f2efa70103091c172d ;;
+    jit-ptx) echo 23f7e6194f754aecacc878fb0294ae72d9fcfe95 ;;
+    pathb-base-missing) echo 260dd64110fe7163cb4f75b908ecb4d0e6f760a3 ;;
+    jit-no-ptxas-path) echo 19096f36c5043072e898136518044dc894a61a88 ;;
     *) return 1 ;;  # cpfe-missing: structural check, see above
   esac
 }

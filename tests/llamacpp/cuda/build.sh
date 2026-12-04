@@ -6,10 +6,15 @@
 # Usage: tests/llamacpp/cuda/build.sh [OUT_DIR]     (default: build/llcu); the program is OUT/test-backend-ops.
 # Env: LLAMA (clone, default build/targets/llama.cpp), CUDA_HOME (default /usr/local/cuda), JOBS (default 2:
 # ggml-cuda.cu alone takes about 7.5 GB). Skips (exit 0) without the clone or the CUDA headers.
+# EXTRA_DEFS: more -D options for every source, e.g. the ones llama.cpp's CMake gives a release CUDA build, for a
+# performance comparison against nvcc: "-DNDEBUG -DGGML_CUDA_USE_GRAPHS -DGGML_CUDA_PEER_MAX_BATCH_SIZE=128
+# -DGGML_SCHED_MAX_COPIES=4". Objects are not rebuilt when it changes: use another OUT_DIR.
 # NFCXX_CUDA_MAX_PTX_LINES defaults here to 2000000: llama.cpp's flash-attention instances inline to about 1.2M PTX lines
 # in one kernel, which the 1000000 default refuses (the kernel does not split). Set it to override.
+# NFCXX_CUDA_FAST_MATH defaults here to 1: llama.cpp's CMake compiles ggml-cuda with nvcc's -use_fast_math.
 set -uo pipefail
 export NFCXX_CUDA_MAX_PTX_LINES=${NFCXX_CUDA_MAX_PTX_LINES:-2000000}
+export NFCXX_CUDA_FAST_MATH=${NFCXX_CUDA_FAST_MATH:-1}
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 llama=${LLAMA:-$root/build/targets/llama.cpp}
 cuda=${CUDA_HOME:-/usr/local/cuda}
@@ -30,7 +35,7 @@ else
 fi
 fa=(); for k in q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16; do for v in q4_0 q4_1 q5_0 q5_1 q8_0 bf16 f16; do
   on=0; [ "$k-$v" = f16-f16 ] && on=1; fa+=("-DGGML_CUDA_FA_$(echo "${k}_${v}" | tr a-z A-Z)=$on"); done; done
-inc="-I$llama/ggml/include -I$llama/ggml/src -I$llama/ggml/src/ggml-cpu -I$out/gen -D_GNU_SOURCE $ver_defs"
+inc="-I$llama/ggml/include -I$llama/ggml/src -I$llama/ggml/src/ggml-cpu -I$out/gen -D_GNU_SOURCE $ver_defs ${EXTRA_DEFS:-}"
 export root out inc
 export cuflags="-std=c++17 -DGGML_USE_CUDA ${fa[*]} -I$root/lib/cuda/host -I$cuda/include -I$cuda/include/cccl -I$llama/ggml/src/ggml-cuda"
 export cpuflags="-DGGML_CPU_GENERIC"

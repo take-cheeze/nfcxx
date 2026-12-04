@@ -41,6 +41,7 @@ once), and the flag wins when both are given. Tool and host locations stay varia
 | `--trace=FILE`, `--time-log=FILE` | `NFCXX_TRACE`, `NFCXX_TIME_LOG` | `docs/notes/tracing.md` |
 | `-fuse-ld=NAME` | `NFCXX_LD=NAME` | the linker (`ld.NAME` on PATH) |
 | `--promote-slots=on\|off`, `--unroll=on\|off`, `--struct-slots=on\|off` | `NFCXX_PROMOTE_SLOTS`, `NFCXX_UNROLL`, `NFCXX_STRUCT_SLOTS` (0 or 1) | optimizations of .cu device code (`docs/notes/gpu.md`) |
+| | `NFCXX_CUDA_FMAD`, `NFCXX_CUDA_FAST_MATH`, `NFCXX_CUDA_CHECKS` (0 or 1) | float contraction (default on), nvcc's `-use_fast_math` (default off) and device null and bounds checks (default on) of .cu device code (`docs/notes/gpu.md`) |
 | `--pathb-c=gcc` | `NFCXX_PATHB_C=gcc` | with Path B, the .c inputs go through `gcc-cc` |
 | `--dialect=`, `--obfuscate-kernels`, `--cuda-driver=`, `--module-dir=` | `NFCXX_DIALECT`, `NFCXX_OBFUSCATE_KERNELS`, `NFCXX_CUDA_DRIVER` | as before |
 

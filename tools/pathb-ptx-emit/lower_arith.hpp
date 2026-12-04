@@ -37,6 +37,14 @@ extern bool g_f2i_convert;
 // clamped to the width), not the checks that trap. CUDA code relies on it (llama.cpp's flash_attn_ext_vec computes
 // `sequence % ne33` with ne33 == 0 when there is no mask, and does not use the result).
 extern bool g_int_gpu;
+// --fmad=on: f32 and f64 add, sub and mul without a rounding modifier, so ptxas may contract a multiply and an add into
+// an fma, as nvcc does by default (-fmad=true). Off (the emitter's default), each is rounded (.rn) on its own.
+extern bool g_fmad;
+// --fast-math: nvcc's -use_fast_math for f32: subnormals flushed (.ftz), division and square root approximate
+// (div.approx.ftz, sqrt.approx.ftz), and the exp and log sequences flushed too. f64 is unchanged.
+extern bool g_fast_math;
+// --checks=off: no traps for the IR's (nonnull P) and (bounds I N) checks in device code (nvcc has none). On by default.
+extern bool g_device_checks;
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
@@ -76,6 +84,14 @@ class FnCtx {
   // to it can use words of that alignment
   std::map<std::string, long long> ptr_align;
   std::map<std::string, std::string> frame_origin;  // register => the frame slot its address is (LOCAL_TRACE)
+  // the registers that hold a generic address of shared memory (a __shared__ object, the dynamic shared memory, and
+  // offsets and casts of them): a load or store through one is ld.shared or st.shared of the converted address
+  std::set<std::string> shared_regs;
+  // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
+  std::string shared_access(const std::string &areg);
+  // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
+  // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
+  std::map<std::string, std::pair<std::string, long long>> param_addr;
   std::string trace_scope;  // the inlined function whose body is being compiled (LOCAL_TRACE): the owner of a slot name
   std::map<std::string, long long> const_regs;  // register => the constant it was loaded with (a counter in an unrolled copy)
   // Struct slots in registers (--struct-slots): sra_slots are the slots whose fields are registers (sra_fields, keyed
@@ -92,6 +108,7 @@ class FnCtx {
   std::string token_rhs(const Node &v) const;
   // The field register that an access of type ty through addr reaches, or null when addr is not an alias token.
   const RegInfo *sra_field(const Node &addr, const Ty &ty) const;
+  const RegInfo *sra_zero_store(const Node &addr, const Ty &ty, const Node &val);
   // The 4-byte field register at byte off of an alias token (a copy moves a struct word by word through these).
   const RegInfo *sra_word(const std::string &tok, long long off, long long w) const;
   std::string sp = "%sp";                       // the PTX register holding the frame's generic address
