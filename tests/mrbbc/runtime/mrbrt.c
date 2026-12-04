@@ -10464,6 +10464,50 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   mrbbc_gc_leave(&frame);
 }
 
+/* mruby's byte-indexed String#[]=(start, length, replacement). Build the bytes before modifying an aliased receiver. */
+static void str_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int64_t at, count, end, len, replen, total;
+  MStr *out;
+  char msg[160];
+  if (tag_of(value) != MRBBC_STR) {
+    snprintf(msg, sizeof msg, "%s cannot be converted to String", type_text(value));
+    mrbbc_raise("TypeError", msg);
+  }
+  at = int_arg(start);
+  count = int_arg(length);
+  if (count < 0) {
+    snprintf(msg, sizeof msg, "negative length %lld", (long long)count);
+    mrbbc_raise("IndexError", msg);
+  }
+  len = str_of(recv)->len;
+  if (at < 0) at += len;
+  if (at < 0 || at > len) {
+    snprintf(msg, sizeof msg, "index %lld out of string", (long long)int_arg(start));
+    mrbbc_raise("IndexError", msg);
+  }
+  if (count > INT64_MAX - at) mrbbc_raise("RuntimeError", "string index too big");
+  end = at + count;
+  if (end > len) end = len;
+  replen = str_of(value)->len;
+  total = len - (end - at) + replen;
+  if (total > LONG_MAX) mrbbc_raise("ArgumentError", "argument too big");
+  check_mutable(recv);
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = *value;
+  out = new_str_storage((long)total);
+  set_obj(&roots[2], MRBBC_STR, out);
+  memcpy(out->p, str_of(&roots[0])->p, (size_t)at);
+  memcpy(out->p + at, str_of(&roots[1])->p, (size_t)replen);
+  memcpy(out->p + at + replen, str_of(&roots[0])->p + end, (size_t)(len - end));
+  mrbbc_str_resize(&roots[0], (long)total);
+  memcpy(str_of(&roots[0])->p, out->p, (size_t)total);
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Array#[]=(start, length, value): the length elements from start are replaced by the elements of value (an Array) or by
  * value itself; a start past the end pads with nil. CRuby's IndexError for a start before the first element and for a
  * negative length. dst is the value (the assignment's). */
@@ -10472,7 +10516,10 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
   MrbbcGCFrame frame;
   int64_t st, ln, len, i;
   char msg[128];
-  if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#[]= with a start and a length is not lowered yet");
+  if (tag_of(recv) == MRBBC_STR) {
+    str_splice(dst, recv, start, length, value);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "[]=");
   if (tag_of(start) != MRBBC_INT || tag_of(length) != MRBBC_INT)
     mrbbc_raise("NotImplementedError", "Array#[]= with a start or length of this kind is not lowered yet");
