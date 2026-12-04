@@ -1458,6 +1458,9 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
   tagged words (as `+`, `-`, `*` and the orderings already were), also when they are sends (`a.&(b)`); anything else calls
   `mrbbc_binop`. `mrbbc_getidx` (`Array#[]` of an Integer) and `mrbbc_bind` (a block's or method's required parameters
   only, as many arguments) take their common case in a small frame before the full function.
+- A send with a splat of fewer than eight arguments (`f(*args)`) copies them into a GC-rooted array on the C stack
+  instead of a new Array, `*a` of an Array copies its items in one `memcpy`, and `a[i, n] = b` with an Array `b` (other
+  than `a`) and `i` within `a` moves the tail and copies `b`'s items in place.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.

@@ -1024,9 +1024,9 @@ jobs:
     needs: bc2cpp-changes
     if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
-    # Native integration plus the full emitter oracle suite can exceed 30 minutes: main runs take about 21, and PR runs
-    # have been cancelled at 30 (the limit, twice in a row).
-    timeout-minutes: 45
+    # Native integration plus the full emitter oracle suite: main runs take about 34 minutes, and a PR run on a slow
+    # runner was cancelled at 45 (its other jobs took about half as long again as on main).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 

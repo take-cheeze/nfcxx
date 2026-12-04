@@ -3059,8 +3059,9 @@ void mrbbc_splat(MV *dst, const MV *v) {
   long k;
   if (tag_of(&src) == MRBBC_ARY) {
     const MAry *a = ary_of(&src);
-    out = new_ary_value(a->len);
-    for (k = 0; k < a->len; k++) mrbbc_ary_push(&out, &a->items[k]);
+    out = new_ary_value(a->len);  /* reserves a->len items (the collector does not move a) */
+    if (a->len > 0) memcpy(ary_of(&out)->items, a->items, (size_t)a->len * sizeof(MV));
+    ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
   } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH) {
@@ -7812,6 +7813,19 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   n = a->len - 1;
   id = pub ? mrbbc_find_send(recv, key, n, 0) : mrbbc_find_any(recv, key, n, 0);
   if (id < 0) return 0;
+  if (n < 8) {
+    /* a few arguments (optcarrot's `send(*DISPATCH[op])` per instruction): the vector is a GC frame on this stack, left
+     * when the method returns (an error's longjmp restores gc_top past it) */
+    MV local[8];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, local, n + 1);
+    a = ary_of(ary);
+    local[0] = *recv;
+    for (k = 0; k < n; k++) local[k + 1] = a->items[k + 1];
+    mrbbc_user_call(id, ret, local, blk, n);
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
   argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
   a = ary_of(ary);
   argv[0] = *recv;
@@ -13476,6 +13490,19 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
     mrbbc_raise("IndexError", msg);
   }
   if (st > (1L << 28)) mrbbc_raise("NotImplementedError", "Array#[]= this far past the end is not lowered yet");
+  if (st <= len && tag_of(value) == MRBBC_ARY && !same_value(value, recv)) {
+    /* in place (optcarrot's `@bg_pixels[@scroll_xfine, 8] = lut` per tile): the tail moves to its new place and the
+     * value's elements are copied in; the receiver grows first (no collection moves the value's items) */
+    MAry *a = ary_of(recv);
+    const MAry *v = ary_of(value);
+    int64_t cut = st + ln > len ? len - st : ln, vlen = v->len, tail = len - st - cut, nlen = st + vlen + tail;
+    ary_reserve(a, (long)nlen);
+    memmove(&a->items[st + vlen], &a->items[st + cut], (size_t)tail * sizeof(MV));
+    memcpy(&a->items[st], v->items, (size_t)vlen * sizeof(MV));
+    a->len = (long)nlen;
+    *dst = *value;
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 4);
   roots[0] = *recv;
   roots[1] = *value;
