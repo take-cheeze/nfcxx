@@ -25,7 +25,7 @@
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
-# same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
+# same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
 # float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms: CRuby's value; regex_block_forms is CRuby's run, whose $+ is the last group that
