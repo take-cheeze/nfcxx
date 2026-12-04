@@ -21,7 +21,9 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-run-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-(cd "$root/lean" && lake build LeanPathB >/dev/null)
+if [ "${LEANPATHB_SKIP_LAKE:-0}" != 1 ]; then
+  (cd "$root/lean" && lake build LeanPathB >/dev/null)
+fi
 lean_path="$root/lean/.lake/build/lib"
 
 # Typecheck the source (including all proofs/theorems) and export ENTRY_DECL.
@@ -36,17 +38,32 @@ fi
 
 LEAN_PATH="$lean_path" lean "$work/Run.lean" >/dev/null
 
-c++ -std=c++17 -O2 -o "$work/lean_lower" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"
+cache="${TMPDIR:-/tmp}/lean-pathb-cache-$(id -u)"
+mkdir -p "$cache"
+lower_bin="$cache/lean_lower"
+if [ ! -x "$lower_bin" ] || [ "$root/tools/lean/lean_lower.cpp" -nt "$lower_bin" ] || [ "$root/tools/lean/lean_lower_main.cpp" -nt "$lower_bin" ]; then
+  c++ -std=c++17 -O2 -o "$lower_bin.tmp.$$" "$root/tools/lean/lean_lower.cpp" "$root/tools/lean/lean_lower_main.cpp"
+  mv -f "$lower_bin.tmp.$$" "$lower_bin"
+fi
 gmp_cflags=""; gmp_ld=""
+gmp_tag="nogmp"
 if [ "${LEANPATHB_GMP:-1}" != 0 ] && echo '#include <gmp.h>
 int main(void){return 0;}' | cc -E - -o /dev/null 2>/dev/null; then
-  gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"
+  gmp_cflags="-DLEANRT_HAVE_GMP"; gmp_ld="-lgmp"; gmp_tag="gmp"
 fi
-cc -std=c99 -O2 $gmp_cflags -c -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c"
-cc -std=c99 -O2 -pthread $gmp_cflags -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c"
+leanrt_obj="$cache/leanrt.$gmp_tag.o"
+driver_obj="$cache/driver.$gmp_tag.o"
+if [ ! -f "$leanrt_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.c" -nt "$leanrt_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$leanrt_obj" ]; then
+  cc -std=c99 -O2 $gmp_cflags -c -o "$leanrt_obj.tmp.$$" "$root/tests/lean-pathb/runtime/leanrt.c"
+  mv -f "$leanrt_obj.tmp.$$" "$leanrt_obj"
+fi
+if [ ! -f "$driver_obj" ] || [ "$root/tests/lean-pathb/runtime/driver.c" -nt "$driver_obj" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$driver_obj" ]; then
+  cc -std=c99 -O2 -pthread $gmp_cflags -c -o "$driver_obj.tmp.$$" "$root/tests/lean-pathb/runtime/driver.c"
+  mv -f "$driver_obj.tmp.$$" "$driver_obj"
+fi
 
-"$work/lean_lower" "$work/out.lcnf" > "$work/out.ir"
+"$lower_bin" "$work/out.lcnf" > "$work/out.ir"
 ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
-cc -rdynamic -o "$work/out.bin" "$work/out.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread -lm
+cc -rdynamic -o "$work/out.bin" "$work/out.s" "$leanrt_obj" "$driver_obj" $gmp_ld -ldl -pthread -lm
 exec "$work/out.bin"

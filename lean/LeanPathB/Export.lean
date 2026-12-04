@@ -2226,14 +2226,20 @@ private partial def specCode (lams : Std.HashMap Name Decl) (insts : Std.HashMap
     return .cases { c with alts := alts }
   | c => return c
 
+private def hasNamePartPrefix (pfx : String) : Name → Bool
+  | .anonymous => false
+  | .str p s => s.startsWith pfx || hasNamePartPrefix pfx p
+  | .num p _ => hasNamePartPrefix pfx p
+
 /-- A lambda lifted out of a declaration (`f._lam_N`, `f._elam_N`). -/
 private def isLiftedName (n : Name) : Bool :=
-  (n.toString.splitOn "._lam_").length > 1 || (n.toString.splitOn "._elam_").length > 1
+  hasNamePartPrefix "_lam_" n || hasNamePartPrefix "_elam_" n
 
 /-- The batch's declarations, with each lifted lambda specialized to the instance constants it is called with.
 Declarations nothing refers to any more (the originals of fully specialized lambdas) are dropped, except the
 requested names `keep`. -/
 private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Decl :=
+  let keepSet : Std.HashSet Name := keep.foldl (fun s n => s.insert n) {}
   let rec loop (fuel : Nat) (cur : Array Decl) (byKey : Std.HashMap String Name) : Array Decl :=
     match fuel with
     | 0 => cur
@@ -2246,11 +2252,11 @@ private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Dec
         let (specs, _) ← get
         return outs ++ specs
       let (all, (_, byKey')) := act.run (#[], byKey)
-      let specialized : Std.HashSet Name := all.foldl (fun s d =>
-        if all.any fun e => e.name != d.name && e.name.getPrefix == d.name && (e.name.toString.splitOn "._spec_").length > 1
-        then s.insert d.name else s) {}
+      let specialized : Std.HashSet Name := all.foldl (fun s e =>
+        if hasNamePartPrefix "_spec_" e.name && e.name.getPrefix != e.name
+        then s.insert e.name.getPrefix else s) {}
       let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
-      let next := all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
+      let next := all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keepSet.contains d.name)
       if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
   loop 8 decls {}
 
@@ -2292,19 +2298,22 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     if isIOAction n then
       throwError s!"refused: IO action ({n}) needs World threading and bind (EStateM) not lowered yet"
   while !todo.isEmpty do
-    let batch := todo.toArray
-    todo := []
     -- Each name once: a batch with duplicates compiles a declaration once, and the others of its group are lost.
-    let fresh := (batch.filter fun n => !seen.contains n && !unit.decls.contains n).toList.eraseDups.toArray
-    for n in fresh do
-      seen := seen.insert n
+    let mut fresh : Array Name := #[]
+    for n in todo do
+      if !seen.contains n && !unit.decls.contains n then
+        seen := seen.insert n
+        fresh := fresh.push n
+    todo := []
     if fresh.isEmpty then break
     let raw ← LCNF.compile fresh
+    let mut rawNames : Std.HashSet Name := {}
     for d in raw do
       cache := cache.insert d.name d
+      rawNames := rawNames.insert d.name
     -- A lifted lambda of a parent returned here was compiled (and returned) by an earlier attempt only: take it from the cache.
     let extra := cache.fold (fun (acc : Array Decl) k d =>
-      if !raw.any (·.name == k) && isLiftedName k && raw.any (·.name == k.getPrefix) then acc.push d else acc) #[]
+      if !rawNames.contains k && isLiftedName k && rawNames.contains k.getPrefix then acc.push d else acc) #[]
     let decls := specializeBatch fresh (raw ++ extra)
     let got := decls.map (·.name)
     for n in fresh do
@@ -2339,7 +2348,7 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
             pure ()
           else if !natOpNames.contains r && !isMappedPrimitive r && !unit.decls.contains r && !seen.contains r
               -- A lifted lambda comes out with its parent declaration; it is never requested on its own.
-              && !(r.toString.splitOn "._lam_").length > 1 && !(r.toString.splitOn "._elam_").length > 1 then
+              && !isLiftedName r then
             todo := r :: todo
   -- Emit in discovery order. Synthetic IO wrappers are appended after all real
   -- funs (indices wrapBase+i, arity 2: [payload, world]); always emitted so pap
@@ -2373,20 +2382,19 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     arity := arity.insert wn wa
   -- Resolve wrapper pap targets: the `calls` map only knows real funs, so pass
   -- a resolver that maps wrapper names to their reserved indices.
-  let calls (n : Name) : Option (Nat × Nat) :=
-    if n == ``IO.println then some (wrapBase, 2)
-    else if n == ``IO.print then some (wrapBase + 1, 2)
-    else if n == ``IO.getEnv then some (wrapBase + 2, 2)
-    else if n == ``IO.sleep then some (wrapBase + 3, 2)
-    else if n == ``instDecidableEqNat then some (wrapBase + 4, 2)
-    else if let some i := allWrappers.findIdx? (·.1 == n) then some (wrapBase + i, 2)
-    else if let some i := customWrappers.findIdx? (·.1 == n) then
-      let (_, wa, _) := customWrappers[i]!
-      some (wrapBase + allWrappers.size + i, wa)
-    else
-      match idx[n]?, arity[n]? with
-      | some ii, some a => some (ii, a)
-      | _, _ => none
+  let mut callsMap : Std.HashMap Name (Nat × Nat) := {}
+  for (m, ii) in idx.toList do
+    if let some a := arity[m]? then
+      callsMap := callsMap.insert m (ii, a)
+  let mut wi := 0
+  for w in allWrappers do
+    callsMap := callsMap.insert w.1 (wrapBase + wi, 2)
+    wi := wi + 1
+  let mut ci := 0
+  for (wn, wa, _) in customWrappers do
+    callsMap := callsMap.insert wn (wrapBase + allWrappers.size + ci, wa)
+    ci := ci + 1
+  let calls (n : Name) : Option (Nat × Nat) := callsMap[n]?
   let mut forms := #[s!"(lcnf {leanPathBToolchain})"]
   for m in order do
     if m == `__entry_io then
