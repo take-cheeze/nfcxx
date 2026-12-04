@@ -584,6 +584,8 @@ module ShardOutput
   # A function or variable with external linkage of its own: not static, inline, extern "C", a type or a template.
   def external?(line, item)
     return false unless item[:name] && (item[:function] || item[:var])
+    # `static_assert(...)` reads as a bodiless call at top level, but it is a declaration with no linkage.
+    return false if item[:name] == 'static_assert'
 
     !line[/\A[^(=]*/].match?(/\b(?:static|inline|extern|typedef|template|using|constexpr|struct|class|union|enum)\b/)
   end
