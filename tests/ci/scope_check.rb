@@ -162,7 +162,10 @@ mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('mrbbc-changes').f
                                          .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrbbc')
 mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby-tool-config.rb scripts/mruby-ninja.rb
                                             3rd/mruby-onig-regexp 3rd/mruby-json],
-                   'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe] }
+                   'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe],
+                   # the Onigmo cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
+                   'build/mrbbc-onigmo-armhf' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp],
+                   'build/mrbbc-onigmo-m4f' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp] }
 mrbbc_runs = Dir[File.join(repo, 'tests/mrbbc/*/run.sh')].sort
 mrbbc_read = mrbbc_runs.flat_map { |file| File.read(file).scan(%r{\$root/([\w./-]+)}).flatten }.uniq.flat_map do |path|
   built = mrbbc_built_by.keys.find { |dir| path == dir || path.start_with?("#{dir}/") }
