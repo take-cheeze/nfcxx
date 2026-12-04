@@ -10385,9 +10385,13 @@ static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
   MrbbcGCFrame frame;
   const char *path;
   MObj *o;
+  Buf bound_path = BUF_INIT;
   MV closed, data;
   int fd;
   path = host_string(path_arg, 1);
+  /* The deferred write must survive mutations of the String exposed by File#path. */
+  buf_str(&bound_path, path);
+  buf_char(&bound_path, '\0');
   mrbbc_gc_enter(&frame, roots, 6);
   roots[0] = *path_arg;
   roots[1] = *blk;
@@ -10406,12 +10410,14 @@ static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
   mrbbc_setiv(&roots[3], "file_closed", &closed);
   mrbbc_getiv(&data, &roots[3], "file_data");
   roots[2] = data;
+  path = bound_path.p;
   fd = mrbbc_uv_open(path, 1);
   if (fd < 0) host_open_error(fd, path);
   {
     MV written;
     host_write(&written, fd, &roots[2], 1);
   }
+  buf_release(&bound_path);
   mrbbc_gc_leave(&frame);
 }
 
