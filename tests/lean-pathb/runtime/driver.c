@@ -26,7 +26,8 @@ static void *run_module(void *unused) {
   return NULL;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  leanrt_set_cli_args(argc, argv);
   pthread_attr_t attr;
   pthread_t th;
   if (pthread_attr_init(&attr) == 0 && pthread_attr_setstacksize(&attr, DRIVER_STACK_BYTES) == 0 &&

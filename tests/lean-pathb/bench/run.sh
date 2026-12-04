@@ -30,7 +30,7 @@ for w in tree list acc; do
     "${QBE:-$root/build/qbe/qbe}" "$work/$w.ssa" > "$work/$w.s" && \
     cc -O2 -c -DLEANRT_HAVE_GMP -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c" && \
     cc -O2 -pthread -DLEANRT_HAVE_GMP -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" && \
-    cc -rdynamic -o "$work/$w.bin" "$work/$w.s" "$work/leanrt.o" "$work/driver.o" -lgmp -ldl -pthread || { echo "FAIL: build $w"; fail=1; continue; }
+    cc -rdynamic -o "$work/$w.bin" "$work/$w.s" "$work/leanrt.o" "$work/driver.o" -lgmp -ldl -pthread -lm || { echo "FAIL: build $w"; fail=1; continue; }
   a=$( (ulimit -s unlimited; "$work/aot" "$w") 2>&1 )
   o=$("$work/$w.bin" 2>&1)
   [ "$a" = "$o" ] || { echo "FAIL $w: ours [$o] vs AOT [$a]"; fail=1; continue; }

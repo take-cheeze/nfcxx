@@ -156,3 +156,16 @@ def runSemSelfhost : Nat :=
         | _ => 0
       | .error _ => 0
     | none => 0
+
+def runJitTypedSelfhost : Nat :=
+  let s : Nfcxx.JitTyped.Stmt :=
+    .seq (.assign 0 (.bin .add (.lit (.int 3)) (.lit (.int 4))))
+      (.seq (.assign 1 (.bin .div (.var 0) (.lit (.int 2))))
+            (.assign 2 (.bin .pow (.var 1) (.lit (.int 2)))))
+  let code := Nfcxx.JitTyped.Stmt.compile s
+  match Nfcxx.JitTyped.exec code (fun _ => .int 0, []) with
+  | .ok m =>
+    match m.1 2 with
+    | .flt x => if x == 12.25 then 1 else 2
+    | .int _ => 3
+  | .error _ => 4

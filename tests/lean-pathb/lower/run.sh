@@ -42,7 +42,7 @@ build() {
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
   # -rdynamic: the tier .so (dlopen RTLD_LOCAL) resolves leanrt_nat_*/leanrt_panic against the main binary.
-  cc -rdynamic -o "$work/$base.bin" "$work/$base.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread || { echo "link"; return 1; }
+  cc -rdynamic -o "$work/$base.bin" "$work/$base.s" "$work/leanrt.o" "$work/driver.o" $gmp_ld -ldl -pthread -lm || { echo "link"; return 1; }
 }
 
 fail=0
