@@ -382,12 +382,17 @@ class CodeGen
                        end
       exact_class = IMMEDIATE_NATIVE_CLASSES.include?(owner[:class_name]) ? '' :
                       " && mrb_obj_ptr(#{recv})->c == M->#{owner[:field]}"
-      <<~CPP.chomp
+      arm = <<~CPP.chomp
         #{source_comment}
         if (#{CodeGen.type_test(recv, owner[:tag])}#{exact_class}) {
           r#{d} = #{expression};
         } else
       CPP
+      if owner[:class_name] == 'Float' || expression.match?(/\bmrb_float(?:_value)?\b/)
+        "\n#ifndef MRB_NO_FLOAT\n#{arm}\n#endif\n"
+      else
+        arm
+      end
     end.join
     <<~CPP
       // #{name} -- generated from native registrations and C method bodies
