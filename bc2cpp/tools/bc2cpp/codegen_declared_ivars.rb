@@ -100,6 +100,12 @@ class CodeGen
     return "  /* DECLARED_IVAR_PROVEN #{entry.key} */\n" if mask && declared_ivar_proven?(entry, mask)
 
     quote = ->(text) { text.gsub(/["\\]/) { |c| "\\#{c}" } }
+    if entry.kind == :integer
+      helper = entry.nilable ? 'bc2cpp_declared_ivar_int_nil_violation' : 'bc2cpp_declared_ivar_int_violation'
+      return "  if (mrb_unlikely(!(mrb_integer_p(#{src})))) " \
+             "#{helper}(M, #{src}, \"#{quote.call(entry.key)}\", \"#{quote.call(entry.text)}\"); " \
+             "/* DECLARED_IVAR_GUARD #{entry.key} */\n"
+    end
     "  if (mrb_unlikely(!(#{declared_ivar_condition(entry, src)}))) " \
       "bc2cpp_declared_ivar_violation(M, #{src}, \"#{quote.call(entry.key)}\", \"#{quote.call(entry.text)}\"); " \
       "/* DECLARED_IVAR_GUARD #{entry.key} */\n"

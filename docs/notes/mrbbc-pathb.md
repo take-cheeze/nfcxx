@@ -568,7 +568,8 @@ inside a begin/rescue returns from the method; that is the pinned fork's codegen
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
 many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
 inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
-`read` returns the content once; after the block, `read` raises IOError. Other modes and a blockless open are refused.
+`read` returns the content once; after the block, `read` raises IOError.
+`File#path` returns the original path before and after close; `::File` resolves the hosted class. Other modes and a blockless open are refused.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
@@ -665,7 +666,8 @@ Integers are exact in every layout: one outside the small range is a boxed integ
 it is a Bignum (a sign and 32-bit limbs, collected). Operators on a Bignum are exact (`+ - * / % << >> & | ^`, comparisons,
 `to_s`), with mruby's floor semantics for `/`, `%` and `>>`; `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
 layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
-mruby does (an Integer is converted to a double), and a Float prints with at most 15 significant digits, as mruby's printf does. A symbol is the index of its interned name. The
+mruby does (an Integer is converted to a double), and a Float prints with the shortest digits that read back as it (up to 17),
+as CRuby's does (the pinned mruby's printf stops at 15). A symbol is the index of its interned name. The
 objects (strings, arrays, hashes, instances, closures, boxed integers) are allocated by the runtime's collector (mark and
 sweep, mrbrt.c, "the collector"), and freed when they are unreachable. The main program becomes one IR function
 `mrb_irep_0(MV *ret)`. A `RETURN` copies R(a) into `*ret`, and the driver prints `*ret` the way `p` does. A copy of a
@@ -926,6 +928,22 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   a superclass that is not a class is `superclass must be a Class (V given)` (TypeError). The names of the core classes
   are refused (NotImplementedError at run time), except Object, which GETCONST gives as the root class.
 - Method lookup walks the superclass chain: the class of the receiver, its superclass, ..., Object last (`find_chain`).
+  Each class is followed by the modules it includes (see `include` below).
+- `include M1, M2` (a self call in a class or module body, the main program's include into Object, or `C.include(M)`;
+  `mrbbc_include`) records the modules on the class (`MClass.incs`), the arguments from the last to the first, as Ruby does.
+  The lookup (`find_chain`) visits a class's own methods, then its modules (the last included first, each before the modules
+  it includes itself), then the superclass: Ruby's ancestors (`mro_of`). The lookup reads the module, so a def added to it
+  after the include is found. A module self's ancestors already have is skipped, and one whose ancestors have self is
+  `cyclic include detected` (ArgumentError); an argument that is not a module is `wrong argument type C (expected Module)`
+  (TypeError). `is_a?`, `kind_of?`, `===` and `rescue` take an included module; `Module#include?` and `Module#ancestors`
+  (Object, then a Kernel module value, then BasicObject, as in mruby; refused for the builtin classes that include
+  Comparable or Enumerable) answer from the same list. A constant is looked up in the lexical scopes, then the ancestors of
+  the innermost class (its superclasses and included modules), then Object (`anc_const`); `C::X` also takes an ancestor's.
+- `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
+  (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods
+  (`MObj.ext`, a hidden class whose `exts` lists them, read by `find_obj_sdef`). The value is the receiver.
+- `instance_of?` (`mrbbc_reflect`, `MRBBC_R_INSTANCE_OF`) is the exact class; an argument that is not a class or module is
+  mruby's `V is not class/module` (TypeError).
   A self call (`mrbbc_find`), an explicit receiver (`mrbbc_find_send`) and the initialize of `new` (`mrbbc_find_init`) all
   use it. An explicit receiver that reaches a top-level def (Object's, private in mruby) is a NoMethodError.
 - `TCLASS a`: R[a] = Object at the top level, the class body's self in a class body (a method or a block is refused).
@@ -933,7 +951,21 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `METHOD` and `DEF` in any other sequence are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
   accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
-  Any other argument is refused.
+- `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
+  splat among them, or any such call in a block, as optcarrot's `OPTIONS.each_value { |o| o.each { |id, _| attr_reader id } }`)
+  are run-time accessors (`mrbbc_attr_dyn`). Every reader is one method number and every writer another
+  (`Shared::dyn_reader`, `dyn_writer`); each name is an entry of the class's methods with that number and the instance
+  variable in `MDef.ivar`, which the lookup that picks the entry (`check_arity`) hands to the body (`mrbbc_dyn_attr_call`).
+  A Symbol or a String is a name (another value is a TypeError, a name that is no identifier mruby's NameError), self must be
+  a class (NoMethodError otherwise), and the class body's visibility applies (public in a block). In a program with such a
+  call, a call of a name the program defines nowhere and that an accessor could answer (no arguments and an identifier, or
+  one argument and `identifier=`; no block or keywords; not a builtin name of mruby, `mrbbc_builtin_names.inc`) is
+  dispatched as a program method's is, with the run-time body among its branches, and is a NoMethodError at run time when no
+  accessor of the name exists; `send` of a name value tries the accessors last (`mrbbc_dyn_attr_find`). A program without
+  such a call keeps the closed world: those calls stay refused. The calls the lowering runs as builtins never look at the
+  program's methods, so their names (`mrbbc_dyn_shadow`) are refused at run time for a run-time accessor
+  (NotImplementedError when the attr_* runs). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
+  reader called with arguments) are refused.
 - `EXEC a b`: runs class body b with self R[a] and R[a] = its value (`mrb_k<N>`, called directly: the child is static).
 - `TDEF` in a class body defines the method on that class (`mrbbc_def_in` with self), at the top level on Object
   (`mrbbc_def`). A class has its own list of methods, newest first, so a redefinition wins; the lookup for a self call
@@ -950,7 +982,12 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   the name. A name known at run time is tested in turn against each program name and each builtin of that arity, and a
   call with no match is `mrbbc_send_fail_dyn`: NoMethodError; under public_send a top-level def is private; a builtin name
   the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
-  name with a block, a splat or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+  name with a block or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+- A splat (`send(*DISPATCH[op])`, `__send__(name, *args)`, `public_send(*a)`: R[a+1] is the Array [name, args...]) runs
+  the program method of the name on the receiver (`mrbbc_send_splat`: the lookup of send or public_send, then
+  `mrbbc_user_call` with the other elements as the arguments and the call's block); with none, a builtin of no argument or of
+  one is tried by the name (`mrbbc_splat_shift` gives the name and the count), and any other name is `mrbbc_send_fail_dyn`'s
+  error. An empty splat is `wrong number of arguments (given 0, expected 1+)` (ArgumentError).
 - `instance_variable_get`, `instance_variable_set` and `instance_variable_defined?` (`mrbbc_ivar_dyn`) and `const_get`
   (`mrbbc_const_get`, a path such as `A::B`) take a name value on any receiver. `respond_to?` of a name the program does not
   define is false; of a builtin name it is refused (NotImplementedError at run time).
@@ -958,7 +995,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   a `.want` file (see tests/mrbbc/lower/run.sh) instead of a run of that build.
 - `new` (`SEND0` or `SEND` of a class): `mrbbc_alloc` makes the instance (an object of the class, its ivars empty), its
   `initialize` runs with the arguments (`mrbbc_find_init`: when the class has none, no argument is allowed and the
-  message is mruby's ArgumentError), and the instance is the value.
+  message is mruby's ArgumentError), and the instance is the value. `new` with a splat (`APU.new(conf, cpu, *spec)`) builds
+  its argument vector from the Array (`mrbbc_splat_argv`, the instance first); the builtin Class, Hash and Array, whose new
+  is lowered for a fixed count, are refused there at run time (`mrbbc_alloc_splat`).
 - `GETIV a b` and `SETIV a b` (`mrbbc_getiv`, `mrbbc_setiv`): self's instance variable Syms[b] (an object or a class; nil
   for an unset one). The top level's self is the main object (`mrbbc_main_object`, R(0) of the main program): an instance
   of Object that prints as `main`, so its ivars, `self`, and the reflection of an implicit receiver work as in a method.
@@ -972,7 +1011,10 @@ same way: the cbase is nil there too, so the class is defined under the body's s
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,
 called on self R(0). `mrbbc_find_super` looks from `owners[N]`, the class the TDEF of method N named (Object for a
-top-level def, recorded by `mrbbc_def` and `mrbbc_def_in`), through the superclass chain of that class. The arguments are
+top-level def, recorded by `mrbbc_def` and `mrbbc_def_in`), through the superclass chain of that class. When the owner is a
+module, or a class that includes modules, the lookup is the next of self's ancestors (`mro_of`) after the owner, so a
+class's `super` reaches its modules and a module's `super` the next module or the superclass; a module that self's class
+does not include (one the object extends) continues at self's class. The arguments are
 R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `super { }` or the method's own block
 (`super` with no arguments in a method without parameters copies R(1), where the caller leaves the block).
 
@@ -1035,6 +1077,20 @@ are the block's outer locals.
 for a closure. Symbol blocks such as `map(&:first)` call a program-defined method or a supported zero-argument builtin
 on the first yielded argument. Other dynamic Symbol calls raise `NotImplementedError`. Lowered modules now export
 both `mrbbc_user_call` and `mrbbc_user_yield`; regenerate saved IR when updating the runtime.
+
+Method objects: `method(:name)` (a self call of a program that does not define `method`) and `recv.method(:name)` (a Symbol
+or String name) make a Method (`mrbbc_method_new`): a block value (class `Method`) that keeps the receiver and the body the
+lookup finds when it runs, as a call would look it up, private methods included (an object's singleton methods and class
+chain, a class's singleton methods then Object's, the top-level methods for any other value). A later redefinition of the
+name does not change the Method, as in Ruby. The builtins it takes are Array#[] and #[]=, Hash#[] and #[]=, and String#[]
+(`method_builtins`); another builtin name raises NotImplementedError, and a name nothing answers NameError (mruby-method's
+`undefined method 'x' for class 'C'`). `mrbbc_yield` calls a Method (the arity is checked, then `mrbbc_user_call` or the
+builtin), so `m.call(...)`, `m.(...)`, `m[...]` (GETIDX, the two-argument `[]` of `mrbbc_acc_fn`, and `mrbbc_aref_any` for
+no argument or three and more; these reach a Proc too) and `&m` work wherever a block value does. `arity`, `owner` (an
+instance method or a builtin; a singleton method's is NotImplementedError), `receiver`, `name` and `to_proc` (itself) are
+lowered; `==` and Hash keys compare the receiver (identity) and the body, so optcarrot's `@peeks[peek] ||= peek` finds the
+Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was equal to any Proc). Tests:
+`method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
@@ -1111,6 +1167,68 @@ makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with
 splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
 `SUPER` and `ARGARY` outside a method (the main program, a class body, or a block of one) are not refused: vm.c raises
 NoMethodError `super called outside of method` when they run, and so does the lowered code (`mrbbc_no_super`).
+
+### Fiber
+
+`Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls) and `alive?` are lowered, so a program like
+optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hclk_target <= @hclk` several calls deep) runs
+natively. The fibers are stackful: each runs on its own C stack, so a yield from a method the block calls, or from a block a
+runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame between it and the fiber's start.
+
+- Lowering: `Fiber.new { }` is the `new`-with-a-block call that `Hash.new { }` lowers to (`mrbbc_hash_new_blk`; the runtime
+  makes a fiber when the receiver is the builtin `Fiber`). `resume` and `yield` with up to 14 positional arguments pass the
+  argument vector (`mrbbc_fiber_resume`, `mrbbc_fiber_yield`), `alive?` its receiver (`mrbbc_fiber_alive`); the runtime raises
+  NoMethodError for any other receiver, and a program's own method of the name is dispatched first as for any send. `Fiber`
+  and `FiberError` (a StandardError) are core classes of the runtime.
+- Values: a fiber's first resume passes its arguments to the block (a block's parameter rules: one Array argument splats
+  over two parameters); a later resume's arguments are the value of the `Fiber.yield` that suspended it, and a yield's
+  arguments the value of the resume (none: nil; one: itself; more: an Array). The block's value is the last resume's.
+- Stacks: `MRBBC_FIBER_STACK` bytes (a compile-time `-D`; 1 MiB by default on a hosted Unix, macOS or Windows target,
+  16 KiB elsewhere), allocated with `malloc` at the first resume, so a target without an MMU, `mmap` or a page size (a
+  microcontroller such as the Wio Terminal's Cortex-M4F, newlib) has fibers. The stack's lowest words are a canary: every
+  switch, and the start of `Fiber.yield` and `resume`, checks the running fiber's (its address is kept in a static, outside
+  the heap that an overflow writes over) and aborts with `mrbbc: fiber stack overflow` when it changed. The check finds an
+  overflow after the fact, and only one that wrote through the canary; size the stack for the program. On a POSIX host
+  `-DMRBBC_FIBER_GUARD_PAGE=1` maps the stack with `mmap` instead, with a `PROT_NONE` guard page below it, so an overflow
+  faults at once. A stack is freed when its block returns or raises, or when the collector frees a suspended fiber that
+  nothing references.
+- The switch: `mrbbc_ctx_swap`, a few instructions of top-level asm, on x86-64 ELF (the callee-saved registers, MXCSR and
+  the x87 control word are pushed on the stack that is left and popped from the one entered) and on 32-bit Arm compiled
+  as Thumb-2 (Armv7-M, Armv7E-M, Armv8-M mainline, Armv7-A/R: r4-r11 and lr, a pad word for 8-byte alignment, and s16-s31
+  when the float ABI is hard or softfp); elsewhere, or built with `-DMRBBC_FIBER_UCONTEXT=1`, `swapcontext`. A target with
+  neither (Thumb-1 such as the Cortex-M0, or a libc without `<ucontext.h>`) builds without fibers: `Fiber.new` raises
+  NotImplementedError. Under AddressSanitizer the switch tells ASan about the stacks (`__sanitizer_start_switch_fiber`).
+- Per-stack state: the runtime state that belongs to one stack is saved at each switch and loaded from the context entered
+  (`ExecCtx`): the collector's frame chain (`gc_top`), the helpers' protected values (each fiber has its own array), the
+  innermost protected region (`runtime_guard`, so a raise longjmps on its own stack only), the pending return or break, `$!`
+  and its stack, and the alias owner of the call being made.
+- Exceptions: the block runs inside `mrbbc_protect` on the fiber's stack. An error that leaves it ends the fiber (`alive?`
+  is false) and the resume raises it again in the resumer (the error's class and message, as every runtime error is
+  carried). A `break` out of the block is mruby's `break from proc-closure (LocalJumpError)`; a `return` is a LocalJumpError.
+  Errors are mruby's: `resuming dead fiber`, `attempt to resume the current fiber`, `double resume` (resuming a fiber that
+  is resuming another), `attempt to yield on a not resumed fiber` (FiberError), and `no block given` (ArgumentError) for
+  `Fiber.new` with none.
+- The collector: the running context's roots are the globals, as without fibers. The contexts switched out on the way to the
+  running one (its resumer, the resumer's resumer, up to the root) are always roots: their frame chains and saved values,
+  or, under `MRBBC_GC_CONSERVATIVE`, their stacks from the saved stack pointer to the top (the switch leaves the
+  callee-saved registers on the stack), and the conservative scan of the running stack ends at the running fiber's top.
+  A suspended fiber is traced through its `Fiber` object (an instance of `Fiber` whose hidden `fiber` ivar is a foreign
+  value with a mark function), so one that nothing references is collected, stack and all.
+- Not lowered: `Fiber#transfer`, `Fiber.current`, `resume` with a splat or keyword arguments, Enumerator's external
+  iteration. `Thread.current[]` is one table shared by every fiber (CRuby's is fiber-local), and a yield inside `inspect`
+  of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber past
+  `MRBBC_FIBER_STACK` aborts at the next check of the canary (or faults on the guard page).
+- Tests: `fiber_basic.rb`, `fiber_nested_yield.rb` (the PPU pattern, a generator through `map`, a yield 30 calls deep),
+  `fiber_exception.rb` (rescue and ensure across a yield, an error through resume, nested fibers, the FiberErrors) and
+  `fiber_gc.rb` (fibers that allocate while others are suspended, and 200 dropped suspended fibers), and `rterr/fiber_dead.rb`,
+  `rterr/fiber_yield_root.rb`, `rterr/fiber_raise.rb`. The pinned mruby has mruby-fiber, so they compare with its output.
+  They pass in the three layouts, under `MRBBC_GC_THRESHOLD=1`, with `-DMRBBC_GC_CONSERVATIVE=1`, with
+  `-DMRBBC_FIBER_UCONTEXT=1` and under `-fsanitize=address`. `tests/mrbbc/runtime/fiber_test.c` drives the same API from C
+  (values both ways, a yield 40 C frames down, doubles and integers live across switches, two fibers interleaved, an error
+  through resume, 300 dropped suspended fibers, and an overflow that must be reported): `tests/mrbbc/runtime/run.sh` runs
+  it with heap stacks, the guard page and `swapcontext`, and `tests/mrbbc/runtime/fiber_arm.sh` (CI's "fibers on 32-bit
+  Arm" leg) runs it as Thumb-2 under `qemu-arm` in every layout and compiles `mrbrt.c` for bare-metal Cortex-M4F, M4 and
+  M0 with newlib, checking that the M4F object needs no `mmap` or `ucontext`.
 
 ### The printed result
 
@@ -1195,6 +1313,20 @@ A limit of one returns the unsplit receiver (or an empty array for an empty rece
 Positions are byte offsets, and an empty match steps
 over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
 
+The block forms are lowered too (`mrbbc_blk_misc`): `sub`, `gsub`, `sub!` and `gsub!` of a pattern with a block (the block
+gets each matched String and its value's `to_s` replaces the match; the bang forms change the receiver and give nil when
+nothing matched), and `scan` with a block (each match yields the matched String, or the Array of its groups; the receiver).
+`sub!` and `gsub!` with a String replacement are lowered as well (`mrbbc_send_more`). The search runs on a copy of the
+receiver, so a block that changes the receiver does not move it; each match's MatchData shares that copy, so a gsub with a
+block stays linear in its matches.
+
+The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` and the blockless
+sub, gsub and scan leave it alone), and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`;
+`$+` is the last group that matched, as CRuby's). It is one state for the whole program, as mruby-onig-regexp's globals
+are, not one per method frame as CRuby's `$~` is: a method called between a match and a read of `$1` that matches again
+changes what the caller reads. `regex_block_forms.rb` checks these against CRuby (`.want`: mruby-onig's `$+` is the last group
+even when it did not match).
+
 Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_with?` (any count of String arguments),
 `delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and
 `rstrip`, `bytesize`, `ord` (the first byte, `ArgumentError` for an empty string), `valid_encoding?` (the bytes walked as
@@ -1223,11 +1355,153 @@ its pending nonlocal returns), and zero-argument `Array#pop` (nil when empty, Fr
 when empty). The counted pop form is still refused. The element being compared by `include?` is rooted independently
 so its equality method can mutate the receiver. The existing equality limitations still apply, including Hash equality.
 
-Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
-`strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
-nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
+Refused: a block form of split, a Hash replacement, the assignment of `$~`, a `byteslice` with a Range,
+`Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
+
+### Builtins of any argument count (`mrbbc_send_more`)
+
+The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_builtins.rb` checks them against mruby):
+
+- `slice!(index)`, `slice!(start, length)` and `slice!(range)` of an Array or a String (the part `[]` gives, removed from the
+  receiver; nil and nothing removed when `[]` gives nil). A String's positions are bytes: a UTF-8 String with a non-ASCII
+  byte, and a String or Regexp argument, raise NotImplementedError.
+- `Array#rotate` and `rotate!` (an optional count, negative or past the length too): `rotate!` works in place by three
+  reversals, with no allocation, for the PPU's `@bg_pixels.rotate!(8)` per scanline.
+- `unshift` and `prepend` of any number of arguments, and of a splat (`unshift(*args)`: the splat's Array is copied first).
+- `tr`, `tr!`, `tr_s` and `tr_s!` of an ASCII set (ranges `a-z`, a leading `^` negates a set of more than one character, a
+  backslash escapes; the last character of the replacement stands for the positions past its end, and an empty one
+  deletes; a multi-byte character is in a negated set only). The bang forms give nil when nothing changed.
+- `Array#zip(*others)` with and without a block (the others must be Arrays), and `Array#transpose` (`element size differs`
+  (IndexError) for rows of different lengths).
+- `File.extname` and `File.basename` of one path. `File` is a constant without the libuv runtime too (its I/O still raises
+  NotImplementedError there).
+
+### Optcarrot's native route
+
+`tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
+(`bc2cpp/tools/optcarrot_probe/mrbbc_run.rb`): the bundle `build_bundle.rb` writes with `OPTCARROT_NATIVE=1`, compiled by
+mrbbc with the libuv runtime, runs 180 frames of `Lan_Master.nes` headless (the bundle's tail: video, audio and input
+`:none`, `print_fps`, `print_video_checksum`), and its checksum must be 59662 and CRuby's on the same bundle. It prints the
+hot-path frames per second of both. The native bundle is a closed program:
+
+- It has no VM shims. The interpreter's gaps they fill are not the runtime's: `File.binread`, `Process.clock_gettime`,
+  `Hash#compare_by_identity`, `String#sum` and `Integer#[]` are the runtime's own (below). The shims would compile too: a
+  self call in a method of a reopened core class is the core method of self (`(self >> i) & 1`, `each_byte { }`).
+- It inlines the mappers `rom.rb` requires (`lib/optcarrot/mapper/*.rb`, after `rom.rb`), so MMC1, UxROM, CNROM and MMC3
+  ROMs load; `require_relative` lines are stripped as before.
+- `require` and `require_relative` of a program that defines neither are a no-op whose value is false (`mrbbc_require`;
+  TypeError for a name that is not a String). Every source the program runs is compiled in, so a feature is loaded already,
+  or, when the program does not have it (`require "zlib"`), the constants it would define are NameErrors where they are read.
+- `eval(string[, binding[, file[, line]]])` raises NotImplementedError when it runs (TypeError for a source that is not a
+  String), as `class_eval` of a String does. It is a run-time raise rather than a refusal, by the closed-world rule: a
+  closed program compiles no code at run time, and the paths that would (optcarrot's `--opt-cpu`, `--opt-ppu`,
+  `--load-cpu`, `--load-ppu`) still compile, so the default run works and an option that evals stops the program.
+- A send whose receiver is a local variable every assignment of which is a value of a constant the program never defines
+  (`zs = Zlib::Inflate.new(-15); zs.inflate(data); zs.close` in `zip_extract`, a `.zip` ROM only), or a nested constant of
+  one (GETMCNST), is a run-time refusal as a direct send on the constant is: the constant's NameError comes first. Keyword
+  arguments of such a send are allowed (`StackProf.start(mode: ..., out: ..., raw: true)`).
+
+What the run needed of the runtime and the lowering:
+
+- File I/O (the libuv runtime; without it these raise NotImplementedError): `File.binread(path)` (an ASCII-8BIT String),
+  `File.binwrite(path, string)`, `File.readable?(path)` and `IO.read`/`IO.write`/`IO.binread`/`IO.binwrite` (IO's class
+  methods File inherits). `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
+- A class's lookup of an unqualified constant goes on to the superclasses of the innermost class after the lexical scopes
+  (`MAPPER_DB[0x04] = self` in `class MMC3 < ROM`), and `class X` in a scope reopens that scope's X (its full name), not
+  another scope's class of the plain name (CPU's and PPU's `OptimizedCodeBuilder` are two classes).
+- `class Integer` (Float, String, Symbol, Array, Hash, Range, NilClass, TrueClass, FalseClass) at the top level reopens
+  the core class: its methods are found for those values after the core methods of the name (a program method extends the
+  class and does not replace a core method the runtime has).
+- `Integer#[]`, a splat of a Range or a Hash in an Array literal (`[*0..4096]`, their `to_a`), `Hash#compare_by_identity`
+  (keys by identity), `String#sum` (16 bits) and `Array#sum` of Integers, and `Integer#step(limit[, step])` and
+  `Array#each_slice(n)` without a block (the Array of the values, the Enumerator's `to_a`). `step` with and without a block
+  is the Integer builtin also when the program defines a `step` of its own (optcarrot's `NES#step`).
+- `send` of a name known at run time (the CPU's `send(mode, ...)`, `send(instr)` per instruction) looks the name up once
+  (`mrbbc_find_dyn`) and calls the program method by its number through `mrbbc_user_call`, whose branches split the method
+  numbers in halves. It tested each program name in turn before, which made optcarrot's IR 20 MB and QBE run out of memory.
+
+`mrbbc_lower --report-all build/bc2cpp/optcarrot.native.rb` lists what the native bundle would be refused for; nothing now.
+
+#### Lookup speed
+
+optcarrot reads about two million instance variables a frame, sends as many methods by name, and looks up Array keys
+in Hashes of several hundred entries (the CPU's and PPU's tables). The runtime looked each of them up by walking a list or
+the Hash's pairs with `strcmp`, which ran the bundle at about 4 frames per second. Four caches make it about eight times
+faster (CRuby with its JIT off runs about 60):
+
+- Each `@ivar` read or write site of the lowered code has an inline cache: a zeroed 32-byte static cell the lowering
+  emits beside the site (`(global "mrbbc_ivicN" (array 32 char) 32 8 (static) (init (zero 0 32)))`), passed to
+  `mrbbc_getiv_ic` and `mrbbc_setiv_ic`. It holds the object's ivar list and the node the last lookup found there; a hit
+  reads the node with no lookup. An ivar node stays on its list until a collection frees it, and every collection bumps
+  the ivar epoch, which the cell must match.
+- The ivar lookups without a site (`instance_variable_get`, attribute methods) and the method lookup (`find_chain`) go
+  through two direct-mapped tables keyed by the list's or class's address and the name's pointer: the lowering passes one
+  static string per name (`symbol_data`), so a hit compares no bytes. Only a match of the name pointer is cached. The
+  method table's epoch is bumped by every change of a method list, include list, superclass or constant, and by a
+  collection.
+- `mrbbc_getconst_lex` caches a constant by its scope and name strings, under the method epoch.
+- A Hash of 16 keys or more is looked up through an index (open addressing over the pairs' positions) built when it is
+  first looked up and extended by appends. A key's code is computed from its value for nil, true, false, Integer,
+  Symbol, String, Float (`-0.0` as `0.0`) and Arrays of those (eight levels deep); a Hash holding any other key is
+  searched in order as before. A delete, `clear`, `delete_if` or `compare_by_identity` drops the index. As in CRuby and
+  mruby, an Array key changed after it was stored is not found by its new value until the Hash is rebuilt.
+
+`String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
+as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
+
+The builtins optcarrot's CPU and PPU code generators and its NTSC palette use (CRuby's semantics; the `.want` files are
+CRuby's where the pinned mruby differs or has no such method):
+
+- `grep(pattern)` and `grep_v` of an Array, a Hash (its `[key, value]` pairs) or an Integer Range, with and without a block
+  (`mrbbc_send_more`, `mrbbc_blk_misc`): `pattern === x` is a program's `===` of an instance, else the builtin one (a
+  Regexp of a String or a Symbol, a class of its instances, an Integer Range of an Integer or a Float, `==`); the block
+  gets each match (with `$~` set by a Regexp). `grep_forms.rb`.
+- `Array#fill(obj)`, `fill(obj, start[, length])`, `fill(obj, range)` and the block forms `fill { |i| }`,
+  `fill(start[, length]) { |i| }` and `fill(range) { |i| }`, as `rb_ary_fill`: a negative start counts from the end
+  (clamped to 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil-padded), a
+  negative length fills nothing, and a Range starting before the first element is `a..b out of range` (RangeError).
+  `ary_fill.rb`, `rterr/fill_range.rb`.
+- `Array#uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the element),
+  keys compared as Hash keys (`eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was removed. `uniq_block.rb`.
+- `Hash#invert` (a later key wins for a repeated value), and `Hash#sort` (the sort of its pairs); `Array#sort` compares
+  Arrays element by element (`<=>`), as optcarrot's `clauses.invert.sort` needs. `hash_invert.rb`.
+- `Integer#[](n)`: the bit n of the two's complement (0 for a negative n, the sign past bit 63); a Bignum receiver and a
+  non-Integer index (a Range) raise NotImplementedError. `int_bitref.rb`.
+- A blockless `map`, `each`, `select`/`filter`, `reject`, `filter_map` or `flat_map` followed by `with_index(offset)` or
+  `each_with_index` with a block (`DISPATCH.map.with_index { |args, opcode| }`). There is no Enumerator object: the lowering
+  fuses the two sends (the blockless one emits nothing when the next instruction past the block literal and loads of
+  other registers, with no jump landing between, is that with_index on the same register) into one loop,
+  `mrbbc_with_index`, which yields each element (a Hash's pairs, a Range's Integers) and its index plus the offset.
+  `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
+  before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
+  `with_index_fused.rb`.
+
+### Complex
+
+Complex values are a runtime type (tag `MRBBC_CPX`, the class `Complex` < `Numeric`, frozen) of Integer or Float parts,
+following CRuby's `complex.c` so that a Float result has CRuby's bits (optcarrot's `nestopia_palette`, `complex_palette.rb`,
+gives the same 1536 Floats before rounding as CRuby):
+
+- `Complex(a[, b])` (a Complex argument of an exact-zero imaginary part is its real part, `Complex(c, d)` of Complex values is
+  `c + d * i`; nil is TypeError, a String NotImplementedError), `Complex.rect`/`rectangular(re[, im])` and
+  `Complex.polar(abs[, arg])` (`not a real` (TypeError) for another argument). `polar` has CRuby's special angles: a zero
+  abs or arg gives `(abs, 0.0)`, and an arg of exactly `PI/2`, `PI` or `PI/2 + PI` gives exact parts; otherwise
+  `abs * cos(arg)` and `abs * sin(arg)`.
+- `+`, `-`, `*` and `/` with an Integer, a Float or a Complex on either side: `f_add`'s exact-zero shortcuts (`0 + y` is y,
+  so signed zeros are kept), `comp_mul`'s `safe_mul` (a zero part times an infinite one is a signed zero), and `f_divide`'s
+  scaled quotient. A real on the left adds and multiplies as Complex#+ and #* do, and subtracts and divides as
+  `Complex(x, 0)`. Integer-only division gives Integers when exact and raises NotImplementedError when CRuby's result has a
+  Rational part (a Float division uses the Float quotient for its Integer steps, where CRuby keeps a Rational).
+- `==` (with a real: the real part `==` and a zero imaginary part), `<=>` (nil unless both imaginary parts are zero),
+  `eql?` and Hash keys, `abs` (an Integer when a part is exactly zero, else `hypot`), `abs2`, `arg`/`angle`/`phase`
+  (`Math.atan2` with CRuby's signed-zero cases), `conjugate`/`conj`, `real`, `imaginary`/`imag`, `rectangular`/`rect`,
+  `polar`, `real?`, `-@`, `+@`, `zero?`, `nonzero?`, `to_i` and `to_f` (RangeError unless the imaginary part is an exact
+  zero), `to_s` and `inspect` (`1+2i`, `(1.0-0.0i)`, `1+NaN*i`), `puts`, `class`. Integer and Float answer `real`, `imag`,
+  `conjugate`, `arg`, `abs2`, `rect`, `polar` and `real?` as Numeric does.
+- Not lowered: Rational parts, `**`, `Complex("1+2i")`, `fdiv`, `quo`, `finite?`/`infinite?`, and `<`, `%` and the other
+  operators Complex does not have (NoMethodError). `complex_ops.rb`, `rterr/complex_not_real.rb`.
 
 ### Main-program rescue, exception objects, Struct and File.open
 
@@ -1307,6 +1581,8 @@ same for a block or the main program, with its own wording), as does a rescue in
   Other Hash iterators, optional `find` defaults and `join` separators are not lowered. `Integer#<<` raises
   `NotImplementedError`; the lowered `<<` builtin covers Array and String receivers. String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
+- **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
+  shared by the fibers, and `transfer` and `Fiber.current` are not lowered.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 

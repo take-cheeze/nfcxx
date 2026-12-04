@@ -13,6 +13,33 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE): every IR plain, with --safe and with --no-prune; the
+# usage and error paths. A line starting with ! is an uncaught exception.
+world_cases() {
+  for ir in tests/pathb-ir/*.ir tests/mruby/pathb-edge/*.ir; do
+    echo "$ir"; echo "--safe $ir"; echo "--no-prune $ir"
+  done
+  echo "--long-double=trap tests/pathb-ir/abi_struct.ir"
+  echo "tests/pathb-ir/abi_struct.ir tests/pathb-ir/abi_struct.ir"
+  echo "!tests/pathb-ir/no_such_file.ir" # an uncaught exception: the report without its backtrace
+  echo "--append-weak only_one_argument"
+  echo "-"
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_qbe_emit: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/pathb_qbe_emit.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-qbe-emit.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "tests/pathb-ir/eh_libstdcxx_throw.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_qbe_emit: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_qbe_emit"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-qbe-emit: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -34,18 +61,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-qbe-emit: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each: every IR plain, with --safe and with --no-prune; the usage and error paths.
 cases=build/bc2cpp/pathb_qbe_emit.cases
-{
-  for ir in tests/pathb-ir/*.ir tests/mruby/pathb-edge/*.ir; do
-    echo "$ir"; echo "--safe $ir"; echo "--no-prune $ir"
-  done
-  echo "--long-double=trap tests/pathb-ir/abi_struct.ir"
-  echo "tests/pathb-ir/abi_struct.ir tests/pathb-ir/abi_struct.ir"
-  echo "!tests/pathb-ir/no_such_file.ir" # an uncaught exception: the report without its backtrace
-  echo "--append-weak only_one_argument"
-  echo "-"
-} > "$cases"
+world_cases > "$cases"
 
 log=build/bc2cpp/pathb_qbe_emit.log
 bench=${PATHB_BENCH_IR:-tests/pathb-ir/eh_libstdcxx_throw.ir}

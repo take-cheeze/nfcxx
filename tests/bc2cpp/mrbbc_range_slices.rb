@@ -55,8 +55,16 @@ Dir.mktmpdir('mrbbc-range-slices') do |dir|
       raise "Range metadata layout=#{value} GC=#{threshold.inspect}: #{out.inspect} #{err}" unless status.success? && err.empty? && out.b == metadata_expected
       checks += 1
     end
+    # Range#=== of an Integer Range with a Float, past the end, an excluded end and another class: CRuby's answers
+    membership = File.join(dir, 'membership.rb')
+    File.write(membership, "puts((1..3) === 1.5)\nputs((1..3) === 3.5)\nputs((1...3) === 3)\nputs((1..3) === \"x\")\n")
+    want, = Open3.capture2(RbConfig.ruby, membership)
+    exe = ScriptWorldMrbbcBuild.build(sources: [membership], output: File.join(dir, "membership-#{value}"), value: value)
+    out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+    raise "Range membership layout=#{value}: #{out.inspect} #{err}" unless status.success? && err.empty? && out == want
+    checks += 1
     { 'string' => '("a".."z")', 'float' => '(1.0..2.0)', 'constructor' => 'Range.new(1, 2)',
-      'subclass' => 'class RangeChild < Range; end', 'membership' => '(1..3) === 1.5',
+      'subclass' => 'class RangeChild < Range; end',
       'min_begin' => '"abcd"[(-9223372036854775808)..2]',
       'min_end' => '[0, 1][0..(-9223372036854775808)]',
       'enumeration' => '("a".."c").to_a' }.each do |name, body|

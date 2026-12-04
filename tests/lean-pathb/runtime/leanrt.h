@@ -27,7 +27,8 @@ enum {
   LEANRT_CLOSURE = 5,
   LEANRT_BIGNUM = 6,
   LEANRT_STRING = 7,
-  LEANRT_ARRAY = 8
+  LEANRT_ARRAY = 8,
+  LEANRT_FLOAT = 9
 };
 
 /* Largest Nat that fits a scalar: 2^63 - 1 (the same range as the two-word layout had). */
@@ -54,11 +55,16 @@ int leanrt_is_exclusive(LO *o);
  * switch. Arity mismatch panics, like Lean. */
 void leanrt_closure(LO *dst, long fn_id, long arity, long ncap);
 void leanrt_capture(LO *dst, long i, LO *v);
+LO leanrt_pap1_v(long fn_id, long arity, LO a);
+LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b);
+LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d);
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args);
 
 /* World token + monotonic clock for IO actions. The token is a scalar, unique per call. */
 long leanrt_world_token(void);
 void leanrt_io_monomsnow(LO *dst, LO *world);
+void leanrt_set_cli_args(int argc, char **argv);
+void leanrt_cli_args(LO *dst, LO *argv);
 
 /* Heap constructors. cstore/capture take ownership (inc + dec of any previous value); freeing cascades
  * to fields. cfield copies a field and incs it. */

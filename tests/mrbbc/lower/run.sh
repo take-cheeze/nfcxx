@@ -25,9 +25,20 @@
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
-# same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs (int_invert_big, ary_splice, format_more: CRuby's value), and a
-# String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run).
+# same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
+# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
+# float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette: CRuby's value; regex_block_forms
+# is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no Complex, and its fill runs
+# out of memory on a Range past the end; rterr/transpose_size, rterr/tr_range, rterr/fill_range and rterr/complex_not_real:
+# CRuby's error, which mruby gives without the sizes or does not raise or have),
+# a String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run), and the Method objects
+# (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
+# run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too). The closed world's own
+# answers have a .want too: require_noop (a require is a no-op giving false), rterr/require_type, rterr/kernel_eval and
+# rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/file_binread_unhosted (host I/O
+# without the libuv runtime); optcarrot_core_more is CRuby's run (the pinned build has no Integer#[], String#sum or
+# Hash#compare_by_identity).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

@@ -15,6 +15,52 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE). A line starting with ! is an uncaught exception.
+world_cases() {
+  # The runner gives every case an empty stdin.
+  in=build/bc2cpp/pathb_egraph_in
+  rm -rf "$in"; mkdir -p "$in"
+  for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
+    b=$(basename "$ir" .ir)
+    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || rm -f "$in/$b.ssa" # the converter refuses some inputs
+  done
+  n=0
+  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
+    echo "--check $f"
+    # The optimized runs of the multi-megabyte inputs (the eh_ and thread_local_ goldens) crash the compiled build with a
+    # segmentation fault where the interpreter is fine (the garbage collector under that allocation load, not the script),
+    # so those inputs run --check only until that is fixed in bc2cpp.
+    [ "$(wc -c < "$f")" -ge 1000000 ] && continue
+    echo "$f"
+    n=$((n + 1))
+    [ $((n % 4)) = 0 ] && echo "--stats $f"
+    [ $((n % 5)) = 0 ] && echo "--cost weighted $f"
+    [ $((n % 3)) = 0 ] && echo "--dispatch $f"
+    [ $((n % 6)) = 0 ] && echo "--iters 1 --nodes 60 --stats $f"
+  done
+  echo "--cost bogus $in/abi_struct.ssa"             # not a cost model: the message, status 1
+  echo "--bogus $in/abi_struct.ssa"                  # an unknown flag is not a mode: the last argument is still the file
+  echo "--check"                                     # no file: the usage line, status 1
+  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
+  echo "tests/pathb-ir/abi_struct.ir"                # not SSA text: whatever the optimizer makes of it
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_egraph: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  "$ruby_bin" tests/bc2cpp/bundle_script.rb build/bc2cpp/pathb-egraph.bundle.rb scripts/pathb-egraph.rb scripts/pathb-ssa.rb ||
+    { echo "FAIL mrbbc pathb_egraph: bundling failed"; exit 1; }
+  cases=build/bc2cpp/pathb_egraph.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-egraph.bundle.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "--stats build/bc2cpp/pathb_egraph_in/abi_struct.ssa" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_egraph: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_egraph"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-egraph: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -36,35 +82,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-egraph: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The runner gives every case an empty stdin.
-in=build/bc2cpp/pathb_egraph_in
-rm -rf "$in"; mkdir -p "$in"
-for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-  b=$(basename "$ir" .ir)
-  ruby scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || rm -f "$in/$b.ssa" # the converter refuses some inputs
-done
 cases=build/bc2cpp/pathb_egraph.cases
-{
-  n=0
-  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
-    echo "--check $f"
-    # The optimized runs of the multi-megabyte inputs (the eh_ and thread_local_ goldens) crash the compiled build with a
-    # segmentation fault where the interpreter is fine (the garbage collector under that allocation load, not the script),
-    # so those inputs run --check only until that is fixed in bc2cpp.
-    [ "$(wc -c < "$f")" -ge 1000000 ] && continue
-    echo "$f"
-    n=$((n + 1))
-    [ $((n % 4)) = 0 ] && echo "--stats $f"
-    [ $((n % 5)) = 0 ] && echo "--cost weighted $f"
-    [ $((n % 3)) = 0 ] && echo "--dispatch $f"
-    [ $((n % 6)) = 0 ] && echo "--iters 1 --nodes 60 --stats $f"
-  done
-  echo "--cost bogus $in/abi_struct.ssa"             # not a cost model: the message, status 1
-  echo "--bogus $in/abi_struct.ssa"                  # an unknown flag is not a mode: the last argument is still the file
-  echo "--check"                                     # no file: the usage line, status 1
-  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
-  echo "tests/pathb-ir/abi_struct.ir"                # not SSA text: whatever the optimizer makes of it
-} > "$cases"
+world_cases > "$cases"
 
 # The script world takes one file: the script and the scripts it loads with require_relative, bundled.
 bundle=build/bc2cpp/pathb-egraph.bundle.rb

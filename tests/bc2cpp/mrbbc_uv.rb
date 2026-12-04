@@ -77,14 +77,52 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       def write(data)
         "user " + data
       end
+      def path
+        "user path"
+      end
     end
-    $stdout.write([Reader.new.read, Reader.new.write("write")].inspect)
+    $stdout.write([Reader.new.read, Reader.new.write("write"), Reader.new.path].inspect)
+  RUBY
+  file_paths = fixture.call('file_paths', <<~'RUBY')
+    raise 'absolute File constant' unless ::File == File
+    reader = nil
+    read_ok = File.open(ARGV[0], "rb") do |file|
+      reader = file
+      file.path == ARGV[0]
+    end
+    writer = nil
+    write_ok = File.open(ARGV[1], "wb") do |file|
+      writer = file
+      file.write("path bytes")
+      file.path == ARGV[1]
+    end
+    Array.new(32) { |i| i.to_s }
+    $stdout.write([read_ok, write_ok, reader.path == ARGV[0], writer.path == ARGV[1], [reader, writer].map(&:path) == ARGV,
+                   File.read(ARGV[1]) == "path bytes"].inspect)
+  RUBY
+  path_mutation = fixture.call('path_mutation', <<~'RUBY')
+    original = String.new(ARGV[0])
+    path = String.new(original)
+    File.open(path, "wb") do |file|
+      file.path << ('x' * 2048)
+      file.write("bound target")
+    end
+    $stdout.write(File.read(original))
   RUBY
   predicates = fixture.call('predicates', <<~'RUBY')
     $stdout.write([File.exist?(ARGV[0]), File.file?(ARGV[0]), File.directory?(ARGV[0]), Dir.exist?(ARGV[0]),
                    File.exist?(ARGV[1]), File.file?(ARGV[1]), File.directory?(ARGV[1]), Dir.exist?(ARGV[1]),
                    File.file?(ARGV[2]), Dir.exist?(ARGV[2]), File.executable?(ARGV[2]), File.read(ARGV[2])].inspect)
   RUBY
+  # optcarrot's ROM and battery I/O: File.binread (ASCII-8BIT), File.binwrite, File.readable? and IO.read
+  binary = fixture.call('binary', <<~'RUBY')
+    rom = File.readable?(ARGV[0]) ? File.binread(ARGV[0]) : nil
+    n = File.binwrite(ARGV[1], rom + "sav")
+    $stdout.write([rom.encoding.to_s, rom.bytesize, rom.bytes.last, n, File.readable?(ARGV[2]), IO.read(ARGV[1]).bytesize,
+                   File.binread(ARGV[1]) == rom + "sav"].inspect)
+  RUBY
+  rom_file = File.join(dir, 'rom.nes')
+  File.binwrite(rom_file, "NES\x1a".b + (0..255).map(&:chr).join.b * 3)
   plain = File.join(dir, 'plain')
   File.write(plain, 'symlink bytes')
   File.chmod(0o600, plain)
@@ -92,12 +130,14 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
   File.symlink(plain, linked)
   cases = {
     'missing' => ['File.read(ARGV[0])', 'Errno::ENOENT'],
+    'missing_binread' => ['File.binread(ARGV[0])', 'Errno::ENOENT'],
     'nul' => ['File.read("bad\x00path")', 'ArgumentError'],
     'write_type' => ['File.write(ARGV[0], 1)', 'NotImplementedError'],
     'read_stdout' => ['$stdout.read', 'IOError'],
     'write_stdin' => ['$stdin.write("no")', 'IOError'],
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
-    'host_new' => ['File.new', 'NotImplementedError']
+    'host_new' => ['File.new', 'NotImplementedError'],
+    'path_receiver' => ['Object.new.path', 'NoMethodError']
   }
   %w[8 4 16].each do |value|
     exe = build.call(value, "state#{value}", [state, harness])
@@ -113,7 +153,10 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       check.call("state file layout #{value}", File.binread(path) == bytes)
     end
     [[io, "streams#{value}", ["one", "two"]], [override, "override#{value}", []],
-     [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]]].each do |src, name, args2|
+     [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
+     [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
+     [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
+     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
@@ -124,8 +167,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     cases.each do |name, (source, error_class)|
       src = fixture.call(name, source)
       exe = build.call(value, "#{name}#{value}", [src])
-      target = File.join(dir, name == 'missing' ? 'nonexistent' : 'sentinel')
-      File.write(target, 'preserved') unless name == 'missing'
+      target = File.join(dir, name.start_with?('missing') ? 'nonexistent' : 'sentinel')
+      File.write(target, 'preserved') unless name.start_with?('missing')
       out, err, result = Open3.capture3(exe, target)
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
       check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'

@@ -2375,8 +2375,47 @@ BC2CPP_MAIN = lambda do
     #endif
       bc2cpp_declaration_violation(M, mrb_format(M, "declaration violation: %s was assigned %T, declared %s", ivar, value, declared));
     }
+    [[maybe_unused, gnu::noinline]] static bool bc2cpp_ary_all_kind_p(mrb_state* M, mrb_value v, int kind, bool nil_ok) {
+      if (!mrb_array_p(v)) return false;
+      mrb_int n = RARRAY_LEN(v);
+      for (mrb_int i = 0; i < n; ++i) {
+        mrb_value e = mrb_ary_ref(M, v, i);
+        if (nil_ok && mrb_nil_p(e)) continue;
+        bool ok = false;
+        switch (kind) {
+          case 0: ok = mrb_fixnum_p(e); break;
+          case 1: ok = mrb_float_p(e); break;
+          case 2: ok = mrb_symbol_p(e); break;
+          case 3: ok = mrb_string_p(e); break;
+          case 4: ok = mrb_array_p(e); break;
+          case 5: ok = mrb_hash_p(e); break;
+          case 6: ok = (mrb_true_p(e) || mrb_false_p(e)); break;
+          default: break;
+        }
+        if (!ok) return false;
+      }
+      return true;
+    }
+    [[maybe_unused, gnu::noinline]] static bool bc2cpp_ary_all_class_p(mrb_state* M, mrb_value v, struct RClass* cls, bool nil_ok) {
+      if (!mrb_array_p(v)) return false;
+      mrb_int n = RARRAY_LEN(v);
+      for (mrb_int i = 0; i < n; ++i) {
+        mrb_value e = mrb_ary_ref(M, v, i);
+        if (nil_ok && mrb_nil_p(e)) continue;
+        if (!bc2cpp_class_is(M, e, cls)) return false;
+      }
+      return true;
+    }
     [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_nil_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
       if (mrb_nil_p(value)) return;
+      bc2cpp_declared_ivar_violation(M, value, ivar, declared);
+    }
+    [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_int_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
+      if (mrb_bigint_p(value)) return;
+      bc2cpp_declared_ivar_violation(M, value, ivar, declared);
+    }
+    [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_int_nil_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
+      if (mrb_nil_p(value) || mrb_bigint_p(value)) return;
       bc2cpp_declared_ivar_violation(M, value, ivar, declared);
     }
     // Kernel#lambda flags a copy of the RProc strict after the block was built.
