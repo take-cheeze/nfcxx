@@ -1903,7 +1903,7 @@ BC2CPP_MAIN = lambda do
   print CalleeArena.runtime
   puts <<~'CPP'
     // Drop the arena entries a body made, then root its result: what the by-name call leaves.
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
+    static inline mrb_value bc2cpp_arena_keep(mrb_state* M, int ai, mrb_value v) {
       mrb_gc_arena_restore(M, ai);
       bc2cpp_root(M, v);
       return v;
@@ -1917,7 +1917,7 @@ BC2CPP_MAIN = lambda do
     #define bc2cpp_funcall_keep(M, ...) bc2cpp_keep_call(M, [&] { return mrb_funcall(M, __VA_ARGS__); })
     // STACK_TUPLES promotion: a placed array's buffer becomes a heap Array at the instruction where it escapes. Rooted
     // like any new object, since the escaping store or return holds it only in a C local until then.
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_promote_array(mrb_state* M, const mrb_value* v, mrb_int n) {
+    static inline mrb_value bc2cpp_promote_array(mrb_state* M, const mrb_value* v, mrb_int n) {
       mrb_value a = mrb_ary_new_from_values(M, n, v);
       bc2cpp_root(M, a);
       return a;
@@ -2288,36 +2288,28 @@ BC2CPP_MAIN = lambda do
     // floor here, with the result rooted in a global meanwhile; the VM's epilogue then has nothing left to realloc.
     // The global is cleared once the reallocs are done, or it would keep the last such result alive for good.
     struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };
-    [[maybe_unused]] static __attribute__((noinline, cold)) mrb_value bc2cpp_cfunc_result_slow(
-        mrb_state* M, int ai, mrb_value v) {
-    #ifndef MRB_GC_FIXED_ARENA
-      mrb_sym root = mrb_intern_lit(M, "$__bc2cpp_result");
-      if (!mrb_immediate_p(v)) mrb_gv_set(M, root, v);
-      mrb_gc* gc = &M->gc;
-      gc->arena_idx = ai;
-      while (gc->arena_capa > MRB_GC_ARENA_SIZE && ai < gc->arena_capa / 4) {
-        int capa = gc->arena_capa / 4;
-        if (capa < MRB_GC_ARENA_SIZE) capa = MRB_GC_ARENA_SIZE;
-        gc->arena = (struct RBasic**)mrb_realloc(M, gc->arena, sizeof(struct RBasic*) * capa);
-        gc->arena_capa = capa;
-      }
-      if (!mrb_immediate_p(v)) mrb_gv_set(M, root, mrb_nil_value());
-    #else
-      (void)M; (void)ai;
-    #endif
-      return v;
-    }
     [[maybe_unused]] static inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) {
     #ifndef MRB_GC_FIXED_ARENA
       if (mrb_unlikely(e.M->gc.arena_capa > MRB_GC_ARENA_SIZE)) {
-        return bc2cpp_cfunc_result_slow(e.M, e.ai, e.v);
+        mrb_state* M = e.M;
+        mrb_sym root = mrb_intern_lit(M, "$__bc2cpp_result");
+        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, e.v);
+        mrb_gc* gc = &M->gc;
+        gc->arena_idx = e.ai;
+        while (gc->arena_capa > MRB_GC_ARENA_SIZE && e.ai < gc->arena_capa / 4) {
+          int capa = gc->arena_capa / 4;
+          if (capa < MRB_GC_ARENA_SIZE) capa = MRB_GC_ARENA_SIZE;
+          gc->arena = (struct RBasic**)mrb_realloc(M, gc->arena, sizeof(struct RBasic*) * capa);
+          gc->arena_capa = capa;
+        }
+        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, mrb_nil_value());
       }
     #endif
       return e.v;
     }
     // STEP_KEYWORDS: the same check for a method that takes keywords, whose keyword Hash is never a positional argument.
     // vm.c argnum_error counts a lone keyword Hash as the one argument given.
-    [[maybe_unused, gnu::noinline]] static void bc2cpp_check_argc_kw(mrb_state* M, mrb_int min, mrb_int max) {
+    static inline void bc2cpp_check_argc_kw(mrb_state* M, mrb_int min, mrb_int max) {
       mrb_int argc = mrb_get_argc(M);
       if (argc >= min && (max < 0 || argc <= max)) return;
       mrb_callinfo* ci = M->c->ci;
@@ -2411,6 +2403,10 @@ BC2CPP_MAIN = lambda do
         if (!bc2cpp_class_is(M, e, cls)) return false;
       }
       return true;
+    }
+    [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_nil_violation(mrb_state* M, mrb_value value, const char* ivar, const char* declared) {
+      if (mrb_nil_p(value)) return;
+      bc2cpp_declared_ivar_violation(M, value, ivar, declared);
     }
     // Kernel#lambda flags a copy of the RProc strict after the block was built.
     static inline bool bc2cpp_proc_strict_p(mrb_state* M) {
@@ -2773,7 +2769,7 @@ BC2CPP_MAIN = lambda do
     }
     // bc2cpp_yield_foreign, minus the frame when `blk` is a compiled block with a direct entry (a lambda's entry checks
     // its arity, as the thunk's does). The arena is restored and the result protected as mrb_yield_with_class does.
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_yield_argv(mrb_state* M, mrb_value blk, mrb_int argc, const mrb_value* argv) {
+    static inline mrb_value bc2cpp_yield_argv(mrb_state* M, mrb_value blk, mrb_int argc, const mrb_value* argv) {
       if (mrb_type(blk) == MRB_TT_PROC) {
         struct RProc* p = mrb_proc_ptr(blk);
         if (bc2cpp_compiled_block_p(p)) {
@@ -2837,7 +2833,7 @@ BC2CPP_MAIN = lambda do
     #endif
     // `explicit_recv`: CHECKED_SEND for a splat send, which OP_SEND refuses a private method (and a protected one unless
     // `caller_self` is a kind_of its class or module) that the by-name funcall would run.
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_funcall_argv(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
+    static inline mrb_value bc2cpp_funcall_argv(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
                                                 bool explicit_recv = false, mrb_value caller_self = mrb_nil_value()) {
       #ifdef BC2CPP_SEND_COUNT
       if (!bc2cpp_send_counting_inner()) BC2CPP_SEND_HIT(M, "argv", mid);
@@ -2917,6 +2913,17 @@ BC2CPP_MAIN = lambda do
       }
       return mrb_nil_value();
     }
+    [[maybe_unused]] static void bc2cpp_mod_attr_sym(mrb_state* M, mrb_value self, bool writer, mrb_sym method, mrb_sym ivsym) {
+      if (!M->c->ci) mrb_funcall_argv(M, mrb_nil_value(), mrb_intern_lit(M, "nil?"), 0, nullptr);
+      int ai = mrb_gc_arena_save(M);
+      mrb_value name = mrb_symbol_value(ivsym);
+      struct RProc* p = bc2cpp_heap_proc(M, writer ? bc2cpp_attr_set : bc2cpp_attr_get, 1, &name);
+      p->flags |= writer ? 0 : MRB_PROC_NOARG;
+      mrb_method_t m;
+      MRB_METHOD_FROM_PROC(m, p);
+      mrb_define_method_raw(M, mrb_class_ptr(self), method, m);
+      mrb_gc_arena_restore(M, ai);
+    }
     // PROC_CALL_HELPER: `x.call(*args)` in a core body. A plain Proc is yielded to; any other receiver has `call` looked
     // up once and the found method run with no second lookup (visibility as OP_SEND checks it; a missing method goes
     // through method_missing / the NoMethodError of mrb_funcall_with_method).
@@ -2951,7 +2958,7 @@ BC2CPP_MAIN = lambda do
   puts <<~'IO_PUTS'
     // The site is an explicit-receiver OP_SEND, so the by-name fallback makes its visibility check: Kernel#puts is
     // private, and `"s".puts` raises NoMethodError (caller_self decides a protected one).
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_io_puts(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
+    static inline mrb_value bc2cpp_io_puts(mrb_state* M, mrb_value recv, mrb_sym mid, mrb_int argc, const mrb_value* argv,
                                            mrb_value caller_self) {
     #ifdef HAVE_MRUBY_IO_GEM
       mrb_value result;
@@ -3190,13 +3197,13 @@ BC2CPP_MAIN = lambda do
     static inline bool bc2cpp_kwsplat_has(mrb_state* M, mrb_value h, const char* name) {
       return mrb_hash_key_p(M, h, mrb_symbol_value(mrb_intern_cstr(M, name)));
     }
-    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, const char* name, bool required) {
+    static inline mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, const char* name, bool required) {
       mrb_value key = mrb_symbol_value(mrb_intern_cstr(M, name));
       if (mrb_hash_key_p(M, h, key)) return mrb_hash_get(M, h, key);
       if (required) mrb_raisef(M, mrb_class_get(M, "ArgumentError"), "missing keyword: :%s", name);
       return mrb_nil_value();
     }
-    [[maybe_unused, gnu::noinline]] static void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const char* const* names, mrb_int count) {
+    static inline void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const char* const* names, mrb_int count) {
       mrb_value keys = mrb_hash_keys(M, h);
       for (mrb_int i = 0; i < RARRAY_LEN(keys); i++) {
         mrb_value k = mrb_ary_ref(M, keys, i);
@@ -3533,7 +3540,7 @@ BC2CPP_MAIN = lambda do
   ConstDefElide.assert_unnamed!(CodeGen.const_def_elide, [used, const_site_cache_code, const_scope_code],
                                 symbol_table.literals)
   ConstDefElide.assert_unnamed!(CodeGen.const_binding_drop && ConstDefElide::Result.new(names: CodeGen.const_binding_drop.names.keys.to_set),
-                                [used, const_site_cache_code, const_scope_code], symbol_table.literals,
+                                [used, const_scope_code], symbol_table.literals,
                                 label: 'CONST_BINDING_DROP', switch: 'BC2CPP_DROP_CONST_BINDINGS=0')
   print OwnerCallDirect.native_prototypes
   print NativeFrameUse.wrappers_source(StaticDispatchLists.current(required: false).frame_free,

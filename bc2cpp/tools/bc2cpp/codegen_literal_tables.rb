@@ -34,8 +34,16 @@ class CodeGen
   LITERAL_TABLE_MIN_NODES = 4
   LITERAL_TABLE_EMPTY = LiteralPlan.new(Set.new.freeze, {}.freeze).freeze
 
+  # PERSISTENT_CONSTS: frozen constant Arrays (<= 15 elements, ARY_SHIFT_SHARED_MIN) whose elements are
+  # compile-time constants become a const mrb_value[] table in rodata plus a persistent MRB_GC_RED RArray.
+  PERSISTENT_ARY_MAX_LEN = 15
+
   def literal_tables_enabled?
     ENV['BC2CPP_LITERAL_TABLES'] != '0'
+  end
+
+  def persistent_consts_enabled?
+    ENV['BC2CPP_PERSISTENT_CONSTS'] != '0'
   end
 
   # LITERAL_WALK: the refusal walk steps over the class body's own instructions (class_body_literal_effect) instead of
@@ -56,11 +64,11 @@ class CodeGen
 
     forbidden = Set.new
     loop do
-      roots = literal_table_trees(irep, program, claimed, forbidden)
+      roots = literal_table_trees(irep, program, claimed, forbidden, freeze_send: freeze_send)
       return LITERAL_TABLE_EMPTY if roots.empty?
 
       bad = literal_table_refusals(irep, program, roots, claimed, freeze_send, effect)
-      return literal_table_finish(roots) if bad.empty?
+      return literal_table_finish(roots, program: program, claimed: claimed, freeze_send: freeze_send) if bad.empty?
 
       forbidden.merge(bad)
     end
@@ -70,7 +78,7 @@ class CodeGen
 
   # Container trees of straight-line runs: a register's node is the literal it holds since the last jump target or
   # unmodelled instruction. A container consumes its operands' nodes, so no node has two parents.
-  def literal_table_trees(irep, program, claimed, forbidden)
+  def literal_table_trees(irep, program, claimed, forbidden, freeze_send: false)
     targets = program.branch_target_addrs
     state = {}
     containers = []
@@ -118,7 +126,13 @@ class CodeGen
       end
     end
     # A table pays a call and its pointers: below LITERAL_TABLE_MIN_NODES the instructions are as small.
-    containers.select { |node| node.parent.nil? && literal_table_members(node).size >= LITERAL_TABLE_MIN_NODES }
+    # A frozen Array constant still saves its heap allocation even when small (down to 1 element).
+    containers.select do |node|
+      next false unless node.parent.nil?
+
+      literal_table_members(node).size >= LITERAL_TABLE_MIN_NODES ||
+        persistent_frozen_array?(node, program, claimed, freeze_send)
+    end
   end
 
   # LITERAL_PUSH_CHUNKS: mrbc builds an Array literal past its register window as ARRAY, then `ARYPUSH Ra n` per chunk
@@ -321,14 +335,59 @@ class CodeGen
     [strings, literal_table_dyn_nodes(root).size]
   end
 
-  def literal_table_finish(roots)
+  def persistent_frozen_array?(node, program, claimed, freeze_send)
+    return false unless persistent_consts_enabled? && freeze_send && program && node.kind == :array
+    return false if node.children.size > PERSISTENT_ARY_MAX_LEN
+    return false unless node.children.all? { |c| persistent_array_elem?(c) }
+
+    nxt = program.source_at(node.idx + 1)
+    return false unless nxt && nxt.op == :SEND0 && nxt.sym.to_s == 'freeze' && nxt.reg == node.reg
+    return false if program.branch_target_addrs.include?(nxt.addr) || claimed&.call(nxt.addr, node.idx + 1)
+
+    true
+  end
+
+  def persistent_array_elem?(node)
+    case node.kind
+    when :nil, :true, :false, :sym then true
+    when :int then node.value.between?(-0x4000_0000, 0x3fff_ffff)
+    else false
+    end
+  end
+
+  def literal_table_finish(roots, program: nil, claimed: nil, freeze_send: false)
     skip = Set.new
     glue = {}
     roots.each do |root|
       literal_table_members(root).each { |node| skip << node.idx }
-      glue[root.idx] = literal_table_glue(root)
+      if persistent_frozen_array?(root, program, claimed, freeze_send)
+        skip << (root.idx + 1)
+        glue[root.idx] = persistent_frozen_array_glue(root)
+      else
+        glue[root.idx] = literal_table_glue(root)
+      end
     end
     LiteralPlan.new(skip.freeze, glue.freeze)
+  end
+
+  def persistent_frozen_array_glue(root)
+    elems = root.children.map do |child|
+      case child.kind
+      when :nil then 'BC2CPP_ROM_NIL'
+      when :true then 'BC2CPP_ROM_TRUE'
+      when :false then 'BC2CPP_ROM_FALSE'
+      when :sym then "BC2CPP_ROM_SYMV(#{child.value})"
+      when :int then "BC2CPP_ROM_FIXNUM(#{child.value})"
+      end
+    end
+    fallback = literal_table_glue(root)
+    out = +"#ifdef MRB_WORD_BOXING\n  {\n"
+    out << "    static const mrb_value bc2cpp_fary_data[] = { #{elems.empty? ? 'BC2CPP_ROM_NIL' : elems.join(', ')} };\n"
+    out << "    static struct RArray bc2cpp_fary;\n"
+    out << "    static mrb_state* bc2cpp_fary_state = nullptr;\n"
+    out << "    #{RegName[root.reg]} = bc2cpp_persistent_ary(M, &bc2cpp_fary, &bc2cpp_fary_state, bc2cpp_fary_data, #{root.children.size});\n"
+    out << "  }\n#else\n#{fallback}  #{RegName[root.reg]} = mrb_obj_freeze(M, #{RegName[root.reg]});\n#endif\n"
+    out
   end
 
   def literal_table_glue(root)

@@ -453,6 +453,52 @@ module SymbolCache
     [[maybe_unused]] static mrb_value bc2cpp_lit_build(mrb_state* M, const uint16_t* code, const Bc2cppLitStr* s, const mrb_value* d) {
       return bc2cpp_lit_node(M, code, s, d);
     }
+    #ifdef MRB_WORD_BOXING
+    #define BC2CPP_ROM_VAL(w) { (uintptr_t)(w) }
+    #define BC2CPP_ROM_FIXNUM(n) BC2CPP_ROM_VAL(((uintptr_t)(intptr_t)(n) << MRB_FIXNUM_SHIFT) | WORDBOX_FIXNUM_FLAG)
+    #define BC2CPP_ROM_SYMV(s) BC2CPP_ROM_VAL(((uintptr_t)(s) << WORDBOX_SYMBOL_SHIFT) | WORDBOX_SYMBOL_FLAG)
+    #define BC2CPP_ROM_OBJV(p) BC2CPP_ROM_VAL(p)
+    #define BC2CPP_ROM_NIL BC2CPP_ROM_VAL(MRB_Qnil)
+    #define BC2CPP_ROM_FALSE BC2CPP_ROM_VAL(MRB_Qfalse)
+    #define BC2CPP_ROM_TRUE BC2CPP_ROM_VAL(MRB_Qtrue)
+    #ifdef MRB_STR_SINGLE_BYTE
+    #define BC2CPP_ROM_STR_FLAGS(ascii) (MRB_STR_NOFREE | ((ascii) ? MRB_STR_SINGLE_BYTE : MRB_STR_BINARY))
+    #else
+    #define BC2CPP_ROM_STR_FLAGS(ascii) (MRB_STR_NOFREE | ((ascii) ? 0u : MRB_STR_BINARY))
+    #endif
+    [[maybe_unused]] static inline mrb_value bc2cpp_persistent_str(
+        mrb_state* M, struct RString* obj, mrb_state** bound,
+        const char* data, mrb_ssize len, uint32_t flags) {
+      if (*bound != M) {
+        *bound = M;
+        obj->c = M->string_class;
+        obj->tt = MRB_TT_STRING;
+        obj->gc_color = 7; /* MRB_GC_RED */
+        obj->frozen = 1;
+        obj->flags = flags;
+        obj->as.heap.len = len;
+        obj->as.heap.aux.capa = len;
+        obj->as.heap.ptr = const_cast<char*>(data);
+      }
+      return mrb_obj_value(obj);
+    }
+    [[maybe_unused]] static inline mrb_value bc2cpp_persistent_ary(
+        mrb_state* M, struct RArray* obj, mrb_state** bound,
+        const mrb_value* data, mrb_ssize len) {
+      if (*bound != M) {
+        *bound = M;
+        obj->c = M->array_class;
+        obj->tt = MRB_TT_ARRAY;
+        obj->gc_color = 7; /* MRB_GC_RED */
+        obj->frozen = 1;
+        obj->flags = 0; /* !ARY_EMBED_P, !ARY_SHARED_P */
+        obj->as.heap.len = len;
+        obj->as.heap.aux.capa = len;
+        obj->as.heap.ptr = const_cast<mrb_value*>(data);
+      }
+      return mrb_obj_value(obj);
+    }
+    #endif
   CPP
 
   # OWNER_CALL, with OWNER_CALL_ICACHE compiled out when BC2CPP_OWNER_ICACHE=0.
@@ -468,8 +514,16 @@ module SymbolCache
   # lookup, the Proc#call test and the kept-call hit, in the same order as before. BC2CPP_OWNER_CALL_CORE=0 keeps one
   # argv body per gem.
   OWNER_CORE_EDITS = [
-    ['if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != bc2cpp_owner_epoch);',
-     'if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != *g->epoch);'],
+    ['static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c) {
+  if (*t.epoch != bc2cpp_owner_epoch) {
+    for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
+    *t.epoch = bc2cpp_owner_epoch;
+  }',
+     'static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c, unsigned epoch) {
+  if (*t.epoch != epoch) {
+    for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
+    *t.epoch = epoch;
+  }'],
     ['BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_value recv, const bc2cpp_owner_desc* d, mrb_value blk, mrb_int argc, const mrb_value* argv,
                                         mrb_value caller_self = mrb_nil_value()) {
   bc2cpp_owner_set scratch;
@@ -500,6 +554,7 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_core(mrb_state* M, mrb_
   ++bc2cpp_owner_icache_misses;
 #endif
 ', ''],
+    ['  if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c);', '  if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, *g->epoch);'],
     ['  if (s.epoch != bc2cpp_owner_epoch) {
     s.epoch = bc2cpp_owner_epoch;', '  if (s.epoch != *g->epoch) {
     s.epoch = *g->epoch;'],
@@ -662,6 +717,44 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     checked = table.checks.any? { |check| check.to_i.positive? }
     checks = (0...[table.size, 1].max).map { |slot| table.checks[slot].to_i }.join(', ')
     program = table.owner_call_used && program_sites?
+    presym_only = dynamic.empty? && !entries.empty?
+    epochs_used = table.native_singleton_used || table.owner_call_used || program
+    need_vm_check = !presym_only || epochs_used
+    sym_table_decls = if presym_only
+                        <<~SYM.chomp
+                          static const uint32_t bc2cpp_sym_entry[#{[table.size, 1].max}] = { #{entries.join(', ')} };
+                          static constexpr const char* bc2cpp_sym_names[#{[table.size, 1].max}] = {
+                          #{names}
+                          };
+                        SYM
+                      else
+                        <<~SYM.chomp
+                          static mrb_sym bc2cpp_syms[#{[dynamic.size, 1].max}] = {};
+                          static const uint32_t bc2cpp_sym_entry[#{[table.size, 1].max}] = { #{entries.empty? ? '0x80000000u' : entries.join(', ')} };
+                          static #{dyn_names ? 'constexpr const char*' : 'const char* const'} bc2cpp_sym_names[#{[table.size, 1].max}] = {
+                          #{names.empty? ? '  "",' : names}
+                          };#{dyn_names ? "\nstatic const char* const bc2cpp_sym_dyn_names[#{[dynamic.size, 1].max}] = { #{dynamic.empty? ? 'nullptr' : dynamic.map { |slot| "bc2cpp_sym_names[#{slot}]" }.join(', ')} };" : ''}
+                        SYM
+                      end
+    reset_body = +''
+    reset_body << "  bc2cpp_sym_state = nullptr;\n" if need_vm_check
+    reset_body << "  for (mrb_sym& s : bc2cpp_syms) s = 0;\n" unless presym_only
+    reset_body << "  ++bc2cpp_nsc_epoch;\n" if table.native_singleton_used
+    reset_body << "  ++bc2cpp_owner_epoch;\n" if table.owner_call_used
+    reset_body << "  ++bc2cpp_program_owner_epoch;\n" if program
+    sym_lookup_body = if presym_only
+                        <<~LOOKUP.chomp
+                          #{need_vm_check ? '' : "  (void)M;\n"}  return (mrb_sym)bc2cpp_sym_entry[i];
+                        LOOKUP
+                      else
+                        <<~LOOKUP.chomp
+                            uint32_t e = bc2cpp_sym_entry[i];
+                            if (!(e & 0x80000000u)) return (mrb_sym)e;
+                            mrb_sym& s = bc2cpp_syms[e & 0x7fffffffu];
+                            if (!s) s = mrb_intern_cstr(M, #{dyn_names ? 'bc2cpp_sym_dyn_names[e & 0x7fffffffu]' : 'bc2cpp_sym_names[i]'});
+                            return s;
+                        LOOKUP
+                      end
     <<~CPP
       #{program ? "#include \"#{PROGRAM_STATE_HEADER}\"" : ''}
       // BC2CPP_NOIPA: GCC's noipa keeps a slow-path call in place (see bc2cpp_guard_violation). Clang has no such
@@ -684,29 +777,12 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
       }
       #{LITERAL_TABLES_PRELUDE.chomp}
       // SYMBOL_CACHE -- see tools/bc2cpp/symbol_cache.rb.
-      static mrb_state* bc2cpp_sym_state = nullptr;
-      static mrb_sym bc2cpp_syms[#{[dynamic.size, 1].max}] = {};
-      static const uint32_t bc2cpp_sym_entry[#{[table.size, 1].max}] = { #{entries.empty? ? '0x80000000u' : entries.join(', ')} };
-      static #{dyn_names ? 'constexpr const char*' : 'const char* const'} bc2cpp_sym_names[#{[table.size, 1].max}] = {
-      #{names.empty? ? '  "",' : names}
-      };#{dyn_names ? "\nstatic const char* const bc2cpp_sym_dyn_names[#{[dynamic.size, 1].max}] = { #{dynamic.empty? ? 'nullptr' : dynamic.map { |slot| "bc2cpp_sym_names[#{slot}]" }.join(', ')} };" : ''}
+      #{need_vm_check ? "static mrb_state* bc2cpp_sym_state = nullptr;\n" : ''}#{sym_table_decls}
       #{table.native_singleton_used ? "// NATIVE_SINGLETON_CALL: bumped with the symbol table, so no slot outlives its VM.\nstatic unsigned bc2cpp_nsc_epoch = 1;" : ''}#{table.owner_call_used ? "\n// OUTSIDE_OWNER_CALL: bumped with the symbol table, so no owner set outlives its VM.\nstatic unsigned bc2cpp_owner_epoch = 1;" : ''}
       static void bc2cpp_reset_symbol_cache() {
-        bc2cpp_sym_state = nullptr;
-        for (mrb_sym& s : bc2cpp_syms) s = 0;
-      #{table.native_singleton_used ? '  ++bc2cpp_nsc_epoch;' : ''}#{table.owner_call_used ? "\n  ++bc2cpp_owner_epoch;" : ''}#{program ? "\n  ++bc2cpp_program_owner_epoch;" : ''}
-      }
+      #{reset_body}}
       static inline mrb_sym bc2cpp_sym(mrb_state* M, int i) {
-        if (bc2cpp_sym_state != M) {
-          bc2cpp_reset_symbol_cache();
-          bc2cpp_sym_state = M;
-        }
-        // The VM check comes first: it also bumps the epochs of the caches keyed on this table.
-        uint32_t e = bc2cpp_sym_entry[i];
-        if (!(e & 0x80000000u)) return (mrb_sym)e;
-        mrb_sym& s = bc2cpp_syms[e & 0x7fffffffu];
-        if (!s) s = mrb_intern_cstr(M, #{dyn_names ? 'bc2cpp_sym_dyn_names[e & 0x7fffffffu]' : 'bc2cpp_sym_names[i]'});
-        return s;
+      #{need_vm_check ? "  if (bc2cpp_sym_state != M) {\n    bc2cpp_reset_symbol_cache();\n    bc2cpp_sym_state = M;\n  }\n  // The VM check comes first: it also bumps the epochs of the caches keyed on this table.\n" : ''}#{sym_lookup_body}
       }
       #{checked ? "static const unsigned char bc2cpp_sym_check[#{[table.size, 1].max}] = { #{checks} };\n#{checked_send_source}" : ''}
       // mrb_funcall_id with the symbol lookup folded in, so a dynamic call site is one
@@ -911,11 +987,12 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
       mrb_func_t func;
       uint32_t flags;
     };
-    // OWNER_CALL_DESC: what never changes is const (rodata); `cls` points at the zeroed run-time state, dated by
-    // the site's `bc2cpp_owner_set::epoch`.
+    // OWNER_CALL_DESC: what never changes is const (rodata); `cls` and `epoch` point at the zeroed run-time state.
+    // The epoch alone dates `cls`: bc2cpp_sym bumps it for another VM, and gem_final for a reused one.
     struct bc2cpp_owner_directs {
       const bc2cpp_owner_direct* rows;
       struct RClass** cls;
+      unsigned* epoch;
       int count;
     };
     // The run-time state of an owner set. OWNER_SET_LAZY: a site keeps only a pointer (.bss), and the set is allocated
@@ -1003,7 +1080,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     #define BC2CPP_OWNERS(I, L, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, nullptr, &s, I, L }; return &d; }())
     // OWNER_CALL_DIRECT: DIRECTS is a run of BC2CPP_OWNER_DIRECT(owner, entry, aspec, visibility), no commas between.
     #define BC2CPP_OWNER_DIRECT(owner, fn, aspec, vis) { owner, fn, (uint32_t)(aspec) | (uint32_t)(vis) },
-    #define BC2CPP_OWNERS_D(I, L, DIRECTS, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static const bc2cpp_owner_direct rows[] = { DIRECTS }; static struct RClass* cls[sizeof rows / sizeof rows[0]]; static const bc2cpp_owner_directs dr = { rows, cls, (int)(sizeof rows / sizeof rows[0]) }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, &dr, &s, I, L }; return &d; }())
+    #define BC2CPP_OWNERS_D(I, L, DIRECTS, ...) ([]() -> const bc2cpp_owner_desc* { static const char* const names[] = { __VA_ARGS__, nullptr }; static const bc2cpp_owner_direct rows[] = { DIRECTS }; static struct RClass* cls[sizeof rows / sizeof rows[0]]; static unsigned ep; static const bc2cpp_owner_directs dr = { rows, cls, &ep, (int)(sizeof rows / sizeof rows[0]) }; static bc2cpp_owner_set* s; static const bc2cpp_owner_desc d = { names, &dr, &s, I, L }; return &d; }())
     // OWNER_SET_SHARE (owner_set_share.rb): the descriptor every site with key K shares, defined once below; the
     // site's slot, level and owner list stay spelled for the reader.
     #define BC2CPP_SHARED(K, ...) (&bc2cpp_owner_sd_##K)
@@ -1095,9 +1172,10 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     // ancestors are walked in lookup order up to where the table lookup found the name (`*c`; the whole chain when it
     // found none): the first direct owner met there answers with its entry, as its registration would have. A
     // prepended class keeps the table lookup (its origin reorders the chain; the closed world prepends into none).
-    static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c, bool refresh) {
-      if (refresh) {
+    static void bc2cpp_owner_direct_pick(mrb_state* M, const bc2cpp_owner_directs& t, struct RClass* klass, mrb_method_t* m, struct RClass** c) {
+      if (*t.epoch != bc2cpp_owner_epoch) {
         for (int d = 0; d < t.count; ++d) t.cls[d] = bc2cpp_owner_direct_class(M, t.rows[d].owner);
+        *t.epoch = bc2cpp_owner_epoch;
       }
       struct RClass* found = MRB_METHOD_UNDEF_P(*m) ? nullptr : *c;
       for (struct RClass* k = klass; k; k = k->super) {
@@ -1137,7 +1215,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
     #endif
       struct RClass* c = klass;
       mrb_method_t m = bc2cpp_find_proven(M, &c, mid);
-      if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c, s.epoch != bc2cpp_owner_epoch);
+      if (d->direct) bc2cpp_owner_direct_pick(M, *d->direct, klass, &m, &c);
       if (MRB_METHOD_UNDEF_P(m)) {
         if (mrb_nil_p(blk)) bc2cpp_funcall_argv(M, recv, mid, argc, argv);
         else mrb_funcall_with_block(M, recv, mid, argc, argv, blk);

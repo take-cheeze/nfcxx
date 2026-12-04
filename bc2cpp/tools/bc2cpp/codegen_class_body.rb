@@ -211,9 +211,12 @@ class CodeGen
         end
         call = case overridden ? '' : insn.sym.to_s
                when 'include' then "bc2cpp_mod_include(M, self, {#{args.join(', ')}})"
-               when 'attr_reader', 'attr' then "bc2cpp_mod_attr(M, self, true, false, {#{args.join(', ')}})"
-               when 'attr_writer' then "bc2cpp_mod_attr(M, self, false, true, {#{args.join(', ')}})"
-               when 'attr_accessor' then "bc2cpp_mod_attr(M, self, true, true, {#{args.join(', ')}})"
+               when 'attr_reader', 'attr'
+                 args.empty? ? 'mrb_nil_value()' : "bc2cpp_mod_attr(M, self, true, false, {#{args.join(', ')}})"
+               when 'attr_writer'
+                 args.empty? ? 'mrb_nil_value()' : "bc2cpp_mod_attr(M, self, false, true, {#{args.join(', ')}})"
+               when 'attr_accessor'
+                 args.empty? ? 'mrb_nil_value()' : "bc2cpp_mod_attr(M, self, true, true, {#{args.join(', ')}})"
                else "bc2cpp_ssend(M, self, mrb_intern_cstr(M, #{c_string_literal(insn.sym.to_s)}), {#{args.join(', ')}})"
                end
         lines << "  r#{insn.reg} = #{call};\n"
@@ -617,8 +620,16 @@ class CodeGen
     kept.each_with_index do |list, pass|
       next if list.empty?
 
-      regs = list.map { |n| "r#{insn.reg + 1 + names.index(pass.zero? ? n : n.chomp('='))}" }
-      line << "  (void)bc2cpp_mod_attr(M, self, #{pass.zero?}, #{pass == 1}, {#{regs.join(', ')}});\n"
+      if SymbolCache.presym_all
+        list.each do |method|
+          base = method.chomp('=')
+          msym = pass.zero? ? "MRB_SYM(#{base})" : "MRB_SYM_E(#{base})"
+          line << "  bc2cpp_mod_attr_sym(M, self, #{pass == 1}, #{msym}, MRB_IVSYM(#{base}));\n"
+        end
+      else
+        regs = list.map { |n| "r#{insn.reg + 1 + names.index(pass.zero? ? n : n.chomp('='))}" }
+        line << "  (void)bc2cpp_mod_attr(M, self, #{pass.zero?}, #{pass == 1}, {#{regs.join(', ')}});\n"
+      end
     end
     line << "  r#{insn.reg} = mrb_nil_value();\n"
   end
@@ -767,14 +778,26 @@ class CodeGen
   def rom_attr_site(site, line, installed)
     rom = @rom_tables&.[](site[:owner])
     rows, kept = site[:names].partition { |method, _| rom && (row = rom[:rows][method]) && !row[:private] }
-    return "#{line}\n" if rows.empty?
+    return (SymbolCache.presym_all ? attr_sym_lines(site[:pass], kept) : "#{line}\n") if rows.empty?
 
     out = +''
     out << rom_install_line(site, rom[:table]) if installed.add?([site[:fn], site[:cls], site[:owner]])
     out << "  // #{site[:owner]} #{rows.map(&:first).join(' ')}: rows of #{rom[:table]} (ROM_CLASS_BODY_DEFS)\n"
     return out if kept.empty?
 
-    out << "  (void)bc2cpp_mod_attr(M, self, #{site[:pass].zero?}, #{site[:pass] == 1}, {#{kept.map(&:last).join(', ')}});\n"
+    if SymbolCache.presym_all
+      out << attr_sym_lines(site[:pass], kept)
+    else
+      out << "  (void)bc2cpp_mod_attr(M, self, #{site[:pass].zero?}, #{site[:pass] == 1}, {#{kept.map(&:last).join(', ')}});\n"
+    end
+  end
+
+  def attr_sym_lines(pass, kept)
+    kept.each_with_object(+'') do |(method, _), out|
+      base = method.chomp('=')
+      msym = pass.zero? ? "MRB_SYM(#{base})" : "MRB_SYM_E(#{base})"
+      out << "  bc2cpp_mod_attr_sym(M, self, #{pass == 1}, #{msym}, MRB_IVSYM(#{base}));\n"
+    end
   end
 
   def rom_install_line(site, table)
