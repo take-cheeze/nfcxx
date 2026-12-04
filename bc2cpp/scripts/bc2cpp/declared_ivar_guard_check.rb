@@ -151,10 +151,10 @@ suite.finish! if code.nil?
 guard = ->(key) { code.scan("/* DECLARED_IVAR_GUARD #{key} */").size }
 proven = ->(key) { code.scan("/* DECLARED_IVAR_PROVEN #{key} */").size }
 set_body = body_of.call(code, 'Gauge#set')
-check.call('Integer: an unknown value is tested as any Integer, bignum included and raises the helper',
-           set_body.include?('(mrb_integer_p(r1) || mrb_bigint_p(r1))') && set_body.include?('bc2cpp_declared_ivar_violation(M, r1, "Gauge#@level", "Integer");'))
+check.call('Integer: an unknown value is tested with mrb_integer_p fast path and bignum-aware cold helper',
+           set_body.include?('mrb_integer_p(r1)') && set_body.include?('bc2cpp_declared_ivar_int_violation(M, r1, "Gauge#@level", "Integer");'))
 check.call('the test comes before the store',
-           set_body.index('bc2cpp_declared_ivar_violation') < set_body.index('ivar_level'))
+           set_body.index('bc2cpp_declared_ivar_int_violation') < set_body.index('ivar_level'))
 check.call('Integer: a literal 0 and `@level += 1` are proven by the flow, so carry no test',
            body_of.call(code, 'Gauge#zero').include?('DECLARED_IVAR_PROVEN Gauge#@level') &&
              !body_of.call(code, 'Gauge#zero').include?('declared_ivar_violation') &&
@@ -164,7 +164,9 @@ check.call('Float: tested with mrb_float_p',
 check.call('Symbol: tested with mrb_symbol_p', body_of.call(code, 'Gauge#set_mark').include?('!(mrb_symbol_p(r1))'))
 check.call('a program class: tested as exactly the class',
            body_of.call(code, 'Gauge#set_peer').match?(/!\(bc2cpp_class_is\(M, r1, bc2cpp_owner_class_\d+\(M\)\)\)/))
-check.call('T?: nil or the kind', body_of.call(code, 'Gauge#set_opt').include?('!(mrb_nil_p(r1) || ((mrb_integer_p(r1) || mrb_bigint_p(r1))))'))
+check.call('T?: nil or the kind',
+           body_of.call(code, 'Gauge#set_opt').include?('!(mrb_integer_p(r1))') &&
+             body_of.call(code, 'Gauge#set_opt').include?('bc2cpp_declared_ivar_int_nil_violation(M, r1, "Gauge#@opt",'))
 check.call('bool stays unchecked by design', guard.call('Gauge#@flag').zero? && proven.call('Gauge#@flag').zero? &&
                                               !body_of.call(code, 'Gauge#set_flag').include?('declared_ivar_violation'))
 class_test = /bc2cpp_class_is\(M, r1, bc2cpp_owner_class_\d+\(M\)\)/
