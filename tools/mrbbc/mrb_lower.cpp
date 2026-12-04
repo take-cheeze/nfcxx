@@ -1909,8 +1909,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index";
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
-  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed)
+  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
+  // Fiber.new { } is the same call (the runtime makes a fiber for the receiver Fiber).
   const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
+  // Fiber#resume(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_yield, mrbbc_fiber_alive): the
+  // runtime raises NoMethodError for another receiver. Fiber is a builtin constant, so Fiber.yield is not a send on an unknown
+  // constant (unknown_const_recv).
+  const bool fiber_resume = !has_blk && k == 0 && n <= 14 && name == "resume";
+  const bool fiber_yield = !has_blk && k == 0 && n <= 14 && name == "yield";
+  const bool fiber_alive = !has_blk && k == 0 && n == 0 && name == "alive?";
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
@@ -1997,7 +2004,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0)
+      send1_more < 0 && blk_misc < 0 && !fiber_resume && !fiber_yield && !fiber_alive)
   {
     if (sh.unknown_const_recv == in.pc && k == 0 && n != 15) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -2273,6 +2280,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
   } else if (hash_new_blk) {
     c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (fiber_resume || fiber_yield) {
+    // the switch runs the program on another stack and comes back here: no pending return or break crosses it
+    const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
+    c.line(std::string("(eval (call void &\"") + (fiber_resume ? "mrbbc_fiber_resume" : "mrbbc_fiber_yield") + "\" " + c.reg(a) + " " +
+           ca.argv + " " + ca.argc + "))");
+  } else if (fiber_alive) {
+    c.line("(eval (call void &\"mrbbc_fiber_alive\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (file_open) {
     c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + c.reg(blk_reg) + "))");
