@@ -11,6 +11,8 @@ extern "C" void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
 /* the lowered block dispatcher: a Symbol block (as &:name gives) does not reach it, so this test has no program blocks */
 extern "C" void mrbbc_user_yield(MV *, const MV *, MV *, long) { abort(); }
 
+extern "C" void native_c_gem_init(mrb_state *);
+
 static mrb_state M;
 
 /* NATIVE_GC_STRESS set to a non-empty value (run_native_gem.sh passes it as 1 or nothing) */
@@ -191,6 +193,19 @@ static void entry(MV *ret) {
   /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
   if (gc_stress()) mrbbc_gc_set_threshold(1);
   nfcx_state_init(&M);
+  native_c_gem_init(&M);
+  {
+    mrb_value arg = mrb_str_new_cstr(&M, "hello");
+    mrb_value stream = mrb_obj_new(&M, mrb_class_get(&M, "CStream"), 1, &arg);
+    mrb_value text = mrb_iv_get(&M, stream, sym("@c_text"));
+    check(RSTRING_LEN(text) == 5, "C and C++ share dynamically interned ivar names");
+    mrb_value part = mrb_funcall(&M, stream, "slice", 2, mrb_fixnum_value(1), mrb_fixnum_value(3));
+    check(RSTRING_LEN(part) == 3 && memcmp(RSTRING_PTR(part), "ell", 3) == 0,
+          "C gem parses arguments, slices a String and calls back into the runtime");
+    mrb_value io = mrb_obj_value(mrb_class_get(&M, "IO")), seek;
+    mrbbc_getmcnst(&seek, &io, "SEEK_SET");
+    check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
+  }
   define_natives();
 
   /* a native class and its methods, with optional arguments */

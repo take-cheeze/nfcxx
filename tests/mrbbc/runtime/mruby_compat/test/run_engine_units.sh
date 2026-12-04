@@ -16,7 +16,7 @@ trap 'rm -rf "$work"' EXIT
 cxx=${CXX:-g++}
 inc="-I$rt/mruby_compat -I$rt -I$rpg/include -I$rpg/mruby-rgss/src -I$rpg/mruby-lcf/src -I$rpg/3rd/uni-algo/include -I$rpg/3rd/stb"
 gen=$work/gen; mkdir -p "$gen"
-ruby "$rt/mruby_compat/gen_presym.rb" "$rt/mruby_compat/nfcx_presym.h" "$rpg/mruby-rgss/src" "$rpg/mruby-lcf/src" "$rpg/app/wio/src" "$rt/mruby_compat" >/dev/null
+ruby "$rt/mruby_compat/gen_presym.rb" "$rt/mruby_compat/nfcx_presym.h" "$rpg/mruby-rgss/src" "$rpg/mruby-lcf/src" "$rpg/app/wio/src" "$rt/mruby_compat" "$rpg/3rd/mruby-stringio/src" >/dev/null
 # the generated tables of the engine (bestfit932 and the shinonome font) come from the checkout's data
 (cd "$gen" && cp932_table=$rpg/data/unicode-mappings/bestfit932.txt ruby "$rpg/mruby-lcf/cp932_to_unicode.rb" >/dev/null)
 "$cxx" -std=c++17 -c -w $inc "$rpg/mruby-rgss/src/profiler.cxx" -o "$work/profiler.o"
