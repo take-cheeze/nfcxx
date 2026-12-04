@@ -453,6 +453,52 @@ module SymbolCache
     [[maybe_unused]] static mrb_value bc2cpp_lit_build(mrb_state* M, const uint16_t* code, const Bc2cppLitStr* s, const mrb_value* d) {
       return bc2cpp_lit_node(M, code, s, d);
     }
+    #ifdef MRB_WORD_BOXING
+    #define BC2CPP_ROM_VAL(w) { (uintptr_t)(w) }
+    #define BC2CPP_ROM_FIXNUM(n) BC2CPP_ROM_VAL(((uintptr_t)(intptr_t)(n) << MRB_FIXNUM_SHIFT) | WORDBOX_FIXNUM_FLAG)
+    #define BC2CPP_ROM_SYMV(s) BC2CPP_ROM_VAL(((uintptr_t)(s) << WORDBOX_SYMBOL_SHIFT) | WORDBOX_SYMBOL_FLAG)
+    #define BC2CPP_ROM_OBJV(p) BC2CPP_ROM_VAL(p)
+    #define BC2CPP_ROM_NIL BC2CPP_ROM_VAL(MRB_Qnil)
+    #define BC2CPP_ROM_FALSE BC2CPP_ROM_VAL(MRB_Qfalse)
+    #define BC2CPP_ROM_TRUE BC2CPP_ROM_VAL(MRB_Qtrue)
+    #ifdef MRB_STR_SINGLE_BYTE
+    #define BC2CPP_ROM_STR_FLAGS(ascii) (MRB_STR_NOFREE | ((ascii) ? MRB_STR_SINGLE_BYTE : MRB_STR_BINARY))
+    #else
+    #define BC2CPP_ROM_STR_FLAGS(ascii) (MRB_STR_NOFREE | ((ascii) ? 0u : MRB_STR_BINARY))
+    #endif
+    [[maybe_unused]] static inline mrb_value bc2cpp_persistent_str(
+        mrb_state* M, struct RString* obj, mrb_state** bound,
+        const char* data, mrb_ssize len, uint32_t flags) {
+      if (*bound != M) {
+        *bound = M;
+        obj->c = M->string_class;
+        obj->tt = MRB_TT_STRING;
+        obj->gc_color = 7; /* MRB_GC_RED */
+        obj->frozen = 1;
+        obj->flags = flags;
+        obj->as.heap.len = len;
+        obj->as.heap.aux.capa = len;
+        obj->as.heap.ptr = const_cast<char*>(data);
+      }
+      return mrb_obj_value(obj);
+    }
+    [[maybe_unused]] static inline mrb_value bc2cpp_persistent_ary(
+        mrb_state* M, struct RArray* obj, mrb_state** bound,
+        const mrb_value* data, mrb_ssize len) {
+      if (*bound != M) {
+        *bound = M;
+        obj->c = M->array_class;
+        obj->tt = MRB_TT_ARRAY;
+        obj->gc_color = 7; /* MRB_GC_RED */
+        obj->frozen = 1;
+        obj->flags = 0; /* !ARY_EMBED_P, !ARY_SHARED_P */
+        obj->as.heap.len = len;
+        obj->as.heap.aux.capa = len;
+        obj->as.heap.ptr = const_cast<mrb_value*>(data);
+      }
+      return mrb_obj_value(obj);
+    }
+    #endif
   CPP
 
   # OWNER_CALL, with OWNER_CALL_ICACHE compiled out when BC2CPP_OWNER_ICACHE=0.
