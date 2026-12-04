@@ -4093,6 +4093,30 @@ static MV new_match(const MV *s, const OnigRegion *region) {
   return ptr_value(MRBBC_MATCH, m);
 }
 
+/* A MatchData of the subject s (a String the caller copied and no one mutates) without a copy of its bytes: the block forms
+ * of sub, gsub and scan make one per match, and the shared subject keeps that linear in the matches. */
+static MV new_match_shared(const MV *s, const OnigRegion *region) {
+  MMatch *m;
+  long k, n = region->num_regs;
+  m = gc_alloc(GC_MATCH, sizeof *m);
+  m->str = *s;
+  m->n = n;
+  m->pos = alloc(sizeof(long) * 2 * (size_t)n);
+  for (k = 0; k < n; k++) {
+    m->pos[2 * k] = region->beg[k];
+    m->pos[2 * k + 1] = region->end[k];
+  }
+  return ptr_value(MRBBC_MATCH, m);
+}
+
+/* The last match ($~): a MatchData or nil (last_match_ready 0 is nil too). A root of the collector (mark_roots). */
+static MV last_match_v;
+static int last_match_ready = 0;
+static void set_last_match(const MV *m) {
+  last_match_v = *m;
+  last_match_ready = 1;
+}
+
 /* group k of a MatchData (m): a new String of its bytes, or nil when the group did not match */
 static MV match_group(const MV *m, long k) {
   const MMatch *x = match_of(m);
@@ -4186,11 +4210,16 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   mark = gc_protect(&text);
   region = onig_region_new();
   at = regex_search(rx_of(rxv), &text, 0, region);
+  if (which != MRBBC_RX_MATCH_P) {
+    /* =~, === and match set the last match ($~), nil when there is none; match? does not */
+    MV m = at >= 0 ? new_match(&text, region) : nil_value();
+    set_last_match(&m);
+  }
   switch (which) {
     case MRBBC_RX_EQQ:
     case MRBBC_RX_MATCH_P: out = bool_value(at >= 0); break;
     case MRBBC_RX_MATCH_OP: out = at >= 0 ? int_value(at) : nil_value(); break;
-    default: out = at >= 0 ? new_match(&text, region) : nil_value(); break;
+    default: out = last_match_v; break;
   }
   onig_region_free(region, 1);
   gc_unprotect(mark);
@@ -8245,8 +8274,10 @@ static int64_t utf8_decode(const unsigned char *p, long n, long *pos) {
  * U: a UTF-8 code point. Floats: e (32-bit little-endian), E (64-bit little-endian), g G (big-endian), f F (32-bit native),
  * d D (64-bit native). x: a NUL byte (pack) or a skipped byte (unpack). Each takes a count or * (every remaining element, or
  * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
- * H and h (pack only): a String of hex digits; m (pack only): base64. Other directives (the String ones a A Z B b M u w, @ X, P p) are not lowered. */
-typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star; } PackDir;
+ * H and h (pack only): a String of hex digits; m (pack only): base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
+ * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
+ * Other directives (B b M u w, @ X, P p) are not lowered. */
+typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
 
 /* The next directive of fmt at *pos (0 at the end). */
 static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
@@ -8275,6 +8306,7 @@ static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
     case 'x': d->size = 1; break;
     case 'H': case 'h': d->size = 0; break; /* a hex String (pack only): its count is of nibbles */
     case 'm': d->size = 0; break; /* base64 of a String (pack only): its count is the bytes of a line */
+    case 'a': case 'A': case 'Z': d->size = 1; d->str = 1; break;
     default:
       snprintf(msg, sizeof msg, "pack/unpack directive '%c' is not lowered yet", d->ch);
       mrbbc_raise("NotImplementedError", msg);
@@ -8328,6 +8360,24 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
     long count = d.star ? (d.ch == 'x' ? 0 : ary_of(recv)->len - item) : d.count;
     if (first && d.ch == 'U') enc = MRBBC_ENC_UTF8;
     first = 0;
+    if (d.str) {
+      /* a, A, Z: one String element, its bytes cut or padded to the width */
+      const MV *v;
+      long have, width, pad;
+      if (item >= ary_of(recv)->len) mrbbc_raise("ArgumentError", "too few arguments");
+      v = &ary_of(recv)->items[item++];
+      if (tag_of(v) != MRBBC_STR) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+        mrbbc_raise("TypeError", msg);
+      }
+      have = str_of(v)->len;
+      width = d.star ? have + (d.ch == 'Z' ? 1 : 0) : d.count;
+      if (have > width) have = width;
+      mrbbc_str_append(&out, str_of(v)->p, have);
+      for (pad = have; pad < width; pad++) mrbbc_str_append(&out, d.ch == 'A' ? " " : "", 1);
+      continue;
+    }
     if (d.ch == 'm') {
       /* one String in base64 (RFC 2045): lines of count / 3 * 3 bytes (45 for a count under 3 or none), each ended by a
        * newline; m0 is one unbroken line */
@@ -8463,6 +8513,26 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
       snprintf(msg, sizeof msg, "unpack directive '%c' is not lowered yet", d.ch);
       mrbbc_raise("NotImplementedError", msg);
     }
+    if (d.str) {
+      /* a, A, Z: one ASCII-8BIT String of the next count bytes (* the rest) */
+      long n = d.star ? s->len - at : d.count, keep;
+      MV v;
+      if (n > s->len - at) n = s->len - at;
+      keep = n;
+      if (d.ch == 'Z') {
+        long z;
+        for (z = 0; z < n && s->p[at + z] != '\0'; z++) {}
+        keep = z;
+        if (d.star && z < n) n = z + 1;
+      } else if (d.ch == 'A') {
+        while (keep > 0 && (s->p[at + keep - 1] == ' ' || s->p[at + keep - 1] == '\0')) keep--;
+      }
+      v = new_str_enc(MRBBC_ENC_BINARY, s->p + at, keep);
+      at += n;
+      if (one) { *first = v; return; }
+      mrbbc_ary_push(out, &v);
+      continue;
+    }
     if (d.ch == 'x') {
       long count = d.star ? 0 : d.count;
       if (at + count > s->len) mrbbc_raise("ArgumentError", "x outside of string");
@@ -8478,8 +8548,7 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
           v = int_value(utf8_decode((const unsigned char *)s->p, s->len, &at));
         }
       } else if (at + d.size > s->len) {
-        if (d.star) break;
-        at = s->len;
+        if (d.star) break;  /* the bytes left stay for the next directive (CRuby and mruby read them there) */
       } else {
         uint64_t w = 0;
         int b;
@@ -9365,7 +9434,6 @@ void mrbbc_set_args(int argc, char **argv) {
   host_args = nil_value();
 }
 
-#if MRBBC_LIBUV
 static MClass *host_class(const char *name) {
   MClass *c = find_class(name);
   if (c == NULL) {
@@ -9379,7 +9447,6 @@ static MClass *host_class(const char *name) {
   }
   return c;
 }
-#endif
 
 static int host_constant(MV *dst, const char *name) {
   if (strcmp(name, "STDIN") == 0 || strcmp(name, "STDOUT") == 0 || strcmp(name, "STDERR") == 0) {
@@ -9407,7 +9474,11 @@ static int host_constant(MV *dst, const char *name) {
   name = strcmp(name, "File") == 0 ? "File" : strcmp(name, "Dir") == 0 ? "Dir" : "IO";
   set_obj(dst, MRBBC_CLS, host_class(name));
 #else
-  (void)dst;
+  /* File's path methods (extname, basename) need no host: the class is there, and its I/O raises in mrbbc_host_send */
+  if (strcmp(name, "File") == 0) {
+    set_obj(dst, MRBBC_CLS, host_class("File"));
+    return 1;
+  }
   mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
 #endif
   return 1;
@@ -10204,6 +10275,7 @@ static void mark_roots(void) {
   mark_value(&main_value);
   for (i = 0; i < (size_t)owners_n; i++) mark_obj(owners[i]);
   mark_value(&unwind_value);
+  if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);
   for (i = 0; i < (size_t)errinfo_n; i++) mark_value(&errinfo_stack[i]);
   mark_value(&host_args);
@@ -10833,6 +10905,588 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
   }
 }
 
+/* ---- the last match ($~, $1..$9, $&, $`, $', $+) ---- */
+void mrbbc_match_global(MV *dst, int which) {
+  const MMatch *m;
+  long k;
+  if (!last_match_ready || tag_of(&last_match_v) != MRBBC_MATCH) {
+    *dst = nil_value();
+    return;
+  }
+  if (which == MRBBC_MG_MATCH) {
+    *dst = last_match_v;
+    return;
+  }
+  m = match_of(&last_match_v);
+  if (which >= 0) {
+    *dst = which < m->n ? match_group(&last_match_v, which) : nil_value();
+    return;
+  }
+  if (which == MRBBC_MG_PRE) {
+    *dst = new_str_enc(str_of(&m->str)->enc, str_of(&m->str)->p, m->pos[0]);
+    return;
+  }
+  if (which == MRBBC_MG_POST) {
+    *dst = new_str_enc(str_of(&m->str)->enc, str_of(&m->str)->p + m->pos[1], str_of(&m->str)->len - m->pos[1]);
+    return;
+  }
+  /* $+: the last group that matched (CRuby's rb_reg_last_paren_match), nil without one */
+  for (k = m->n - 1; k > 0 && m->pos[2 * k] < 0; k--) {}
+  *dst = k > 0 ? match_group(&last_match_v, k) : nil_value();
+}
+
+/* sub, gsub, sub! and gsub! of the String recv with pat and a block (blk), or (blk NULL) sub! and gsub! with the String repl.
+ * The block gets each matched String, with $~ set to its match; its value's to_s replaces the match. The bang forms change
+ * recv in place and give nil when nothing matched. The subject is a copy of recv, so a block that changes recv does not move
+ * the search. A block that unwinds (break, a nonlocal return, an exception) stops the method; dst is not written then. */
+static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl, const MV *blk, int global, int bang) {
+  MV roots[9];
+  MrbbcGCFrame frame;
+  const MV *rxv;
+  OnigRegion *region;
+  Buf b = BUF_INIT;
+  long last = 0, len;
+  int matched = 0, stop = 0;
+  unsigned char enc = str_of(recv)->enc;
+  if (blk == NULL && tag_of(repl) != MRBBC_STR)
+    mrbbc_raise("NotImplementedError", "a sub! or gsub! replacement that is not a String is not lowered yet");
+  if (blk != NULL && tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "sub or gsub with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 9);
+  roots[0] = *recv;
+  roots[1] = new_str_enc(enc, str_of(recv)->p, str_of(recv)->len);  /* the subject */
+  roots[2] = nil_value();
+  rxv = pattern_regexp(pat, &roots[2]);
+  if (rxv == pat) roots[2] = *pat;
+  rxv = &roots[2];
+  roots[3] = blk ? *blk : nil_value();
+  roots[4] = nil_value();  /* argv[0] of a yield: the receiver slot; argv[1]: roots[5] */
+  roots[7] = blk ? nil_value() : *repl;
+  len = str_of(&roots[1])->len;
+  region = onig_region_new();
+  while (regex_search(rx_of(rxv), &roots[1], last, region) >= 0) {
+    long beg = region->beg[0], end = region->end[0];
+    matched = 1;
+    buf_put(&b, str_of(&roots[1])->p + last, (size_t)(beg - last));
+    if (blk) {
+      roots[8] = new_match_shared(&roots[1], region);
+      set_last_match(&roots[8]);
+      roots[5] = new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg);
+      mrbbc_yield(&roots[6], &roots[3], &roots[4], 1);
+      if (mrbbc_unwinding()) { stop = 1; break; }
+      roots[6] = to_s_string(&roots[6]);
+      if (mrbbc_unwinding()) { stop = 1; break; }
+      buf_put(&b, str_of(&roots[6])->p, (size_t)str_of(&roots[6])->len);
+    } else {
+      expand_replacement(&b, str_of(&roots[7]), str_of(&roots[1])->p, region);
+    }
+    last = end;
+    if (!global) break;
+    if (beg == end) {
+      long step;
+      if (end >= len) break;
+      step = utf8_step(str_of(&roots[1])->p + end, str_of(&roots[1])->p + len);
+      buf_put(&b, str_of(&roots[1])->p + end, (size_t)step);
+      last = end + step;
+    }
+  }
+  onig_region_free(region, 1);
+  if (stop) {
+    buf_release(&b);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (!matched && blk) {
+    MV none = nil_value();
+    set_last_match(&none);
+  }
+  if (!matched) {
+    buf_release(&b);
+    /* sub gives the receiver itself (as mrbbc_str_sub does), gsub a copy, and the bang forms nil */
+    roots[6] = bang ? nil_value() : global ? new_str_enc(enc, str_of(&roots[1])->p, len) : roots[0];
+  } else {
+    buf_put(&b, str_of(&roots[1])->p + last, (size_t)(len - last));
+    if (bang) {
+      check_mutable(&roots[0]);
+      mrbbc_str_resize(&roots[0], 0);
+      mrbbc_str_append(&roots[0], b.p ? b.p : "", (long)b.n);
+      roots[6] = roots[0];
+    } else {
+      roots[6] = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
+    }
+    buf_release(&b);
+  }
+  *dst = roots[6];
+  mrbbc_gc_leave(&frame);
+}
+
+/* scan(pat) { |m| }: each match yields the matched String, or the Array of its groups when the pattern has any, with $~ set
+ * to the match; the receiver. */
+static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) {
+  MV roots[9];
+  MrbbcGCFrame frame;
+  const MV *rxv;
+  OnigRegion *region;
+  long last = 0, len, k;
+  int stop = 0, matched = 0;
+  unsigned char enc = str_of(recv)->enc;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "scan with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 9);
+  roots[0] = *recv;
+  roots[1] = new_str_enc(enc, str_of(recv)->p, str_of(recv)->len);
+  roots[2] = nil_value();
+  rxv = pattern_regexp(pat, &roots[2]);
+  if (rxv == pat) roots[2] = *pat;
+  rxv = &roots[2];
+  roots[3] = *blk;
+  roots[4] = nil_value();
+  len = str_of(&roots[1])->len;
+  region = onig_region_new();
+  for (;;) {
+    long from = last, beg, end;
+    if (regex_search(rx_of(rxv), &roots[1], from, region) < 0) break;
+    matched = 1;
+    beg = region->beg[0];
+    end = region->end[0];
+    roots[8] = new_match_shared(&roots[1], region);
+    set_last_match(&roots[8]);
+    if (region->num_regs == 1) {
+      roots[5] = new_str_enc(enc, str_of(&roots[1])->p + beg, end - beg);
+    } else {
+      roots[5] = new_ary_value(region->num_regs - 1);
+      for (k = 1; k < region->num_regs; k++) {
+        roots[7] = group_str(&roots[1], region, k);
+        mrbbc_ary_push(&roots[5], &roots[7]);
+      }
+    }
+    mrbbc_yield(&roots[6], &roots[3], &roots[4], 1);
+    if (mrbbc_unwinding()) { stop = 1; break; }
+    if (beg == end) last = len > end ? end + utf8_step(str_of(&roots[1])->p + from, str_of(&roots[1])->p + len) : end + 1;
+    else last = end;
+  }
+  onig_region_free(region, 1);
+  if (!stop) {
+    if (!matched) {
+      MV none = nil_value();
+      set_last_match(&none);
+    }
+    *dst = roots[0];
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+static void str_sub_blk(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
+  char msg[96];
+  if (nargs != 1) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (which == MRBBC_B_SCAN) {
+    str_scan_blk(dst, recv, &args[0], blk);
+    return;
+  }
+  if (which == MRBBC_B_SUB_BANG || which == MRBBC_B_GSUB_BANG) check_mutable(recv);
+  str_sub_core(dst, recv, &args[0], NULL, blk, which == MRBBC_B_GSUB || which == MRBBC_B_GSUB_BANG,
+               which == MRBBC_B_SUB_BANG || which == MRBBC_B_GSUB_BANG);
+}
+
+/* Array#zip(*others): the Array of [self[i], other1[i], ...] for each index of self (nil past an other's end); with a block
+ * (blk not NULL), each such Array is yielded and the result is nil. The others must be Arrays. */
+static void ary_zip(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk) {
+  MV roots[7];
+  MrbbcGCFrame frame;
+  long i, j, n;
+  char msg[160];
+  if (tag_of(recv) != MRBBC_ARY) no_method("zip", recv);
+  for (j = 0; j < nargs; j++) {
+    if (tag_of(&args[j]) != MRBBC_ARY) {
+      snprintf(msg, sizeof msg, "zip of %s (not an Array) is not lowered yet", type_text(&args[j]));
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (blk != NULL && tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "zip with a block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 7);
+  roots[0] = *recv;
+  roots[1] = blk ? *blk : nil_value();
+  roots[4] = nil_value();
+  n = ary_of(&roots[0])->len;
+  roots[2] = blk ? nil_value() : new_ary_value(n);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = new_ary_value(nargs + 1);
+    ary_of(&roots[5])->items[ary_of(&roots[5])->len++] = ary_of(&roots[0])->items[i];
+    for (j = 0; j < nargs; j++) {
+      const MAry *o = ary_of(&args[j]);
+      ary_of(&roots[5])->items[ary_of(&roots[5])->len++] = i < o->len ? o->items[i] : nil_value();
+    }
+    if (blk) {
+      mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+      if (mrbbc_unwinding()) break;
+    } else {
+      mrbbc_ary_push(&roots[2], &roots[5]);
+    }
+  }
+  if (!mrbbc_unwinding()) *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* The start and count of a Range of Integers within len items (as range_slice resolves it): 0 when the start is outside. */
+static int range_span(const MV *rv, long len, long *start, long *count) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  int64_t first, end;
+  if ((tag_of(&r->first) != MRBBC_INT && tag_of(&r->first) != MRBBC_NIL) ||
+      (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
+    mrbbc_raise("NotImplementedError", "a Range of this kind as an index is not lowered yet");
+  first = tag_of(&r->first) == MRBBC_NIL ? 0 : int_of(&r->first);
+  if (first < 0) first += len;
+  if (first < 0 || first > len) return 0;
+  if (tag_of(&r->last) == MRBBC_NIL) end = len;
+  else {
+    end = int_of(&r->last);
+    if (end < 0) end += len;
+    if (end >= len) end = len;
+    else if (!r->exclude) end++;
+  }
+  if (end < first) end = first;
+  *start = (long)first;
+  *count = (long)(end - first);
+  return 1;
+}
+
+/* slice!(index), slice!(start, length) and slice!(range) of a String (its bytes: a UTF-8 String with a non-ASCII byte is not
+ * lowered) or an Array: the part [] gives, removed from the receiver; nil (and nothing removed) when [] gives nil. */
+static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs) {
+  int is_str = tag_of(recv) == MRBBC_STR;
+  long len, start = 0, count = 0, i;
+  char msg[96];
+  MV out;
+  if (!is_str && tag_of(recv) != MRBBC_ARY) no_method("slice!", recv);
+  if (nargs < 1 || nargs > 2) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  check_mutable(recv);
+  if (is_str) {
+    const MStr *t = str_of(recv);
+    if (t->enc == MRBBC_ENC_UTF8) {
+      for (i = 0; i < t->len; i++)
+        if ((unsigned char)t->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#slice! of a non-ASCII String is not lowered yet");
+    }
+    len = t->len;
+  } else {
+    len = ary_of(recv)->len;
+  }
+  if (nargs == 1 && tag_of(&args[0]) == MRBBC_RANGE) {
+    if (!range_span(&args[0], len, &start, &count)) { *dst = nil_value(); return; }
+  } else if (nargs == 1) {
+    if (is_str && tag_of(&args[0]) != MRBBC_INT && tag_of(&args[0]) != MRBBC_FLT)
+      mrbbc_raise("NotImplementedError", "String#slice! of a String or Regexp is not lowered yet");
+    start = (long)int_arg(&args[0]);
+    if (start < 0) start += len;
+    if (start < 0 || start >= len) { *dst = nil_value(); return; }
+    count = 1;
+    if (!is_str) {
+      /* Array#slice!(index) gives the element itself */
+      MAry *a = ary_of(recv);
+      MV removed = a->items[start];
+      memmove(a->items + start, a->items + start + 1, sizeof(MV) * (size_t)(len - start - 1));
+      a->len = len - 1;
+      *dst = removed;
+      return;
+    }
+  } else {
+    start = (long)int_arg(&args[0]);
+    count = (long)int_arg(&args[1]);
+    if (start < 0) start += len;
+    if (start < 0 || start > len || count < 0) { *dst = nil_value(); return; }
+    if (count > len - start) count = len - start;
+  }
+  if (is_str) {
+    MStr *t = str_of(recv);
+    out = new_str_enc(t->enc, t->p + start, count);
+    t = str_of(recv);
+    memmove(t->p + start, t->p + start + count, (size_t)(len - start - count));
+    t->len = len - count;
+    t->p[t->len] = '\0';
+  } else {
+    MAry *a;
+    out = new_ary_value(count);
+    a = ary_of(recv);
+    for (i = 0; i < count; i++) ary_of(&out)->items[ary_of(&out)->len++] = a->items[start + i];
+    memmove(a->items + start, a->items + start + count, sizeof(MV) * (size_t)(len - start - count));
+    a->len = len - count;
+  }
+  *dst = out;
+}
+
+static void ary_reverse_range(MV *items, long lo, long hi) {
+  while (lo < hi) {
+    MV t = items[lo];
+    items[lo++] = items[--hi];
+    items[hi] = t;
+  }
+}
+
+/* tr's character list of a set: its bytes in order with the ranges (a-z) expanded and a backslash taking the next byte as
+ * it is; *neg when it starts with ^ and has more (a negated set, from only). An ASCII set only. The list is out (cap bytes). */
+static long tr_list(const MStr *set, unsigned char *out, long cap, int *neg, int from) {
+  long i = 0, n = 0;
+  *neg = 0;
+  for (i = 0; i < set->len; i++)
+    if ((unsigned char)set->p[i] >= 0x80) mrbbc_raise("NotImplementedError", "String#tr with a non-ASCII set is not lowered yet");
+  i = 0;
+  if (from && set->len > 1 && set->p[0] == '^') { *neg = 1; i = 1; }
+  while (i < set->len) {
+    unsigned char lo = (unsigned char)set->p[i], hi;
+    int c;
+    if (lo == '\\' && i + 1 < set->len) lo = (unsigned char)set->p[++i];
+    hi = lo;
+    if (i + 2 < set->len && set->p[i + 1] == '-') {
+      hi = (unsigned char)set->p[i + 2];
+      if (lo > hi) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "invalid range \"%c-%c\" in string transliteration", lo, hi);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      i += 3;
+    } else {
+      i++;
+    }
+    for (c = lo; c <= hi; c++) {
+      if (n == cap) mrbbc_raise("NotImplementedError", "String#tr with a set this long is not lowered yet");
+      out[n++] = (unsigned char)c;
+    }
+  }
+  return n;
+}
+
+/* tr (squeeze 0) and tr_s (squeeze 1) of the String recv from the set from to the list to (the last of to stands for the
+ * positions past its end; an empty to deletes). A multi-byte character is in a negated set only. The bang forms change recv
+ * and give nil when nothing changed. */
+static void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang) {
+  enum { TR_KEEP = -1, TR_DELETE = -2 };
+  unsigned char fl[4096], tl[4096];
+  int map[256], neg, tneg, prev = -3;
+  long nf, nt, i;
+  const MStr *s;
+  Buf b = BUF_INIT;
+  char msg[160];
+  int changed = 0, multi;
+  const MV *bad = tag_of(from) != MRBBC_STR ? from : tag_of(to) != MRBBC_STR ? to : NULL;
+  if (tag_of(recv) != MRBBC_STR) no_method(squeeze ? (bang ? "tr_s!" : "tr_s") : (bang ? "tr!" : "tr"), recv);
+  if (bad) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(bad));
+    mrbbc_raise("TypeError", msg);
+  }
+  nf = tr_list(str_of(from), fl, (long)sizeof fl, &neg, 1);
+  nt = tr_list(str_of(to), tl, (long)sizeof tl, &tneg, 0);
+  for (i = 0; i < 256; i++) map[i] = TR_KEEP;
+  if (neg) {
+    int in[256] = {0};
+    for (i = 0; i < nf; i++) in[fl[i]] = 1;
+    for (i = 0; i < 256; i++)
+      if (!in[i]) map[i] = nt ? tl[nt - 1] : TR_DELETE;
+  } else {
+    for (i = 0; i < nf; i++)
+      if (map[fl[i]] == TR_KEEP) map[fl[i]] = nt ? tl[i < nt ? i : nt - 1] : TR_DELETE;
+  }
+  /* a multi-byte character (UTF-8): what a byte outside the ASCII set maps to, which only a negated set changes */
+  multi = neg ? (nt ? tl[nt - 1] : TR_DELETE) : TR_KEEP;
+  s = str_of(recv);
+  for (i = 0; i < s->len;) {
+    long span = str_char_span(s, i);
+    int m = span == 1 ? map[(unsigned char)s->p[i]] : multi;
+    if (m == TR_KEEP) {
+      buf_put(&b, s->p + i, (size_t)span);
+      prev = -3;
+    } else {
+      changed = 1;
+      if (m != TR_DELETE && !(squeeze && prev == m)) buf_char(&b, (char)m);
+      prev = m == TR_DELETE ? prev : m;
+    }
+    i += span;
+  }
+  if (bang) {
+    if (!changed) {
+      buf_release(&b);
+      *dst = nil_value();
+      return;
+    }
+    check_mutable(recv);
+    mrbbc_str_resize((MV *)recv, 0);
+    mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+    *dst = *recv;
+    return;
+  }
+  {
+    MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+    *dst = out;
+  }
+}
+
+/* File.extname and File.basename of a path (Strings; / separates). */
+static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext) {
+  const MStr *s;
+  long end, start, i;
+  char msg[160];
+  if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method(ext ? "extname" : "basename", recv);
+  if (tag_of(path) != MRBBC_STR) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(path));
+    mrbbc_raise("TypeError", msg);
+  }
+  s = str_of(path);
+  end = s->len;
+  while (end > 1 && s->p[end - 1] == '/') end--;  /* trailing separators (a path of only / keeps one) */
+  start = end;
+  while (start > 0 && s->p[start - 1] != '/') start--;
+  if (start == end && end > 0) start = end - 1;    /* "/" */
+  if (!ext) {
+    *dst = new_str_enc(s->enc, s->p + start, end - start);
+    return;
+  }
+  /* the extension: from the last dot of the base name, its leading dots skipped ("" when there is none) */
+  while (start < end && s->p[start] == '.') start++;
+  for (i = end - 1; i >= start && s->p[i] != '.'; i--) {}
+  if (i < start) *dst = new_str_enc(s->enc, "", 0);
+  else *dst = new_str_enc(s->enc, s->p + i, end - i);
+}
+
+void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
+  char msg[160];
+  long i, n;
+  switch (which) {
+    case MRBBC_X_SLICE_BANG:
+      slice_bang(dst, recv, args, nargs);
+      return;
+    case MRBBC_X_ROTATE:
+    case MRBBC_X_ROTATE_BANG: {
+      int64_t by = 1, k;
+      MAry *a;
+      if (tag_of(recv) != MRBBC_ARY) no_method(which == MRBBC_X_ROTATE ? "rotate" : "rotate!", recv);
+      if (nargs > 1) {
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (nargs == 1) by = int_arg(&args[0]);
+      if (which == MRBBC_X_ROTATE_BANG) check_mutable(recv);
+      n = ary_of(recv)->len;
+      k = n > 0 ? ((by % n) + n) % n : 0;
+      if (which == MRBBC_X_ROTATE_BANG) {
+        /* in place, by three reversals: no allocation */
+        a = ary_of(recv);
+        if (k != 0) {
+          ary_reverse_range(a->items, 0, (long)k);
+          ary_reverse_range(a->items, (long)k, n);
+          ary_reverse_range(a->items, 0, n);
+        }
+        *dst = *recv;
+        return;
+      }
+      {
+        MV out = new_ary_value(n);
+        a = ary_of(recv);
+        for (i = 0; i < n; i++) ary_of(&out)->items[i] = a->items[(i + k) % n];
+        ary_of(&out)->len = n;
+        *dst = out;
+      }
+      return;
+    }
+    case MRBBC_X_UNSHIFT:
+    case MRBBC_X_UNSHIFT_SPLAT: {
+      MV copy = nil_value();
+      const MV *src = args;
+      MAry *a;
+      int mark;
+      if (tag_of(recv) != MRBBC_ARY) no_method("unshift", recv);
+      check_mutable(recv);
+      if (which == MRBBC_X_UNSHIFT_SPLAT) {
+        /* the splat's elements, copied first (they may be the receiver's own, which the move below shifts) */
+        if (tag_of(&args[0]) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "unshift of a splat of this kind is not lowered yet");
+        n = ary_of(&args[0])->len;
+        copy = new_ary_value(n);
+        for (i = 0; i < n; i++) ary_of(&copy)->items[i] = ary_of(&args[0])->items[i];
+        ary_of(&copy)->len = n;
+      } else {
+        n = nargs;
+      }
+      mark = gc_protect(&copy);
+      a = ary_of(recv);
+      if (n > 0) {
+        ary_reserve(a, a->len + n);
+        if (which == MRBBC_X_UNSHIFT_SPLAT) src = ary_of(&copy)->items;
+        memmove(a->items + n, a->items, sizeof(MV) * (size_t)a->len);
+        for (i = 0; i < n; i++) a->items[i] = src[i];
+        a->len += n;
+      }
+      gc_unprotect(mark);
+      *dst = *recv;
+      return;
+    }
+    case MRBBC_X_TR:
+    case MRBBC_X_TR_BANG:
+    case MRBBC_X_TR_S:
+    case MRBBC_X_TR_S_BANG:
+      if (nargs != 2) {
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 2)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      str_tr(dst, recv, &args[0], &args[1], which == MRBBC_X_TR_S || which == MRBBC_X_TR_S_BANG,
+             which == MRBBC_X_TR_BANG || which == MRBBC_X_TR_S_BANG);
+      return;
+    case MRBBC_X_ZIP:
+      ary_zip(dst, recv, args, nargs, NULL);
+      return;
+    case MRBBC_X_TRANSPOSE: {
+      MV roots[3];
+      MrbbcGCFrame frame;
+      long rows, cols = 0, r;
+      if (tag_of(recv) != MRBBC_ARY) no_method("transpose", recv);
+      rows = ary_of(recv)->len;
+      for (r = 0; r < rows; r++) {
+        const MV *row = &ary_of(recv)->items[r];
+        if (tag_of(row) != MRBBC_ARY) {
+          snprintf(msg, sizeof msg, "no implicit conversion of %s into Array", type_text(row));
+          mrbbc_raise("TypeError", msg);
+        }
+        if (r == 0) cols = ary_of(row)->len;
+        else if (ary_of(row)->len != cols) {
+          snprintf(msg, sizeof msg, "element size differs (%ld should be %ld)", ary_of(row)->len, cols);
+          mrbbc_raise("IndexError", msg);
+        }
+      }
+      mrbbc_gc_enter(&frame, roots, 3);
+      roots[0] = *recv;
+      roots[1] = new_ary_value(cols);
+      for (i = 0; i < cols; i++) {
+        roots[2] = new_ary_value(rows);
+        for (r = 0; r < rows; r++) ary_of(&roots[2])->items[r] = ary_of(&ary_of(&roots[0])->items[r])->items[i];
+        ary_of(&roots[2])->len = rows;
+        ary_of(&roots[1])->items[ary_of(&roots[1])->len++] = roots[2];
+      }
+      *dst = roots[1];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    case MRBBC_X_EXTNAME:
+    case MRBBC_X_BASENAME:
+      if (nargs != 1) mrbbc_raise("NotImplementedError", "this File path call form is not lowered yet");
+      file_path_fn(dst, recv, &args[0], which == MRBBC_X_EXTNAME);
+      return;
+    case MRBBC_X_SUB_BANG:
+    case MRBBC_X_GSUB_BANG:
+      if (tag_of(recv) != MRBBC_STR) no_method(which == MRBBC_X_SUB_BANG ? "sub!" : "gsub!", recv);
+      if (nargs != 2) {
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 2)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      check_mutable(recv);
+      str_sub_core(dst, recv, &args[0], &args[1], NULL, which == MRBBC_X_GSUB_BANG, 1);
+      return;
+    default:
+      mrbbc_raise("NotImplementedError", "this method is not lowered yet");
+  }
+}
+
 /* The block's comparison of two elements (sort { |a, b| ... }): the sign of its Integer or Float result. nil (or any other
  * value) is the ArgumentError of CRuby's failed comparison. *stop is set when the block unwinds. */
 static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
@@ -10855,11 +11509,21 @@ static int blk_compare(MV *roots, const MV *x, const MV *y, int *stop) {
  * rooted in roots[]; a yield that unwinds (break, a nonlocal return, an exception) stops the method, and the lowered code's
  * block site takes over. */
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
-  static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step", "each_slice"};
+  static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
+                                      "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
+  if (which >= MRBBC_B_SUB && which <= MRBBC_B_SCAN) {
+    if (tag_of(recv) != MRBBC_STR) no_method(names[which], recv);
+    str_sub_blk(dst, recv, blk, args, nargs, which);
+    return;
+  }
+  if (which == MRBBC_B_ZIP) {
+    ary_zip(dst, recv, args, nargs, blk);
+    return;
+  }
   if (tag_of(blk) != MRBBC_BLK) {
     char msg[128];
     snprintf(msg, sizeof msg, "%s with a block of this kind is not lowered yet", names[which]);

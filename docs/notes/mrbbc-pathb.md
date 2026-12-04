@@ -1214,6 +1214,20 @@ A limit of one returns the unsplit receiver (or an empty array for an empty rece
 Positions are byte offsets, and an empty match steps
 over one UTF-8 character, as mruby-onig does. The string methods follow mruby-onig's loops (the split is MRI's).
 
+The block forms are lowered too (`mrbbc_blk_misc`): `sub`, `gsub`, `sub!` and `gsub!` of a pattern with a block (the block
+gets each matched String and its value's `to_s` replaces the match; the bang forms change the receiver and give nil when
+nothing matched), and `scan` with a block (each match yields the matched String, or the Array of its groups; the receiver).
+`sub!` and `gsub!` with a String replacement are lowered as well (`mrbbc_send_more`). The search runs on a copy of the
+receiver, so a block that changes the receiver does not move it; each match's MatchData shares that copy, so a gsub with a
+block stays linear in its matches.
+
+The last match: `=~`, `match`, `===` and the block forms above set it (nil when there is no match; `match?` and the blockless
+sub, gsub and scan leave it alone), and `$~`, `$1`..`$9`, `$&`, `` $` ``, `$'` and `$+` read it (`mrbbc_match_global`;
+`$+` is the last group that matched, as CRuby's). It is one state for the whole program, as mruby-onig-regexp's globals
+are, not one per method frame as CRuby's `$~` is: a method called between a match and a read of `$1` that matches again
+changes what the caller reads. `regex_block_forms.rb` checks these against CRuby (`.want`: mruby-onig's `$+` is the last group
+even when it did not match).
+
 Lowered String builtins (`mrbbc_str_fn`): `include?`, `start_with?` and `end_with?` (any count of String arguments),
 `delete_prefix` and `delete_suffix` (one String), `chomp` (no separator, or one String separator), `strip`, `lstrip` and
 `rstrip`, `bytesize`, `ord` (the first byte, `ArgumentError` for an empty string), `valid_encoding?` (the bytes walked as
@@ -1242,11 +1256,31 @@ its pending nonlocal returns), and zero-argument `Array#pop` (nil when empty, Fr
 when empty). The counted pop form is still refused. The element being compared by `include?` is rooted independently
 so its equality method can mutate the receiver. The existing equality limitations still apply, including Hash equality.
 
-Refused: a block form of sub, gsub, scan, and split (the lowering refuses it), the bang String mutators (`chomp!`,
-`strip!`, `delete_prefix!`), a `byteslice` with a Range, `$~` and `$1` (a global the lowering keeps
-nowhere), `Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
+Refused: a block form of split, a Hash replacement, the assignment of `$~`, a `byteslice` with a Range,
+`Regexp.escape` and the other class methods, a named group reference (`\k<name>`), and
 `split(" ")`. A Hash or a non-String replacement, and `=~`, `match` and `match?` with a String pattern, raise
 NotImplementedError at run time (mruby compiles the String as a Regexp there, which is not lowered).
+
+### Builtins of any argument count (`mrbbc_send_more`)
+
+The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_builtins.rb` checks them against mruby):
+
+- `slice!(index)`, `slice!(start, length)` and `slice!(range)` of an Array or a String (the part `[]` gives, removed from the
+  receiver; nil and nothing removed when `[]` gives nil). A String's positions are bytes: a UTF-8 String with a non-ASCII
+  byte, and a String or Regexp argument, raise NotImplementedError.
+- `Array#rotate` and `rotate!` (an optional count, negative or past the length too): `rotate!` works in place by three
+  reversals, with no allocation, for the PPU's `@bg_pixels.rotate!(8)` per scanline.
+- `unshift` and `prepend` of any number of arguments, and of a splat (`unshift(*args)`: the splat's Array is copied first).
+- `tr`, `tr!`, `tr_s` and `tr_s!` of an ASCII set (ranges `a-z`, a leading `^` negates a set of more than one character, a
+  backslash escapes; the last character of the replacement stands for the positions past its end, and an empty one
+  deletes; a multi-byte character is in a negated set only). The bang forms give nil when nothing changed.
+- `Array#zip(*others)` with and without a block (the others must be Arrays), and `Array#transpose` (`element size differs`
+  (IndexError) for rows of different lengths).
+- `File.extname` and `File.basename` of one path. `File` is a constant without the libuv runtime too (its I/O still raises
+  NotImplementedError there).
+
+`String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
+as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
 
 ### Main-program rescue, exception objects, Struct and File.open
 
