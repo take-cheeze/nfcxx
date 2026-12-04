@@ -16,8 +16,6 @@
 #include <string.h>
 #include <stdint.h>
 
-typedef bool mrb_bool;
-
 /* the frame of the native call in progress (the innermost one is the top of nfcx_frames) */
 /* File-scope state is inline (one copy for the whole program, as C++17 variables): a gem's translation units register into and
  * read the same method registry, frames and data domain. */
@@ -154,7 +152,7 @@ static inline RClass *nfcx_define_type(RClass *outer, const char *name, RClass *
   } else {
     if (super == NULL) super = nfcx_M->object_class;
     sup = nfcx_class_value(super);
-    mrbbc_class(&dst, &cbase, &sup, name, &target);
+    mrbbc_native_class(&dst, &cbase, &sup, name, &target);
   }
   return nfcx_class_of_value(dst);
 }
@@ -227,9 +225,8 @@ static inline void nfcx_type_error(mrb_value v, const char *want) {
   mrbbc_raise("TypeError", msg);
 }
 
-static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
+static inline mrb_int nfcx_get_args_v(mrb_state *M, const char *fmt, va_list ap) {
   nfcx_frame *f = nfcx_top_frame();
-  va_list ap;
   const char *p;
   mrb_int req = 0, opt = 0, i = 0, argc = f->argc;
   int seen_opt = 0, rest = 0;
@@ -256,7 +253,6 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %s)", (long)argc, expected);
     mrbbc_raise("ArgumentError", msg);
   }
-  va_start(ap, fmt);
   for (p = fmt; *p; p++) {
     char c = *p;
     if (c == '|' || c == '!' || c == '?') continue;
@@ -319,6 +315,13 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
       }
     }
   }
+  return argc;
+}
+
+static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  mrb_int argc = nfcx_get_args_v(M, fmt, ap);
   va_end(ap);
   return argc;
 }
@@ -363,35 +366,6 @@ static inline int mrb_obj_is_instance_of(mrb_state *M, mrb_value v, RClass *c) {
  * are slots of its struct (read and written there, by kind), and its VALUE slots are marked by the collector while the object
  * lives, so a slot must hold nil or a live value at all times (the allocation sets none; the caller initializes its struct). */
 static inline mrb_int mrb_as_int(mrb_state *M, mrb_value v);  /* below, with the API batch */
-typedef void (*mrb_dfree_fn)(mrb_state *mrb, void *);
-enum mrb_data_ivar_kind {
-  MRB_DATA_IVAR_VALUE = 0,
-  MRB_DATA_IVAR_INT,
-  MRB_DATA_IVAR_SYMBOL,
-  MRB_DATA_IVAR_BOOL,
-  MRB_DATA_IVAR_INT_OR_NIL
-};
-struct mrb_data_int_or_nil {
-  mrb_bool present;
-  mrb_int value;
-};
-struct mrb_data_ivar {
-  mrb_sym sym;         /* the "@name" symbol (MRB_IVSYM) */
-  uint16_t offset;
-  uint8_t kind;        /* enum mrb_data_ivar_kind */
-};
-#define MRB_DATA_IVAR_ENTRY(name, offset, kind) { MRB_IVSYM(name), (offset), (uint8_t)(kind) }
-typedef struct mrb_data_type {
-  const char *struct_name;
-  mrb_dfree_fn dfree;
-  const struct mrb_data_ivar *ivars;
-  size_t ivar_count;
-  size_t ivar_data_size;   /* the size of the struct a caller allocates for this type */
-  const uint16_t *ivar_hash;      /* not used here: the layer scans ivars */
-  size_t ivar_hash_mask;
-  const char *const *ivar_names;  /* not used here: each ivar carries its name */
-} mrb_data_type;
-
 /* The box's pointer is the C data's: slot is where it lives. For an object of mrb_data_object_alloc that is the object's own
  * data field, so DATA_PTR and a direct write of the field (RData::data) are one storage. */
 typedef struct nfcx_data_box {
@@ -590,11 +564,6 @@ static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { re
 #define MRB_MT_PRIVATE (1u << 25)
 #define MRB_MT_FUNC (1u << 24)
 #define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
-typedef struct mrb_mt_entry {
-  mrb_func_t fn;
-  mrb_sym key;       /* the method's name, as a symbol (MRB_SYM) */
-  uint32_t flags;    /* the aspec, with MRB_MT_PRIVATE (visibility is not kept yet: a private row is public here) */
-} mrb_mt_entry;
 #define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },
 #define MRB_MT_INIT_ROM(mrb, cls, entries) nfcx_mt_init_rom((mrb), (cls), (entries), sizeof(entries) / sizeof((entries)[0]))
 
@@ -849,6 +818,7 @@ static inline double mrb_as_float(mrb_state *M, mrb_value v) {
 #define MRB_EACH_OBJ_OK 0
 #define MRB_EACH_OBJ_BREAK 1
 typedef struct RString {
+  mrb_value value;
   uint32_t flags;
   union {
     struct {
@@ -861,7 +831,7 @@ typedef struct RString {
 #define RSTR_NOFREE_P(s) (((s)->flags & 2u) != 0)
 static inline RString *mrb_str_ptr(mrb_value v) {
   static RString copy_header;  /* flags 0: an owned copy, not NOFREE */
-  (void)v;
+  copy_header.value = v;
   return &copy_header;
 }
 typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);

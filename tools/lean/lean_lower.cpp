@@ -1424,7 +1424,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // lloc. Params are NOT trusted here (boxed callers are untrusted); the ub call
   // sites below check LO tags at run time, so soundness never depends on tracking.
   // Large functions use out-of-line RC calls so deep match trees don't blow up QBE's CFG.
-  g_outline_rc = (nloc > 128);
+  g_outline_rc = (nloc > 48);
   std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
   // Borrowed parameters: the caller keeps each argument alive until the call returns (its argv copy is
   // released only after the call), so a parameter that no self tail call overwrites needs no entry inc and

@@ -42,6 +42,7 @@ check_entry runUInt 21400
 check_entry runJitIntSelfhost 32
 check_entry runParseRoundtrip 1
 check_entry runDecodeSelfhost 1113
+check_entry runSemSelfhost 42
 
 if [ "$fail" -ne 0 ]; then
   echo "lean-pathb/proofs: FAILED"

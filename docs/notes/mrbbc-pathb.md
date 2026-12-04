@@ -100,6 +100,11 @@ its classes, modules, constants and methods with `mrb_define_class`, `mrb_define
 with `mrb_data_object_alloc` and `DATA_PTR`. A native method is a runtime method with an id from
 `MRBBC_NATIVE_ID_BASE` (16384), so a program has fewer methods than that.
 
+C11 gems can include the same headers and link `mruby_compat/mruby_c.cpp` (C++17) alongside the runtime.
+The C subset covers native ROM methods, arguments, ivars, data and String operations used by StringIO;
+`mrb_funcall` accepts up to 16 arguments. Native gems can supply `IO` constants; Ruby host I/O and
+`SystemCallError._sys_fail` remain unsupported.
+
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded

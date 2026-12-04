@@ -228,6 +228,7 @@ void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const c
  * raises NameError. mrbbc_alloc makes an instance of cls (new). mrbbc_getiv and mrbbc_setiv read and write an instance
  * variable of self (an object or a class; nil for another value). */
 void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
+void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
