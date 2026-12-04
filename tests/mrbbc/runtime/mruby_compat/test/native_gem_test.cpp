@@ -293,6 +293,20 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  {
+    mrb_value raw = mrb_obj_value(mrb_obj_alloc(&M, MRB_TT_DATA, box_cls));
+    check(DATA_PTR(raw) == nullptr && DATA_TYPE(raw) == nullptr, "a new data object has a null pointer and type");
+    int *p1 = (int *)malloc(sizeof(int)), *p2 = (int *)malloc(sizeof(int));
+    *p1 = 3;
+    *p2 = 4;
+    DATA_PTR(raw) = p1;
+    mrb_data_init(raw, p1, &box_type);
+    check(DATA_PTR(raw) == p1 && DATA_TYPE(raw) == &box_type, "mrb_data_init installs the type after a direct pointer write");
+    free(p1);
+    mrb_data_init(raw, p2, &box_type);
+    mrbbc_gc_collect();
+    check(mrb_fixnum(mrb_funcall(&M, raw, "payload", 0)) == 4, "reinitialization keeps the replacement data through GC");
+  }
   /* the object's data field and DATA_PTR are one storage: a write to either is read through the other */
   {
     int *p1 = (int *)malloc(sizeof(int)), *p2 = (int *)malloc(sizeof(int));

@@ -32,6 +32,7 @@ require 'tmpdir'
 require_relative '../../tools/bc2cpp/irep'
 require_relative '../../tools/bc2cpp/bytecode_ir'
 require_relative '../../tools/bc2cpp/numeric_flow'
+require_relative '../../tools/bc2cpp/cmp_num_outline'
 
 failures = []
 check = lambda do |what, condition|
@@ -701,6 +702,11 @@ if MrbcRbDefault.from_env
   check.call('an argument passed an Integer at one site and a Float at another proves as Integer-or-Float',
              proven.call('NqBox#nq_half') && numeric_note.call('NqBox#nq_half'))
   check.call('a comparison of pooled numeric arguments loses its send', proven.call('NqBox#nq_less'))
+  if CmpNumOutline.on?
+    less = chunk_of.call(code, 'NqBox#nq_less')
+    check.call('a proven outlined comparison has no undefined-result fallback',
+               less.include?('bc2cpp_cmp_num_lt(M,') && !less.match?(/mrb_undef_p|bc2cpp_nt/))
+  end
   # The exact-class flow knows Array#size too (NATIVE_RESULT_FACTS), so the Fixnum proof may take the site first.
   check.call('Array#size of an ivar that only ever holds an exact Array is an Integer', proven.call('NqBox#nq_len'))
   check.call('Array#size of an argument an exact Array at every call site is an Integer',

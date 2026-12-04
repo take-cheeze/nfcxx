@@ -1,0 +1,1 @@
+[["abab\x00\x7F\xFF", "string"], ["abab\x00\x7F\xFF", "string"], "abab\x00\x7F\xFF", "abab\x00\x7F\xFF", "converted:string", {"key" => 1}, "key!"]

@@ -11,7 +11,8 @@ require_relative 'symbol_cache'
 module LabelTable
   AT = "/* BC2CPP_LABEL_TABLE */\n"
   DECLARED_3 = /\bbc2cpp_declared_(return|keyword|ivar)_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", "((?:[^"\\\n]|\\.)*)"\)/
-  DECLARED_IVAR_INT = /\bbc2cpp_declared_ivar_(int|int_nil)_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", "((?:[^"\\\n]|\\.)*)"\)/
+  # The outlined slow-path variants (bc2cpp.rb): Integer accepts a Bignum, nil_ok accepts nil.
+  DECLARED_IVAR_SLOW = /\bbc2cpp_declared_ivar_(int|int_nil|nil)_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", "((?:[^"\\\n]|\\.)*)"\)/
   DECLARED_PARAM = /\bbc2cpp_declared_param_violation\(M, ([^;"\n]*?), "((?:[^"\\\n]|\\.)*)", (\d+), "((?:[^"\\\n]|\\.)*)"\)/
   GUARD = /\bbc2cpp_guard_violation\(M, ([^;"\n]*?), (\d+), "((?:[^"\\\n]|\\.)*)", /
   OWNER = /\A[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*(?:\.singleton)?\z/
@@ -94,7 +95,7 @@ module LabelTable
       row = table.row(label)
       row ? "bc2cpp_declared_#{kind}_violation_at(M, #{value}, #{row}, #{table.text(declared)})" : Regexp.last_match(0)
     end
-    body = body.gsub(DECLARED_IVAR_INT) do
+    body = body.gsub(DECLARED_IVAR_SLOW) do
       kind, value, label, declared = Regexp.last_match.captures
       row = table.row(label)
       row ? "bc2cpp_declared_ivar_#{kind}_violation_at(M, #{value}, #{row}, #{table.text(declared)})" : Regexp.last_match(0)
@@ -158,6 +159,10 @@ module LabelTable
         bc2cpp_declared_keyword_violation(M, value, bc2cpp_label_cstr(M, method), bc2cpp_label_texts[declared]);
       }
       [[maybe_unused, noreturn, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, uint16_t declared) {
+        bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), bc2cpp_label_texts[declared]);
+      }
+      [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_nil_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, uint16_t declared) {
+        if (mrb_nil_p(value)) return;
         bc2cpp_declared_ivar_violation(M, value, bc2cpp_label_cstr(M, ivar), bc2cpp_label_texts[declared]);
       }
       [[maybe_unused, gnu::cold, gnu::noinline]] static void bc2cpp_declared_ivar_int_violation_at(mrb_state* M, mrb_value value, uint16_t ivar, uint16_t declared) {

@@ -144,7 +144,9 @@ bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/2
 bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc nfcxx_emit_hip
 ```
 
-`worlds-mrbbc.list` currently contains `nfcxx_state_records`, `nfcxx_emit_hip` and `nfcxx_sanitize`. Each compiles its implementation
+`worlds-mrbbc.list` holds the native worlds: nfcxx's own driver scripts (`nfcxx_state_records`, `nfcxx_emit_hip`,
+`nfcxx_sanitize` and the others), and 15 of the 20 C++ worlds moved over whole (`response_file`, `driver_options`,
+`cpp_feature_report`, `cpp_feature_checklist`, `sycl_rewrite` and the ten below). Each compiles its implementation
 and CLI entry through bc2cpp's `--backend=mrbbc`, Path B and QBE, then checks stdout bytes, stderr bytes and process
 status against CRuby for the entire world corpus. The tests include empty inputs, binary/newline arguments, larger
 lists and nonzero usage statuses. The runner reports build-to-executable time, executable size and benchmark time.
@@ -172,10 +174,38 @@ standard base64. An empty array is a no-argument case. Blank/comment lines are i
 The runner regression checks binary stdin, status 2, a deliberate parity mismatch, an unsupported program and
 rejection of skipped worlds (`tests/bc2cpp/mrbbc_world_runner.rb`).
 
-The existing 20-world C++ list remains the default. Moving those worlds requires further mrbbc support: initial
-lowering probes encounter `Hash#merge` in the IR optimizer, catch tables in the checklist parser, `File.open` blocks
-in the report generator, and further bytecodes/collection methods in the emitters. Those are compilation failures,
-not passing migrated worlds. Add each world to the native list after its complete corpus passes.
+#### The C++ script worlds on the native route
+
+Each `tests/bc2cpp/run_<world>.sh` of a script world takes `SCRIPT_WORLD_BACKEND=mrbbc` (which `run_worlds.rb --backend
+mrbbc` sets): its cases and inputs come from one `world_cases` function both routes share, and the native route runs the
+unchanged script, compiled by mrbbc, against CRuby on every case (`compiled_run.rb --backend mrbbc`), with no world
+checkout, rake or interpreter. These Path B worlds pass their whole corpus that way and are in `worlds-mrbbc.list` (the
+notes say what each needed of the runtime):
+
+| World | Cases | Notes |
+| --- | --- | --- |
+| `pathb_cil_emit` | 158 | |
+| `pathb_ssa` | 190 | |
+| `pathb_ssa_structurize` | 130 | the largest input is about 3.5x slower native than CRuby |
+| `pathb_spirv_kernel_emit` | 1022 | |
+| `pathb_wgsl_emit` | 386 | |
+| `pathb_spirv_emit` | 1041 | `Array#pack` / `String#unpack` directives |
+| `pathb_wasm_emit` | 394 | `Integer#~` of a Bignum, CRuby's `\xNN` in `String#inspect` |
+| `pathb_ir_opt` | 52 | `Array#[]=(start, length, value)` |
+| `pathb_borrowck` | 2829 | a `return` in `lambda do ... end` returns from the lambda |
+| `llvm_to_pathb` | 33 | `String#%` (sprintf); needs clang (`CLANG`, default `clang-18`) for its inputs |
+
+They stay in `worlds.list` too: the C++ backend is still the reference for bc2cpp itself. Not moved yet: `pathb_qbe_emit`
+(about 200 lowering refusals), and the bundle worlds `optcarrot`, `pathb_egraph`, `pathb_structure` and `pathb_ssa_qbe`,
+which need a multi-file build the native runner does not do. Moving one is a compilation or parity failure until its whole
+corpus passes, never a skip.
+
+The runtime follows CRuby where it and mruby differ, since every world compares with CRuby: `Array#-`, `&` and `|` by
+`eql?` and hash (`[1.0] - [1]` keeps the Float), `each_cons` returns the receiver, `Integer#~` of a Bignum (mruby 4.0 gives
+`~(0xffff << 60)` off by two), `%c` takes a String's first character, `\xNN` escapes in a String's inspect are upper case
+(a Symbol's stay mruby's lower case). The lower suite compares with mruby, so a program whose value differs there has a
+`.want` with CRuby's value. `MRBBC_LOWER_ONLY=PATTERN tests/mrbbc/lower/run.sh` runs only the programs whose base name
+matches (an extglob pattern with `bash -O extglob`).
 
 ### Regexp in a closed world
 

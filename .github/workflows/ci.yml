@@ -789,10 +789,12 @@ jobs:
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=16 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
     name: mrbbc ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v7
@@ -1049,6 +1051,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_parts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_profiler.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_site.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb

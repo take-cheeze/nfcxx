@@ -285,6 +285,7 @@ MV *mrbbc_upframe(const MV *disp, long k);
 long mrbbc_blk_id(const MV *blk);
 MV *mrbbc_blk_frame(const MV *blk);
 MV *mrbbc_blk_home(const MV *blk);
+void mrbbc_lambda_returns(MV *dst, const MV *blk);
 void mrbbc_blk_args(MV *argv, const MV *blk);
 void mrbbc_blk_load(MV *dst, const MV *blk);
 void mrbbc_blk_given(MV *dst, const MV *blk);
@@ -324,7 +325,9 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_SOURCE, MRBBC_M_CAPTURES, MRBBC_M_PRE_MATCH, MRBBC_M_POST_MATCH, MRBBC_M_ABS, MRBBC_M_FREEZE, MRBBC_M_DUP, MRBBC_M_CLONE, MRBBC_M_NIL_P, MRBBC_M_EMPTY_P, MRBBC_M_TO_SYM, MRBBC_M_INTERN, MRBBC_M_POP, MRBBC_M_BYTESIZE, MRBBC_M_MAX, MRBBC_M_BINARY, MRBBC_M_RANGE_BEGIN, MRBBC_M_RANGE_END, MRBBC_M_RANGE_EXCLUDE, MRBBC_M_LAST,
                     MRBBC_M_REVERSE, MRBBC_M_MESSAGE,
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
-                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P };
+                    MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P,
+                    MRBBC_M_CHR, MRBBC_M_MIN, MRBBC_M_FLATTEN, MRBBC_M_COMPACT, MRBBC_M_CHARS, MRBBC_M_BYTES, MRBBC_M_UPLUS, MRBBC_M_COUNT,
+                    MRBBC_M_CURRENT, MRBBC_M_STAT };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -456,6 +459,12 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+/* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
+enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME };
+void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
+enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
+                      MRBBC_B_STEP };
+void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 
 /* dst = recv.is_a?(arg) or recv.respond_to?(arg) (which: enum mrbbc_reflection). is_a? takes a class or a module (a
  * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
@@ -590,12 +599,16 @@ void mrbbc_int_times(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_concat(MV *dst, const MV *recv, const MV *other);
 /* Kernel#format(fmt, n) with one Integer argument and conversions x, X, d and %% */
 void mrbbc_format(MV *dst, const MV *fmt, const MV *arg);
+void mrbbc_format_argv(MV *dst, const MV *argv, long argc);
 /* Array#first(n): the first n elements (n of 0 or more; more than the length gives all of them) */
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count);
 /* Hash#key(value): the first key (in insertion order) whose value is == value; nil when none is */
 void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 /* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
+void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
+void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
+void mrbbc_send_unknown_const(const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
@@ -607,6 +620,7 @@ void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk
  * by its first constant assignment) with that superclass (Object for Class.new without one) */
 int mrbbc_is_class_new(const MV *recv);
 int mrbbc_new_kind(const MV *recv, long argc);
+void mrbbc_array_new(MV *dst, long argc, const MV *size, const MV *val);
 void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val);
 void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass);
 /* recv.between?(lo, hi): lo <= recv and recv <= hi, by the comparison operators */

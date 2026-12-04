@@ -67,13 +67,16 @@ SRC = <<~'RUBY'
     end
     def cell(c); c.get; end
     def tick(o); o.tick; end
+    def wide(o); o.wide_tick; end
     def push(a, v); a.push(v); a.size; end
     def shl(a, v); a << v; end
     def at(a, i); a[i]; end
   end
 RUBY
 
-OWNERS = %w[BhCell BhA BhB BhC BhRun].freeze
+WIDE_OWNERS = Array.new(17) { |i| "BhWide#{i}" }.freeze
+WIDE_SRC = WIDE_OWNERS.each_with_index.map { |owner, i| "class #{owner}; def wide_tick; #{i}; end; end\n" }.join.freeze
+OWNERS = (%w[BhCell BhA BhB BhC BhRun] + WIDE_OWNERS).freeze
 
 def code_of(code, name)
   code.scan(/^(?:static )?mrb_value #{name}_impl\w*\(mrb_state\* M.*?(?=^(?:static )?mrb_value \w+\(mrb_state\* M|\z)/m).join
@@ -82,7 +85,7 @@ end
 def generate_world(env = {}, dir: Dir.mktmpdir('bc2cpp-branch-hints'))
   saved = env.keys.to_h { |k| [k, ENV.fetch(k, nil)] }
   env.each { |k, v| ENV[k] = v }
-  code, err = Bc2cppFixtureRuntime.generate(SRC, dir, core: true, only_owners: OWNERS)
+  code, err = Bc2cppFixtureRuntime.generate(SRC + WIDE_SRC, dir, core: true, only_owners: OWNERS)
   [code, err, dir]
 ensure
   saved&.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
@@ -111,6 +114,12 @@ check.call('the program\'s own `if` and `while` tests carry no hint',
 check.call('a class-guarded direct call predicts its guard',
            code_of(code, 'BhRun_cell').match?(/if \(mrb_likely\(bc2cpp_class_is\(M, r\d+, bc2cpp_owner_class_\d+\(M\)\)\)\)/))
 tick = code_of(code, 'BhRun_tick')
+wide = code_of(code, 'BhRun_wide')
+table = wide[/bc2cpp_poly_table_\d+/]
+check.call('a hinted POLY_TABLE call emits its table, lookup and memo type',
+           wide.include?('mrb_likely((bc2cpp_pfn = bc2cpp_poly_lookup(') && table &&
+             code.include?("static const bc2cpp_poly_table #{table} =") && code.include?('typedef void (*bc2cpp_poly_fn)(void);'))
+check.call('the hinted POLY_TABLE site is counted', err.match?(/poly table dispatch:.*wide_tick.* 1 sites/))
 check.call('a POLY_SMALL_N chain\'s last else is a cold arm, its arms unhinted',
            tick.include?('POLY_SMALL_N :tick') && tick.match?(/\} else \{\n\s*BC2CPP_COLD_ARM /) &&
              !tick.match?(/mrb_likely\(bc2cpp_owner_class/))
@@ -140,7 +149,7 @@ end
 check.call('BC2CPP_BRANCH_HINTS=0 differs from the hinted output only by the hints',
            on_same != off && unhinted.call(on_same) == unhinted.call(off))
 
-DRIVER = <<~'RUBY'
+DRIVER = <<~'RUBY'.sub('WIDE_CALLS', WIDE_OWNERS.map { |owner| "r.wide(#{owner}.new)" }.join(', '))
   show = lambda do |name, &blk|
     out = begin
       blk.call.inspect
@@ -162,6 +171,8 @@ DRIVER = <<~'RUBY'
   show.call('cell other') { r.cell(BhA.new) }
   show.call('tick') { [r.tick(BhA.new), r.tick(BhB.new), r.tick(BhC.new)] }
   show.call('tick other') { r.tick(1) }
+  show.call('wide') { [WIDE_CALLS] }
+  show.call('wide other') { r.wide(Object.new) }
   show.call('push') { a = []; [r.push(a, 1), r.push(a, :x), r.push(a, nil), a] }
   show.call('push frozen') { r.push([1].freeze, 2) }
   show.call('push other') { r.push(BhA.new, 'c') }

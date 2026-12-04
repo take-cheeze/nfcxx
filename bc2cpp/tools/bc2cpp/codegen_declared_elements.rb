@@ -447,9 +447,8 @@ class CodeGen
            when :hash then "mrb_hash_p(#{var})"
            when :class then exact_class_guard(owner_class_ptr_expr(entry[:klass]), var)
            end
-    ok = nil_ok ? "mrb_nil_p(#{var}) || (#{cond})" : cond
-    "  if (mrb_unlikely(!(#{ok}))) " \
-      "bc2cpp_declared_ivar_violation(M, #{var}, \"#{subject}\", \"#{declared}\"); #{marker}"
+    helper = nil_ok ? 'bc2cpp_declared_ivar_nil_violation' : 'bc2cpp_declared_ivar_violation'
+    "  if (mrb_unlikely(!(#{cond}))) #{helper}(M, #{var}, \"#{subject}\", \"#{declared}\"); #{marker}"
   end
 
   # DECLARED_LOOP_ELEMENT: the declared program-class element of an inlined Array loop's receiver (its one reaching

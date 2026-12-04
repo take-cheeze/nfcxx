@@ -19,6 +19,47 @@
 export BC2CPP_STACK_BLOCKS=0
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE). A line starting with ! is an uncaught exception.
+world_cases() {
+  # The cases, one command line each. The effects files are the ones the test suite passes (tests/pathb-borrow/run.sh).
+  effects="--effects scripts/pathb-libc.effects --effects scripts/pathb-runtime.effects"
+    for ir in $(find tests/pathb-borrow -name '*.ir' | LC_ALL=C sort); do
+      echo "$ir"
+      echo "--infer-loan-ends $ir"
+      echo "--infer-loan-ends --infer-summaries $ir"
+      echo "$effects $ir"
+      echo "--infer-loan-ends $effects $ir"
+    done
+    for ir in $(find tests/pathb-borrow/emitted -name '*.ir' | LC_ALL=C sort); do
+      echo "--emitted-only $ir"
+      echo "--emitted-only --infer-loan-ends $ir"
+    done
+    for eff in tests/pathb-borrow/contracts/*.effects tests/pathb-borrow/throws/*.effects; do
+      for ir in $(find tests/pathb-borrow/cases -name '*.ir' | LC_ALL=C sort); do
+        echo "--effects $eff $ir"
+      done
+    done
+    echo "--emitted-only"                               # no file: the usage line (a blank line would be skipped)
+    echo "--bogus tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1)"
+    echo "--effects"                                    # --effects without its file
+    echo "tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1) tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1)"
+    echo "!tests/pathb-borrow/no_such_file.ir"          # an uncaught exception: the report without its backtrace
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_borrowck: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/pathb_borrowck.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-borrowck.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "tests/pathb-ir/eh_libstdcxx_throw.ir" --bench-status 3 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_borrowck: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_borrowck"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-borrowck: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -40,32 +81,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-borrowck: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The effects files are the ones the test suite passes (tests/pathb-borrow/run.sh).
-effects="--effects scripts/pathb-libc.effects --effects scripts/pathb-runtime.effects"
 cases=build/bc2cpp/pathb_borrowck.cases
-{
-  for ir in $(find tests/pathb-borrow -name '*.ir' | LC_ALL=C sort); do
-    echo "$ir"
-    echo "--infer-loan-ends $ir"
-    echo "--infer-loan-ends --infer-summaries $ir"
-    echo "$effects $ir"
-    echo "--infer-loan-ends $effects $ir"
-  done
-  for ir in $(find tests/pathb-borrow/emitted -name '*.ir' | LC_ALL=C sort); do
-    echo "--emitted-only $ir"
-    echo "--emitted-only --infer-loan-ends $ir"
-  done
-  for eff in tests/pathb-borrow/contracts/*.effects tests/pathb-borrow/throws/*.effects; do
-    for ir in $(find tests/pathb-borrow/cases -name '*.ir' | LC_ALL=C sort); do
-      echo "--effects $eff $ir"
-    done
-  done
-  echo "--emitted-only"                               # no file: the usage line (a blank line would be skipped)
-  echo "--bogus tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1)"
-  echo "--effects"                                    # --effects without its file
-  echo "tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1) tests/pathb-borrow/cases/$(ls tests/pathb-borrow/cases | head -1)"
-  echo "!tests/pathb-borrow/no_such_file.ir"          # an uncaught exception: the report without its backtrace
-} > "$cases"
+world_cases > "$cases"
 
 log=build/bc2cpp/pathb_borrowck.log
 bench=${PATHB_BORROW_BENCH_IR:-tests/pathb-ir/eh_libstdcxx_throw.ir}

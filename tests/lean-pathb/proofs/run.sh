@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# End-to-end proof checking & execution test:
+# Verifies all theorems/proofs in Proofs.lean via Lean, lowers each proof-carrying
+# entry through LeanPathB -> lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and checks
+# outputs against Lean's own evaluation.
+# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+set -u
+src="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$src/../../.." && pwd)"
+qbe=${QBE:-}
+[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 || [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/proofs: need lean, lake, ruby, and QBE"
+  exit 77
+fi
+(cd "$root/lean" && lake build NfcxxIR LeanPathB >/dev/null) || { echo "FAIL: lake build"; exit 1; }
+
+fail=0
+n=0
+check_entry() {
+  local entry=$1 want=$2 got
+  got=$(QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" "$src/Proofs.lean" "$entry" 2>&1) || {
+    echo "FAIL $entry: $got"; fail=1; return
+  }
+  if [ "$got" != "$want" ]; then
+    echo "FAIL $entry: got [$got], want [$want]"; fail=1; return
+  fi
+  n=$((n + 1))
+}
+
+check_entry runDecComb 1169
+check_entry runQuant 117
+check_entry runQuot 22
+check_entry runIntCmp 352644
+check_entry runFinDiv 218
+check_entry runOptSubEq 13
+check_entry runArrSwap 40
+check_entry runCharNat 187
+check_entry runNatBit 7206
+check_entry runProdListEq 21
+check_entry runUInt 21400
+check_entry runJitIntSelfhost 32
+check_entry runParseRoundtrip 1
+check_entry runDecodeSelfhost 1113
+
+if [ "$fail" -ne 0 ]; then
+  echo "lean-pathb/proofs: FAILED"
+  exit 1
+fi
+echo "lean-pathb/proofs: $n proof-carrying programs verified and matched"
