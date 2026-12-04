@@ -520,7 +520,58 @@ module NativeFrameUse
   def cpp_source(keys, ram: nil)
     keys = keys & ram if ram && flag?
     rows = keys.to_a.sort.map { |key| key.split('#', 2) }
-    FLAG_FALLBACK + cpp_body(keys, rows)
+    text = cpp_body(keys, rows)
+    FLAG_FALLBACK + (SymbolCache.sym_tables? ? sym_rows(text) : text)
+  end
+
+  # SYM_TABLES (SymbolCache.sym_tables?): a row names its owner by symbols (row_entries) and bc2cpp_ff_class walks them,
+  # so nothing interns a name; FRAME_FREE_PRESYM's names are all presyms there (SymbolCache.presym_macro).
+  SYM_ROW_EDITS = [
+    ['struct bc2cpp_ff_row { const char* owner; uint32_t name; };',
+     'struct bc2cpp_ff_row { mrb_sym seg[6]; uint8_t n; bool singleton; uint32_t name; };'],
+    [<<~FROM, <<~TO],
+      static struct RClass* bc2cpp_ff_class(mrb_state* M, const char* path) {
+        char buf[160];
+        size_t n = strlen(path);
+        bool singleton = n > 10 && strcmp(path + n - 10, ".singleton") == 0;
+        if (singleton) n -= 10;
+        if (n >= sizeof buf) return nullptr;
+        memcpy(buf, path, n);
+        buf[n] = 0;
+        mrb_value scope = mrb_obj_value(M->object_class);
+        for (char* part = buf; part; ) {
+          char* sep = strstr(part, "::");
+          if (sep) *sep = 0;
+          mrb_sym id = mrb_intern_cstr(M, part);
+          if (!mrb_const_defined_at(M, scope, id)) return nullptr;
+          scope = mrb_const_get(M, scope, id);
+          if (!mrb_class_p(scope) && !mrb_module_p(scope)) return nullptr;
+          part = sep ? sep + 2 : nullptr;
+        }
+        struct RClass* c = mrb_class_ptr(scope);
+        if (!singleton) return c;
+    FROM
+      static struct RClass* bc2cpp_ff_class(mrb_state* M, const bc2cpp_ff_row& r) {
+        mrb_value scope = mrb_obj_value(M->object_class);
+        for (int i = 0; i < r.n; ++i) {
+          if (!mrb_const_defined_at(M, scope, r.seg[i])) return nullptr;
+          scope = mrb_const_get(M, scope, r.seg[i]);
+          if (!mrb_class_p(scope) && !mrb_module_p(scope)) return nullptr;
+        }
+        struct RClass* c = mrb_class_ptr(scope);
+        if (!r.singleton) return c;
+    TO
+    ['bc2cpp_ff_class(M, r.owner)', 'bc2cpp_ff_class(M, r)'],
+    ['r.name & 0x80000000u ? mrb_intern_cstr(M, bc2cpp_ff_names[r.name & 0x7fffffffu]) : (mrb_sym)r.name', '(mrb_sym)r.name'],
+  ].freeze
+
+  def sym_rows(text)
+    SYM_ROW_EDITS.each do |from, to|
+      raise "FRAME_FREE sym rows: the source no longer has #{from.lines.first.strip}" unless text.include?(from)
+
+      text = text.gsub(from) { to }
+    end
+    text
   end
 
   # FRAME_FREE_FLAG: a fork without the method flag compiles the flags the generated tables and rows name as nothing,
@@ -820,7 +871,14 @@ module NativeFrameUse
     lines = rows.map do |owner, name|
       macro = ENV['BC2CPP_FRAME_FREE_PRESYM'] == '0' ? nil : SymbolCache.presym_macro(c_string(name))
       field = macro ? "(uint32_t)#{macro}" : "0x80000000u | #{(names << name).size - 1}u"
-      "  { #{c_string(owner)}, #{field} },"
+      next "  { #{c_string(owner)}, #{field} }," unless SymbolCache.sym_tables?
+      raise "FRAME_FREE: #{owner}##{name} has no compile-time symbol" unless macro
+
+      singleton = owner.end_with?('.singleton')
+      segs = owner.delete_suffix('.singleton').split('::').map { |seg| SymbolCache.sym_expr(seg) }
+      raise "FRAME_FREE: #{owner} nests deeper than 6" if segs.size > 6
+
+      "  { {#{segs.join(', ')}}, #{segs.size}, #{singleton}, #{field} },"
     end
     [lines.join("\n"), names]
   end

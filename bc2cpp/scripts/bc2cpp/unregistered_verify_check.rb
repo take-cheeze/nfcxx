@@ -121,14 +121,14 @@ suite.check('a listed operator entry goes to bc2cpp_left_out with its name',
 suite.check('a listed entry goes to bc2cpp_left_out, with its singleton flag',
             listed.match?(/^\s*bc2cpp_left_out\(M, \w+, "[^"]+", false\);$/) &&
             listed.match?(/^\s*bc2cpp_left_out\(M, \w+, "[^"]+", true\);$/))
-left_out = listed[/static void bc2cpp_left_out\(.*?^}/m].to_s
+left_out = listed[/static void bc2cpp_left_out_id\(.*?^}/m].to_s
 suite.check('bc2cpp_left_out registers the stub only in a verify build, and removes the definition otherwise',
             left_out.match?(/#if defined\(BC2CPP_UNREGISTERED_VERIFY\)\n[^#]*bc2cpp_unregistered_stub[^#]*#else\n[^#]*mrb_remove_method/m))
 extra = registration.call(extra: 'VFix#pruned,VFix#[],VFix.singleton#cpruned,RGSS::VNat#gone')
 suite.check('BC2CPP_UNREGISTERED_EXTRA leaves the entry unregistered', extra == listed)
 none = registration.call(unregistered: Set.new)
 suite.check('with nothing listed there is no stub', !none.include?('bc2cpp_unregistered_stub'))
-natives = listed[/^  \{\n    static const char\* const path\[\].*?^  \}\n/m].to_s
+natives = listed[/^  \{\n    const mrb_sym path\[\].*?^  \}\n/m].to_s
 suite.check('a listed native of the gem\'s namespace goes to bc2cpp_left_out, under a class-exists guard, and an ' \
             'unlisted one does not', natives.include?('bc2cpp_native_owner(M, path, 2)') &&
             natives.scan('bc2cpp_left_out(').size == 1 && !natives.include?('kept_native'))

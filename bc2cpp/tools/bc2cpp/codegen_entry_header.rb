@@ -62,22 +62,19 @@ module EntryHeader
     #include <mruby/proc.h>
     #include <mruby/throw.h>
     #include <mruby/variable.h>
+    #include <initializer_list>
     #ifndef MRB_USE_CXX_EXCEPTION
     #error "the entry header catches mruby's C++ exceptions: build mruby with MRB_USE_CXX_EXCEPTION"
     #endif
-    // The class at `path` ("A::B"), or NULL when a segment is not a defined class or module. No raise.
-    static inline struct RClass* bc2cpp_entry_class(mrb_state* M, const char* path) {
+    // The class at `path` (A::B as its symbols, each a literal's mrb_intern_lit: a constant in a build without presym
+    // names), or NULL when a segment is not a defined class or module. No raise.
+    static inline struct RClass* bc2cpp_entry_class(mrb_state* M, std::initializer_list<mrb_sym> path) {
       struct RClass* c = M->object_class;
-      const char* p = path;
-      while (*p) {
-        const char* end = p;
-        while (*end && *end != ':') ++end;
-        mrb_sym sym = mrb_intern(M, p, (size_t)(end - p));
+      for (mrb_sym sym : path) {
         if (!mrb_const_defined_at(M, mrb_obj_value(c), sym)) return NULL;
         mrb_value v = mrb_const_get(M, mrb_obj_value(c), sym);
         if (!mrb_class_p(v) && !mrb_module_p(v)) return NULL;
         c = mrb_class_ptr(v);
-        p = *end ? end + 2 : end;
       }
       return c;
     }
@@ -251,7 +248,7 @@ class CodeGen
       "#define BC2CPP_ENTRY_#{cpp_name(e.owner, 'new')} 1\n" \
       "#{entry_plain_decl(m[:impl], e.argc)};\n" \
       "static inline mrb_value #{fn}(#{params}) {\n" \
-      "  struct RClass* klass = bc2cpp_entry_class(M, \"#{e.owner}\");\n" \
+      "  struct RClass* klass = bc2cpp_entry_class(M, #{entry_path(e.owner)});\n" \
       "  if (!klass || klass->tt != MRB_TT_CLASS || argc != #{e.argc} || MRB_UNDEF_ALLOCATOR_P(klass) ||\n" \
       "      (MRB_INSTANCE_TT(klass) != 0 && MRB_INSTANCE_TT(klass) != MRB_TT_OBJECT))\n" \
       "    return #{by_name};\n" \
@@ -260,6 +257,11 @@ class CodeGen
       "  bc2cpp_entry_call(M, self, [&] { return #{m[:impl]}(#{(['M', 'self'] + args).join(', ')}); });\n" \
       "  return self;\n" \
       "}\n"
+  end
+
+  # The owner's path for bc2cpp_entry_class: `{mrb_intern_lit(M, "A"), ...}`.
+  def entry_path(owner)
+    "{#{owner.split('::').map { |seg| "mrb_intern_lit(M, \"#{seg}\")" }.join(', ')}}"
   end
 
   def entry_header_function(e, m, why)
@@ -277,7 +279,7 @@ class CodeGen
       "#define BC2CPP_ENTRY_#{cpp_name(e.owner, e.name)} 1\n" \
       "#{entry_plain_decl(m[:impl], e.argc)};\n" \
       "static inline mrb_value #{fn}(#{params}) {\n" \
-      "  struct RClass* owner = bc2cpp_entry_class(M, \"#{e.owner}\");\n" \
+      "  struct RClass* owner = bc2cpp_entry_class(M, #{entry_path(e.owner)});\n" \
       "  if (!owner || mrb_immediate_p(self) || mrb_class(M, self) != owner) return #{funcall};\n" \
       "  return bc2cpp_entry_call(M, self, [&] { return #{m[:impl]}(#{(['M', 'self'] + args).join(', ')}); });\n" \
       "}\n"

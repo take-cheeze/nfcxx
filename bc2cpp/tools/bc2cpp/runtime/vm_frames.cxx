@@ -7,6 +7,8 @@
 // not defined.
 #define __STDC_CONSTANT_MACROS
 #define __STDC_LIMIT_MACROS
+// mruby's own definitions of the name-taking APIs, which 3rd/mruby include/mruby/presym/strict.h would replace.
+#define MRB_C_SOURCE_AS_CXX 1
 
 #ifndef MRB_USE_CXX_ABI
 extern "C" {

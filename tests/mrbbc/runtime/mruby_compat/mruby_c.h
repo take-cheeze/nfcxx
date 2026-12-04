@@ -71,6 +71,8 @@ mrb_value nfcx_c_obj_as_string(mrb_state *, mrb_value);
 mrb_value nfcx_c_string_type(mrb_state *, mrb_value);
 mrb_value nfcx_c_check_string_type(mrb_state *, mrb_value);
 mrb_value nfcx_c_convert_type(mrb_state *, mrb_value, int, const char *, const char *);
+const char *nfcx_c_sym_name(mrb_sym);
+mrb_value nfcx_c_type_convert(mrb_state *, mrb_value, int, mrb_sym);
 
 #ifdef __cplusplus
 }
@@ -118,5 +120,12 @@ mrb_value nfcx_c_convert_type(mrb_state *, mrb_value, int, const char *, const c
 #define mrb_string_type nfcx_c_string_type
 #define mrb_check_string_type nfcx_c_check_string_type
 #define mrb_convert_type nfcx_c_convert_type
+/* mruby 3's by-symbol forms, over the by-name ones */
+#define mrb_class_get_id(m, s) nfcx_c_class_get((m), nfcx_c_sym_name(s))
+#define mrb_class_defined_id(m, s) nfcx_c_class_defined((m), nfcx_c_sym_name(s))
+#define mrb_define_class_id(m, s, super) nfcx_c_define_class((m), nfcx_c_sym_name(s), (super))
+#define mrb_define_const_id(m, c, s, v) nfcx_c_define_const((m), (c), nfcx_c_sym_name(s), (v))
+#define mrb_funcall_id(m, recv, s, ...) nfcx_c_funcall((m), (recv), nfcx_c_sym_name(s), __VA_ARGS__)
+#define mrb_type_convert nfcx_c_type_convert
 #endif
 #endif

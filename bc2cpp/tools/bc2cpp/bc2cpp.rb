@@ -2193,6 +2193,8 @@ BC2CPP_MAIN = lambda do
   # for an mruby exception: reset mrb->jmp and pop the leftover callinfos,
   # unsharing each popped frame's env as the VM's cipop does.
   # FRAME_FREE: which found natives a call runs without a frame (native_frame_use.rb).
+  # SYM_TABLES: the runtime's name tables below are symbols (SymbolCache.sym_tables?).
+  puts "#ifndef BC2CPP_SYM_NAMES\n#define BC2CPP_SYM_NAMES #{SymbolCache.sym_tables? ? 1 : 0}\n#endif"
   puts NativeFrameUse.cpp_source(StaticDispatchLists.current(required: false).frame_free,
                                  ram: StaticDispatchLists.current(required: false).frame_free_ram)
   puts <<~'CPP'
@@ -2627,12 +2629,20 @@ BC2CPP_MAIN = lambda do
     #include <vector>
     #include <mruby/irep.h>
     #include <mruby/opcode.h>
+    // SYM_TABLES (BC2CPP_SYM_NAMES): a proc's local names are symbols, so making its stand-in interns none.
+    #if BC2CPP_SYM_NAMES
+    typedef mrb_sym bc2cpp_proc_name;
+    #define BC2CPP_PROC_NAME_SYM(M, n) (n)
+    #else
+    typedef const char* bc2cpp_proc_name;
+    #define BC2CPP_PROC_NAME_SYM(M, n) mrb_intern_cstr(M, n)
+    #endif
     struct Bc2cppProcSpec {
       const void* key;
       const mrb_code* iseq;
       uint16_t ilen;
       uint16_t nlocals;
-      const char* const* names;  // nlocals - 1 local names, then a null
+      const bc2cpp_proc_name* names;  // nlocals - 1 local names, then a 0
     };
     extern "C" mrb_int mrb_proc_arity(const struct RProc* p);
     inline std::vector<const Bc2cppProcSpec*>& bc2cpp_proc_specs() {
@@ -2645,7 +2655,7 @@ BC2CPP_MAIN = lambda do
     }
     // BC2CPP_PROC_SPEC_ROWS=0: the row is built at static init on the heap, as before the rows.
     [[maybe_unused]] static int bc2cpp_proc_spec_register(const void* key, const mrb_code* iseq, uint16_t ilen,
-                                                          uint16_t nlocals, const char* const* names) {
+                                                          uint16_t nlocals, const bc2cpp_proc_name* names) {
       return bc2cpp_proc_spec_register(new Bc2cppProcSpec{key, iseq, ilen, nlocals, names});
     }
     static const Bc2cppProcSpec* bc2cpp_proc_spec_of(const struct RProc* p) {
@@ -2673,7 +2683,7 @@ BC2CPP_MAIN = lambda do
       while (spec.names[named]) ++named;
       if (named > 0) {
         mrb_sym* lv = (mrb_sym*)mrb_malloc(M, sizeof(mrb_sym) * named);
-        for (mrb_int i = 0; i < named; ++i) lv[i] = mrb_intern_cstr(M, spec.names[i]);
+        for (mrb_int i = 0; i < named; ++i) lv[i] = BC2CPP_PROC_NAME_SYM(M, spec.names[i]);
         irep->lv = lv;
       }
       struct RProc* stand_in = mrb_proc_new(M, irep);
@@ -3202,22 +3212,22 @@ BC2CPP_MAIN = lambda do
   # KEYWORD_SPLAT_STATIC: the keyword helpers of a `**h` call (compile_keyword_call). Keys are read by symbol from the
   # Hash; the callee is already resolved statically, so nothing here dispatches by method name.
   puts <<~CPP
-    static inline bool bc2cpp_kwsplat_has(mrb_state* M, mrb_value h, const char* name) {
-      return mrb_hash_key_p(M, h, mrb_symbol_value(mrb_intern_cstr(M, name)));
+    static inline bool bc2cpp_kwsplat_has(mrb_state* M, mrb_value h, mrb_sym name) {
+      return mrb_hash_key_p(M, h, mrb_symbol_value(name));
     }
-    static inline mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, const char* name, bool required) {
-      mrb_value key = mrb_symbol_value(mrb_intern_cstr(M, name));
+    static inline mrb_value bc2cpp_kwsplat_value(mrb_state* M, mrb_value h, mrb_sym name, bool required) {
+      mrb_value key = mrb_symbol_value(name);
       if (mrb_hash_key_p(M, h, key)) return mrb_hash_get(M, h, key);
-      if (required) mrb_raisef(M, mrb_class_get(M, "ArgumentError"), "missing keyword: :%s", name);
+      if (required) mrb_raisef(M, mrb_class_get(M, "ArgumentError"), "missing keyword: :%n", name);
       return mrb_nil_value();
     }
-    static inline void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const char* const* names, mrb_int count) {
+    static inline void bc2cpp_kwsplat_check(mrb_state* M, mrb_value h, const mrb_sym* names, mrb_int count) {
       mrb_value keys = mrb_hash_keys(M, h);
       for (mrb_int i = 0; i < RARRAY_LEN(keys); i++) {
         mrb_value k = mrb_ary_ref(M, keys, i);
         bool known = false;
         for (mrb_int j = 0; j < count && !known; j++) {
-          known = mrb_symbol_p(k) && mrb_symbol(k) == mrb_intern_cstr(M, names[j]);
+          known = mrb_symbol_p(k) && mrb_symbol(k) == names[j];
         }
         if (!known) mrb_raisef(M, mrb_class_get(M, "ArgumentError"), "unknown keyword: %S", k);
       }

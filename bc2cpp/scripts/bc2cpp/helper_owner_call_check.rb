@@ -117,17 +117,26 @@ module ProgramSitesCheck
   expect.call('BC2CPP_HELPER_PROGRAM_SITES=0 keeps the gem slots',
               !off.include?('_pw') && !SymbolCache.emit(off_table).include?('bc2cpp_program_owner'))
   ENV.delete('BC2CPP_HELPER_PROGRAM_SITES')
-  # A name c_string_literal spells byte by byte is the same presym (no RAM slot); one presym cannot spell keeps it.
+  # A name c_string_literal spells byte by byte is the same presym (no RAM slot); one the macros cannot spell is
+  # MRB_PRESYM_CE (SYM_TABLES), and keeps its slot with BC2CPP_SYM_TABLES=0.
+  escaped_src = 'mrb_intern_cstr(M, "\\x6e\\x61\\x6d\\x65"); ' \
+                'mrb_intern_cstr(M, "\\x3c\\x3c"); mrb_intern_cstr(M, "\\x61\\x2e\\x62")'
   escaped = SymbolCache::Table.new
-  escaped_text = SymbolCache.rewrite_interns('mrb_intern_cstr(M, "\\x6e\\x61\\x6d\\x65"); ' \
-                                             'mrb_intern_cstr(M, "\\x3c\\x3c"); mrb_intern_cstr(M, "\\x61\\x2e\\x62")', escaped)
-  expect.call('an escaped spellable name is its presym id and an escaped other name keeps its slot',
+  escaped_text = SymbolCache.rewrite_interns(escaped_src, escaped)
+  expect.call('an escaped spellable name is its presym id and an escaped other name is MRB_PRESYM_CE',
               escaped_text.include?('MRB_SYM(name)') && escaped_text.include?('MRB_OPSYM(lshift)') &&
-                escaped_text.include?('bc2cpp_sym(M, 0)') && escaped.literals == ['"\\x61\\x2e\\x62"'])
+                escaped_text.include?('MRB_PRESYM_CE("a.b")') && escaped.literals.empty?)
+  ENV['BC2CPP_SYM_TABLES'] = '0'
+  slotted = SymbolCache::Table.new
+  slotted_text = SymbolCache.rewrite_interns(escaped_src, slotted)
+  ENV.delete('BC2CPP_SYM_TABLES')
+  expect.call('with BC2CPP_SYM_TABLES=0 an escaped other name keeps its slot',
+              slotted_text.include?('MRB_SYM(name)') && slotted_text.include?('bc2cpp_sym(M, 0)') &&
+                slotted.literals == ['"\\x61\\x2e\\x62"'])
   SymbolCache.presym_all = false
   expect.call('an operator with no presym id keeps the gem slot', !gem.call([]).first.include?('_pw'))
   abort "program-wide helper sites FAILED: #{failures.join(', ')}" unless failures.empty?
-  puts 'program-wide helper sites: 10 checks passed'
+  puts 'program-wide helper sites: 11 checks passed'
 end
 
 ENV['BC2CPP_SIG_DIRS'] ||= ''

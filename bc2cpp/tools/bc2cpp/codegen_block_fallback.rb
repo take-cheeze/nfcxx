@@ -981,7 +981,8 @@ class CodeGen
     id = "bc2cpp_proc_spec_#{@proc_spec_seq}"
     out = String.new
     out << "static const mrb_code #{id}_iseq[] = { OP_ENTER, #{(aspec >> 16) & 0xff}, #{(aspec >> 8) & 0xff}, #{aspec & 0xff}, OP_RETURN, 0 };\n"
-    out << "static const char* const #{id}_names[] = { #{(names.map { |n| c_string_literal(n.to_s) } + ['nullptr']).join(', ')} };\n"
+    spelled = names.map { |n| SymbolCache.sym_tables? ? SymbolCache.sym_expr(n.to_s) : c_string_literal(n.to_s) }
+    out << "static const bc2cpp_proc_name #{id}_names[] = { #{(spelled + ['0']).join(', ')} };\n"
     # A direct-entry block has no C function of its own (its proc runs the shared thunk, and the entry names the block).
     keys = [region[:direct_entry] ? "(const void*)&#{fn_name}_direct" : "(const void*)&#{fn_name}"]
     if ENV['BC2CPP_PROC_SPEC_ROWS'] == '0'

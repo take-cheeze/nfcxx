@@ -592,7 +592,8 @@ inside a begin/rescue returns from the method; that is the pinned fork's codegen
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
 many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
 inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
-`read` returns the content once; after the block, `read` raises IOError. Other modes and a blockless open are refused.
+`read` returns the content once; after the block, `read` raises IOError.
+`File#path` returns the original path before and after close; `::File` resolves the hosted class. Other modes and a blockless open are refused.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
