@@ -228,6 +228,7 @@ static MHash *hash_of(const MV *v);
  * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
 typedef struct MDef {
   const char *name;
+  long sym;
   int id;
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
@@ -241,6 +242,7 @@ typedef struct MDef {
 
 typedef struct MIvar {
   const char *name;
+  long sym;
   MV val;
   struct MIvar *next;
 } MIvar;
@@ -248,6 +250,7 @@ typedef struct MIvar {
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
   const char *name;
+  long sym;
   MV val;
   struct MConst *next;
 } MConst;
@@ -649,6 +652,17 @@ static long intern(const char *name) {
   return sym_count++;
 }
 
+static long intern_lookup(const char *name) {
+  unsigned long i;
+  if (sym_table_cap == 0) return -1;
+  i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
+  for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
+    const char *n = sym_names[sym_table[i] - 1];
+    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+  }
+  return -1;
+}
+
 static const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
 
 static MStr *str_of(const MV *v) { return (MStr *)ptr_of(v); }
@@ -795,8 +809,9 @@ static size_t lookup_slot(const void *a, const char *b, size_t size) {
 
 static void add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
   MDef *d;
+  long sym = intern(name);
   meth_epoch++;
-  for (d = *head; d != NULL && strcmp(d->name, name) != 0; d = d->next) {
+  for (d = *head; d != NULL && d->sym != sym; d = d->next) {
   }
   if (d == NULL) {
     d = gc_alloc(GC_DEF, sizeof *d);
@@ -804,6 +819,7 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
     *head = d;
   }
   d->name = name;
+  d->sym = sym;
   d->visibility = strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
                   strcmp(name, "respond_to_missing?") == 0 ? 1 : 0;
   d->alias_owner = NULL;
@@ -817,12 +833,15 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
 
 static MDef *find_def(MDef *d, const char *name) {
   MDef *e;
-  /* the same static string first (no byte compared), then the names */
+  long sym;
+  /* the same static string first (no byte compared), then interned sym id */
   for (e = d; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
   for (; d != NULL; d = d->next) {
-    if (strcmp(d->name, name) == 0) return d;
+    if (d->sym == sym) return d;
   }
   return NULL;
 }
@@ -1367,11 +1386,14 @@ static MClass *find_full(const char *name) {
 
 static MConst *const_find(const MClass *c, const char *name) {
   MConst *e;
+  long sym;
   for (e = c->consts; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
   for (e = c->consts; e != NULL; e = e->next) {
-    if (strcmp(e->name, name) == 0) return e;
+    if (e->sym == sym) return e;
   }
   return NULL;
 }
@@ -1608,6 +1630,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   if (e == NULL) {
     e = alloc(sizeof *e);
     e->name = name;
+    e->sym = intern(name);
     e->next = c->consts;
     c->consts = e;
   }
@@ -1814,6 +1837,7 @@ static MIvar **ivars_of(const MV *self) {
 static MIvar *ivar_node(MIvar **head, const char *name) {
   IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   MIvar *v;
+  long sym;
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
@@ -1824,8 +1848,10 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
       return v;
     }
   }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
   for (v = *head; v != NULL; v = v->next) {
-    if (strcmp(v->name, name) == 0) return v;
+    if (v->sym == sym) return v;
   }
   return NULL;
 }
@@ -1962,6 +1988,7 @@ void mrbbc_setglobal(const char *name, const MV *val) {
   if (g == NULL) {
     g = gc_alloc(GC_IVAR, sizeof *g);
     g->name = name;
+    g->sym = intern(name);
     g->next = gvar_head;
     gvar_head = g;
   }
@@ -1995,6 +2022,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   }
   v = gc_alloc(GC_IVAR, sizeof *v);
   v->name = name;
+  v->sym = intern(name);
   v->val = *val;
   v->next = *head;
   *head = v;
@@ -6470,6 +6498,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
           MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
           w->name = v->name;
+          w->sym = v->sym;
           w->val = v->val;
           w->next = obj_of(&copy)->ivars;
           obj_of(&copy)->ivars = w;
