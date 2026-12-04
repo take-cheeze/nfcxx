@@ -2,7 +2,8 @@
 # The runtime's own tests (tests/mrbbc/runtime): gc_test.c checks the collector of mrbrt.c under mrbbc_run, fiber_test.c its
 # fibers. The test sets its
 # own thresholds, so the two runs here differ only before its body starts; MRBBC_GC_THRESHOLD=1 over the whole programs is
-# what tests/mrbbc/lower/run.sh exercises.
+# what tests/mrbbc/lower/run.sh exercises. crmath_test.c checks mrbrt_crmath.c, the sin, cos, atan2, hypot and pow of the
+# runtime on a target that is not hosted.
 #
 #   tests/mrbbc/runtime/run.sh
 set -u
@@ -20,6 +21,40 @@ cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 
 fail=0
+# mrbrt_crmath.c (the sin, cos, atan2, hypot and pow of a runtime on a target that is not hosted, such as the Wio Terminal):
+# crmath_test.c against the host's libm, and, with arm-none-eabi-gcc and qemu-system-arm, the same bits on the Wio's
+# Cortex-M4F (a hash of the results over random arguments, from the host and from the Wio test ELF under qemu).
+if ! cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm; then
+  echo "FAIL crmath_test: the build failed"
+  fail=1
+elif ! "$work/crmath_test"; then
+  echo "FAIL crmath_test"
+  fail=1
+elif command -v arm-none-eabi-gcc > /dev/null && command -v qemu-system-arm > /dev/null; then
+  wio=$root/tests/mrbbc/wio
+  cpu="-mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16"
+  # shellcheck disable=SC2086
+  if arm-none-eabi-gcc $cpu -std=c99 -Os -ffunction-sections -fdata-sections -Wall -Wextra -Werror -DCRMATH_TEST_HASH_ONLY \
+       -c -o "$work/crmath_test_wio.o" "$rt/crmath_test.c" &&
+     arm-none-eabi-gcc $cpu -std=c99 -Os -Wall -Wextra -Werror -c -o "$work/startup.o" "$wio/startup.c" &&
+     arm-none-eabi-gcc $cpu --specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T "$wio/wio.ld" -Wl,--gc-sections \
+       -o "$work/crmath_test.elf" "$work/startup.o" "$work/crmath_test_wio.o" -lm; then
+    want=$("$work/crmath_test" hash 4000)
+    got=$("$wio/qemu.sh" "$work/crmath_test.elf")
+    if [ "$got" = "$want" ]; then
+      echo "crmath_test on the Wio (qemu-system-arm): the host's bits ($got)"
+    else
+      echo "FAIL crmath_test on the Wio: [$got], the host gives [$want]"
+      fail=1
+    fi
+  else
+    echo "FAIL crmath_test on the Wio: the build failed"
+    fail=1
+  fi
+else
+  echo "crmath_test on the Wio: skipped (needs arm-none-eabi-gcc and qemu-system-arm)"
+fi
+
 for th in "" 1; do
   label=${th:-default}
   if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test" 2>&1); then

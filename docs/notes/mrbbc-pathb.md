@@ -1633,20 +1633,19 @@ operand. Its choices:
   `qemu-system-arm -M mps2-an386` (a Cortex-M4 board) with semihosting (`tests/mrbbc/wio/qemu.sh`).
 
 Counts (x86-64 host with GCC 13, armhf GCC 13 and qemu-arm 8.2, arm-none-eabi GCC 13.2 with newlib 4.4 and
-qemu-system-arm 8.2; the suite has 498 value programs, 234 runtime errors and 42 refusals):
+qemu-system-arm 8.2; the suite has 504 value programs, 240 runtime errors and 44 refusals):
 
 | Configuration | Result |
 | --- | --- |
 | `MRBBC_BACKEND=c`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
 | `MRBBC_TARGET=armhf`, value 8, 4 and 16, and value 8 with `MRBBC_GC_THRESHOLD=1` | all pass |
-| `MRBBC_TARGET=wio`, value 4 and 8 | all but 2 value programs pass (496 of 498; 234 runtime errors, 42 refusals) |
+| `MRBBC_TARGET=wio`, value 4 and 8 | all pass |
 
-The two on the Wio are `complex_ops` and `complex_palette`, whose printed Floats differ from CRuby's in the last digit (one
-Float of 126 and six of 1707; the palette's integers are the same). Their values come from `Complex.polar`, i.e. `cos` and
-`sin`, and newlib's libm differs from glibc's in the last bit (125 of 2000 cos/sin pairs on the same inputs, checked with a
-C program on both): it is the target's libm, not the lowering or the emitter. They stay failures in that configuration; CI
-runs the Wio leg on the fiber, GC, string, array, hash and runtime-error programs. The emitted C of all 729 programs also
-compiles for armhf at `-O2` with `-Wall -Wextra -Werror`.
+On the Wio, `sin`, `cos`, `atan2`, `hypot` and `pow` are the runtime's own (`mrbrt_crmath.c`, see "libm on the Wio"
+below): with newlib's, `complex_ops` and `complex_palette` printed Floats that differ from CRuby's in the last digit (one
+Float of 126 and six of 1707), from `Complex.polar`'s `cos` and `sin`. CI runs the Wio leg on the fiber, GC, string, array,
+hash and runtime-error programs. The emitted C of all 729 programs also compiles for armhf at `-O2` with
+`-Wall -Wextra -Werror`.
 
 ### The Wio Terminal
 
@@ -1678,8 +1677,8 @@ Footprint (`arm-none-eabi-size`, value 4, `-Os`, `--gc-sections`):
 
 | Program | Flash (.text + .data) | Static RAM (.data + .bss) |
 | --- | --- | --- |
-| `puts "hello, Wio"` | 114,468 B | 6,148 B |
-| `tests/mrbbc/lower/fiber_gc.rb` | 325,356 B | 6,188 B |
+| `puts "hello, Wio"` | 130,324 B | 6,156 B |
+| `tests/mrbbc/lower/fiber_gc.rb` | 341,084 B | 6,204 B |
 | `raise ArgumentError, "boom"` with Onigmo's Unicode property tables | about 560 KB (past the 512 KiB flash; the link fails) | about 6.2 KB |
 
 The hello world is newlib (printf, strtod and dtoa, malloc: about 60 KB) and the runtime's reachable part (about 39 KB);
@@ -1689,6 +1688,44 @@ by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in: in
 case-fold tables are 59 KB of it), newlib 60 KB, the runtime 58 KB by symbol (more with its static helpers inlined) and the
 program 3.7 KB. RAM at run time is the heap: what is left of the 192 KiB after the static data and the 24 KiB main stack
 (about 164 KiB), shared by the objects, their buffers and each running fiber's 16 KiB stack (`MRBBC_FIBER_STACK`).
+
+### libm on the Wio
+
+The suite's expected outputs are mruby's (or CRuby's) on x86-64 glibc, and a Float prints its shortest round-trip digits,
+so a last-bit difference shows. newlib's `sin`, `cos`, `atan2`, `hypot` and `pow` (fdlibm's, on a Cortex-M4F) differ from
+glibc 2.39's in the last bit on 3%, 3%, 18%, 12% and 10% of the inputs (4,000 random arguments each in [-10, 10] or (0, 10],
+on qemu and the host), and its `fma` is not fused (`x * y + z`). So on a target that is not hosted (`MRBBC_CRMATH`, 1 unless
+`__unix__`, `__APPLE__` or `_WIN32`; `-DMRBBC_CRMATH=0|1` overrides) `mrbrt.c` includes `tests/mrbbc/runtime/mrbrt_crmath.c`
+and calls its functions where a program's value comes from them (`Complex.polar`, `Complex#abs`, `Complex#arg`,
+`Float#**`, `Math.sin`, `Math.cos`). A hosted build keeps its C library's, and the build lines are unchanged.
+
+- `sin`, `cos`, `atan2` and `hypot` are CORE-MATH's correctly rounded binary64 functions
+  (https://core-math.gitlabpages.inria.fr/; `src/binary64/sincos/sincos.c`, `atan2/atan2.c` and `tint.h`,
+  `hypot/hypot.c`, as vendored by the `core-math-sys` 1.4.0 crate). glibc's are not always correctly rounded: on a million
+  random arguments of each kind (`crmath_test.c`), 0.09% of glibc's `sin` and `cos`, 0.03% of its `atan2` and 0.17% of its
+  `hypot` differ from the correctly rounded result by one ulp (long double confirms glibc's is the farther one wherever it
+  can tell), and its `sin` and `cos` are off by up to 9 ulps on the hardest huge arguments (`0x1.61a3db8c8d129p+1023`). So
+  the Wio agrees with x86-64 glibc except where glibc is off; newlib disagreed 30 to 200 times as often.
+- `pow` is glibc's own: Arm's optimized-routines `pow`, which glibc and musl share (from musl 1.2.5's `pow.c`,
+  `pow_data.c` and `exp_data.c`), with the multiply-adds that GCC contracts in glibc's x86-64 FMA build (`e_pow-fma.c`)
+  written as `fma`. It gives glibc's bits on all of `crmath_test.c`'s 3 million arguments; on x86-64 without FMA glibc
+  runs the build without, which differs in about 0.07% of the inputs.
+- `fma` is musl's (exact, in 64-bit integers), with the sign of a zero result fixed.
+
+The port: the 128-bit integers of CORE-MATH are pairs of 64-bit words, only round-to-nearest is handled (soft double on
+the Cortex-M4F has no other), and errno, the exception flags and atan2's report of an unexpected hard case are left out.
+CORE-MATH and musl are MIT licensed; their notices are at the top of `mrbrt_crmath.c`. `tests/mrbbc/runtime/run.sh`
+runs `crmath_test.c`: special values (zeros, subnormals, the boundaries of the fast paths, CORE-MATH's known hard cases,
+huge arguments, infinities, NaN) and their pairs, and a million random doubles of each of four kinds (any bit pattern,
+[-10, 10], exponents in [-30, 30], every exponent) against the host's libm as above; the slow paths (`sin_accurate`,
+`cos_accurate`, `atan2_accurate`, `as_hypot_hard`, where the 128-bit arithmetic is) alone against the fast ones on 390,000
+arguments; `fma` exactly. With `arm-none-eabi-gcc` and `qemu-system-arm` it also builds the test for the Wio and checks
+that a hash of the results over 4,000 random arguments (with the slow paths) is the host's. It takes about 4 seconds.
+
+What it costs: 15,424 B of flash in every program (the Complex and Float paths are reachable from the dispatch: `atan2`,
+`hypot`, `pow` and `fma`, net of newlib's), and 41,360 B in one that reaches `Complex.polar` or `Math.sin` (CORE-MATH's
+`sin` and `cos` tables are 22 KB): `puts "hello, Wio"` goes from 114,900 B to 130,324 B, `complex_palette` from 334,732 B
+to 376,092 B; static RAM is unchanged. Math's other functions (`tan`, `exp`, `log`, ...) are still newlib's.
 
 ### An Arduino sketch for the Wio
 

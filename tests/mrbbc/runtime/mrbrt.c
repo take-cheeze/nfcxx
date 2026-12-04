@@ -24,6 +24,33 @@
 /* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. */
 #include <onigmo.h>
 
+/* sin, cos, atan2, hypot and pow, whose last bits a program prints (Complex.polar, Complex#abs and #arg, Float#**,
+ * Math.sin and Math.cos): the C library's on a hosted target; elsewhere (MRBBC_CRMATH=1 by default: the Wio Terminal's
+ * newlib, whose functions differ from glibc's in the last bit on 3% to 18% of the inputs) mrbrt_crmath.c's, CORE-MATH's
+ * correctly rounded sin, cos, atan2 and hypot and glibc's own pow, so that a program prints what it prints on x86-64
+ * glibc (docs/notes/mrbbc-pathb.md, "The C backend and the Wio Terminal"). */
+#ifndef MRBBC_CRMATH
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_CRMATH 0
+#else
+#define MRBBC_CRMATH 1
+#endif
+#endif
+#if MRBBC_CRMATH
+#include "mrbrt_crmath.c"
+#define rt_sin mrbbc_crm_sin
+#define rt_cos mrbbc_crm_cos
+#define rt_atan2 mrbbc_crm_atan2
+#define rt_hypot mrbbc_crm_hypot
+#define rt_pow mrbbc_crm_pow
+#else
+#define rt_sin sin
+#define rt_cos cos
+#define rt_atan2 atan2
+#define rt_hypot hypot
+#define rt_pow pow
+#endif
+
 const char *mrbbc_progname = "mrbbc";
 
 /* The checked 64-bit multiply of the IR (scripts/pathb-qbe-emit.rb calls it for cmul): the same function as in
@@ -4530,7 +4557,7 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
   }
   if (is_num(a) && is_num(b)) {
     double x = num_double(a), y = num_double(b);
-    *dst = flt_value(pow(x, y));
+    *dst = flt_value(rt_pow(x, y));
     return;
   }
   if (tag_of(a) == MRBBC_FLT) {
@@ -13860,7 +13887,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
   static const struct { const char *name; double (*fn)(double); double lo, hi; } fns[] = {
       {"sqrt", sqrt, 0, INFINITY},   {"cbrt", cbrt, -INFINITY, INFINITY}, {"exp", exp, -INFINITY, INFINITY},
       {"log", log, 0, INFINITY},     {"log2", log2, 0, INFINITY},         {"log10", log10, 0, INFINITY},
-      {"sin", sin, -INFINITY, INFINITY}, {"cos", cos, -INFINITY, INFINITY}, {"tan", tan, -INFINITY, INFINITY},
+      {"sin", rt_sin, -INFINITY, INFINITY}, {"cos", rt_cos, -INFINITY, INFINITY}, {"tan", tan, -INFINITY, INFINITY},
       {"asin", asin, -1, 1},         {"acos", acos, -1, 1},               {"atan", atan, -INFINITY, INFINITY},
       {"sinh", sinh, -INFINITY, INFINITY}, {"cosh", cosh, -INFINITY, INFINITY}, {"tanh", tanh, -INFINITY, INFINITY}};
   size_t i;
@@ -14147,12 +14174,12 @@ static void cpx_polar(MV *dst, const MV *abs, const MV *arg) {
       r[2] = flt_value(0.0);
       *dst = cpx_new(r[2], r[1]);
     } else if (tag_of(&r[0]) == MRBBC_FLT) {
-      const double m = flt_of(&r[0]), re = m * cos(a), im = m * sin(a);
+      const double m = flt_of(&r[0]), re = m * rt_cos(a), im = m * rt_sin(a);
       r[1] = flt_value(re);
       r[2] = flt_value(im);
       *dst = cpx_new(r[1], r[2]);
     } else {
-      const double ax = sin(a), ay = cos(a);
+      const double ax = rt_sin(a), ay = rt_cos(a);
       r[2] = flt_value(ax);
       r_mul(&r[2], &r[0], &r[2]);
       r[1] = flt_value(ay);
@@ -14162,9 +14189,9 @@ static void cpx_polar(MV *dst, const MV *abs, const MV *arg) {
   } else {
     /* an Integer angle: abs * cos(arg) and abs * sin(arg) of the Float functions */
     const double a = num_double(&r[1]);
-    r[1] = flt_value(cos(a));
+    r[1] = flt_value(rt_cos(a));
     r_mul(&r[1], &r[0], &r[1]);
-    r[2] = flt_value(sin(a));
+    r[2] = flt_value(rt_sin(a));
     r_mul(&r[2], &r[0], &r[2]);
     *dst = cpx_new(r[1], r[2]);
   }
@@ -14350,7 +14377,7 @@ static double ruby_atan2(double y, double x) {
     if (!signbit(y)) return M_PI;
     return -M_PI;
   }
-  return atan2(y, x);
+  return rt_atan2(y, x);
 }
 
 /* Complex#abs */
@@ -14367,7 +14394,7 @@ static void cpx_abs(MV *dst, const MV *v) {
     r_abs(&r[2], &r[0]);
     if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
   } else {
-    r[2] = flt_value(hypot(num_double(&r[0]), num_double(&r[1])));
+    r[2] = flt_value(rt_hypot(num_double(&r[0]), num_double(&r[1])));
   }
   *dst = r[2];
   mrbbc_gc_leave(&frame);
