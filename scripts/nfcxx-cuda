@@ -8,7 +8,7 @@
 #   Links of host programs do not use this wrapper (CMake links CUDA-free targets with CXX).
 #
 # Flags llama.cpp passes (ggml/src/ggml-cuda/CMakeLists.txt) and what they become:
-#   -use_fast_math        ignored: nfcxx lowers float operations as IEEE (warning printed once)
+#   -use_fast_math        NFCXX_CUDA_FAST_MATH=1: f32 subnormals flushed, division and square root approximate
 #   -extended-lambda      ignored: EDG accepts device lambdas as it accepts host lambdas
 #   -lineinfo             ignored: no debug line tables for device code
 #   -compress-mode=*      ignored: the output is an object, not a fatbin
@@ -58,7 +58,7 @@ done
 # --- compile: map the nvcc command line to nfcxx
 # nvcc puts the toolkit's headers on the include path itself; CMake does not pass them for CUDA sources.
 args=(-I"$root/lib/cuda/host" -I"$cuda/include"); [ -d "$cuda/include/cccl" ] && args+=(-I"$cuda/include/cccl")
-deps=(); inputs=(); out=""; compile=0; warned_fast=0; warned_openmp=0
+deps=(); inputs=(); out=""; compile=0; warned_openmp=0
 add_host() {  # one host flag from -Xcompiler
   case $1 in
     -I?*|-D?*|-U?*|-std=*|-include|-isystem?*|-pthread|-fPIC|-fpic|-fPIE|-fpie) args+=("$1") ;;
@@ -75,8 +75,7 @@ while [ $# -gt 0 ]; do
     -MF|-MT|-MQ) deps+=("$a" "$1"); shift ;;
     -o) out=$1; shift ;;
     -o?*) out=${a#-o} ;;
-    -use_fast_math|--use_fast_math)
-      [ $warned_fast = 1 ] || { echo "nfcxx-cuda: -use_fast_math ignored (float operations stay IEEE)" >&2; warned_fast=1; } ;;
+    -use_fast_math|--use_fast_math) export NFCXX_CUDA_FAST_MATH=1 ;;
     -extended-lambda|--extended-lambda|-lineinfo|--generate-line-info|-compress-mode=*|--compress-mode=*) ;;
     -O|-O[0-3s]|-O[0-3]=*|-g|-G|--device-debug|--debug|-DNDEBUG|-w|--no-host-device-move-forward) ;;   # optimisation/debug level: nfcxx's own
     -Werror) [ "${1:-}" = all-warnings ] && shift ;;   # -Werror all-warnings: warnings do not stop the build

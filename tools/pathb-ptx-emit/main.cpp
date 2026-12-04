@@ -84,6 +84,16 @@ int main(int argc, char **argv) {
       g_f2i_convert = true;
     } else if (a == "--int=gpu") {
       g_int_gpu = true;
+    } else if (a == "--fmad=on") {
+      g_fmad = true;
+    } else if (a == "--fmad=off") {
+      g_fmad = false;
+    } else if (a == "--fast-math") {
+      g_fast_math = true;
+    } else if (a == "--checks=off") {
+      g_device_checks = false;
+    } else if (a == "--checks=on") {
+      g_device_checks = true;
     } else if (a == "--inline=device") {
       g_inline_device = true;
     } else if (a == "--inline=off") {
@@ -119,13 +129,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }

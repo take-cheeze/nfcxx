@@ -103,6 +103,7 @@ Operand FnCtx::module_operand(const Node &x) {
   std::string t = fresh("rd");
   if (in(&ModuleSymbols::shared)) {
     emit("cvta.shared.u64 " + t + ", " + ptx_sym(name) + ";");
+    shared_regs.insert(t);
   } else if (in(&ModuleSymbols::globals)) {
     emit("cvta.global.u64 " + t + ", " + ptx_sym(name) + ";");
   } else if (in(&ModuleSymbols::consts)) {
@@ -150,9 +151,42 @@ void FnCtx::checked_div(const std::string &op, const std::string &dest, const Ty
   std::string ra = reg_of(a.text, ty);
   std::string min = imm(ty, -(static_cast<i128>(1) << (ty.size * 8 - 1)));
   if (g_int_gpu) {
-    // the divisor in a register: ptxas folds a division by the immediate 0
+    // the divisor in a register when it is the immediate 0 (ptxas folds a division by it); a nonzero immediate stays
+    // one, so ptxas makes the division by a constant a multiply and shifts (a 64-bit division by a register is a call
+    // of its division routine)
     std::string rb = b.text;
-    if (rb.empty() || rb[0] != '%') {
+    // a division by a positive power of two (a 4- or 8-byte integer): shifts, rounding toward zero for a signed
+    // dividend as div does. ptxas leaves a 64-bit division by an immediate a call of its division routine.
+    if ((ty.size == 4 || ty.size == 8) && !rb.empty() && rb[0] != '%') {
+      i128 dv = as_int(&xb.items[2]);
+      int bits = ty.size * 8, k = 0;
+      while (k < bits - 1 && (static_cast<i128>(1) << k) < dv) k++;
+      if (dv > 0 && (static_cast<i128>(1) << k) == dv && k < bits - 1) {
+        const std::string rc = reg_class(ty), bt = "b" + std::to_string(bits), ut = "u" + std::to_string(bits),
+                          st = "s" + std::to_string(bits), it = ptx_type(ty);
+        if (k == 0) {
+          emit("mov." + bt + " " + dest + ", " + (op == "cdiv" ? ra : std::string("0")) + ";");
+        } else if (!ty.is_signed) {
+          if (op == "cdiv") emit("shr." + ut + " " + dest + ", " + ra + ", " + std::to_string(k) + ";");
+          else emit("and." + bt + " " + dest + ", " + ra + ", " + i128_text((static_cast<i128>(1) << k) - 1) + ";");
+        } else {
+          // x + (x < 0 ? 2^k - 1 : 0): the sign's bits shifted down to the low k bits
+          std::string sgn = fresh(rc), bias = fresh(rc), sum = fresh(rc);
+          emit("shr." + st + " " + sgn + ", " + ra + ", " + std::to_string(bits - 1) + ";");
+          emit("shr." + ut + " " + bias + ", " + sgn + ", " + std::to_string(bits - k) + ";");
+          emit("add." + it + " " + sum + ", " + ra + ", " + bias + ";");
+          if (op == "cdiv") {
+            emit("shr." + st + " " + dest + ", " + sum + ", " + std::to_string(k) + ";");
+          } else {
+            std::string m = fresh(rc);
+            emit("and." + bt + " " + m + ", " + sum + ", " + i128_text(-(static_cast<i128>(1) << k)) + ";");
+            emit("sub." + it + " " + dest + ", " + ra + ", " + m + ";");
+          }
+        }
+        return;
+      }
+    }
+    if (rb.empty() || (rb[0] != '%' && rb == "0")) {
       rb = fresh(reg_class(ty));
       emit("mov." + ptx_type(ty) + " " + rb + ", " + b.text + ";");
     }
@@ -268,6 +302,9 @@ void FnCtx::int_convert(const std::string &dest, const Ty &ty, const std::string
 
 bool g_f2i_convert = false;
 bool g_int_gpu = false;
+bool g_fmad = false;
+bool g_fast_math = false;
+bool g_device_checks = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
 bool g_unroll_loops = true;
@@ -396,7 +433,11 @@ bool FnCtx::arith(const std::string &h, const Node &x, const std::string &dest, 
     Operand b = operand(at(x, 3));
     std::string op = h == "fadd" ? "add" : (h == "fsub" ? "sub" : (h == "fmul" ? "mul" : "div"));
     std::string ra = reg_of(a.text, ty);
-    emit(op + ".rn." + ptx_type(ty) + " " + dest + ", " + ra + ", " + b.text + ";");
+    const bool f32 = type_size(ty) == 4;
+    std::string mods;
+    if (op == "div") mods = g_fast_math && f32 ? ".approx.ftz" : ".rn";
+    else mods = std::string(g_fmad ? "" : ".rn") + (g_fast_math && f32 ? ".ftz" : "");
+    emit(op + mods + "." + ptx_type(ty) + " " + dest + ", " + ra + ", " + b.text + ";");
     return true;
   }
   if (h == "fneg") {

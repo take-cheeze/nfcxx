@@ -14,7 +14,9 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -230,11 +232,18 @@ inline cudaError_t __nfcxx_get_last_error(bool clear) {
 #define cudaGetLastError() __nfcxx_get_last_error(true)
 #define cudaPeekAtLastError() __nfcxx_get_last_error(false)
 
+// The registry's index by host address, made on the first launch and again when modules were registered since (a
+// library opened later). The first entry of a host address wins, as the registry's order gives it. A program of llama.cpp
+// has thousands of kernels, and a search of the registry at each launch cost microseconds of host time per kernel.
 inline cudaKernel_t __nfcxx_find_kernel(const void *host) {
-  for (const auto &e : __nfcxx_registry()) {
-    if (e.first == host) return e.second;
-  }
-  return nullptr;
+  static std::mutex lock;
+  static std::unordered_map<const void *, cudaKernel_t> index;
+  static std::size_t indexed = 0;
+  std::lock_guard<std::mutex> guard(lock);
+  const auto &reg = __nfcxx_registry();
+  for (; indexed < reg.size(); indexed++) index.emplace(reg[indexed].first, reg[indexed].second);
+  auto it = index.find(host);
+  return it == index.end() ? nullptr : it->second;
 }
 
 template <typename... P, std::size_t... I>

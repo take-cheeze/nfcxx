@@ -33,6 +33,9 @@ struct AliasFields {
   std::set<std::string> carriers;
   // The (offset, width) of the words a copy moves (see Fn::copy_words): each needs a field of that width
   std::set<std::pair<long long, long long>> word_offs;
+  // The (offset, width) of the integer zero stores (an aggregate initializer's zero fill, eight bytes at a time): they
+  // set the fields inside the range to zero, and a field that crosses the range's edge keeps the struct in memory
+  std::set<std::pair<long long, long long>> zero_ranges;
 };
 
 class Fn : public FnCtx {
@@ -93,6 +96,9 @@ class Fn : public FnCtx {
   void scalar_u32(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void float_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void float_to_int_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
+bool set_target(const std::string &atom);
+std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  // body => (its size, set targets)
+  void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   std::string ret_bits(const Ty &t) const;
   void label(const std::string &l);

@@ -453,7 +453,7 @@ class CudaDevicePlan
       group do
         env1("NFCXX_SM", @sm)
         out_to("#{@dev}.cpp")
-        run_cmd(rewriter, *@incs, *@defs, *@ver, *@obf, *@hs, "--device", "--kernels=#{@dev}.kernels", @src)
+        run_cmd(rewriter, *@incs, *@defs, *fast_math_defs, *@ver, *@obf, *@hs, "--device", "--kernels=#{@dev}.kernels", @src)
       end
     end
   end
@@ -487,7 +487,7 @@ class CudaDevicePlan
     with_span("pathb-dump --ir (device front end): #{File.basename(@src)}") do
       group(fail: front_end_message, fail_status: 2) do
         out_to("#{@dev}.ir")
-        run_cmd(pathb_dump, "--cuda-device", *@defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+        run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
       end
       ir_opt("#{@dev}.ir")
     end
@@ -497,6 +497,9 @@ class CudaDevicePlan
     inl << "--promote=off" if promote_slots == "0"
     inl << "--unroll=off" if unroll == "0"
     inl << "--struct-slots=off" if struct_slots == "0"
+    inl << "--fmad=on" unless fmad == "0"
+    inl << "--fast-math" if fast_math == "1"
+    inl << "--checks=off" if device_checks == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
         run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--groups-dir=#{@groups_dir}",
@@ -544,6 +547,14 @@ class CudaDevicePlan
 
   def promote_slots = @promote || env("NFCXX_PROMOTE_SLOTS", "1")
   def unroll = @unroll || env("NFCXX_UNROLL", "1")
+  # NFCXX_CUDA_FMAD=0: no contraction of a multiply and an add into an fma (nvcc's -fmad=false); on by default, as nvcc
+  def fmad = env("NFCXX_CUDA_FMAD", "1")
+  # NFCXX_CUDA_FAST_MATH=1: nvcc's -use_fast_math (scripts/nfcxx-cuda sets it for that flag)
+  def fast_math = env("NFCXX_CUDA_FAST_MATH", "0")
+  # NFCXX_CUDA_CHECKS=0: no null-pointer and array-bounds traps in device code (as nvcc's); on by default
+  def device_checks = env("NFCXX_CUDA_CHECKS", "1")
+  # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
+  def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
 
   # ir_opt_device: the IR passes on the device IR in place; NFCXX_KEEP_DEVICE_IR keeps copies before (.pre) and after (.post).
@@ -554,6 +565,7 @@ class CudaDevicePlan
     keep = env("NFCXX_KEEP_DEVICE_IR")
     group { cp(ir, "#{keep}.pre") } if keep
     opts = v.split(",").reject(&:empty?).map { |p| "--#{p}" }
+    opts << "--device-module"   # the device unit is a whole program: a kernel instance its wrapper calls is inlined
     group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2) do
       out_to("#{ir}.opt")
       run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt.rb", *opts, ir)
@@ -569,7 +581,7 @@ class CudaDevicePlan
     group(fail_status: 1) { ensure_tool("#{@root}/tools/pathb-amdgpu-emit", amd_emit) }
     group(fail: front_end_message, fail_status: 2) do
       out_to("#{@dev}.ir")
-      run_cmd(pathb_dump, "--cuda-device", *@defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
+      run_cmd(pathb_dump, "--cuda-device", *@defs, *fast_math_defs, *@ver, "--ir", "--freestanding", "#{@dev}.cpp")
     end
     ir_opt("#{@dev}.ir")
     kopts = @kernels.map { |k| "--kernel=#{k}" }
@@ -632,6 +644,7 @@ class CudaDevicePlan
     text << "\nconst #{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")} lines #{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}\n"
     text << "inline #{env("NFCXX_INLINE_DEVICE", "1")}\n"
     text << "promote #{promote_slots}\n" << "unroll #{unroll}\n" << "struct-slots #{struct_slots}\n"
+    text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")

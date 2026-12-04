@@ -14,6 +14,14 @@ const Node &at(const Node &x, size_t i) {
 
 }  // namespace
 
+std::string FnCtx::shared_access(const std::string &areg) {
+  if (!shared_regs.count(areg)) return "";
+  // the generic address converted back: ptxas folds the pair with the cvta.shared that made it
+  std::string s = fresh("rd");
+  emit("cvta.to.shared.u64 " + s + ", " + areg + ";");
+  return "[" + s + "]";
+}
+
 const RegInfo *FnCtx::promoted_slot(const Node &addr) const {
   if (!(addr.kind == Node::Sym && addr.sig == '$')) return nullptr;
   auto it = promoted.find(addr.text);
@@ -79,6 +87,33 @@ const RegInfo *FnCtx::sra_field(const Node &addr, const Ty &ty) const {
   return &it->second;
 }
 
+// An integer zero store through an alias of a struct slot with no field of its type at its offset (the zero fill of an
+// aggregate initializer): every field register inside the stored bytes is set to zero (plan_struct_slots checked that
+// none crosses them). Returns the first field set, or null when this is not such a store.
+const RegInfo *FnCtx::sra_zero_store(const Node &addr, const Ty &ty, const Node &val) {
+  i128 zv = 1;
+  if (ty.kind != "int" || ty.is_bool || !literal_int(&val, &zv) || zv != 0) return nullptr;
+  std::string t = token_value(addr);
+  if (t.empty()) return nullptr;
+  size_t plus = t.rfind('+');
+  const std::string base = t.substr(0, plus);
+  const long long off = std::stoll(t.substr(plus + 1)), n = type_size(ty);
+  if (sra_fields.count(base + "|" + std::to_string(off) + "|" + ptx_type(ty))) return nullptr;  // a field of its own
+  const RegInfo *first = nullptr;
+  const std::string prefix = base + "|";
+  for (auto it = sra_fields.lower_bound(prefix); it != sra_fields.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
+    const std::string rest = it->first.substr(prefix.size());
+    const long long fo = std::stoll(rest.substr(0, rest.find('|')));
+    if (fo < off || fo + type_size(it->second.ty) > off + n) continue;
+    const Ty &fty = it->second.ty;
+    emit((reg_class(fty) == "r" ? std::string("mov.u32") : "mov." + ptx_type(fty)) + " " + it->second.ptx + ", " +
+         (fty.kind == "float" ? (fty.size == 4 ? std::string("0f00000000") : std::string("0d0000000000000000")) : std::string("0")) + ";");
+    if (!first) first = &it->second;
+  }
+  static const RegInfo none{"", Ty{"int", 4, false, false}};
+  return first ? first : &none;
+}
+
 const RegInfo *FnCtx::sra_word(const std::string &tok, long long off, long long w) const {
   size_t plus = tok.rfind('+');
   const std::string key = tok.substr(0, plus) + "|" + std::to_string(std::stoll(tok.substr(plus + 1)) + off) + "|";
@@ -109,6 +144,18 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       return true;
     }
     Operand addr = operand(at(x, 2));
+    if (auto pa = param_addr.find(reg_of(addr.text, addr.ty)); pa != param_addr.end()) {
+      // a byval kernel parameter read in place: the bytes are in the parameter space
+      const std::string at_ = "[" + pa->second.first + "+" + std::to_string(pa->second.second) + "]";
+      if (ty.kind == "int" && ty.is_bool) {
+        std::string b = fresh("r");
+        emit("ld.param.u8 " + b + ", " + at_ + ";");
+        emit("setp.ne.u32 " + dest + ", " + b + ", 0;");
+      } else {
+        emit("ld.param." + mem_type(ty) + " " + dest + ", " + at_ + ";");
+      }
+      return true;
+    }
     if (g_local_trace && frame_origin.count(reg_of(addr.text, addr.ty))) emit("// frame " + frame_origin[reg_of(addr.text, addr.ty)] + " load");
     if (ty.kind == "int" && ty.is_bool) {
       std::string b = fresh("r");
@@ -117,7 +164,8 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     } else {
       std::string areg = reg_of(addr.text, addr.ty);
       if (g_local_trace && frame_origin.count(areg)) emit("// frame " + frame_origin[areg] + " load");
-      emit("ld." + mem_type(ty) + " " + dest + ", [" + areg + "];");
+      if (std::string sh = shared_access(areg); !sh.empty()) emit("ld.shared." + mem_type(ty) + " " + dest + ", " + sh + ";");
+      else emit("ld." + mem_type(ty) + " " + dest + ", [" + areg + "];");
     }
     return true;
   }
@@ -138,6 +186,8 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     Operand v = operand(at(x, 2));
     if (v.ty.kind != "ptr") throw Refused("bitcast of a non-pointer");
     emit("mov.u64 " + dest + ", " + reg_of(v.text, v.ty) + ";");
+    if (auto pa = param_addr.find(reg_of(v.text, v.ty)); pa != param_addr.end()) param_addr[dest] = pa->second;
+    if (shared_regs.count(reg_of(v.text, v.ty))) shared_regs.insert(dest);
     return true;
   }
   if (h == "offset") {
@@ -149,6 +199,9 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     std::string breg0 = reg_of(base.text, base.ty);
     emit("add.s64 " + dest + ", " + breg0 + ", " + i128_text(n) + ";");
     if (g_local_trace && frame_origin.count(breg0)) frame_origin[dest] = frame_origin[breg0];
+    if (auto pa = param_addr.find(breg0); pa != param_addr.end())
+      param_addr[dest] = {pa->second.first, pa->second.second + static_cast<long long>(n)};
+    if (shared_regs.count(breg0)) shared_regs.insert(dest);
     return true;
   }
   if (h == "index") {
@@ -166,6 +219,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     }
     emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
+    if (shared_regs.count(breg)) shared_regs.insert(dest);
     return true;
   }
   if (h == "pdiff") {
@@ -197,6 +251,10 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       carrier_val[at(s, 2).text] = v;
       return true;
     }
+    if (const RegInfo *f = sra_zero_store(at(s, 2), ty, at(s, 3))) {
+      (void)f;
+      return true;
+    }
     if (const RegInfo *f = sra_field(at(s, 2), ty)) {
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
@@ -221,7 +279,8 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
     } else {
       std::string areg = reg_of(addr.text, addr.ty);
       if (g_local_trace && frame_origin.count(areg)) emit("// frame " + frame_origin[areg] + " store");
-      emit("st." + mem_type(ty) + " [" + areg + "], " + reg_of(val.text, ty) + ";");
+      if (std::string sh = shared_access(areg); !sh.empty()) emit("st.shared." + mem_type(ty) + " " + sh + ", " + reg_of(val.text, ty) + ";");
+      else emit("st." + mem_type(ty) + " [" + areg + "], " + reg_of(val.text, ty) + ";");
     }
     return true;
   }
