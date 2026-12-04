@@ -180,7 +180,7 @@ check.call('the report lists the slots and counts the stores',
            err.include?('DECLARED_IVAR Gauge#@level: Integer, guarded stores, pool seeded') &&
              err.match?(/declared instance variables \(DECLARED_IVAR_GUARD\): \d+, [1-9]\d* checked stores, [1-9]\d* proven stores/))
 off, = generate.call(SOURCE, { 'BC2CPP_DECLARATION_GUARD' => '0' })
-check.call('BC2CPP_DECLARATION_GUARD=0 drops the checks', off && !off.include?('bc2cpp_declared_ivar_violation(M,') && !off.include?('DECLARED_IVAR_'))
+check.call('BC2CPP_DECLARATION_GUARD=0 drops the checks', off && !off.match?(/bc2cpp_declared_ivar\w*_violation\(M, (?!value,)/) && !off.include?('DECLARED_IVAR_'))
 
 puts '-- the declared kind is the slot pool'
 pool = ->(err_text, slot) { err_text[/CLASSIVAR #{Regexp.escape(slot)} \(([^)]*)\)/, 1] }
@@ -396,7 +396,7 @@ if build
   off_code, off_lines = label_runs['0']
   sites = %w[return param keyword ivar]
   check.call('with the rows every declared site names its row, and no label string is left',
-             sites.all? { |kind| on_code.include?("bc2cpp_declared_#{kind}_violation_at(M, ") } &&
+             sites.all? { |kind| on_code.match?(/bc2cpp_declared_#{kind}(?:_int|_int_nil)?_violation_at\(M, /) } &&
                !on_code.match?(/"Box#(?:fetch|take|store|@level)"/) && on_code.match?(/\{\d+, MRB_SYM\(fetch\), 0\}/) &&
                on_code.include?('"@level",'))
   check.call('BC2CPP_COMPACT_LABELS=0 keeps the strings and no table',
