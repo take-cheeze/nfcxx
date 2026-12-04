@@ -1,0 +1,13 @@
+3
+red
+9
+7 fast
+8 true
+9 slow
+10 true
+true
+5
+2
+2 false false
+1 true true
+ArgumentError

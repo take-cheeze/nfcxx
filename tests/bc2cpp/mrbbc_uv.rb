@@ -100,6 +100,21 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     $stdout.write([read_ok, write_ok, reader.path == ARGV[0], writer.path == ARGV[1], [reader, writer].map(&:path) == ARGV,
                    File.read(ARGV[1]) == "path bytes"].inspect)
   RUBY
+  # File.open without a block (rpg-maker-clone's `LCF::MapUnit.new(File.open(path))`): the IO itself, read whole or by length.
+  # The program defines an open of its own (as mruby-stringio's StringIO.open), so File.open is looked up first.
+  open_io = fixture.call('open_io', <<~'RUBY')
+    class Opener
+      def open(x)
+        x
+      end
+    end
+    raise 'Opener#open' unless Opener.new.open(1) == 1
+    io = File.open(ARGV[0])
+    rb = File.open(ARGV[0], "rb")
+    head = rb.read(4)
+    $stdout.write([io.path == ARGV[0], head.bytes, head.encoding.to_s, rb.read(0), rb.read(3).bytes, rb.read(1 << 20).bytesize,
+                   rb.read(1), rb.read(0), rb.read, rb.read(nil), io.read.bytesize, io.read, io.read(2)].inspect)
+  RUBY
   path_mutation = fixture.call('path_mutation', <<~'RUBY')
     original = String.new(ARGV[0])
     path = String.new(original)
@@ -154,6 +169,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'write_stdin' => ['$stdin.write("no")', 'IOError'],
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
     'host_new' => ['File.new', 'NotImplementedError'],
+    'missing_open' => ['File.open(ARGV[0])', 'Errno::ENOENT'],
+    'open_write' => ['File.open(ARGV[0], "w")', 'NotImplementedError'],
+    'read_negative' => ['File.open(ARGV[0]).read(-1)', 'ArgumentError'],
     'path_receiver' => ['Object.new.path', 'NoMethodError']
   }
   %w[8 4 16].each do |value|
@@ -173,6 +191,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
+     [open_io, "open_io#{value}", [rom_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]]].each do |src, name, args2|
       exe = build.call(value, name, [src])

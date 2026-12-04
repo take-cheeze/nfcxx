@@ -196,6 +196,10 @@ void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
+ * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
+ * whose mrb_get_args format has no ':' (and as the arity check counts them). */
+void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw);
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
@@ -743,6 +747,7 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
 void mrbbc_struct_new(MV *dst);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
-/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). */
+/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
+ * (blk nil; a reading mode only) the value is that IO, open. */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
 #endif /* MRBBC_MRBRT_H */
