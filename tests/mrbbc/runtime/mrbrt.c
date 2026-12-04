@@ -242,9 +242,9 @@ typedef struct MDef {
 
 typedef struct MIvar {
   const char *name;
-  long sym;
   MV val;
   struct MIvar *next;
+  long sym;
 } MIvar;
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
