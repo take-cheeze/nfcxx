@@ -15,6 +15,8 @@
 #   --hoist-pure a call of a pure function (no writes outside its frame, nothing opaque, nothing that throws) in a loop, with
 #                invariant arguments that the loop cannot change what it reads, is memoised per entry to the loop (hoist_pure_pass).
 #   --report     the number of calls inlined and the refusal reasons, on stderr.
+#   --device-module   the IR is a GPU device image (the CUDA driver's device pass): no other unit calls its functions, so
+#                a function referred to once is inlined whatever its size or linkage (find_called_once).
 #   --sroa       scalar replacement with unrolling and constant propagation (below); --jobs=N shares its functions out among
 #                N forked workers (default NFCXX_IR_OPT_JOBS, or the processor count up to 8).
 #   --prune-unused   drop the functions and objects that no definition of external linkage reaches (prune_pass, below)
@@ -284,6 +286,7 @@ end
 # (the kernel's `static inline bool __fpu_restore_sig(..., bool ia32_fxstate)`, called with false where the code that sets it is
 # compiled out: gcc's constant propagation removes the call of convert_to_fxsr, which this build does not define).
 $inline_once = {}
+$device_module = false
 
 def count_refs(x, counts)
   if x.is_a?(Array)
@@ -293,6 +296,25 @@ def count_refs(x, counts)
   end
 end
 
+# --device-module: a callee referred to once, inlined, is dead after it (no other unit reaches it), so its copy does not count
+# toward the module's growth (st[:once_nodes], taken off the caller's growth), and it is removed after the rounds
+# ($once_inlined, drop_dead_once). A kernel instance, which only its launch wrapper calls, would otherwise use up the budget
+# that the helpers it calls need.
+$once_inlined = {}
+
+def note_once_inlined(cname, fn, st)
+  return unless $device_module && $inline_once[cname]
+  st[:once_nodes] = (st[:once_nodes] || 0) + node_count(fn)
+  $once_inlined[cname] = true
+end
+
+def drop_dead_once(forms)
+  return forms if $once_inlined.empty?
+  counts = Hash.new(0)
+  forms.each { |f| count_refs(f, counts) }
+  forms.reject { |f| head(f) == "function" && $once_inlined[unq(f[1])] && counts[unq(f[1])] == 0 }
+end
+
 def find_called_once(forms)
   counts = Hash.new(0)
   forms.each { |f| count_refs(f, counts) }
@@ -300,8 +322,13 @@ def find_called_once(forms)
   forms.each do |f|
     next unless head(f) == "function"
     attrs = f.drop(2).select { |c| c.is_a?(Array) }
-    next unless attrs.any? { |c| c[0] == "static" && c.length == 1 }
-    next if external_root?(f)
+    # --device-module: a GPU device image is the whole program of its functions (no other unit calls into it), so a
+    # function of external linkage referred to once is called once too (a template kernel's instance, which its launch
+    # wrapper calls); the kernels themselves are referred to by no function of the module
+    unless $device_module
+      next unless attrs.any? { |c| c[0] == "static" && c.length == 1 }
+      next if external_root?(f)
+    end
     name = unq(f[1])
     once[name] = true if counts[name] == 1
   end
@@ -637,6 +664,7 @@ def expand_call(s, fns, st)
     hoisted += hoisted_ret if dest
     out = eh_inline(info[:eh], out, map, st, k, hoisted) if info[:eh]
     st[:inlined] += 1
+    note_once_inlined(cname, fn, st)
     st[:attr_from] << cname if st[:attrs].key?(cname)
     return [hoisted, scope_slots(hoisted, out)]
   end
@@ -645,6 +673,7 @@ def expand_call(s, fns, st)
   out << ["let", dest, dtype, subst(ret_op, map, st)] if dest
   out = eh_inline(info[:eh], out, map, st, k, hoisted) if info[:eh]
   st[:inlined] += 1
+  note_once_inlined(cname, fn, st)
   st[:attr_from] << cname if st[:attrs].key?(cname)
   [hoisted, scope_slots(hoisted, out)]
 end
@@ -885,7 +914,7 @@ def inline_pass(forms, max_depth, report)
       round += st[:inlined]
       before = node_count(f)
       forms[i] = ["function", f[1]] + insert_slots(children, st[:hoist])
-      total += node_count(forms[i]) - before
+      total += node_count(forms[i]) - before - (st[:once_nodes] || 0)
       fns[name] = forms[i]
       reasons.delete(name)
       infos.delete(name)
@@ -900,6 +929,7 @@ def inline_pass(forms, max_depth, report)
   end
   end
   forms.concat(extra)
+  forms = drop_dead_once(forms) if $device_module
   if report
     $stderr.write("pathb-ir-opt: inlined #{inlined} calls\n")
     refused.keys.each { |r| $stderr.write("pathb-ir-opt: refused #{refused[r]} call(s): #{r}\n") }
@@ -991,7 +1021,9 @@ def promote_address_slots(children)
     t = f[2]
     t = t[1] while head(t) == "const"
     ptr_slots[unq(f[1])] = true if head(t) == "ptr"
-    struct_slots[unq(f[1])] = true if %w[struct array].include?(head(unqualified(f[2])))
+    # a scalar slot too: a reference to a local (`const int64_t &i00 = i0;`) is its address in a pointer slot, and
+    # forwarding it leaves the local's address to sroa_function, which takes an address-taken scalar as a one-field object
+    struct_slots[unq(f[1])] = true if %w[struct array].include?(head(unqualified(f[2]))) || scalar_size_of(f[2])
   end
   return children if ptr_slots.empty?
   counts = Hash.new(0)
@@ -1072,6 +1104,23 @@ def promote_address_slots(children)
     break if promoted_count[0] == before
   end
   children
+end
+
+# The scalar slots of a function (by name) whose atom is used other than as the address of a load or store: their address
+# is taken (a reference, a pointer to a local).
+def address_taken_scalar_slots(children)
+  scalars = {}
+  children.each { |f| scalars["$\"#{unq(f[1])}\""] = unq(f[1]) if head(f) == "slot" && scalar_size_of(f[2]) }
+  return {} if scalars.empty?
+  counts = Hash.new(0)
+  slot_atom_counts(children, counts)
+  direct = Hash.new(0)
+  all_forms(children).each do |s|
+    direct[s[2]] += 1 if (head(s) == "load" || head(s) == "store") && s.length >= 3 && s[2].is_a?(String) && scalars[s[2]]
+  end
+  taken = {}
+  scalars.each { |atom, n| taken[n] = true if counts[atom] > direct[atom] }
+  taken
 end
 
 # counts[a] += 1 for each slot atom $"..." in x (atoms_flat without the array).
@@ -1224,9 +1273,14 @@ def sroa_function(children, counter)
   children = promote_address_slots(children)
   children = promote_same_address_slots(children)
   slots = {}   # name => [type, size, align]
+  taken = address_taken_scalar_slots(children)
   children.each do |f|
-    # an array or a const struct too: the fields are the offsets and types the object is accessed at
-    next unless head(f) == "slot" && %w[struct array].include?(head(unqualified(f[2]))) && !contains_wgs?(f[2])
+    # an array or a const struct too: the fields are the offsets and types the object is accessed at. A scalar slot
+    # whose address is used (a reference to it, forwarded by promote_address_slots) is an object of one field: when
+    # every use of the address is a modelled one, its accesses become accesses of the field slot, which the back ends
+    # keep in a register.
+    next unless head(f) == "slot" && !contains_wgs?(f[2])
+    next unless %w[struct array].include?(head(unqualified(f[2]))) || taken[unq(f[1])]
     slots[unq(f[1])] = [f[2], f[3].to_i, f[4].to_i]
   end
   return children if slots.empty?
@@ -1317,18 +1371,57 @@ def sroa_function(children, counter)
       copies << [db, sb, s[1].to_i, s.length >= 5 ? s[4].to_i : 1]
     end
   end
+  # a copy of part of one slot into part of another (a member of struct type: `h2.x` of a half2 into a half) is a partial
+  # copy: the two slots are not one group, their fields in the copied range are made the same (project_partials) and the
+  # copy becomes field moves
+  partials = []
   copies.each do |db, sb, bytes|
+    if db && sb && !(db[1] == 0 && sb[1] == 0 && bytes == slots[db[0]][1] && bytes == slots[sb[0]][1])
+      partials << [db, sb, bytes]
+      next
+    end
     groups.union(db[0], sb[0]) if db && sb
     [db, sb].each do |b|
       next unless b
       refused[groups.find(b[0])] = true if b[1] != 0 || bytes != slots[b[0]][1]
     end
   end
+  copies.reject! { |db, sb, bytes| partials.any? { |p| p[0].equal?(db) && p[1].equal?(sb) && p[2] == bytes } }
   refuse_names.each { |n| refused[groups.find(n)] = true }
   group_fields = Hash.new { |h, k| h[k] = {} }
   slots.each_key do |n|
     fields[n].each { |k, t| group_fields[groups.find(n)][k] = t }
   end
+  # the fields of each side of a partial copy, inside the copied range, are given to the other side (shifted), until
+  # nothing changes; a field that crosses the range's edge, or two types at one offset, refuses both groups
+  project_partials = lambda do
+    loop do
+      changed = false
+      partials.each do |db, sb, bytes|
+        gd = groups.find(db[0])
+        gs = groups.find(sb[0])
+        [[gs, sb[1], gd, db[1]], [gd, db[1], gs, sb[1]]].each do |ga, oa, gb, ob|
+          group_fields[ga].to_a.each do |k, t|
+            sz = scalar_size_of(t).to_i
+            next if k + sz <= oa || k >= oa + bytes
+            if k < oa || k + sz > oa + bytes || sz == 0
+              refused[ga] = refused[gb] = true
+              next
+            end
+            k2 = k - oa + ob
+            if !group_fields[gb].key?(k2)
+              group_fields[gb][k2] = t
+              changed = true
+            elsif group_fields[gb][k2] != t
+              refused[ga] = refused[gb] = true
+            end
+          end
+        end
+      end
+      break unless changed
+    end
+  end
+  project_partials.call
   group_fields.each do |g, fs|
     fs.each { |k, t| refused[g] = true if scalar_size_of(t).nil? }
     keys = fs.keys.sort
@@ -1371,6 +1464,26 @@ def sroa_function(children, counter)
           cursor += chunk
         end
       end
+    end
+  end
+  unless partials.empty?
+    # the fillers of a copy out may have given a group new fields in a copied range: project them and check again
+    project_partials.call
+    group_fields.each do |g, fs|
+      keys = fs.keys.sort
+      keys.each_cons(2) { |a, b| refused[g] = true if a + scalar_size_of(fs[a]).to_i > b }
+    end
+    # a partial copy is field moves only when both sides are replaced
+    loop do
+      changed = false
+      partials.each do |db, sb, _|
+        gd = groups.find(db[0])
+        gs = groups.find(sb[0])
+        next if refused[gd] == refused[gs]
+        refused[gd] = refused[gs] = true
+        changed = true
+      end
+      break unless changed
     end
   end
   replaced = {}
@@ -1437,7 +1550,17 @@ def sroa_function(children, counter)
     db = rewritable.call(s[2])
     sb = rewritable.call(s[3])
     out = []
-    if db && sb
+    if db && sb && partials.any? { |p| p[2] == bytes.to_i && base_of.call(s[2]) == p[0] && base_of.call(s[3]) == p[1] }
+      # a partial copy: the source's fields in the range, every load before the stores (the ranges may overlap)
+      moves = fs_of.call(sb[0]).select { |k, t| k >= sb[1] && k + scalar_size_of(t).to_i <= sb[1] + bytes.to_i }
+      stores = []
+      moves.sort.each do |k, t|
+        v = fresh.call
+        out << ["let", v, t, ["load", t, "$" + field_name.call(sb[0], k)]]
+        stores << ["store", t, "$" + field_name.call(db[0], k - sb[1] + db[1]), v]
+      end
+      out.concat(stores)
+    elsif db && sb
       fs_of.call(db[0]).each do |k, t|
         v = fresh.call
         out << ["let", v, t, ["load", t, "$" + field_name.call(sb[0], sb[1] + k)]]
@@ -2834,6 +2957,8 @@ def main(argv)
       $inline_cost = a[7..-1] == "nodes" ? :nodes : :weighted
     elsif a.start_with?("--max-caller=")
       $inline_max_caller = a[13..].to_i
+    elsif a == "--device-module"
+      $device_module = true
     elsif a.start_with?("--max-growth=")
       $inline_max_growth = a[13..-1].to_f
     elsif a == "--scope-facts"

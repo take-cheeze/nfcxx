@@ -159,3 +159,41 @@ case 72x. Quantized mat-vec remains the largest gap: q4_1 29x, q5_1 26x, q3_K 20
 
 Not run: the other test suites (tests/cuda, tests/pathb-ir), and the non-MUL_MAT ops. The struct-field change makes SRA
 more conservative, so generated PTX changes for other kernels.
+
+## Decode against nvcc (RTX 5050, sm_120a, 2026-12-05)
+
+llama.cpp d59d455fd, Qwen2.5-0.5B-Instruct Q4_0, `llama-simple -n 128 -ngl 99` (a one-token prompt, CUDA graphs on). nvcc
+is llama.cpp's CMake build (CUDA 13.5, `-use_fast_math`); nfcxx is `tests/llamacpp/cuda/build.sh` with `NFCXX_SM=120a` and
+the defines of that CMake build (`EXTRA_DEFS="-DNDEBUG -DGGML_CUDA_USE_GRAPHS -DGGML_CUDA_PEER_MAX_BATCH_SIZE=128
+-DGGML_SCHED_MAX_COPIES=4"`; the script now passes `NFCXX_CUDA_FAST_MATH=1` by default, as CMake passes `-use_fast_math`).
+
+| build | eval |
+| --- | --- |
+| nvcc | 474 tok/s (2.11 ms a token) |
+| nfcxx before (9dc7b367d) | 85 tok/s (11.73 ms) |
+| nfcxx now | 362 tok/s (2.76 ms) |
+
+Kernel time per run (nsys, `--cuda-graph-trace=node`), nfcxx / nvcc: mul_mat_vec_q q4_0 with the fused gate 1.6x, the
+q8_0 output projection 1.15x, flash_attn_ext_vec 2.8x; rms_norm, rope, set_rows, quantize_q8_1 and the combine kernel are
+at parity or faster. What made the difference (`docs/notes/gpu.md` lists the options):
+
+- Kernel prologues copied the byval parameters (mul_mat_vec_q's fusion struct and `uint3`s) through the frame about a
+  hundred times per thread: the template kernel's launch wrapper called the instance, which the IR inliner refused for its
+  size. `pathb-ir-opt.rb --device-module` (the driver passes it) inlines a function called once whatever its size or
+  linkage, without counting it against the growth budget, and drops the dead copy. This alone took decode from 143 to 316
+  tok/s.
+- Half conversions were software (`cvt` now), references to locals and partial struct copies kept locals in memory,
+  per-thread arrays (`tmp[j][i]` accumulators, flash attention's `Q_reg`, `VKQ`) stayed in the frame, `#pragma unroll`
+  loops that count down or shift or contain a `switch` were not unrolled, 64-bit divisions by a power of two were calls.
+
+Correctness: `test-backend-ops test -b CUDA0` over every op passes 11959 of 12011 cases (FLASH_ATTN_EXT 2798/2798,
+head sizes 40 to 576 but 256). The 52 failures are all nvfp4 MUL_MAT (15) and MUL_MAT_ID (37) through the mmq kernels,
+the same cases that fail at 9dc7b367d. `fattn-tile-instance-dkq256-dv256.cu` is still over the 2M-line PTX budget, as it
+was before; its head size is left out of the run. `llama-simple` on "The capital of France is" writes the same first
+sentence as nvcc's build ("Paris, and it is the largest city in Europe. It is located in the center of the
+French-speaking world"); later tokens differ in wording, as float contraction and fast math round differently.
+`NFCXX_CUDA_CHECKS=0` (no device null and bounds checks) gained 3% at the stage it was measured; the checks stay on by default.
+
+Open: mul_mat_vec_q's inner loop still has more address arithmetic than nvcc's (signed overflow wraps in nfcxx, so `i + 1`
+does not fold into an offset), generic loads where nvcc has `ld.global.nc` and `ld.shared`, and flash_attn_ext_vec's
+half2 K reads are 2-byte loads (the IR's scalar replacement splits the 16-byte copy into half fields).

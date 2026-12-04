@@ -131,6 +131,37 @@ placeholders, and each device module is registered with the runtime.
   (`intrinsics/inline_device.cu`). On its own it did not speed up llama.cpp's kernels (the local-memory traffic stayed);
   promotion is what makes the difference. Inlined kernels of llama.cpp's flash attention need `NFCXX_CUDA_MAX_PTX_LINES`
   above the 60000 default.
+- **Float contraction and fast math.** The driver passes `--fmad=on`: f32 and f64 `add`, `sub` and `mul` have no
+  rounding modifier, so ptxas may fuse a multiply and an add into an `fma`, as nvcc does by default (`-fmad=true`).
+  `NFCXX_CUDA_FMAD=0` keeps each operation rounded (`.rn`). `NFCXX_CUDA_FAST_MATH=1` is nvcc's `-use_fast_math`
+  (`scripts/nfcxx-cuda` sets it for that flag, and `tests/llamacpp/cuda/build.sh` by default, as llama.cpp's CMake
+  passes it): f32 arithmetic flushes subnormals (`.ftz`), division and square root are `div.approx.ftz.f32` and
+  `sqrt.approx.ftz.f32`, the device pass defines `__USE_FAST_MATH__`, and with it `sinf` and `cosf` are
+  `sin.approx.ftz.f32` and `cos.approx.ftz.f32` (instead of the double-precision series). The half conversions are
+  `cvt.f32.f16` and `cvt.rn.f16.f32` in every mode (they were bit manipulation in software).
+- **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
+  checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot
+  be moved above it; in llama.cpp's mat-vec kernels they are most of the branches of the inner loop. The address of a
+  function or of a module object is never null, and is not checked in either mode.
+- **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
+  (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
+- **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
+  of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
+- **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread
+  array (as before), when it is short (8 iterations or fewer) with no loop inside, or when its copies stay within 262144
+  IR nodes, counting the body with its own marked loops unrolled (flash attention's tile kernel for a head size of 512
+  inlines a helper with unrolled loops into its `k_KQ_0` loop: counting the body as written gave 6M PTX lines); the counter may count down or shift (`for (offset = 16; offset > 0; offset >>= 1)`), and a body with a
+  `switch` (its labels) is unrolled with labels of its own per copy. `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
+- **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
+  (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
+  an aggregate initializer (8-byte integer stores) sets the fields it covers. A copy between such an array and memory
+  moves 4-byte words four or two at a time (`ld.v4.b32`, `st.v2.b32`) when the memory side's alignment allows it, and
+  a copy of a 16-byte aligned type (`int4`) between memory is `ld.v2.u64`. Frame slots of 16 bytes or more are 16-byte
+  aligned for it: `ggml_cuda_memcpy_1<16>` copies a local `half2[4]` as an `int4`, which nvcc keeps in registers.
+  `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+- **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
+  the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
+  by field instead of keeping both in memory.
 - **Partial aggregate initialization** of a local with constructors (`half2 s[8] = {{0.0f, 0.0f}}`): IL lowering
   makes only the constructor calls of the first element, and Path B zeroes the variable at its declaration first, as
   EDG's C back end does (`tests/pathb-qbe/cases/partial_init_ctor.cpp`).

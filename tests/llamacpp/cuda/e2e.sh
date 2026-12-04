@@ -17,9 +17,15 @@ llama=${LLAMA:-$root/build/targets/llama.cpp}
 cuda=${CUDA_HOME:-/usr/local/cuda}
 [ -f "$out/sources" ] || { echo "e2e: no $out/sources (run tests/llamacpp/cuda/build.sh first)" >&2; exit 2; }
 e2e=$out/e2e; mkdir -p "$e2e/gen"
-sed 's/@LLAMA_VERSION@/0.0.0/; s/@LLAMA_BUILD_COMMIT@/test/' "$llama/src/llama-version.h.in" > "$e2e/gen/llama-version.h"
+# Older trees generate llama-version.h from a template; newer ones pass LLAMA_VERSION and LLAMA_COMMIT (src/CMakeLists.txt).
+vdefs=""
+if [ -f "$llama/src/llama-version.h.in" ]; then
+  sed 's/@LLAMA_VERSION@/0.0.0/; s/@LLAMA_BUILD_COMMIT@/test/' "$llama/src/llama-version.h.in" > "$e2e/gen/llama-version.h"
+else
+  vdefs='-DLLAMA_VERSION="0.0.0" -DLLAMA_COMMIT="test"'
+fi
 # -include algorithm: src/models/clef.cpp calls std::find without <algorithm>, which libstdc++ 15 no longer brings in
-cxxflags="-std=c++17 -O2 -include algorithm -I$e2e/gen -I$llama/include -I$llama/src -I$llama/ggml/include"
+cxxflags="-std=c++17 -O2 -include algorithm -I$e2e/gen -I$llama/include -I$llama/src -I$llama/ggml/include $vdefs"
 srcs=("$llama"/src/*.cpp "$llama"/src/models/*.cpp "$llama/examples/simple/simple.cpp")
 compile() {  # compile SRC: OUT/e2e/<path with / as _>.o, unless it is there
   local o; o=$e2e/$(echo "${1#"$llama"/}" | tr / _).o

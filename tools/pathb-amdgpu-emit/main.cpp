@@ -958,6 +958,27 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     ins(b + " = bitcast half " + f + " to i16");
     return Val{b, *ty};
   }
+  if (name == "__nfcxx_h2f" || name == "__nfcxx_f2h_rn") {
+    // the half conversions of the device prelude's __half: the bits in an unsigned short, round to nearest even
+    nargs(1);
+    value();
+    Val v = operand(*args[0]);
+    if (name == "__nfcxx_h2f") {
+      std::string t = v.text;
+      if (v.ty.size != 2) {
+        t = tmp();
+        ins(t + " = trunc " + lty(v.ty) + " " + v.text + " to i16");
+      }
+      std::string h = tmp(), f = tmp();
+      ins(h + " = bitcast i16 " + t + " to half");
+      ins(f + " = fpext half " + h + " to float");
+      return Val{f, *ty};
+    }
+    std::string h = tmp(), b = tmp();
+    ins(h + " = fptrunc float " + v.text + " to half");
+    ins(b + " = bitcast half " + h + " to i16");
+    return Val{b, *ty};
+  }
   if (name == "__nfcxx_rni_s32") {
     nargs(1);
     value();
@@ -974,6 +995,7 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
       {"__nfcxx_floorf", {"llvm.floor.f32", 1}}, {"__nfcxx_truncf", {"llvm.trunc.f32", 1}},
       {"__nfcxx_ceilf", {"llvm.ceil.f32", 1}},   {"__nfcxx_log2f", {"llvm.log2.f32", 1}},
       {"__nfcxx_fmaxf", {"llvm.maxnum.f32", 2}}, {"__nfcxx_fminf", {"llvm.minnum.f32", 2}},
+      {"__nfcxx_sin_approx", {"llvm.sin.f32", 1}}, {"__nfcxx_cos_approx", {"llvm.cos.f32", 1}},
       {"__nfcxx_fmaf", {"llvm.fma.f32", 3}}};
   auto fcall = [&](const std::string &fn, const std::vector<std::string> &as) {
     std::string sig, list;
