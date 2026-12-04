@@ -70,11 +70,20 @@ static const MV *protected_root[PROTECT_MAX];
 /* the protected values of the context that runs: the root context's array, or a fiber's own (see "Fiber") */
 static const MV **protected = protected_root;
 static int protect_n = 0;
+/* Callers protect their own locals and gc_unprotect them before they return, so no stored address outlives its frame;
+ * GCC 12+ cannot see that through the context pointer and reports -Wdangling-pointer at every inlined call. */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
 static int gc_protect(const MV *v) {
   if (protect_n == PROTECT_MAX) mrbbc_raise("RuntimeError", "too many values protected from the collector");
   protected[protect_n++] = v;
   return protect_n - 1;
 }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#pragma GCC diagnostic pop
+#endif
 static void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
