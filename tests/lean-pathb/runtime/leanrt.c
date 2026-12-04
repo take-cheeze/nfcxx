@@ -1254,6 +1254,108 @@ void leanrt_int_neg(LO *dst, LO *argv) {
 void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
 void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+
+/* Nat bitwise & gcd helpers: small-Nat fast path + GMP fallback. */
+static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
+  int64_t x, y;
+  if (small_nat(a, &x) && small_nat(b, &y)) {
+    uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
+    switch (op) {
+      case '&': set_small(dst, (int64_t)(ux & uy)); return;
+      case '|': set_small(dst, (int64_t)(ux | uy)); return;
+      case '^': set_small(dst, (int64_t)(ux ^ uy)); return;
+      case '>': set_small(dst, uy >= 63 ? 0 : (int64_t)(ux >> uy)); return;
+      case '<':
+        if (ux == 0) { set_small(dst, 0); return; }
+        if (uy < 63 && (ux << uy) <= (uint64_t)LEANRT_SMALL_MAX && ((ux << uy) >> uy) == ux) {
+          set_small(dst, (int64_t)(ux << uy));
+          return;
+        }
+        break;
+      case 'g': {
+        uint64_t ga = ux, gb = uy;
+        while (gb) { uint64_t t = ga % gb; ga = gb; gb = t; }
+        set_small(dst, (int64_t)ga);
+        return;
+      }
+    }
+  }
+#ifdef LEANRT_HAVE_GMP
+  mpz_t mx, my, mr;
+  mpz_inits(mx, my, mr, NULL);
+  to_mpz(mx, a);
+  to_mpz(my, b);
+  switch (op) {
+    case '&': mpz_and(mr, mx, my); break;
+    case '|': mpz_ior(mr, mx, my); break;
+    case '^': mpz_xor(mr, mx, my); break;
+    case '<': {
+      unsigned long s = mpz_fits_ulong_p(my) ? mpz_get_ui(my) : (mpz_sgn(mx) == 0 ? 0 : 1000000UL);
+      mpz_mul_2exp(mr, mx, s);
+      break;
+    }
+    case '>': {
+      if (mpz_fits_ulong_p(my)) mpz_fdiv_q_2exp(mr, mx, mpz_get_ui(my));
+      else mpz_set_ui(mr, 0);
+      break;
+    }
+    case 'g': mpz_gcd(mr, mx, my); break;
+  }
+  set_mpz(dst, mr);
+  mpz_clears(mx, my, mr, NULL);
+#else
+  (void)op;
+  set_small(dst, 0);
+#endif
+}
+
+void leanrt_nat_land(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '&'); }
+void leanrt_nat_lor(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '|'); }
+void leanrt_nat_xor(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '^'); }
+void leanrt_nat_shl(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '<'); }
+void leanrt_nat_shr(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '>'); }
+void leanrt_nat_gcd(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], 'g'); }
+
+/* Fixed-width unsigned integer helpers (UInt8/UInt16/UInt32: always fit in small Nat). */
+static uint64_t uint_of_lo(const LO *o, uint64_t mask) {
+  int64_t x;
+  if (small_nat(o, &x)) return (uint64_t)x & mask;
+#ifdef LEANRT_HAVE_GMP
+  mpz_t mx;
+  mpz_init(mx);
+  to_mpz(mx, o);
+  uint64_t r = (uint64_t)mpz_get_ui(mx) & mask;
+  mpz_clear(mx);
+  return r;
+#else
+  return 0;
+#endif
+}
+
+static void uint_binop(LO *dst, const LO *a, const LO *b, uint64_t mask, char op) {
+  uint64_t x = uint_of_lo(a, mask), y = uint_of_lo(b, mask), r = 0;
+  switch (op) {
+    case '+': r = (x + y) & mask; break;
+    case '-': r = (x + (mask + 1) - y) & mask; break;
+    case '*': r = (x * y) & mask; break;
+    case '/': r = y == 0 ? 0 : x / y; break;
+    case '%': r = y == 0 ? x : x % y; break;
+  }
+  set_small(dst, (int64_t)r);
+}
+
+#define DEFINE_UINT_HELPERS(prefix, mask) \
+  void leanrt_##prefix##_ofnat(LO *dst, LO *argv) { set_small(dst, (int64_t)uint_of_lo(&argv[0], (mask))); } \
+  void leanrt_##prefix##_add(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '+'); } \
+  void leanrt_##prefix##_sub(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '-'); } \
+  void leanrt_##prefix##_mul(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '*'); } \
+  void leanrt_##prefix##_div(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '/'); } \
+  void leanrt_##prefix##_mod(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '%'); }
+
+DEFINE_UINT_HELPERS(u8, 0xffULL)
+DEFINE_UINT_HELPERS(u16, 0xffffULL)
+DEFINE_UINT_HELPERS(u32, 0xffffffffULL)
+#undef DEFINE_UINT_HELPERS
 void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
 void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
 void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }

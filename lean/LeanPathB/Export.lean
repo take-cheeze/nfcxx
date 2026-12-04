@@ -207,6 +207,44 @@ private def intArithHelper : Name → Option String
   | ``Int.instMod => some "leanrt_int_emod"
   | _ => none
 
+private def uintArithHelper : Name → Option String
+  | ``instAddUInt8 => some "leanrt_u8_add"
+  | ``instSubUInt8 => some "leanrt_u8_sub"
+  | ``instMulUInt8 => some "leanrt_u8_mul"
+  | ``instDivUInt8 => some "leanrt_u8_div"
+  | ``instModUInt8 => some "leanrt_u8_mod"
+  | ``instAddUInt16 => some "leanrt_u16_add"
+  | ``instSubUInt16 => some "leanrt_u16_sub"
+  | ``instMulUInt16 => some "leanrt_u16_mul"
+  | ``instDivUInt16 => some "leanrt_u16_div"
+  | ``instModUInt16 => some "leanrt_u16_mod"
+  | ``instAddUInt32 => some "leanrt_u32_add"
+  | ``instSubUInt32 => some "leanrt_u32_sub"
+  | ``instMulUInt32 => some "leanrt_u32_mul"
+  | ``instDivUInt32 => some "leanrt_u32_div"
+  | ``instModUInt32 => some "leanrt_u32_mod"
+  | _ => none
+
+private def natBitwiseHelper : Name → Name → Option String
+  | ``instHShiftLeftOfShiftLeft, ``Nat.instShiftLeft => some "leanrt_nat_shl"
+  | ``instHShiftRightOfShiftRight, ``Nat.instShiftRight => some "leanrt_nat_shr"
+  | ``instHAndOfAndOp, ``Nat.instAndOp => some "leanrt_nat_land"
+  | ``instHOrOfOrOp, ``Nat.instOrOp => some "leanrt_nat_lor"
+  | ``instHXorOfXor, ``Nat.instXor => some "leanrt_nat_xor"
+  | _, _ => none
+
+private def uintOfNatHelper : Name → Option String
+  | ``UInt8.ofNat | ``UInt8.instOfNat => some "leanrt_u8_ofnat"
+  | ``UInt16.ofNat | ``UInt16.instOfNat => some "leanrt_u16_ofnat"
+  | ``UInt32.ofNat | ``UInt32.instOfNat => some "leanrt_u32_ofnat"
+  | _ => none
+
+private def uintCmpKind : Name → Option String
+  | ``instDecidableLtUInt8 | ``instDecidableLtUInt16 | ``instDecidableLtUInt32 => some "lt"
+  | ``instDecidableLeUInt8 | ``instDecidableLeUInt16 | ``instDecidableLeUInt32 => some "le"
+  | ``instDecidableEqUInt8 | ``instDecidableEqUInt16 | ``instDecidableEqUInt32 => some "eq"
+  | _ => none
+
 /-- Int names that are lowered at emission, never compiled as units: the primitives above, the literal
 instance `instOfNat` (`OfNat Int n` is `Int.ofNat n`) and `Int.ofNat` (a constructor, but the same word as Nat). -/
 private def isIntName (n : Name) : Bool :=
@@ -232,23 +270,27 @@ worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == natReprFast ||
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
-  n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
-  n == ``Nat.beq || n == ``Nat.blt || n == ``instDecidableNot || n == ``instDecidableIff ||
+  n == ``Nat.beq || n == ``Nat.blt || n == ``Nat.gcd ||
+  n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight || n == ``instHAndOfAndOp || n == ``instHOrOfOrOp || n == ``instHXorOfXor ||
+  n == ``UInt8.toNat || n == ``UInt16.toNat || n == ``UInt32.toNat ||
+  (uintOfNatHelper n).isSome || (uintCmpKind n).isSome ||
+  n == ``instDecidableNot || n == ``instDecidableIff ||
   n == ``Quot.mk || n == ``Quot.lcInv ||
-  n == ``Subtype.instDecidableEq || n == ``Option.instDecidableEq ||
+  n == ``Subtype.instDecidableEq || n == ``Option.instDecidableEq || n == ``instDecidableEqProd || n == ``instDecidableEqList ||
   n == ``Nat.decidableBallLT || n == ``Nat.decidableExistsLT || n == ``Nat.decidableBallLE || n == ``Nat.decidableExistsLE || n == ``Nat.decidableForallFin ||
     n == ``inferInstanceAs || isIntName n
 
-/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int: its helper), if it has one. -/
+/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int/UInt: its helper), if it has one. -/
 private def arithWrapperHelper (iname : Name) : Option String :=
   match natArithOp iname with
   | some op => some s!"leanrt_nat_{op}_w"
-  | none => intArithHelper iname
+  | none => (intArithHelper iname).orElse (fun _ => uintArithHelper iname)
 
 /-- The wrapper fun name for a runtime helper (a pap target standing for the operation as a closure). -/
 private def arithWrapperName (helper : String) : Name := Name.mkSimple s!"__wrap_{helper}"
@@ -318,6 +360,24 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "  (lt 4 2 0)\n  (if 4 (then) (else (return 3)))\n" ++
     "  (apply 5 1 2)\n  (if 5 (then) (else (return 7)))\n" ++
     "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``instDecidableEqProd, 4,
+    "(fun __wrap_instDecidableEqProd (params 0 1 2 3) (locals 11)\n" ++
+    "(proj 4 2 0)\n(proj 5 3 0)\n(apply 6 0 4 5)\n(const 7 0)\n" ++
+    "(if 6 (then) (else (return 7)))\n" ++
+    "(proj 8 2 1)\n(proj 9 3 1)\n(apply 10 1 8 9)\n(return 10))"),
+  (``instDecidableEqList, 3,
+    "(fun __wrap_instDecidableEqList (params 0 1 2) (locals 15)\n" ++
+    "(copy 3 1)\n(copy 4 2)\n(const 5 0)\n(const 6 1)\n" ++
+    "(loop (body\n" ++
+    "  (ctag 7 3)\n  (ctag 8 4)\n  (eq 9 7 8)\n" ++
+    "  (if 9 (then) (else (return 5)))\n" ++
+    "  (if 7 (then\n" ++
+    "    (proj 10 3 0)\n    (proj 11 4 0)\n    (apply 12 0 10 11)\n" ++
+    "    (if 12 (then) (else (return 5)))\n" ++
+    "    (proj 13 3 1)\n    (proj 14 4 1)\n" ++
+    "    (copy 3 13)\n    (copy 4 14)\n" ++
+    "  ) (else (return 6)))\n" ++
     ") (step)))")
 ]
 
@@ -334,7 +394,9 @@ flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
   n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
-  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
+  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod ||
+  n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp || n == ``Nat.instXor ||
+  (uintArithHelper n).isSome
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -480,7 +542,15 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   if n == ``Int.negSucc then
-    throwError "refused: Int.negSucc (a negative literal constructor) not lowered yet"
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Int.negSucc operand"
+      let one ← freshSlot
+      let t ← freshSlot
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(const {one} 1)", s!"(add {t} {sa} {one})", s!"(extern {d} \"leanrt_int_neg\" {t})"]
+    | _ => throwError "refused: malformed Int.negSucc application not lowered yet"
   if let some (arity, helper) := intPrimOf n then
     if fvarArgs.size != arity then
       throwError s!"refused: malformed {n} application not lowered yet"
@@ -538,6 +608,9 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if let some op := natArithOp iname then
         return #[s!"({op} {d} {sa} {sb})"]
       if let some helper := intArithHelper iname then
+        notNat
+        return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+      if let some helper := uintArithHelper iname then
         notNat
         return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
       throwError s!"refused: {n} at instance {iname} not lowered yet"
@@ -690,7 +763,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[s!"(apply {d} {si} {sa} {sb})"]
     | _ => throwError "refused: malformed Subtype.instDecidableEq application not lowered yet"
   else if n == ``Option.instDecidableEq || n == ``Nat.decidableBallLT || n == ``Nat.decidableExistsLT ||
-          n == ``Nat.decidableBallLE || n == ``Nat.decidableExistsLE || n == ``Nat.decidableForallFin then
+          n == ``Nat.decidableBallLE || n == ``Nat.decidableExistsLE || n == ``Nat.decidableForallFin ||
+          n == ``instDecidableEqProd || n == ``instDecidableEqList then
     match calls n with
     | some (wi, wa) =>
       if fvarArgs.size != wa then
@@ -702,6 +776,48 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(call {d} {wi} {" ".intercalate (sl.toList.map toString)})"]
     | none => throwError s!"refused: internal error (missing wrapper {n})"
+  else if n == ``Nat.gcd then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "Nat.gcd lhs"
+      let sb ← useSlot b "Nat.gcd rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_nat_gcd\" {sa} {sb})"]
+    | _ => throwError "refused: malformed Nat.gcd application not lowered yet"
+  else if n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight ||
+          n == ``instHAndOfAndOp || n == ``instHOrOfOrOp || n == ``instHXorOfXor then
+    match fvarArgs with
+    | #[inst, a, b] =>
+      let some iname := (← get).instNames[inst]?
+        | throwError s!"refused: {n} with an instance that is not a known constant not lowered yet"
+      let some helper := natBitwiseHelper n iname
+        | throwError s!"refused: {n} at instance {iname} not lowered yet"
+      let sa ← useSlot a "Nat bitwise lhs"
+      let sb ← useSlot b "Nat bitwise rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if let some helper := uintOfNatHelper n then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a s!"{n} argument"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"{helper}\" {sa})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if let some cmp := uintCmpKind n then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a s!"{n} lhs"
+      let sb ← useSlot b s!"{n} rhs"
+      let d ← slotOf fvar
+      notNat
+      if cmp == "lt" then return #[s!"(lt {d} {sa} {sb})"]
+      else if cmp == "eq" then return #[s!"(eq {d} {sa} {sb})"]
+      else return #[s!"(extern {d} \"leanrt_nat_decle\" {sa} {sb})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   -- DecidableEq Nat: applied to two Nats, a Nat comparison; as a value, a closure over the wrapper.
   else if n == ``instDecidableEqNat then
     match fvarArgs with
@@ -813,15 +929,14 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
-  -- `Char.ofNatAux n h` (char literals): a Char is its UInt32 codepoint, so this is the
-  -- identity on the small Nat `n`; the validity proof is erased. Aliased, like inferInstanceAs.
-  else if n == ``Char.ofNatAux then
+  -- `Char.ofNatAux n h` / `Char.toNat` / `UInt8.toNat` / `UInt16.toNat` / `UInt32.toNat`: identity on the small Nat payload.
+  else if n == ``Char.ofNatAux || n == ``Char.toNat || n == ``UInt8.toNat || n == ``UInt16.toNat || n == ``UInt32.toNat then
     match fvarArgs with
     | #[a] =>
-      let s ← useSlot a "Char.ofNatAux argument"
+      let s ← useSlot a s!"{n} argument"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
-    | _ => throwError "refused: malformed Char.ofNatAux application not lowered yet"
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``inferInstanceAs then
     match fvarArgs with
     | #[a] =>

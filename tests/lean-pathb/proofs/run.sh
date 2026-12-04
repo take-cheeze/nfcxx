@@ -34,6 +34,10 @@ check_entry runIntCmp 352644
 check_entry runFinDiv 218
 check_entry runOptSubEq 13
 check_entry runArrSwap 40
+check_entry runCharNat 187
+check_entry runNatBit 7206
+check_entry runProdListEq 21
+check_entry runUInt 21400
 
 if [ "$fail" -ne 0 ]; then
   echo "lean-pathb/proofs: FAILED"

@@ -78,3 +78,31 @@ def runArrSwap : Nat :=
     let b := a.swap ⟨0, by omega⟩ ⟨2, h⟩
     b[0]'(by rw [Array.size_swap]; omega) + b[2]'(by rw [Array.size_swap]; exact h)
   else 0
+
+def runCharNat : Nat := 'A'.toNat + 'z'.toNat
+
+def runNatBit : Nat :=
+  ((5 <<< 3) + (19 >>> 2) + (12 &&& 10) + (12 ||| 10) + (12 ^^^ 10)) * 100 + Nat.gcd 48 18
+
+def runProdListEq : Nat :=
+  let p1 : Nat × Nat := (3, 4)
+  let p2 : Nat × Nat := (3, 4)
+  let p3 : Nat × Nat := (3, 5)
+  let l1 : List Nat := [1, 2, 3]
+  let l2 : List Nat := [1, 2, 3]
+  let l3 : List Nat := [1, 2, 4]
+  (if p1 = p2 then 1 else 0) + (if p1 = p3 then 2 else 0) +
+  (if l1 = l2 then 4 else 0) + (if l1 = l3 then 8 else 0) +
+  (if ([] : List Nat) = [] then 16 else 0)
+
+def runUInt : Nat :=
+  let a : UInt8 := 250
+  let b : UInt8 := 10
+  let u8v := (a + b).toNat + (b - a).toNat + (if b < a then 1 else 0)
+  let c : UInt16 := 65530
+  let d : UInt16 := 10
+  let u16v := (c + d).toNat + (if c ≤ d then 1 else 0)
+  let e : UInt32 := 100000
+  let f : UInt32 := 7
+  let u32v := (e * f / (f + 1) % 100).toNat + (if e = f then 1 else 0)
+  u8v * 1000 + u16v * 100 + u32v
