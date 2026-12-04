@@ -1,0 +1,143 @@
+import NfcxxIR
+
+-- Proof-carrying Lean 4 programs and theorems verified by Lean's kernel
+-- and executed end-to-end through LeanPathB -> lean_lower -> QBE.
+
+theorem mod3_refl (a : Nat) : a % 3 = a % 3 := rfl
+
+theorem mod3_symm {a b : Nat} (h : a % 3 = b % 3) : b % 3 = a % 3 := h.symm
+
+theorem mod3_trans {a b c : Nat} (h1 : a % 3 = b % 3) (h2 : b % 3 = c % 3) : a % 3 = c % 3 :=
+  h1.trans h2
+
+def setoidMod3 : Setoid Nat where
+  r a b := a % 3 = b % 3
+  iseqv := ⟨mod3_refl, mod3_symm, mod3_trans⟩
+
+theorem double_pos {n : Nat} (h : n > 0) : n + n > 0 := by omega
+
+def decComb (a b : Nat) : Nat :=
+  (if ¬(a = b) then 1 else 0) +
+  (if (a < 5 ↔ b < 5) then 2 else 0) +
+  (if Nat.beq a b then 4 else 0) +
+  (if Nat.blt a b then 8 else 0)
+
+def runDecComb : Nat :=
+  decComb 3 4 * 100 + decComb 4 4 * 10 + decComb 3 7
+
+def runQuant : Nat :=
+  let a := if ∀ i < 5, i * 2 < 10 then 1 else 0
+  let b := if ∀ i < 6, i * 2 < 10 then 2 else 0
+  let c := if ∃ i < 5, i * i = 9 then 4 else 0
+  let d := if ∃ i < 3, i * i = 9 then 8 else 0
+  let e := if ∀ i ≤ 4, i < 5 then 16 else 0
+  let f := if ∃ i ≤ 3, i = 3 then 32 else 0
+  let g := if ∀ i : Fin 4, i.val < 4 then 64 else 0
+  a + b + c + d + e + f + g
+
+def runQuot : Nat :=
+  let q1 : Quot (fun (a b : Nat) => a % 5 = b % 5) := Quot.mk _ 17
+  let r1 := Quot.lift (fun x => x % 5) (fun _ _ h => h) q1
+  let q2 : Quotient setoidMod3 := Quotient.mk setoidMod3 14
+  let r2 := Quotient.liftOn q2 (fun x => x % 3) (fun _ _ h => h)
+  r1 * 10 + r2
+
+def intCmpAll (a b : Int) : Nat :=
+  (if a < b then 1 else 0) +
+  (if a ≤ b then 2 else 0) +
+  (if a > b then 4 else 0) +
+  (if a ≥ b then 8 else 0) +
+  (if a = b then 16 else 0) +
+  (if a ≠ b then 32 else 0)
+
+def runIntCmp : Nat :=
+  intCmpAll 3 5 * 10000 + intCmpAll 5 5 * 100 + intCmpAll 7 2
+
+def runFinDiv : Nat :=
+  let a : Fin 10 := 9
+  let b : Fin 10 := 4
+  let d := (a / b).val
+  let m := (a % b).val
+  let c := (if a < b then 1 else 0) + (if a ≤ b then 2 else 0) + (if a = b then 4 else 0) + (if a ≠ b then 8 else 0)
+  d * 100 + m * 10 + c
+
+def runOptSubEq : Nat :=
+  let o1 : Option Nat := some 7
+  let o2 : Option Nat := some 7
+  let o3 : Option Nat := none
+  let s1 : { x : Nat // x > 0 } := ⟨5, by decide⟩
+  let s2 : { x : Nat // x > 0 } := ⟨s1.val + s1.val, double_pos s1.property⟩
+  let s3 : { x : Nat // x > 0 } := ⟨10, by decide⟩
+  (if o1 = o2 then 1 else 0) +
+  (if o1 = o3 then 2 else 0) +
+  (if o3 = o3 then 4 else 0) +
+  (if s2 = s3 then 8 else 0) +
+  (if s1 = s3 then 16 else 0)
+
+def runArrSwap : Nat :=
+  let a := #[10, 20, 30]
+  if h : 2 < a.size then
+    let b := a.swap ⟨0, by omega⟩ ⟨2, h⟩
+    b[0]'(by rw [Array.size_swap]; omega) + b[2]'(by rw [Array.size_swap]; exact h)
+  else 0
+
+def runCharNat : Nat := 'A'.toNat + 'z'.toNat
+
+def runNatBit : Nat :=
+  ((5 <<< 3) + (19 >>> 2) + (12 &&& 10) + (12 ||| 10) + (12 ^^^ 10)) * 100 + Nat.gcd 48 18
+
+def runProdListEq : Nat :=
+  let p1 : Nat × Nat := (3, 4)
+  let p2 : Nat × Nat := (3, 4)
+  let p3 : Nat × Nat := (3, 5)
+  let l1 : List Nat := [1, 2, 3]
+  let l2 : List Nat := [1, 2, 3]
+  let l3 : List Nat := [1, 2, 4]
+  (if p1 = p2 then 1 else 0) + (if p1 = p3 then 2 else 0) +
+  (if l1 = l2 then 4 else 0) + (if l1 = l3 then 8 else 0) +
+  (if ([] : List Nat) = [] then 16 else 0)
+
+def runUInt : Nat :=
+  let a : UInt8 := 250
+  let b : UInt8 := 10
+  let u8v := (a + b).toNat + (b - a).toNat + (if b < a then 1 else 0)
+  let c : UInt16 := 65530
+  let d : UInt16 := 10
+  let u16v := (c + d).toNat + (if c ≤ d then 1 else 0)
+  let e : UInt32 := 100000
+  let f : UInt32 := 7
+  let u32v := (e * f / (f + 1) % 100).toNat + (if e = f then 1 else 0)
+  u8v * 1000 + u16v * 100 + u32v
+
+def runJitIntSelfhost : Nat :=
+  let prog : Nfcxx.JitInt.Stmt :=
+    .seq (.assign 0 (.lit 1))
+         (.forN 5 (.assign 0 (.bin .add (.var 0) (.var 0))))
+  let code := prog.compile
+  match Nfcxx.JitInt.exec code (fun _ => 0, []) with
+  | some m => (m.1 0).natAbs
+  | none => 0
+
+def runParseRoundtrip : Nat :=
+  let src := "(ir-module \"test\" (function \"main\" (ret int) (params) (return (const int 42))))"
+  match Nfcxx.IR.parseFile src with
+  | .error _ => 0
+  | .ok forms =>
+    let out := " ".intercalate (forms.toList.map Nfcxx.IR.SExp.render)
+    if out == src then forms.size else 999
+
+def runDecodeSelfhost : Nat :=
+  let src := "(ir-module \"m\" (layout (int 4))) (function \"f\" (ret int) (params (param %0 \"x\" int)) (slot \"s\" int 4 4) (store int $\"s\" %0) (let %1 int (load int $\"s\")) (return %1))"
+  match Nfcxx.IR.parseFile src with
+  | .error _ => 0
+  | .ok forms =>
+    let topOk := match Nfcxx.IR.decodeFile forms with
+      | .ok (modName, counts) => if modName == "m" then counts.functions * 10 else 0
+      | .error _ => 0
+    let fnOk := match forms[1]? with
+      | some fnForm =>
+        match Nfcxx.IR.decodeFunc fnForm with
+        | .ok fn => fn.params.length * 100 + fn.slots.length * 1000 + fn.body.length
+        | .error _ => 0
+      | _ => 0
+    topOk + fnOk

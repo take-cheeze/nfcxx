@@ -78,8 +78,9 @@ structure FunSt where
   erased : Std.HashSet FVarId := {}
   /-- jp fvar to (label id, param slots in order). -/
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
-  /-- FVars known to hold the `String.append` instance (for `++` dispatch). -/
+  /-- FVars known to hold the `String.append` or `List.append` instance (for `++` dispatch). -/
   strAppends : Std.HashSet FVarId := {}
+  listAppends : Std.HashSet FVarId := {}
   /-- FVars holding a Nat arithmetic instance (`instAddNat` and friends): only these may feed `instHAdd`-style ops. -/
   natInsts : Std.HashSet FVarId := {}
   /-- FVars holding `Fin.instAdd`/`Fin.instMul` (the bound fvar, and the op): `a op b` is `(a op b) % bound`. -/
@@ -87,12 +88,23 @@ structure FunSt where
   /-- FVars bound to a constant with no value args, mapped to its name: how `instBEqOfDecidableEq` learns
   which `DecidableEq` instance it wraps (String needs a byte compare; the others compare small scalars). -/
   constNames : Std.HashMap FVarId Name := {}
-  /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!`), and the FVars of its
-  `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
+  /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!` / `a[i]?`), and the FVars of its
+  `getElem?` (`proj 1`) and `getElem!` (`proj 2`) fields. -/
   getElemBang : Std.HashSet FVarId := {}
+  getElemOptFns : Std.HashSet FVarId := {}
   getElemBangFns : Std.HashSet FVarId := {}
   /-- FVars bound to an erased instance constant, by its name: arithmetic picks Nat or Int by it. -/
   instNames : Std.HashMap FVarId Name := {}
+  /-- FVars holding `Except.instMonad` and its projected `Applicative`/`bind`/`pure` fields, plus `ForIn`/`MonadExcept`. -/
+  exceptMonads : Std.HashSet FVarId := {}
+  exceptApplicatives : Std.HashSet FVarId := {}
+  exceptFunctors : Std.HashSet FVarId := {}
+  exceptMaps : Std.HashSet FVarId := {}
+  exceptBinds : Std.HashSet FVarId := {}
+  exceptPures : Std.HashSet FVarId := {}
+  listForInPrimes : Std.HashSet FVarId := {}
+  exceptMonadExcepts : Std.HashSet FVarId := {}
+  exceptThrows : Std.HashSet FVarId := {}
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -185,6 +197,7 @@ private def intPrimOf : Name → Option (Nat × String)
   | ``Int.natAbs => some (1, "leanrt_int_natabs")
   | ``Int.instNegInt => some (1, "leanrt_int_neg")
   | ``Int.decLt => some (2, "leanrt_int_lt")
+  | ``Int.decLe => some (2, "leanrt_int_le")
   | ``Int.decEq => some (2, "leanrt_int_eq")
   | ``Int.instDecidableEq => some (2, "leanrt_int_eq")
   | _ => none
@@ -204,6 +217,44 @@ private def intArithHelper : Name → Option String
   | ``Int.instMul => some "leanrt_int_mul"
   | ``Int.instDiv => some "leanrt_int_ediv"
   | ``Int.instMod => some "leanrt_int_emod"
+  | _ => none
+
+private def uintArithHelper : Name → Option String
+  | ``instAddUInt8 => some "leanrt_u8_add"
+  | ``instSubUInt8 => some "leanrt_u8_sub"
+  | ``instMulUInt8 => some "leanrt_u8_mul"
+  | ``instDivUInt8 => some "leanrt_u8_div"
+  | ``instModUInt8 => some "leanrt_u8_mod"
+  | ``instAddUInt16 => some "leanrt_u16_add"
+  | ``instSubUInt16 => some "leanrt_u16_sub"
+  | ``instMulUInt16 => some "leanrt_u16_mul"
+  | ``instDivUInt16 => some "leanrt_u16_div"
+  | ``instModUInt16 => some "leanrt_u16_mod"
+  | ``instAddUInt32 => some "leanrt_u32_add"
+  | ``instSubUInt32 => some "leanrt_u32_sub"
+  | ``instMulUInt32 => some "leanrt_u32_mul"
+  | ``instDivUInt32 => some "leanrt_u32_div"
+  | ``instModUInt32 => some "leanrt_u32_mod"
+  | _ => none
+
+private def natBitwiseHelper : Name → Name → Option String
+  | ``instHShiftLeftOfShiftLeft, ``Nat.instShiftLeft => some "leanrt_nat_shl"
+  | ``instHShiftRightOfShiftRight, ``Nat.instShiftRight => some "leanrt_nat_shr"
+  | ``instHAndOfAndOp, ``Nat.instAndOp => some "leanrt_nat_land"
+  | ``instHOrOfOrOp, ``Nat.instOrOp => some "leanrt_nat_lor"
+  | ``instHXorOfXor, ``Nat.instXor => some "leanrt_nat_xor"
+  | _, _ => none
+
+private def uintOfNatHelper : Name → Option String
+  | ``UInt8.ofNat | ``UInt8.instOfNat => some "leanrt_u8_ofnat"
+  | ``UInt16.ofNat | ``UInt16.instOfNat => some "leanrt_u16_ofnat"
+  | ``UInt32.ofNat | ``UInt32.instOfNat => some "leanrt_u32_ofnat"
+  | _ => none
+
+private def uintCmpKind : Name → Option String
+  | ``instDecidableLtUInt8 | ``instDecidableLtUInt16 | ``instDecidableLtUInt32 => some "lt"
+  | ``instDecidableLeUInt8 | ``instDecidableLeUInt16 | ``instDecidableLeUInt32 => some "le"
+  | ``instDecidableEqUInt8 | ``instDecidableEqUInt16 | ``instDecidableEqUInt32 => some "eq"
   | _ => none
 
 /-- Int names that are lowered at emission, never compiled as units: the primitives above, the literal
@@ -226,24 +277,40 @@ private def isIOAction (n : Name) : Bool :=
 private def natReprFast : Name :=
   ((((((Name.mkSimple "_private").str "Init").str "Data").str "Repr").num 0).str "Nat").str "reprFast"
 
+private def exceptAppName : Name := Name.mkSimple "__except_applicative"
+
+private def exceptFunName : Name := Name.mkSimple "__except_functor"
+
 /-- Names mapped to runtime primitives at emission (never compiled, so the
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == natReprFast ||
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
-  n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``instHAppendOfAppend || n == ``liftM ||
-  n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
+  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.drop || n == ``String.toNat? || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
-  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
-  n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``instGetElem?OfGetElemOfDecidable ||
-  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
+  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
+  n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
+  n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
+  n == ``Nat.add || n == ``Nat.sub || n == ``Nat.mul || n == ``Nat.div || n == ``Nat.mod ||
+  n == ``Nat.beq || n == ``Nat.blt || n == ``Nat.gcd ||
+  n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight || n == ``instHAndOfAndOp || n == ``instHOrOfOrOp || n == ``instHXorOfXor ||
+  n == ``UInt8.toNat || n == ``UInt16.toNat || n == ``UInt32.toNat ||
+  (uintOfNatHelper n).isSome || (uintCmpKind n).isSome ||
+  n == ``instDecidableNot || n == ``instDecidableIff ||
+  n == ``Quot.mk || n == ``Quot.lcInv ||
+  n == ``Subtype.instDecidableEq || n == ``Option.instDecidableEq || n == ``instDecidableEqProd || n == ``instDecidableEqList ||
+  n == ``Except.instMonad || n == exceptAppName || n == exceptFunName || n == ``Except.bind || n == ``Except.pure || n == ``Except.error || n == ``Except.map || n == ``List.mapM ||
+  n == ``List.instMembership || n == ``inferInstance || n == ``List.instForIn'InferInstanceMembership ||
+  n == ``instMonadExceptOfExcept || n == ``instMonadExceptOfMonadExceptOf || n == ``instForInOfForIn' ||
+  n == ``Nat.decidableBallLT || n == ``Nat.decidableExistsLT || n == ``Nat.decidableBallLE || n == ``Nat.decidableExistsLE || n == ``Nat.decidableForallFin ||
     n == ``inferInstanceAs || isIntName n
 
-/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int: its helper), if it has one. -/
+/-- The runtime helper of an arithmetic instance constant (Nat: `leanrt_nat_<op>_w`; Int/UInt: its helper), if it has one. -/
 private def arithWrapperHelper (iname : Name) : Option String :=
   match natArithOp iname with
   | some op => some s!"leanrt_nat_{op}_w"
-  | none => intArithHelper iname
+  | none => (intArithHelper iname).orElse (fun _ => uintArithHelper iname)
 
 /-- The wrapper fun name for a runtime helper (a pap target standing for the operation as a closure). -/
 private def arithWrapperName (helper : String) : Name := Name.mkSimple s!"__wrap_{helper}"
@@ -265,6 +332,105 @@ private def ioWrappers : Array (Name × String) :=
 /-- Every synthetic wrapper: the IO ones (fixed indices) then the arithmetic ones. -/
 private def allWrappers : Array (Name × String) := ioWrappers ++ arithWrappers
 
+/-- Custom synthetic wrapper functions (with arbitrary arity and IR body), appended after `allWrappers`. -/
+private def customWrappers : Array (Name × Nat × String) := #[
+  (``Option.instDecidableEq, 3,
+    "(fun __wrap_Option.instDecidableEq (params 0 1 2) (locals 9)\n" ++
+    "(ctag 3 1)\n(ctag 4 2)\n(const 5 0)\n(const 6 1)\n" ++
+    "(switch 3 (body\n" ++
+    "  (case (const long 0) (switch 4 (body (case (const long 0) (return 6)) (default (return 5)))))\n" ++
+    "  (case (const long 1) (switch 4 (body (case (const long 1) (proj 7 1 0) (proj 8 2 0) (apply 5 0 7 8) (return 5)) (default (return 5)))))\n" ++
+    "  (default (unreachable)))))"),
+  (``Nat.decidableBallLT, 2,
+    "(fun __wrap_Nat.decidableBallLT (params 0 1) (locals 8)\n" ++
+    "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
+    "(loop (body\n" ++
+    "  (lt 4 2 0)\n  (if 4 (then) (else (return 3)))\n" ++
+    "  (apply 5 1 2 -1)\n  (if 5 (then) (else (return 7)))\n" ++
+    "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``Nat.decidableExistsLT, 2,
+    "(fun __wrap_Nat.decidableExistsLT (params 0 1) (locals 8)\n" ++
+    "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
+    "(loop (body\n" ++
+    "  (lt 4 2 1)\n  (if 4 (then) (else (return 7)))\n" ++
+    "  (apply 5 0 2)\n  (if 5 (then (return 3)) (else))\n" ++
+    "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``Nat.decidableBallLE, 2,
+    "(fun __wrap_Nat.decidableBallLE (params 0 1) (locals 8)\n" ++
+    "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
+    "(loop (body\n" ++
+    "  (extern 4 \"leanrt_nat_decle\" 2 0)\n  (if 4 (then) (else (return 3)))\n" ++
+    "  (apply 5 1 2 -1)\n  (if 5 (then) (else (return 7)))\n" ++
+    "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``Nat.decidableExistsLE, 2,
+    "(fun __wrap_Nat.decidableExistsLE (params 0 1) (locals 8)\n" ++
+    "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
+    "(loop (body\n" ++
+    "  (extern 4 \"leanrt_nat_decle\" 2 1)\n  (if 4 (then) (else (return 7)))\n" ++
+    "  (apply 5 0 2)\n  (if 5 (then (return 3)) (else))\n" ++
+    "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``Nat.decidableForallFin, 2,
+    "(fun __wrap_Nat.decidableForallFin (params 0 1) (locals 8)\n" ++
+    "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
+    "(loop (body\n" ++
+    "  (lt 4 2 0)\n  (if 4 (then) (else (return 3)))\n" ++
+    "  (apply 5 1 2)\n  (if 5 (then) (else (return 7)))\n" ++
+    "  (add 6 2 3)\n  (copy 2 6)\n" ++
+    ") (step)))"),
+  (``instDecidableEqProd, 4,
+    "(fun __wrap_instDecidableEqProd (params 0 1 2 3) (locals 11)\n" ++
+    "(proj 4 2 0)\n(proj 5 3 0)\n(apply 6 0 4 5)\n(const 7 0)\n" ++
+    "(if 6 (then) (else (return 7)))\n" ++
+    "(proj 8 2 1)\n(proj 9 3 1)\n(apply 10 1 8 9)\n(return 10))"),
+  (``instDecidableEqList, 3,
+    "(fun __wrap_instDecidableEqList (params 0 1 2) (locals 15)\n" ++
+    "(copy 3 1)\n(copy 4 2)\n(const 5 0)\n(const 6 1)\n" ++
+    "(loop (body\n" ++
+    "  (ctag 7 3)\n  (ctag 8 4)\n  (eq 9 7 8)\n" ++
+    "  (if 9 (then) (else (return 5)))\n" ++
+    "  (if 7 (then\n" ++
+    "    (proj 10 3 0)\n    (proj 11 4 0)\n    (apply 12 0 10 11)\n" ++
+    "    (if 12 (then) (else (return 5)))\n" ++
+    "    (proj 13 3 1)\n    (proj 14 4 1)\n" ++
+    "    (copy 3 13)\n    (copy 4 14)\n" ++
+    "  ) (else (return 6)))\n" ++
+    ") (step)))"),
+  (``Except.bind, 2,
+    "(fun __wrap_Except.bind (params 0 1) (locals 5)\n" ++
+    "(ctag 2 0)\n" ++
+    "(if 2 (then\n  (proj 3 0 0)\n  (apply 4 1 3)\n  (return 4)\n) (else (return 0))))"),
+  (``Except.map, 2,
+    "(fun __wrap_Except.map (params 0 1) (locals 6)\n" ++
+    "(ctag 2 1)\n" ++
+    "(if 2 (then\n  (proj 3 1 0)\n  (apply 4 0 3)\n  (ctor 5 1 4)\n  (return 5)\n) (else (return 1))))"),
+  (``List.mapM, 2,
+    "(fun __wrap_List.mapM_Except (params 0 1) (locals 11)\n" ++
+    "(copy 2 1)\n(const 3 0)\n" ++
+    "(loop (body\n" ++
+    "  (ctag 4 2)\n" ++
+    "  (if 4 (then) (else\n    (extern 9 \"leanrt_list_reverse\" 3)\n    (ctor 10 1 9)\n    (return 10)))\n" ++
+    "  (proj 5 2 0)\n  (apply 6 0 5)\n  (ctag 7 6)\n" ++
+    "  (if 7 (then) (else (return 6)))\n" ++
+    "  (proj 8 6 0)\n  (ctor 9 1 8 3)\n  (copy 3 9)\n" ++
+    "  (proj 10 2 1)\n  (copy 2 10)\n" ++
+    ") (step)))"),
+  (``instForInOfForIn', 3,
+    "(fun __wrap_List.forIn_Except (params 0 1 2) (locals 11)\n" ++
+    "(copy 3 0)\n(copy 4 1)\n" ++
+    "(loop (body\n" ++
+    "  (ctag 5 3)\n" ++
+    "  (if 5 (then) (else\n    (ctor 10 1 4)\n    (return 10)))\n" ++
+    "  (proj 6 3 0)\n  (apply 7 2 6 4)\n  (ctag 8 7)\n" ++
+    "  (if 8 (then) (else (return 7)))\n" ++
+    "  (proj 9 7 0)\n  (ctag 8 9)\n  (proj 4 9 0)\n" ++
+    "  (if 8 (then\n    (proj 10 3 1)\n    (copy 3 10)\n  ) (else\n    (ctor 10 1 4)\n    (return 10)))\n" ++
+    ") (step)))")
+]
+
 /-- Full value-arity including the trailing world (for pap arity checks). -/
 private def ioPrimitiveArity (n : Name) : Option Nat :=
   if n == ``IO.println || n == ``IO.print then some 2  -- [msg, world] (instance erased)
@@ -277,8 +443,10 @@ never used as values (Nat arithmetic, String append) qualify; monad instances
 flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
-  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``List.instAppend || n == ``instDecidableEqChar ||
+  n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod ||
+  n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp || n == ``Nat.instXor ||
+  (uintArithHelper n).isSome
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
 private def ctorInfoOf (n : Name) : CoreM (Option (Nat × Nat)) := do
@@ -331,8 +499,43 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
   | .proj _ i s =>
     -- Flat field load: our heap layout stores constructor fields in order,
     -- matching LCNF's 0-based field index for the matched constructor.
+    if (← get).exceptMonadExcepts.contains s then
+      if i == 0 then
+        modify fun t => { t with exceptThrows := t.exceptThrows.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of MonadExcept not lowered yet"
+    if (← get).exceptMonads.contains s then
+      if i == 0 then
+        modify fun t => { t with exceptApplicatives := t.exceptApplicatives.insert fvar }
+        markErased fvar
+        return #[]
+      else if i == 1 then
+        modify fun t => { t with exceptBinds := t.exceptBinds.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of Except.instMonad not lowered yet"
+    if (← get).exceptApplicatives.contains s then
+      if i == 0 then
+        modify fun t => { t with exceptFunctors := t.exceptFunctors.insert fvar }
+        markErased fvar
+        return #[]
+      else if i == 1 then
+        modify fun t => { t with exceptPures := t.exceptPures.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of Except Applicative not lowered yet"
+    if (← get).exceptFunctors.contains s then
+      if i == 0 then
+        modify fun t => { t with exceptMaps := t.exceptMaps.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of Except Functor not lowered yet"
     if (← get).getElemBang.contains s then
-      if i == 2 then
+      if i == 1 then
+        modify fun t => { t with getElemOptFns := t.getElemOptFns.insert fvar }
+        return #[]
+      else if i == 2 then
         modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar }
         return #[]
       throwError s!"refused: field {i} of the a[i]! instance not lowered yet"
@@ -347,6 +550,54 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       let s ← useSlot f "alias"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
+    else if (← get).exceptThrows.contains f then
+      match valueArgs args with
+      | #[e] =>
+        let se ← useSlot e "MonadExcept.throw error"
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(ctor {d} 0 {se})"]
+      | _ => throwError "refused: MonadExcept.throw with an unexpected argument count not lowered yet"
+    else if (← get).exceptMaps.contains f then
+      match valueArgs args with
+      | #[fn, ma] =>
+        let sfn ← useSlot fn "Except.map fn"
+        let sma ← useSlot ma "Except.map arg"
+        let d ← slotOf fvar
+        notNat
+        match calls ``Except.map with
+        | some (wi, _) => return #[s!"(call {d} {wi} {sfn} {sma})"]
+        | none => throwError "refused: internal error (missing Except.map wrapper)"
+      | _ => throwError "refused: Except.map with an unexpected argument count not lowered yet"
+    else if (← get).exceptBinds.contains f then
+      match valueArgs args with
+      | #[ma, fn] =>
+        let sma ← useSlot ma "Except.bind lhs"
+        let sfn ← useSlot fn "Except.bind rhs"
+        let d ← slotOf fvar
+        notNat
+        match calls ``Except.bind with
+        | some (wi, _) => return #[s!"(call {d} {wi} {sma} {sfn})"]
+        | none => throwError "refused: internal error (missing Except.bind wrapper)"
+      | _ => throwError "refused: Except.bind with an unexpected argument count not lowered yet"
+    else if (← get).exceptPures.contains f then
+      match valueArgs args with
+      | #[a] =>
+        let sa ← useSlot a "Except.pure value"
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(ctor {d} 1 {sa})"]
+      | _ => throwError "refused: Except.pure with an unexpected argument count not lowered yet"
+    else if (← get).getElemOptFns.contains f then
+      -- `a[i]?` (`getElem?` of the instance): (array, index).
+      match valueArgs args with
+      | #[a, i] =>
+        let sa ← useSlot a "a[i]? array"
+        let si ← useSlot i "a[i]? index"
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(extern {d} \"leanrt_array_get_opt\" {sa} {si})"]
+      | _ => throwError "refused: a[i]? with an unexpected argument count not lowered yet"
     else if (← get).getElemBangFns.contains f then
       -- `a[i]!` (`getElem!` of the instance): (default, array, index), as Array.get!.
       match valueArgs args with
@@ -424,7 +675,15 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   if n == ``Int.negSucc then
-    throwError "refused: Int.negSucc (a negative literal constructor) not lowered yet"
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a "Int.negSucc operand"
+      let one ← freshSlot
+      let t ← freshSlot
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(const {one} 1)", s!"(add {t} {sa} {one})", s!"(extern {d} \"leanrt_int_neg\" {t})"]
+    | _ => throwError "refused: malformed Int.negSucc application not lowered yet"
   if let some (arity, helper) := intPrimOf n then
     if fvarArgs.size != arity then
       throwError s!"refused: malformed {n} application not lowered yet"
@@ -439,12 +698,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
   -- the old explicit form); fieldful ctors become heap objects.
   match ← ctorInfoOf n with
   | some (cidx, nfields) =>
-    if fvarArgs.size != nfields then
-      throwError s!"refused: constructor {n} with erased fields not lowered yet"
-    if nfields == 0 then
-      -- Nullary ctor: a small payload (enum tag). Stays unboxed-compatible.
+    if fvarArgs.isEmpty then
+      -- Nullary ctor (or all-erased-fields structure like Setoid.mk): a small payload (enum tag).
       let d ← slotOf fvar
       return #[s!"(const {d} {cidx})"]
+    else if fvarArgs.size != nfields then
+      throwError s!"refused: constructor {n} with erased fields not lowered yet"
     else
       notNat
       let mut slots := #[]
@@ -460,12 +719,14 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
     | #[inst, a, b] =>
       if let some (nb, fop) := (← get).finOps[inst]? then
         -- Fin arithmetic: the Nat operation modulo the bound (the operands are below it); Fin.sub is (bound - b + a).
-        let want := if n == ``instHAdd then "add" else if n == ``instHMul then "mul" else "sub"
+        let want := if n == ``instHAdd then "add" else if n == ``instHMul then "mul" else if n == ``instHSub then "sub" else if n == ``instHDiv then "div" else "mod"
         if fop != want then throwError s!"refused: {n} with a Fin instance of another operator not lowered yet"
         let sn ← useSlot nb "Fin bound"
         let sa ← useSlot a "Fin operand"
         let sb ← useSlot b "Fin operand"
         let d ← slotOf fvar
+        if fop == "div" || fop == "mod" then
+          return #[s!"({fop} {d} {sa} {sb})"]
         if fop == "sub" then
           let t1 ← freshSlot
           let t2 ← freshSlot
@@ -482,6 +743,9 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if let some helper := intArithHelper iname then
         notNat
         return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+      if let some helper := uintArithHelper iname then
+        notNat
+        return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
       throwError s!"refused: {n} at instance {iname} not lowered yet"
     | #[inst] =>
       -- `instHOp inst` alone is the one-field class value: a closure over the instance's operation, a 2-ary wrapper.
@@ -494,6 +758,15 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       if (natArithOp iname).isNone then notNat
       return #[s!"(pap {d} {wi} {wa} )"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Nat.add || n == ``Nat.sub || n == ``Nat.mul || n == ``Nat.div || n == ``Nat.mod then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "Nat operand"
+      let sb ← useSlot b "Nat operand"
+      let d ← slotOf fvar
+      let op := if n == ``Nat.add then "add" else if n == ``Nat.sub then "sub" else if n == ``Nat.mul then "mul" else if n == ``Nat.div then "div" else "mod"
+      return #[s!"({op} {d} {sa} {sb})"]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Nat.decLt then
     match fvarArgs with
@@ -569,10 +842,10 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[]
     | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
   -- `Fin.instAdd bound` / `Fin.instMul bound`: the Fin instances; their operator is modular (see use2).
-  else if n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub then
+  else if n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod then
     match fvarArgs with
     | #[nb] =>
-      let op := if n == ``Fin.instAdd then "add" else if n == ``Fin.instMul then "mul" else "sub"
+      let op := if n == ``Fin.instAdd then "add" else if n == ``Fin.instMul then "mul" else if n == ``Fin.instSub then "sub" else if n == ``Fin.instDiv then "div" else "mod"
       modify fun s => { s with finOps := s.finOps.insert fvar (nb, op) }
       return #[]
     | _ => throwError s!"refused: malformed {n} not lowered yet"
@@ -587,15 +860,172 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       return #[s!"(extern {d} \"leanrt_fin_ofnat\" {sn} {si})"]
     | _ => throwError "refused: malformed Fin.instOfNat application not lowered yet"
   -- Nat decisions on two Nats (the instances behind `decide (a < b)`, `decide (a ≤ b)`, `a = b`): Bool values.
-  else if n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq then
+  else if n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq || n == ``Nat.beq || n == ``Nat.blt then
     match fvarArgs with
     | #[a, b] =>
       let sa ← useSlot a "Nat comparison lhs"
       let sb ← useSlot b "Nat comparison rhs"
       let d ← slotOf fvar
-      let helper := if n == ``Nat.decLt then "leanrt_nat_declt" else if n == ``Nat.decLe then "leanrt_nat_decle" else "leanrt_nat_deceq"
+      let helper := if n == ``Nat.decLt || n == ``Nat.blt then "leanrt_nat_declt" else if n == ``Nat.decLe then "leanrt_nat_decle" else "leanrt_nat_deceq"
       return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
     | _ => throwError "refused: malformed Nat comparison not lowered yet"
+  -- Decidable combinators: not (`1 - h`), iff (`a == b`), Subtype equality (`apply inst a b`),
+  -- Quotient identity (`Quot.mk`/`Quot.lcInv` are aliases), and custom wrappers (Option eq, bounded quantifiers).
+  else if n == ``instDecidableNot then
+    match fvarArgs with
+    | #[h] =>
+      let sh ← useSlot h "instDecidableNot argument"
+      let one ← freshSlot
+      let d ← slotOf fvar
+      return #[s!"(const {one} 1)", s!"(sub {d} {one} {sh})"]
+    | _ => throwError "refused: malformed instDecidableNot application not lowered yet"
+  else if n == ``instDecidableIff then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "instDecidableIff lhs"
+      let sb ← useSlot b "instDecidableIff rhs"
+      let d ← slotOf fvar
+      return #[s!"(eq {d} {sa} {sb})"]
+    | _ => throwError "refused: malformed instDecidableIff application not lowered yet"
+  else if n == ``Quot.mk || n == ``Quot.lcInv then
+    match fvarArgs with
+    | #[a] =>
+      let s ← useSlot a s!"{n} argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Subtype.instDecidableEq then
+    match fvarArgs with
+    | #[inst, a, b] =>
+      let si ← useSlot inst "Subtype.instDecidableEq instance"
+      let sa ← useSlot a "Subtype.instDecidableEq lhs"
+      let sb ← useSlot b "Subtype.instDecidableEq rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(apply {d} {si} {sa} {sb})"]
+    | _ => throwError "refused: malformed Subtype.instDecidableEq application not lowered yet"
+  else if n == ``List.instMembership || n == ``inferInstance then
+    markErased fvar
+    return #[]
+  else if n == ``List.instForIn'InferInstanceMembership then
+    modify fun s => { s with listForInPrimes := s.listForInPrimes.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``instMonadExceptOfExcept || n == ``instMonadExceptOfMonadExceptOf then
+    modify fun s => { s with exceptMonadExcepts := s.exceptMonadExcepts.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``instForInOfForIn' then
+    match fvarArgs with
+    | #[_mem, fi, m, xs, init, step] =>
+      if !(← get).listForInPrimes.contains fi || !(← get).exceptMonads.contains m then
+        throwError "refused: instForInOfForIn' outside List/Except not lowered yet"
+      let sxs ← useSlot xs "forIn list"
+      let sinit ← useSlot init "forIn init"
+      let sstep ← useSlot step "forIn step"
+      let d ← slotOf fvar
+      notNat
+      match calls ``instForInOfForIn' with
+      | some (wi, _) => return #[s!"(call {d} {wi} {sxs} {sinit} {sstep})"]
+      | none => throwError "refused: internal error (missing instForInOfForIn' wrapper)"
+    | _ => throwError "refused: malformed instForInOfForIn' application not lowered yet"
+  else if n == ``Except.instMonad then
+    modify fun s => { s with exceptMonads := s.exceptMonads.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == exceptAppName then
+    modify fun s => { s with exceptApplicatives := s.exceptApplicatives.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == exceptFunName then
+    modify fun s => { s with exceptFunctors := s.exceptFunctors.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``Except.bind && fvarArgs.isEmpty then
+    modify fun s => { s with exceptBinds := s.exceptBinds.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``Except.pure && fvarArgs.isEmpty then
+    modify fun s => { s with exceptPures := s.exceptPures.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``Except.error && fvarArgs.isEmpty then
+    modify fun s => { s with exceptThrows := s.exceptThrows.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``Except.map && fvarArgs.isEmpty then
+    modify fun s => { s with exceptMaps := s.exceptMaps.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``List.mapM then
+    match fvarArgs with
+    | #[m, fn, xs] =>
+      if !(← get).exceptMonads.contains m then
+        throwError "refused: List.mapM with a non-Except Monad not lowered yet"
+      let sfn ← useSlot fn "List.mapM fn"
+      let sxs ← useSlot xs "List.mapM list"
+      let d ← slotOf fvar
+      notNat
+      match calls ``List.mapM with
+      | some (wi, _) => return #[s!"(call {d} {wi} {sfn} {sxs})"]
+      | none => throwError "refused: internal error (missing List.mapM wrapper)"
+    | _ => throwError "refused: malformed List.mapM application not lowered yet"
+  else if n == ``Option.instDecidableEq || n == ``Nat.decidableBallLT || n == ``Nat.decidableExistsLT ||
+          n == ``Nat.decidableBallLE || n == ``Nat.decidableExistsLE || n == ``Nat.decidableForallFin ||
+          n == ``instDecidableEqProd || n == ``instDecidableEqList then
+    match calls n with
+    | some (wi, wa) =>
+      if fvarArgs.size != wa then
+        throwError s!"refused: malformed {n} application not lowered yet"
+      let mut sl : Array Nat := #[]
+      for a in fvarArgs do
+        sl := sl.push (← useSlot a s!"{n} argument")
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(call {d} {wi} {" ".intercalate (sl.toList.map toString)})"]
+    | none => throwError s!"refused: internal error (missing wrapper {n})"
+  else if n == ``Nat.gcd then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a "Nat.gcd lhs"
+      let sb ← useSlot b "Nat.gcd rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_nat_gcd\" {sa} {sb})"]
+    | _ => throwError "refused: malformed Nat.gcd application not lowered yet"
+  else if n == ``instHShiftLeftOfShiftLeft || n == ``instHShiftRightOfShiftRight ||
+          n == ``instHAndOfAndOp || n == ``instHOrOfOrOp || n == ``instHXorOfXor then
+    match fvarArgs with
+    | #[inst, a, b] =>
+      let some iname := (← get).instNames[inst]?
+        | throwError s!"refused: {n} with an instance that is not a known constant not lowered yet"
+      let some helper := natBitwiseHelper n iname
+        | throwError s!"refused: {n} at instance {iname} not lowered yet"
+      let sa ← useSlot a "Nat bitwise lhs"
+      let sb ← useSlot b "Nat bitwise rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if let some helper := uintOfNatHelper n then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a s!"{n} argument"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"{helper}\" {sa})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if let some cmp := uintCmpKind n then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a s!"{n} lhs"
+      let sb ← useSlot b s!"{n} rhs"
+      let d ← slotOf fvar
+      notNat
+      if cmp == "lt" then return #[s!"(lt {d} {sa} {sb})"]
+      else if cmp == "eq" then return #[s!"(eq {d} {sa} {sb})"]
+      else return #[s!"(extern {d} \"leanrt_nat_decle\" {sa} {sb})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   -- DecidableEq Nat: applied to two Nats, a Nat comparison; as a value, a closure over the wrapper.
   else if n == ``instDecidableEqNat then
     match fvarArgs with
@@ -653,6 +1083,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if n == ``String.instAppend then
         -- Remember string-append instances for `++` dispatch below.
         modify fun s => { s with strAppends := s.strAppends.insert fvar }
+      if n == ``List.instAppend then
+        modify fun s => { s with listAppends := s.listAppends.insert fvar }
       modify fun s => { s with instNames := s.instNames.insert fvar n }
       markErased fvar
       return #[]
@@ -707,15 +1139,14 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed Decidable.decide application not lowered yet"
-  -- `Char.ofNatAux n h` (char literals): a Char is its UInt32 codepoint, so this is the
-  -- identity on the small Nat `n`; the validity proof is erased. Aliased, like inferInstanceAs.
-  else if n == ``Char.ofNatAux then
+  -- `Char.ofNatAux n h` / `Char.toNat` / `UInt8.toNat` / `UInt16.toNat` / `UInt32.toNat`: identity on the small Nat payload.
+  else if n == ``Char.ofNatAux || n == ``Char.toNat || n == ``UInt8.toNat || n == ``UInt16.toNat || n == ``UInt32.toNat then
     match fvarArgs with
     | #[a] =>
-      let s ← useSlot a "Char.ofNatAux argument"
+      let s ← useSlot a s!"{n} argument"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
-    | _ => throwError "refused: malformed Char.ofNatAux application not lowered yet"
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``inferInstanceAs then
     match fvarArgs with
     | #[a] =>
@@ -723,20 +1154,85 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed inferInstanceAs application not lowered yet"
-  -- String append through the generic `HAppend` (`"a" ++ b`): the instance arg
-  -- must be a `String.instAppend` fvar (tracked above); other `++`s are refused.
+  -- Append through the generic `HAppend` (`a ++ b`): String (`String.instAppend`) or List (`List.instAppend`).
   else if n == ``instHAppendOfAppend then
     match args.toList with
     | [.erased, .fvar inst, .fvar a, .fvar b] => do
       let t ← get
-      if !t.strAppends.contains inst then
-        throwError "refused: non-String HAppend (++) not lowered yet"
-      let sa ← useSlot a "string append lhs"
-      let sb ← useSlot b "string append rhs"
+      let helper ←
+        if t.strAppends.contains inst then pure "leanrt_string_append"
+        else if t.listAppends.contains inst then pure "leanrt_list_append"
+        else throwError "refused: non-String/List HAppend (++) not lowered yet"
+      let sa ← useSlot a "append lhs"
+      let sb ← useSlot b "append rhs"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
     | _ => throwError "refused: malformed HAppend application not lowered yet"
+  else if n == ``String.length || n == ``String.utf8ByteSize then
+    match fvarArgs with
+    | #[s0] =>
+      let ss ← useSlot s0 s!"{n} string"
+      let d ← slotOf fvar
+      let helper := if n == ``String.length then "leanrt_string_length" else "leanrt_string_bytesize"
+      return #[s!"(extern {d} \"{helper}\" {ss})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``instToStringChar then
+    match fvarArgs with
+    | #[c0] =>
+      let sc ← useSlot c0 "instToStringChar argument"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_char_tostring\" {sc})"]
+    | _ => throwError "refused: malformed instToStringChar application not lowered yet"
+  else if n == ``String.data then
+    match fvarArgs with
+    | #[s0] =>
+      let ss ← useSlot s0 "String.data string"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_data\" {ss})"]
+    | _ => throwError "refused: malformed String.data application not lowered yet"
+  else if n == ``String.drop then
+    match fvarArgs with
+    | #[s0, k] =>
+      let ss ← useSlot s0 "String.drop string"
+      let sk ← useSlot k "String.drop count"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_drop\" {ss} {sk})"]
+    | _ => throwError "refused: malformed String.drop application not lowered yet"
+  else if n == ``String.toNat? then
+    match fvarArgs with
+    | #[s0] =>
+      let ss ← useSlot s0 "String.toNat? string"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_tonat\" {ss})"]
+    | _ => throwError "refused: malformed String.toNat? application not lowered yet"
+  else if n == ``instToStringString then
+    match fvarArgs with
+    | #[s0] =>
+      let s ← useSlot s0 "instToStringString argument"
+      modify fun t => { t with slots := t.slots.insert fvar s }
+      return #[]
+    | _ => throwError "refused: malformed instToStringString application not lowered yet"
+  else if n == ``instToStringNat then
+    match fvarArgs with
+    | #[a0] =>
+      let sa ← useSlot a0 "instToStringNat argument"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_usize_repr\" {sa})"]
+    | _ => throwError "refused: malformed instToStringNat application not lowered yet"
+  else if n == ``Array.toList then
+    match fvarArgs with
+    | #[a0] =>
+      let sa ← useSlot a0 "Array.toList array"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_tolist\" {sa})"]
+    | _ => throwError "refused: malformed Array.toList application not lowered yet"
   -- Arrays. Every argument of a leanrt_array_* helper is owned by the helper: the lowering moves an
   -- argument that dies at the call and incs the others, so the helper may update an exclusive array in place.
   -- Array.size yields a Nat (no notNat); the others yield an array or an element (notNat).
@@ -813,6 +1309,16 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_array_set\" {sa} {si} {sx})"]
     | _ => throwError "refused: malformed Array.set application not lowered yet"
+  else if n == ``Array.swap then
+    match fvarArgs with
+    | #[a, i, j] =>
+      let sa ← useSlot a "Array.swap array"
+      let si ← useSlot i "Array.swap index 1"
+      let sj ← useSlot j "Array.swap index 2"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_swap\" {sa} {si} {sj})"]
+    | _ => throwError "refused: malformed Array.swap application not lowered yet"
   -- `String.push s c` (Char as its UInt32 codepoint): UTF-8 encoded by the runtime.
   else if n == ``String.push then
     match fvarArgs with
@@ -823,14 +1329,14 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       notNat
       return #[s!"(extern {d} \"leanrt_string_push\" {sa} {sc})"]
     | _ => throwError "refused: malformed String.push application not lowered yet"
-  -- `USize.ofNatCore n h` (the proof is erased): the value itself, as Nat.
-  else if n == ``USize.ofNatCore then
+  -- `USize.ofNatCore n h` / `UInt*.ofNatCore n h` (the proof is erased): the value itself, as Nat.
+  else if n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore then
     match fvarArgs with
     | #[a] | #[a, _] =>
-      let s ← useSlot a "USize argument"
+      let s ← useSlot a s!"{n} argument"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
-    | _ => throwError "refused: malformed USize.ofNatCore application not lowered yet"
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   -- `String.atEnd s p`: the position is at or past the end (a Bool).
   else if n == ``String.atEnd then
     match fvarArgs with
@@ -840,15 +1346,14 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let d ← slotOf fvar
       return #[s!"(extern {d} \"leanrt_string_atend\" {ss} {sp})"]
     | _ => throwError "refused: malformed String.atEnd application not lowered yet"
-  -- `String.get s p` (the codepoint at byte position p; 'A' past the end) and `String.next s p` (the position
-  -- after it): UTF-8 decoding in the runtime.
-  else if n == ``String.get || n == ``String.next then
+  -- `String.get s p`, `String.next s p`, `String.prev s p`: UTF-8 decoding in the runtime.
+  else if n == ``String.get || n == ``String.next || n == ``String.prev then
     match fvarArgs with
     | #[s0, p] =>
       let ss ← useSlot s0 "String position argument"
       let sp ← useSlot p "String position"
       let d ← slotOf fvar
-      let helper := if n == ``String.get then "leanrt_string_get" else "leanrt_string_next"
+      let helper := if n == ``String.get then "leanrt_string_get" else if n == ``String.next then "leanrt_string_next" else "leanrt_string_prev"
       return #[s!"(extern {d} \"{helper}\" {ss} {sp})"]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
   -- `USize.repr n` (what `toString` on a Nat reaches): the decimal String of the word.
@@ -1271,6 +1776,11 @@ private partial def hasInstBinder : Expr → Bool
   | .forallE _ _ b bi => bi.isInstImplicit || hasInstBinder b
   | _ => false
 
+private def isSpecInstance (n : Name) : Bool :=
+  isErasedInstance n || n == ``Except.instMonad || n == exceptAppName || n == exceptFunName ||
+  n == ``Except.bind || n == ``Except.pure || n == ``Except.error || n == ``Except.map ||
+  n == ``List.instForIn'InferInstanceMembership || n == ``instMonadExceptOfExcept || n == ``instMonadExceptOfMonadExceptOf
+
 /-- Specialize a lifted lambda to the instance constant bound to one of its arguments. A `let f := g x ..` where `g`
 is a lambda of the batch and an argument is an instance constant (`instMulNat` and friends) gets a copy of `g`
 with that parameter bound to the constant, so arithmetic inside sees a known instance. The original stays for
@@ -1280,7 +1790,24 @@ private partial def specCode (lams : Std.HashMap Name Decl) (insts : Std.HashMap
   match code with
   | .let decl k =>
     let insts := match decl.value with
-      | .const n _ args => if args.isEmpty && isErasedInstance n then insts.insert decl.fvarId n else insts
+      | .const n _ args => if (valueArgs args).isEmpty && isSpecInstance n then insts.insert decl.fvarId n else insts
+      | .proj _ i s =>
+        match insts[s]? with
+        | some sn =>
+          if sn == ``Except.instMonad then
+            if i == 0 then insts.insert decl.fvarId exceptAppName
+            else if i == 1 then insts.insert decl.fvarId ``Except.bind
+            else insts
+          else if sn == exceptAppName then
+            if i == 0 then insts.insert decl.fvarId exceptFunName
+            else if i == 1 then insts.insert decl.fvarId ``Except.pure
+            else insts
+          else if sn == exceptFunName then
+            if i == 0 then insts.insert decl.fvarId ``Except.map else insts
+          else if sn == ``instMonadExceptOfExcept || sn == ``instMonadExceptOfMonadExceptOf then
+            if i == 0 then insts.insert decl.fvarId ``Except.error else insts
+          else insts
+        | none => insts
       | _ => insts
     let k' ← specCode lams insts k
     match decl.value with
@@ -1333,20 +1860,25 @@ private def isLiftedName (n : Name) : Bool :=
 Declarations nothing refers to any more (the originals of fully specialized lambdas) are dropped, except the
 requested names `keep`. -/
 private def specializeBatch (keep : Array Name) (decls : Array Decl) : Array Decl :=
-  let lams : Std.HashMap Name Decl := decls.foldl (fun m d => m.insert d.name d) {}
-  let act : StateM (Array Decl × Std.HashMap String Name) (Array Decl) := do
-    let outs ← decls.mapM fun d => do
-      let v ← specCode lams {} d.value
-      return { d with value := v }
-    let (specs, _) ← get
-    return outs ++ specs
-  let all := (act.run (#[], {})).1
-  -- The originals of lambdas that were specialized are dropped when nothing refers to them; the rest stay.
-  let specialized : Std.HashSet Name := all.foldl (fun s d =>
-    match d.name.getPrefix with
-    | p => if p != Name.anonymous && (all.any fun e => e.name != d.name && e.name.getPrefix == d.name) then s.insert d.name else s) {}
-  let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
-  all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
+  let rec loop (fuel : Nat) (cur : Array Decl) (byKey : Std.HashMap String Name) : Array Decl :=
+    match fuel with
+    | 0 => cur
+    | fuel + 1 =>
+      let lams : Std.HashMap Name Decl := cur.foldl (fun m d => m.insert d.name d) {}
+      let act : StateM (Array Decl × Std.HashMap String Name) (Array Decl) := do
+        let outs ← cur.mapM fun d => do
+          let v ← specCode lams {} d.value
+          return { d with value := v }
+        let (specs, _) ← get
+        return outs ++ specs
+      let (all, (_, byKey')) := act.run (#[], byKey)
+      let specialized : Std.HashSet Name := all.foldl (fun s d =>
+        if all.any fun e => e.name != d.name && e.name.getPrefix == d.name && (e.name.toString.splitOn "._spec_").length > 1
+        then s.insert d.name else s) {}
+      let refs : Std.HashSet Name := all.foldl (fun s d => (codeRefs d.value).foldl (fun s r => s.insert r) s) {}
+      let next := all.filter fun d => !(specialized.contains d.name && !refs.contains d.name && !keep.contains d.name)
+      if next.size == cur.size && all.size == cur.size then next else loop fuel next byKey'
+  loop 8 decls {}
 
 /-- A proposition (a theorem, or a definition of type `Prop`) becomes the Bool `n._decide := decide p`, with the
 `Decidable` instance Lean synthesizes: the backend then runs the check. `none` for anything else. -/
@@ -1460,6 +1992,8 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
   let mut arity := unit.arity
   for w in allWrappers do
     arity := arity.insert w.1 2
+  for (wn, wa, _) in customWrappers do
+    arity := arity.insert wn wa
   -- Resolve wrapper pap targets: the `calls` map only knows real funs, so pass
   -- a resolver that maps wrapper names to their reserved indices.
   let calls (n : Name) : Option (Nat × Nat) :=
@@ -1469,6 +2003,9 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
     else if n == ``IO.sleep then some (wrapBase + 3, 2)
     else if n == ``instDecidableEqNat then some (wrapBase + 4, 2)
     else if let some i := allWrappers.findIdx? (·.1 == n) then some (wrapBase + i, 2)
+    else if let some i := customWrappers.findIdx? (·.1 == n) then
+      let (_, wa, _) := customWrappers[i]!
+      some (wrapBase + allWrappers.size + i, wa)
     else
       match idx[n]?, arity[n]? with
       | some ii, some a => some (ii, a)
@@ -1491,6 +2028,8 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
   -- Synthetic wrappers: (fun __io_X (params 0 1) (locals 3) (extern 2 "helper" 0 1) (return 2)).
   for w in allWrappers do
     forms := forms.push s!"(fun {w.1} (params 0 1) (locals 3)\n(extern 2 \"{w.2}\" 0 1)\n(return 2))"
+  for (_, _, body) in customWrappers do
+    forms := forms.push body
   IO.FS.writeFile out ("\n".intercalate forms.toList ++ "\n")
 
 end Export

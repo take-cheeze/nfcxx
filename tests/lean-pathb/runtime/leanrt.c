@@ -312,12 +312,107 @@ void leanrt_string_next(LO *dst, LO *argv) {
   set_small(dst, p + utf8_len_at(str_chars(argv[0]), str_len(argv[0]), p, &cp));
 }
 
+void leanrt_string_prev(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.prev of a non-String value");
+  int64_t p = 0;
+  if (!small_nat(&argv[1], &p)) leanrt_panic("String.prev at a non-Nat position");
+  const unsigned char *s = (const unsigned char *)str_chars(argv[0]);
+  if (p > str_len(argv[0])) p = str_len(argv[0]);
+  if (p > 0) {
+    p--;
+    while (p > 0 && (s[p] & 0xC0) == 0x80) p--;
+  }
+  set_small(dst, p);
+}
+
 /* String.atEnd s p: the position p is at or past the end of the string (as a Bool). */
 void leanrt_string_atend(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.atEnd of a non-String value");
   int64_t p = 0;
   int atend = !small_nat(&argv[1], &p) || p >= str_len(argv[0]);
   set_small(dst, atend);
+}
+
+static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n);
+static inline __attribute__((always_inline)) void fresh_set(Ctor *c, long i, LO v);
+
+void leanrt_string_data(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.data of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  LO head = LEANRT_BOX(0);
+  LO *tail = &head;
+  long i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    Ctor *node = fresh_ctor(1, 2);
+    node->fields[0] = LEANRT_BOX((int64_t)cp);
+    node->fields[1] = LEANRT_BOX(0);
+    *tail = (LO)(uintptr_t)node;
+    tail = &node->fields[1];
+    i += adv > 0 ? adv : 1;
+  }
+  *dst = head;
+}
+
+void leanrt_string_length(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.length of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  long i = 0, count = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    i += adv > 0 ? adv : 1;
+    count++;
+  }
+  set_small(dst, count);
+}
+
+void leanrt_string_bytesize(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.utf8ByteSize of a non-String value");
+  set_small(dst, str_len(argv[0]));
+}
+
+void leanrt_char_tostring(LO *dst, LO *argv) {
+  LO empty = new_str("", 0, "", 0);
+  LO args[2] = { empty, argv[0] };
+  leanrt_string_push(dst, args);
+  leanrt_dec(&empty);
+}
+
+void leanrt_string_drop(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.drop of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  int64_t k = 0;
+  if (!small_nat(&argv[1], &k)) {
+    *dst = new_str("", 0, "", 0);
+    return;
+  }
+  long i = 0;
+  while (i < n && k > 0) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    i += adv > 0 ? adv : 1;
+    k--;
+  }
+  *dst = new_str(p + i, n - i, "", 0);
+}
+
+void leanrt_list_reverse(LO *dst, LO *argv) {
+  LO xs = argv[0], cur = LEANRT_BOX(0);
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *src = (Ctor *)(uintptr_t)xs;
+    if (src->tag != 1 || src->nfields != 2) break;
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, src->fields[0]);
+    node->fields[1] = cur;
+    cur = (LO)(uintptr_t)node;
+    xs = src->fields[1];
+  }
+  *dst = cur;
 }
 
 void leanrt_string_append(LO *dst, LO *argv) {
@@ -468,6 +563,18 @@ void leanrt_array_pop(LO *dst, LO *argv) {
   *dst = (LO)(uintptr_t)a;
 }
 
+void leanrt_array_get_opt(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i >= 0 && i < a->size) {
+    LO e = a->data[i];
+    leanrt_ctor1(dst, 1, &e);
+  } else {
+    *dst = LEANRT_BOX(0);
+  }
+  leanrt_dec(&argv[0]);
+}
+
 void leanrt_array_getd(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   long i = arr_index(argv[1]);
@@ -498,6 +605,54 @@ void leanrt_array_set(LO *dst, LO *argv) {
   a->data[i] = argv[2];
   leanrt_dec(&old);
   *dst = (LO)(uintptr_t)a;
+}
+
+/* Array.swap: swaps elements at indices i and j (in-place when exclusive). */
+void leanrt_array_swap(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  long j = arr_index(argv[2]);
+  if (i < 0 || i >= a->size || j < 0 || j >= a->size) {
+    fprintf(stderr, "Error: index out of bounds\n");
+    *dst = argv[0];
+    return;
+  }
+  a = arr_unshare(a, a->size);
+  LO tmp = a->data[i];
+  a->data[i] = a->data[j];
+  a->data[j] = tmp;
+  *dst = (LO)(uintptr_t)a;
+}
+
+void leanrt_array_tolist(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  LO cur = LEANRT_BOX(0);
+  for (long i = a->size - 1; i >= 0; i--) {
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, a->data[i]);
+    node->fields[1] = cur;
+    cur = (LO)(uintptr_t)node;
+  }
+  leanrt_dec(&argv[0]);
+  *dst = cur;
+}
+
+void leanrt_list_append(LO *dst, LO *argv) {
+  LO xs = argv[0], ys = argv[1];
+  leanrt_inc(&ys);
+  LO head = ys;
+  LO *tail = &head;
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *src = (Ctor *)(uintptr_t)xs;
+    if (src->tag != 1 || src->nfields != 2) break;
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, src->fields[0]);
+    node->fields[1] = ys;
+    *tail = (LO)(uintptr_t)node;
+    tail = &node->fields[1];
+    xs = src->fields[1];
+  }
+  *dst = head;
 }
 
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
@@ -859,6 +1014,44 @@ static void set_mpz(LO *dst, const mpz_t v) {
 const void *leanrt_bignum_mpz(const LO *o) {
   if (!is_bignum(o)) return NULL;
   return ((const BigNum *)(uintptr_t)*o)->v;
+}
+
+void leanrt_string_tonat(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toNat? of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  if (n <= 0) { *dst = LEANRT_BOX(0); return; }
+  for (long i = 0; i < n; i++) {
+    if (p[i] < '0' || p[i] > '9') { *dst = LEANRT_BOX(0); return; }
+  }
+  uint64_t v = 0;
+  int overflow = 0;
+  for (long i = 0; i < n; i++) {
+    uint64_t d = (uint64_t)(p[i] - '0');
+    if (v > ((uint64_t)LEANRT_SMALL_MAX - d) / 10) { overflow = 1; break; }
+    v = v * 10 + d;
+  }
+  if (!overflow) {
+    LO nv = LEANRT_BOX((int64_t)v);
+    leanrt_ctor1(dst, 1, &nv);
+    return;
+  }
+#ifdef LEANRT_HAVE_GMP
+  char *buf = malloc((size_t)n + 1);
+  if (!buf) leanrt_panic("out of memory");
+  memcpy(buf, p, (size_t)n);
+  buf[n] = '\0';
+  mpz_t mz;
+  mpz_init_set_str(mz, buf, 10);
+  free(buf);
+  LO nv = 0;
+  set_mpz(&nv, mz);
+  mpz_clear(mz);
+  leanrt_ctor1(dst, 1, &nv);
+  leanrt_dec(&nv);
+#else
+  *dst = LEANRT_BOX(0);
+#endif
 }
 
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
@@ -1235,7 +1428,110 @@ void leanrt_int_neg(LO *dst, LO *argv) {
 }
 
 void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
+void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
+
+/* Nat bitwise & gcd helpers: small-Nat fast path + GMP fallback. */
+static void nat_bitop(LO *dst, const LO *a, const LO *b, char op) {
+  int64_t x, y;
+  if (small_nat(a, &x) && small_nat(b, &y)) {
+    uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
+    switch (op) {
+      case '&': set_small(dst, (int64_t)(ux & uy)); return;
+      case '|': set_small(dst, (int64_t)(ux | uy)); return;
+      case '^': set_small(dst, (int64_t)(ux ^ uy)); return;
+      case '>': set_small(dst, uy >= 63 ? 0 : (int64_t)(ux >> uy)); return;
+      case '<':
+        if (ux == 0) { set_small(dst, 0); return; }
+        if (uy < 63 && (ux << uy) <= (uint64_t)LEANRT_SMALL_MAX && ((ux << uy) >> uy) == ux) {
+          set_small(dst, (int64_t)(ux << uy));
+          return;
+        }
+        break;
+      case 'g': {
+        uint64_t ga = ux, gb = uy;
+        while (gb) { uint64_t t = ga % gb; ga = gb; gb = t; }
+        set_small(dst, (int64_t)ga);
+        return;
+      }
+    }
+  }
+#ifdef LEANRT_HAVE_GMP
+  mpz_t mx, my, mr;
+  mpz_inits(mx, my, mr, NULL);
+  to_mpz(mx, a);
+  to_mpz(my, b);
+  switch (op) {
+    case '&': mpz_and(mr, mx, my); break;
+    case '|': mpz_ior(mr, mx, my); break;
+    case '^': mpz_xor(mr, mx, my); break;
+    case '<': {
+      unsigned long s = mpz_fits_ulong_p(my) ? mpz_get_ui(my) : (mpz_sgn(mx) == 0 ? 0 : 1000000UL);
+      mpz_mul_2exp(mr, mx, s);
+      break;
+    }
+    case '>': {
+      if (mpz_fits_ulong_p(my)) mpz_fdiv_q_2exp(mr, mx, mpz_get_ui(my));
+      else mpz_set_ui(mr, 0);
+      break;
+    }
+    case 'g': mpz_gcd(mr, mx, my); break;
+  }
+  set_mpz(dst, mr);
+  mpz_clears(mx, my, mr, NULL);
+#else
+  (void)op;
+  set_small(dst, 0);
+#endif
+}
+
+void leanrt_nat_land(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '&'); }
+void leanrt_nat_lor(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '|'); }
+void leanrt_nat_xor(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '^'); }
+void leanrt_nat_shl(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '<'); }
+void leanrt_nat_shr(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], '>'); }
+void leanrt_nat_gcd(LO *dst, LO *argv) { nat_bitop(dst, &argv[0], &argv[1], 'g'); }
+
+/* Fixed-width unsigned integer helpers (UInt8/UInt16/UInt32: always fit in small Nat). */
+static uint64_t uint_of_lo(const LO *o, uint64_t mask) {
+  int64_t x;
+  if (small_nat(o, &x)) return (uint64_t)x & mask;
+#ifdef LEANRT_HAVE_GMP
+  mpz_t mx;
+  mpz_init(mx);
+  to_mpz(mx, o);
+  uint64_t r = (uint64_t)mpz_get_ui(mx) & mask;
+  mpz_clear(mx);
+  return r;
+#else
+  return 0;
+#endif
+}
+
+static void uint_binop(LO *dst, const LO *a, const LO *b, uint64_t mask, char op) {
+  uint64_t x = uint_of_lo(a, mask), y = uint_of_lo(b, mask), r = 0;
+  switch (op) {
+    case '+': r = (x + y) & mask; break;
+    case '-': r = (x + (mask + 1) - y) & mask; break;
+    case '*': r = (x * y) & mask; break;
+    case '/': r = y == 0 ? 0 : x / y; break;
+    case '%': r = y == 0 ? x : x % y; break;
+  }
+  set_small(dst, (int64_t)r);
+}
+
+#define DEFINE_UINT_HELPERS(prefix, mask) \
+  void leanrt_##prefix##_ofnat(LO *dst, LO *argv) { set_small(dst, (int64_t)uint_of_lo(&argv[0], (mask))); } \
+  void leanrt_##prefix##_add(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '+'); } \
+  void leanrt_##prefix##_sub(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '-'); } \
+  void leanrt_##prefix##_mul(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '*'); } \
+  void leanrt_##prefix##_div(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '/'); } \
+  void leanrt_##prefix##_mod(LO *dst, LO *argv) { uint_binop(dst, &argv[0], &argv[1], (mask), '%'); }
+
+DEFINE_UINT_HELPERS(u8, 0xffULL)
+DEFINE_UINT_HELPERS(u16, 0xffffULL)
+DEFINE_UINT_HELPERS(u32, 0xffffffffULL)
+#undef DEFINE_UINT_HELPERS
 void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
 void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
 void leanrt_int_emod(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 1); }
@@ -1953,3 +2249,5 @@ LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag
 LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
 void leanrt_free_heap_v(LO v) { free_obj(v); }
+void leanrt_inc_v(LO v) { leanrt_inc(&v); }
+void leanrt_dec_v(LO v) { leanrt_dec(&v); }
