@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -126,6 +127,15 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, bool>>> attr_sites;
   // the Struct.new calls of literal member names, by their site: each member's name and the numbers of its reader and writer
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::tuple<std::string, int, int>>> struct_sites;
+  // The run-time accessors: attr_reader, attr_writer and attr_accessor whose names are known only at run time (a class body's
+  // call of other arguments than literal symbols, or any such call in a block, as `names.each { |n| attr_reader n }`). Every
+  // such reader is the one method number dyn_reader (every writer dyn_writer; -1 when the program has none), a body that
+  // reads the instance variable the runtime's lookup found with it (mrbbc_attr_dyn, mrbbc_dyn_attr_call). A call of a name
+  // the program does not define, that such an accessor may answer (dyn_attr_call), dispatches to them instead of being
+  // refused. shadow is the names of the calls lowered as builtins without a lookup of the program's methods: the runtime
+  // refuses a run-time accessor of one of those names (the data item mrbbc_dyn_shadow).
+  int dyn_reader = -1, dyn_writer = -1;
+  std::set<std::string> shadow;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
@@ -598,6 +608,36 @@ bool plain_symbol(const std::string &s) {
   while (i < s.size() && (alpha(s[i]) || digit(s[i]))) ++i;
   if (i < s.size() && (s[i] == '?' || s[i] == '!' || s[i] == '=')) ++i;
   return i == s.size();
+}
+
+// An accessor's name as attr_reader takes it (mruby's mrb_iv_name_sym_p after the @): letters, digits, _ and non-ASCII bytes,
+// not starting with a digit.
+bool attr_ident(const std::string &s) {
+  if (s.empty() || (s[0] >= '0' && s[0] <= '9')) return false;
+  for (char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (!(u == '_' || u >= 0x80 || (u >= '0' && u <= '9') || (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z'))) return false;
+  }
+  return true;
+}
+
+// The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
+#include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+
+bool mruby_builtin_name(const std::string &name) {
+  return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
+                            [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
+}
+
+// Whether a run-time accessor (Shared::dyn_reader, dyn_writer) may answer a call of name with n arguments, k keyword pairs and
+// has_blk: a reader of no arguments, or a writer (name=) of one, and no keywords or block. A builtin name of mruby is not
+// taken: a call of one that the lowering does not run stays refused (it is more likely the builtin than an accessor).
+bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (k != 0 || has_blk || mruby_builtin_name(name)) return false;
+  if (n == 0) return sh.dyn_reader >= 0 && attr_ident(name);
+  if (n == 1)
+    return sh.dyn_writer >= 0 && name.size() > 1 && name.back() == '=' && attr_ident(name.substr(0, name.size() - 1));
+  return false;
 }
 
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
@@ -1222,6 +1262,19 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
   return bare && (name == "private" || name == "public") && sh.defined.count(name) == 0;
 }
 
+// An attr_reader, attr_writer or attr_accessor call (SSEND, no keyword arguments) whose names are known only at run time: in a
+// class body (not a `class << obj` one) whose arguments are not literal symbols (attr_names), or in a block, whose self is a
+// class when it runs in a class body or a class method (mrbbc_attr_dyn raises NoMethodError for any other self). Such a
+// call defines run-time accessors (Shared::dyn_reader, dyn_writer).
+bool dyn_attr_site(const Shared &sh, const mrb::Irep &irep, Kind kind, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND || (in.args[2] >> 4) != 0) return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
+  if (kind == Kind::Block) return true;
+  return kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 && attr_names(irep, insns, i).empty();
+}
+
 // alias_method with two literal names (a Symbol or a String on the same lines as the call, as attr_names reads them):
 // whether R[a+1] and R[a+2] are those, and the names when they are.
 bool is_jump_op(int op);
@@ -1347,6 +1400,18 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
+    }
+    // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
+    if (dyn_attr_site(sh, irep, kind, insns, i)) {
+      const std::string call = sym_at(irep, in.args[1], in.pc);
+      if (call != "attr_writer" && sh.dyn_reader < 0) {
+        sh.dyn_reader = static_cast<int>(sh.methods.size());
+        sh.methods.push_back(nullptr);
+      }
+      if (call != "attr_reader" && sh.dyn_writer < 0) {
+        sh.dyn_writer = static_cast<int>(sh.methods.size());
+        sh.methods.push_back(nullptr);
+      }
     }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
@@ -1512,9 +1577,17 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // arguments (its hash is argv[argc+1]).
 void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw) {
+  std::vector<int> ids;
   auto named = sh.methods_named.find(name);
-  if (named == sh.methods_named.end()) return;
-  for (int m : named->second) {
+  if (named != sh.methods_named.end()) ids = named->second;
+  // a run-time accessor of the name (attr_* of names known at run time) has the run-time reader's or writer's number
+  const bool writer = !name.empty() && name.back() == '=';
+  const std::string base = writer ? name.substr(0, name.size() - 1) : name;
+  if (attr_ident(base)) {
+    const int dyn = writer ? sh.dyn_writer : sh.dyn_reader;
+    if (dyn >= 0) ids.push_back(dyn);
+  }
+  for (int m : ids) {
     std::string hit = c.fresh();
     c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
     c.line("(if " + hit + " (then (eval (call void &\"mrb_m" + std::to_string(m) + "\" " + ret + " " + argv + " " + blk +
@@ -1839,7 +1912,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   };
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   const bool native = sh.native_names.count(name) != 0;
-  const bool dispatch = sh.defined.count(name) != 0 || native;
+  // (a name only a run-time accessor may answer dispatches too, see below)
+  bool dispatch = sh.defined.count(name) != 0 || native;
   int code = 0, op = 0;
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
   // when its receiver is the builtin Regexp (mrbbc_regexp_compile_check); any other receiver's compile is refused by the
@@ -2017,6 +2091,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n)) {
+    sh.shadow.insert(name);
     c.line("(eval (call void &\"mrbbc_arity_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const long " + num(n) + ")))");
     return;
   }
@@ -2032,8 +2107,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
       return;
     }
-    refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
+    // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time): the
+    // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
+    if (!dyn_attr_call(sh, name, n, k, has_blk)) refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
+    dispatch = true;
   }
+  // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
+  // take that name (mrbbc_attr_dyn)
+  if (!dispatch) sh.shadow.insert(name);
   if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !round_half) refuse("with keyword arguments is not lowered yet");
   if (native && k != 0) refuse("with keyword arguments is not lowered yet for a native method (it takes no keywords)");
   if (!dispatch && n == 15) refuse("with a splat of arguments is not lowered yet");
@@ -2388,8 +2469,23 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     c.line(") (else");
     ++open;
   }
+  // a name none of those is may be a run-time accessor's (attr_* of names known at run time): mrbbc_dyn_attr_find gives its
+  // number, the run-time reader's or writer's
+  const bool dyn = (n == 1 && sh.dyn_reader >= 0) || (n == 2 && sh.dyn_writer >= 0);
+  if (dyn) {
+    const CallArgs ca = emit_call_args(c, "dynargv" + c.uniq(), c.reg(a), a, n - 1, 0);
+    const std::string id = c.fresh(), hit = c.fresh();
+    c.line("(let " + id + " int (call int &\"mrbbc_dyn_attr_find\" " + c.reg(a) + " $\"" + slot + "\" " + ca.argc +
+           " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+    c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(n == 1 ? sh.dyn_reader : sh.dyn_writer) + ")))");
+    c.line("(if " + hit + " (then");
+    c.line("(eval (call void &\"mrb_m" + std::to_string(n == 1 ? sh.dyn_reader : sh.dyn_writer) + "\" " + c.reg(a) + " " +
+           ca.argv + " " + nil_block(c, "dynnil" + c.uniq()) + " " + ca.argc + " " + ca.kw + "))");
+    c.line(") (else");
+  }
   c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
          num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  if (dyn) c.line("))");
   for (std::size_t i = 0; i < open; ++i) c.line("))");
 }
 
@@ -3807,6 +3903,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
+        // builtin), unless it takes the run-time accessors' dispatch below (which clears this): its name goes in sh.shadow
+        struct ShadowName {
+          Shared &sh;
+          const std::string &name;
+          bool on;
+          ~ShadowName() {
+            if (on) sh.shadow.insert(name);
+          }
+        } shadow_name{sh, name, sh.defined.count(name) == 0};
         if (in.op == mrb::OP_SSENDB && kind == Kind::Method && pr.blk && blk_holds.count(block_reg(x[0], n, k)) != 0) {
           // h(&b) with self as the receiver: the block parameter is passed on (see OP_SENDB)
           c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
@@ -3879,6 +3985,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
           store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
+        // attr_reader, attr_writer and attr_accessor of names known at run time (dyn_attr_site): mrbbc_attr_dyn defines each
+        // accessor on self with the run-time reader's or writer's number, in a class body with the body's visibility (public
+        // in a block). The call's value is nil.
+        if (sh.defined.count(name) == 0 && dyn_attr_site(sh, irep, kind, insns, idx)) {
+          const int which = name == "attr_reader" ? 0 : name == "attr_writer" ? 1 : 2;
+          if ((which != 1 && sh.dyn_reader < 0) || (which != 0 && sh.dyn_writer < 0))
+            throw std::runtime_error("malformed: a run-time accessor without its body (pc " + std::to_string(in.pc) + ")");
+          const CallArgs ca = emit_call_args(c, "attrargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const std::string mode = kind == Kind::Class ? "$\"visibility\"" : "(const long 0)";
+          c.line("(eval (call void &\"mrbbc_attr_dyn\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+                 " (const int " + num(which) + ") (const int " + num(sh.dyn_reader) + ") (const int " + num(sh.dyn_writer) +
+                 ") " + mode + " @\"mrbbc_dyn_shadow\"))");
+          shadow_name.on = false;
           break;
         }
         // The reflection methods of self (self.class, self.frozen?, self.is_a?(C) and the others) when the program defines
@@ -4046,8 +4167,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
+        // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time):
+        // self's lookup (mrbbc_find) finds the accessor, and with none the call is a NoMethodError
         if (sh.defined.count(name) == 0) {
-          refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+          if (!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) || object_method(name))
+            refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+          shadow_name.on = false;
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         if (n == 15 && k != 0) refuse_method(name, "with a splat and keyword arguments");
@@ -4081,6 +4206,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const bool blk_call = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && k == 0 && name == "call" && blk_holds.count(x[0]) != 0;
         const bool any_call = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && k == 0 && name == "call" && sh.defined.count(name) == 0;
         if (blk_call || any_call) {
+          sh.shadow.insert(name);
           const std::string argv = "argv" + std::to_string(in.pc);
           c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
           for (unsigned i = 1; i <= n; ++i) {
@@ -4095,6 +4221,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // the class variable test of defined?(@@x): the scope in R[a] (its receiver), the Symbol in R[a+1]
         if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
+          sh.shadow.insert(name);
           c.line("(eval (call void &\"mrbbc_cvar_defined\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
@@ -4704,6 +4831,18 @@ void lower_accessor(Shared &sh, int id) {
   sh.functions += fn.str();
 }
 
+// The function of the run-time reader or writer (Shared::dyn_reader, dyn_writer), with a method's parameters: the lookup that
+// chose it gave the runtime the accessor's instance variable, which mrbbc_dyn_attr_call reads or sets (see lower_accessor).
+void lower_dyn_accessor(Shared &sh, int id, bool writer) {
+  std::ostringstream fn;
+  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+     << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
+     << " (param %4 \"kw\" long))\n";
+  fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
+  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n  (return))\n";
+  sh.functions += fn.str();
+}
+
 // An explicit native i64 boundary, plus the vector thunk consumed by the shared boxed-call adapter.
 // The Ruby body retains its existing MV ABI and dynamic definition lookup; no speculative type inference is implied.
 void emit_i64_exports(Shared &sh, const LowerOptions &options) {
@@ -4807,7 +4946,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = static_cast<int>(m);
     std::string name;
-    if (sh.methods[m] != nullptr) {
+    if (id == sh.dyn_reader || id == sh.dyn_writer) {
+      continue;  // a run-time accessor has no name of its own (emit_method_branches adds it to the names it may take)
+    } else if (sh.methods[m] != nullptr) {
       name = sh.method_names.at(sh.methods[m]);
     } else {  // an accessor: its instance variable without the @, and = for the writer
       const auto &acc = sh.accessors.at(id);
@@ -4830,7 +4971,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   } while (changed);
   lower_irep(sh, root, "mrb_irep_0", Kind::Main);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-    if (sh.methods[m] == nullptr) {
+    if (static_cast<int>(m) == sh.dyn_reader || static_cast<int>(m) == sh.dyn_writer) {
+      lower_dyn_accessor(sh, static_cast<int>(m), static_cast<int>(m) == sh.dyn_writer);
+    } else if (sh.methods[m] == nullptr) {
       lower_accessor(sh, static_cast<int>(m));
     } else {
       lower_irep(sh, *sh.methods[m], "mrb_m" + std::to_string(m), Kind::Method);
@@ -4883,6 +5026,12 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     sh.functions += bc.str();
   }
 
+  // the names no run-time accessor may take (Shared::shadow), as "\nname\n" for mrbbc_attr_dyn, now that every call is lowered
+  if (sh.dyn_reader >= 0 || sh.dyn_writer >= 0) {
+    std::string names = "\n";
+    for (const std::string &s : sh.shadow) names += s + "\n";
+    add_data(sh, "mrbbc_dyn_shadow", names);
+  }
   emit_i64_exports(sh, options);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
