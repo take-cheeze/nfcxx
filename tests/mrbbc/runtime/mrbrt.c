@@ -707,8 +707,18 @@ static const char *class_name(const MV *v);
 static unsigned long ivar_epoch = 1, meth_epoch = 1;
 typedef struct IvarCache { const void *owner; const char *name; struct MIvar *node; unsigned long epoch; } IvarCache;
 typedef struct MethCache { const void *cls; const char *name; MDef *def; struct MClass *where; unsigned long epoch; } MethCache;
+/* entries (powers of two): 4096 each on a hosted target (about 300 KiB of tables), 64 on a microcontroller, whose SRAM
+ * (the Wio Terminal's 192 KiB) they would fill; -DMRBBC_LOOKUP_CACHE=entries sets both */
+#ifdef MRBBC_LOOKUP_CACHE
+#define IVAR_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
+#define METH_CACHE_SIZE (MRBBC_LOOKUP_CACHE)
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
 #define METH_CACHE_SIZE 4096
+#else
+#define IVAR_CACHE_SIZE 64
+#define METH_CACHE_SIZE 64
+#endif
 static IvarCache ivar_cache[IVAR_CACHE_SIZE];
 static MethCache meth_cache[METH_CACHE_SIZE];
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
@@ -1547,7 +1557,11 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
  * of the site (the lowered code's static strings), valid while meth_epoch holds (a constant set, a class made or named, an
  * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
 typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 1024
+#else
+#define CONST_CACHE_SIZE 32
+#endif
 static ConstCache const_cache[CONST_CACHE_SIZE];
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];

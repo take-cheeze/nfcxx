@@ -1675,12 +1675,13 @@ Footprint (`arm-none-eabi-size`, value 4, `-Os`, `--gc-sections`):
 
 | Program | Flash (.text + .data) | Static RAM (.data + .bss) |
 | --- | --- | --- |
-| `puts "hello, Wio"` | 113,372 B | 3,836 B |
-| `tests/mrbbc/lower/fiber_gc.rb` | 324,196 B | 3,876 B |
-| `raise ArgumentError, "boom"` with Onigmo's Unicode property tables | 558,684 B (past the 512 KiB flash) | 3,852 B |
+| `puts "hello, Wio"` | 114,468 B | 6,148 B |
+| `tests/mrbbc/lower/fiber_gc.rb` | 325,356 B | 6,188 B |
+| `raise ArgumentError, "boom"` with Onigmo's Unicode property tables | about 560 KB (past the 512 KiB flash; the link fails) | about 6.2 KB |
 
 The hello world is newlib (printf, strtod and dtoa, malloc: about 60 KB) and the runtime's reachable part (about 39 KB);
-its static RAM is mostly newlib's (reent, stdio: 3.2 KB) and the runtime's roots (1.1 KB). A program that sends a method
+its static RAM is mostly newlib's (reent, stdio: 3.2 KB) the runtime's roots (1.1 KB) and its lookup caches (2.3 KB: 64 ivar and 64 method entries, 32 constants; 4096,
+4096 and 1024 on a hosted target, `-DMRBBC_LOOKUP_CACHE=entries`). A program that sends a method
 by name reaches the whole dispatch, which reaches Regexp, so Onigmo comes in: in `fiber_gc` it is 182 KB of the flash (the
 case-fold tables are 59 KB of it), newlib 60 KB, the runtime 58 KB by symbol (more with its static helpers inlined) and the
 program 3.7 KB. RAM at run time is the heap: what is left of the 192 KiB after the static data and the 24 KiB main stack
