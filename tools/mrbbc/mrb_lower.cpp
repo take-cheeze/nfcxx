@@ -63,7 +63,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
     kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54, kMUniq = 55, kMEvenP = 56, kMOddP = 57,
-    kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67;
+    kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67, kMHash = 68;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7;
@@ -628,7 +628,8 @@ bool operator_symbol(const std::string &s) {
 
 // The method of a SEND0 (no argument) the runtime implements, by its name (enum mrbbc_method); false for any other.
 bool zero_arg_method(const std::string &name, int &code) {
-  if (name == "to_s") code = kMToS;
+  if (name == "hash") code = kMHash;
+  else if (name == "to_s") code = kMToS;
   else if (name == "size") code = kMSize;
   else if (name == "bytesize") code = kMBytesize;
   else if (name == "b") code = kMBinary;
@@ -868,7 +869,7 @@ bool builtin_arity_out(const std::string &name, long n) {
     long lo, hi;  // hi -1: any number from lo
   };
   static const Arity table[] = {
-      {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
+      {"hash", 0, 0}, {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
       {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1},
       {"include?", 1, 1}, {"fetch", 1, 2},     {"delete", 1, 1}};
   for (const Arity &a : table) {
@@ -943,50 +944,112 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
-// The registers a call with the operand c (n | k << 4) spans past its receiver: the n arguments, the 2k keyword registers, and
-// the block after them (a splat's n = 15 spans more than any body has: that is conservative).
-std::uint32_t callspan(std::uint32_t c) { return (c & 0x0fu) + 2u * (c >> 4); }
-
-// Whether the register of a body's block parameter (p.blk) is never read by the body. The method's block is passed in %2,
-// and BLKPUSH and yield take it from there, so the body reads the parameter only through its register R(block_slot()): mruby
-// copies it into the parameter's local with MOVE (a copy that is not read is fine), and any other instruction that names a
-// register holding it (an operand equal to it, or a call whose registers a..a+n+k+2 span it: SEND, SENDB, SSEND, SSENDB,
-// SUPER, BLKCALL) reads it, and the body is refused (a block is not an object the program can hold).
+// A method's block lives in %2. Its parameter may be copied, called or forwarded, but unsupported reads of a
+// holding register must still be refused. Call symbols and argument counts are metadata, not register reads.
 const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);
 
-// The registers that hold the block of a body's &b parameter (its slot, and each register a MOVE copies one of them into).
-std::set<std::uint32_t> block_holds(const std::vector<mrb::Insn> &insns, long slot) {
-  std::set<std::uint32_t> holds = {static_cast<std::uint32_t>(slot)};
-  for (bool grew = true; grew;) {
-    grew = false;
-    for (const mrb::Insn &in : insns) {
-      if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0 && holds.count(in.args.at(0)) == 0) {
-        holds.insert(in.args.at(0));
-        grew = true;
+struct BlockRegisters {
+  std::set<std::uint32_t> may, must;
+};
+using BlockFlow = std::map<std::size_t, BlockRegisters>;
+
+// Forwarding may substitute %2 only when every incoming path carries the original block.
+BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
+  const auto insns = mrb::decode_iseq(body);
+  BlockFlow flow;
+  if (!p.blk || insns.empty()) return flow;
+  std::map<std::size_t, std::size_t> index;
+  for (std::size_t i = 0; i < insns.size(); ++i) index[insns[i].pc] = i;
+  flow[0] = {{static_cast<std::uint32_t>(p.block_slot())}, {static_cast<std::uint32_t>(p.block_slot())}};
+  std::vector<std::size_t> work = {0};
+  for (std::size_t cursor = 0; cursor < work.size(); ++cursor) {
+    const auto &in = insns[index.at(work[cursor])];
+    const BlockRegisters before = flow.at(in.pc);
+    BlockRegisters out = before;
+    auto kill = [&](std::uint32_t reg) { out.may.erase(reg); out.must.erase(reg); };
+    if (in.op == mrb::OP_MOVE) {
+      kill(in.args[0]);
+      if (before.may.count(in.args[1])) out.may.insert(in.args[0]);
+      if (before.must.count(in.args[1])) out.must.insert(in.args[0]);
+    } else {
+      switch (in.op) {
+        case mrb::OP_ENTER: case mrb::OP_JMP: case mrb::OP_JMPUW: case mrb::OP_JMPIF: case mrb::OP_JMPNOT:
+        case mrb::OP_JMPNIL: case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV:
+        case mrb::OP_SETCONST: case mrb::OP_SETMCNST: case mrb::OP_SETUPVAR: case mrb::OP_RAISEIF:
+          break;
+        default:
+          if (!in.args.empty()) kill(in.args[0]);
       }
     }
+    auto merge = [&](std::size_t pc, const BlockRegisters &incoming) {
+      if (index.count(pc) == 0) return;
+      auto it = flow.find(pc);
+      if (it == flow.end()) {
+        flow[pc] = incoming;
+        work.push_back(pc);
+        return;
+      }
+      BlockRegisters joined = it->second;
+      joined.may.insert(incoming.may.begin(), incoming.may.end());
+      for (auto r = joined.must.begin(); r != joined.must.end();) {
+        if (incoming.must.count(*r) == 0) r = joined.must.erase(r);
+        else ++r;
+      }
+      if (joined.may != it->second.may || joined.must != it->second.must) {
+        it->second = std::move(joined);
+        work.push_back(pc);
+      }
+    };
+    for (const auto &handler : body.catches) {
+      if (handler.begin <= in.pc && in.pc < handler.end) merge(handler.target, before);
+    }
+    if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
+      merge(jump_target(in, s16(in.args[0])), out);
+    } else if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+      merge(jump_target(in, s16(in.args[1])), out);
+      merge(in.pc + in.len, out);
+    } else if (in.op == mrb::OP_ENTER && p.opt > 0) {
+      for (long j = 0; j <= p.opt && static_cast<std::size_t>(j + 1) < insns.size(); ++j) merge(insns[j + 1].pc, out);
+    } else if (in.op != mrb::OP_RETURN && in.op != mrb::OP_RETURN_BLK && in.op != mrb::OP_RETSELF &&
+               in.op != mrb::OP_RETNIL && in.op != mrb::OP_RETTRUE && in.op != mrb::OP_RETFALSE &&
+               in.op != mrb::OP_BREAK && in.op != mrb::OP_STOP) {
+      merge(in.pc + in.len, out);
+    }
   }
-  return holds;
+  return flow;
 }
 
-// Whether operand i of an instruction is a register. The operands of symbols, constants, pool entries, immediates, upvar indexes
-// and levels, lambda and class and method bodies are not (for example GETCONST's symbol, or ADDI's immediate, which can equal
-// the register number of a block). Any other operand is taken to be a register.
+const BlockRegisters &block_registers(const BlockFlow &flow, std::size_t pc) {
+  static const BlockRegisters empty;
+  const auto it = flow.find(pc);
+  return it == flow.end() ? empty : it->second;
+}
+
+// Explicit register reads relevant to a block parameter; implicit argument spans are checked separately.
 bool register_operand(const mrb::Insn &in, std::size_t i) {
   switch (in.op) {
-    case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM:
-    case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_GETGV: case mrb::OP_SETGV: case mrb::OP_GETSV: case mrb::OP_SETSV:
-    case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_GETCV: case mrb::OP_SETCV: case mrb::OP_GETCONST:
-    case mrb::OP_SETCONST: case mrb::OP_GETMCNST: case mrb::OP_SETMCNST: case mrb::OP_ADDI: case mrb::OP_SUBI:
-    case mrb::OP_ADDILV: case mrb::OP_SUBILV: case mrb::OP_ARGARY: case mrb::OP_BLOCK: case mrb::OP_METHOD:
+    case mrb::OP_MOVE: return i == 1;
+    case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADINEG:
+    case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
+    case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADSYM:
+    case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+    case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_GETGV: case mrb::OP_GETSV: case mrb::OP_GETIV:
+    case mrb::OP_GETCV: case mrb::OP_GETCONST: case mrb::OP_GETUPVAR: case mrb::OP_BLOCK: case mrb::OP_METHOD:
+    case mrb::OP_LAMBDA: case mrb::OP_OCLASS: case mrb::OP_TCLASS: case mrb::OP_EXCEPT: case mrb::OP_BLKPUSH:
+    case mrb::OP_KEY_P: case mrb::OP_KARG: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB:
+    case mrb::OP_SUPER:
+      return false;
+    case mrb::OP_SETGV: case mrb::OP_SETSV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETCONST:
+    case mrb::OP_GETMCNST: case mrb::OP_SETMCNST: case mrb::OP_ADDI: case mrb::OP_SUBI: case mrb::OP_ARGARY:
     case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_EXEC: case mrb::OP_ALIAS: case mrb::OP_UNDEF:
-      return i != 1;
-    case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR: case mrb::OP_LAMBDA: case mrb::OP_APOST:
+    case mrb::OP_ARRAY: case mrb::OP_ARYPUSH: case mrb::OP_HASH: case mrb::OP_HASHADD: case mrb::OP_SYMBOL:
       return i == 0;
-    case mrb::OP_AREF:
-      return i != 2;
+    case mrb::OP_SETUPVAR: case mrb::OP_APOST: case mrb::OP_ADDILV: case mrb::OP_SUBILV:
+    case mrb::OP_SEND0: case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_BLKCALL:
     case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
       return i == 0;
+    case mrb::OP_AREF: return i == 1;
+    case mrb::OP_ARRAY2: case mrb::OP_ASET: return i != 2;
     default:
       return true;
   }
@@ -998,31 +1061,22 @@ unsigned block_reg(unsigned a, unsigned n, unsigned k);  // the block register o
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk) return true;
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
-  const std::set<std::uint32_t> holds = block_holds(insns, p.block_slot());
-  // a b.call(args) on a holding register leaves its result there (lower_irep), so the register holds the block only before that
-  // call: call_result maps each such register to the pc of its last call
-  std::map<std::uint32_t, std::size_t> call_result;
+  const BlockFlow flow = block_flow(body, p);
   for (const mrb::Insn &in : insns) {
-    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && holds.count(in.args[0]) != 0 &&
-        sym_at(body, in.args[1], in.pc) == "call" && (in.args[2] >> 4) == 0) {
-      call_result[in.args[0]] = in.pc;
-    }
-  }
-  auto holding = [&](std::uint32_t r, std::size_t pc) {
-    if (holds.count(r) == 0) return false;
-    const auto it = call_result.find(r);
-    return it == call_result.end() || pc <= it->second;
-  };
-  for (const mrb::Insn &in : insns) {
+    const auto &state = block_registers(flow, in.pc);
+    const auto &holds = state.may;
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
-    if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) continue;  // a copy of the block
+    if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) {
+      if (state.must.count(in.args.at(1)) == 0) return false;
+      continue;
+    }
     // the method returns its block parameter: the value is the block itself, which keeps its frames (see mrbbc_clo_own_top)
-    if (call_ok && in.op == mrb::OP_RETURN && holding(in.args.at(0), in.pc)) continue;
-    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && call_result.count(in.args[0]) != 0 &&
-        call_result.at(in.args[0]) == in.pc) {
+    if (call_ok && in.op == mrb::OP_RETURN && state.must.count(in.args.at(0)) != 0) continue;
+    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && state.must.count(in.args[0]) != 0 &&
+        sym_at(body, in.args[1], in.pc) == "call" && (in.args[2] >> 4) == 0) {
       // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
       for (std::uint32_t r : holds) {
-        if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holding(r, in.pc)) return false;
+        if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holds.count(r) != 0) return false;
       }
       continue;
     }
@@ -1030,7 +1084,7 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
     // the operands are registers, except the offset of a conditional jump after its register
     const std::size_t nops = (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) ? 1 : in.args.size();
     for (std::size_t i = 0; i < nops; ++i) {
-      if (register_operand(in, i) && holding(in.args[i], in.pc)) return false;
+      if (register_operand(in, i) && holds.count(in.args[i]) != 0) return false;
     }
     std::uint32_t a = in.args.empty() ? 0 : in.args[0], span = 0;
     bool is_call = true;
@@ -1040,19 +1094,24 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
       case mrb::OP_SEND:
       case mrb::OP_SENDB:
       case mrb::OP_SSEND:
-      case mrb::OP_SSENDB: span = callspan(in.args.at(2)); break;
-      case mrb::OP_SUPER: span = callspan(in.args.at(1)); break;
+      case mrb::OP_SSENDB: span = block_reg(a, in.args.at(2) & 0x0fu, in.args.at(2) >> 4) - a - 1; break;
+      case mrb::OP_SUPER: span = block_reg(a, in.args.at(1) & 0x0fu, in.args.at(1) >> 4) - a - 1; break;
       case mrb::OP_BLKCALL: span = in.args.at(1); break;
       default: is_call = false; break;
     }
     if (!is_call) continue;
     // SENDB with the block parameter as its block (h(&b)): the callee gets the method's block (see lower_irep), which is not a
     // read of the register, so only the receiver and the arguments are checked
+    const bool reads_block = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER;
     const bool passes = (in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) && call_ok;
     const std::uint32_t blk = passes ? block_reg(a, in.args[2] & 0x0fu, in.args[2] >> 4) : 0;
+    const bool self_call = in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER;
     for (std::uint32_t r : holds) {
-      if (blk != 0 && r == blk) continue;
-      if (a <= r && r <= a + span + 2 && holding(r, in.pc)) return false;
+      if (blk != 0 && r == blk) {
+        if (state.must.count(r) == 0) return false;
+        continue;
+      }
+      if (a + (self_call ? 1 : 0) <= r && r <= a + span + (reads_block ? 1 : 0) && holds.count(r) != 0) return false;
     }
   }
   return true;
@@ -2329,7 +2388,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   drop_name(c, a, n, false);
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
-  for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
+  for (const char *b : {"hash", "to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
@@ -3136,9 +3195,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   };
   // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
-  const std::set<std::uint32_t> blk_holds = kind == Kind::Method && pr.blk ? block_holds(insns, pr.block_slot()) : std::set<std::uint32_t>();
+  const BlockFlow blk_flow = kind == Kind::Method ? block_flow(irep, pr) : BlockFlow{};
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
+    const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
     for (Region *r : regions) {
       if (in.pc == r->begin) {

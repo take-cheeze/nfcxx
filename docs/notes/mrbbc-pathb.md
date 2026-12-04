@@ -108,7 +108,8 @@ The C subset covers native ROM methods, arguments, ivars, data and String operat
 A lowered program calls such a method when its name is listed as a native name: `BC2CPP_MRBBC_NATIVE=initialize,add,value`
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
-block parameters. Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
+block parameters. Forwarding also works through loops and splatted positional arguments.
+Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
 A send of a listed name with keyword arguments is refused. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
@@ -727,6 +728,9 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
 | `each_with_object` (one argument, explicit block) | Array/Hash iteration yielding the element/pair with the object; gives the object (Symbol blocks and blockless enumeration remain unsupported) |
 | `ord` (no argument) | the first byte of a string (`empty string` is an ArgumentError); any other receiver is a NoMethodError |
+| `String.new` (zero or one String argument) | a fresh mutable copy of the bytes and encoding, or an empty String |
+| `String#-@` (no argument) | a frozen copy, or the receiver when already frozen |
+| `String#hash` (no argument) | mruby's 32-bit FNV-1 byte hash; embedded NULs and high bytes participate |
 | `object_id` (no argument) | the identity word (integers by value, heap objects by address); stable for the same object |
 | `dup`, `clone` (no arguments; a block is ignored, as mruby ignores one given) | a shallow copy (ivars, elements, bytes and hash pairs are shared, not duplicated): `dup` is unfrozen, `clone` keeps the frozen state; an `initialize_copy` the program defines runs on the copy; immediates are themselves, as mruby answers them |
 | `include?` (one argument) | whether a string contains the argument (a String, else a TypeError) or an array has an element `==` to it |
@@ -735,6 +739,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `partition`, `rpartition` (one argument) | `[head, separator, tail]` around the first/last argument (a String, else a TypeError), or the whole string and two empty ones |
 | `casecmp` (one argument), `casecmp?` (one argument) | `-1`, `0` or `1` (ASCII case-insensitive), or `true`/`false`; a non-String is nil, as mruby answers it |
 | `equal?` (one argument) | identity (same value, same bits, same object) |
+| `String#[]=(start, length, value)` | replaces a byte-indexed slice with a String, preserving aliases and the receiver's encoding; other String assignment forms remain unsupported |
 | `getbyte` (one argument) | the byte at the index (negative wraps), or nil past the ends; the index converts as `mrb_as_int` does |
 | `start_with?`, `end_with?` (any number of arguments, none: false) | whether the string starts/ends with any prefix (each a String, else a TypeError in order) |
 | `chomp`, `chop` (zero or one argument for `chomp`) | the string without one trailing record separator (`chomp("")` strips all trailing newlines; `chop` removes one byte, `\r\n` counting as one), or a copy |
