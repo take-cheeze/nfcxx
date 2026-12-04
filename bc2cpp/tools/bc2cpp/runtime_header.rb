@@ -130,10 +130,23 @@ module RuntimeHeader
     names.uniq.map { |name| "using #{NS_PLACEHOLDER}::#{name};\n" }.join
   end
 
-  # The identifier before a function head's first `(`: top_level_items takes the last one, which a function-pointer
-  # parameter (`mrb_value (*body)(...)`) fools.
+  # Function-pointer parameters fool the last-parenthesis heuristic; prefix attributes must be skipped too.
   def function_name(item)
-    item[:head][/\A[^(]*/][/([A-Za-z_]\w*)\s*\z/, 1]
+    head = item[:head].gsub(/\[\[.*?\]\]/, '')
+    at = 0
+    while (open = head.index('(', at))
+      name = head[0...open][/([A-Za-z_]\w*)\s*\z/, 1]
+      return name unless %w[__attribute__ __attribute __declspec alignas].include?(name)
+
+      depth = 1
+      at = open + 1
+      while at < head.size && depth.positive?
+        depth += 1 if head[at] == '('
+        depth -= 1 if head[at] == ')'
+        at += 1
+      end
+    end
+    nil
   end
 
   # The indices of the code segments that keep a per-unit state or name one (PER_UNIT_STATE).

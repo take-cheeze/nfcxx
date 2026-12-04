@@ -216,7 +216,7 @@ end
 # header function's name would hide it.
 puts '-- overloads in a sharded gem'
 OVERLOAD_REGION = <<~'CPP'
-  static inline int put(int a, int b) { return a + b; }
+  [[maybe_unused]] static __attribute__((noinline, cold)) int put(int a, int b) { return a + b; }
 CPP
 OVERLOAD_REST = <<~'CPP'
   [[maybe_unused]] static int put(const char* s, int b) { return s[0] + b; }

@@ -61,7 +61,8 @@ module CmpNumOutline
   # When +proven_numeric+ is true (ordering op with both operands proven Integer|Float), the helper never returns undef.
   def dispatch(fixnum_arm, sym, dest, left, right, fallback, negate: false, proven_numeric: false)
     if proven_numeric && !negate
-      return "#{fixnum_arm}{\n  #{dest} = #{helper(sym)}(M, #{left}, #{right});\n}\n"
+      return "// NUMERIC_OPERAND_PROOF :#{sym} -- shared numeric helper, no dynamic send\n" \
+             "#{fixnum_arm}{\n  #{dest} = #{helper(sym)}(M, #{left}, #{right});\n}\n"
     end
 
     answer = negate ? 'mrb_bool_value(mrb_false_p(bc2cpp_nt))' : 'bc2cpp_nt'
