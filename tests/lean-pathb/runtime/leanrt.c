@@ -500,6 +500,23 @@ void leanrt_array_set(LO *dst, LO *argv) {
   *dst = (LO)(uintptr_t)a;
 }
 
+/* Array.swap: swaps elements at indices i and j (in-place when exclusive). */
+void leanrt_array_swap(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  long j = arr_index(argv[2]);
+  if (i < 0 || i >= a->size || j < 0 || j >= a->size) {
+    fprintf(stderr, "Error: index out of bounds\n");
+    *dst = argv[0];
+    return;
+  }
+  a = arr_unshare(a, a->size);
+  LO tmp = a->data[i];
+  a->data[i] = a->data[j];
+  a->data[j] = tmp;
+  *dst = (LO)(uintptr_t)a;
+}
+
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
 static void make_ok(LO *dst, LO *val, LO *world) {
   Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
@@ -1235,6 +1252,7 @@ void leanrt_int_neg(LO *dst, LO *argv) {
 }
 
 void leanrt_int_lt(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) < 0); }
+void leanrt_int_le(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) <= 0); }
 void leanrt_int_eq(LO *dst, LO *argv) { set_small(dst, int_cmp(&argv[0], &argv[1]) == 0); }
 void leanrt_int_isneg(LO *dst, LO *argv) { set_small(dst, int_negative(&argv[0])); }
 void leanrt_int_ediv(LO *dst, LO *argv) { int_divmod(dst, &argv[0], &argv[1], 0); }
