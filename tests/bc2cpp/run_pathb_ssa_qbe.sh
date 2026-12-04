@@ -15,6 +15,44 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE; the inputs the emitter takes go to $accepted). The
+# runner gives every case an empty stdin. A line starting with ! is an uncaught exception.
+world_cases() {
+  in=build/bc2cpp/pathb_ssa_qbe_in
+  rm -rf "$in"; mkdir -p "$in"
+  for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
+    b=$(basename "$ir" .ir)
+    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || { rm -f "$in/$b.ssa"; continue; } # the converter refuses some inputs
+    # The optimized form too, except for the multi-megabyte goldens, whose optimized runs crash the compiled build with a
+    # segmentation fault where the interpreter is fine (the garbage collector under that allocation load, not the script).
+    [ "$(wc -c < "$in/$b.ssa")" -lt 1000000 ] && "${RUBY:-ruby}" scripts/pathb-egraph.rb "$in/$b.ssa" > "$in/$b.opt.ssa" 2>/dev/null
+  done
+  : > "$accepted"
+  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
+    # The host run says whether the emitter takes the module: a refusal is an uncaught exception (marked with !).
+    if "${RUBY:-ruby}" scripts/pathb-ssa-qbe.rb "$f" > /dev/null 2>&1; then echo "$f"; echo "$f" >> "$accepted"; else echo "!$f"; fi
+  done
+  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_ssa_qbe: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  "$ruby_bin" tests/bc2cpp/bundle_script.rb build/bc2cpp/pathb-ssa-qbe.bundle.rb scripts/pathb-ssa-qbe.rb scripts/pathb-ssa.rb \
+    scripts/pathb-nothrow.rb || { echo "FAIL mrbbc pathb_ssa_qbe: bundling failed"; exit 1; }
+  cases=build/bc2cpp/pathb_ssa_qbe.mrbbc.cases
+  accepted=build/bc2cpp/pathb_ssa_qbe.mrbbc.accepted
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script build/bc2cpp/pathb-ssa-qbe.bundle.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "$(ls -S $(cat "$accepted") | head -1)" --bench-status 0 --repeat 1 --chdir "$root" ||
+    { echo "FAIL mrbbc pathb_ssa_qbe: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_ssa_qbe"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-ssa-qbe: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -36,26 +74,9 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-ssa-qbe: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The runner gives every case an empty stdin.
-in=build/bc2cpp/pathb_ssa_qbe_in
-rm -rf "$in"; mkdir -p "$in"
-for ir in $(find tests/pathb-ir tests/pathb-ssa/cases tests/pathb-egraph/cases -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-  b=$(basename "$ir" .ir)
-  ruby scripts/pathb-ssa.rb "$ir" > "$in/$b.ssa" 2>/dev/null || { rm -f "$in/$b.ssa"; continue; } # the converter refuses some inputs
-  # The optimized form too, except for the multi-megabyte goldens, whose optimized runs crash the compiled build with a
-  # segmentation fault where the interpreter is fine (the garbage collector under that allocation load, not the script).
-  [ "$(wc -c < "$in/$b.ssa")" -lt 1000000 ] && ruby scripts/pathb-egraph.rb "$in/$b.ssa" > "$in/$b.opt.ssa" 2>/dev/null
-done
 cases=build/bc2cpp/pathb_ssa_qbe.cases
 accepted=build/bc2cpp/pathb_ssa_qbe.accepted
-: > "$accepted"
-{
-  for f in $(find "$in" -name '*.ssa' | LC_ALL=C sort); do
-    # The host run says whether the emitter takes the module: a refusal is an uncaught exception (marked with !).
-    if ruby scripts/pathb-ssa-qbe.rb "$f" > /dev/null 2>&1; then echo "$f"; echo "$f" >> "$accepted"; else echo "!$f"; fi
-  done
-  echo "$in/no_such_file.ssa"                        # a missing file: the message, status 1
-} > "$cases"
+world_cases > "$cases"
 
 # The script world takes one file: the script and the scripts it loads with require_relative, bundled.
 bundle=build/bc2cpp/pathb-ssa-qbe.bundle.rb

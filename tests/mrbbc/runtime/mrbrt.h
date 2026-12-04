@@ -327,7 +327,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
                     MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P,
                     MRBBC_M_CHR, MRBBC_M_MIN, MRBBC_M_FLATTEN, MRBBC_M_COMPACT, MRBBC_M_CHARS, MRBBC_M_BYTES, MRBBC_M_UPLUS, MRBBC_M_COUNT,
-                    MRBBC_M_CURRENT, MRBBC_M_STAT };
+                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -460,10 +460,11 @@ void mrbbc_strcat(MV *dst, const MV *src);
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
-enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME };
+enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
+                       MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
-                      MRBBC_B_STEP };
+                      MRBBC_B_STEP, MRBBC_B_EACH_SLICE };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 
 /* dst = recv.is_a?(arg) or recv.respond_to?(arg) (which: enum mrbbc_reflection). is_a? takes a class or a module (a
@@ -490,6 +491,10 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
  * dst may alias recv. */
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
+/* round(half: mode) and round(digits, half: mode): key and mode are the call's keyword and its value */
+void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const MV *key, const MV *mode);
+/* print of the main object: each argument's to_s, no separator, no newline */
+void mrbbc_kernel_print(const MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
@@ -608,6 +613,8 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
 void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
+/* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
+void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);

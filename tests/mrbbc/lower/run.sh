@@ -26,8 +26,10 @@
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs (int_invert_big, ary_splice, format_more: CRuby's value), and a
-# String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run).
+# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
+# float_to_s, module_function_mode, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, sort_by_arrays,
+# bool_ops_struct_keys: CRuby's value), and a String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the
+# pinned mruby's run).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

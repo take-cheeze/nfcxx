@@ -659,7 +659,8 @@ Integers are exact in every layout: one outside the small range is a boxed integ
 it is a Bignum (a sign and 32-bit limbs, collected). Operators on a Bignum are exact (`+ - * / % << >> & | ^`, comparisons,
 `to_s`), with mruby's floor semantics for `/`, `%` and `>>`; `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
 layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
-mruby does (an Integer is converted to a double), and a Float prints with at most 15 significant digits, as mruby's printf does. A symbol is the index of its interned name. The
+mruby does (an Integer is converted to a double), and a Float prints with the shortest digits that read back as it (up to 17),
+as CRuby's does (the pinned mruby's printf stops at 15). A symbol is the index of its interned name. The
 objects (strings, arrays, hashes, instances, closures, boxed integers) are allocated by the runtime's collector (mark and
 sweep, mrbrt.c, "the collector"), and freed when they are unreachable. The main program becomes one IR function
 `mrb_irep_0(MV *ret)`. A `RETURN` copies R(a) into `*ret`, and the driver prints `*ret` the way `p` does. A copy of a
