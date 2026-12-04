@@ -63,7 +63,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMRangeBegin = 30, kMRangeEnd = 31, kMRangeExclude = 32, kMLast = 33, kMReverse = 34, kMMessage = 35,
     kMPositiveP = 36, kMNegativeP = 37, kMNonzeroP = 38,
     kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54, kMUniq = 55, kMEvenP = 56, kMOddP = 57,
-    kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67;
+    kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67, kMHash = 68;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7;
@@ -628,7 +628,8 @@ bool operator_symbol(const std::string &s) {
 
 // The method of a SEND0 (no argument) the runtime implements, by its name (enum mrbbc_method); false for any other.
 bool zero_arg_method(const std::string &name, int &code) {
-  if (name == "to_s") code = kMToS;
+  if (name == "hash") code = kMHash;
+  else if (name == "to_s") code = kMToS;
   else if (name == "size") code = kMSize;
   else if (name == "bytesize") code = kMBytesize;
   else if (name == "b") code = kMBinary;
@@ -868,7 +869,7 @@ bool builtin_arity_out(const std::string &name, long n) {
     long lo, hi;  // hi -1: any number from lo
   };
   static const Arity table[] = {
-      {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
+      {"hash", 0, 0}, {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
       {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1},
       {"include?", 1, 1}, {"fetch", 1, 2},     {"delete", 1, 1}};
   for (const Arity &a : table) {
@@ -2329,7 +2330,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   drop_name(c, a, n, false);
   // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
   std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
-  for (const char *b : {"to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
+  for (const char *b : {"hash", "to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
