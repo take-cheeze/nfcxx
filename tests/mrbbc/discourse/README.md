@@ -185,3 +185,39 @@ Native adaptation: ActiveSupport `blank?` becomes `fixture_blank?` (each replace
 comparisons over three layouts with default/stress GC. The `rescue` runs through the protected region of
 `mrbbc_rescue.rb`.
 
+
+## Whole files: ColorMath, Base62 and Gaps
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_numeric.rb` compiles the pinned `lib/color_math.rb`, `lib/base62.rb` and
+`lib/gaps.rb` whole and unchanged: no method is extracted, adapted or replaced, and none has a dependency to stand in for.
+The CRuby reference requires the same snapshots. `numeric_entry.rb` calls every method:
+
+- `ColorMath.brightness`, `relative_luminance`, `contrast_ratio`, `scale_color_lightness` and `dark_light_diff`, and
+  `ColorMath::Converters.hex_to_rgb`, `rgb_to_hex`, `rgb_to_hsl`, `hsl_to_rgb` and `hue_to_rgb`: 3- and 6-digit colors in both
+  cases, non-hex digits, a leading `-` that `to_i(16)` reads, out-of-range channels, the RuntimeError of a wrong length,
+  Integer and Float HSL inputs, and each branch of `hue_to_rgb`.
+- `Base62.encode` and `decode` and the `KEYS_HASH` the module body builds (`KEYS.each_char.with_index.to_h`): zero,
+  negatives (nil), the 62 boundaries, Integers past 64 bits (Bignum `%`, `/`, `**`, `*` and `+`), and round trips.
+- `Gaps` (`initialize`, `find_gaps`, `before`, `after`, `empty?`): interior and trailing gaps, nil and empty inputs (the
+  `nil` key of an empty subset), a subset element missing from the original, and identical lists.
+
+A typed, length-prefixed serializer writes nil, booleans, Integers, Floats (`to_s`), Strings, Arrays and Hashes. The 129
+cases run in three layouts with default/stress GC (774 comparisons).
+
+## Whole file: TextCleaner
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_text.rb` compiles the pinned `lib/text_cleaner.rb` whole and unchanged:
+`title_options`, `clean_title`, `clean`, `normalize_whitespaces`, `downcase`, `upcase` and `capitalize`, with the class
+variable that holds `Regexp.new` of the Unicode spaces and `Regexp::IGNORECASE`. `SiteSetting` is the explicit
+configuration fixture of `text_entry.rb` (`title_prettify`, `allow_uppercase_posts`, `title_remove_extraneous_space` and
+`default_locale` from the arguments). Cases cover each option of `clean` on its own and together, every setting combination
+of `title_options` (whose Hash is compared too), deduplicated `!`/`?`, all-caps titles, first-letter capitalization, trailing
+periods, space before end punctuation, interior/Unicode/zero-width spaces, invalid UTF-8 (scrubbed), CJK and emoji text, and
+the `tr_TR` locale, whose `case_option: :turkic` runs `downcase(:turkic)`, `upcase(:turkic)` and `capitalize(:turkic)`
+(I to U+0131, i to U+0130, and back). `clean_title` must leave its argument unchanged. 112 cases in three layouts with
+default/stress GC (672 comparisons).
+
+The boundary: the runtime's case mappings without an option are ASCII-only, as the pinned mruby's are, and with an option it
+maps ASCII letters, U+0130, U+0131 and caseless characters only. So the inputs change case only in those characters; a
+Turkish title that needs another non-ASCII mapping (`ÇOK GÜZEL`) is checked to stop with NotImplementedError in each layout
+(3 more checks), rather than being mapped differently from CRuby. Unicode case mapping in general remains outside.

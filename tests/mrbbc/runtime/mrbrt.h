@@ -356,7 +356,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_HASH_INVERT, MRBBC_M_UNIQ_BANG,
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
-                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH };
+                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -382,6 +382,8 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 /* String#each_char without a block: an Array of the one-byte Strings of recv */
 void mrbbc_str_chars(MV *dst, const MV *recv);
+/* the case mappings with CRuby option arguments (argv: the receiver and argc - 1 options; which: enum mrbbc_str_mut) */
+void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 /* UTF-8 scrub with the default replacement (n=0) or a String/nil replacement (n=1); no block/coercion. */
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);

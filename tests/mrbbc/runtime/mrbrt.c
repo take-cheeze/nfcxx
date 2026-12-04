@@ -1567,6 +1567,13 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     if (strcmp(name, "EPSILON") == 0) { *dst = flt_value(DBL_EPSILON); return; }
   }
   if (c == object_cls() && host_constant(dst, name)) return;
+  /* the option bits of Regexp.new that CRuby and mruby-onig-regexp share (and the runtime's regex compile reads):
+   * IGNORECASE, EXTENDED and MULTILINE. The other Onigmo option constants are not provided. */
+  if (c == builtin_cls(BC_REGEXP)) {
+    if (strcmp(name, "IGNORECASE") == 0) { *dst = int_value(1); return; }
+    if (strcmp(name, "EXTENDED") == 0) { *dst = int_value(2); return; }
+    if (strcmp(name, "MULTILINE") == 0) { *dst = int_value(4); return; }
+  }
   if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   snprintf(full, sizeof full, "%s::%s", c->name, name);
   c = find_full(full);
@@ -7455,6 +7462,136 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
   }
 }
 
+/* The case mappings with CRuby's option arguments (downcase(:turkic), upcase(:ascii), downcase(:fold), ...; lower_send's
+ * str_case_opt): argv is the receiver and its argc - 1 options. The options are checked as CRuby's check_case_options does
+ * (the same ArgumentError messages, before the FrozenError of a bang form). :ascii, and a receiver that is not UTF-8, map
+ * ASCII letters only (mrbbc_str_mut). Otherwise the receiver must be valid UTF-8 ("input string invalid"), and each
+ * character is mapped by CRuby's Unicode rules where they are implemented: the ASCII letters (with :turkic, I lowers to
+ * U+0131 and i uppers to U+0130), U+0130 and U+0131 themselves, and the characters of blocks that have no case (checked
+ * against CRuby 4.0.6 for every option). Any other non-ASCII character raises NotImplementedError instead of being left
+ * unchanged. */
+static int case_opt_sym(const MV *v, const char *name) { return tag_of(v) == MRBBC_SYM && strcmp(sym_of(v), name) == 0; }
+
+static int case_opt_caseless(uint32_t cp) {
+  static const uint32_t ranges[][2] = {{0x80, 0xB4},     {0xB6, 0xBF},     {0xD7, 0xD7},     {0xF7, 0xF7},
+                                       {0x2000, 0x206F}, {0x3000, 0x30FF}, {0x4E00, 0x9FFF}, {0xAC00, 0xD7A3},
+                                       {0xFE00, 0xFE0F}, {0x1F300, 0x1FAFF}};
+  size_t i;
+  for (i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+    if (cp >= ranges[i][0] && cp <= ranges[i][1]) return 1;
+  return 0;
+}
+
+static uint32_t case_opt_cp(const unsigned char *p, long span) {
+  uint32_t cp;
+  long i;
+  if (span == 1) return p[0];
+  cp = p[0] & (span == 2 ? 0x1f : span == 3 ? 0x0f : 0x07);
+  for (i = 1; i < span; i++) cp = (cp << 6) | (p[i] & 0x3f);
+  return cp;
+}
+
+static void case_opt_put(Buf *b, uint32_t cp) {
+  char u[4];
+  if (cp < 0x80) {
+    u[0] = (char)cp;
+    buf_put(b, u, 1);
+  } else if (cp < 0x800) {
+    u[0] = (char)(0xc0 | (cp >> 6));
+    u[1] = (char)(0x80 | (cp & 0x3f));
+    buf_put(b, u, 2);
+  } else if (cp < 0x10000) {
+    u[0] = (char)(0xe0 | (cp >> 12));
+    u[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
+    u[2] = (char)(0x80 | (cp & 0x3f));
+    buf_put(b, u, 3);
+  } else {
+    u[0] = (char)(0xf0 | (cp >> 18));
+    u[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
+    u[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
+    u[3] = (char)(0x80 | (cp & 0x3f));
+    buf_put(b, u, 4);
+  }
+}
+
+void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which) {
+  static const char *const names[] = {"downcase", "upcase", "capitalize", "swapcase",
+                                      "downcase!", "upcase!", "capitalize!", "swapcase!"};
+  const MV *recv = &argv[0];
+  const int bang = which >= MRBBC_S_DOWNCASE_BANG;
+  const int base = bang ? which - (MRBBC_S_DOWNCASE_BANG - MRBBC_S_DOWNCASE) : which;
+  const long n = argc - 1;
+  int ascii = 0, turkic = 0;
+  const unsigned char *p;
+  long len, i, at;
+  Buf out = BUF_INIT;
+  if (tag_of(recv) != MRBBC_STR) no_method(names[which - MRBBC_S_DOWNCASE], recv);
+  if (n > 2) mrbbc_raise("ArgumentError", "too many options");
+  if (case_opt_sym(&argv[1], "turkic") || case_opt_sym(&argv[1], "lithuanian")) {
+    turkic = case_opt_sym(&argv[1], "turkic");
+    if (n == 2 && !case_opt_sym(&argv[2], turkic ? "lithuanian" : "turkic"))
+      mrbbc_raise("ArgumentError", "invalid second option");
+    if (n == 2) turkic = 1;
+  } else if (n > 1) {
+    mrbbc_raise("ArgumentError", "too many options");
+  } else if (case_opt_sym(&argv[1], "ascii")) {
+    ascii = 1;
+  } else if (case_opt_sym(&argv[1], "fold")) {
+    /* case folding: for the characters mapped here, the same as downcase */
+    if (base != MRBBC_S_DOWNCASE) mrbbc_raise("ArgumentError", "option :fold only allowed for downcasing");
+  } else {
+    mrbbc_raise("ArgumentError", "invalid option");
+  }
+  if (bang) check_mutable(recv);
+  if (ascii || str_of(recv)->enc != MRBBC_ENC_UTF8) {
+    mrbbc_str_mut(dst, recv, which);
+    return;
+  }
+  p = (const unsigned char *)str_of(recv)->p;
+  len = str_of(recv)->len;
+  for (i = 0; i < len;) {
+    long span = utf8_span((const char *)p + i, len - i);
+    uint32_t cp;
+    if (span < 1) mrbbc_raise("ArgumentError", "input string invalid");
+    cp = case_opt_cp(p + i, span);
+    if (cp >= 0x80 && cp != 0x130 && cp != 0x131 && !case_opt_caseless(cp)) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "String#%s with an option of the character U+%04lX is not lowered yet",
+               names[which - MRBBC_S_DOWNCASE], (unsigned long)cp);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    i += span;
+  }
+  for (i = 0, at = 0; i < len; at++) {
+    long span = utf8_span((const char *)p + i, len - i);
+    uint32_t cp = case_opt_cp(p + i, span);
+    const int upper = (cp >= 'A' && cp <= 'Z') || cp == 0x130, lower = (cp >= 'a' && cp <= 'z') || cp == 0x131;
+    const int down = base == MRBBC_S_DOWNCASE || (base == MRBBC_S_CAPITALIZE && at > 0) || (base == MRBBC_S_SWAPCASE && upper);
+    const int up = base == MRBBC_S_UPCASE || (base == MRBBC_S_CAPITALIZE && at == 0) || (base == MRBBC_S_SWAPCASE && lower);
+    if (down && cp >= 'A' && cp <= 'Z') {
+      case_opt_put(&out, turkic && cp == 'I' ? 0x131 : cp + ('a' - 'A'));
+    } else if (down && cp == 0x130) {
+      /* U+0130 lowers to i with U+0307 (combining dot above), and to i alone with :turkic */
+      case_opt_put(&out, 'i');
+      if (!turkic) case_opt_put(&out, 0x307);
+    } else if (up && cp >= 'a' && cp <= 'z') {
+      case_opt_put(&out, turkic && cp == 'i' ? 0x130 : cp - ('a' - 'A'));
+    } else if (up && cp == 0x131) {
+      case_opt_put(&out, 'I');
+    } else {
+      buf_put(&out, (const char *)p + i, (size_t)span);
+    }
+    i += span;
+  }
+  if (bang) {
+    if (out.n == (size_t)len && (len == 0 || memcmp(out.p, p, (size_t)len) == 0)) *dst = nil_value();
+    else str_store(dst, (MV *)recv, &out, MRBBC_ENC_UTF8);
+  } else {
+    *dst = new_str_enc(MRBBC_ENC_UTF8, out.p ? out.p : "", (long)out.n);
+  }
+  buf_release(&out);
+}
+
 /* Array#index with an argument shares the index lowering, but compares values instead of String bytes. */
 static void array_index(MV *dst, const MV *recv, const MV *arg) {
   MV roots[3];
@@ -12375,6 +12512,20 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       *dst = r;
       return;
     }
+    case MRBBC_M_MINMAX:
+      /* Array#minmax with no block: [min, max], each by the comparisons of the blockless min and max (the first of equal
+       * elements is kept, as CRuby's rb_ary_minmax and mruby's Enumerable#minmax do); an empty Array gives [nil, nil] */
+      if (tag_of(recv) != MRBBC_ARY) no_method("minmax", recv);
+      mrbbc_gc_enter(&frame, roots, 3);
+      roots[0] = *recv;
+      mrbbc_send0(&roots[1], &roots[0], MRBBC_M_MIN);
+      mrbbc_send0(&roots[2], &roots[0], MRBBC_M_MAX);
+      roots[0] = new_ary_value(2);
+      mrbbc_ary_push(&roots[0], &roots[1]);
+      mrbbc_ary_push(&roots[0], &roots[2]);
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
     case MRBBC_M_FLATTEN:
     case MRBBC_M_COMPACT: {
       /* Array#flatten (every level) and Array#compact (the elements other than nil): new, unfrozen Arrays */
