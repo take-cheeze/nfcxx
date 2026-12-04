@@ -112,7 +112,7 @@ Dir.mktmpdir('mrbbc-discourse-email') do |dir|
       end
     end
   end
-  %w[str_rpartition str_bytesize array_map_bang array_map_bang_mutation core_string_class].each do |name|
+  %w[str_rpartition str_bytesize array_map_bang array_map_bang_mutation core_string_class string_new].each do |name|
     source = File.join(root, "tests/mrbbc/lower/#{name}.rb")
     lines = File.readlines(source)
     printable = File.join(dir, "#{name}.rb")
@@ -136,7 +136,7 @@ Dir.mktmpdir('mrbbc-discourse-email') do |dir|
   end
   %w[8 4 16].each do |value|
     { 'array_map_bang_frozen' => 'FrozenError', 'str_rpartition_type' => 'TypeError', 'str_bytesize_receiver' => 'NoMethodError',
-      'core_string_new' => 'NotImplementedError', 'core_string_subclass' => 'NotImplementedError' }.each do |name, error_class|
+      'string_new_type' => 'TypeError', 'core_string_subclass' => 'NotImplementedError' }.each do |name, error_class|
       exe = ScriptWorldMrbbcBuild.build(sources: [File.join(root, "tests/mrbbc/lower/rterr/#{name}.rb")], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "#{name}: #{out} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error_class})")
