@@ -77,8 +77,37 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       def write(data)
         "user " + data
       end
+      def path
+        "user path"
+      end
     end
-    $stdout.write([Reader.new.read, Reader.new.write("write")].inspect)
+    $stdout.write([Reader.new.read, Reader.new.write("write"), Reader.new.path].inspect)
+  RUBY
+  file_paths = fixture.call('file_paths', <<~'RUBY')
+    raise 'absolute File constant' unless ::File == File
+    reader = nil
+    read_ok = File.open(ARGV[0], "rb") do |file|
+      reader = file
+      file.path == ARGV[0]
+    end
+    writer = nil
+    write_ok = File.open(ARGV[1], "wb") do |file|
+      writer = file
+      file.write("path bytes")
+      file.path == ARGV[1]
+    end
+    Array.new(32) { |i| i.to_s }
+    $stdout.write([read_ok, write_ok, reader.path == ARGV[0], writer.path == ARGV[1], [reader, writer].map(&:path) == ARGV,
+                   File.read(ARGV[1]) == "path bytes"].inspect)
+  RUBY
+  path_mutation = fixture.call('path_mutation', <<~'RUBY')
+    original = String.new(ARGV[0])
+    path = String.new(original)
+    File.open(path, "wb") do |file|
+      file.path << ('x' * 2048)
+      file.write("bound target")
+    end
+    $stdout.write(File.read(original))
   RUBY
   predicates = fixture.call('predicates', <<~'RUBY')
     $stdout.write([File.exist?(ARGV[0]), File.file?(ARGV[0]), File.directory?(ARGV[0]), Dir.exist?(ARGV[0]),
@@ -107,7 +136,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'read_stdout' => ['$stdout.read', 'IOError'],
     'write_stdin' => ['$stdin.write("no")', 'IOError'],
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
-    'host_new' => ['File.new', 'NotImplementedError']
+    'host_new' => ['File.new', 'NotImplementedError'],
+    'path_receiver' => ['Object.new.path', 'NoMethodError']
   }
   %w[8 4 16].each do |value|
     exe = build.call(value, "state#{value}", [state, harness])
@@ -124,7 +154,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     [[io, "streams#{value}", ["one", "two"]], [override, "override#{value}", []],
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
-     [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]]].each do |src, name, args2|
+     [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
+     [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
+     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
