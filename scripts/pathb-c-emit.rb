@@ -1,0 +1,879 @@
+# Path B: emit C99 from the IR that tools/mrbbc's lowering writes (mrbbc_lower; docs/notes/mrbbc-pathb.md, "The C
+# backend"), so any C compiler builds a lowered program: the host's cc, a cross gcc for 32-bit Arm (armhf Linux), or
+# arm-none-eabi-gcc for a Cortex-M such as the Wio Terminal's ATSAMD51 (QBE has no 32-bit Arm target).
+#
+# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [FILE.ir | -]       C on stdout (reads stdin for '-' or no argument)
+#
+# Exit status:
+#   0  the C was written
+#   3  refused: the IR has a form, type or operand this emitter does not handle; the reason is on stderr
+#   1  error: malformed IR text
+#
+# The emitter covers the subset of the Path B IR the mrbbc lowering produces (it is not a general Path B back end): data
+# items that are char arrays, zeroed static globals (the inline-cache cells), functions of scalar and pointer parameters, slots, and the statements let, set, store, eval,
+# if/then/else, label, goto and return over the operations offset, load, call, const, and, or, eq, ne, lt.s, le.s, lt.u,
+# le.u, wadd, wsub, wmul, wshl, cadd, csub, cmul and cshr. Anything else is refused, never guessed.
+#
+# The data model. The C keeps the IR's types: int is int, long is C long, long_long is long long, a pointer is void *.
+# The IR's (layout ...) header says how big long and a pointer are, and the C checks that at compile time (a negative
+# array size when they differ), so the LP64 IR of mrbbc_lower --pointer=8 does not build for an ILP32 target, where
+# mrbbc_lower --pointer=4 makes long_long of the 64-bit value words. The (abi-type "MV" SIZE ...) form is checked against
+# sizeof(MV) the same way: the runtime's MRBBC_VALUE must be the lowering's --value.
+#
+# Calls. The C includes the runtime's header (tests/mrbbc/runtime/mrbrt.h), which declares every runtime function the
+# lowering calls: the compiler converts each argument and result to the prototype's type, so the ABI of a call is the
+# runtime's own on every target. The functions the IR defines get prototypes from their IR signatures (a parameter of type
+# pointer to MV is MV *, pointer to const MV is const MV *, any other pointer void *), which must agree with the header
+# where it declares them too (mrbbc_user_call, mrbbc_user_yield): a disagreement is a compile error, not a silent ABI
+# mismatch. A function the IR neither defines nor finds declared is an implicit declaration, an error in C99.
+#
+# Memory. Every load and store goes through memcpy (inline helpers that the compiler turns into one load or store), so
+# the C never reads an object through a type it does not have: no strict-aliasing assumption, no -fno-strict-aliasing
+# needed. Slots are unions of the byte array and the widest scalars (alignment 8). Wrapping arithmetic (wadd, wsub, wmul,
+# wshl) is done in the unsigned type and converted back (implementation-defined, two's complement on every compiler the
+# route uses; no signed overflow); the checked forms (cadd, csub, cmul) call abort() on overflow; cshr is an arithmetic
+# shift written without shifting a negative number. Registers are locals declared at the top of their function and
+# initialized, so a goto never skips an initialization and no read is of an indeterminate value.
+
+class Refused < StandardError; end   # a form this emitter does not handle (exit status 3)
+class BadIR < StandardError; end     # malformed IR text (exit status 1)
+
+# ------------------------------------------------------------------ reading the IR text
+
+# A double-quoted string: its bytes.
+class IRStr
+  attr_reader :bytes
+  def initialize(bytes)
+    @bytes = bytes
+  end
+
+  def to_s
+    s = "".b
+    @bytes.each { |c| s << (c & 255).chr }
+    s
+  end
+end
+
+# A sigil and a quoted name: $"x" (slot), @"x" (data item), &"f" (function).
+class IRSym
+  attr_reader :sig, :name
+  def initialize(sig, name)
+    @sig = sig
+    @name = name
+  end
+end
+
+def read_string(text, i)
+  out = []
+  i += 1
+  n = text.bytesize
+  while true
+    raise BadIR, "unterminated string in IR" if i >= n
+    c = text.getbyte(i)
+    return [out, i + 1] if c == 34
+    if c == 92
+      i += 1
+      raise BadIR, "bad escape at end of IR" if i >= n
+      e = text.getbyte(i)
+      if e == 110
+        out << 10
+        i += 1
+      elsif e == 34 || e == 92
+        out << e
+        i += 1
+      elsif e >= 48 && e <= 55 && i + 2 < n && octal?(text.getbyte(i + 1)) && octal?(text.getbyte(i + 2))
+        out << ((e - 48) * 64 + (text.getbyte(i + 1) - 48) * 8 + (text.getbyte(i + 2) - 48))
+        i += 3
+      else
+        raise BadIR, "unknown escape \\#{e.chr} in IR string"
+      end
+    else
+      out << c
+      i += 1
+    end
+  end
+end
+
+def octal?(c)
+  c >= 48 && c <= 55
+end
+
+OPEN = "(".freeze
+CLOSE = ")".freeze
+
+def space?(c)
+  c == 32 || c == 10 || c == 9 || c == 13
+end
+
+def tokenize(text)
+  toks = []
+  i = 0
+  n = text.bytesize
+  while i < n
+    c = text.getbyte(i)
+    if space?(c)
+      i += 1
+    elsif c == 40
+      toks << OPEN
+      i += 1
+    elsif c == 41
+      toks << CLOSE
+      i += 1
+    elsif c == 34
+      s, i = read_string(text, i)
+      toks << IRStr.new(s)
+    elsif (c == 36 || c == 64 || c == 38) && i + 1 < n && text.getbyte(i + 1) == 34
+      s, i = read_string(text, i + 1)
+      toks << IRSym.new(c.chr, IRStr.new(s).to_s)
+    else
+      j = i
+      while j < n
+        d = text.getbyte(j)
+        break if space?(d) || d == 40 || d == 41 || d == 34
+        j += 1
+      end
+      toks << text.byteslice(i, j - i)
+      i = j
+    end
+  end
+  toks
+end
+
+def parse_forms(toks)
+  stack = [[]]
+  toks.each do |t|
+    if t.equal?(OPEN)
+      stack << []
+    elsif t.equal?(CLOSE)
+      raise BadIR, "unbalanced ')' in IR" if stack.length == 1
+      done = stack.pop
+      stack[-1] << done
+    else
+      stack[-1] << t
+    end
+  end
+  raise BadIR, "unbalanced '(' in IR" if stack.length != 1
+  stack[0]
+end
+
+def text_of(x)
+  if x.is_a?(Array)
+    "(" + x.map { |y| text_of(y) }.join(" ") + ")"
+  elsif x.is_a?(IRSym)
+    x.sig + "\"" + x.name + "\""
+  elsif x.is_a?(IRStr)
+    "\"" + x.to_s + "\""
+  else
+    x.to_s
+  end
+end
+
+# ------------------------------------------------------------------ types
+
+# The scalar types: [C type, size, signed?, unsigned C type, helper suffix]. long's size comes from the layout header.
+def scalars(long_bytes)
+  {
+    "bool" => ["_Bool", 1, false, "_Bool", "b"],
+    "char" => ["char", 1, true, "unsigned char", "c"],
+    "unsigned_char" => ["unsigned char", 1, false, "unsigned char", "uc"],
+    "short" => ["short", 2, true, "unsigned short", "s"],
+    "int" => ["int", 4, true, "unsigned int", "i"],
+    "long" => ["long", long_bytes, true, "unsigned long", "l"],
+    "long_long" => ["long long", 8, true, "unsigned long long", "ll"]
+  }
+end
+
+def ptr_type?(t)
+  t.is_a?(Array) && t[0] == "ptr"
+end
+
+def struct_mv?(t)
+  t.is_a?(Array) && t.length == 2 && t[0] == "struct" && t[1].is_a?(IRStr) && t[1].to_s == "MV"
+end
+
+# ------------------------------------------------------------------ the emitter
+
+class CEmit
+  def initialize
+    @out = []
+    @long_bytes = nil
+    @ptr_bytes = nil
+    @sc = nil
+    @data = {}        # name => C identifier of a data item
+    @data_used = {}
+    @fns = {}         # name => [ret type, params] of the functions the IR defines
+  end
+
+  def ident?(s)
+    return false if s.empty?
+    i = 0
+    while i < s.bytesize
+      c = s.getbyte(i)
+      ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || (i > 0 && c >= 48 && c <= 57)
+      return false unless ok
+      i += 1
+    end
+    true
+  end
+
+  # A C identifier for an IR name: letters, digits and _ kept, anything else as _xHH.
+  def mangle(s)
+    out = ""
+    s.each_byte do |c|
+      if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+        out << c.chr
+      else
+        out << "_x" << (c < 16 ? "0" : "") << c.to_s(16)
+      end
+    end
+    out
+  end
+
+  def scalar(t)
+    raise Refused, "type #{text_of(t)}" unless t.is_a?(String) && @sc.key?(t)
+    @sc[t]
+  end
+
+  # The C type of a register or a load of IR type t.
+  def reg_ctype(t)
+    return "void *" if ptr_type?(t)
+    scalar(t)[0]
+  end
+
+  # The C type of a parameter or a result of IR type t.
+  def param_ctype(t)
+    if ptr_type?(t)
+      return "MV *" if t.length == 2 && struct_mv?(t[1])
+      return "const MV *" if t.length == 2 && t[1].is_a?(Array) && t[1][0] == "const" && struct_mv?(t[1][1])
+      return "void *"
+    end
+    return "void" if t == "void"
+    scalar(t)[0]
+  end
+
+  def int_lit(t, v)
+    s = scalar(t)
+    raise Refused, "constant #{v} of type #{t}" unless v.is_a?(String) && v.length > 0
+    neg = v.getbyte(0) == 45
+    mag = neg ? v[1, v.length - 1] : v
+    raise Refused, "constant #{v} of type #{t}" unless numeral?(mag)
+    n = v.to_i
+    bits = s[1] * 8
+    if t == "bool"
+      raise Refused, "bool constant #{v}" unless n == 0 || n == 1
+      return n.to_s
+    end
+    if s[2]
+      lo = -(1 << (bits - 1))
+      hi = (1 << (bits - 1)) - 1
+    else
+      lo = 0
+      hi = (1 << bits) - 1
+    end
+    raise Refused, "constant #{v} does not fit #{t} (#{s[1]} bytes in this layout)" if n < lo || n > hi
+    suffix = t == "long_long" ? "LL" : t == "long" ? "L" : ""
+    # the most negative value has no literal: write it as (min + 1) - 1 (compared as text: mruby-bigint may not equate a
+    # bignum with the same fixnum)
+    return "(#{s[0]})(#{n + 1}#{suffix} - 1)" if s[2] && n.to_s == lo.to_s
+    return "(#{s[0]})#{n}#{suffix}" if t != "int"
+    n.to_s
+  end
+
+  # ------------------------------------------------------------ module
+
+  def emit_module(forms)
+    raise BadIR, "empty IR" if forms.empty?
+    head = forms[0]
+    raise BadIR, "the IR does not start with (ir-module ...)" unless head.is_a?(Array) && head[0] == "ir-module"
+    layout = head.find { |x| x.is_a?(Array) && x[0] == "layout" }
+    raise Refused, "the module has no (layout ...)" unless layout
+    sizes = {}
+    layout[1, layout.length - 1].each { |e| sizes[e[0]] = e[1].to_i }
+    @long_bytes = sizes["long"]
+    @ptr_bytes = sizes["pointer"]
+    raise Refused, "layout #{text_of(layout)}: long and pointer are 4 or 8 bytes" unless [4, 8].include?(@long_bytes) && [4, 8].include?(@ptr_bytes)
+    raise Refused, "layout #{text_of(layout)}: int is 4 bytes, long_long 8" unless sizes["int"] == 4 && sizes["long_long"] == 8
+    @sc = scalars(@long_bytes)
+    mv = nil
+    producer = nil
+    datas = []
+    globals = []
+    fns = []
+    forms[1, forms.length - 1].each do |f|
+      raise BadIR, "top-level atom #{text_of(f)}" unless f.is_a?(Array) && !f.empty?
+      case f[0]
+      when "producer" then producer = f[1].to_s
+      when "abi-type"
+        raise Refused, "abi-type #{text_of(f)}" unless f[1].is_a?(IRStr) && f[1].to_s == "MV" && f.length == 5
+        mv = [f[2].to_i, f[3].to_i]
+      when "data" then datas << f
+      when "global" then globals << f
+      when "function" then fns << f
+      else
+        raise Refused, "top-level form (#{f[0]} ...)"
+      end
+    end
+    raise Refused, "producer #{producer.inspect} (this emitter handles the mrbbc lowering's IR)" unless producer && producer.start_with?("mruby-")
+    raise Refused, "the module has no (abi-type \"MV\" ...)" unless mv
+
+    fns.each do |f|
+      name = f[1]
+      raise BadIR, "function name #{text_of(name)}" unless name.is_a?(IRStr) && ident?(name.to_s)
+      ret = f[2]
+      params = f[3]
+      raise BadIR, "function #{name}: (ret T) (params ...)" unless ret.is_a?(Array) && ret[0] == "ret" && params.is_a?(Array) && params[0] == "params"
+      raise Refused, "a second definition of #{name}" if @fns.key?(name.to_s)
+      @fns[name.to_s] = [ret[1], params[1, params.length - 1]]
+    end
+    datas.each do |d|
+      name = d[1].to_s
+      raise BadIR, "data name #{text_of(d[1])}" unless d[1].is_a?(IRStr)
+      @data[name] = "d_" + mangle(name)
+    end
+    globals.each do |g|
+      raise BadIR, "global name #{text_of(g[1])}" unless g[1].is_a?(IRStr)
+      raise Refused, "a second definition of #{g[1]}" if @data.key?(g[1].to_s)
+      @data[g[1].to_s] = "g_" + mangle(g[1].to_s) + ".b"
+    end
+
+    o = @out
+    o << "/* generated by scripts/pathb-c-emit.rb from the IR of #{c_comment(head[1].to_s)} */"
+    o << "#include <stdlib.h>"
+    o << "#include <string.h>"
+    o << "#include \"mrbrt.h\""
+    o << ""
+    o << "/* the IR's data model and value layout: a different target or MRBBC_VALUE is a compile error */"
+    o << "typedef char mrbbc_c_long_bytes[sizeof(long) == #{@long_bytes} ? 1 : -1];"
+    o << "typedef char mrbbc_c_pointer_bytes[sizeof(void *) == #{@ptr_bytes} ? 1 : -1];"
+    o << "typedef char mrbbc_c_mv_bytes[sizeof(MV) == #{mv[0]} ? 1 : -1];"
+    o << ""
+    o << PRELUDE
+    o << ""
+    body = []
+    fns.each { |f| body << emit_function(f) }
+    datas.each { |d| o << emit_data(d) if @data_used[d[1].to_s] }
+    globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
+    o << ""
+    fns.each { |f| o << prototype(f[1].to_s) + ";" }
+    o << ""
+    o.concat(body)
+    o.join("\n") + "\n"
+  end
+
+  def c_comment(s)
+    out = ""
+    s.each_byte { |c| out << ((c >= 32 && c < 127 && c != 42 && c != 47) ? c.chr : "_") }
+    out
+  end
+
+  def emit_data(d)
+    ty = d[2]
+    init = d[3]
+    ok = ty.is_a?(Array) && ty[0] == "const" && ty[1].is_a?(Array) && ty[1][0] == "array" && ty[1][2].is_a?(Array) &&
+         ty[1][2][0] == "const" && ty[1][2][1] == "char"
+    raise Refused, "data #{d[1]} of type #{text_of(ty)} (char arrays only)" unless ok && d.length == 4
+    raise Refused, "data #{d[1]}: initializer #{text_of(init)}" unless init.is_a?(Array) && init[0] == "string" && init[1].is_a?(IRStr)
+    n = ty[1][1].to_i
+    bytes = init[1].bytes
+    raise Refused, "data #{d[1]}: #{bytes.length} bytes for an array of #{n}" if bytes.length != n
+    # a string literal without its own NUL (the IR's bytes include the terminator), in lines of at most 64 bytes
+    lit = []
+    cur = "\""
+    count = 0
+    bytes.each do |c|
+      if c == 34 || c == 92
+        cur << "\\" << c.chr
+      elsif c == 63
+        cur << "\\?"
+      elsif c >= 32 && c < 127
+        cur << c.chr
+      else
+        cur << "\\" << (c >> 6).to_s << ((c >> 3) & 7).to_s << (c & 7).to_s
+      end
+      count += 1
+      if count == 64
+        lit << cur + "\""
+        cur = "\""
+        count = 0
+      end
+    end
+    lit << cur + "\"" if count > 0 || lit.empty?
+    "static const char #{@data[d[1].to_s]}[#{n}] = #{lit.join("\n  ")};"
+  end
+
+  # A static global of the module that starts zeroed (the lowering's inline-cache cells):
+  #   (global "NAME" TYPE SIZE ALIGN (static) (init (zero 0 SIZE)))
+  # a static union of SIZE bytes and the widest scalars (alignment 8), which C zeroes.
+  def emit_global(g)
+    raise Refused, "global #{text_of(g)}" unless g.length == 7
+    size = g[3].to_i
+    align = g[4].to_i
+    raise Refused, "global #{g[1]}: size #{g[3]}, alignment #{g[4]}" unless size > 0 && g[3] == size.to_s && [1, 2, 4, 8].include?(align)
+    raise Refused, "global #{g[1]}: linkage #{text_of(g[5])} (static only)" unless g[5] == ["static"]
+    init = g[6]
+    zero = init.is_a?(Array) && init.length == 2 && init[0] == "init" && init[1].is_a?(Array) && init[1].length == 3 &&
+           init[1][0] == "zero" && init[1][1] == "0" && init[1][2] == g[3]
+    raise Refused, "global #{g[1]}: initializer #{text_of(init)} (a zeroed one only)" unless zero
+    "static union { unsigned char b[#{size}]; long long l; double d; void *p; } g_#{mangle(g[1].to_s)};"
+  end
+
+  def prototype(name)
+    ret, params = @fns[name]
+    ps = params.map do |p|
+      raise BadIR, "param #{text_of(p)}" unless p.is_a?(Array) && p[0] == "param" && p.length == 4 && reg?(p[1])
+      ct = param_ctype(p[3])
+      "#{ct}#{ct.end_with?("*") ? "" : " "}p#{p[1][1, p[1].length - 1]}"
+    end
+    rt = param_ctype(ret)
+    "#{rt} #{name}(#{ps.empty? ? "void" : ps.join(", ")})"
+  end
+
+  def reg?(x)
+    x.is_a?(String) && x.length > 1 && x.getbyte(0) == 37 && numeral?(x[1, x.length - 1])
+  end
+
+  def numeral?(s)
+    return false if s.empty?
+    i = 0
+    while i < s.bytesize
+      c = s.getbyte(i)
+      return false unless c >= 48 && c <= 57
+      i += 1
+    end
+    true
+  end
+
+  # Counts a read of x when it is a register.
+  def count(x)
+    @reads[x] = (@reads[x] || 0) + 1 if reg?(x)
+  end
+
+  # ------------------------------------------------------------ functions
+
+  def emit_function(f)
+    name = f[1].to_s
+    @fname = name
+    @ret_ty = f[2][1]
+    @regs = {}          # register => IR type
+    @reads = {}         # register => times read
+    @slots = {}         # slot name => C identifier
+    @labels = {}        # label => C identifier
+    @goto_used = {}
+    params = @fns[name][1]
+    @params = {}
+    params.each { |p| @params[p[1]] = p[3]; @regs[p[1]] = p[3] }
+    body = f[4, f.length - 4]
+    stmts = []
+    body.each do |s|
+      if s.is_a?(Array) && s[0] == "slot"
+        raise Refused, "slot #{text_of(s)}" unless s.length == 5 && s[1].is_a?(IRStr)
+        raise Refused, "slot #{s[1]} aligned to #{s[4]} (at most 8)" if s[4].to_i > 8
+        @slots[s[1].to_s] = ["s_" + mangle(s[1].to_s), s[3].to_i]
+      else
+        stmts << s
+      end
+    end
+    scan(stmts)
+    lines = []
+    stmts.each { |s| stmt(s, lines, "  ") }
+    out = [prototype(name) + " {"]
+    @slots.each do |sname, v|
+      id = v[0]
+      size = v[1]
+      raise Refused, "slot of #{size} bytes" if size <= 0
+      # The register frame and the GC record are set by mrbbc_gc_enter; the other slots (the protect records, retpend) start
+      # zeroed, so no path the compiler cannot rule out reads an indeterminate byte.
+      init = (sname == "frame" || sname == "gcf") ? "" : " = {{0}}"
+      out << "  union { unsigned char b[#{size}]; long long l; double d; void *p; } #{id}#{init};"
+    end
+    @regs.each do |r, t|
+      next if @params.key?(r)
+      next unless (@reads[r] || 0) > 0
+      ct = reg_ctype(t)
+      out << "  #{ct}#{ct.end_with?("*") ? "" : " "}r#{r[1, r.length - 1]} = 0;"
+    end
+    params.each do |p|
+      r = p[1]
+      n = r[1, r.length - 1]
+      if (@reads[r] || 0) == 0
+        out << "  (void)p#{n};"
+      elsif ptr_type?(p[3])
+        out << "  void *r#{n} = (void *)p#{n};"
+      else
+        out << "  #{reg_ctype(p[3])} r#{n} = p#{n};"
+      end
+    end
+    out.concat(lines)
+    out << "}"
+    out << ""
+    out.join("\n")
+  end
+
+  # The registers' types and how often each is read, and the labels that a goto names.
+  # A let or set whose register is never read is dead, and so are the reads it makes (unless its value is a call, which is
+  # kept for its effect): the scan repeats until no more die, so the C declares no variable that is set but not used.
+  def scan(xs)
+    @dead = {}
+    while true
+      @reads = {}
+      @defs = []
+      xs.each { |x| scan_form(x, true) }
+      more = false
+      @defs.each do |d|
+        next if @dead[d.object_id] || (@reads[d[1]] || 0) > 0
+        next if d[0] == "let" && d[3].is_a?(Array) && d[3][0] == "call"
+        @dead[d.object_id] = true
+        more = true
+      end
+      break unless more
+    end
+  end
+
+  def scan_form(x, top)
+    return unless x.is_a?(Array)
+    if x[0] == "let" && top
+      r = x[1]
+      raise BadIR, "let of #{text_of(r)}" unless reg?(r)
+      raise Refused, "register #{r} is a parameter and a let in #{@fname}" if @params.key?(r)
+      t = x[2]
+      if @regs.key?(r) && text_of(@regs[r]) != text_of(t)
+        raise Refused, "register #{r} of two types (#{text_of(@regs[r])}, #{text_of(t)}) in #{@fname}"
+      end
+      @regs[r] = t
+      @defs << x
+      return if @dead[x.object_id]
+      count(x[3])
+      scan_form(x[3], false)
+      return
+    end
+    if x[0] == "set" && top
+      raise BadIR, "set of #{text_of(x[1])}" unless reg?(x[1])
+      @defs << x
+      return if @dead[x.object_id]
+      count(x[2])
+      scan_form(x[2], false)
+      return
+    end
+    if x[0] == "goto"
+      @goto_used[x[1].to_s] = true
+      return
+    end
+    if x[0] == "then" || x[0] == "else"
+      x[1, x.length - 1].each { |y| scan_form(y, true) }
+      return
+    end
+    if x[0] == "if"
+      count(x[1])
+      scan_form(x[1], false)
+      x[2, x.length - 2].each { |y| scan_form(y, true) }
+      return
+    end
+    x.each do |y|
+      if reg?(y)
+        count(y)
+      elsif y.is_a?(Array)
+        scan_form(y, false)
+      end
+    end
+    nil
+  end
+
+  def label_id(l)
+    raise BadIR, "label #{text_of(l)}" unless l.is_a?(IRStr)
+    @labels[l.to_s] ||= "L_" + mangle(l.to_s)
+  end
+
+  def reg_ref(r)
+    raise Refused, "register #{r} is not defined in #{@fname}" unless @regs.key?(r)
+    "r" + r[1, r.length - 1]
+  end
+
+  # A register's IR type (for a typed operand).
+  def reg_type(r)
+    raise Refused, "register #{r} is not defined in #{@fname}" unless @regs.key?(r)
+    @regs[r]
+  end
+
+  def stmt(s, out, ind)
+    raise BadIR, "statement #{text_of(s)}" unless s.is_a?(Array) && !s.empty?
+    case s[0]
+    when "let"
+      r = s[1]
+      if (@reads[r] || 0) == 0
+        # never read: only a call's side effect matters
+        out << "#{ind}(void)#{expr(s[3], s[2])};" if s[3].is_a?(Array) && s[3][0] == "call"
+      else
+        out << "#{ind}#{reg_ref(r)} = #{expr(s[3], s[2])};"
+      end
+    when "set"
+      r = s[1]
+      raise BadIR, "set of #{text_of(r)}" unless reg?(r)
+      out << "#{ind}#{reg_ref(r)} = #{operand(s[2], reg_type(r))};" if (@reads[r] || 0) > 0
+    when "store"
+      t = s[1]
+      out << "#{ind}#{store_helper(t)}(#{pointer(s[2])}, #{operand(s[3], t)});"
+    when "eval"
+      e = s[1]
+      raise Refused, "eval of #{text_of(e)}" unless e.is_a?(Array) && e[0] == "call"
+      out << "#{ind}#{call(e)};"
+    when "if"
+      cond = operand(s[1], "bool")
+      thn = s[2]
+      els = s[3]
+      raise BadIR, "if #{text_of(s)}" unless thn.is_a?(Array) && thn[0] == "then" && s.length <= 4
+      raise BadIR, "if #{text_of(s)}" if els && !(els.is_a?(Array) && els[0] == "else")
+      out << "#{ind}if (#{cond}) {"
+      thn[1, thn.length - 1].each { |x| stmt(x, out, ind + "  ") }
+      if els
+        out << "#{ind}} else {"
+        els[1, els.length - 1].each { |x| stmt(x, out, ind + "  ") }
+      end
+      out << "#{ind}}"
+    when "label"
+      out << "#{label_id(s[1])}:;" if @goto_used[s[1].to_s]
+    when "goto"
+      out << "#{ind}goto #{label_id(s[1])};"
+    when "return"
+      if s.length == 1
+        raise Refused, "return without a value in #{@fname}, which returns #{text_of(@ret_ty)}" unless @ret_ty == "void"
+        out << "#{ind}return;"
+      else
+        out << "#{ind}return #{operand(s[1], @ret_ty)};"
+      end
+    else
+      raise Refused, "statement (#{s[0]} ...)"
+    end
+  end
+
+  # An expression of IR type t (the right-hand side of a let).
+  def expr(e, t)
+    return operand(e, t) unless e.is_a?(Array)
+    case e[0]
+    when "offset"
+      raise Refused, "offset to a #{text_of(t)}" unless ptr_type?(t)
+      k = e[2]
+      raise BadIR, "offset #{text_of(e)}" unless k.is_a?(String) && k.to_i.to_s == k
+      return pointer(e[1]) if k == "0"
+      "(void *)((unsigned char *)#{pointer(e[1])} + #{k})"
+    when "load"
+      lt = e[1]
+      raise Refused, "load of #{text_of(lt)} into #{text_of(t)}" unless text_of(lt) == text_of(t) || (ptr_type?(lt) && ptr_type?(t))
+      "#{load_helper(lt)}(#{pointer(e[2])})"
+    when "call"
+      rt = e[1]
+      raise Refused, "call of #{text_of(rt)} into #{text_of(t)}" unless text_of(rt) == text_of(t) || (ptr_type?(rt) && ptr_type?(t))
+      c = call(e)
+      ptr_type?(t) ? "(void *)#{c}" : "(#{scalar(t)[0]})#{c}"
+    when "const"
+      operand(e, t)
+    when "eq", "ne", "lt.s", "le.s", "lt.u", "le.u"
+      raise Refused, "#{e[0]} into #{text_of(t)}" unless t == "bool"
+      compare(e)
+    when "and", "or", "xor"
+      ot = e[1]
+      raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && t != "bool"
+      s = scalar(ot)
+      op = e[0] == "and" ? "&" : e[0] == "or" ? "|" : "^"
+      "(#{s[0]})(#{operand(e[2], ot)} #{op} #{operand(e[3], ot)})"
+    when "wadd", "wsub", "wmul"
+      ot = e[1]
+      raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      s = scalar(ot)
+      op = e[0] == "wadd" ? "+" : e[0] == "wsub" ? "-" : "*"
+      "(#{s[0]})((#{s[3]})#{operand(e[2], ot)} #{op} (#{s[3]})#{operand(e[3], ot)})"
+    when "wshl"
+      ot = e[1]
+      raise Refused, "wshl of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      s = scalar(ot)
+      "(#{s[0]})((#{s[3]})#{operand(e[2], ot)} << #{shift_count(e[3], s)})"
+    when "cshr"
+      ot = e[1]
+      raise Refused, "cshr of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      s = scalar(ot)
+      "mrbbc_c_sar_#{s[4]}(#{operand(e[2], ot)}, #{shift_count(e[3], s)})"
+    when "cadd", "csub", "cmul"
+      ot = e[1]
+      raise Refused, "#{e[0]} of #{text_of(ot)} into #{text_of(t)}" unless ot == t && %w[int long long_long].include?(ot)
+      s = scalar(ot)
+      "mrbbc_c_#{e[0]}_#{s[4]}(#{operand(e[2], ot)}, #{operand(e[3], ot)})"
+    else
+      raise Refused, "operation (#{e[0]} ...)"
+    end
+  end
+
+  # A shift count: a constant below the width (else refused), or a register checked at run time.
+  def shift_count(x, s)
+    width = s[1] * 8
+    if x.is_a?(Array) && x[0] == "const"
+      n = x[2].to_i
+      raise Refused, "shift by #{x[2]} of a #{width}-bit value" unless n >= 0 && n < width && x[2] == n.to_s
+      return n.to_s
+    end
+    "mrbbc_c_count(#{operand(x, "int")}, #{width})"
+  end
+
+  def compare(e)
+    ot = e[1]
+    s = scalar(ot)
+    a = operand(e[2], ot)
+    b = operand(e[3], ot)
+    case e[0]
+    when "eq" then "(#{a} == #{b})"
+    when "ne" then "(#{a} != #{b})"
+    when "lt.s", "le.s"
+      raise Refused, "#{e[0]} of unsigned #{ot}" unless s[2]
+      "(#{a} #{e[0] == "lt.s" ? "<" : "<="} #{b})"
+    else
+      "((#{s[3]})#{a} #{e[0] == "lt.u" ? "<" : "<="} (#{s[3]})#{b})"
+    end
+  end
+
+  # An operand of IR type t: a register, a constant, or an address.
+  def operand(x, t)
+    if reg?(x)
+      rt = reg_type(x)
+      if ptr_type?(t)
+        raise Refused, "register #{x} of type #{text_of(rt)} as a pointer" unless ptr_type?(rt)
+        return reg_ref(x)
+      end
+      raise Refused, "register #{x} of type #{text_of(rt)} as a #{text_of(t)}" unless text_of(rt) == text_of(t)
+      return reg_ref(x)
+    end
+    if x.is_a?(Array) && x[0] == "const"
+      ct = x[1]
+      raise Refused, "constant of type #{text_of(ct)} as a #{text_of(t)}" unless text_of(ct) == text_of(t)
+      return int_lit(ct, x[2])
+    end
+    return pointer(x) if ptr_type?(t) && x.is_a?(IRSym)
+    raise Refused, "operand #{text_of(x)} as a #{text_of(t)}"
+  end
+
+  # A pointer operand: a register, a slot, a data item.
+  def pointer(x)
+    if reg?(x)
+      raise Refused, "register #{x} of type #{text_of(reg_type(x))} as an address" unless ptr_type?(reg_type(x))
+      return reg_ref(x)
+    end
+    if x.is_a?(IRSym) && x.sig == "$"
+      s = @slots[x.name]
+      raise Refused, "slot #{x.name} is not defined in #{@fname}" unless s
+      return "(void *)#{s[0]}.b"
+    end
+    if x.is_a?(IRSym) && x.sig == "@"
+      d = @data[x.name]
+      raise Refused, "data item #{x.name} is not defined" unless d
+      @data_used[x.name] = true
+      return "(void *)#{d}"
+    end
+    return expr(x, ["ptr", "unsigned_char"]) if x.is_a?(Array) && x[0] == "offset"
+    raise Refused, "address #{text_of(x)}"
+  end
+
+  # A call: the callee by name, its arguments as the IR types them (the prototype converts them).
+  def call(e)
+    f = e[2]
+    raise Refused, "call of #{text_of(f)} (direct calls only)" unless f.is_a?(IRSym) && f.sig == "&" && ident?(f.name)
+    args = e[3, e.length - 3].map { |a| argument(a) }
+    if @fns.key?(f.name)
+      n = @fns[f.name][1].length
+      raise Refused, "call of #{f.name} with #{args.length} arguments (it has #{n})" if n != args.length
+    end
+    "#{f.name}(#{args.join(", ")})"
+  end
+
+  def argument(a)
+    if a.is_a?(IRSym) && a.sig == "&"
+      raise Refused, "the address of #{a.name}, which the IR does not define" unless @fns.key?(a.name) && ident?(a.name)
+      return a.name
+    end
+    return pointer(a) if a.is_a?(IRSym)
+    return reg_ref(a) if reg?(a)
+    return int_lit(a[1], a[2]) if a.is_a?(Array) && a[0] == "const"
+    raise Refused, "argument #{text_of(a)}"
+  end
+
+  def load_helper(t)
+    return "mrbbc_c_ld_p" if ptr_type?(t)
+    "mrbbc_c_ld_#{scalar(t)[4]}"
+  end
+
+  def store_helper(t)
+    return "mrbbc_c_st_p" if ptr_type?(t)
+    "mrbbc_c_st_#{scalar(t)[4]}"
+  end
+end
+
+# The helpers every module uses: memcpy loads and stores, the arithmetic shift, the checked operations.
+PRELUDE = <<'C'
+#if defined(__GNUC__)
+#define MRBBC_C_INLINE static __inline__ __attribute__((always_inline, unused))
+#else
+#define MRBBC_C_INLINE static
+#endif
+#define MRBBC_C_LDST(sfx, T) \
+  MRBBC_C_INLINE T mrbbc_c_ld_##sfx(const void *p) { T v; memcpy(&v, p, sizeof v); return v; } \
+  MRBBC_C_INLINE void mrbbc_c_st_##sfx(void *p, T v) { memcpy(p, &v, sizeof v); }
+MRBBC_C_LDST(b, _Bool)
+MRBBC_C_LDST(c, char)
+MRBBC_C_LDST(uc, unsigned char)
+MRBBC_C_LDST(s, short)
+MRBBC_C_LDST(i, int)
+MRBBC_C_LDST(l, long)
+MRBBC_C_LDST(ll, long long)
+MRBBC_C_LDST(p, void *)
+/* an arithmetic right shift that shifts no negative number (the C leaves that to the implementation) */
+#define MRBBC_C_SAR(sfx, T) \
+  MRBBC_C_INLINE T mrbbc_c_sar_##sfx(T a, int n) { return a < 0 ? (T)~(~a >> n) : (T)(a >> n); }
+MRBBC_C_SAR(i, int)
+MRBBC_C_SAR(l, long)
+MRBBC_C_SAR(ll, long long)
+/* a shift count that is not below the width aborts, as the IR's checked shift traps */
+MRBBC_C_INLINE int mrbbc_c_count(int n, int width) { if (n < 0 || n >= width) abort(); return n; }
+/* the checked add, subtract and multiply: abort() when the result does not fit */
+#if defined(__GNUC__)
+#define MRBBC_C_CHECKED(sfx, T, UT, MIN, MAX) \
+  MRBBC_C_INLINE T mrbbc_c_cadd_##sfx(T a, T b) { T r; if (__builtin_add_overflow(a, b, &r)) abort(); return r; } \
+  MRBBC_C_INLINE T mrbbc_c_csub_##sfx(T a, T b) { T r; if (__builtin_sub_overflow(a, b, &r)) abort(); return r; } \
+  MRBBC_C_INLINE T mrbbc_c_cmul_##sfx(T a, T b) { T r; if (__builtin_mul_overflow(a, b, &r)) abort(); return r; }
+#else
+#define MRBBC_C_CHECKED(sfx, T, UT, MIN, MAX) \
+  MRBBC_C_INLINE T mrbbc_c_cadd_##sfx(T a, T b) { if (b > 0 ? a > MAX - b : a < MIN - b) abort(); return a + b; } \
+  MRBBC_C_INLINE T mrbbc_c_csub_##sfx(T a, T b) { if (b < 0 ? a > MAX + b : a < MIN + b) abort(); return a - b; } \
+  MRBBC_C_INLINE T mrbbc_c_cmul_##sfx(T a, T b) { \
+    if (a != 0 && b != 0) { \
+      if (a > 0 ? (b > 0 ? a > MAX / b : b < MIN / a) : (b > 0 ? a < MIN / b : a < MAX / b)) abort(); \
+    } \
+    return a * b; \
+  }
+#endif
+#include <limits.h>
+MRBBC_C_CHECKED(i, int, unsigned int, INT_MIN, INT_MAX)
+MRBBC_C_CHECKED(l, long, unsigned long, LONG_MIN, LONG_MAX)
+MRBBC_C_CHECKED(ll, long long, unsigned long long, LLONG_MIN, LLONG_MAX)
+C
+
+def read_text(path)
+  File.open(path, "rb") { |f| f.read }
+end
+
+def main(argv)
+  if argv.length > 1
+    $stderr.write("usage: pathb-c-emit.rb [FILE.ir | -]\n")
+    return 1
+  end
+  src = (argv.empty? || argv[0] == "-") ? $stdin.read : read_text(argv[0])
+  begin
+    out = CEmit.new.emit_module(parse_forms(tokenize(src)))
+  rescue Refused => e
+    $stderr.write("refused: #{e.message}\n")
+    return 3
+  rescue BadIR => e
+    $stderr.write("error: #{e.message}\n")
+    return 1
+  end
+  $stdout.write(out)
+  0
+end
+
+rc = main(ARGV)
+exit(rc) if rc != 0

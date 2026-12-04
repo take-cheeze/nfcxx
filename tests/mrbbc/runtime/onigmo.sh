@@ -8,15 +8,22 @@
 #
 # A cross build (tests/mrbbc/runtime/fiber_arm.sh): MRBBC_ONIGMO_HOST is configure's --host (e.g. arm-linux-gnueabihf) and
 # CFLAGS the target's flags; give it a DIR of its own.
+# MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 builds without Onigmo's Unicode property and age tables (USE_UNICODE_PROPERTIES and
+# USE_UNICODE_AGE_PROPERTIES off in regenc.h): \p{...} beyond the POSIX classes is not recognized, and the library is
+# about 350 KiB smaller, which a 512 KiB flash needs (tests/mrbbc/wio/build.sh); give it a DIR of its own too.
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 dir=${1:-${MRBBC_ONIGMO_DIR:-$root/build/mrbbc-onigmo}}
-tar_gz=$root/3rd/mruby-onig-regexp/onigmo-6.2.0.tar.gz
+tar_gz=${MRBBC_ONIGMO_TAR:-$root/3rd/mruby-onig-regexp/onigmo-6.2.0.tar.gz}  # MRBBC_ONIGMO_TAR: another copy of the tarball
 tree=$dir/onigmo-6.2.0
 if [ ! -f "$tree/.libs/libonigmo.a" ]; then
   rm -rf "$tree"
   mkdir -p "$dir"
   gzip -dc "$tar_gz" | tar -xf - -C "$dir"
+  if [ "${MRBBC_ONIGMO_NO_UNICODE_PROPERTIES:-0}" = 1 ]; then
+    sed -i -e 's|^#define USE_UNICODE_PROPERTIES$|/* #undef USE_UNICODE_PROPERTIES */|' \
+      -e 's|^#define USE_UNICODE_AGE_PROPERTIES$|/* #undef USE_UNICODE_AGE_PROPERTIES */|' "$tree/regenc.h"
+  fi
   if ! (cd "$tree" && ./configure ${MRBBC_ONIGMO_HOST:+--host=$MRBBC_ONIGMO_HOST} --disable-shared --enable-static > "$dir/configure.log" 2>&1 &&
         make libonigmo.la > "$dir/make.log" 2>&1); then
     echo "onigmo: the build failed, see $dir/make.log" >&2

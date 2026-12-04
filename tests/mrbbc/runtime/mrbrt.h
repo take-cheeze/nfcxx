@@ -369,6 +369,8 @@ enum mrbbc_str_just { MRBBC_S_CENTER, MRBBC_S_LJUST, MRBBC_S_RJUST };
 void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
+/* String#each_char without a block: an Array of the one-byte Strings of recv */
+void mrbbc_str_chars(MV *dst, const MV *recv);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
 /* UTF-8 scrub with the default replacement (n=0) or a String/nil replacement (n=1); no block/coercion. */
 void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
