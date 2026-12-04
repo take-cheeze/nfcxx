@@ -23,6 +23,13 @@
 # mruby build the same way.
 #
 # Set OPTCARROT_NO_SHIMS=1 to make a CRuby bundle using upstream APIs directly.
+# Set OPTCARROT_NATIVE=1 for the bundle of the native route (mrbbc, tests/bc2cpp/run_optcarrot.sh with
+# SCRIPT_WORLD_BACKEND=mrbbc): a closed program, so it has no shims (the mruby interpreter's gaps they fill are not
+# mrbbc's: its runtime has File.binread, Process.clock_gettime, Hash#compare_by_identity and String#sum) and it inlines
+# the mappers lib/optcarrot/rom.rb requires (mapper/*.rb, in rom.rb's order, after rom.rb: each reopens module
+# Optcarrot and subclasses ROM). The VM bundle keeps leaving them out (its runs use NROM ROMs only). Every
+# require_relative line is stripped as before; the two `require` calls left (zlib for a .zip ROM, stackprof) are
+# lowered by mrbbc to a no-op that gives false (docs/notes/mrbbc-pathb.md, "Optcarrot's native route").
 # Usage: build_bundle.rb OUT_FILE
 
 removed_optimizations = %w[OPTCARROT_STATIC_DISPATCH OPTCARROT_STATIC_PPU
@@ -68,9 +75,15 @@ FILES = %w[
   optcarrot/driver.rb
   optcarrot/config.rb
 ].map { |f| File.join(LIB, f) }
+native = ENV['OPTCARROT_NATIVE'] == '1'
+if native
+  rom = FILES.index(File.join(LIB, 'optcarrot/rom.rb'))
+  mappers = %w[mmc1 uxrom cnrom mmc3].map { |m| File.join(LIB, "optcarrot/mapper/#{m}.rb") }
+  FILES.insert(rom + 1, *mappers)
+end
 
 File.open(out_file, 'w') do |out|
-  unless ENV['OPTCARROT_NO_SHIMS'] == '1'
+  unless ENV['OPTCARROT_NO_SHIMS'] == '1' || native
     out.write(File.read(File.join(PROBE_DIR, 'shims.rb')))
     out.write(File.read(File.join(PROBE_DIR, 'shim_integer_aref.rb')))
   end

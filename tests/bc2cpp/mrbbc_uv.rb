@@ -85,6 +85,15 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
                    File.exist?(ARGV[1]), File.file?(ARGV[1]), File.directory?(ARGV[1]), Dir.exist?(ARGV[1]),
                    File.file?(ARGV[2]), Dir.exist?(ARGV[2]), File.executable?(ARGV[2]), File.read(ARGV[2])].inspect)
   RUBY
+  # optcarrot's ROM and battery I/O: File.binread (ASCII-8BIT), File.binwrite, File.readable? and IO.read
+  binary = fixture.call('binary', <<~'RUBY')
+    rom = File.readable?(ARGV[0]) ? File.binread(ARGV[0]) : nil
+    n = File.binwrite(ARGV[1], rom + "sav")
+    $stdout.write([rom.encoding.to_s, rom.bytesize, rom.bytes.last, n, File.readable?(ARGV[2]), IO.read(ARGV[1]).bytesize,
+                   File.binread(ARGV[1]) == rom + "sav"].inspect)
+  RUBY
+  rom_file = File.join(dir, 'rom.nes')
+  File.binwrite(rom_file, "NES\x1a".b + (0..255).map(&:chr).join.b * 3)
   plain = File.join(dir, 'plain')
   File.write(plain, 'symlink bytes')
   File.chmod(0o600, plain)
@@ -92,6 +101,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
   File.symlink(plain, linked)
   cases = {
     'missing' => ['File.read(ARGV[0])', 'Errno::ENOENT'],
+    'missing_binread' => ['File.binread(ARGV[0])', 'Errno::ENOENT'],
     'nul' => ['File.read("bad\x00path")', 'ArgumentError'],
     'write_type' => ['File.write(ARGV[0], 1)', 'NotImplementedError'],
     'read_stdout' => ['$stdout.read', 'IOError'],
@@ -113,7 +123,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       check.call("state file layout #{value}", File.binread(path) == bytes)
     end
     [[io, "streams#{value}", ["one", "two"]], [override, "override#{value}", []],
-     [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]]].each do |src, name, args2|
+     [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
+     [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
@@ -124,8 +135,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     cases.each do |name, (source, error_class)|
       src = fixture.call(name, source)
       exe = build.call(value, "#{name}#{value}", [src])
-      target = File.join(dir, name == 'missing' ? 'nonexistent' : 'sentinel')
-      File.write(target, 'preserved') unless name == 'missing'
+      target = File.join(dir, name.start_with?('missing') ? 'nonexistent' : 'sentinel')
+      File.write(target, 'preserved') unless name.start_with?('missing')
       out, err, result = Open3.capture3(exe, target)
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
       check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'

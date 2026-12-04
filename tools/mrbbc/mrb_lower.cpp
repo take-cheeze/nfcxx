@@ -66,16 +66,18 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMToA = 39, kMValidEncoding = 40, kMInvert = 41, kMEncoding = 42, kMZeroP = 43, kMToF = 44, kMInfiniteP = 45, kMUminus = 46, kMNanP = 47, kMTruncate = 48, kMClear = 49, kMShift = 50, kMKeys = 51, kMValues = 52, kMSort = 53, kMTally = 54, kMUniq = 55, kMEvenP = 56, kMOddP = 57,
     kMChr = 58, kMMin = 59, kMFlatten = 60, kMCompact = 61, kMChars = 62, kMBytes = 63, kMUplus = 64, kMCount = 65, kMCurrent = 66, kMStat = 67,
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
-    kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82;
+    kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
+    kMCompareByIdentity = 83, kMSum = 84;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
-constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7;
+constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
+              kS1EachSlice = 8;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
-              kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19;
+              kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20;
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
 constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
@@ -767,6 +769,8 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "rectangular" || name == "rect") code = kMRect;
   else if (name == "polar") code = kMPolar;
   else if (name == "real?") code = kMRealP;
+  else if (name == "compare_by_identity") code = kMCompareByIdentity;
+  else if (name == "sum") code = kMSum;               // String#sum (16 bits) and Array#sum of Integers
   else return false;
   return true;
 }
@@ -1776,14 +1780,47 @@ bool is_jump_op(int op) {
   return op == mrb::OP_JMP || op == mrb::OP_JMPUW || op == mrb::OP_JMPIF || op == mrb::OP_JMPNOT || op == mrb::OP_JMPNIL;
 }
 
-// Whether R[reg] at insns[idx] holds a value that a GETCONST of a constant the program never defines (CLASS, MODULE,
-// SETCONST or SETMCNST of the name) gives, directly or as the receiver of a chain of sends (`Rails.logger.warn(...)`): the
-// instruction that last wrote R[reg] is found back in the same straight-line code (no jump into it, the instructions in
-// between write only higher registers, as the arguments of a call do). Such a GETCONST raises NameError in a closed world
-// unless the runtime itself has the constant (a core or host class), so a send on the value is lowered as a run-time
-// refusal (mrbbc_send_unknown_const) rather than refused: `Rails.logger` in a method a production build never calls.
 bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
-                         std::uint32_t reg, int depth = 0) {
+                         std::uint32_t reg, int depth = 0);
+
+// Whether every value a local variable register R[reg] of irep is ever given is an unknown constant's (unknown_const_value):
+// each instruction that names R[reg] first is a MOVE whose source is one at that point, there is at least one, R[reg] is no
+// parameter (above those OP_ENTER takes, and the block's register), and no block below irep assigns an outer variable
+// (SETUPVAR). `zs = Zlib::Inflate.new(-15); data = zs.inflate(data)` in optcarrot's zip_extract is that shape. (A read
+// before the assignment would be nil; its send refuses at run time too, rather than NoMethodError.)
+bool unknown_const_local(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::uint32_t reg,
+                         int depth) {
+  if (reg == 0 || insns.empty()) return false;
+  if (insns[0].op == mrb::OP_ENTER && insns[0].ext == 0 && !insns[0].args.empty()) {
+    const std::uint32_t aspec = insns[0].args[0];
+    const std::uint32_t params = ((aspec >> 18) & 0x1f) + ((aspec >> 13) & 0x1f) + ((aspec >> 12) & 0x1) +
+                                 ((aspec >> 7) & 0x1f) + ((aspec >> 2) & 0x1f) + ((aspec >> 1) & 0x1);
+    if (reg <= params + 1) return false;
+  }
+  for (const mrb::Irep &child : irep.reps) {
+    if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_SETUPVAR; })) return false;
+  }
+  bool any = false;
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &w = insns[i];
+    if (ext_prefix(w) || w.args.empty() || w.args[0] != reg) continue;
+    if (w.op != mrb::OP_MOVE || w.args.size() < 2 || w.args[1] == reg) return false;
+    if (!unknown_const_value(sh, irep, insns, i, w.args[1], depth + 1)) return false;
+    any = true;
+  }
+  return any;
+}
+
+// Whether R[reg] at insns[idx] holds a value that a GETCONST of a constant the program never defines (CLASS, MODULE,
+// SETCONST or SETMCNST of the name) gives, directly, through a nested constant of it (`Zlib::Inflate`, GETMCNST), as the
+// receiver of a chain of sends (`Rails.logger.warn(...)`), or through a local variable that only such values are assigned
+// (unknown_const_local): the instruction that last wrote R[reg] is found back in the same straight-line code (no jump into
+// it, the instructions in between write only higher registers, as the arguments of a call do). Such a GETCONST raises
+// NameError in a closed world unless the runtime itself has the constant (a core or host class), so a send on the value is
+// lowered as a run-time refusal (mrbbc_send_unknown_const) rather than refused: `Rails.logger` in a method a production
+// build never calls.
+bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
+                         std::uint32_t reg, int depth) {
   if (depth > 8) return false;
   std::size_t j = idx;
   while (j > 0) {
@@ -1799,7 +1836,9 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
       if (t > w.pc && t <= insns[idx].pc) return false;
     }
     if (w.op == mrb::OP_GETCONST) return sh.const_names.count(sym_at(irep, w.args.at(1), w.pc)) == 0;
-    if (w.op == mrb::OP_SEND || w.op == mrb::OP_SEND0 || w.op == mrb::OP_SENDB) return unknown_const_value(sh, irep, insns, j, reg, depth + 1);
+    if (w.op == mrb::OP_SEND || w.op == mrb::OP_SEND0 || w.op == mrb::OP_SENDB || w.op == mrb::OP_GETMCNST)
+      return unknown_const_value(sh, irep, insns, j, reg, depth + 1);
+    if (w.op == mrb::OP_MOVE && w.args.size() >= 2) return unknown_const_local(sh, irep, insns, w.args[1], depth + 1);
     return false;
   }
   return false;
@@ -2098,9 +2137,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int send1_more = (!has_blk && n == 1 && k == 0 && !dispatch)
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
-         name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : -1) : -1;
+         name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice : -1) : -1;
   // count, none?, delete_if, sort, sort! and inject with a block, each_cons(n) and Integer#step(limit[, step]) (mrbbc_blk_misc)
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
+  // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
+  // uniq! with a block (mrbbc_blk_misc)
   const int blk_misc = (has_blk && k == 0 && !dispatch)
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -2109,9 +2150,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "gsub!" ? kBGsubBang : n == 1 && name == "scan" ? kBScan : n <= 14 && name == "zip" ? kBZip :
          n == 1 && name == "each_slice" ? kBEachSlice : n == 1 && name == "grep" ? kBGrep :
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
-         n == 0 && name == "uniq!" ? kBUniqBang : -1) : -1;
-  // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
-  // uniq! with a block (mrbbc_blk_misc)
+         n == 0 && name == "uniq!" ? kBUniqBang : -1)
+      // Integer#step also when the program defines a step of its own (optcarrot's NES#step): an Integer receiver has no
+      // program method, so the dispatch falls through to it
+      : (has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kBStep : -1;
   // slice!, rotate and rotate!, unshift and prepend (a splat too), tr, tr!, tr_s and tr_s!, zip and transpose, File.extname
   // and File.basename, sub! and gsub! with a String replacement, grep and grep_v, fill, and Complex.polar and Complex.rect
   // (rectangular) (mrbbc_send_more)
@@ -2125,7 +2167,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 2 && name == "sub!" ? kXSubBang : n == 2 && name == "gsub!" ? kXGsubBang :
          n == 1 && name == "grep" ? kXGrep : n == 1 && name == "grep_v" ? kXGrepV : n >= 1 && n <= 3 && name == "fill" ? kXFill :
          n >= 1 && n <= 2 && name == "polar" ? kXCpxPolar :
-         n >= 1 && n <= 2 && (name == "rect" || name == "rectangular") ? kXCpxRect : -1) : -1;
+         n >= 1 && n <= 2 && (name == "rect" || name == "rectangular") ? kXCpxRect :
+         (n == 1 || n == 2) && name == "step" ? kXStep : -1)
+      : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
@@ -2168,8 +2212,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int method_query = (!has_blk && n == 0 && k == 0)
       ? (name == "arity" ? 0 : name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   const bool host = !has_blk && k == 0 &&
-      ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
-       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")) ||
+      ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) || (name == "binread" && n == 1) ||
+       (name == "binwrite" && n == 2) ||
+       (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
        (name == "puts" && n <= 1));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
@@ -2185,7 +2230,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
   {
-    if (sh.unknown_const_recv == in.pc && k == 0 && n != 15) {
+    if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
       c.line("(eval (call void &\"mrbbc_send_unknown_const\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
       if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -2532,9 +2577,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
 
 // R[a] = R[a].send(R[a+1], R[a+2] .. R[a+n]) (send, __send__ and public_send: mode), the name first. A literal name (a
 // LOADSYM or a STRING before the call) is lowered as the call of that method (lower_send, after drop_name). Any other name is
-// tested at run time against each name the program defines and each builtin lower_send runs for the arity: the first that is
-// the name runs its call, and no name at all is a NoMethodError (mrbbc_send_fail_dyn), or a refusal for a builtin name the
-// lowering does not run. A dynamic name with a block, a splat or keyword arguments is refused.
+// looked up at run time among the receiver's program methods (mrbbc_find_dyn: send's lookup, or public_send's), and the method
+// found is called through the program's dispatcher (mrbbc_user_call), so a site costs one lookup and one call, not a test of
+// each name the program defines. With no program method, the name is tested against each builtin lower_send runs for the
+// arity: the first that is the name runs its call, and no name at all is a NoMethodError (mrbbc_send_fail_dyn), or a refusal
+// for a builtin name the lowering does not run. A dynamic name with a block, a splat or keyword arguments is refused.
 void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                        std::size_t idx, SendMode mode, const std::string &name, unsigned a, unsigned n, unsigned k,
                        bool has_blk) {
@@ -2606,8 +2653,17 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   c.add_slot(slot, kV());
   c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
   drop_name(c, a, n, false);
-  // the candidates: the program's names, then the builtins of the arity (each once; a program's name is its dispatch)
-  std::vector<std::string> cands(sh.defined.begin(), sh.defined.end());
+  // the program's methods first: the receiver's method of the name, called by its number
+  const CallArgs pa = emit_call_args(c, "dynpargv" + c.uniq(), c.reg(a), a, n - 1, 0);
+  const std::string pid = c.fresh(), phit = c.fresh();
+  c.line("(let " + pid + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + pa.argc + " " + pa.kw +
+         " (const int " + num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  const std::string pnil = nil_block(c, "dynpnil" + c.uniq());
+  c.line("(let " + phit + " bool (lt.s int " + pid + " (const int 0)))");
+  c.line("(if " + phit + " (then");
+  // then the builtins of the arity (each once; a name the program defines too runs its dispatch again, which finds no
+  // method of the receiver, and then its builtin)
+  std::vector<std::string> cands;
   for (const char *b : {"hash", "to_s", "size", "b", "bytesize", "length", "!", "inspect", "first", "join", "name", "superclass", "class", "frozen?", "freeze", "nil?", "empty?", "to_sym", "intern",
                         "to_i", "ord", "object_id", "pop", "max", "last", "begin", "end", "exclude_end?", "+", "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "**", "<<", "is_a?", "kind_of?",
                         "respond_to?", "instance_of?", "ancestors", "round", "drop", "new", "tap", "method_defined?", "const_defined?", "include?", "delete_prefix", "delete_suffix", "partition", "rpartition",
@@ -2615,7 +2671,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "center", "ljust", "rjust", "setbyte", "fetch", "delete",
                         "[]", "reverse", "key?"}) {
-    if (sh.defined.count(b) == 0 && lowered_builtin(b, n - 1)) cands.push_back(b);
+    if (lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
   for (const std::string &cand : cands) {
@@ -2645,11 +2701,28 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
          num(mode == SendMode::kPublic ? 1 : 0) + ")))");
   if (dyn) c.line("))");
   for (std::size_t i = 0; i < open; ++i) c.line("))");
+  c.line(") (else");
+  c.line("(eval (call void &\"mrbbc_user_call\" " + pid + " " + c.reg(a) + " " + pa.argv + " " + pnil + " " + pa.argc + "))");
+  emit_unwind_check(c);
+  c.line("))");
 }
 
 // Whether a self call of name with n arguments is lowered as an explicit call on self (a send of the family, an
 // instance variable, const_get or tap builtin, the reflection builtins, or a one-argument or index String builtin); the
 // caller copies self into the call's receiver register first.
+// Whether a method or block body is lexically in the body of a core class the program reopens (`class Integer ... end` at
+// the top level, not a `class << obj` body): its self is a value of that class, whose core methods its self calls reach.
+bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
+  static const char *const core[] = {"Array", "FalseClass", "Float", "Hash", "Integer", "NilClass", "Range", "String",
+                                     "Symbol", "TrueClass"};
+  auto it = sh.lexical.find(&irep);
+  if (it == sh.lexical.end()) return false;
+  for (const char *name : core) {
+    if (it->second == name) return true;
+  }
+  return false;
+}
+
 bool self_builtin(const std::string &name, unsigned n) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
@@ -4333,6 +4406,37 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                  " (const int " + num(name == "include" ? 0 : 1) + ")))");
           break;
         }
+        // Kernel#require and require_relative of a program that defines neither: a closed program has every source it runs
+        // compiled in, so a load is a no-op whose value is false (the feature is loaded already, or, when the program does
+        // not have it, the constants it would define are NameErrors where they are read). The name must be a String
+        // (mrbbc_require: TypeError otherwise, as CRuby's).
+        if ((name == "require" || name == "require_relative") && sh.defined.count(name) == 0 && k == 0 && n == 1 &&
+            in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_require\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          break;
+        }
+        // Kernel#eval(string[, binding[, file[, line]]]) of a program that does not define eval: a closed world compiles no
+        // code at run time, so the call raises NotImplementedError when it runs (TypeError for a source that is not a
+        // String), as class_eval of a String does (mrbbc_eval_string). Its paths that never run compile.
+        if (name == "eval" && sh.defined.count(name) == 0 && k == 0 && n >= 1 && n <= 4 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
+                 c.reg(x[0] + 1) + "))");
+          break;
+        }
+        // A method (or a block of one) of a reopened core class (`class Integer; def [](i) (self >> i) & 1 end end`): a self
+        // call of a name the program does not define is the core method of self, an explicit call on self (lower_send
+        // lowers it or refuses it as for any receiver)
+        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && n != 15 &&
+            core_class_scope(sh, irep)) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          SendMode mode = SendMode::kDirect;
+          if (send_family(name, mode)) {
+            lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, self_blk);
+          } else {
+            lower_send(c, sh, in, name, x[0], n, k, self_blk);
+          }
+          break;
+        }
         if (sh.defined.count(name) == 0 && kind != Kind::Main && k == 0 && self_builtin(name, n)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
@@ -5217,10 +5321,32 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
     if (sh.methods.size() > 16384)
       throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
-    for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-      const std::string hit = "%" + std::to_string(5 + 2 * m);
-      uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
-      uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 (const long 0)))))\n";
+    // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
+    // time and a Method's call take this path); a number outside them is a native method's
+    int temp = 5;
+    std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
+      if (hi - lo <= 4) {
+        for (std::size_t m = lo; m < hi; ++m) {
+          const std::string hit = "%" + std::to_string(temp++);
+          uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
+          uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 (const long 0))) (return)))\n";
+        }
+        return;
+      }
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const std::string below = "%" + std::to_string(temp++);
+      uc << "  (let " << below << " bool (lt.s int %0 (const int " << mid << ")))\n";
+      uc << "  (if " << below << " (then\n";
+      split(lo, mid);
+      uc << "  ) (else\n";
+      split(mid, hi);
+      uc << "  ))\n";
+    };
+    if (!sh.methods.empty()) {
+      uc << "  (let %" << temp << " bool (lt.s int %0 (const int " << sh.methods.size() << ")))\n";
+      uc << "  (if %" << temp++ << " (then\n";
+      split(0, sh.methods.size());
+      uc << "  ))\n";
     }
     uc << "  (eval (call void &\"mrbbc_native_user_call\" %0 %1 %2 %3 %4))\n";
     uc << "  (return))\n";
