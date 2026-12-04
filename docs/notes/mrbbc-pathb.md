@@ -1131,6 +1131,55 @@ splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
 `SUPER` and `ARGARY` outside a method (the main program, a class body, or a block of one) are not refused: vm.c raises
 NoMethodError `super called outside of method` when they run, and so does the lowered code (`mrbbc_no_super`).
 
+### Fiber
+
+`Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls) and `alive?` are lowered, so a program like
+optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hclk_target <= @hclk` several calls deep) runs
+natively. The fibers are stackful: each runs on its own C stack, so a yield from a method the block calls, or from a block a
+runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame between it and the fiber's start.
+
+- Lowering: `Fiber.new { }` is the `new`-with-a-block call that `Hash.new { }` lowers to (`mrbbc_hash_new_blk`; the runtime
+  makes a fiber when the receiver is the builtin `Fiber`). `resume` and `yield` with up to 14 positional arguments pass the
+  argument vector (`mrbbc_fiber_resume`, `mrbbc_fiber_yield`), `alive?` its receiver (`mrbbc_fiber_alive`); the runtime raises
+  NoMethodError for any other receiver, and a program's own method of the name is dispatched first as for any send. `Fiber`
+  and `FiberError` (a StandardError) are core classes of the runtime.
+- Values: a fiber's first resume passes its arguments to the block (a block's parameter rules: one Array argument splats
+  over two parameters); a later resume's arguments are the value of the `Fiber.yield` that suspended it, and a yield's
+  arguments the value of the resume (none: nil; one: itself; more: an Array). The block's value is the last resume's.
+- Stacks: `MRBBC_FIBER_STACK` bytes (1 MiB by default, a compile-time `-D`), mapped with `mmap` at the first resume, with a
+  `PROT_NONE` guard page below. A stack is unmapped when its block returns or raises, or when the collector frees a
+  suspended fiber that nothing references.
+- The switch: on x86-64 ELF, `mrbbc_ctx_swap` (a few instructions of top-level asm: the callee-saved registers, MXCSR and
+  the x87 control word are pushed on the stack that is left and popped from the one entered); elsewhere, or built with
+  `-DMRBBC_FIBER_UCONTEXT=1`, `swapcontext`. Under AddressSanitizer the switch tells ASan about the stacks
+  (`__sanitizer_start_switch_fiber`).
+- Per-stack state: the runtime state that belongs to one stack is saved at each switch and loaded from the context entered
+  (`ExecCtx`): the collector's frame chain (`gc_top`), the helpers' protected values (each fiber has its own array), the
+  innermost protected region (`runtime_guard`, so a raise longjmps on its own stack only), the pending return or break, `$!`
+  and its stack, and the alias owner of the call being made.
+- Exceptions: the block runs inside `mrbbc_protect` on the fiber's stack. An error that leaves it ends the fiber (`alive?`
+  is false) and the resume raises it again in the resumer (the error's class and message, as every runtime error is
+  carried). A `break` out of the block is mruby's `break from proc-closure (LocalJumpError)`; a `return` is a LocalJumpError.
+  Errors are mruby's: `resuming dead fiber`, `attempt to resume the current fiber`, `double resume` (resuming a fiber that
+  is resuming another), `attempt to yield on a not resumed fiber` (FiberError), and `no block given` (ArgumentError) for
+  `Fiber.new` with none.
+- The collector: the running context's roots are the globals, as without fibers. The contexts switched out on the way to the
+  running one (its resumer, the resumer's resumer, up to the root) are always roots: their frame chains and saved values,
+  or, under `MRBBC_GC_CONSERVATIVE`, their stacks from the saved stack pointer to the top (the switch leaves the
+  callee-saved registers on the stack), and the conservative scan of the running stack ends at the running fiber's top.
+  A suspended fiber is traced through its `Fiber` object (an instance of `Fiber` whose hidden `fiber` ivar is a foreign
+  value with a mark function), so one that nothing references is collected, stack and all.
+- Not lowered: `Fiber#transfer`, `Fiber.current`, `resume` with a splat or keyword arguments, Enumerator's external
+  iteration. `Thread.current[]` is one table shared by every fiber (CRuby's is fiber-local), and a yield inside `inspect`
+  of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber faults on
+  the guard page past `MRBBC_FIBER_STACK`.
+- Tests: `fiber_basic.rb`, `fiber_nested_yield.rb` (the PPU pattern, a generator through `map`, a yield 30 calls deep),
+  `fiber_exception.rb` (rescue and ensure across a yield, an error through resume, nested fibers, the FiberErrors) and
+  `fiber_gc.rb` (fibers that allocate while others are suspended, and 200 dropped suspended fibers), and `rterr/fiber_dead.rb`,
+  `rterr/fiber_yield_root.rb`, `rterr/fiber_raise.rb`. The pinned mruby has mruby-fiber, so they compare with its output.
+  They pass in the three layouts, under `MRBBC_GC_THRESHOLD=1`, with `-DMRBBC_GC_CONSERVATIVE=1`, with
+  `-DMRBBC_FIBER_UCONTEXT=1` and under `-fsanitize=address`.
+
 ### The printed result
 
 The value a program prints is the value its `RETURN` returns, which mruby compiles from the last expression of the
@@ -1360,6 +1409,8 @@ same for a block or the main program, with its own wording), as does a rescue in
   Other Hash iterators, optional `find` defaults and `join` separators are not lowered. `Integer#<<` raises
   `NotImplementedError`; the lowered `<<` builtin covers Array and String receivers. String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
+- **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
+  shared by the fibers, and `transfer` and `Fiber.current` are not lowered.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 
