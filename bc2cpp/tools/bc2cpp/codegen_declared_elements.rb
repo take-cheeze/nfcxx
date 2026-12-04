@@ -432,9 +432,15 @@ class CodeGen
   # The C statement raising when `var` (an mrb_value) is not the declared element kind (and not nil, when nil_ok).
   def element_guard_statement(entry, var, nil_ok:, verb:)
     quote = ->(text) { text.gsub(/["\\]/) { |c| "\\#{c}" } }
+    subject = quote.call(entry[:subject] || "#{entry[:owner]}#@#{entry[:name]}[]")
+    declared = quote.call(entry[:text])
+    marker = "/* DECLARED_ELEMENT_GUARD #{entry[:marker] || "#{entry[:owner]}##{entry[:name]}"} #{verb} */\n"
+    if entry[:kind] == :integer
+      helper = nil_ok ? 'bc2cpp_declared_ivar_int_nil_violation' : 'bc2cpp_declared_ivar_int_violation'
+      return "  if (mrb_unlikely(!(mrb_integer_p(#{var})))) #{helper}(M, #{var}, \"#{subject}\", \"#{declared}\"); #{marker}"
+    end
     cond = case entry[:kind]
            when :float then "mrb_float_p(#{var})"
-           when :integer then "(mrb_integer_p(#{var}) || mrb_bigint_p(#{var}))"
            when :symbol then "mrb_symbol_p(#{var})"
            when :string then "mrb_string_p(#{var})"
            when :array then "mrb_array_p(#{var})"
@@ -442,9 +448,7 @@ class CodeGen
            when :class then exact_class_guard(owner_class_ptr_expr(entry[:klass]), var)
            end
     helper = nil_ok ? 'bc2cpp_declared_ivar_nil_violation' : 'bc2cpp_declared_ivar_violation'
-    "  if (mrb_unlikely(!(#{cond}))) " \
-      "#{helper}(M, #{var}, \"#{quote.call(entry[:subject] || "#{entry[:owner]}#@#{entry[:name]}[]")}\", " \
-      "\"#{quote.call(entry[:text])}\"); /* DECLARED_ELEMENT_GUARD #{entry[:marker] || "#{entry[:owner]}##{entry[:name]}"} #{verb} */\n"
+    "  if (mrb_unlikely(!(#{cond}))) #{helper}(M, #{var}, \"#{subject}\", \"#{declared}\"); #{marker}"
   end
 
   # DECLARED_LOOP_ELEMENT: the declared program-class element of an inlined Array loop's receiver (its one reaching
