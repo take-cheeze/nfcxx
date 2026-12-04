@@ -145,9 +145,15 @@ The patched file's class-variable guard now compiles with the rest of the file: 
 `Hash#map` with a block, and `Hash#to_a` are all lowered (`mrbbc_classvars.rb`, `mrbbc_lexical_consts.rb`,
 `mrbbc_hash_map.rb`, `mrbbc_range_slices.rb` for the run-time `to_a` contract). The production test compares the whole
 overlay-patched file's `build_cache_key` with CRuby's.
-The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is not compiled here;
-it is a constant-return body with no mrbbc-specific behaviour to test. Rails boot, PostgreSQL, Redis and the bundle
-are outside these checks; see `scripts/discourse-discover.sh` for the production boot discovery.
+The overlay's `0001` change (`MethodProfiler.ensure_discourse_instrumentation!` returns `false`) is compiled by
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_profiler.rb`: the pinned `upstream/method_profiler.rb` with the patch
+applied, the whole file, no method extracted or adapted. `production/profiler_entry.rb` runs a production request's
+calls (the guard twice, `start`/`stop`/`transfer`/`clear` with and without a carried profile, the callback registry,
+`Thread.current` by Symbol and String key, the monotonic clock, `GC.stat`, and the SQL logger's `Rails` NameError) and its
+output is compared with CRuby on the same patched file (3 layouts, default/stress GC). Timings are printed as their
+classes, never values. The String `class_eval` of `patch` is checked natively to stop the program with
+NotImplementedError. Rails boot, PostgreSQL, Redis and the bundle are outside these checks; see
+`scripts/discourse-discover.sh` for the production boot discovery.
 
 ## Site path and site title
 

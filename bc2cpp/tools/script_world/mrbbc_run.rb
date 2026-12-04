@@ -41,7 +41,7 @@ module ScriptWorldMrbbcRun
         actual = capture([executable, *args], chdir, input)
         if uncaught
           expected[1] = without_backtrace(expected[1])
-          actual[1] = without_backtrace(actual[1])
+          actual[1] = without_backtrace(actual[1], executable)
         end
         next if expected == actual
         bad += 1
@@ -77,8 +77,14 @@ module ScriptWorldMrbbcRun
     [out, err, status.exitstatus || "signal #{status.termsig}"]
   end
 
-  def self.without_backtrace(stderr)
-    stderr.lines.reject { |line| line.start_with?('trace (most recent call last)') || line.match?(/\A\t\[\d+\]/) }
-          .map { |line| line.sub(/\A(?:\S+?:\d+|\(unknown\):0)(?::in \w+)?: /, '') }.join
+  # An uncaught exception's report without its location: CRuby's "FILE:LINE:in 'Owner#meth': " prefix (or the older
+  # "in meth" form) and its "\tfrom" lines, mruby's trace lines, and the native executable's "PATH: " prefix (mrbrt.c
+  # prints its argv[0], the path it was started with). The message and the class in parentheses remain.
+  def self.without_backtrace(stderr, executable = nil)
+    stderr.lines.reject { |line| line.start_with?('trace (most recent call last)') || line.match?(/\A\t(?:\[\d+\]|from )/) }
+          .map do |line|
+            next line.delete_prefix("#{executable}: ") if executable && line.start_with?("#{executable}: ")
+            line.sub(/\A(?:\S+?:\d+|\(unknown\):0)(?::in (?:'[^']*'|\w+))?: /, '')
+          end.join
   end
 end

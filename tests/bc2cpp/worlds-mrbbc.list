@@ -15,3 +15,13 @@ pathb_ssa_blocks    1
 cpp_feature_report 1
 cpp_feature_checklist 1
 sycl_rewrite 1
+pathb_cil_emit      2
+pathb_ssa           2
+pathb_ssa_structurize 2
+pathb_spirv_kernel_emit 2
+pathb_wgsl_emit     1
+pathb_spirv_emit    2
+pathb_wasm_emit     2
+pathb_ir_opt        1
+pathb_borrowck      4
+llvm_to_pathb       2

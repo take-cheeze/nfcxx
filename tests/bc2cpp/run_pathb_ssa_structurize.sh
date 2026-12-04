@@ -14,6 +14,43 @@
 # Needs Ruby 4.0 with the prism and rbs gems, rake, a C/C++ compiler, bison and make. Without them it prints a skip.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends). The runner gives every case an empty stdin.
+world_cases() {
+  # The SSA inputs, from the IR of the repository (the unmodified pathb-ssa.rb under CRuby; an IR it cannot convert has none).
+  ssa=build/bc2cpp/pathb_ssa_structurize
+  rm -rf "$ssa"; mkdir -p "$ssa"
+  for ir in $(find tests/pathb-ir tests/gpu/device -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
+    n=$(basename "$ir" .ir)
+    "${RUBY:-ruby}" scripts/pathb-ssa.rb "$ir" > "$ssa/$n.ssa" 2>/dev/null || rm -f "$ssa/$n.ssa"
+  done
+  printf '(' > "$ssa/malformed_open.ssa"                       # an unbalanced "(": malformed SSA (status 1)
+  printf '(ssa-function' > "$ssa/malformed_trunc.ssa"           # a form that never closes (status 1)
+  : > "$ssa/empty.ssa"                                          # no forms: nothing written
+  for f in $(find "$ssa" -name '*.ssa' | LC_ALL=C sort); do
+    echo "$f"
+  done
+  for f in $(find "$ssa" -name '*.ssa' | LC_ALL=C sort | head -20); do
+    echo "--verbose $f"
+  done
+  echo "-"                                    # stdin (empty): no forms
+  echo "--verbose -"
+  echo "$ssa/no_such_file.ssa"                # a missing file: main reports it (status 1)
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_ssa_structurize: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/pathb_ssa_structurize.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-ssa-structurize.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "$(ls -S "$ssa"/*.ssa | head -1)" --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_ssa_structurize: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_ssa_structurize"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-ssa-structurize: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -35,30 +72,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-ssa-structurize: building the probe mrbc failed"; exit 1; }
 
-# The SSA inputs, from the IR of the repository (the unmodified pathb-ssa.rb under CRuby; an IR it cannot convert has none).
-ssa=build/bc2cpp/pathb_ssa_structurize
-rm -rf "$ssa"; mkdir -p "$ssa"
-for ir in $(find tests/pathb-ir tests/gpu/device -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-  n=$(basename "$ir" .ir)
-  ruby scripts/pathb-ssa.rb "$ir" > "$ssa/$n.ssa" 2>/dev/null || rm -f "$ssa/$n.ssa"
-done
-printf '(' > "$ssa/malformed_open.ssa"                       # an unbalanced "(": malformed SSA (status 1)
-printf '(ssa-function' > "$ssa/malformed_trunc.ssa"           # a form that never closes (status 1)
-: > "$ssa/empty.ssa"                                          # no forms: nothing written
-
-# The cases, one command line each. The runner gives every case an empty stdin.
 cases=build/bc2cpp/pathb_ssa_structurize.cases
-{
-  for f in $(find "$ssa" -name '*.ssa' | LC_ALL=C sort); do
-    echo "$f"
-  done
-  for f in $(find "$ssa" -name '*.ssa' | LC_ALL=C sort | head -20); do
-    echo "--verbose $f"
-  done
-  echo "-"                                    # stdin (empty): no forms
-  echo "--verbose -"
-  echo "$ssa/no_such_file.ssa"                # a missing file: main reports it (status 1)
-} > "$cases"
+world_cases > "$cases"
 
 log=build/bc2cpp/pathb_ssa_structurize.log
 bench=${PATHB_SSA_STRUCTURIZE_BENCH:-$(ls -S "$ssa"/*.ssa | head -1)}

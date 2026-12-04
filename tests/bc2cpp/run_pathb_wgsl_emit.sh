@@ -17,6 +17,45 @@
 # world's cases show no divergence without it.
 cd "$(dirname "$0")/../.."
 root=$PWD
+# The cases, one command line each (both backends: world_cases > FILE). A line starting with ! is an uncaught exception.
+world_cases() {
+  # The cases, one command line each. The runner gives every case an empty stdin.
+  manifest=build/bc2cpp/pathb_wgsl_emit.man # written by the cases with --manifest (the runner compares only the streams and status)
+  device=tests/gpu/sycl/vecadd_device.ir    # the one device kernel IR in the repo: WGSL out, with a manifest
+    for ir in $(find tests/pathb-ir -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
+      echo "$ir"
+    done
+    echo "$device"
+    echo "--narrow-i64 $device"
+    echo "--manifest=$manifest $device"
+    echo "--narrow-i64 --manifest=$manifest $device"
+    echo "--manifest=$manifest tests/pathb-ir-opt/prune.ir" # a refusal (status 3) after the manifest path is set
+    echo "tests/pathb-ir-opt/prune.ir"                     # refused: address of function fp_target
+    for ir in $(find tests/mruby/pathb-edge tests/mruby/pathb-cil-edge -name '*.ir' | LC_ALL=C sort); do
+      echo "$ir" # malformed IR: each one an error (status 1)
+    done
+    echo "--narrow-i64"                                    # no file: the runner's empty stdin
+    echo "-"                                               # stdin, explicitly
+    echo "--bogus $device"                                 # the usage line, status 1
+    echo "--manifest $device"                              # --manifest without =: the usage line
+    echo "!tests/pathb-ir/no_such_file.ir"                 # an uncaught exception: the report without its backtrace
+    echo "!--manifest= $device"                            # an empty manifest path: File.open("") raises
+}
+# The native route (tests/bc2cpp/run_worlds.rb --backend mrbbc): the script is the program, compiled by mrbbc, and the same
+# cases are compared with CRuby on it. It needs no world checkout or rake.
+if [ "${SCRIPT_WORLD_BACKEND:-cpp}" = mrbbc ]; then
+  ruby_bin=${BC2CPP_RUBY:-ruby}
+  "$ruby_bin" -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
+    { echo "FAIL mrbbc pathb_wgsl_emit: needs Ruby 4.0, have $("$ruby_bin" -e 'print RUBY_VERSION')"; exit 1; }
+  mkdir -p build/bc2cpp
+  cases=build/bc2cpp/pathb_wgsl_emit.mrbbc.cases
+  RUBY=$ruby_bin world_cases > "$cases"
+  "$ruby_bin" "$root/bc2cpp/tools/script_world/compiled_run.rb" --backend mrbbc --script scripts/pathb-wgsl-emit.rb \
+    --tail 'rc = main(ARGV)\nexit(rc) if rc != 0\n' --entry 'main(ARGV)' --cases "$cases" \
+    --bench "tests/pathb-ir/eh_libstdcxx_throw.ir" --bench-status 0 --repeat 1 --chdir "$root" || { echo "FAIL mrbbc pathb_wgsl_emit: the cases differ"; exit 1; }
+  echo "PASS mrbbc pathb_wgsl_emit"
+  exit 0
+fi
 . tests/bc2cpp/fetch.sh
 command -v ruby >/dev/null || { echo "SKIP bc2cpp pathb-wgsl-emit: ruby not installed"; exit 0; }
 ruby -e 'exit Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")' ||
@@ -38,30 +77,8 @@ jobs=$(nproc 2>/dev/null || echo 4)
   rake -j"$jobs") > build/bc2cpp/mrbc.log 2>&1 ||
   { tail -20 build/bc2cpp/mrbc.log; echo "FAIL bc2cpp pathb-wgsl-emit: building the probe mrbc failed"; exit 1; }
 
-# The cases, one command line each. The runner gives every case an empty stdin.
 cases=build/bc2cpp/pathb_wgsl_emit.cases
-manifest=build/bc2cpp/pathb_wgsl_emit.man # written by the cases with --manifest (the runner compares only the streams and status)
-device=tests/gpu/sycl/vecadd_device.ir    # the one device kernel IR in the repo: WGSL out, with a manifest
-{
-  for ir in $(find tests/pathb-ir -maxdepth 1 -name '*.ir' | LC_ALL=C sort); do
-    echo "$ir"
-  done
-  echo "$device"
-  echo "--narrow-i64 $device"
-  echo "--manifest=$manifest $device"
-  echo "--narrow-i64 --manifest=$manifest $device"
-  echo "--manifest=$manifest tests/pathb-ir-opt/prune.ir" # a refusal (status 3) after the manifest path is set
-  echo "tests/pathb-ir-opt/prune.ir"                     # refused: address of function fp_target
-  for ir in $(find tests/mruby/pathb-edge tests/mruby/pathb-cil-edge -name '*.ir' | LC_ALL=C sort); do
-    echo "$ir" # malformed IR: each one an error (status 1)
-  done
-  echo "--narrow-i64"                                    # no file: the runner's empty stdin
-  echo "-"                                               # stdin, explicitly
-  echo "--bogus $device"                                 # the usage line, status 1
-  echo "--manifest $device"                              # --manifest without =: the usage line
-  echo "!tests/pathb-ir/no_such_file.ir"                 # an uncaught exception: the report without its backtrace
-  echo "!--manifest= $device"                            # an empty manifest path: File.open("") raises
-} > "$cases"
+world_cases > "$cases"
 
 log=build/bc2cpp/pathb_wgsl_emit.log
 bench=${PATHB_WGSL_BENCH_IR:-tests/pathb-ir/eh_libstdcxx_throw.ir}

@@ -213,6 +213,22 @@ then the Array map loop, so the result is an Array of the block's values. 4 case
 The production overlay's class-variable guard (`0002`) now compiles: `mrbbc_discourse_production.rb` compiles the whole
 patched file, guard included, and its `build_cache_key` matches CRuby's (48 comparisons).
 
+The other production overlay (`0001`, the method profiler off) compiles whole too: `tests/bc2cpp/mrbbc_discourse_profiler.rb`
+applies it to the pinned `lib/method_profiler.rb` (vendored in `tests/mrbbc/discourse/upstream`, in `manifest.json`) and
+compiles every method of the patched file. The request path it runs (`start`, `stop`, `transfer`, `clear`, the guard the
+overlay turns off, the callback registry, and the debugging-only SQL logger, whose `Rails` is a NameError in both) matches
+CRuby in three layouts with default/stress GC. It needed of the closed world:
+- `Thread.current`: the one thread, whose `[]` and `[]=` are its fiber-locals (Symbol keys; a String is interned).
+- `Process.clock_gettime` with `Process::CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_PROCESS_CPUTIME_ID` (a Float of seconds).
+- `GC.stat`: a Hash of `count`, `heap_live_slots` and `total_allocated_objects` (the collector's own counts).
+  These three are the classes only when the program defines no class of the name.
+- `class_eval`, `module_eval` and `instance_eval` of a String lower to a run-time NotImplementedError (a closed world has no
+  eval): the SQL, Redis and HTTP patches a production build never installs compile, and a call stops the program. The test
+  checks that natively; the runtime's NotImplementedError is never rescued.
+- A send whose receiver is a constant the program never defines, directly or through a chain of sends (`Rails.logger.warn`),
+  is lowered as a run-time refusal instead of a compile-time one: the constant's NameError comes first. A constant the
+  runtime has (a core class) then refuses with NotImplementedError rather than running a method the lowering lacks.
+
 `tests/bc2cpp/mrbbc_encoding.rb` covers limited encodings: a String carries an encoding tag (`MStr.enc`: UTF-8, ASCII-8BIT or
 US-ASCII; every constructor makes UTF-8, since the allocator zeroes the tag). `force_encoding` retags the receiver's bytes
 (BINARY and ASCII are aliases, names are case-insensitive, an unknown name is an ArgumentError), and `valid_encoding?` checks

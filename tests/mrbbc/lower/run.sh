@@ -17,6 +17,7 @@
 # A program that is refused never reaches the emitter, so a refusal is not a silent miscompile.
 #
 #   tests/mrbbc/lower/run.sh
+# MRBBC_LOWER_ONLY=PATTERN runs only the programs whose name (without .rb) matches the shell pattern.
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address).
@@ -24,7 +25,9 @@
 # for an uncaught error, its last stderr line after the "file:line: " prefix) instead of the pinned mruby's run. It is for a
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
-# same result for a public method), checked by hand where the rewrite does not apply.
+# same result for a public method), checked by hand where the rewrite does not apply. Two more kinds: a program whose
+# value the runtime takes from CRuby where mruby differs (int_invert_big, ary_splice, format_more: CRuby's value), and a
+# String inspect with a \xNN escape (CRuby's upper-case hex, otherwise the pinned mruby's run).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -107,6 +110,7 @@ fail=0
 n=0
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym"; do
   base=$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
   value_ref "$rb" "$work/$base.ref.rb"
   if ! report=$("$work/lower" --report-all "$work/$base.rite" 2> /dev/null) || [ -n "$report" ]; then
@@ -128,6 +132,7 @@ done
 nr=0
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
   "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
   if [ -f "${rb%.rb}.want" ]; then
@@ -148,6 +153,7 @@ done
 ne=0
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $base: mrbc refused the program"; fail=1; continue; }
   "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
   ne=$((ne + 1))
