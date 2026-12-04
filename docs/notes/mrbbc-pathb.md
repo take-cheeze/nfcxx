@@ -922,6 +922,22 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   a superclass that is not a class is `superclass must be a Class (V given)` (TypeError). The names of the core classes
   are refused (NotImplementedError at run time), except Object, which GETCONST gives as the root class.
 - Method lookup walks the superclass chain: the class of the receiver, its superclass, ..., Object last (`find_chain`).
+  Each class is followed by the modules it includes (see `include` below).
+- `include M1, M2` (a self call in a class or module body, the main program's include into Object, or `C.include(M)`;
+  `mrbbc_include`) records the modules on the class (`MClass.incs`), the arguments from the last to the first, as Ruby does.
+  The lookup (`find_chain`) visits a class's own methods, then its modules (the last included first, each before the modules
+  it includes itself), then the superclass: Ruby's ancestors (`mro_of`). The lookup reads the module, so a def added to it
+  after the include is found. A module self's ancestors already have is skipped, and one whose ancestors have self is
+  `cyclic include detected` (ArgumentError); an argument that is not a module is `wrong argument type C (expected Module)`
+  (TypeError). `is_a?`, `kind_of?`, `===` and `rescue` take an included module; `Module#include?` and `Module#ancestors`
+  (Object, then a Kernel module value, then BasicObject, as in mruby; refused for the builtin classes that include
+  Comparable or Enumerable) answer from the same list. A constant is looked up in the lexical scopes, then the ancestors of
+  the innermost class (its superclasses and included modules), then Object (`anc_const`); `C::X` also takes an ancestor's.
+- `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
+  (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods
+  (`MObj.ext`, a hidden class whose `exts` lists them, read by `find_obj_sdef`). The value is the receiver.
+- `instance_of?` (`mrbbc_reflect`, `MRBBC_R_INSTANCE_OF`) is the exact class; an argument that is not a class or module is
+  mruby's `V is not class/module` (TypeError).
   A self call (`mrbbc_find`), an explicit receiver (`mrbbc_find_send`) and the initialize of `new` (`mrbbc_find_init`) all
   use it. An explicit receiver that reaches a top-level def (Object's, private in mruby) is a NoMethodError.
 - `TCLASS a`: R[a] = Object at the top level, the class body's self in a class body (a method or a block is refused).
@@ -960,7 +976,12 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   the name. A name known at run time is tested in turn against each program name and each builtin of that arity, and a
   call with no match is `mrbbc_send_fail_dyn`: NoMethodError; under public_send a top-level def is private; a builtin name
   the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
-  name with a block, a splat or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+  name with a block or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+- A splat (`send(*DISPATCH[op])`, `__send__(name, *args)`, `public_send(*a)`: R[a+1] is the Array [name, args...]) runs
+  the program method of the name on the receiver (`mrbbc_send_splat`: the lookup of send or public_send, then
+  `mrbbc_user_call` with the other elements as the arguments and the call's block); with none, a builtin of no argument or of
+  one is tried by the name (`mrbbc_splat_shift` gives the name and the count), and any other name is `mrbbc_send_fail_dyn`'s
+  error. An empty splat is `wrong number of arguments (given 0, expected 1+)` (ArgumentError).
 - `instance_variable_get`, `instance_variable_set` and `instance_variable_defined?` (`mrbbc_ivar_dyn`) and `const_get`
   (`mrbbc_const_get`, a path such as `A::B`) take a name value on any receiver. `respond_to?` of a name the program does not
   define is false; of a builtin name it is refused (NotImplementedError at run time).
@@ -968,7 +989,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   a `.want` file (see tests/mrbbc/lower/run.sh) instead of a run of that build.
 - `new` (`SEND0` or `SEND` of a class): `mrbbc_alloc` makes the instance (an object of the class, its ivars empty), its
   `initialize` runs with the arguments (`mrbbc_find_init`: when the class has none, no argument is allowed and the
-  message is mruby's ArgumentError), and the instance is the value.
+  message is mruby's ArgumentError), and the instance is the value. `new` with a splat (`APU.new(conf, cpu, *spec)`) builds
+  its argument vector from the Array (`mrbbc_splat_argv`, the instance first); the builtin Class, Hash and Array, whose new
+  is lowered for a fixed count, are refused there at run time (`mrbbc_alloc_splat`).
 - `GETIV a b` and `SETIV a b` (`mrbbc_getiv`, `mrbbc_setiv`): self's instance variable Syms[b] (an object or a class; nil
   for an unset one). The top level's self is the main object (`mrbbc_main_object`, R(0) of the main program): an instance
   of Object that prints as `main`, so its ivars, `self`, and the reflection of an implicit receiver work as in a method.
@@ -982,7 +1005,10 @@ same way: the cbase is nil there too, so the class is defined under the body's s
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,
 called on self R(0). `mrbbc_find_super` looks from `owners[N]`, the class the TDEF of method N named (Object for a
-top-level def, recorded by `mrbbc_def` and `mrbbc_def_in`), through the superclass chain of that class. The arguments are
+top-level def, recorded by `mrbbc_def` and `mrbbc_def_in`), through the superclass chain of that class. When the owner is a
+module, or a class that includes modules, the lookup is the next of self's ancestors (`mro_of`) after the owner, so a
+class's `super` reaches its modules and a module's `super` the next module or the superclass; a module that self's class
+does not include (one the object extends) continues at self's class. The arguments are
 R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `super { }` or the method's own block
 (`super` with no arguments in a method without parameters copies R(1), where the caller leaves the block).
 

@@ -339,7 +339,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_POSITIVE_P, MRBBC_M_NEGATIVE_P, MRBBC_M_NONZERO_P,
                     MRBBC_M_TO_A, MRBBC_M_VALID_ENCODING_P, MRBBC_M_INVERT, MRBBC_M_ENCODING, MRBBC_M_ZERO_P, MRBBC_M_TO_F, MRBBC_M_INFINITE_P, MRBBC_M_UMINUS, MRBBC_M_NAN_P, MRBBC_M_TRUNCATE, MRBBC_M_CLEAR, MRBBC_M_SHIFT, MRBBC_M_KEYS, MRBBC_M_VALUES, MRBBC_M_SORT, MRBBC_M_TALLY, MRBBC_M_UNIQ, MRBBC_M_EVEN_P, MRBBC_M_ODD_P,
                     MRBBC_M_CHR, MRBBC_M_MIN, MRBBC_M_FLATTEN, MRBBC_M_COMPACT, MRBBC_M_CHARS, MRBBC_M_BYTES, MRBBC_M_UPLUS, MRBBC_M_COUNT,
-                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT };
+                    MRBBC_M_CURRENT, MRBBC_M_STAT, MRBBC_M_EACH_INDEX, MRBBC_M_BIT_LENGTH, MRBBC_M_SPLIT,
+                    MRBBC_M_ANCESTORS };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -397,8 +398,8 @@ void mrbbc_str_sub(MV *dst, const MV *recv, const MV *pat, const MV *repl, int g
 void mrbbc_str_scan(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
-/* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, and respond_to?. */
-enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO };
+/* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, respond_to? and instance_of?. */
+enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO, MRBBC_R_INSTANCE_OF };
 enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
@@ -491,10 +492,23 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
 enum mrbbc_match_global { MRBBC_MG_MATCH = -1, MRBBC_MG_PRE = -2, MRBBC_MG_POST = -3, MRBBC_MG_LAST_GROUP = -4 };
 void mrbbc_match_global(MV *dst, int which);
 
-/* dst = recv.is_a?(arg) or recv.respond_to?(arg) (which: enum mrbbc_reflection). is_a? takes a class or a module (a
- * module is never an ancestor: include is not lowered); respond_to? answers for a name the program defines (true, as
- * mruby's public top-level defs are) and is an error for any other name, since the builtin names are not listed. */
+/* dst = recv.is_a?(arg), recv.respond_to?(arg) or recv.instance_of?(arg) (which: enum mrbbc_reflection). is_a? takes a
+ * class or a module (a module is an ancestor when the class or a superclass includes it, see mrbbc_include); respond_to?
+ * answers for a name the program defines (true, as mruby's public top-level defs are) and is an error for any other name,
+ * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+/* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
+void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
+/* send, __send__ (pub 0) and public_send (pub 1) of a splat: ary is [name, args...]. The program method of the name on recv
+ * runs with the other elements as its arguments and blk as its block, its value in *ret, and the result is 1; 0 when no
+ * program method of recv has the name (the caller then tries the builtins, see mrbbc_splat_shift). */
+int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub);
+/* The name of a splat send (ary[0], into *name) and its first argument (ary[1], into *arg1, when there is one); the count of
+ * the arguments after the name. An empty splat is mruby's ArgumentError (given 0, expected 1+). */
+long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary);
+/* new with a splat: the instance of cls in *dst (mrbbc_alloc), refusing the builtin classes whose new takes arguments the
+ * lowering runs only with a fixed count (Class, Hash, Array). */
+void mrbbc_alloc_splat(MV *dst, const MV *cls);
 
 /* Method names known at run time (mrbrt.c, "Method names known only at run time"). mrbbc_name_is is true when the name
  * value (a Symbol or a String, a TypeError for any other) is the name s. mrbbc_find_any is send's lookup: the method of

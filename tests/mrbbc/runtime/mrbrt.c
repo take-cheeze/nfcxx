@@ -205,12 +205,17 @@ typedef struct MClass {
   int anon;             /* a Struct class not yet named by a constant */
   const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
   long nsmembers;
+  /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
+   * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
+  struct MClass **incs, **exts;
+  long ninc, capinc, next_, capext;
 } MClass;
 
 typedef struct MObj {
   MClass *cls;
   MIvar *ivars;
   MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
+  struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
 } MObj;
 
 static MClass *object_cls(void);
@@ -221,6 +226,9 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
+static MClass *class_of_value(const MV *v);
+static int is_main_object(const MV *v);
+static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
 static int host_argc;
 static char **host_argv;
@@ -722,7 +730,24 @@ static int check_arity(const MDef *d, long argc, long kw) {
 static MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
 static MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 
-/* The first method of the name on c or its superclasses (every chain ends at Object). where gets the class it is found in. */
+/* The method of the name in the modules c includes (mrbbc_include): the last included first, each module before the modules it
+ * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...). where gets the module it is found in. */
+static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
+  long i;
+  for (i = c->ninc; i-- > 0;) {
+    MClass *m = c->incs[i];
+    MDef *d = find_def(m->defs, name);
+    if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, &m);
+    if (d != NULL) {
+      if (where != NULL) *where = m;
+      return d;
+    }
+  }
+  return NULL;
+}
+
+/* The first method of the name on c, the modules it includes, or its superclasses (every chain ends at Object). where gets the
+ * class (or module) it is found in. */
 static MDef *find_chain(MClass *c, const char *name, MClass **where) {
   for (; c != NULL; c = c->super) {
     MDef *d = find_def(c->defs, name);
@@ -730,8 +755,57 @@ static MDef *find_chain(MClass *c, const char *name, MClass **where) {
       if (where != NULL) *where = c;
       return d;
     }
+    if (c->ninc != 0 && (d = find_in_incs(c, name, where)) != NULL) return d;
   }
   return NULL;
+}
+
+/* The ancestors of c that a method lookup visits, in order (Ruby's ancestors): each class, then the modules it includes (the
+ * last included first, each followed by its own modules; a module already listed for the same class is not listed again),
+ * then its superclass. The list is a malloc'ed vector (the caller frees it) of *n classes. */
+static void mro_push(MClass ***v, long *n, long *cap, MClass *c) {
+  if (*n == *cap) {
+    long ncap = *cap ? 2 * *cap : 16;
+    MClass **p = realloc(*v, (size_t)ncap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *v = p;
+    *cap = ncap;
+  }
+  (*v)[(*n)++] = c;
+}
+static void mro_expand(MClass ***v, long *n, long *cap, long from, MClass *c) {
+  long i, j;
+  for (i = c->ninc; i-- > 0;) {
+    MClass *m = c->incs[i];
+    int seen = 0;
+    for (j = from; j < *n && !seen; j++) seen = (*v)[j] == m;
+    if (seen) continue;
+    mro_push(v, n, cap, m);
+    mro_expand(v, n, cap, from, m);
+  }
+}
+static MClass **mro_of(MClass *c, long *n) {
+  MClass **v = NULL;
+  long cap = 0;
+  *n = 0;
+  for (; c != NULL; c = c->super) {
+    long from = *n;
+    mro_push(&v, n, &cap, c);
+    mro_expand(&v, n, &cap, from, c);
+  }
+  return v;
+}
+
+/* Whether c is m or has m among its ancestors (its superclasses and the modules it and they include). */
+static int has_ancestor(MClass *c, MClass *m) {
+  for (; c != NULL; c = c->super) {
+    long i;
+    if (c == m) return 1;
+    for (i = 0; i < c->ninc; i++) {
+      if (has_ancestor(c->incs[i], m)) return 1;
+    }
+  }
+  return 0;
 }
 
 /* ALIAS copies the current method entry and arity. Its invocation uses the installing class for super lookup,
@@ -814,10 +888,107 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
   mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
 }
 
-/* The singleton method of the name on an object (its own list only: an object's singleton class has no superclass chain). */
+/* The singleton method of the name on an object: its own list, then the modules it extends (the last extended first). */
 static MDef *find_obj_sdef(const MV *recv, const char *name) {
+  MDef *d;
+  MClass *x;
+  long i;
   if (tag_of(recv) != MRBBC_OBJ) return NULL;
-  return find_def(obj_of(recv)->sdefs, name);
+  d = find_def(obj_of(recv)->sdefs, name);
+  if (d != NULL || (x = obj_of(recv)->ext) == NULL) return d;
+  for (i = x->next_; i-- > 0;) {
+    MClass *m = x->exts[i];
+    d = find_def(m->defs, name);
+    if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, NULL);
+    if (d != NULL) return d;
+  }
+  return NULL;
+}
+
+/* Whether the singleton of v extends the module m: an object's extend, or a class's (or a superclass's) extend. */
+static int extends_module(const MV *v, MClass *m) {
+  MClass *c;
+  long i;
+  if (tag_of(v) == MRBBC_OBJ) {
+    c = obj_of(v)->ext;
+    for (i = 0; c != NULL && i < c->next_; i++) {
+      if (has_ancestor(c->exts[i], m)) return 1;
+    }
+    return 0;
+  }
+  if (tag_of(v) != MRBBC_CLS) return 0;
+  for (c = cls_of(v); c != NULL; c = c->super) {
+    for (i = 0; i < c->next_; i++) {
+      if (has_ancestor(c->exts[i], m)) return 1;
+    }
+  }
+  return 0;
+}
+
+static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m) {
+  if (*n == *cap) {
+    long ncap = *cap ? 2 * *cap : 4;
+    MClass **p = realloc(*v, (size_t)ncap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    *v = p;
+    *cap = ncap;
+  }
+  (*v)[(*n)++] = m;
+}
+
+/* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
+ * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
+ * included from the last to the first, so the first is the nearest after recv (Ruby's order). include puts a module in the
+ * method lookup of recv's instances, after the class's own methods and before its superclass; a module that recv's ancestors
+ * already have is skipped, and a module that has recv among its own ancestors is a cyclic include (ArgumentError). The main
+ * object's include is Object's. extend puts the module's methods in recv's singleton: a class's class methods (inherited by
+ * its subclasses), or an object's own methods. Later defs of the module are seen too: the lookup reads the module. The value
+ * is recv. */
+void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which) {
+  long k;
+  MV self = *recv;
+  MClass *target = NULL;
+  if (which == 0) {
+    if (tag_of(&self) == MRBBC_CLS) target = cls_of(&self);
+    else if (is_main_object(&self)) target = object_cls();
+    else no_method("include", &self);
+  } else if (tag_of(&self) != MRBBC_CLS && tag_of(&self) != MRBBC_OBJ) {
+    mrbbc_raise("NotImplementedError", "extend of a value that is not a class or an object is not lowered yet");
+  }
+  if (argc == 0) {
+    mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  }
+  for (k = 1; k <= argc; k++) {
+    if (tag_of(&argv[k]) != MRBBC_CLS || !cls_of(&argv[k])->is_module) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "wrong argument type %s (expected Module)",
+               tag_of(&argv[k]) == MRBBC_CLS ? "Class" : class_name(&argv[k]));
+      mrbbc_raise("TypeError", msg);
+    }
+  }
+  check_mutable(&self);
+  for (k = argc; k >= 1; k--) {
+    MClass *m = cls_of(&argv[k]);
+    if (which == 0) {
+      if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
+      if (has_ancestor(target, m)) continue;
+      cls_list_add(&target->incs, &target->ninc, &target->capinc, m);
+    } else if (tag_of(&self) == MRBBC_CLS) {
+      MClass *c = cls_of(&self);
+      if (extends_module(&self, m)) continue;
+      cls_list_add(&c->exts, &c->next_, &c->capext, m);
+    } else {
+      MObj *o = obj_of(&self);
+      if (extends_module(&self, m)) continue;
+      if (o->ext == NULL) {
+        MClass *x = gc_alloc(GC_CLS, sizeof *x);
+        x->key = x->name = "";
+        o->ext = x;
+      }
+      cls_list_add(&o->ext->exts, &o->ext->next_, &o->ext->capext, m);
+    }
+  }
+  *dst = self;
 }
 
 /* A def or attr_* in a `class << obj` body (self is recv): a singleton method of recv whose visibility is the body's mode, as
@@ -830,11 +1001,19 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
   set_def_mode(d, mode);
 }
 
-/* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. */
+/* The singleton method of the name on c or its superclasses: a subclass inherits the class methods of its superclass. The
+ * modules a class extends (mrbbc_include) follow its own singleton methods, the last extended first. */
 static MDef *find_sdef_chain(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {
     MDef *d = find_def(c->sdefs, name);
+    long i;
     if (d != NULL) return d;
+    for (i = c->next_; i-- > 0;) {
+      MClass *m = c->exts[i];
+      d = find_def(m->defs, name);
+      if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, NULL);
+      if (d != NULL) return d;
+    }
   }
   return NULL;
 }
@@ -908,6 +1087,21 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
      * Module and Object, so a top-level def is found too) */
     if (owner != NULL) d = find_sdef_chain(owner->super, name);
     if (d == NULL) d = find_chain(object_cls(), name, NULL);
+  } else if (owner != NULL && (owner->is_module || owner->ninc != 0)) {
+    /* a method of a module, or of a class that includes modules: the next of self's ancestors (Ruby's method resolution
+     * order) after the owner. A module that self's class does not include (one the object extends) continues at the class. */
+    MClass *from = class_of_value(self);
+    long n = 0, i, at = -1;
+    MClass **mro = from != NULL ? mro_of(from, &n) : NULL;
+    for (i = 0; i < n && at < 0; i++) {
+      if (mro[i] == owner) at = i;
+    }
+    if (at < 0 && !owner->is_module) {
+      d = find_chain(owner->super, name, NULL);
+    } else {
+      for (i = at + 1; i < n && d == NULL; i++) d = find_def(mro[i]->defs, name);
+    }
+    free(mro);
   } else if (owner != NULL) {
     d = find_chain(owner->super, name, NULL);
   }
@@ -1139,6 +1333,27 @@ static MClass *core_class(const char *name) {
 }
 
 /* Foo::X: a constant of the class (or module) cbase, else a class named Foo::X; NameError when neither is defined */
+/* A constant of the ancestors of c after c itself (the superclasses and the included modules, Object excluded: the caller
+ * looks there). 0 when none has it. */
+static int anc_const(MV *dst, MClass *c, const char *name) {
+  long n = 0, i;
+  MClass **mro;
+  int hit = 0;
+  if (c == NULL || ((c->super == NULL || c->super == object_cls()) && c->ninc == 0)) return 0;
+  mro = mro_of(c, &n);
+  for (i = 1; i < n && !hit; i++) {
+    MConst *e;
+    if (mro[i] == object_cls()) break;
+    e = const_find(mro[i], name);
+    if (e != NULL) {
+      *dst = e->val;
+      hit = 1;
+    }
+  }
+  free(mro);
+  return hit;
+}
+
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   MClass *c, *core;
   MConst *e;
@@ -1160,6 +1375,7 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
   /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
   if ((core = core_class(full)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
+  if (anc_const(dst, cls_of(cbase), name)) return;
   {
     char msg[600];
     snprintf(msg, sizeof msg, "uninitialized constant %s", full);
@@ -1233,6 +1449,8 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
       n = strlen(path);
     }
   }
+  /* then the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
+  if (anc_const(dst, find_full(scope), name)) return;
   mrbbc_getconst(dst, name);
 }
 
@@ -4907,7 +5125,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
  * and rooted by the collector (mark_roots). core_class exposes only the supported subset as constants.
  * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
-static MClass *basic_cls;
+static MClass *basic_cls, *kernel_mod;
 
 static MClass *basic_object_cls(void) {
   if (basic_cls == NULL) {
@@ -4916,6 +5134,39 @@ static MClass *basic_object_cls(void) {
     basic_cls = c;
   }
   return basic_cls;
+}
+
+/* Module#ancestors of a class or module (Ruby's method resolution order, mro_of): Object is followed by Kernel (a module
+ * value only ancestors gives) and BasicObject, as in mruby. The builtin classes that include Comparable or Enumerable in
+ * mruby are not lowered. */
+static MV ancestors_of(const MV *recv) {
+  MClass **mro, *c;
+  long n = 0, i;
+  MV out;
+  if (tag_of(recv) != MRBBC_CLS) no_method("ancestors", recv);
+  for (c = cls_of(recv); c != NULL; c = c->super) {
+    if (c == builtin_cls(BC_NUMERIC) || c == builtin_cls(BC_STRING) || c == builtin_cls(BC_ARRAY) ||
+        c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRUCT))
+      mrbbc_raise("NotImplementedError", "ancestors of this builtin class is not lowered yet");
+  }
+  if (kernel_mod == NULL) {
+    c = gc_alloc(GC_CLS, sizeof *c);
+    c->key = c->name = "Kernel";
+    c->is_module = 1;
+    kernel_mod = c;
+  }
+  (void)basic_object_cls();
+  mro = mro_of(cls_of(recv), &n);
+  out = new_ary_value(n + 2);
+  for (i = 0; i < n; i++) {
+    set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, mro[i]);
+    if (mro[i] == object_cls()) {
+      set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, kernel_mod);
+      set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, basic_cls);
+    }
+  }
+  free(mro);
+  return out;
 }
 
 /* Encoding objects: one per encoding (ASCII_8BIT is BINARY too), each an instance of Encoding with its name in @name. They are
@@ -6099,6 +6350,16 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     *dst = bool_value(same_value(recv, arg));
     return;
   }
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_CLS) {
+    /* Module#include?: the module is one the class (or module), a superclass or an included module includes */
+    if (tag_of(arg) != MRBBC_CLS || !cls_of(arg)->is_module) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "wrong argument type %s (expected Module)", tag_of(arg) == MRBBC_CLS ? "Class" : class_name(arg));
+      mrbbc_raise("TypeError", msg);
+    }
+    *dst = bool_value(cls_of(recv) != cls_of(arg) && has_ancestor(cls_of(recv), cls_of(arg)));
+    return;
+  }
   if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_HASH) {
     /* Hash#include?: key? (a key eql? to the argument) */
     *dst = bool_value(hash_index(hash_of(recv), arg) >= 0);
@@ -6990,6 +7251,47 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
   no_method(name, recv);
 }
 
+int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
+  char buf[256];
+  const char *key;
+  const MAry *a;
+  MV *argv;
+  long k, n;
+  int id;
+  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  a = ary_of(ary);
+  if (a->len == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  key = name_cstr(&a->items[0], buf, sizeof buf);
+  n = a->len - 1;
+  id = pub ? mrbbc_find_send(recv, key, n, 0) : mrbbc_find_any(recv, key, n, 0);
+  if (id < 0) return 0;
+  argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
+  a = ary_of(ary);
+  argv[0] = *recv;
+  for (k = 0; k < n; k++) argv[k + 1] = a->items[k + 1];
+  /* the vector is a root of the caller's frame while the method runs (as mrbbc_splat_argv's) */
+  if (gc_top != NULL) gc_top->pin = argv;
+  mrbbc_user_call(id, ret, argv, blk, n);
+  return 1;
+}
+
+long mrbbc_splat_shift(MV *name, MV *arg1, const MV *ary) {
+  const MAry *a;
+  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  a = ary_of(ary);
+  if (a->len == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  *name = a->items[0];
+  if (a->len > 1) *arg1 = a->items[1];
+  return a->len - 1;
+}
+
+void mrbbc_alloc_splat(MV *dst, const MV *cls) {
+  if (tag_of(cls) == MRBBC_CLS && (cls_of(cls) == builtin_cls(BC_CLASS) || cls_of(cls) == builtin_cls(BC_HASH) ||
+                                   cls_of(cls) == builtin_cls(BC_ARRAY)))
+    mrbbc_raise("NotImplementedError", "new of a builtin class with a splat of arguments is not lowered yet");
+  mrbbc_alloc(dst, cls);
+}
+
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   char buf[256];
   send_fail(recv, name_cstr(name, buf, sizeof buf), pub);
@@ -7200,8 +7502,8 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
   }
 }
 
-/* recv.is_a?(arg) (vm.c's obj_is_kind_of): the class of recv or one of its superclasses is arg. A module is never an
- * ancestor here, since include is not lowered. recv.respond_to?(arg) (mrb_respond_to): the program defines the name on
+/* recv.is_a?(arg) (vm.c's obj_is_kind_of): the class of recv or one of its superclasses is arg, or arg is a module one of them
+ * includes (or the singleton of a class recv extends). recv.instance_of?(arg): the class of recv is arg. recv.respond_to?(arg) (mrb_respond_to): the program defines the name on
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
@@ -7214,7 +7516,7 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   roots[1] = *arg;
   from = class_of_value(&roots[0]);
   if (from == NULL) mrbbc_raise("NotImplementedError", "a reflection method of this value is not lowered yet");
-  if (which == MRBBC_R_IS_A) {
+  if (which == MRBBC_R_IS_A || which == MRBBC_R_INSTANCE_OF) {
     if (tag_of(&roots[1]) != MRBBC_CLS) {
       /* mruby's message is the argument's to_s (mrb_obj_as_string) */
       MV s = to_s_string(&roots[1]);
@@ -7224,9 +7526,14 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       snprintf(msg, sizeof msg, "%.*s is not class/module", (int)n, str_of(&s)->p);
       mrbbc_raise("TypeError", msg);
     }
-    if (!cls_of(&roots[1])->is_module) {
+    if (which == MRBBC_R_INSTANCE_OF) {
+      ans = from == cls_of(&roots[1]);
+    } else if (!cls_of(&roots[1])->is_module) {
       MClass *c;
       for (c = from; c != NULL && ans == 0; c = super_cls(c)) ans = c == cls_of(&roots[1]);
+    } else {
+      /* a module: one that the class or a superclass includes (or that the object's singleton extends) */
+      ans = has_ancestor(from, cls_of(&roots[1])) || extends_module(&roots[0], cls_of(&roots[1]));
     }
   } else {
     char name[256];
@@ -9958,6 +10265,7 @@ void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
   if (from != NULL && tag_of(klass) == MRBBC_CLS) {
     MClass *want = cls_of(klass), *c;
     for (c = from; c != NULL && !hit; c = c->super) hit = c == want;
+    if (!hit && want->is_module) hit = has_ancestor(from, want);
   }
   mrbbc_set_bool(dst, hit);
 }
@@ -10184,6 +10492,7 @@ static void traverse(const void *p) {
       mark_obj(o->cls);
       mark_obj(o->ivars);
       mark_obj(o->sdefs);
+      mark_obj(o->ext);
       break;
     }
     case GC_IVAR: {
@@ -10196,12 +10505,15 @@ static void traverse(const void *p) {
     case GC_CLS: {
       const MClass *c = p;
       const MConst *e;
+      long k;
       mark_obj(c->defs);
       mark_obj(c->sdefs);
       mark_obj(c->ivars);
       mark_obj(c->super);
       mark_obj(c->next);
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
+      for (k = 0; k < c->ninc; k++) mark_obj(c->incs[k]);
+      for (k = 0; k < c->next_; k++) mark_obj(c->exts[k]);
       break;
     }
     case GC_CLO: {
@@ -10297,6 +10609,7 @@ static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
   mark_obj(basic_cls);
+  mark_obj(kernel_mod);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
@@ -10342,7 +10655,11 @@ static void free_object(GCHdr *h) {
       free(((MHash *)p)->vals);
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
-    case GC_CLS: free(((MClass *)p)->owned_name); break;
+    case GC_CLS:
+      free(((MClass *)p)->owned_name);
+      free(((MClass *)p)->incs);
+      free(((MClass *)p)->exts);
+      break;
     case GC_REGEX:
       if (((MRegex *)p)->re != NULL) onig_free(((MRegex *)p)->re);
       free(((MRegex *)p)->src);
@@ -11087,6 +11404,9 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       /* String#split with no argument: awk-style fields on ASCII whitespace, as split(" ") */
       if (tag_of(recv) != MRBBC_STR) no_method("split", recv);
       str_split_awk(dst, recv, 0);
+      return;
+    case MRBBC_M_ANCESTORS:
+      *dst = ancestors_of(recv);
       return;
     case MRBBC_M_CHR: {
       /* Integer#chr: one byte, US-ASCII below 128 and ASCII-8BIT up to 255, as CRuby's (no encoding argument) */
