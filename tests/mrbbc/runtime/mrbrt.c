@@ -214,7 +214,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_COUNT };
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_registry = NULL;
 static int host_argc;
@@ -1102,6 +1102,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Numeric") == 0) return builtin_cls(BC_NUMERIC);
   if (strcmp(name, "Symbol") == 0) return builtin_cls(BC_SYMBOL);
   if (strcmp(name, "Proc") == 0) return builtin_cls(BC_PROC);
+  if (strcmp(name, "Method") == 0) return builtin_cls(BC_METHOD);
   if (strcmp(name, "Regexp") == 0) return builtin_cls(BC_REGEXP);
   if (strcmp(name, "Class") == 0) return builtin_cls(BC_CLASS);
   if (strcmp(name, "Module") == 0) return builtin_cls(BC_MODULE);
@@ -1428,6 +1429,14 @@ typedef struct Clo {
   /* The heap frames the closure refers to (their owners: the GC_VEC objects of mrbbc_frame_alloc, whose data are the frames
    * above). The collector marks them, so a frame made on the heap outlives its creator while a closure keeps it. */
   void *frame_o, *home_o, *disp_o[MRBBC_MAX_DEPTH];
+  /* A Method (Kernel#method, mrbbc_method_new) is a block value with meth set: self is the receiver, mname the name. A
+   * program method keeps the body and the arity the lookup found (mid >= 0; later redefinitions do not change it, as in
+   * Ruby), a builtin its entry in method_builtins (mid -1, mbuiltin). It has no frame: yielding it calls the method. */
+  long meth;
+  const char *mname;
+  int mid, mkd, mfast, mbuiltin, mowner_kind;
+  long mmin, mmax;
+  struct MClass *malias, *mowner;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -1670,7 +1679,7 @@ static const char *class_name(const MV *v) {
     case MRBBC_SYM: return "Symbol";
     case MRBBC_OBJ: return obj_of(v)->cls->name;
     case MRBBC_CLS: return "Class";
-    case MRBBC_BLK: return "Proc";
+    case MRBBC_BLK: return clo_of(v)->meth ? "Method" : "Proc";
     case MRBBC_FOREIGN: return "ForeignObject";
     case MRBBC_FLT: return "Float";
     case MRBBC_REGEXP: return "Regexp";
@@ -2334,6 +2343,13 @@ static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 /* a == b (mruby's ==, for these values). Arrays compare element by element. An instance is equal to itself (rb_equal checks
  * identity first), and otherwise its class's == decides when the program defines one (a truthy result is equal). */
 static long hash_index(const MHash *h, const MV *key);
+/* Method#== and eql? (two block values): Methods of the same receiver (identity) and the same body, as Ruby's are; a Hash
+ * key Method finds the one made by another method(name) call of the same receiver and name. */
+static int method_eq(const MV *a, const MV *b) {
+  const Clo *x = clo_of(a), *y = clo_of(b);
+  if (!x->meth || !y->meth || !same_value(&x->self, &y->self)) return 0;
+  return x->mid >= 0 ? x->mid == y->mid : y->mid < 0 && x->mbuiltin == y->mbuiltin;
+}
 static int value_eq(const MV *a, const MV *b) {
   if (tag_of(a) == MRBBC_OBJ) {
     MV r = nil_value();
@@ -2404,6 +2420,7 @@ static int value_eq(const MV *a, const MV *b) {
       }
       return 1;
     }
+    case MRBBC_BLK: return same_value(a, b) || method_eq(a, b);  /* a Proc is equal to itself only */
     default: return 1;  /* nil, true, false */
   }
 }
@@ -2680,6 +2697,9 @@ static long hash_index(const MHash *h, const MV *key) {
       case MRBBC_OBJ:
         if (key_eql(x, key)) return k;
         break;
+      case MRBBC_BLK:
+        if (same_value(x, key) || method_eq(x, key)) return k;
+        break;
       default:
         if (same_value(x, key)) return k;
         break;
@@ -2864,6 +2884,15 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
   if (which == MRBBC_A_SLICE ? tag_of(recv) != MRBBC_ARY
                              : (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_ARY &&
                                 !(which == MRBBC_A_DELETE && tag_of(recv) == MRBBC_STR))) {
+    if (which == MRBBC_A_SLICE && tag_of(recv) == MRBBC_BLK && argc <= 14) {
+      /* Proc#[] and Method#[] of more than one argument: the call with them */
+      MV argv[15];
+      long k;
+      argv[0] = nil_value();
+      for (k = 0; k < argc; k++) argv[k + 1] = args[k];
+      mrbbc_yield(dst, recv, argv, argc);
+      return;
+    }
     no_method(names[which], recv);
   }
   switch (which) {
@@ -4737,6 +4766,14 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_STR) {
     mrbbc_raise("NotImplementedError", "[] with a non-integer index is not implemented by mrbbc");
   }
+  if (tag_of(recv) == MRBBC_BLK) {
+    /* Proc#[] and Method#[]: the call with the index */
+    MV argv[2];
+    argv[0] = nil_value();
+    argv[1] = *idx;
+    mrbbc_yield(dst, recv, argv, 1);
+    return;
+  }
   no_method("[]", recv);
 }
 
@@ -4870,7 +4907,7 @@ static MClass *builtin_cls(int k) {
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
-                                               "Math::DomainError"};
+                                               "Math::DomainError", "Method"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -4912,7 +4949,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_ARY: return builtin_cls(BC_ARRAY);
     case MRBBC_HASH: return builtin_cls(BC_HASH);
     case MRBBC_SYM: return builtin_cls(BC_SYMBOL);
-    case MRBBC_BLK: return builtin_cls(BC_PROC);
+    case MRBBC_BLK: return builtin_cls(clo_of(v)->meth ? BC_METHOD : BC_PROC);
     case MRBBC_REGEXP: return builtin_cls(BC_REGEXP);
     case MRBBC_MATCH: return builtin_cls(BC_MATCH);
     case MRBBC_RANGE: return builtin_cls(BC_RANGE);
@@ -4975,6 +5012,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_NAME:
+      /* Method#name: the name, a Symbol */
+      if (tag_of(recv) == MRBBC_BLK && clo_of(recv)->meth) {
+        r = sym_value(intern(clo_of(recv)->mname));
+        break;
+      }
       /* an Encoding object's name (its @name); otherwise this mruby (4.0) defines no Module#name, so every other receiver
        * raises NoMethodError, as it does */
       if (is_encoding_object(recv)) {
@@ -7096,6 +7138,8 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
 
+static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
+
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   MV roots[1];
   MrbbcGCFrame frame;
@@ -7139,6 +7183,12 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
       mrbbc_raise("TypeError", message);
     }
+    if (clo_of(&roots[0])->meth) {
+      /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
+      method_invoke(ret, &roots[0], argv, argc);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->lambda &&
         (argc < clo_of(&roots[0])->lam_min || (clo_of(&roots[0])->lam_max >= 0 && argc > clo_of(&roots[0])->lam_max))) {
       char msg[96];
@@ -7156,6 +7206,167 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     }
   }
   mrbbc_gc_leave(&frame);
+}
+
+/* Method objects (Kernel#method and recv.method, with a Symbol or String name). The lookup is the one a call with self (or
+ * the explicit receiver) makes, private methods included: an object's singleton methods, then its class chain; a class's
+ * singleton methods, then Object's; any other value: a builtin of method_builtins, else Object's (the program's top-level
+ * methods). Another builtin name raises NotImplementedError, and a name nothing answers NameError (mruby-method's message).
+ * Calling a Method (mrbbc_yield) checks the count against the arity the lookup found and runs that body. */
+static const struct {
+  int tag;
+  const char *name;
+  long min, max, arity;
+} method_builtins[] = {{MRBBC_ARY, "[]", 1, 2, -1}, {MRBBC_ARY, "[]=", 2, 3, -1}, {MRBBC_HASH, "[]", 1, 1, 1},
+                       {MRBBC_HASH, "[]=", 2, 2, 2},  {MRBBC_STR, "[]", 1, 2, -1}};
+
+void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  char buf[256];
+  const char *key;
+  MDef *d = NULL;
+  Clo *c;
+  int builtin = -1;
+  size_t k;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *recv;
+  roots[1] = *name;
+  key = persist_name(name_cstr(&roots[1], buf, sizeof buf));
+  if (tag_of(&roots[0]) == MRBBC_OBJ) {
+    d = find_obj_sdef(&roots[0], key);
+    if (d == NULL) d = find_chain(obj_of(&roots[0])->cls, key, NULL);
+  } else if (tag_of(&roots[0]) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(&roots[0]), key);
+    if (d == NULL) d = find_chain(object_cls(), key, NULL);
+  } else {
+    /* the core methods of a primitive precede Object's methods */
+    for (k = 0; k < sizeof method_builtins / sizeof method_builtins[0]; k++) {
+      if (method_builtins[k].tag == tag_of(&roots[0]) && strcmp(method_builtins[k].name, key) == 0) builtin = (int)k;
+    }
+    if (builtin < 0 && !builtin_name(key)) d = find_chain(object_cls(), key, NULL);
+  }
+  if (d == NULL && builtin < 0) {
+    char msg[512];
+    if (builtin_name(key)) {
+      snprintf(msg, sizeof msg, "method of the builtin method '%s' is not lowered yet", key);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    if (tag_of(&roots[0]) == MRBBC_CLS)
+      snprintf(msg, sizeof msg, "undefined method '%s' for class '#<Class:%s>'", key, cls_of(&roots[0])->name);
+    else
+      snprintf(msg, sizeof msg, "undefined method '%s' for class '%s'", key, class_name(&roots[0]));
+    mrbbc_raise("NameError", msg);
+  }
+  mrbbc_block(dst, NULL, -1, &roots[0], NULL, NULL);
+  c = clo_of(dst);
+  c->meth = 1;
+  c->mname = key;
+  c->mid = -1;
+  c->mbuiltin = builtin;
+  if (d != NULL) {
+    c->mid = d->id;
+    c->mmin = d->min;
+    c->mmax = d->max;
+    c->mkd = d->kd;
+    c->mfast = d->fast;
+    c->malias = d->alias_owner;
+    c->mowner = d->id < owners_n ? owners[d->id] : NULL;
+    c->mowner_kind = d->id < owners_n ? owner_kinds[d->id] : OWNER_INSTANCE;
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* The call of a Method with argc arguments in argv[1..argc] (argv[0] is set to the receiver). */
+static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) {
+  const Clo *c = clo_of(m);
+  argv[0] = c->self;
+  if (c->mid >= 0) {
+    MDef d;
+    MV blk = nil_value();
+    memset(&d, 0, sizeof d);
+    d.name = c->mname;
+    d.id = c->mid;
+    d.min = c->mmin;
+    d.max = c->mmax;
+    d.kd = c->mkd;
+    d.fast = c->mfast;
+    d.alias_owner = c->malias;
+    mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &blk, argc);
+    return;
+  }
+  {
+    long lo = method_builtins[c->mbuiltin].min, hi = method_builtins[c->mbuiltin].max;
+    if (argc < lo || argc > hi) {
+      char msg[96];
+      if (lo == hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, lo);
+      else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, lo, hi);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (strcmp(c->mname, "[]") == 0) {
+      if (argc == 1) mrbbc_getidx(ret, &argv[0], &argv[1]);
+      else mrbbc_acc_fn(ret, &argv[0], &argv[1], argc, MRBBC_A_SLICE);
+    } else if (argc == 2) {
+      mrbbc_setidx(&argv[0], &argv[1], &argv[2]);
+      *ret = argv[2];
+    } else {
+      mrbbc_ary_splice(ret, &argv[0], &argv[1], &argv[2], &argv[3]);
+    }
+  }
+}
+
+/* recv[] or recv[a, b, c, ...] (argv[0] is recv, argc the arguments): only a Proc or a Method takes these counts (its call);
+ * Array and String take one or two, Hash one. */
+void mrbbc_aref_any(MV *dst, MV *argv, long argc) {
+  const MV *recv = &argv[0];
+  if (tag_of(recv) == MRBBC_BLK) {
+    MV blk = *recv;
+    mrbbc_yield(dst, &blk, argv, argc);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_STR || tag_of(recv) == MRBBC_HASH) {
+    char msg[96];
+    if (tag_of(recv) == MRBBC_HASH) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", argc);
+    else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  no_method("[]", recv);
+}
+
+/* Method#arity, owner, receiver and to_proc (mrbrt.h, enum mrbbc_method_query); a Proc's to_proc is itself. */
+void mrbbc_method_query(MV *dst, const MV *recv, int which) {
+  static const char *const names[] = {"arity", "owner", "receiver", "to_proc"};
+  const Clo *c;
+  if (tag_of(recv) != MRBBC_BLK) {
+    if (tag_of(recv) == MRBBC_SYM && which == MRBBC_MQ_TO_PROC)
+      mrbbc_raise("NotImplementedError", "Symbol#to_proc is not lowered yet");
+    no_method(names[which], recv);
+  }
+  c = clo_of(recv);
+  if (which == MRBBC_MQ_TO_PROC) {
+    *dst = *recv;
+    return;
+  }
+  if (!c->meth) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "Proc#%s is not lowered yet", names[which]);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  switch (which) {
+    case MRBBC_MQ_ARITY:
+      if (c->mid < 0) *dst = int_value(method_builtins[c->mbuiltin].arity);
+      else if (c->mkd) mrbbc_raise("NotImplementedError", "Method#arity of a method with keyword parameters is not lowered yet");
+      else *dst = int_value(c->mmin == c->mmax ? c->mmin : -(c->mmin + 1));
+      break;
+    case MRBBC_MQ_OWNER: {
+      MClass *owner = c->mid < 0 ? class_of_value(&c->self) : c->mowner;
+      if (c->mid >= 0 && (c->mowner_kind != OWNER_INSTANCE || owner == NULL))
+        mrbbc_raise("NotImplementedError", "Method#owner of a singleton method is not lowered yet");
+      *dst = ptr_value(MRBBC_CLS, owner);
+      break;
+    }
+    default: *dst = c->self; break;
+  }
 }
 
 /* The pinned mruby's Hash#each walks a shallow to_a snapshot. Capture every pair before the first yield so
@@ -9813,6 +10024,8 @@ static void traverse(const void *p) {
       mark_obj(c->frame_o);
       mark_obj(c->home_o);
       for (k = 0; k < MRBBC_MAX_DEPTH; k++) mark_obj(c->disp_o[k]);
+      mark_obj(c->malias);
+      mark_obj(c->mowner);
       break;
     }
     case GC_FOREIGN: {

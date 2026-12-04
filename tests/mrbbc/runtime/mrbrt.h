@@ -199,6 +199,17 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
+/* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
+ * receiver and the body the lookup found (a program method, private ones included, or one of the few builtins the runtime
+ * lists: Array#[] and []=, Hash#[] and []=, String#[]). Yielding it (call, [], .(), &m) calls the method. NameError for a name
+ * nothing answers, NotImplementedError for a builtin the runtime does not list. */
+void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
+/* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
+enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
+void mrbbc_method_query(MV *dst, const MV *recv, int which);
+/* argv[0][] and argv[0][argv[1], ..., argv[argc]] for a count no builtin [] takes (0, or 3 and more): a Proc's or a Method's
+ * call; ArgumentError for an Array, a String or a Hash, NoMethodError for any other value. */
+void mrbbc_aref_any(MV *dst, MV *argv, long argc);
 /* A heap frame of n values (see mrbbc_frame_alloc in mrbrt.c): its owner, whose data are the frame. mrbbc_clo_own records the
  * owners a block value keeps: its frame and home and its disp frames (nd). */
 void *mrbbc_frame_alloc(long n);

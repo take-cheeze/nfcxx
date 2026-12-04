@@ -2004,6 +2004,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool const_get = !has_blk && n == 1 && k == 0 && name == "const_get";
   // File.open of one or two arguments with a block (mrbbc_file_open): the block gets an IO of the file's content
   const bool file_open = has_blk && k == 0 && (n == 1 || n == 2) && name == "open";
+  // recv.method(name) (mrbbc_method_new), and Method#arity, owner, receiver and to_proc (mrbbc_method_query)
+  const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
+  // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
+  const bool aref_any = !has_blk && k == 0 && name == "[]" && (n == 0 || (n >= 3 && n <= 14));
+  const int method_query = (!has_blk && n == 0 && k == 0)
+      ? (name == "arity" ? 0 : name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?")) ||
@@ -2018,7 +2024,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0)
+      send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any)
   {
     if (sh.unknown_const_recv == in.pc && k == 0 && n != 15) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -2074,6 +2080,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (zero) {
     c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(code) + ")))");
     if (code == kMJoin) emit_unwind_check(c);
+  } else if (method_new) {
+    c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (aref_any) {
+    const CallArgs ca = emit_call_args(c, "aargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_aref_any\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    emit_unwind_check(c);
+  } else if (method_query >= 0) {
+    c.line("(eval (call void &\"mrbbc_method_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(method_query) + ")))");
   } else if (join_sep) {
     // Array#join with the separator in R[a+1] (mrbbc_join): a block is passed and not used, as mruby's ignores one
     // given. The element to_s calls may run the program, so the unwind check follows it, as the zero-argument join's
@@ -3998,6 +4012,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if ((name == "format" || name == "sprintf") && sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
           c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
+        // method(name) of a program that does not define method: a Method of self (mrbbc_method_new)
+        if (name == "method" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once
