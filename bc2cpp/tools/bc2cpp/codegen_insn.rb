@@ -18,6 +18,10 @@ class CodeGen
     ENV['BC2CPP_FROZEN_LITERALS'] != '0'
   end
 
+  def persistent_const_strings_enabled?
+    ENV['BC2CPP_PERSISTENT_CONSTS'] == '1' || ENV['BC2CPP_PERSISTENT_CONST_STRINGS'] == '1'
+  end
+
   # BC2CPP_TRACE_TYPES=1 only: after a GETIV of a known class, a marker line that ParamTrace rewrites into a hit
   # (see param_trace.rb). Off by default, so the untraced output is unchanged. A singleton owner gets none: the
   # candidates declare an ivar on the class, not on its singleton.
@@ -228,7 +232,21 @@ class CodeGen
       if entry.is_a?(String) && insn.frozen_literal && frozen_literals_enabled?
         # `# frozen_string_literal: true`: the VM's persistent frozen String for these bytes,
         # the object OP_FSTRING returns. The bytes are escaped one by one, so the length is exact.
-        "  #{RegName[d]} = mrb_frozen_literal(M, #{c_string_literal(entry)}, #{entry.bytesize});\n"
+        if persistent_const_strings_enabled?
+          ascii = entry.ascii_only? ? 1 : 0
+          "#ifdef MRB_WORD_BOXING\n" \
+            "  {\n" \
+            "    static const char bc2cpp_fstr_data[] = #{c_string_literal(entry)};\n" \
+            "    static struct RString bc2cpp_fstr;\n" \
+            "    static mrb_state* bc2cpp_fstr_state = nullptr;\n" \
+            "    #{RegName[d]} = bc2cpp_persistent_str(M, &bc2cpp_fstr, &bc2cpp_fstr_state, bc2cpp_fstr_data, #{entry.bytesize}, BC2CPP_ROM_STR_FLAGS(#{ascii}));\n" \
+            "  }\n" \
+            "#else\n" \
+            "  #{RegName[d]} = mrb_frozen_literal(M, #{c_string_literal(entry)}, #{entry.bytesize});\n" \
+            "#endif\n"
+        else
+          "  #{RegName[d]} = mrb_frozen_literal(M, #{c_string_literal(entry)}, #{entry.bytesize});\n"
+        end
       elsif entry.is_a?(String)
         "  #{RegName[d]} = bc2cpp_pool_str(M, #{c_string_literal(entry)});\n"
       else
