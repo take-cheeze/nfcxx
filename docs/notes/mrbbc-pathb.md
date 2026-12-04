@@ -113,17 +113,37 @@ when `initialize` is listed. Listed names also work in implicit self calls, incl
 block parameters; `print` and `puts` are the exception: listed, a call without a receiver stays `Kernel#print` or `puts`
 unless the program defines the name. Forwarding also works through loops and splatted positional arguments.
 Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
-A send of a listed name with keyword arguments is refused. The embedding defines the class
+A send of a listed name with keyword arguments passes them as mruby's C API passes them to a function whose
+`mrb_get_args` format has no `:`: their Hash is one more, last, argument (an `H` or `o`), counted by the arity check as
+mruby counts it; an empty `**h` gives none. A Ruby `initialize` behind a listed `new` (no native `new` for the class)
+still takes them as keywords. `tests/bc2cpp/mrbbc_native_kwargs.rb` checks both. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 
-Not supported yet, and refused or raised as NotImplementedError: keyword arguments of a native method, floats, methods of
+Not supported yet, and refused or raised as NotImplementedError: the `:` specifier of `mrb_get_args`, floats, methods of
 core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
 reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
 variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
+
+### rpg-maker-clone census
+
+`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals]` lowers the whole closed
+world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent) with
+`mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
+The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
+concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
+methods are the names the closed build's non-core gems register (mruby-rgss without tts.cxx, mruby-lcf, mruby-stringio,
+mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
+forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
+names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
+left out. It is not in CI: the world is fetched only by the jobs that run the worlds.
+
+At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
+`find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
+and `to_enum` (StringIO#each without a block).
 
 ### Discourse boot discovery
 
@@ -594,7 +614,10 @@ numbers fixed by the lowering, as attr_accessor's are), and `new` takes the memb
 many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
 inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
-`File#path` returns the original path before and after close; `::File` resolves the hosted class. Other modes and a blockless open are refused.
+`File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
+`File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
+length bytes (a binary String; nil at the end for a positive length). A writing mode without a block raises
+NotImplementedError, and other modes are refused. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
@@ -973,6 +996,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   use it. An explicit receiver that reaches a top-level def (Object's, private in mruby) is a NoMethodError.
 - `TCLASS a`: R[a] = Object at the top level, the class body's self in a class body (a method or a block is refused).
 - `TCLASS a; METHOD a+1 c; DEF a b` is mrbc's def of a body past child 255 (TDEF has one byte for c), lowered as `TDEF a b c`.
+- `SCLASS a; METHOD a+1 c; DEF a b` is the same for a `def obj.b` (SDEF) past child 255, lowered as `SDEF a b c` (R[a] is obj).
+- A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
+  splat included (an instance's self gives NoMethodError).
   `METHOD` and `DEF` in any other sequence are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
   accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
