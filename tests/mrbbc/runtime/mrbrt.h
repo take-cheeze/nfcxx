@@ -486,6 +486,13 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
+/* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
+ * accessors are the lowering's run-time reader and writer bodies (rid, wid), whose instance variable the lookup hands to
+ * mrbbc_dyn_attr_call. mrbbc_dyn_attr_find is send's lookup of such an accessor by a name value (-1 for none). See mrbrt.c. */
+void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
+                    const char *shadow);
+void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer);
+int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub);
 void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 /* dst = recv.round(digits) for an Integer or a Float (n is 0 for round with no argument, and digits is then unused; else 1).
  * dst may alias recv. */

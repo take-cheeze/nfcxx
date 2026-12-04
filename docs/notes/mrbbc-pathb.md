@@ -923,7 +923,21 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   `METHOD` and `DEF` in any other sequence are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
   accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
-  Any other argument is refused.
+- `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
+  splat among them, or any such call in a block, as optcarrot's `OPTIONS.each_value { |o| o.each { |id, _| attr_reader id } }`)
+  are run-time accessors (`mrbbc_attr_dyn`). Every reader is one method number and every writer another
+  (`Shared::dyn_reader`, `dyn_writer`); each name is an entry of the class's methods with that number and the instance
+  variable in `MDef.ivar`, which the lookup that picks the entry (`check_arity`) hands to the body (`mrbbc_dyn_attr_call`).
+  A Symbol or a String is a name (another value is a TypeError, a name that is no identifier mruby's NameError), self must be
+  a class (NoMethodError otherwise), and the class body's visibility applies (public in a block). In a program with such a
+  call, a call of a name the program defines nowhere and that an accessor could answer (no arguments and an identifier, or
+  one argument and `identifier=`; no block or keywords; not a builtin name of mruby, `mrbbc_builtin_names.inc`) is
+  dispatched as a program method's is, with the run-time body among its branches, and is a NoMethodError at run time when no
+  accessor of the name exists; `send` of a name value tries the accessors last (`mrbbc_dyn_attr_find`). A program without
+  such a call keeps the closed world: those calls stay refused. The calls the lowering runs as builtins never look at the
+  program's methods, so their names (`mrbbc_dyn_shadow`) are refused at run time for a run-time accessor
+  (NotImplementedError when the attr_* runs). Other forms (`define_method`, a run-time accessor of a `class << obj` body, a
+  reader called with arguments) are refused.
 - `EXEC a b`: runs class body b with self R[a] and R[a] = its value (`mrb_k<N>`, called directly: the child is static).
 - `TDEF` in a class body defines the method on that class (`mrbbc_def_in` with self), at the top level on Object
   (`mrbbc_def`). A class has its own list of methods, newest first, so a redefinition wins; the lookup for a self call

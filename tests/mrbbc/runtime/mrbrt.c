@@ -168,6 +168,7 @@ typedef struct MDef {
   int visibility; /* 0 public, 1 private, 2 protected */
   int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
   struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
+  const char *ivar; /* an accessor attr_* defined with a name known at run time (mrbbc_attr_dyn): its "@name", else NULL */
   struct MDef *next;
 } MDef;
 
@@ -232,6 +233,8 @@ static int host_constant(MV *dst, const char *name);
 /* The class each method body is defined on, by the method's number (the TDEF's class; Object for a top-level def). A SUPER
  * looks from the superclass of that class. */
 static MClass *pending_alias_owner = NULL;
+/* the instance variable of the run-time accessor (MDef.ivar) a lookup has just found, for mrbbc_dyn_attr_call */
+static const char *pending_dyn_ivar = NULL;
 static MClass **owners = NULL;
 static int owners_n = 0;
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
@@ -668,6 +671,7 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
   d->visibility = strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
                   strcmp(name, "respond_to_missing?") == 0 ? 1 : 0;
   d->alias_owner = NULL;
+  d->ivar = NULL;
   d->id = id;
   d->min = min;
   d->max = max;
@@ -702,6 +706,7 @@ static int check_arity(const MDef *d, long argc, long kw) {
     mrbbc_raise("ArgumentError", msg);
   }
   pending_alias_owner = d->alias_owner;
+  pending_dyn_ivar = d->ivar;
   return d->id;
 }
 
@@ -741,8 +746,10 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   {
     int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
     long min = d->min, max = d->max;
+    const char *ivar = d->ivar;
     add_def(&c->defs, name, id, min, max, flags);
     find_def(c->defs, name)->alias_owner = c;
+    find_def(c->defs, name)->ivar = ivar;
     if (find_def(c->defs, name)->visibility == 0) find_def(c->defs, name)->visibility = visibility;
   }
 }
@@ -6194,7 +6201,9 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       }
       {
         int id = d->id, flags = d->kd | (d->fast ? 2 : 0);
+        const char *ivar = d->ivar;
         add_def(&c->sdefs, name, id, d->min, d->max, flags);
+        find_def(c->sdefs, name)->ivar = ivar;
       }
       continue;
     }
@@ -6781,6 +6790,93 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
   } else {
     *dst = bool_value(ivar_defined(self, key));
   }
+}
+
+/* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time, argv[1..argc] (a Symbol or a
+ * String each), on the class self: each accessor is an entry of the class's methods with the lowering's run-time reader
+ * (rid) or writer (wid) body and the instance variable in MDef.ivar, which mrbbc_dyn_attr_call reads. mode is the class
+ * body's visibility slot (NULL: public). shadow lists the names ("\nname\n") of the calls the lowering runs as builtins
+ * without looking at the program's methods: an accessor of one of those names is refused (NotImplementedError), since
+ * those calls would not reach it. The value is nil, as mruby's. */
+void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
+                    const char *shadow) {
+  static const char *const calls[] = {"attr_reader", "attr_writer", "attr_accessor"};
+  long i;
+  if (tag_of(self) != MRBBC_CLS) no_method(calls[kind], self);
+  for (i = 1; i <= argc; i++) {
+    char buf[256], ivar[258], key[262];
+    const char *name = name_cstr(&argv[i], buf, sizeof buf), *iv;
+    size_t k;
+    int ok = name[0] != '\0' && !(name[0] >= '0' && name[0] <= '9');
+    if (strlen(name) >= sizeof buf) mrbbc_raise("NameError", "a name this long is not lowered yet");
+    for (k = 0; ok && name[k] != '\0'; k++) {
+      unsigned char ch = (unsigned char)name[k];
+      ok = ch == '_' || ch >= 0x80 || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    }
+    snprintf(ivar, sizeof ivar, "@%s", name);
+    if (!ok) {
+      char msg[400];
+      snprintf(msg, sizeof msg, "'%s' is not allowed as an instance variable name", ivar);
+      mrbbc_raise("NameError", msg);
+    }
+    iv = persist_name(ivar);
+    if (kind != 1) {
+      MDef *d;
+      snprintf(key, sizeof key, "\n%s\n", name);
+      if (shadow != NULL && strstr(shadow, key) != NULL) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "%s of '%s', a name the lowering calls as a builtin, is not lowered yet", calls[kind], name);
+        mrbbc_raise("NotImplementedError", msg);
+      }
+      mrbbc_def_in(self, persist_name(name), rid, 0, 0, 2);
+      d = find_def(cls_of(self)->defs, name);
+      d->ivar = iv;
+      if (mode != NULL) set_def_mode(d, mode);
+    }
+    if (kind != 0) {
+      MDef *d;
+      char setter[258];
+      snprintf(setter, sizeof setter, "%s=", name);
+      snprintf(key, sizeof key, "\n%s\n", setter);
+      if (shadow != NULL && strstr(shadow, key) != NULL) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "%s of '%s', a name the lowering calls as a builtin, is not lowered yet", calls[kind], setter);
+        mrbbc_raise("NotImplementedError", msg);
+      }
+      mrbbc_def_in(self, persist_name(setter), wid, 1, 1, 2);
+      d = find_def(cls_of(self)->defs, setter);
+      d->ivar = iv;
+      if (mode != NULL) set_def_mode(d, mode);
+    }
+  }
+  *dst = nil_value();
+}
+
+/* The body of a run-time accessor (mrbbc_attr_dyn): the lookup that chose it (check_arity) left its instance variable in
+ * pending_dyn_ivar. The reader gives self's instance variable; the writer sets it to argv[1] and gives that. */
+void mrbbc_dyn_attr_call(MV *ret, MV *argv, int writer) {
+  const char *ivar = pending_dyn_ivar;
+  pending_dyn_ivar = NULL;
+  if (ivar == NULL) mrbbc_raise("NotImplementedError", "a run-time accessor was called without its lookup");
+  if (writer) mrbbc_setiv(&argv[0], ivar, &argv[1]);
+  mrbbc_getiv(ret, &argv[0], ivar);
+}
+
+/* send of a name value that is none of the names the lowering knows: the run-time accessor of the name on recv's class
+ * chain (its id, checked for the count and, under public_send, the visibility), or -1. */
+int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub) {
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  MDef *d = NULL;
+  if (tag_of(recv) == MRBBC_OBJ) {
+    d = find_obj_sdef(recv, key);
+    if (d == NULL) d = find_chain(obj_of(recv)->cls, key, NULL);
+  } else if (tag_of(recv) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(recv), key);
+  }
+  if (d == NULL || d->ivar == NULL) return -1;
+  if (pub && d->visibility != 0) visibility_error(recv, key, d->visibility);
+  return check_arity(d, argc, 0);
 }
 
 /* A constant of the class c, or of its superclasses, or of Object (the top level, where a class is found by its name).
