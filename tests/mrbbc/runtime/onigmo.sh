@@ -5,6 +5,9 @@
 # builds them on the first call (about ten seconds). The gem of the mruby tool builds the same tarball the same way.
 #
 #   tests/mrbbc/runtime/onigmo.sh [DIR]     DIR defaults to $MRBBC_ONIGMO_DIR, else build/mrbbc-onigmo under the repo root.
+#
+# A cross build (tests/mrbbc/runtime/fiber_arm.sh): MRBBC_ONIGMO_HOST is configure's --host (e.g. arm-linux-gnueabihf) and
+# CFLAGS the target's flags; give it a DIR of its own.
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 dir=${1:-${MRBBC_ONIGMO_DIR:-$root/build/mrbbc-onigmo}}
@@ -14,7 +17,7 @@ if [ ! -f "$tree/.libs/libonigmo.a" ]; then
   rm -rf "$tree"
   mkdir -p "$dir"
   gzip -dc "$tar_gz" | tar -xf - -C "$dir"
-  if ! (cd "$tree" && ./configure --disable-shared --enable-static > "$dir/configure.log" 2>&1 &&
+  if ! (cd "$tree" && ./configure ${MRBBC_ONIGMO_HOST:+--host=$MRBBC_ONIGMO_HOST} --disable-shared --enable-static > "$dir/configure.log" 2>&1 &&
         make libonigmo.la > "$dir/make.log" 2>&1); then
     echo "onigmo: the build failed, see $dir/make.log" >&2
     exit 1

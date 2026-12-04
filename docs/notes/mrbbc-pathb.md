@@ -1154,13 +1154,21 @@ runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame betw
 - Values: a fiber's first resume passes its arguments to the block (a block's parameter rules: one Array argument splats
   over two parameters); a later resume's arguments are the value of the `Fiber.yield` that suspended it, and a yield's
   arguments the value of the resume (none: nil; one: itself; more: an Array). The block's value is the last resume's.
-- Stacks: `MRBBC_FIBER_STACK` bytes (1 MiB by default, a compile-time `-D`), mapped with `mmap` at the first resume, with a
-  `PROT_NONE` guard page below. A stack is unmapped when its block returns or raises, or when the collector frees a
-  suspended fiber that nothing references.
-- The switch: on x86-64 ELF, `mrbbc_ctx_swap` (a few instructions of top-level asm: the callee-saved registers, MXCSR and
-  the x87 control word are pushed on the stack that is left and popped from the one entered); elsewhere, or built with
-  `-DMRBBC_FIBER_UCONTEXT=1`, `swapcontext`. Under AddressSanitizer the switch tells ASan about the stacks
-  (`__sanitizer_start_switch_fiber`).
+- Stacks: `MRBBC_FIBER_STACK` bytes (a compile-time `-D`; 1 MiB by default on a hosted Unix, macOS or Windows target,
+  16 KiB elsewhere), allocated with `malloc` at the first resume, so a target without an MMU, `mmap` or a page size (a
+  microcontroller such as the Wio Terminal's Cortex-M4F, newlib) has fibers. The stack's lowest words are a canary: every
+  switch, and the start of `Fiber.yield` and `resume`, checks the running fiber's (its address is kept in a static, outside
+  the heap that an overflow writes over) and aborts with `mrbbc: fiber stack overflow` when it changed. The check finds an
+  overflow after the fact, and only one that wrote through the canary; size the stack for the program. On a POSIX host
+  `-DMRBBC_FIBER_GUARD_PAGE=1` maps the stack with `mmap` instead, with a `PROT_NONE` guard page below it, so an overflow
+  faults at once. A stack is freed when its block returns or raises, or when the collector frees a suspended fiber that
+  nothing references.
+- The switch: `mrbbc_ctx_swap`, a few instructions of top-level asm, on x86-64 ELF (the callee-saved registers, MXCSR and
+  the x87 control word are pushed on the stack that is left and popped from the one entered) and on 32-bit Arm compiled
+  as Thumb-2 (Armv7-M, Armv7E-M, Armv8-M mainline, Armv7-A/R: r4-r11 and lr, a pad word for 8-byte alignment, and s16-s31
+  when the float ABI is hard or softfp); elsewhere, or built with `-DMRBBC_FIBER_UCONTEXT=1`, `swapcontext`. A target with
+  neither (Thumb-1 such as the Cortex-M0, or a libc without `<ucontext.h>`) builds without fibers: `Fiber.new` raises
+  NotImplementedError. Under AddressSanitizer the switch tells ASan about the stacks (`__sanitizer_start_switch_fiber`).
 - Per-stack state: the runtime state that belongs to one stack is saved at each switch and loaded from the context entered
   (`ExecCtx`): the collector's frame chain (`gc_top`), the helpers' protected values (each fiber has its own array), the
   innermost protected region (`runtime_guard`, so a raise longjmps on its own stack only), the pending return or break, `$!`
@@ -1179,14 +1187,19 @@ runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame betw
   value with a mark function), so one that nothing references is collected, stack and all.
 - Not lowered: `Fiber#transfer`, `Fiber.current`, `resume` with a splat or keyword arguments, Enumerator's external
   iteration. `Thread.current[]` is one table shared by every fiber (CRuby's is fiber-local), and a yield inside `inspect`
-  of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber faults on
-  the guard page past `MRBBC_FIBER_STACK`.
+  of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber past
+  `MRBBC_FIBER_STACK` aborts at the next check of the canary (or faults on the guard page).
 - Tests: `fiber_basic.rb`, `fiber_nested_yield.rb` (the PPU pattern, a generator through `map`, a yield 30 calls deep),
   `fiber_exception.rb` (rescue and ensure across a yield, an error through resume, nested fibers, the FiberErrors) and
   `fiber_gc.rb` (fibers that allocate while others are suspended, and 200 dropped suspended fibers), and `rterr/fiber_dead.rb`,
   `rterr/fiber_yield_root.rb`, `rterr/fiber_raise.rb`. The pinned mruby has mruby-fiber, so they compare with its output.
   They pass in the three layouts, under `MRBBC_GC_THRESHOLD=1`, with `-DMRBBC_GC_CONSERVATIVE=1`, with
-  `-DMRBBC_FIBER_UCONTEXT=1` and under `-fsanitize=address`.
+  `-DMRBBC_FIBER_UCONTEXT=1` and under `-fsanitize=address`. `tests/mrbbc/runtime/fiber_test.c` drives the same API from C
+  (values both ways, a yield 40 C frames down, doubles and integers live across switches, two fibers interleaved, an error
+  through resume, 300 dropped suspended fibers, and an overflow that must be reported): `tests/mrbbc/runtime/run.sh` runs
+  it with heap stacks, the guard page and `swapcontext`, and `tests/mrbbc/runtime/fiber_arm.sh` (CI's "fibers on 32-bit
+  Arm" leg) runs it as Thumb-2 under `qemu-arm` in every layout and compiles `mrbrt.c` for bare-metal Cortex-M4F, M4 and
+  M0 with newlib, checking that the M4F object needs no `mmap` or `ucontext`.
 
 ### The printed result
 

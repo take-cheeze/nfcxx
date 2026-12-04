@@ -5,7 +5,7 @@
 #include <sys/mman.h>
 #elif !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L /* clock_gettime (Process.clock_gettime) */
-#define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (the stacks of the fibers, see "Fiber") */
+#define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
 #endif
 #include "mrbrt.h"
 #if MRBBC_LIBUV
@@ -13,7 +13,6 @@
 #endif
 
 #include <setjmp.h>
-#include <sys/mman.h>
 #include <ctype.h>
 #include <float.h>
 #include <limits.h>
@@ -10524,12 +10523,18 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  * Fiber.new { }, Fiber#resume, Fiber.yield (from any depth of calls) and Fiber#alive?, as stackful coroutines: each fiber
  * runs on its own C stack, so a Fiber.yield in a method the fiber's block calls (or in a block an iterator of the runtime
  * yields to) suspends every C frame between it and the fiber's start, and the next resume continues them.
- *   - The stack: MRBBC_FIBER_STACK bytes (1 MiB by default) mapped with mmap when the fiber is first resumed, with a guard
- *     page (PROT_NONE) below it, so an overflow faults rather than writing over another mapping. It is unmapped when the
- *     fiber's block returns or raises, or when the collector frees a suspended fiber that nothing references.
- *   - The switch: on x86-64 ELF a few instructions (mrbbc_ctx_swap: the callee-saved registers, MXCSR and the x87 control
- *     word are pushed on the stack that is left, and popped from the one entered); elsewhere, or with
- *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext.
+ *   - The stack: MRBBC_FIBER_STACK bytes (1 MiB by default on a hosted Unix or Windows target, 16 KiB elsewhere, as on a
+ *     microcontroller such as the Wio Terminal's Cortex-M4F) allocated with malloc when the fiber is first resumed, so no
+ *     MMU, mmap or page size is needed. Its lowest words are a canary: each switch away from a fiber checks them and aborts
+ *     with "fiber stack overflow" when they changed (the check finds an overflow after the fact; size the stack with
+ *     -DMRBBC_FIBER_STACK=bytes). On a POSIX host -DMRBBC_FIBER_GUARD_PAGE=1 maps the stack with mmap instead, with a guard
+ *     page (PROT_NONE) below it, so an overflow faults at once. The stack is freed when the fiber's block returns or raises,
+ *     or when the collector frees a suspended fiber that nothing references.
+ *   - The switch: a few instructions (mrbbc_ctx_swap) on x86-64 ELF (the callee-saved registers, MXCSR and the x87 control
+ *     word are pushed on the stack that is left, and popped from the one entered) and on 32-bit Arm in Thumb-2 (Armv7-M,
+ *     Armv7E-M, Armv8-M mainline and Armv7-A/R: r4-r11 and lr, and s16-s31 with a hardware FPU); elsewhere, or with
+ *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>) builds without fibers: Fiber.new raises
+ *     NotImplementedError.
  *   - The state of the runtime that belongs to one stack is saved at each switch and loaded from the context entered
  *     (ExecCtx): the collector's frame chain (gc_top) and the helpers' protected values (each fiber has its own array), the
  *     innermost protected region (runtime_guard: a raise longjmps on its own stack only), the pending return or break, $!
@@ -10547,21 +10552,53 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  * messages are the pinned mruby's. Not done: Fiber#transfer, Fiber.current, fiber-local Thread.current[] (the one thread's
  * table is shared), and the Enumerator; a fiber's stack does not grow past MRBBC_FIBER_STACK. */
 #ifndef MRBBC_FIBER_STACK
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define MRBBC_FIBER_STACK ((size_t)1 << 20)
+#else
+#define MRBBC_FIBER_STACK ((size_t)16 << 10)
 #endif
-#if !defined(MRBBC_FIBER_UCONTEXT) && !(defined(__x86_64__) && defined(__ELF__))
-#define MRBBC_FIBER_UCONTEXT 1
 #endif
-#ifndef MRBBC_FIBER_UCONTEXT
-#define MRBBC_FIBER_UCONTEXT 0
+#ifndef MRBBC_FIBER_GUARD_PAGE
+#define MRBBC_FIBER_GUARD_PAGE 0
 #endif
+/* MRBBC_FIBER_ASM: 1 the x86-64 switch, 2 the Thumb-2 one, 0 swapcontext (MRBBC_FIBER_UCONTEXT) or no fibers (NONE) */
+#if defined(MRBBC_FIBER_UCONTEXT) && MRBBC_FIBER_UCONTEXT
+#define MRBBC_FIBER_ASM 0
+#elif defined(__x86_64__) && defined(__ELF__)
+#define MRBBC_FIBER_ASM 1
+#elif defined(__arm__) && defined(__thumb2__) && defined(__ELF__)
+#define MRBBC_FIBER_ASM 2
+#else
+#define MRBBC_FIBER_ASM 0
+#endif
+#undef MRBBC_FIBER_UCONTEXT
+#define MRBBC_FIBER_NONE 0
+#if !MRBBC_FIBER_ASM && defined(__has_include)
+#if !__has_include(<ucontext.h>)
+#undef MRBBC_FIBER_NONE
+#define MRBBC_FIBER_NONE 1
+#endif
+#endif
+#define MRBBC_FIBER_UCONTEXT (!MRBBC_FIBER_ASM && !MRBBC_FIBER_NONE)
 #if MRBBC_FIBER_UCONTEXT
 #include <ucontext.h>
 #endif
+/* the Thumb-2 switch saves s16-s31 when the FPU holds floating-point values (hard or softfp float ABI) */
+#if MRBBC_FIBER_ASM == 2 && defined(__ARM_FP) && !defined(__SOFTFP__)
+#define MRBBC_FIBER_ARM_VFP 1
+#else
+#define MRBBC_FIBER_ARM_VFP 0
+#endif
+#if MRBBC_FIBER_GUARD_PAGE
+#include <sys/mman.h>
 #include <unistd.h>
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
 #endif
+#endif
+/* the words at the low end of a heap stack that a switch checks (not with a guard page) */
+#define FIBER_CANARY_WORDS 8
+#define FIBER_CANARY ((uintptr_t)0x5AFEC0DEu)
 #if defined(__SANITIZE_ADDRESS__)
 #define MRBBC_FIBER_ASAN 1
 #elif defined(__has_feature)
@@ -10612,8 +10649,9 @@ typedef struct Fiber {
   MV xfer;        /* the value passed by the switch in progress (the first resume: an Array of the block's arguments) */
   MV obj;         /* the Fiber object */
   long xfer_argc; /* the first resume: the count of the block's arguments */
-  char *map;      /* the mapping of the stack, the guard page included (NULL until the first resume, and once it ended) */
-  size_t map_size;
+  char *mem;      /* the stack's memory, the guard page or the canary included (NULL until the first resume, and once it
+                   * ended) */
+  size_t mem_size;
   int failed;     /* the block raised: err is the error, raised again by the resume */
   MrbbcCallError err;
   const MV *protected[PROTECT_MAX];
@@ -10658,7 +10696,7 @@ static void ctx_load(const ExecCtx *c) {
   unwind_value = c->unwind_value;
 }
 
-#if !MRBBC_FIBER_UCONTEXT
+#if MRBBC_FIBER_ASM == 1
 /* mrbbc_ctx_swap(save, to): the callee-saved registers, MXCSR and the x87 control word are pushed, the stack pointer is
  * stored at *save, and the same are popped from the stack at to, whose return address continues it. A new stack starts in
  * mrbbc_ctx_start with the entry function in r12 (fiber_ctx_init lays out its first frame). */
@@ -10700,7 +10738,61 @@ __asm__(".text\n"
         "  callq *%r12\n"
         "  ud2\n"
         ".size mrbbc_ctx_start, .-mrbbc_ctx_start\n");
+#elif MRBBC_FIBER_ASM == 2
+/* mrbbc_ctx_swap(save, to) in Thumb-2: r3 (a pad word that keeps the frame 8-aligned), r4-r11 and lr are pushed, then
+ * s16-s31 under MRBBC_FIBER_ARM_VFP; the stack pointer is stored at *save, and the same are popped from the stack at to, the
+ * saved lr into pc. A new stack starts in mrbbc_ctx_start with the entry function in r4 (fiber_ctx_init lays out its first
+ * frame). */
+void mrbbc_ctx_swap(void **save, void *to);
+void mrbbc_ctx_start(void);
+__asm__(".text\n"
+        ".syntax unified\n"
+        ".thumb\n"
+        ".p2align 2\n"
+        ".globl mrbbc_ctx_swap\n"
+        ".hidden mrbbc_ctx_swap\n"
+        ".type mrbbc_ctx_swap, %function\n"
+        ".thumb_func\n"
+        "mrbbc_ctx_swap:\n"
+        "  push {r3-r11, lr}\n"
+#if MRBBC_FIBER_ARM_VFP
+        "  vpush {s16-s31}\n"
 #endif
+        "  mov r2, sp\n"
+        "  str r2, [r0]\n"
+        "  mov sp, r1\n"
+#if MRBBC_FIBER_ARM_VFP
+        "  vpop {s16-s31}\n"
+#endif
+        "  pop {r3-r11, pc}\n"
+        ".size mrbbc_ctx_swap, .-mrbbc_ctx_swap\n"
+        ".p2align 2\n"
+        ".globl mrbbc_ctx_start\n"
+        ".hidden mrbbc_ctx_start\n"
+        ".type mrbbc_ctx_start, %function\n"
+        ".thumb_func\n"
+        "mrbbc_ctx_start:\n"
+        "  blx r4\n"
+        "  udf #0\n"
+        ".size mrbbc_ctx_start, .-mrbbc_ctx_start\n");
+#endif
+
+/* The canary of the running fiber's heap stack (NULL on the root, or with a guard page), kept outside the heap, since an
+ * overflow that passes the canary writes over whatever the heap has below the stack (the Fiber record among them). Checked
+ * by every switch and at the start of Fiber.yield and resume: an overflow found aborts, since memory that is not the stack's
+ * was already written. */
+static const uintptr_t *cur_canary = NULL;
+static void fiber_stack_check(void) {
+  int i;
+  if (cur_canary == NULL) return;
+  for (i = 0; i < FIBER_CANARY_WORDS; i++) {
+    if (cur_canary[i] != FIBER_CANARY) {
+      fprintf(stderr, "mrbbc: fiber stack overflow (the stack is %lu bytes; build with a larger -DMRBBC_FIBER_STACK)\n",
+              (unsigned long)MRBBC_FIBER_STACK);
+      abort();
+    }
+  }
+}
 
 /* Switches from the running context to another: the runtime's state of the stack is saved in from and loaded from to. When
  * from is a fiber that ended (dies), the switch never comes back. */
@@ -10708,9 +10800,14 @@ static void ctx_switch(ExecCtx *from, ExecCtx *to, int dies) {
 #if MRBBC_FIBER_ASAN
   void *fake = NULL;
 #endif
+  fiber_stack_check();
   ctx_save(from);
   ctx_load(to);
   cur_ctx = to;
+#if !MRBBC_FIBER_GUARD_PAGE
+  cur_canary = to->stack_lo != NULL ? (const uintptr_t *)(const void *)(to->stack_lo - FIBER_CANARY_WORDS * sizeof(uintptr_t))
+                                    : NULL;
+#endif
   switch_from = from;
 #if MRBBC_FIBER_ASAN
   __sanitizer_start_switch_fiber(dies ? NULL : &fake, to->asan_bottom, to->asan_size);
@@ -10726,8 +10823,10 @@ static void ctx_switch(ExecCtx *from, ExecCtx *to, int dies) {
     swapcontext(&from->uc, &to->uc);
     (void)here;
   }
-#else
+#elif MRBBC_FIBER_ASM
   mrbbc_ctx_swap(&from->sp, to->sp);
+#else
+  abort(); /* no fiber is made without a switch */
 #endif
 #if MRBBC_FIBER_ASAN
   __sanitizer_finish_switch_fiber(fake, &switch_from->asan_bottom, &switch_from->asan_size);
@@ -10768,8 +10867,12 @@ static void fiber_mark_contexts(void) {
 }
 
 static void fiber_stack_free(Fiber *f) {
-  if (f->map != NULL) munmap(f->map, f->map_size);
-  f->map = NULL;
+#if MRBBC_FIBER_GUARD_PAGE
+  if (f->mem != NULL) munmap(f->mem, f->mem_size);
+#else
+  free(f->mem);
+#endif
+  f->mem = NULL;
   f->ctx.stack_lo = NULL;
 }
 
@@ -10795,6 +10898,9 @@ static void fiber_new(MV *dst, const MV *blk) {
   Fiber *f;
   MObj *o;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "no block given");
+#if MRBBC_FIBER_NONE
+  mrbbc_raise("NotImplementedError", "Fiber is not supported on this target (no context switch)");
+#endif
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *blk;
   f = calloc(1, sizeof *f);
@@ -10865,6 +10971,7 @@ static void fiber_main(void) {
 
 /* The stack of a fiber and its first frame, before its first resume. */
 static void fiber_ctx_init(Fiber *f) {
+#if MRBBC_FIBER_GUARD_PAGE
   size_t page = (size_t)sysconf(_SC_PAGESIZE);
   size_t size = (MRBBC_FIBER_STACK + page - 1) / page * page + page;
   char *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -10873,10 +10980,23 @@ static void fiber_ctx_init(Fiber *f) {
     munmap(m, size);
     mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
   }
-  f->map = m;
-  f->map_size = size;
+  f->mem = m;
+  f->mem_size = size;
   f->ctx.stack_lo = m + page;
   f->ctx.stack_size = size - page;
+#else
+  /* the canary words, then the stack (its size a multiple of 16, so its top keeps malloc's alignment) */
+  size_t canary = FIBER_CANARY_WORDS * sizeof(uintptr_t);
+  size_t usable = (MRBBC_FIBER_STACK + 15) / 16 * 16;
+  char *m = malloc(canary + usable);
+  int i;
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
+  for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
+  f->mem = m;
+  f->mem_size = canary + usable;
+  f->ctx.stack_lo = m + canary;
+  f->ctx.stack_size = usable;
+#endif
   f->ctx.gc_top = NULL;
   f->ctx.guard = NULL;
   f->ctx.protected = f->protected;
@@ -10899,7 +11019,7 @@ static void fiber_ctx_init(Fiber *f) {
   f->ctx.uc.uc_stack.ss_size = f->ctx.stack_size;
   f->ctx.uc.uc_link = NULL;
   makecontext(&f->ctx.uc, fiber_main, 0);
-#else
+#elif MRBBC_FIBER_ASM == 1
   {
     /* the frame mrbbc_ctx_swap pops: MXCSR and the x87 control word (their defaults), r15, r14, r13, r12 (the entry),
      * rbx, rbp, and the return address. It ends 16 bytes below the 16-aligned top, so the entry's call is aligned. */
@@ -10913,6 +11033,21 @@ static void fiber_ctx_init(Fiber *f) {
     sp[7] = (void *)(uintptr_t)mrbbc_ctx_start;
     f->ctx.sp = sp;
   }
+#elif MRBBC_FIBER_ASM == 2
+  {
+    /* the frame mrbbc_ctx_swap pops: s16-s31 (zero) under MRBBC_FIBER_ARM_VFP, r3, r4 (the entry), r5-r11, and pc (the
+     * start, its Thumb bit set). It ends at the 8-aligned top, so the entry's call is aligned. */
+    enum { VFP_WORDS = MRBBC_FIBER_ARM_VFP ? 16 : 0, WORDS = VFP_WORDS + 10 };
+    uintptr_t top = (uintptr_t)(f->ctx.stack_lo + f->ctx.stack_size) & ~(uintptr_t)7;
+    uint32_t *sp = (uint32_t *)(top - WORDS * 4);
+    int i;
+    for (i = 0; i < WORDS; i++) sp[i] = 0;
+    sp[VFP_WORDS + 1] = (uint32_t)(uintptr_t)fiber_main;
+    sp[VFP_WORDS + 9] = (uint32_t)(uintptr_t)mrbbc_ctx_start;
+    f->ctx.sp = sp;
+  }
+#else
+  (void)fiber_main; /* fiber_new raised before a fiber is made (MRBBC_FIBER_NONE) */
 #endif
 }
 
@@ -10926,8 +11061,10 @@ static void fiber_pack(MV *dst, MV *argv, long argc) {
 }
 
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc) {
-  Fiber *f = fiber_of(&argv[0], "resume");
+  Fiber *f;
   MV v;
+  fiber_stack_check();
+  f = fiber_of(&argv[0], "resume");
   if (f->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
   if (&f->ctx == cur_ctx) mrbbc_raise("FiberError", "attempt to resume the current fiber");
   if (f->state == FIBER_RESUMED) mrbbc_raise("FiberError", "double resume");
@@ -10954,8 +11091,11 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc) {
 }
 
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc) {
-  ExecCtx *self = cur_ctx, *to;
-  Fiber *f = self->fiber;
+  ExecCtx *self, *to;
+  Fiber *f;
+  fiber_stack_check();
+  self = cur_ctx;
+  f = self->fiber;
   if (tag_of(&argv[0]) != MRBBC_CLS || cls_of(&argv[0]) != builtin_cls(BC_FIBER)) no_method("yield", &argv[0]);
   if (f == NULL) mrbbc_raise("FiberError", "attempt to yield on a not resumed fiber");
   fiber_pack(&f->xfer, argv, argc);
@@ -11001,7 +11141,7 @@ uintptr_t mrbbc_obj_identity(const MV *v) {
   if (tag_of(v) == MRBBC_NIL) return 0;
   if (tag_of(v) == MRBBC_FALSE) return 4;
   if (tag_of(v) == MRBBC_TRUE) return 12;
-  return (uintptr_t)v->i ^ ((uintptr_t)v->tag << 56);
+  return (uintptr_t)((uint64_t)v->i ^ ((uint64_t)v->tag << 56));
 #else
   return (uintptr_t)v->w;
 #endif
@@ -12778,9 +12918,17 @@ static void sys_send0(MV *dst, const MV *recv, int m) {
   }
 }
 
+/* A target without the POSIX clocks (newlib on a microcontroller) has no Process.clock_gettime: NotImplementedError. */
+#if defined(CLOCK_REALTIME) && defined(CLOCK_MONOTONIC) && defined(CLOCK_PROCESS_CPUTIME_ID)
+#define MRBBC_HAS_CLOCK_GETTIME 1
+#else
+#define MRBBC_HAS_CLOCK_GETTIME 0
+#endif
 static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
+#if MRBBC_HAS_CLOCK_GETTIME
   struct timespec ts;
   clockid_t clk;
+#endif
   char msg[160];
   if (!sys_is(recv, "Process")) no_method("clock_gettime", recv);
   if (tag_of(id) != MRBBC_INT) {
@@ -12788,6 +12936,7 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(id));
     mrbbc_raise("TypeError", msg);
   }
+#if MRBBC_HAS_CLOCK_GETTIME
   switch (int_of(id)) {
     case 0: clk = CLOCK_REALTIME; break;
     case 1: clk = CLOCK_MONOTONIC; break;
@@ -12796,6 +12945,11 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
   }
   if (clock_gettime(clk, &ts) != 0) mrbbc_raise("Errno::EINVAL", "Invalid argument - clock_gettime");
   *dst = flt_value((double)ts.tv_sec + (double)ts.tv_nsec / 1e9);
+#else
+  (void)dst;
+  if (int_of(id) < 0 || int_of(id) > 2) mrbbc_raise("Errno::EINVAL", "Invalid argument - clock_gettime");
+  mrbbc_raise("NotImplementedError", "Process.clock_gettime is not available on this target");
+#endif
 }
 
 /* A send whose receiver is a constant the program never defines: its GETCONST raised NameError before it in a closed world,
