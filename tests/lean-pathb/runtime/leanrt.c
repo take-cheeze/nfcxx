@@ -320,6 +320,29 @@ void leanrt_string_atend(LO *dst, LO *argv) {
   set_small(dst, atend);
 }
 
+static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n);
+static inline __attribute__((always_inline)) void fresh_set(Ctor *c, long i, LO v);
+
+void leanrt_string_data(LO *dst, LO *argv) {
+  if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.data of a non-String value");
+  const char *p = str_chars(argv[0]);
+  long n = str_len(argv[0]);
+  LO head = LEANRT_BOX(0);
+  LO *tail = &head;
+  long i = 0;
+  while (i < n) {
+    uint32_t cp = 0;
+    long adv = utf8_len_at(p, n, i, &cp);
+    Ctor *node = fresh_ctor(1, 2);
+    node->fields[0] = LEANRT_BOX((int64_t)cp);
+    node->fields[1] = LEANRT_BOX(0);
+    *tail = (LO)(uintptr_t)node;
+    tail = &node->fields[1];
+    i += adv > 0 ? adv : 1;
+  }
+  *dst = head;
+}
+
 void leanrt_string_append(LO *dst, LO *argv) {
   LO a = argv[0], b = argv[1];
   if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("append of a non-String value");
@@ -468,6 +491,18 @@ void leanrt_array_pop(LO *dst, LO *argv) {
   *dst = (LO)(uintptr_t)a;
 }
 
+void leanrt_array_get_opt(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  long i = arr_index(argv[1]);
+  if (i >= 0 && i < a->size) {
+    LO e = a->data[i];
+    leanrt_ctor1(dst, 1, &e);
+  } else {
+    *dst = LEANRT_BOX(0);
+  }
+  leanrt_dec(&argv[0]);
+}
+
 void leanrt_array_getd(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   long i = arr_index(argv[1]);
@@ -515,6 +550,37 @@ void leanrt_array_swap(LO *dst, LO *argv) {
   a->data[i] = a->data[j];
   a->data[j] = tmp;
   *dst = (LO)(uintptr_t)a;
+}
+
+void leanrt_array_tolist(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  LO cur = LEANRT_BOX(0);
+  for (long i = a->size - 1; i >= 0; i--) {
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, a->data[i]);
+    node->fields[1] = cur;
+    cur = (LO)(uintptr_t)node;
+  }
+  leanrt_dec(&argv[0]);
+  *dst = cur;
+}
+
+void leanrt_list_append(LO *dst, LO *argv) {
+  LO xs = argv[0], ys = argv[1];
+  leanrt_inc(&ys);
+  LO head = ys;
+  LO *tail = &head;
+  while (is_kind(xs, LEANRT_CTOR)) {
+    Ctor *src = (Ctor *)(uintptr_t)xs;
+    if (src->tag != 1 || src->nfields != 2) break;
+    Ctor *node = fresh_ctor(1, 2);
+    fresh_set(node, 0, src->fields[0]);
+    node->fields[1] = ys;
+    *tail = (LO)(uintptr_t)node;
+    tail = &node->fields[1];
+    xs = src->fields[1];
+  }
+  *dst = head;
 }
 
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */

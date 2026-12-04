@@ -1,3 +1,5 @@
+import NfcxxIR
+
 -- Proof-carrying Lean 4 programs and theorems verified by Lean's kernel
 -- and executed end-to-end through LeanPathB -> lean_lower -> QBE.
 
@@ -106,3 +108,20 @@ def runUInt : Nat :=
   let f : UInt32 := 7
   let u32v := (e * f / (f + 1) % 100).toNat + (if e = f then 1 else 0)
   u8v * 1000 + u16v * 100 + u32v
+
+def runJitIntSelfhost : Nat :=
+  let prog : Nfcxx.JitInt.Stmt :=
+    .seq (.assign 0 (.lit 1))
+         (.forN 5 (.assign 0 (.bin .add (.var 0) (.var 0))))
+  let code := prog.compile
+  match Nfcxx.JitInt.exec code (fun _ => 0, []) with
+  | some m => (m.1 0).natAbs
+  | none => 0
+
+def runParseRoundtrip : Nat :=
+  let src := "(ir-module \"test\" (function \"main\" (ret int) (params) (return (const int 42))))"
+  match Nfcxx.IR.parseFile src with
+  | .error _ => 0
+  | .ok forms =>
+    let out := " ".intercalate (forms.toList.map Nfcxx.IR.SExp.render)
+    if out == src then forms.size else 999

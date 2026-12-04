@@ -13,6 +13,7 @@ if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! c
   echo "SKIP tests/lean-pathb/proofs: need lean, lake, ruby, and QBE"
   exit 77
 fi
+(cd "$root/lean" && lake build NfcxxIR LeanPathB >/dev/null) || { echo "FAIL: lake build"; exit 1; }
 
 fail=0
 n=0
@@ -38,6 +39,8 @@ check_entry runCharNat 187
 check_entry runNatBit 7206
 check_entry runProdListEq 21
 check_entry runUInt 21400
+check_entry runJitIntSelfhost 32
+check_entry runParseRoundtrip 1
 
 if [ "$fail" -ne 0 ]; then
   echo "lean-pathb/proofs: FAILED"

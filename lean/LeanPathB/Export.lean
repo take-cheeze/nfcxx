@@ -78,8 +78,9 @@ structure FunSt where
   erased : Std.HashSet FVarId := {}
   /-- jp fvar to (label id, param slots in order). -/
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
-  /-- FVars known to hold the `String.append` instance (for `++` dispatch). -/
+  /-- FVars known to hold the `String.append` or `List.append` instance (for `++` dispatch). -/
   strAppends : Std.HashSet FVarId := {}
+  listAppends : Std.HashSet FVarId := {}
   /-- FVars holding a Nat arithmetic instance (`instAddNat` and friends): only these may feed `instHAdd`-style ops. -/
   natInsts : Std.HashSet FVarId := {}
   /-- FVars holding `Fin.instAdd`/`Fin.instMul` (the bound fvar, and the op): `a op b` is `(a op b) % bound`. -/
@@ -87,9 +88,10 @@ structure FunSt where
   /-- FVars bound to a constant with no value args, mapped to its name: how `instBEqOfDecidableEq` learns
   which `DecidableEq` instance it wraps (String needs a byte compare; the others compare small scalars). -/
   constNames : Std.HashMap FVarId Name := {}
-  /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!`), and the FVars of its
-  `getElem!` field (`proj 2`): applied to (default, array, index), that is `Array.get!`. -/
+  /-- FVars holding `instGetElem?OfGetElemOfDecidable` (the instance behind `a[i]!` / `a[i]?`), and the FVars of its
+  `getElem?` (`proj 1`) and `getElem!` (`proj 2`) fields. -/
   getElemBang : Std.HashSet FVarId := {}
+  getElemOptFns : Std.HashSet FVarId := {}
   getElemBangFns : Std.HashSet FVarId := {}
   /-- FVars bound to an erased instance constant, by its name: arithmetic picks Nat or Int by it. -/
   instNames : Std.HashMap FVarId Name := {}
@@ -270,10 +272,10 @@ worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == natReprFast ||
   n == ``IO.println || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep ||
-  n == ``String.append || n == ``String.push || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``String.data || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``String.get || n == ``String.next || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
-  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get ||
+  n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
   n == ``Array.getD || n == ``Array.set || n == ``Array.set! || n == ``Array.get! || n == ``Array.pop || n == ``Array.swap || n == ``instGetElem?OfGetElemOfDecidable ||
   n == ``Decidable.decide || n == ``instDecidableEqNat || n == ``Fin.instOfNat || n == ``Fin.instAdd || n == ``Fin.instMul || n == ``Fin.instSub || n == ``Fin.instDiv || n == ``Fin.instMod || n == ``decEq || n == ``Nat.decLt || n == ``Nat.decLe || n == ``Nat.decEq ||
   n == ``Nat.beq || n == ``Nat.blt || n == ``Nat.gcd ||
@@ -393,7 +395,7 @@ never used as values (Nat arithmetic, String append) qualify; monad instances
 flow as values and compile normally (marked for liftM when recognized). -/
 private def isErasedInstance (n : Name) : Bool :=
   n == ``instAddNat || n == ``instMulNat || n == ``instSubNat || n == ``Nat.instDiv ||
-  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``instDecidableEqChar ||
+  n == ``Nat.instMod || n == ``instDecidableEqNat || n == ``String.instAppend || n == ``List.instAppend || n == ``instDecidableEqChar ||
   n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod ||
   n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp || n == ``Nat.instXor ||
   (uintArithHelper n).isSome
@@ -450,7 +452,10 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
     -- Flat field load: our heap layout stores constructor fields in order,
     -- matching LCNF's 0-based field index for the matched constructor.
     if (← get).getElemBang.contains s then
-      if i == 2 then
+      if i == 1 then
+        modify fun t => { t with getElemOptFns := t.getElemOptFns.insert fvar }
+        return #[]
+      else if i == 2 then
         modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar }
         return #[]
       throwError s!"refused: field {i} of the a[i]! instance not lowered yet"
@@ -465,6 +470,16 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
       let s ← useSlot f "alias"
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
+    else if (← get).getElemOptFns.contains f then
+      -- `a[i]?` (`getElem?` of the instance): (array, index).
+      match valueArgs args with
+      | #[a, i] =>
+        let sa ← useSlot a "a[i]? array"
+        let si ← useSlot i "a[i]? index"
+        let d ← slotOf fvar
+        notNat
+        return #[s!"(extern {d} \"leanrt_array_get_opt\" {sa} {si})"]
+      | _ => throwError "refused: a[i]? with an unexpected argument count not lowered yet"
     else if (← get).getElemBangFns.contains f then
       -- `a[i]!` (`getElem!` of the instance): (default, array, index), as Array.get!.
       match valueArgs args with
@@ -875,6 +890,8 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       if n == ``String.instAppend then
         -- Remember string-append instances for `++` dispatch below.
         modify fun s => { s with strAppends := s.strAppends.insert fvar }
+      if n == ``List.instAppend then
+        modify fun s => { s with listAppends := s.listAppends.insert fvar }
       modify fun s => { s with instNames := s.instNames.insert fvar n }
       markErased fvar
       return #[]
@@ -944,20 +961,37 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError "refused: malformed inferInstanceAs application not lowered yet"
-  -- String append through the generic `HAppend` (`"a" ++ b`): the instance arg
-  -- must be a `String.instAppend` fvar (tracked above); other `++`s are refused.
+  -- Append through the generic `HAppend` (`a ++ b`): String (`String.instAppend`) or List (`List.instAppend`).
   else if n == ``instHAppendOfAppend then
     match args.toList with
     | [.erased, .fvar inst, .fvar a, .fvar b] => do
       let t ← get
-      if !t.strAppends.contains inst then
-        throwError "refused: non-String HAppend (++) not lowered yet"
-      let sa ← useSlot a "string append lhs"
-      let sb ← useSlot b "string append rhs"
+      let helper ←
+        if t.strAppends.contains inst then pure "leanrt_string_append"
+        else if t.listAppends.contains inst then pure "leanrt_list_append"
+        else throwError "refused: non-String/List HAppend (++) not lowered yet"
+      let sa ← useSlot a "append lhs"
+      let sb ← useSlot b "append rhs"
       let d ← slotOf fvar
       notNat
-      return #[s!"(extern {d} \"leanrt_string_append\" {sa} {sb})"]
+      return #[s!"(extern {d} \"{helper}\" {sa} {sb})"]
     | _ => throwError "refused: malformed HAppend application not lowered yet"
+  else if n == ``String.data then
+    match fvarArgs with
+    | #[s0] =>
+      let ss ← useSlot s0 "String.data string"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_data\" {ss})"]
+    | _ => throwError "refused: malformed String.data application not lowered yet"
+  else if n == ``Array.toList then
+    match fvarArgs with
+    | #[a0] =>
+      let sa ← useSlot a0 "Array.toList array"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_tolist\" {sa})"]
+    | _ => throwError "refused: malformed Array.toList application not lowered yet"
   -- Arrays. Every argument of a leanrt_array_* helper is owned by the helper: the lowering moves an
   -- argument that dies at the call and incs the others, so the helper may update an exclusive array in place.
   -- Array.size yields a Nat (no notNat); the others yield an array or an element (notNat).
