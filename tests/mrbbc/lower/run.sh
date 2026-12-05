@@ -193,10 +193,23 @@ wide_sym=$work/wide_sym.rb
   for i in $(seq 0 299); do echo "v = :w$i"; echo "t = \"str$i\""; done
   echo "[v, t, o.s0(1), o.s299(1), S.new.s150(2), [1, 2].first, :w299, S.k0(5), o.via_k(3), S.respond_to?(:k2), o.respond_to?(:k2)]"
 } > "$wide_sym"
+# A class body of 300 singleton defs under `private` (the `def self.m` past child 255 is LOADSELF, SCLASS, METHOD and DEF: a
+# public singleton method of self), and an object's own singleton def past it.
+wide_sdef=$work/wide_sdef.rb
+{
+  echo "class T"
+  echo "  private"
+  for i in $(seq 0 299); do echo "  def self.t$i(x) = x + $i"; done
+  echo "  o = Object.new"
+  echo "  def o.last = :last"
+  echo "  LAST = o.last"
+  echo "end"
+  echo "[T.t0(1), T.t255(1), T.t299(1), T::LAST]"
+} > "$wide_sdef"
 
 fail=0
 n=0
-for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym"; do
+for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi

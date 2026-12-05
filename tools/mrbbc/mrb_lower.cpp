@@ -20,9 +20,10 @@
 // method a `return` in the block leaves, and disp the frames of the creators past frame (level L >= 1 is disp[L-1]; for a
 // block nested three or more deep, see mrbbc_block_nested). BLOCK makes a closure in a slot of the caller (block number, a copy of self, the
 // frame, the home), and the value is the closure's address with the BLK tag. A yield (BLKPUSH to get the method's block,
-// BLKCALL to call it) dispatches on the block number, as a self call does on the method number. A closure is only used
-// while its frame is alive: a block is passed to a method and yielded there, and the program has no way to keep it (a
-// block parameter is refused when the body reads it: see block_param_unread). A block's RETURN_BLK sets the pending return of its home, and each call on the way passes it up
+// BLKCALL to call it) dispatches on the block number, as a self call does on the method number. A closure is a heap object,
+// and the frame of a function that makes one is on the heap, owned by its closures (makes_frame_closure), so a block may
+// outlive the call it was made for: a method's block parameter (`def m(&b)`) is an ordinary value the body may keep, return
+// or call later (block_param_unread). A block's RETURN_BLK sets the pending return of its home, and each call on the way passes it up
 // (emit_unwind_check) until the home's function takes it.
 //
 // Integer operators have an inline fast path when both operands hold (small) integers: a signed compare, and an add,
@@ -1123,7 +1124,8 @@ int number_of(const std::map<const mrb::Irep *, int> &ids, const mrb::Irep &body
 // (opt), rest (rest, 0 or 1) and post (post) parameters fill R(1..len) in that order, len = req+opt+rest+post; with keyword
 // parameters, or a `**` parameter (kdict, vm.c's MRB_ASPEC_KDICT: the kwrest local is the keyword hash register itself), the
 // keyword hash is R(len+1); the block slot is R(len+kd+1). A `&nil` parameter (noblock, bit 23) is checked on entry. A body
-// takes these. A block parameter (`&b`, bit 0) is taken too, as blk: the body must not read its register (block_param_unread).
+// takes these. A block parameter (`&b`, bit 0) is taken too, as blk: a method's is the block value in its register
+// (nil when none), a block's is refused (block_param_unread).
 // Any other bit of the spec is not lowered and makes body_params return false, as does a body with no ENTER at pc 0.
 struct Params {
   long req = 0, opt = 0, rest = 0, post = 0, kd = 0;
@@ -1261,11 +1263,15 @@ bool register_operand(const mrb::Insn &in, std::size_t i) {
   }
 }
 
-// call_ok: the body is a method, whose block register is set from the method's block at entry, so `b.call(args)` on that
-// register is a yield of the block (lower_irep's SEND case). A block's block parameter is not set up in a register.
+// call_ok: the body is a method, whose block register is set from the method's block at entry (the block value, a Proc to
+// the program, or nil when the call gave none), so any read of it is lowered: the value is kept (an instance variable, a
+// local, a return), tested (nil?), called (`b.call(args)` on a register that holds it is a yield of the block, lower_irep's
+// SEND case; on any other register the value's call, mrbbc_call_any) or passed on (h(&b)). The block outlives the call:
+// its closure and the frames it reads are heap objects (makes_frame_closure). A block's block parameter is not set up in a
+// register, so a block that reads it is refused.
 unsigned block_reg(unsigned a, unsigned n, unsigned k);  // the block register of a call (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
-  if (!p.blk) return true;
+  if (!p.blk || call_ok) return true;
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
   const BlockFlow flow = block_flow(body, p);
   for (const mrb::Insn &in : insns) {
@@ -1274,16 +1280,6 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
     if (in.op == mrb::OP_ENTER && in.pc == 0) continue;
     if (in.op == mrb::OP_MOVE && holds.count(in.args.at(1)) != 0) {
       if (state.must.count(in.args.at(1)) == 0) return false;
-      continue;
-    }
-    // the method returns its block parameter: the value is the block itself, which keeps its frames (see mrbbc_clo_own_top)
-    if (call_ok && in.op == mrb::OP_RETURN && state.must.count(in.args.at(0)) != 0) continue;
-    if (call_ok && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && state.must.count(in.args[0]) != 0 &&
-        sym_at(body, in.args[1], in.pc) == "call" && (in.args[2] >> 4) == 0) {
-      // b.call(args) (no keywords, no block): a yield of the block, lowered in place; the arguments are not the block
-      for (std::uint32_t r : holds) {
-        if (r > in.args[0] && r <= in.args[0] + (in.args[2] & 0x0fu) && holds.count(r) != 0) return false;
-      }
       continue;
     }
     if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) continue;  // the operand is an offset
@@ -1306,17 +1302,9 @@ bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
       default: is_call = false; break;
     }
     if (!is_call) continue;
-    // SENDB with the block parameter as its block (h(&b)): the callee gets the method's block (see lower_irep), which is not a
-    // read of the register, so only the receiver and the arguments are checked
     const bool reads_block = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER;
-    const bool passes = (in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) && call_ok;
-    const std::uint32_t blk = passes ? block_reg(a, in.args[2] & 0x0fu, in.args[2] >> 4) : 0;
     const bool self_call = in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SUPER;
     for (std::uint32_t r : holds) {
-      if (blk != 0 && r == blk) {
-        if (state.must.count(r) == 0) return false;
-        continue;
-      }
       if (a + (self_call ? 1 : 0) <= r && r <= a + span + (reads_block ? 1 : 0) && holds.count(r) != 0) return false;
     }
   }
@@ -2434,11 +2422,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool aref_any = !has_blk && k == 0 && name == "[]" && (n == 0 || (n >= 3 && n <= 14));
   const int method_query = (!has_blk && n == 0 && k == 0)
       ? (name == "arity" ? 0 : name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
+  // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
+  // and flush (a splat of arguments too: `@io.write(*args)`); a stream's << is mrbbc_append's
   const bool host = !has_blk && k == 0 &&
-      ((name == "read" && n <= 1) || (name == "write" && (n == 1 || n == 2)) || (name == "binread" && n == 1) ||
+      ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       (name == "puts" && n <= 1));
+       name == "puts" || name == "print" || (name == "flush" && n == 0));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n)) {
@@ -2786,9 +2776,19 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + blk + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (host && mode == SendMode::kSelf && (name == "puts" || name == "print")) {
+    // a self call of puts or print that no program method of self answers (the program defines the name on another class:
+    // a $stdout wrapper's puts) is Kernel's, as the self call of a name the program does not define is (mrbbc_puts)
+    const CallArgs ca = emit_call_args(c, "kargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"" + std::string(name == "puts" ? "mrbbc_puts" : "mrbbc_kernel_print") + "\" " + ca.argv + " " +
+           ca.argc + "))");
+    emit_unwind_check(c);
+    store_tag(c, c.reg(a), kTagNil);
   } else if (host) {
-    c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n) + ") @\"" + symbol_data(sh, name) + "\"))");
+    // a stream's to_s of an argument may be the program's: the unwind check follows
+    const CallArgs ca = emit_call_args(c, "hargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
+    emit_unwind_check(c);
   } else if (ivar_get || ivar_set || ivar_def) {
     // the instance variable named by R[a+1] of R[a]; the value of a set is R[a+2]. No program code runs, so no unwind check.
     const int which = ivar_get ? kIvarGet : ivar_set ? kIvarSet : kIvarDefined;
@@ -4507,11 +4507,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         // Kernel#puts of a self call the program does not define: the arguments are printed by the runtime (mrbbc_puts),
-        // and the call is nil
+        // and the call is nil. Once $stdout is set to a value of the program's, they are its puts or print (a program method:
+        // the unwind check follows)
         if ((name == "puts" || name == "print") && sh.defined.count(name) == 0 && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"" + std::string(name == "puts" ? "mrbbc_puts" : "mrbbc_kernel_print") + "\" " + ca.argv + " " +
                  ca.argc + "))");
+          emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
           break;
         }
@@ -4715,6 +4717,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
           shadow_name.on = false;
         }
+        // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has
+        // one (mrbbc_find_any), else Kernel's (lower_send's self call of puts, mrbbc_puts)
+        if ((name == "puts" || name == "print") && k == 0 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         if (n == 15 && k != 0) refuse_method(name, "with a splat and keyword arguments");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -4910,9 +4919,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         break;
       }
       case mrb::OP_SETGV: {
-        // $Syms[b] = R[a]: a program's global (the host's streams and $0 are refused, see plain_global)
+        // $Syms[b] = R[a]: a program's global, or $stdin, $stdout and $stderr (a value of the program's in place of the
+        // stream, mrbbc_getglobal); $0 and mruby's special globals are refused (plain_global)
         const std::string name = sym_at(irep, x[1], in.pc);
-        if (!plain_global(name)) throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr") throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"mrbbc_setglobal\" @\"" + symbol_data(sh, name) + "\" " + c.reg(x[0]) + "))");
         break;
       }
