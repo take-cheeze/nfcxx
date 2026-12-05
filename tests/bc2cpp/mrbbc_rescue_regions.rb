@@ -1,14 +1,23 @@
 #!/usr/bin/env ruby
 # Main-program rescue, exception objects (rescue => e, e.message, re-raise), Struct.new of literal members, File.open with a
 # block and io.read, and break, next and return out of an ensure body in a loop (ensure_jumps). Each program's stdout, exit
-# status and last stderr line are compared with CRuby in all value layouts, with normal and stress GC. A top-level ensure
-# with a raise remains refused.
+# status and last stderr line are compared with CRuby in all value layouts, with normal and stress GC, including a top-level
+# ensure that opens the main program and raises.
 require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 programs = {
+  # an ensure at the main program's first pc, whose body raises: the clause runs, then the error is uncaught
+  'main_ensure_first_pc' => <<~'RUBY',
+    begin
+      raise "x"
+    ensure
+      $stdout.write("e")
+    end
+    0
+  RUBY
   'rescue_basics' => <<~'RUBY',
     class E < StandardError; end
 
@@ -186,14 +195,6 @@ programs = {
   RUBY
 }
 
-refused = <<~'RUBY'
-  begin
-    raise "x"
-  ensure
-    $stdout.write("e")
-  end
-  0
-RUBY
 
 def normalize(err)
   return '' if err.empty?
@@ -220,15 +221,5 @@ Dir.mktmpdir('mrbbc-rescue') do |dir|
       end
     end
   end
-  source = File.join(dir, 'refused.rb')
-  File.write(source, refused)
-  refusal = begin
-    ScriptWorldMrbbcBuild.build(sources: [source], output: File.join(dir, 'refused'), return_status: true)
-    nil
-  rescue SystemExit
-    :refused
-  end
-  raise 'an ensure clause must stay refused' unless refusal == :refused
-  checks += 1
 end
 puts "mrbbc rescue, Struct and File.open: #{checks} differential checks passed"

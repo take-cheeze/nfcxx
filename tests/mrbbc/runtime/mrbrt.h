@@ -487,7 +487,12 @@ void mrbbc_ary_push(MV *ary, const MV *v);
  * is mrbbc_ary_len of the array). */
 void mrbbc_splat(MV *dst, const MV *v);
 void mrbbc_ary_cat(MV *dst, const MV *src);
+/* ARGARY's rest (vm.c): the elements of src appended to the array dst when src is an Array, nothing otherwise. */
+void mrbbc_ary_cat_array(MV *dst, const MV *src);
 MV *mrbbc_splat_argv(const MV *self, const MV *ary);
+/* The same with keyword arguments: the hash kw after the elements (argv[len + 1], where the callee finds it when the call's
+ * keyword flag is set). */
+MV *mrbbc_splat_argv_kw(const MV *self, const MV *ary, const MV *kw);
 long mrbbc_ary_len(const MV *ary);
 
 /* dst = recv[idx] (GETIDX). dst may alias recv. */

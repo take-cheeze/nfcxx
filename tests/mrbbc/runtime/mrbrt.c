@@ -3235,6 +3235,12 @@ void mrbbc_ary_cat(MV *dst, const MV *src) {
   for (k = 0; k < ary_of(&s)->len; k++) mrbbc_ary_push(dst, &ary_of(&s)->items[k]);
 }
 
+void mrbbc_ary_cat_array(MV *dst, const MV *src) {
+  long k;
+  if (tag_of(src) != MRBBC_ARY) return;
+  for (k = 0; k < ary_of(src)->len; k++) mrbbc_ary_push(dst, &ary_of(src)->items[k]);
+}
+
 /* The argument vector of a splat call: self, then the elements of the array (its length is the count). A collected object of
  * its own (GC_VEC, traced as its elements): the caller's pointer is its address, and it is unreachable once the call is made. */
 MV *mrbbc_splat_argv(const MV *self, const MV *ary) {
@@ -3249,6 +3255,21 @@ MV *mrbbc_splat_argv(const MV *self, const MV *ary) {
   for (k = 0; k < n; k++) argv[k + 1] = a->items[k];
   /* the caller holds the vector only in a register: it is a root of the caller's frame until the frame's next splat call
    * (a frame makes one call at a time) or its return */
+  if (gc_top != NULL) gc_top->pin = argv;
+  return argv;
+}
+
+MV *mrbbc_splat_argv_kw(const MV *self, const MV *ary, const MV *kw) {
+  const MAry *a;
+  MV *argv;
+  long k, n;
+  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+  a = ary_of(ary);
+  n = a->len;
+  argv = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
+  argv[0] = *self;
+  for (k = 0; k < n; k++) argv[k + 1] = a->items[k];
+  argv[n + 1] = *kw;
   if (gc_top != NULL) gc_top->pin = argv;
   return argv;
 }
