@@ -176,10 +176,11 @@ printf 'k\nnosuch\n' > "$out/nosuch.kernels"
 if [ "$(grep -oE '^\((function|global) "[^"]+"' "$out/kernel_roots.ir" | tr '\n' ' ')" = '(global "g_table" (function "used_helper" (function "_Z1kPii" ' ] \
    && [ "$(grep -c '^(function' "$out/kernel_roots_all.ir")" = 5 ]; then
   echo "kernel roots: ok"; else echo "kernel roots: FAIL"; fail=1; fi
-# --jobs=N (default 4): the functions are shared out among forked workers, and the result is the serial pass's, byte for byte.
-for f in helper.ir unroll.ir; do
-  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa --jobs=1 "$f" > "$out/jobs1.ir" || fail=1
-  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa --jobs=3 "$f" > "$out/jobs3.ir" || fail=1
+# scripts/pathb-ir-opt-par.rb --jobs=N (default 4): the functions are shared out among forked workers, and the result is
+# pathb-ir-opt.rb's serial pass, byte for byte.
+for f in helper.ir unroll.ir kernel_roots.ir; do
+  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa "$f" > "$out/jobs1.ir" || fail=1
+  "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt-par.rb" --inline --sroa --jobs=3 "$f" > "$out/jobs3.ir" || fail=1
   if cmp -s "$out/jobs1.ir" "$out/jobs3.ir"; then echo "forked sroa $f: ok"; else echo "forked sroa $f: FAIL"; fail=1; fi
 done
 exit $fail

@@ -571,7 +571,8 @@ class CudaDevicePlan
     opts << "--kernel-roots=#{@dev}.kernels"
     group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2) do
       out_to("#{ir}.opt")
-      run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt.rb", *opts, ir)
+      # pathb-ir-opt.rb with its scalar replacement on forked workers (NFCXX_IR_OPT_JOBS, default 4)
+      run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt-par.rb", *opts, ir)
       run_cmd("mv", "#{ir}.opt", ir)
     end
     group { cp(ir, "#{keep}.post") } if keep

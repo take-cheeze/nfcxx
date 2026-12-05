@@ -18,7 +18,7 @@
 #   --device-module   the IR is a GPU device image (the CUDA driver's device pass): no other unit calls its functions, so
 #                a function referred to once is inlined whatever its size or linkage (find_called_once).
 #   --sroa       scalar replacement with unrolling and constant propagation (below); --jobs=N shares its functions out among
-#                N forked workers (default NFCXX_IR_OPT_JOBS, or 4; serial where Process.fork is missing).
+#                N forked workers under scripts/pathb-ir-opt-par.rb (this script alone is serial).
 #   --prune-unused   drop the functions and objects that no definition of external linkage reaches (prune_pass, below)
 #   --prune-unreachable=SUBSTR   drop the functions and the global or data objects that no function whose name contains SUBSTR
 #                reaches, by name (prune_pass). With --inline or --sroa this is the default for a SYCL device module
@@ -2096,87 +2096,12 @@ def sroa_function_form(f)
   end
 end
 
-# The functions are independent, so with jobs > 1 they are shared out among forked workers (the largest first, each to the
-# least loaded worker), which send their results back in Marshal form; the result is the serial pass's, function by
-# function. Serial outside CRuby (the script-world builds), with --unroll-limit (a count across functions), for a single
-# function, or when a worker fails.
-def sroa_pass(forms, jobs = 1)
-  sroa_pass_forked(forms, jobs) || forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
+# The functions are independent: scripts/pathb-ir-opt-par.rb (CRuby) replaces this pass with one that shares them out among
+# forked workers. This script stays serial: the closed-world builds (bc2cpp, mrbbc) compile it, and they have no fork.
+def sroa_pass(forms, _jobs = 1)
+  forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
 end
 
-def sroa_pass_forked(forms, jobs)
-  # CRuby only: a closed world's mruby may have a fork without the pipes and Marshal the workers need. Plain loops and
-  # blocks only: the closed world's compilers (bc2cpp, mrbbc) build this method too.
-  return nil unless Object.const_defined?(:RUBY_ENGINE) && RUBY_ENGINE == "ruby" && Process.respond_to?(:fork)
-  return nil if jobs <= 1 || $unroll_limit
-
-  idx = []
-  forms.each_with_index { |f, i| idx << i if head(f) == "function" }
-  return nil if idx.size < 2
-
-  jobs = idx.size if jobs > idx.size
-  weight = {}
-  idx.each { |i| weight[i] = form_weight(forms[i]) }
-  shares = []
-  load = []
-  jobs.times do
-    shares << []
-    load << 0
-  end
-  rest = idx.dup
-  until rest.empty?
-    best = 0
-    k = 1
-    while k < rest.size
-      best = k if weight[rest[k]] > weight[rest[best]]
-      k += 1
-    end
-    i = rest.delete_at(best)
-    w = 0
-    k = 1
-    while k < jobs
-      w = k if load[k] < load[w]
-      k += 1
-    end
-    shares[w] << i
-    load[w] += weight[i]
-  end
-  workers = []
-  shares.each do |share|
-    rd, wr = IO.pipe
-    pid = Process.fork
-    if pid.nil?
-      rd.close
-      wr.binmode
-      res = []
-      share.each { |i| res << sroa_function_form(forms[i]) }
-      wr.write(Marshal.dump(res))
-      wr.close
-      exit!(0)
-    end
-    wr.close
-    workers << [pid, rd, share]
-  end
-  out = forms.dup
-  ok = true
-  workers.each do |pid, rd, share|
-    rd.binmode
-    data = rd.read
-    rd.close
-    st = Process.wait2(pid)[1]
-    if st.success? && !data.empty?
-      res = Marshal.load(data)
-      k = 0
-      while k < share.size
-        out[share[k]] = res[k]
-        k += 1
-      end
-    else
-      ok = false
-    end
-  end
-  ok ? out : nil
-end
 
 # The number of atoms and forms in x: the size a worker's share is balanced by.
 def form_weight(x)
@@ -3050,10 +2975,8 @@ def hoist_pure_pass(forms, report)
   forms
 end
 
-# NFCXX_IR_OPT_JOBS, or 4 (the pass is serial outside CRuby whatever this says). No Regexp: the closed world has none.
 def default_jobs
-  n = Object.const_defined?(:ENV) ? ENV["NFCXX_IR_OPT_JOBS"].to_i : 0
-  n > 0 ? n : 4
+  1
 end
 
 def main(argv)
@@ -3132,7 +3055,7 @@ def main(argv)
     elsif a.start_with?("--kernel-roots=")
       # a file of the kernels' IR names, one a line (the CUDA driver's <dev>.kernels): the functions they do not reach are
       # dropped before the passes and again after the inliner (a template instance that only a folded dispatch table named)
-      prune = File.read(a[15..-1]).split("\n").reject { |l| l.empty? }
+      prune = read_text(a[15..-1]).split("\n").reject { |l| l.empty? }
     elsif a == "--no-prune"
       prune = false
     elsif a == "-" || !a.start_with?("--")

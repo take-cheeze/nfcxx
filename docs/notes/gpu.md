@@ -165,9 +165,10 @@ placeholders, and each device module is registered with the runtime.
   table named, which the inliner folds away: the IR pass of `mmq-instance-q4_0.cu` went from 985 s (5 GB, 334 MB of IR
   out) to 104 s (768 MB, 24 MB), with the same SASS. The groups' ptxas runs are parallel again (`NFCXX_PTXAS_JOBS`,
   default 4): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
-  whole compile of `mmq-instance-q4_0.cu` is 4m54s, from 35 minutes; ptxas is most of what is left. The scalar
-  replacement shares a module's functions out among forked workers again (`NFCXX_IR_OPT_JOBS`, default 4; serial where
-  `Process.fork` is missing, as in the script-world builds), with the serial pass's output byte for byte: the IR pass of
+  whole compile of `mmq-instance-q4_0.cu` is 4m54s, from 35 minutes; ptxas is most of what is left. The driver
+  runs `scripts/pathb-ir-opt-par.rb`, which loads `pathb-ir-opt.rb` and shares its scalar replacement out among forked
+  workers (`NFCXX_IR_OPT_JOBS`, default 4), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
+  serial, since the script-world builds (bc2cpp, mrbbc) compile it and have no fork: the IR pass of
   `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s.
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
