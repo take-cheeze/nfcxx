@@ -138,8 +138,9 @@ Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, va
 
 ### rpg-maker-clone census
 
-`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals]` lowers the whole closed
-world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent) with
+`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
+whole closed world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent, and fails
+instead with `--require-world`) with
 `mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
 The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
 concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
@@ -147,11 +148,17 @@ methods are the names the closed build's non-core gems register (mruby-rgss with
 mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
 forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
 names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
-left out. It is not in CI: the world is fetched only by the jobs that run the worlds.
+left out. CI runs it in the mrbc-snapshot job (which fetches the world and builds its mrbc) with `--require-world
+--max-refusals 0`.
 
 At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
-and `to_enum` (StringIO#each without a block).
+and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
+
+`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
+Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
+Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
+lowered). A builtin method's name raises NotImplementedError.
 
 ### Discourse boot discovery
 
@@ -735,7 +742,7 @@ with `-DMRBBC_VALUE=N`; `tests/mrbbc/lower/run.sh` takes `MRBBC_VALUE`):
 
 Integers are exact in every layout: one outside the small range is a boxed integer, an object of the heap, and past 64 bits
 it is a Bignum (a sign and 32-bit limbs, collected). Operators on a Bignum are exact (`+ - * / % << >> & | ^`, comparisons,
-`to_s`), with mruby's floor semantics for `/`, `%` and `>>`; `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
+`to_s`), with mruby's floor semantics for `/`, `%` and `>>` (see "Integer shifts" below); `**` raises `NotImplementedError` (see the deviations). A Float is a boxed double (an object of the heap) in
 layouts 8 and 4, and the double's bits in the int64 in layout 16. Mixed Integer and Float operators compare and compute as
 mruby does (an Integer is converted to a double), and a Float prints with the shortest digits that read back as it (up to 17),
 as CRuby's does (the pinned mruby's printf stops at 15). A symbol is the index of its interned name. The
@@ -771,7 +778,7 @@ Lowered (`mrb_lower.cpp`):
 | Group | Opcodes |
 | --- | --- |
 | No-op | `NOP` |
-| Moves and constants | `MOVE`, `LOADI__1`, `LOADI_0` ... `LOADI_7`, `LOADI8`, `LOADINEG`, `LOADI16`, `LOADI32`, `LOADL` (integer, bigint constants that fit in 64 bits, and Float constants), `LOADNIL`, `LOADTRUE`, `LOADFALSE` |
+| Moves and constants | `MOVE`, `LOADI__1`, `LOADI_0` ... `LOADI_7`, `LOADI8`, `LOADINEG`, `LOADI16`, `LOADI32`, `LOADL` (integer and Float constants, and bigint constants: one past 64 bits is a runtime Bignum, `mrbbc_bigint_lit`), `LOADNIL`, `LOADTRUE`, `LOADFALSE` |
 | Integer arithmetic | `ADD`, `SUB`, `MUL`, `DIV` (floor division, as mruby), `ADDI`, `SUBI`, `ADDILV`, `SUBILV` (the last two add an 8-bit immediate; `ADDILV a b c` adds `c` to local `a`, as `i += 1` compiles to) |
 | Comparison | `EQ` (identity on nil, booleans and integers; contents on strings and symbols; elementwise on arrays), `LT`, `LE`, `GT`, `GE` |
 | Strings and symbols | `STRING` (a new string of a pool entry), `STRCAT` (`R[a] << to_s(R[a+1])`, for `"#{x}"`), `LOADSYM` (a symbol with a plain name: an identifier, optionally ending in `?`, `!` or `=`) |
@@ -795,7 +802,7 @@ method outside the table is refused at lowering time with `refused: SEND0 of met
 | `size`, `length` | string and array (byte count and length); symbol (its name's length); `size` of an integer is 8, as `sizeof(mrb_int)` |
 | `!` | any value: true for nil and false |
 | `+ - * / == != < <= > >=` (one argument) | the binop helper, as the opcode |
-| `<<` (one argument) | appends an element to an array, or a String/byte integer (0..255) to a string; returns the same receiver |
+| `<<` (one argument) | appends an element to an array, or a String/byte integer (0..255) to a string; returns the same receiver. Of an Integer it is the left shift (see "Integer shifts") |
 | `first` (no argument) | the first array element, or nil |
 | `join` (no argument) | array elements joined with no separator; nested arrays are flattened and other elements use `to_s`, as mruby does |
 | `map`, `find`, `each` (no argument, explicit block) | array iteration; `find` returns the original matching element or nil, `each` returns the receiver |
@@ -1246,7 +1253,7 @@ Lifetime: a closure is a heap object, and the frame of a function that makes a b
 proc) keeps the frames it reads alive; the collector traces them. A block may be called after its home returned; a
 `return` or `break` out of it then has no frame to take it.
 
-Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a bigint past 64 bits (`LOADL` never holds a string: mruby compiles a
+Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a string (`LOADL` never holds one: mruby compiles a
 string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
 define in a class (a block call to a builtin other than a zero-argument one, which ignores the block), `RETURN_BLK` from a
 block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVAR` at level 1 or more outside the depth-2
@@ -1575,6 +1582,19 @@ CRuby's where the pinned mruby differs or has no such method):
   keys compared as Hash keys (`eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was removed. `uniq_block.rb`.
 - `Hash#invert` (a later key wins for a repeated value), and `Hash#sort` (the sort of its pairs); `Array#sort` compares
   Arrays element by element (`<=>`), as optcarrot's `clauses.invert.sort` needs. `hash_invert.rb`.
+- Integer shifts. `Integer#<<` and `Integer#>>` of an Integer or a Bignum receiver, as mruby 4.0's `int_lshift` and
+  `int_rshift` (`int_shift` in mrbrt.c): a negative count shifts the other way, a result past 64 bits is a Bignum, and `>>`
+  floors (a negative number rounds toward minus infinity, to -1 at the most). The count is an Integer or a Float truncated
+  (`1 << 1.5` is 2); a Bignum count, or a Float past int64, is `integer out of range`, NaN and the infinities `float NaN
+  out of range` and the like (RangeError), any other value `X cannot be converted to Integer` (TypeError; `to_int` is not
+  called, as in mruby), and the least int64 count `integer overflow in bit shift` (RangeError). A zero count or a zero
+  receiver gives the receiver. A left shift is bounded as mruby's bigint is: past 2^30 bits (the receiver's 32-bit limbs
+  and the count) it is `shift width too large` (RangeError), raised before anything is allocated. The same holds for
+  `inject(:<<)` and `inject(:>>)`. `int_shift.rb`, `int_shift_floor.rb`, `rterr/int_shift_*.rb`, `rterr/int_rshift_*.rb`.
+- Bigint literals. `LOADL` of an Integer constant past 64 bits (decimal, `0x`, `0o` and `0b`, negative ones too) builds the
+  runtime's Bignum from the pool's record (the length byte, the base byte, negative for a negative number, then the
+  digits; `mrbbc_bigint_lit`, which checks the record). A constant that fits in 64 bits is stored as an Integer at
+  lowering time. `bigint.rb`, `bigint_literal.rb`.
 - `Integer#[](n)`: the bit n of the two's complement (0 for a negative n, the sign past bit 63); a Bignum receiver and a
   non-Integer index (a Range) raise NotImplementedError. `int_bitref.rb`.
 - A blockless `map`, `each`, `select`/`filter`, `reject`, `filter_map` or `flat_map` followed by `with_index(offset)` or
@@ -2039,7 +2059,10 @@ core's.
   does the runtime: the integer fast paths keep their operands inside a range where the checked IR operations cannot trap
   (2^61 for `+ -`, 2^31 for `*` in the 16-byte layout), and anything outside takes the runtime's bignum path. The runtime
   has a compact Bignum of its own (sign and 32-bit limbs, clean-room, not mruby's mrbgems/mruby-bigint), so it covers the
-  operators above without porting that gem's `mrb_state` interface. `LOADL` of a constant past 64 bits is still refused.
+  operators above without porting that gem's `mrb_state` interface, `<<` and `>>` included, and `LOADL` of a constant past
+  64 bits. One difference: `>>` of a negative Bignum floors (`-(2**100) - 1 >> 99` is -3, as in CRuby), where the
+  pinned mruby's bigint truncates toward zero when bits are shifted out (-2); a negative Integer within 64 bits floors in
+  both (`int_shift_floor.want` is CRuby's run).
 - **Refusals in place of silence.** Everything outside the subset is refused at lowering time, never compiled to a
   wrong value. The runtime's own gaps (listed above) are loud: a `NotImplementedError`, not a value.
 - **Nested class names.** A nested class (`class A; class B`) is found by its plain name from anywhere, as
@@ -2050,8 +2073,8 @@ core's.
 - **Strings are bytes.** This build of mruby has no UTF-8 character handling: `size`, `length` and `[]` count bytes
   (`"é".size` is 2), and `inspect` escapes the bytes of a non-ASCII character as `\xHH`. The runtime does the same.
 - **Collection forms.** Iterator results without an explicit block (Enumerators), custom block `to_proc` conversion,
-  Other Hash iterators, optional `find` defaults and `join` separators are not lowered. `Integer#<<` raises
-  `NotImplementedError`; the lowered `<<` builtin covers Array and String receivers. String append checks its argument
+  Other Hash iterators, optional `find` defaults and `join` separators are not lowered. The lowered `<<` builtin covers
+  Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
   shared by the fibers, and `transfer` and `Fiber.current` are not lowered.

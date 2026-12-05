@@ -2081,6 +2081,8 @@ typedef struct Clo {
   int mid, mkd, mfast, mbuiltin, mowner_kind;
   long mmin, mmax;
   struct MClass *malias, *mowner;
+  /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count) */
+  long collect;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -2098,6 +2100,7 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->home = home;
   c->frame_o = NULL;
   c->home_o = NULL;
+  c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -4289,15 +4292,61 @@ static int big_cmp_mv(const MV *a, const MV *b) {
   return c;
 }
 
-/* a << s for an Integer a (INT or BIG); a negative s shifts right (floor). The shift is limited to 2^24 bits: a larger
- * result is not lowered (its memory is not a program's to choose). */
-static void big_shift_mv(MV *dst, const MV *a, int64_t s) {
+/* The most bits of a Bignum a left shift makes: mruby's MRB_BIGINT_BIT_LIMIT (128 MiB of limbs) */
+#define BIG_SHIFT_BIT_LIMIT ((uint64_t)1 << 30)
+
+/* Integer#<< (left) and Integer#>> (!left) of an Integer a (INT or BIG) by the count b, as mruby 4.0's int_lshift and
+ * int_rshift. The count is an Integer, or a Float truncated (mrb_as_int); a Bignum count is "integer out of range" and
+ * another value "X cannot be converted to Integer" (TypeError). A count of 0 gives a, and so does a receiver 0; the least
+ * int64 count overflows ("integer overflow in bit shift", RangeError). A negative count shifts the other way. A right
+ * shift floors (a negative number rounds toward minus infinity, to -1 at the most). A result past 64 bits is a Bignum of
+ * at most 2^30 bits: a larger one, counting the receiver's 32-bit limbs and the shift, is "shift width too large"
+ * (RangeError), raised before anything is allocated. */
+static void int_shift(MV *dst, const MV *a, const MV *b, int left) {
+  int64_t w;
+  uint64_t mag;
   MBig x, r;
-  uint64_t mag = s < 0 ? (uint64_t)0 - (uint64_t)s : (uint64_t)s;
-  if (mag > ((uint64_t)1 << 24)) mrbbc_raise("NotImplementedError", "a shift of this many bits is not lowered yet");
+  if (tag_of(b) == MRBBC_BIG) mrbbc_raise("RangeError", "integer out of range");
+  w = int_arg(b);
+  if (w == 0) {
+    *dst = *a;
+    return;
+  }
+  if (w == INT64_MIN) mrbbc_raise("RangeError", "integer overflow in bit shift");
+  if (!left) w = -w;
+  if (tag_of(a) == MRBBC_INT) {
+    int64_t v = int_of(a);
+    if (v == 0) {
+      *dst = *a;
+      return;
+    }
+    if (w < 0) {
+      /* floor(v / 2^-w), without shifting a negative number (~v is not negative when v is) */
+      if (w <= -63) *dst = int_value(v < 0 ? -1 : 0);
+      else *dst = int_value(v < 0 ? ~(~v >> -w) : v >> -w);
+      return;
+    }
+    if (w < 63 && (v > 0 ? v <= (INT64_MAX >> w) : v >= -(INT64_MAX >> w) - 1)) {
+      *dst = int_value(v * ((int64_t)1 << w));
+      return;
+    }
+  }
+  mag = w < 0 ? (uint64_t)0 - (uint64_t)w : (uint64_t)w;
   bn_of(&x, a);
-  if (s >= 0) bn_shl(&r, &x, (size_t)mag);
-  else bn_shr(&r, &x, (size_t)mag);
+  if (w > 0) {
+    if (mag > BIG_SHIFT_BIT_LIMIT || (uint64_t)x.n * 32 + mag > BIG_SHIFT_BIT_LIMIT) {
+      bn_free(&x);
+      mrbbc_raise("RangeError", "shift width too large");
+    }
+    bn_shl(&r, &x, (size_t)mag);
+  } else if (mag >= (uint64_t)x.n * 32) {
+    /* every bit is shifted out */
+    *dst = int_value(x.neg ? -1 : 0);
+    bn_free(&x);
+    return;
+  } else {
+    bn_shr(&r, &x, (size_t)mag);
+  }
   bn_to_mv(dst, &r);
   bn_free(&x);
   bn_free(&r);
@@ -4308,6 +4357,10 @@ static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
   MBig x, y, r, q;
   char msg[160];
   int cmp;
+  if (op == MRBBC_OP_SHR) {
+    int_shift(dst, a, b, 0);
+    return;
+  }
   if (tag_of(b) == MRBBC_FLT) {
     dbl_op(op, dst, big_double_mv(a), flt_of(b));
     return;
@@ -4322,14 +4375,6 @@ static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
     }
     snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(b));
     mrbbc_raise("TypeError", msg);
-  }
-  if (op == MRBBC_OP_SHR) {
-    int64_t s;
-    if (tag_of(b) != MRBBC_INT) mrbbc_raise("NotImplementedError", "a shift by a Bignum is not lowered yet");
-    s = int_of(b);
-    if (s == INT64_MIN) mrbbc_raise("NotImplementedError", "a shift by this many bits is not lowered yet");
-    big_shift_mv(dst, a, -s);
-    return;
   }
   if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE)) {
     cmp = big_cmp_mv(a, b);
@@ -4383,8 +4428,8 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   int64_t r = 0;
   MV out;
 
+  if (op == MRBBC_OP_SHR) { int_shift(dst, a, b, 0); return; }
   if (tag_of(b) == MRBBC_BIG) { big_binop(op, dst, a, b); return; }
-  if (op == MRBBC_OP_SHR) { big_binop(op, dst, a, b); return; }
 
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
@@ -4729,6 +4774,10 @@ static int builtin_op(const MV *a, int op) {
 }
 
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
+    int_shift(dst, a, b, 0);
+    return;
+  }
   if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT && op != MRBBC_OP_POW && op != MRBBC_OP_CMP) {
     int64_t x = int_of(a), y = int_of(b), r;
     switch (op) {
@@ -8527,6 +8576,21 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
       mrbbc_raise("TypeError", message);
     }
+    if (clo_of(&roots[0])->collect) {
+      /* the block of to_enum's call (mrbbc_to_enum): the yielded values are the Enumerator's elements */
+      MV item;
+      long k;
+      if (argc == 1) {
+        item = argv[1];
+      } else {
+        mrbbc_ary_new(&item, argc);
+        for (k = 1; k <= argc; k++) mrbbc_ary_push(&item, &argv[k]);
+      }
+      mrbbc_ary_push(&clo_of(&roots[0])->self, &item);
+      *ret = nil_value();
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
       method_invoke(ret, &roots[0], argv, argc);
@@ -8557,6 +8621,36 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
     }
   }
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(name = :each, *args) and enum_for of an object (argv[0], argv[1..argc] the name and the arguments) without a block:
+ * the Array of the values the program method `name` yields when called with args and a block (the Enumerator's to_a, as a
+ * blockless each_slice or step is lowered). The method runs at once; a builtin method is not lowered. */
+void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
+  /* roots: the Array, the collector, the result, then the receiver and the arguments of the call */
+  MV roots[3 + 16];
+  MrbbcGCFrame frame;
+  char buf[256];
+  const char *key = "each";
+  long n = argc > 0 ? argc - 1 : 0, k;
+  int id;
+  mrbbc_gc_enter(&frame, roots, 3 + 16);
+  if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
+  if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  id = user_method(&argv[0], key, n);
+  if (id < 0) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  mrbbc_ary_new(&roots[0], 0);
+  mrbbc_block(&roots[1], NULL, -1, &roots[0], NULL, NULL);
+  clo_of(&roots[1])->collect = 1;
+  roots[3] = argv[0];
+  for (k = 0; k < n; k++) roots[4 + k] = argv[k + 2];
+  mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
+  *ret = roots[0];
   mrbbc_gc_leave(&frame);
 }
 
@@ -9974,7 +10068,12 @@ void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len) {
     int c = rec[i], d;
     if (c >= '0' && c <= '9') d = c - '0';
     else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
-    else d = c - 'A' + 10;
+    else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+    else d = radix;
+    if (d >= radix) {
+      bn_free(&acc);
+      mrbbc_raise("RuntimeError", "malformed bigint literal");
+    }
     bn_muladd(&acc, (uint32_t)radix, (uint32_t)d);
   }
   acc.neg = neg;
@@ -10613,8 +10712,7 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   }
   if (tag_of(&roots[0]) != MRBBC_STR) {
     if (tag_of(&roots[0]) == MRBBC_INT || tag_of(&roots[0]) == MRBBC_BIG) {
-      if (tag_of(&roots[1]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#<< a non-Integer is not lowered yet");
-      big_shift_mv(dst, &roots[0], int_of(&roots[1]));
+      int_shift(dst, &roots[0], &roots[1], 1);
       mrbbc_gc_leave(&frame);
       return;
     }

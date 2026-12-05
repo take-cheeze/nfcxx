@@ -623,7 +623,7 @@ std::int16_t s16(std::uint32_t v) { return static_cast<std::int16_t>(static_cast
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
 // number, so -10 is "-2147483648", which mruby writes for the INT32_MIN literal), then the digits in that base. Returns
-// false when the value does not fit in 64 bits; the producer refuses those constants.
+// false when the value does not fit in 64 bits; LOADL makes those a runtime Bignum from the record (mrbbc_bigint_lit).
 bool bigint_value(const mrb::Pool &k, std::int64_t &out) {
   if (k.s.size() < 2) return false;
   const std::size_t len = static_cast<unsigned char>(k.s[0]);
@@ -4651,6 +4651,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // method(name) of a program that does not define method: a Method of self (mrbbc_method_new)
         if (name == "method" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
+          break;
+        }
+        // to_enum / enum_for(name = :each, *args) of a program that defines neither, without a block: the Array of the values
+        // the program method yields (mrbbc_to_enum, the Enumerator's to_a); the method runs at once
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && k == 0 && n <= 14 &&
+            in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+          c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          emit_unwind_check(c);
           break;
         }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under

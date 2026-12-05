@@ -203,3 +203,32 @@ def runHashMapSelfhost : Nat :=
   let m : Std.HashMap String Nat := ({} : Std.HashMap String Nat).insert "a" 10 |>.insert "b" 32 |>.insert "a" 11
   let s : Std.HashSet Nat := ({} : Std.HashSet Nat).insert 7 |>.insert 9
   (m.getD "a" 0) + (m.get? "b" |>.getD 0) + (if s.contains 7 && m.contains "a" && m.size == 2 && s.size == 2 then 1 else 0)
+
+def runNameHashSelfhost : Nat :=
+  let n1 := Lean.Name.mkSimple "Nfcxx" |>.str "IR" |>.num 3
+  let n2 := Lean.Name.mkSimple "Nfcxx" |>.str "IR" |>.num 3
+  let m : Std.HashMap Lean.Name Nat := ({} : Std.HashMap Lean.Name Nat).insert n1 42
+  if n1 == n2 && n1.toString == "Nfcxx.IR.3" && n1.getPrefix.toString == "Nfcxx.IR" then m.getD n2 0 else 0
+
+def runArrStrSelfhost : Nat :=
+  let a := #[1, 2, 3, 4]
+  let b := a.filter (· > 1)
+  let c := if a.any (· == 3) then 10 else 0
+  let d := (a.findIdx? (· == 4)).getD 0
+  let s := ",".intercalate ["a", "b", "c"]
+  b.size + c + d + s.length
+
+def runHashIterSelfhost : Nat :=
+  let m : Std.HashMap String Nat := ({} : Std.HashMap String Nat).insert "x" 10 |>.insert "y" 20
+  let sum := m.fold (fun acc _ v => acc + v) 0
+  let lst := m.toList.length
+  sum + lst
+
+def runStateMSelfhost : Nat :=
+  let act : StateM Nat Nat := do
+    modify (· + 5)
+    let x ← get
+    set (x + 1)
+    let y ← get
+    return x * 2 + y
+  (act.run 10).1

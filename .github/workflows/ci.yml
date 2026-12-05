@@ -1165,6 +1165,11 @@ jobs:
             MRBC="$bc2cpp_root/3rd/mruby/bin/mrbc" BC2CPP_RPG_DIR="$bc2cpp_root" bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot.rb --check
           fi
 
+      # How much of the pinned world's closed Ruby mrbbc lowers (tests/bc2cpp/mrbbc_rpg_census.rb, with the oracle the step
+      # above built): every function, so a lowering gap the world reaches fails here.
+      - name: rpg-maker-clone census (mrbbc lowers the whole closed world)
+        run: bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb --require-world --max-refusals 0
+
       # The regenerated table goes back to the branch it was built from, so the check on that branch can verify it.
       # A push with GITHUB_TOKEN does not start another workflow run.
       - name: Commit the regenerated snapshot to this branch
