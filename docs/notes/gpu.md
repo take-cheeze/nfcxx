@@ -145,6 +145,13 @@ placeholders, and each device module is registered with the runtime.
   function or of a module object is never null, and is not checked in either mode.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
+- **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
+  value plus a constant (`x16[2*i + 1]`, or `iqs + i` in an unrolled copy, also through an inlined callee's parameter
+  slot) is the value's element moved by the constant times the element size, so the load takes it as an immediate
+  offset as in nvcc's code. This assumes the `int` sum does not wrap: signed overflow is undefined behavior in CUDA C++,
+  and nvcc assumes the same. `--index-fold=off` keeps the wrapping sum. A fact a promoted slot carries is forgotten at
+  each label (a merge of paths). mul_mat_vec_q's q4_0 inner loop: 90 to 78 SASS instructions (nvcc: 62; 70 with
+  `--checks=off`).
 - **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
   of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
 - **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread

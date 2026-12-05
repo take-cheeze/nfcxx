@@ -43,6 +43,7 @@ extern bool g_fmad;
 // --fast-math: nvcc's -use_fast_math for f32: subnormals flushed (.ftz), division and square root approximate
 // (div.approx.ftz, sqrt.approx.ftz), and the exp and log sequences flushed too. f64 is unchanged.
 extern bool g_fast_math;
+extern bool g_index_fold;  // --index-fold: an int index plus a constant is an address offset (emit_fn.cpp)
 // --checks=off: no traps for the IR's (nonnull P) and (bounds I N) checks in device code (nvcc has none). On by default.
 extern bool g_device_checks;
 
@@ -93,6 +94,9 @@ class FnCtx {
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
   std::map<std::string, std::pair<std::string, long long>> param_addr;
   std::string trace_scope;  // the inlined function whose body is being compiled (LOCAL_TRACE): the owner of a slot name
+  // register => (register, constant): an int that is another plus a constant, for the element addresses (lower_mem's index)
+  std::map<std::string, std::pair<std::string, long long>> add_regs;
+  std::set<std::string> add_slot_regs;  // the keys of add_regs that are promoted slots (forgotten at control flow)
   std::map<std::string, long long> const_regs;  // register => the constant it was loaded with (a counter in an unrolled copy)
   // Struct slots in registers (--struct-slots): sra_slots are the slots whose fields are registers (sra_fields, keyed
   // "@SCOPE:SLOT|OFF|PTX"); a pointer slot that holds the address of one is a carrier (carrier_slots, its value in
