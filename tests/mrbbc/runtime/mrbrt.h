@@ -780,4 +780,18 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
+/* define_method(name) { } and define_singleton_method (flags bit 0) on self (a class, the main object, or an object for the
+ * singleton form): an entry with the lowering's define_method body (id) and the block, arity min..max (min -1: a block value
+ * the lowering does not see; a lambda's arity, else any count), keyword parameters (flags bit 1), visibility from mode (NULL:
+ * public), and shadow the names the lowering calls as builtins (see mrbbc_attr_dyn). dst is the name's Symbol. mrbbc_dm_call
+ * is that body: it runs the block of the entry the lookup found with self argv[0]; mrbbc_dm_kw gives a block of keyword
+ * parameters the call's keyword flag (its prologue's). See mrbrt.c. */
+void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body, int id, long min, long max, int flags,
+                         const MV *mode, const char *shadow);
+void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw);
+long mrbbc_dm_kw(void);
+/* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written
+ * to *name), then the keyword hash kw. The count is the array's length less one. */
+MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw);
+long mrbbc_splat_name_argc(const MV *ary);
 #endif /* MRBBC_MRBRT_H */
