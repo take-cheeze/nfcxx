@@ -2916,7 +2916,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
 // found is called through the program's dispatcher (mrbbc_user_call), so a site costs one lookup and one call, not a test of
 // each name the program defines. With no program method, the name is tested against each builtin lower_send runs for the
 // arity: the first that is the name runs its call, and no name at all is a NoMethodError (mrbbc_send_fail_dyn), or a refusal
-// for a builtin name the lowering does not run. Dynamic block calls dispatch program/native methods; keywords are refused.
+// for a builtin name the lowering does not run. Dynamic calls with blocks or keywords dispatch program/native methods.
 void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                        std::size_t idx, SendMode mode, const std::string &name, unsigned a, unsigned n, unsigned k,
                        bool has_blk) {
@@ -2924,7 +2924,23 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
-  if (n == 0 || k != 0) refuse("with no name or keyword arguments is not lowered yet");
+  if (n == 0 && k == 0) refuse("with no name is not lowered yet");
+  if (k != 0) {
+    const std::string suffix = c.uniq();
+    const CallArgs ca = emit_call_args(c, "dynkwargv" + suffix, c.reg(a), a, n, k);
+    const std::string argv = c.fresh(), id = c.fresh(), argc = c.fresh();
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "dynkwnil" + suffix);
+    const std::string pub = num(mode == SendMode::kPublic ? 1 : 0);
+    c.line("(let " + id + " int (call int &\"mrbbc_keyword_send_target\" " + ca.argv + " " + ca.argc + " " +
+           ca.kw + " (const int " + pub + ")))");
+    c.line("(let " + argv + " (ptr unsigned_char) (offset " + ca.argv + " " + vsize() + "))");
+    c.line("(let " + argc + " long (csub long " + ca.argc + " (const long 1)))");
+    c.line("(eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + argv + " " + blk +
+           " " + argc + " " + ca.kw + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    return;
+  }
   if (n == 15) {
     // a splat (`send(*a)`, `send(name, *args)`: R[a+1] is the Array [name, args...]): the program method of the name runs with
     // the other elements (mrbbc_send_splat). With none, the builtins of no argument and of one are tried by the name and the
@@ -6082,18 +6098,23 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "(function \"mrbbc_user_call\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long))\n";
+    uc << "  (eval (call void &\"mrbbc_user_call_kw\" %0 %1 %2 %3 %4 (const long 0)))\n"
+       << "  (return))\n";
+    uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
+       << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
+       << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
     // Program method numbers stay below MRBBC_NATIVE_ID_BASE (mrbrt.h); a native gem's method ids start there.
     if (sh.methods.size() > 16384)
       throw Refused("refused: the program has more than 16384 methods, the first native method id (mrbrt.h)");
     // the branches split the numbers in halves (a call costs log2 of the methods' count of tests: send of a name known at run
     // time and a Method's call take this path); a number outside them is a native method's
-    int temp = 5;
+    int temp = 6;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
       if (hi - lo <= 4) {
         for (std::size_t m = lo; m < hi; ++m) {
           const std::string hit = "%" + std::to_string(temp++);
           uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
-          uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 (const long 0))) (return)))\n";
+          uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 %5)) (return)))\n";
         }
         return;
       }
@@ -6112,7 +6133,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       split(0, sh.methods.size());
       uc << "  ))\n";
     }
-    uc << "  (eval (call void &\"mrbbc_native_user_call\" %0 %1 %2 %3 %4))\n";
+    uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
   }

@@ -8309,6 +8309,16 @@ static void send_fail(const MV *recv, const char *key, int pub) {
   no_method(key, recv);
 }
 
+/* Reuse the name slot as self so the positional arguments and keyword hash stay in place. */
+int mrbbc_keyword_send_target(MV *argv, long argc, long kw, int pub) {
+  int id;
+  if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  id = mrbbc_find_dyn(&argv[0], &argv[1], argc - 1, kw, pub);
+  if (id < 0) mrbbc_send_fail_dyn(&argv[0], &argv[1], pub);
+  argv[1] = argv[0];
+  return id;
+}
+
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) { send_fail(recv, name, pub); }
 
 /* The arities of the builtins that exist on one class only (the lowering sends a count outside them here, see lower_send). */
