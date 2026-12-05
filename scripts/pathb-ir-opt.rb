@@ -960,6 +960,8 @@ SROA_SIZES = { "bool" => 1, "char" => 1, "signed_char" => 1, "unsigned_char" => 
                "int" => 4, "unsigned_int" => 4, "float" => 4, "long" => 8, "unsigned_long" => 8, "long_long" => 8,
                "unsigned_long_long" => 8, "double" => 8 }.freeze
 SROA_CONTAINERS = %w[then else body step block].freeze
+SROA_WORD_INTS = %w[char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long
+                    unsigned_long_long].freeze
 
 def scalar_size_of(t)
   if t.is_a?(String)
@@ -1388,6 +1390,14 @@ def sroa_function(children, counter)
   end
   copies.reject! { |db, sb, bytes| partials.any? { |p| p[0].equal?(db) && p[1].equal?(sb) && p[2] == bytes } }
   refuse_names.each { |n| refused[groups.find(n)] = true }
+  # --device-module: an object filled by a 16-byte copy from memory of alignment 16 (ggml_cuda_memcpy_1<16> of a K row into
+  # flash attention's half2 tmp[4]) stays whole: pathb-ptx-emit keeps it in registers and moves it with one ld.v4, where
+  # its fields would each be a load of their own
+  if $device_module
+    copies.each do |db, sb, bytes, align|
+      refused[groups.find(db[0])] = true if db && !sb && bytes == 16 && align >= 16 && slots[db[0]][1] == 16
+    end
+  end
   group_fields = Hash.new { |h, k| h[k] = {} }
   slots.each_key do |n|
     g = groups.find(n)
@@ -1576,7 +1586,40 @@ def sroa_function(children, counter)
         out << ["store", t, "$" + field_name.call(db[0], db[1] + k), v]
       end
     elsif db
+      # --device-module: a copy in from memory whose alignment is 4 or more moves its integer fields a word at a time (a
+      # 16-byte K row read into flash attention's half2 tmp[4] is two 8-byte loads, not eight 2-byte ones), each field
+      # the word's bits at its offset (GPUs are little-endian)
+      align = s.length >= 5 ? s[4].to_i : 1
+      done = {}
+      if $device_module && align >= 4
+        fs = fs_of.call(db[0])
+        w = [align, 8].min
+        (0...bytes.to_i).step(w) do |base|
+          inside = fs.select { |k, _| k >= db[1] + base && k < db[1] + base + w }
+          next if inside.size < 2
+          covered = inside.sum { |_, t| scalar_size_of(t).to_i }
+          next unless covered == w && inside.all? { |k, t| SROA_WORD_INTS.include?(t) && k + scalar_size_of(t).to_i <= db[1] + base + w }
+          wt = w == 8 ? "unsigned_long" : "unsigned_int"
+          q = fresh.call
+          word = fresh.call
+          out << ["let", q, ["ptr", wt], ["offset", s[3], base.to_s]]
+          out << ["let", word, wt, ["load", wt, q]]
+          inside.sort.each do |k, t|
+            sh = (k - db[1] - base) * 8
+            bits = word
+            if sh > 0
+              bits = fresh.call
+              out << ["let", bits, wt, ["cshr", wt, word, ["const", "int", sh.to_s]]]
+            end
+            v = fresh.call
+            out << ["let", v, t, ["iconv", t, bits]]
+            out << ["store", t, "$" + field_name.call(db[0], k), v]
+            done[k] = true
+          end
+        end
+      end
       fs_of.call(db[0]).each do |k, t|
+        next if done[k - db[1]] || done[k]
         q = fresh.call
         v = fresh.call
         out << ["let", q, ["ptr", t], ["offset", s[3], k.to_s]]
