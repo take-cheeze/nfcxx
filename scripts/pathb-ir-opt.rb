@@ -18,7 +18,7 @@
 #   --device-module   the IR is a GPU device image (the CUDA driver's device pass): no other unit calls its functions, so
 #                a function referred to once is inlined whatever its size or linkage (find_called_once).
 #   --sroa       scalar replacement with unrolling and constant propagation (below); --jobs=N shares its functions out among
-#                N forked workers (default NFCXX_IR_OPT_JOBS, or the processor count up to 8).
+#                N forked workers (default NFCXX_IR_OPT_JOBS, or 4; serial where Process.fork is missing).
 #   --prune-unused   drop the functions and objects that no definition of external linkage reaches (prune_pass, below)
 #   --prune-unreachable=SUBSTR   drop the functions and the global or data objects that no function whose name contains SUBSTR
 #                reaches, by name (prune_pass). With --inline or --sroa this is the default for a SYCL device module
@@ -2096,11 +2096,52 @@ def sroa_function_form(f)
   end
 end
 
-# The functions are independent, and the serial pass gives the reference texts. The forked workers this pass used to run
-# (--jobs=N) need Process, which the closed (script-world) build does not have, so the pass is serial; --jobs=N is still
-# accepted and changes nothing.
-def sroa_pass(forms, _jobs = 1)
-  forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
+# The functions are independent, so with jobs > 1 they are shared out among forked workers (the largest first, each to the
+# least loaded worker), which send their results back in Marshal form; the result is the serial pass's, function by
+# function. Serial where Process.fork is missing (the script-world builds), with --unroll-limit (a count across
+# functions), for a single function, or when a worker fails.
+def sroa_pass(forms, jobs = 1)
+  sroa_pass_forked(forms, jobs) || forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
+end
+
+def sroa_pass_forked(forms, jobs)
+  idx = forms.each_index.select { |i| head(forms[i]) == "function" }
+  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit || !(defined?(Process) && Process.respond_to?(:fork))
+
+  jobs = [jobs, idx.size].min
+  shares = Array.new(jobs) { [] }
+  load = Array.new(jobs, 0)
+  idx.sort_by { |i| -form_weight(forms[i]) }.each do |i|
+    w = load.each_index.min_by { |k| load[k] }
+    shares[w] << i
+    load[w] += form_weight(forms[i])
+  end
+  workers = shares.map do |share|
+    rd, wr = IO.pipe
+    pid = Process.fork do
+      rd.close
+      wr.binmode
+      wr.write(Marshal.dump(share.map { |i| sroa_function_form(forms[i]) }))
+      wr.close
+      exit!(0)
+    end
+    wr.close
+    [pid, rd, share]
+  end
+  out = forms.dup
+  ok = true
+  workers.each do |pid, rd, share|
+    rd.binmode
+    data = rd.read
+    rd.close
+    _, st = Process.wait2(pid)
+    if st.success? && !data.empty?
+      Marshal.load(data).each_with_index { |f, k| out[share[k]] = f }
+    else
+      ok = false
+    end
+  end
+  ok ? out : nil
 end
 
 # The number of atoms and forms in x: the size a worker's share is balanced by.
@@ -2574,7 +2615,18 @@ def prune_pass(forms, substr, report)
       entries["__nfcxx_x87cv_" + unq(f[2]) + tail] = [unq(f[2])]
     end
   end
-  queue = if substr == UNUSED_ROOTS
+  if substr.is_a?(Array)
+    # --kernel-roots: a CUDA device unit's kernels, named as the source names them (cuda-rewrite --kernels): the IR name, or
+    # a C++ function's mangled _Z<len><name>..., the rule pathb-ptx-emit uses. A kernel that matches no function keeps
+    # everything (no pruning): a name this rule misses costs time, never a function.
+    fnames = nodes.keys.select { |n| head(nodes[n]) == "function" }
+    roots = substr.map { |k| fnames.select { |n| n == k || n.start_with?("_Z#{k.size}#{k}") } }
+    return forms if roots.any?(&:empty?)
+  end
+  queue = if substr.is_a?(Array)
+            # and every global and data object (the image registers them for the host's symbol calls)
+            roots.flatten + nodes.keys.reject { |n| head(nodes[n]) == "function" }
+          elsif substr == UNUSED_ROOTS
             # An alias (the kernel's SYSCALL_DEFINE0: `long __x64_sys_getpid(...) __alias(__do_sys_getpid)`, the target a static
             # function) is emitted, so its target is a root: (alias NAME TARGET KIND).
             targets = forms.select { |f| head(f) == "alias" && f[2].is_a?(String) }.map { |f| unq(f[2]) }
@@ -2596,7 +2648,7 @@ def prune_pass(forms, substr, report)
     (entries[n] || []).each { |t| queue << t unless seen[t] }
   end
   out = forms.select { |f| !%w[function global data].include?(head(f)) || seen[unq(f[1])] }
-  $stderr.write("pathb-ir-opt: kept #{seen.size} of #{nodes.size} functions and objects (reachable from #{substr})\n") if report
+  $stderr.write("pathb-ir-opt: kept #{seen.size} of #{nodes.size} functions and objects (reachable from #{substr.is_a?(Array) ? "#{substr.size} kernels" : substr})\n") if report
   out
 end
 
@@ -2959,7 +3011,8 @@ def hoist_pure_pass(forms, report)
 end
 
 def default_jobs
-  1
+  v = ENV["NFCXX_IR_OPT_JOBS"].to_s
+  v.match?(/\A\d+\z/) ? v.to_i : 4
 end
 
 def main(argv)
@@ -3035,6 +3088,10 @@ def main(argv)
       prune = a[20..-1]
     elsif a == "--prune-unused"
       prune = UNUSED_ROOTS
+    elsif a.start_with?("--kernel-roots=")
+      # a file of the kernels' IR names, one a line (the CUDA driver's <dev>.kernels): the functions they do not reach are
+      # dropped before the passes and again after the inliner (a template instance that only a folded dispatch table named)
+      prune = File.readlines(a[15..-1], chomp: true).reject(&:empty?)
     elsif a == "--no-prune"
       prune = false
     elsif a == "-" || !a.start_with?("--")

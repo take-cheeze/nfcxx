@@ -159,6 +159,16 @@ placeholders, and each device module is registered with the runtime.
   a copy of a 16-byte aligned type (`int4`) between memory is `ld.v2.u64`. Frame slots of 16 bytes or more are 16-byte
   aligned for it: `ggml_cuda_memcpy_1<16>` copies a local `half2[4]` as an `int4`, which nvcc keeps in registers.
   `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+- **Compile time.** The driver passes the kernel list to the IR passes (`pathb-ir-opt.rb --kernel-roots=<dev>.kernels`):
+  the functions the kernels do not reach are dropped before the inliner and again after it, with every global and data
+  object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch
+  table named, which the inliner folds away: the IR pass of `mmq-instance-q4_0.cu` went from 985 s (5 GB, 334 MB of IR
+  out) to 104 s (768 MB, 24 MB), with the same SASS. The groups' ptxas runs are parallel again (`NFCXX_PTXAS_JOBS`,
+  default 4): the runner (`scripts/nfcxx-run.rb`) had taken the bash's `JOBS N` for a no-op and ran them one by one. The
+  whole compile of `mmq-instance-q4_0.cu` is 4m54s, from 35 minutes; ptxas is most of what is left. The scalar
+  replacement shares a module's functions out among forked workers again (`NFCXX_IR_OPT_JOBS`, default 4; serial where
+  `Process.fork` is missing, as in the script-world builds), with the serial pass's output byte for byte: the IR pass of
+  `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s.
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
   by field instead of keeping both in memory. With `--device-module`, an object filled by a 16-byte copy of alignment 16
