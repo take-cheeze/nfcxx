@@ -1268,6 +1268,9 @@ NoMethodError `super called outside of method` when they run, and so does the lo
 
 ### Fiber
 
+`Fiber.current` returns the running fiber, or a stable, always-alive root fiber.
+Resuming the current fiber or the root from a child raises `FiberError`.
+
 `Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls) and `alive?` are lowered, so a program like
 optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hclk_target <= @hclk` several calls deep) runs
 natively. The fibers are stackful: each runs on its own C stack, so a yield from a method the block calls, or from a block a

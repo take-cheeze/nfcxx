@@ -12172,6 +12172,8 @@ typedef struct Fiber {
 
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
+static Fiber root_fiber;
+static int root_fiber_ready;
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -12389,6 +12391,7 @@ static void ctx_mark(const ExecCtx *c) {
 
 static void fiber_mark_contexts(void) {
   const ExecCtx *c;
+  if (root_fiber_ready) mark_value(&root_fiber.obj);
   if (cur_ctx->fiber != NULL) mark_value(&cur_ctx->fiber->obj);
   for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
     ctx_mark(c);
@@ -12462,6 +12465,33 @@ static Fiber *fiber_of(const MV *v, const char *name) {
     if (f != NULL) return f;
   }
   no_method(name, v);
+}
+
+static void fiber_current(MV *dst) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  if (cur_ctx->fiber != NULL) {
+    *dst = cur_ctx->fiber->obj;
+    return;
+  }
+  if (!root_fiber_ready) {
+    root_fiber.state = FIBER_RESUMED;
+    root_fiber.block = root_fiber.xfer = root_fiber.obj = nil_value();
+    mrbbc_gc_enter(&frame, roots, 2);
+    /* The root owns the process stack, so its record must never be released as a heap fiber. */
+    mrbbc_foreign_new_marked(&roots[0], &fiber_domain, &root_fiber, NULL, fiber_mark);
+    o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = builtin_cls(BC_FIBER);
+    o->ivars = NULL;
+    o->sdefs = NULL;
+    set_obj(&roots[1], MRBBC_OBJ, o);
+    mrbbc_setiv(&roots[1], "fiber", &roots[0]);
+    root_fiber.obj = roots[1];
+    root_fiber_ready = 1;
+    mrbbc_gc_leave(&frame);
+  }
+  *dst = root_fiber.obj;
 }
 
 /* The body of a fiber, on its stack: the block with the first resume's arguments; its value is the last resume's. */
@@ -12598,7 +12628,7 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc) {
   fiber_stack_check();
   f = fiber_of(&argv[0], "resume");
   if (f->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
-  if (&f->ctx == cur_ctx) mrbbc_raise("FiberError", "attempt to resume the current fiber");
+  if (&f->ctx == cur_ctx || (f == &root_fiber && cur_ctx == &root_ctx)) mrbbc_raise("FiberError", "attempt to resume the current fiber");
   if (f->state == FIBER_RESUMED) mrbbc_raise("FiberError", "double resume");
   if (f->state == FIBER_CREATED) {
     long i;
@@ -14634,6 +14664,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
   if (m == MRBBC_M_CURRENT) {
+    if (sys_is(recv, "Fiber")) { fiber_current(dst); return; }
     if (!sys_is(recv, "Thread")) no_method("current", recv);
     if (tag_of(&thread_current_v) != MRBBC_OBJ) {
       MObj *t = gc_alloc(GC_OBJ, sizeof *t);
