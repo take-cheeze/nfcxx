@@ -212,6 +212,20 @@ Discourse, 2368 external (mrbbc's own: 1308). Of the 63 `class << self` refusals
 ActiveSupport's `delegate` (`lib/json_api_kit/timeline.rb`) and `define_method` in blocks of the body, with the self calls
 of the methods those define (`lib/post_action_creator.rb`). All 35 `private_constant` calls are lowered.
 
+The catch tables and zsuper were lowered alongside them (measured on their own from the same run: 15555 refusals in 5243
+functions, own forms 241, mruby's own 1403): a rescue in a class body (eight bodies, all `defined?(Const)`), a rescue inside an ensure in a block (six), an else
+clause and a bare `raise` in a rescue inside an ensure, an ensure with further rescues (mixed mode, "Ensure with rescues"),
+a `retry` in a rescue nested in the clause it retries, an ensure in a loop that ends its method (the "malformed: has no
+return" one) and a region at the main program's first pc (the "does not bound instructions" one), and zsuper with rest, post
+and keyword parameters (ARGARY 17, SUPER of a splat and keywords 12). After them: 177 files without a refusal; 15383
+refusals in 5218 functions: 82 own forms, 1159 mruby core, 2578 CRuby core, 9197 Discourse, 2367 external (mrbbc's own:
+1241). The own forms left are the `class << self` bodies (63), a return from a block of a class body (9) and a few single
+ones; of the catch tables only `lib/backup_restore/creator.rb`'s add_path_to_archive, an ensure inside a rescue's body, is
+refused ("a rescue across the regions of an ensure").
+
+Both together (one census run on the merged tree): 182 files without a refusal; 15291 refusals in 5201 functions: 20 own
+forms, 1126 mruby core, 2580 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -685,7 +699,11 @@ and kept outside the class registry, so `class ArgumentError` still refuses. `ra
 Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
 `Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
 An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
-jumps" below). Refused: a rescue or ensure in a class body (a block's is lowered, see
+jumps" below). A region may open the main program or a class body at its first pc (pc 0; a method's or a block's pc 0 is its
+ENTER). A rescue in a class body is lowered too (one region, or several of nested mode; `defined?(Const)` is a
+GETCONST under such a catch, which gives nil when the constant is missing: tests/mrbbc/lower/class_body_rescue.rb and
+class_body_defined.rb). A region of a class body gets the address of the body's visibility slot in word 48 of its record, so
+a `private` or a `def` in it acts on the body. Refused: an ensure in a class body (a block's is lowered, see
 tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
 a region from outside it other than to its first instruction, `Exception.new` and custom
 exception initialize/to_s/message hooks (as before), non-String messages, and rescue of a module. In a `while` loop, `next`
@@ -710,8 +728,10 @@ subclasses; a bare `rescue` catches StandardError, and a clause for a subclass l
 error (its class and message, through `mrbbc_reraise` of the region's `rerr`), and a `raise` outside any rescue clause is
 RuntimeError with an empty message, as CRuby's. The clause's code is [rt, end) of a single rescue, where end is the target of
 the body's exit jump. Nested rescue (a rescue in a rescue clause, in a body, or in a block) is lowered; see "Nested rescue"
-below. Still refused: a bare `raise` in a rescue clause of a rescue inside an ensure ("... in a rescue clause of a rescue
-inside an ensure is not lowered yet").
+below. A bare `raise` in a rescue clause of a rescue inside an ensure re-raises the rescued error too: the clause's region
+clears rerr when it starts, and reads the error from rsave, whose address is word 8 of its record
+(tests/mrbbc/lower/rescue_ensure_reraise.rb, CRuby's value: the pinned mruby makes it a RuntimeError). Still refused: such a
+raise when another rescue is in that clause (mixed mode below, where rsave is that rescue's error record too).
 
 `$!` (`tests/bc2cpp/mrbbc_rescue_gaps.rb`, tests/mrbbc/rescue_gaps/program.rb). A single rescue's clause pushes its exception
 when EXCEPT matches it (`mrbbc_errinfo_push`) and pops on every edge that leaves it: the fall-through at its end, a jump to a pc
@@ -1203,7 +1223,15 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
   required and the optional parameters in ARGARY's count m1 (the method's `def f(a, b = 2)` gives m1 = 2). The producer
   lowers it when the SUPER directly follows the ARGARY (the count 15 is a splat otherwise, which is refused): the arguments
   are the method's R(1..m1), the current values of the parameters, as mruby passes them. A method's block is kept in
-  R(m1+1) (the prologue writes it there), where ARGARY reads it. ARGARY with rest, post or keyword parameters is refused.
+  R(m1+1) (the prologue writes it there), where ARGARY reads it.
+- A zsuper of a method with rest, post or keyword parameters is lowered as vm.c's ARGARY builds it: the array is the m1
+  values, the elements of the rest (when it holds an Array, `mrbbc_ary_cat_array`), then the m2 post values; with keyword
+  parameters (kd) R[a+1] is the method's keyword hash R(len+1) and R[a+2] the block, and the SUPER that follows is
+  `n = 15, k = 15` (the array and the hash). The keyword hash is the one the parameters left: KARG takes each keyword it
+  binds out of it, so the superclass method gets the keywords the method did not name (mruby 4.0's behaviour; CRuby passes
+  the keyword parameters' current values). tests/mrbbc/lower/zsuper_rest_kw.rb and rterr/zsuper_kw_missing.rb. One
+  difference in a message: a zsuper whose keyword hash is empty, to a method without keyword parameters, that is short of
+  arguments says "given n" where mruby counts the empty hash (n + 1).
 - A zsuper in a block that a method makes directly (level 1 of the ARGARY) reads the same values from the method's frame
   (the block's %3), and the block from the method's R(m1+1): the block sees the parameters as the method has them,
   including an assignment the block made to one of them, as mruby's shared environment does.
@@ -1220,7 +1248,9 @@ R[a+1..a+n] (b = n) and the block R[a+n+1], as `vm.c` takes them: a block of `su
 - A `super` with a splat (`super(*a)`) or with keyword arguments (`super(a: 1)`, `super(x, k: 1) { }`) is lowered. A splat
   is the array in R[a+1] with count 15 (vm.c's `CALL_MAXARGS`): the producer's `mrbbc_splat_argv` builds the argument
   vector from it and `mrbbc_ary_len` gives the count, so a zsuper (the ARGARY's array) and an explicit splat share the path.
-  A splat of keyword arguments (`**h`, k = 15) is lowered (see "Parameters"); a splat with keyword arguments (n = 15 and k) is refused.
+  A splat of keyword arguments (`**h`, k = 15) is lowered (see "Parameters"), and so is a splat with keyword arguments
+  (n = 15 and k pairs or `**h`, in a super and in a call of a program method): `mrbbc_splat_argv_kw` puts the keyword hash
+  after the elements, where the callee finds it.
 
 ### Operators, to_s and inspect
 
@@ -1759,9 +1789,9 @@ with `io.read`, and the Array/Hash primitives `reverse`, `reverse_each`, `each_w
 closed default proc are lowered here too. A block call's fall-through out of a protected region goes through the region's
 exit trampoline, as every other exit does.
 
-Nested rescue regions are lowered (see "Nested rescue" below). Still refused: an `ensure` with a `rescue` in the same method
-and a rescue nested in one (its catch tables are not all rescues, which the nested mode needs), a `retry` out of a rescue clause
-inside an ensure, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+Nested rescue regions are lowered (see "Nested rescue" below), and so are an `ensure` with further rescues ("Ensure with
+rescues"). Still refused: a `retry` out of a rescue clause inside an ensure, a rescue whose body holds an ensure, and catch
+tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
 `ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ### Ensure jumps
@@ -1775,7 +1805,36 @@ through the clause's back edge and the loop went on (CRuby returns). The same ex
 ensure in a method, which had the same loop bug. Covered by `ensure_jumps` in `tests/bc2cpp/mrbbc_rescue_regions.rb` (break,
 next, return in loops, the main program's loop, and a rescue-in-ensure return in a loop), compared with CRuby in 3 layouts,
 default/stress GC. A `retry` out of a rescue clause inside an ensure stays refused ("refused: a jump out of an ensure-protected
-body"). A rescue nested in an ensure's body is still refused by its catch table count.
+body"). A rescue nested in an ensure's body is lowered (see "Ensure with rescues").
+
+A rescue inside an ensure in a block is lowered as in a method (the dispatch of a region goes to the ensure clause, and a
+`break` or a return out of a block's ensure clause clears retpend only in the function's code; tests/mrbbc/lower/block_rescue_ensure.rb).
+An `else` clause of a rescue inside an ensure (the code between the rescue clause's RAISEIF and the ensure clause, which the
+body's exit jump goes to) is a third region, whose raise runs the ensure clause with the error pending as the rescue
+clause's does (tests/mrbbc/lower/rescue_ensure_else.rb). A method whose code ends with no RETURN after its ensure clause (a
+RETNIL past the loop the ensure is in) has no trailing RETURN: a pending return leaves at the clause's RAISEIF, as a block's
+does (tests/mrbbc/lower/ensure_loop_retnil.rb).
+
+### Ensure with rescues
+
+A method, the main program or a block whose catch table has one `ensure` and further `rescue`s (`split_catches`) is lowered in
+mixed mode: the ensure, alone or with the rescue of its body (a rescue inside an ensure: the rescue that starts where the
+ensure does, when it has that shape; otherwise that rescue is one of the others), gets its regions as above (the base
+regions), and every other rescue is a region of nested mode whose parent is the smallest region that holds it, a base region
+or another rescue's, or the function's code. Each extra rescue must be inside a base region or outside it, and must not hold
+an ensure clause's EXCEPT or RAISEIF. Its handler is the code [its target, the target of the jump at its region's end): its
+EXCEPT, RESCUE and RAISEIF are lowered as nested mode's, wherever they are (in the ensure's body, its rescue clause, its
+else clause, its ensure clause or outside them), and the ensure clause's RAISEIF is the first one past the clause that no
+such handler holds. The extra regions' error record is nerr (rsave with a rescue inside the ensure), not the ensure's rerr: a
+rescue in the ensure's body that catches its error must not leave it for the ensure clause, nor one in the ensure clause clear
+the error the clause re-raises. Every region's record holds the record's address in its error word (64, 88 in a block), and
+the frame roots both records. A jump out of an extra region inside a base one goes through its parent's trampolines and is
+checked as the base region's own exits are (held jumps included); the ensure clause's exit check runs before a region that
+starts right after the clause is entered. Covered by tests/mrbbc/lower/ensure_mixed_rescue.rb (a rescue in an ensure's body,
+one in its clause, rescues in the body and in the clause of a rescue inside an ensure, rescues before and after, `return`,
+`next` and `break` across them, in methods and blocks) and rterr/ensure_mixed_uncaught.rb. Refused: a rescue whose body holds
+an ensure ("a rescue across the regions of an ensure" or "around the clauses of an ensure"), a rescue whose clause end is not
+known, and a bare `raise` in the rescue clause of a rescue inside an ensure with another rescue in that clause.
 
 ### Nested rescue
 
@@ -1805,8 +1864,10 @@ rescue, a `break` out of a loop from nested clauses, and a `$!` read in a method
 
 Still refused: a bare `raise` in a clause of a rescue whose end is not known (no jump past the clause), and `$!` in such a clause
 ("refused: $! in a rescue clause whose end is not known is not lowered yet"); `$!` in a clause of a rescue inside an ensure (above).
-A catch table with an `ensure` and several rescues stays refused ("refused: a method NAME has a catch table (N entries ...)"; the
-same for a block or the main program, with its own wording), as does a rescue in a class body.
+A catch table with an `ensure` and several rescues is mixed mode's ("Ensure with rescues" above). A `retry` in a rescue nested in
+the rescue clause it retries (the region it jumps to is entered in the code of an ancestor of the jump's region, or of the
+function) leaves through the trampolines, and the dispatch at that level enters the region again
+(tests/mrbbc/lower/retry_nested_clause.rb).
 
 ## The C backend and the Wio Terminal
 

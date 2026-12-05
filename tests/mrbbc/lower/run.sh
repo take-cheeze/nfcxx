@@ -49,7 +49,8 @@
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
 # FrozenError text.
-# stop_iteration_bare is CRuby's result: the pinned mruby turns a bare raise in a rescue into RuntimeError.
+# stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
+# RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
