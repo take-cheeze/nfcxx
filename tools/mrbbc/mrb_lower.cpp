@@ -166,6 +166,10 @@ struct Shared {
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
   std::set<const mrb::Irep *> lambda_bodies;     // the bodies of LAMBDA: their RETURN_BLK is a return from the lambda (strict procs)
+  // the literal blocks of a call (the BLOCK just before it fills the call's block register): `lambda { }`, and the
+  // `define_method(name) { }` and `define_singleton_method(name) { }` calls (the block is the method's body); by the name called,
+  // which the program must not define for the block to be that (checked where it is used)
+  std::map<const mrb::Irep *, std::string> literal_block_of;
   std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
   // the `class << self` bodies of a class (or module) body (SCLASS of a LOADSELF there): their lexical scope is the class's
   // name and "::<<", where their constants live (mrbbc_setconst_singleton; read by mrbbc_getconst_lex)
@@ -1273,8 +1277,8 @@ bool register_operand(const mrb::Insn &in, std::size_t i) {
 // the program, or nil when the call gave none), so any read of it is lowered: the value is kept (an instance variable, a
 // local, a return), tested (nil?), called (`b.call(args)` on a register that holds it is a yield of the block, lower_irep's
 // SEND case; on any other register the value's call, mrbbc_call_any) or passed on (h(&b)). The block outlives the call:
-// its closure and the frames it reads are heap objects (makes_frame_closure). A block's block parameter is not set up in a
-// register, so a block that reads it is refused.
+// its closure and the frames it reads are heap objects (makes_frame_closure). A block's block parameter is set up in its
+// register too (mrbbc_blk_param: the block the yield was handed, `pr.call(args) { }`, else nil), and read as any value there.
 unsigned block_reg(unsigned a, unsigned n, unsigned k);  // the block register of a call (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk || call_ok) return true;
@@ -1628,6 +1632,15 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
+    if (in.op == mrb::OP_SSENDB || in.op == mrb::OP_SENDB) {
+      const std::string call = sym_at(irep, in.args[1], in.pc);
+      if (call == "lambda" || call == "define_method" || call == "define_singleton_method") {
+        const std::size_t prev = before(insns, i);
+        const unsigned breg = block_reg(in.args[0], in.args[2] & 0x0fu, in.args[2] >> 4);
+        if (prev < insns.size() && insns[prev].op == mrb::OP_BLOCK && insns[prev].args[0] == breg)
+          sh.literal_block_of[&child_at(irep, insns[prev].args[1], insns[prev].pc)] = call;
+      }
+    }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
@@ -3418,7 +3431,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // single array argument, see the prologue); a class body takes none and has no ENTER
   Params pr;
   if (kind == Kind::Method || kind == Kind::Block) {
-    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method)) {
+    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method || kind == Kind::Block)) {
       refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
     }
     if (kind == Kind::Block && pr.noblock) {
@@ -3597,11 +3610,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
            (method ? "%4" : "(const long 0)") + " (const long " + num(req) + ") (const long " + num(opt) + ") (const long " +
            num(pr.rest) + ") (const long " + num(pr.post) + ") (const long " + num(pr.kd) + ") (const long " +
-           (method ? "1" : "0") + ") (const long " + (fast_params(pr) ? "1" : "0") + ")))");
+           (method || sh.lambda_bodies.count(&irep) != 0 ? "1" : "0") + ") (const long " + (fast_params(pr) ? "1" : "0") + ")))");
     for (long i = bslot; i < static_cast<long>(frame_regs); ++i) {
       store_tag(c, c.reg(static_cast<unsigned>(i)), kTagNil);
     }
     if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
+    // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
+    if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
   }
   if (kind == Kind::Class) {
     // R(0) is self; a class body takes no parameters
@@ -4455,13 +4470,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                  num(max) + ")))");
           break;
         }
-        // any other lambda is a block made here (the block semantics: its arity is not checked, its return is refused)
+        // any other lambda is a block made here, with the lambda's arity (mrbbc_lambda_arity, after the closure is made) and
+        // its parameters bound as a method's (no splat of one Array argument: the prologue's strict bind). A return or a break
+        // in its own body leaves the lambda (the RETURN_BLK and BREAK cases); a return in a block within it is refused.
+        Params lam_params;
+        const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params) && lam_params.kd == 0 && !lam_params.kdict;
         if (in.op == mrb::OP_LAMBDA) {
           for (const mrb::Insn &b : mrb::decode_iseq(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
             const bool explicit_return = b.op == mrb::OP_RETURN && b.args.size() > 1 && b.args[1] != 0;
-            if (explicit_return || b.op == mrb::OP_RETURN_BLK || b.op == mrb::OP_BREAK)
+            if (explicit_return)
               throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          }
+          for (const mrb::Irep &child : body.reps) {
+            if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }))
+              throw Refused("refused: a return in a block within a lambda is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
         }
         const std::string clo = "clo" + std::to_string(in.pc);
@@ -4485,6 +4508,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                  num(number_of(sh.block_ids, body, "block")) + ") " + self_op + " $\"frame\" " + home + "))");
           if (c.heap) c.line("(eval (call void &\"mrbbc_clo_own_top\" " + c.reg(x[0]) + "))");
         }
+        if (lam_arity) {
+          const long min = lam_params.req + lam_params.post, max = lam_params.rest != 0 ? -1 : lam_params.len();
+          c.line("(eval (call void &\"mrbbc_lambda_arity\" " + c.reg(x[0]) + " (const long " + num(min) + ") (const long " +
+                 num(max) + ")))");
+        }
         break;
       }
       case mrb::OP_HASH: {
@@ -4507,12 +4535,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         break;
       case mrb::OP_HASHCAT:
-        // R[a] takes the pairs of R[a+1], a hash or nil (vm.c's mrb_hash_merge of the splat `**h`; nil raises TypeError). A
-        // program that defines to_hash is refused: mruby would convert another object with it, and that call is not lowered.
-        if (sh.defined.count("to_hash") != 0) {
-          throw Refused("refused: HASHCAT of a program that defines to_hash is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
-        c.line("(eval (call void &\"mrbbc_hash_cat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+        // R[a] takes the pairs of R[a+1], a hash or nil (vm.c's mrb_hash_merge of the splat `**h`; nil raises TypeError). In a
+        // program that defines to_hash, an object whose class has it is converted with it first, as CRuby's `**obj` does
+        // (mrbbc_hash_cat_conv: the result must be a Hash; the pinned mruby does not convert)
+        c.line("(eval (call void &\"" + std::string(sh.defined.count("to_hash") != 0 ? "mrbbc_hash_cat_conv" : "mrbbc_hash_cat") +
+               "\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
         break;
       case mrb::OP_KEY_P:
       case mrb::OP_KARG: {
@@ -4540,7 +4567,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         const bool level1 = kind == Kind::Block && lv == 1 && sh.depth.at(&irep) == 1 && sh.method_blocks.count(&irep) != 0;
-        const bool level2 = kind == Kind::Block && lv == 2 && sh.depth.at(&irep) == 2 && sh.block_method.count(&irep) != 0;
+        // (a block at any depth n >= 2 under the method reads it at level n: the home, %4, is the method's frame there too)
+        const bool level2 = kind == Kind::Block && lv >= 2 && static_cast<int>(lv) == sh.depth.at(&irep) &&
+                            sh.block_method.count(&irep) != 0 && sh.frame_owner.at(&irep) == sh.block_method.at(&irep);
         if (!level1 && !level2) {
           throw Refused("refused: BLKPUSH of a block other than the method's own is not lowered yet (pc " +
                         std::to_string(in.pc) + ")");
@@ -5196,6 +5225,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           emit_unwind_check(c);
           break;
         }
+        // recv.call(args) { ... } for a name the program does not define: the block value is yielded and handed the block, its
+        // &b parameter (mrbbc_call_any_blk); a break out of that block ends this call
+        if (in.op == mrb::OP_SENDB && k == 0 && n <= 14 && name == "call" && sh.defined.count(name) == 0) {
+          sh.shadow.insert(name);
+          const std::string argv = "argv" + std::to_string(in.pc);
+          c.add_slot(argv, kV() * (static_cast<std::size_t>(n) + 1));
+          for (unsigned i = 1; i <= n; ++i) {
+            const std::string p = c.fresh();
+            c.line("(let " + p + " (ptr unsigned_char) (offset $\"" + argv + "\" " + num(kV() * i) + "))");
+            c.line("(copy " + vsize() + " " + p + " " + c.reg(x[0] + i) + ")");
+          }
+          c.line("(eval (call void &\"mrbbc_call_any_blk\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " $\"" + argv + "\" (const long " +
+                 num(n) + ") " + c.reg(block_reg(x[0], n, k)) + "))");
+          emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          break;
+        }
         // the class variable test of defined?(@@x): the scope in R[a] (its receiver), the Symbol in R[a+1]
         if (name == "class_variable_defined?" && in.op == mrb::OP_SEND && n == 1 && k == 0 && sh.defined.count(name) == 0) {
           sh.shadow.insert(name);
@@ -5332,6 +5377,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_errinfo_get\" " + c.reg(x[0]) + "))");
           break;
         }
+        // $? is the status of the last child process the thread waited for, nil before any: a lowered program starts no
+        // process (no system, spawn, popen or backticks in the closed world), so it is always nil, CRuby's value then
+        if (name == "$?") {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         // the last match's globals ($~ and $1..$9, $&, $`, $', $+; mrbbc_match_global)
         const int mg = name == "$~" ? kMgMatch : name == "$&" ? 0 : name == "$`" ? kMgPre : name == "$'" ? kMgPost :
                        name == "$+" ? kMgLastGroup : (name.size() == 2 && name[1] >= '1' && name[1] <= '9') ? name[1] - '0' : -10;
@@ -5454,6 +5505,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Block) {
           throw Refused("refused: BREAK outside a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
+        // a break in a lambda's own body leaves the lambda with the value, as its return does (vm.c, CRuby)
+        if (sh.lambda_bodies.count(&irep) != 0) {
+          emit_return(c, in.pc, c.reg(x[0]));
+          break;
+        }
         // in the ensure clause (past the region), the break overrides a pending exit, which is not held any more
         if (ensure && in.pc >= ens && &c == &oc) {
           const std::string rq = c.fresh();
@@ -5509,8 +5565,40 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind != Kind::Block) {
           throw Refused("refused: RETURN_BLK outside a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
+        // the block of `define_method(name) { }` (or define_singleton_method) is the body of the method it defines, whose
+        // return it is: vm.c's RETURN_BLK of a strict proc, a return from this function as a lambda's
+        {
+          auto lit = sh.literal_block_of.find(&irep);
+          if (lit != sh.literal_block_of.end() && lit->second != "lambda" && sh.defined.count(lit->second) == 0) {
+            emit_return(c, in.pc, c.reg(x[0]));
+            break;
+          }
+        }
+        // A block whose home is a class body: a class body is no frame a return can leave, so the return is CRuby's
+        // LocalJumpError (`unexpected return`, raised where the return is, whenever the block runs) unless the block is, or is
+        // in, the block of `lambda { }`, whose yield takes it (mrbbc_lambda_returns; below as for any home). A return in a block
+        // within a define_method body or a `->` lambda leaves that body, which is not lowered yet. (The pinned mruby ends the
+        // class body there instead.)
         if (sh.top_blocks.count(&irep) != 0 && sh.main_blocks.count(&irep) == 0) {
-          throw Refused("refused: a return from a block of a class body is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          const mrb::Irep *b = &irep;
+          std::string held;  // the nearest literal or lambda body the return is in: "lambda", "define_method", "->", or none
+          while (b != nullptr && sh.block_ids.count(b) != 0) {
+            auto lit = sh.literal_block_of.find(b);
+            if (lit != sh.literal_block_of.end() && sh.defined.count(lit->second) == 0) { held = lit->second; break; }
+            if (sh.lambda_bodies.count(b) != 0) { held = "->"; break; }
+            auto cr = sh.creator.find(b);
+            b = cr == sh.creator.end() ? nullptr : cr->second;
+          }
+          if (held.empty()) {
+            c.line("(eval (call void &\"mrbbc_return_unexpected\"))");
+            store_tag(c, "%0", kTagNil);
+            c.line("(return)");
+            break;
+          }
+          if (held != "lambda") {
+            throw Refused("refused: a return from a block in the body of " + held + " in a class body is not lowered yet (pc " +
+                          std::to_string(in.pc) + ")");
+          }
         }
         // in the ensure clause (past the region), the return overrides a pending exit, which is not held any more
         if (ensure && in.pc >= ens && &c == &oc) {
