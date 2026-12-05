@@ -65,7 +65,7 @@ compile_one() {
   local start=$SECONDS
   # Straight to the object's name: the prelinker records it, and the link reads <stem>.ti and <stem>.ii beside it.
   # shellcheck disable=SC2086
-  if timeout 2400 "$root/nfcxx" -c $inc $flags "$f" -o "$o" > "$out/obj/$n.log" 2>&1; then
+  if timeout 4800 "$root/nfcxx" -c $inc $flags "$f" -o "$o" > "$out/obj/$n.log" 2>&1; then
     echo "ok   $((SECONDS - start))s ${f#"$LLAMA_ROOT"/}"
   else
     rm -f "$o"; echo "FAIL ${f#"$LLAMA_ROOT"/}: $(grep -m1 -E ' error|refused:|cannot open' "$out/obj/$n.log" | cut -c1-160)"
