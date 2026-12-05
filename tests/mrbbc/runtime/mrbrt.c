@@ -119,11 +119,13 @@ static void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
 
 /* Strings and arrays own growable buffers; their object addresses stay stable when an alias appends to them. */
+#define MRBBC_STR_INLINE 32
 typedef struct MStr {
   long len;
   size_t cap;
   char *p;
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
+  char inline_buf[MRBBC_STR_INLINE];
 } MStr;
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
@@ -227,6 +229,7 @@ static MHash *hash_of(const MV *v);
  * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
 typedef struct MDef {
   const char *name;
+  long sym;
   int id;
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
@@ -242,11 +245,13 @@ typedef struct MIvar {
   const char *name;
   MV val;
   struct MIvar *next;
+  long sym;
 } MIvar;
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
   const char *name;
+  long sym;
   MV val;
   struct MConst *next;
 } MConst;
@@ -648,6 +653,17 @@ static long intern(const char *name) {
   return sym_count++;
 }
 
+static long intern_lookup(const char *name) {
+  unsigned long i;
+  if (sym_table_cap == 0) return -1;
+  i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
+  for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
+    const char *n = sym_names[sym_table[i] - 1];
+    if (n == name || strcmp(n, name) == 0) return sym_table[i] - 1;
+  }
+  return -1;
+}
+
 static const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
 
 static MStr *str_of(const MV *v) { return (MStr *)ptr_of(v); }
@@ -659,9 +675,14 @@ static MStr *new_str_storage(long n) {
   MStr *s;
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   s = gc_alloc(GC_STR, sizeof(MStr));
-  s->cap = (size_t)n + 1;
-  s->p = alloc(s->cap);
-  gc_grow(s, s->cap);
+  if ((size_t)n < MRBBC_STR_INLINE) {
+    s->cap = MRBBC_STR_INLINE;
+    s->p = s->inline_buf;
+  } else {
+    s->cap = (size_t)n + 1;
+    s->p = alloc(s->cap);
+    gc_grow(s, s->cap);
+  }
   s->len = n;
   s->p[n] = '\0';
   return s;
@@ -789,8 +810,9 @@ static size_t lookup_slot(const void *a, const char *b, size_t size) {
 
 static void add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
   MDef *d;
+  long sym = intern(name);
   meth_epoch++;
-  for (d = *head; d != NULL && strcmp(d->name, name) != 0; d = d->next) {
+  for (d = *head; d != NULL && d->sym != sym; d = d->next) {
   }
   if (d == NULL) {
     d = gc_alloc(GC_DEF, sizeof *d);
@@ -798,6 +820,7 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
     *head = d;
   }
   d->name = name;
+  d->sym = sym;
   d->visibility = strcmp(name, "initialize") == 0 || strcmp(name, "initialize_copy") == 0 ||
                   strcmp(name, "respond_to_missing?") == 0 ? 1 : 0;
   d->alias_owner = NULL;
@@ -811,12 +834,15 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
 
 static MDef *find_def(MDef *d, const char *name) {
   MDef *e;
-  /* the same static string first (no byte compared), then the names */
+  long sym;
+  /* the same static string first (no byte compared), then interned sym id */
   for (e = d; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
   for (; d != NULL; d = d->next) {
-    if (strcmp(d->name, name) == 0) return d;
+    if (d->sym == sym) return d;
   }
   return NULL;
 }
@@ -1371,8 +1397,14 @@ static MClass *find_full(const char *name) {
 
 static MConst *const_find(const MClass *c, const char *name) {
   MConst *e;
+  long sym;
   for (e = c->consts; e != NULL; e = e->next) {
-    if (strcmp(e->name, name) == 0) return e;
+    if (e->name == name) return e;
+  }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
+  for (e = c->consts; e != NULL; e = e->next) {
+    if (e->sym == sym) return e;
   }
   return NULL;
 }
@@ -1615,6 +1647,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   if (e == NULL) {
     e = alloc(sizeof *e);
     e->name = name;
+    e->sym = intern(name);
     e->next = c->consts;
     c->consts = e;
   }
@@ -1643,7 +1676,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
  * include, a superclass, and every collection bump it). Only a found constant is cached; a NameError is raised each time. */
 typedef struct ConstCache { const char *scope, *name; MV val; unsigned long epoch; } ConstCache;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define CONST_CACHE_SIZE 1024
+#define CONST_CACHE_SIZE 4096
 #else
 #define CONST_CACHE_SIZE 32
 #endif
@@ -1729,15 +1762,28 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
 }
 
 void mrbbc_getconst(MV *dst, const char *name) {
+  ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
+  if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
+    *dst = ce->val;
+    return;
+  }
   MConst *top = const_find(object_cls(), name);
-  if (top != NULL) { *dst = top->val; return; }
-  if (host_constant(dst, name)) return;
+  if (top != NULL) {
+    *dst = top->val;
+    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+    return;
+  }
+  if (host_constant(dst, name)) {
+    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+    return;
+  }
   MClass *c = find_class(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
   if (c == NULL) c = core_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
+    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
     return;
   }
   if (core_name(name)) {
@@ -1808,6 +1854,7 @@ static MIvar **ivars_of(const MV *self) {
 static MIvar *ivar_node(MIvar **head, const char *name) {
   IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   MIvar *v;
+  long sym;
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
@@ -1818,8 +1865,10 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
       return v;
     }
   }
+  sym = intern_lookup(name);
+  if (sym < 0) return NULL;
   for (v = *head; v != NULL; v = v->next) {
-    if (strcmp(v->name, name) == 0) return v;
+    if (v->sym == sym) return v;
   }
   return NULL;
 }
@@ -1956,6 +2005,7 @@ void mrbbc_setglobal(const char *name, const MV *val) {
   if (g == NULL) {
     g = gc_alloc(GC_IVAR, sizeof *g);
     g->name = name;
+    g->sym = intern(name);
     g->next = gvar_head;
     gvar_head = g;
   }
@@ -1989,6 +2039,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   }
   v = gc_alloc(GC_IVAR, sizeof *v);
   v->name = name;
+  v->sym = intern(name);
   v->val = *val;
   v->next = *head;
   *head = v;
@@ -4672,6 +4723,27 @@ static int builtin_op(const MV *a, int op) {
 }
 
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT && op != MRBBC_OP_POW && op != MRBBC_OP_CMP) {
+    int64_t x = int_of(a), y = int_of(b), r;
+    switch (op) {
+      case MRBBC_OP_EQ: *dst = bool_value(x == y); return;
+      case MRBBC_OP_NEQ: *dst = bool_value(x != y); return;
+      case MRBBC_OP_LT: *dst = bool_value(x < y); return;
+      case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
+      case MRBBC_OP_GT: *dst = bool_value(x > y); return;
+      case MRBBC_OP_GE: *dst = bool_value(x >= y); return;
+      case MRBBC_OP_ADD: if (!__builtin_add_overflow(x, y, &r)) { *dst = int_value(r); return; } break;
+      case MRBBC_OP_SUB: if (!__builtin_sub_overflow(x, y, &r)) { *dst = int_value(r); return; } break;
+      case MRBBC_OP_MUL: if (!__builtin_mul_overflow(x, y, &r)) { *dst = int_value(r); return; } break;
+      default: break;
+    }
+  }
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(a) == MRBBC_STR && tag_of(b) == MRBBC_STR) {
+    const MStr *sa = str_of(a), *sb = str_of(b);
+    int eq = sa->len == sb->len && (sa->len == 0 || memcmp(sa->p, sb->p, (size_t)sa->len) == 0);
+    *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
+    return;
+  }
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ &&
       (tag_of(a) == MRBBC_CPX || tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT || tag_of(a) == MRBBC_BIG)) {
     cpx_binop(op, dst, a, b);
@@ -6469,6 +6541,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         for (v = obj_of(recv)->ivars; v != NULL; v = v->next) {
           MIvar *w = gc_alloc(GC_IVAR, sizeof *w);
           w->name = v->name;
+          w->sym = v->sym;
           w->val = v->val;
           w->next = obj_of(&copy)->ivars;
           obj_of(&copy)->ivars = w;
@@ -8347,6 +8420,9 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
     else if (strcmp(key, "force_encoding") == 0)
       ans = tag_of(&roots[0]) == MRBBC_STR;
+    else if (tag_of(&roots[0]) == MRBBC_HASH &&
+             (strcmp(key, "string") == 0 || strcmp(key, "parameters") == 0))
+      ans = 0;  /* These names belong to other builtin classes, not Hash. */
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
     else if (builtin_name(key))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -10444,8 +10520,13 @@ static void str_reserve(MStr *s, size_t need) {
   if (need <= cap) return;
   if (need > limit) mrbbc_raise("ArgumentError", "argument too big");
   while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
-  p = realloc(s->p, cap);
-  if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  if (s->p == s->inline_buf) {
+    p = alloc(cap);
+    memcpy(p, s->inline_buf, (size_t)s->len + 1);
+  } else {
+    p = realloc(s->p, cap);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
   s->p = p;
   gc_grow(s, cap - s->cap);
   s->cap = cap;
@@ -11119,16 +11200,16 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
 #ifdef MRBBC_GC_MIN_THRESHOLD
 #define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define GC_MIN_THRESHOLD ((size_t)4 << 20)
+#define GC_MIN_THRESHOLD ((size_t)16 << 20)
 #else
 #define GC_MIN_THRESHOLD ((size_t)32 << 10)
 #endif
-/* the threshold's growth with the live bytes: 2 * live on a hosted target, live / 2 elsewhere, where the heap is not much
+/* the threshold's growth with the live bytes: 3 * live on a hosted target, live / 2 elsewhere, where the heap is not much
  * more than the live data (-DMRBBC_GC_GROWTH_PERCENT=n sets it) */
 #ifdef MRBBC_GC_GROWTH_PERCENT
 #define GC_GROWTH_PERCENT ((size_t)(MRBBC_GC_GROWTH_PERCENT))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define GC_GROWTH_PERCENT ((size_t)200)
+#define GC_GROWTH_PERCENT ((size_t)300)
 #else
 #define GC_GROWTH_PERCENT ((size_t)50)
 #endif
@@ -11420,6 +11501,11 @@ static void mark_obj(const void *p) {
 }
 
 static void mark_value(const MV *v) {
+#if MRBBC_VALUE != 16
+  MRBBC_WORD w = v->w;
+  if ((w & 3) != 0 || w <= MRBBC_W_TRUE) return;
+  mark_obj((const void *)(uintptr_t)w);
+#else
   switch (tag_of(v)) {
     case MRBBC_STR:
     case MRBBC_ARY:
@@ -11433,14 +11519,9 @@ static void mark_value(const MV *v) {
     case MRBBC_RANGE:
     case MRBBC_CPX:
     case MRBBC_BIG: mark_obj(ptr_of(v)); break;
-#if MRBBC_VALUE != 16
-    case MRBBC_INT:
-      if (!(v->w & 1)) mark_obj(ptr_of(v)); /* a boxed integer */
-      break;
-    case MRBBC_FLT: mark_obj(ptr_of(v)); break; /* a boxed Float */
-#endif
     default: break;  /* nil, booleans, small integers, and symbols (their names are static) */
   }
+#endif
 }
 
 /* The fields of one object, by its kind. */
@@ -11641,7 +11722,7 @@ static void free_object(GCHdr *h) {
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
-    case GC_STR: free(((MStr *)p)->p); break;
+    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf) free(((MStr *)p)->p); break;
     case GC_ARY: free(((MAry *)p)->items); break;
     case GC_HASH:
       free(((MHash *)p)->keys);
@@ -12542,8 +12623,14 @@ void mrbbc_str_resize(MV *s, long n) {
   st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   if ((size_t)n + 1 > st->cap) {
-    char *q = realloc(st->p, (size_t)n + 1);
-    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    char *q;
+    if (st->p == st->inline_buf) {
+      q = alloc((size_t)n + 1);
+      memcpy(q, st->inline_buf, (size_t)st->len + 1);
+    } else {
+      q = realloc(st->p, (size_t)n + 1);
+      if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    }
     st->p = q;
     st->cap = (size_t)n + 1;
     gc_grow(st, st->cap);

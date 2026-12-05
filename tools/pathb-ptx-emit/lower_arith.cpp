@@ -304,6 +304,7 @@ bool g_f2i_convert = false;
 bool g_int_gpu = false;
 bool g_fmad = false;
 bool g_fast_math = false;
+bool g_index_fold = true;
 bool g_device_checks = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;

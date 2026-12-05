@@ -56,7 +56,7 @@ that remains after ptxas, and the number of `mma` instructions relative to the n
 
 - Cubins: `cuobjdump -sass` on the group cubin, counting the lines that start with an address.
 - PTX: `grep -c` on the group `.ptx` for each opcode family.
-- Build: `tests/llamacpp/cuda/build.sh` with `NFCXX_SM` unset (the driver detects `120a` from `nvidia-smi`) and
+- Build: `tests/llamacpp/cuda/build.sh` with `NFCXX_SM` unset (the driver detects `120a` from `nvidia-smi`, `docs/notes/gpu.md`) and
   `NFCXX_CUDA_MAX_PTX_LINES=3000000` for this file.
 
 See `docs/notes/gpu.md` for the GPU pipeline and the timing model.

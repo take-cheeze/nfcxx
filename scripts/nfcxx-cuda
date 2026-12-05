@@ -82,9 +82,9 @@ while [ $# -gt 0 ]; do
     -ccbin|--compiler-bindir) shift ;;
     -ccbin=*|--compiler-bindir=*|--allow-unsupported-compiler|-forward-unknown-to-host-compiler) ;;
     -arch|-gencode|--generate-code|-code|--gpu-architecture|--gpu-code) v=$1; shift
-         if [[ $v =~ sm_([0-9]+) ]]; then export NFCXX_SM=${BASH_REMATCH[1]}; fi ;;
+         if [[ $v =~ sm_([0-9]+[af]?) ]]; then export NFCXX_SM=${BASH_REMATCH[1]}; fi ;;
     -arch=*|--gpu-architecture=*|-gencode=*|--generate-code=*|-code=*|--gpu-code=*)
-         if [[ $a =~ sm_([0-9]+) ]]; then export NFCXX_SM=${BASH_REMATCH[1]}; fi ;;
+         if [[ $a =~ sm_([0-9]+[af]?) ]]; then export NFCXX_SM=${BASH_REMATCH[1]}; fi ;;
     -Xcompiler|--compiler-options) hf=$1; shift
          for h in $hf; do add_host "$h"; done ;;
     -Xcompiler=*|--compiler-options=*) hf=${a#*=}

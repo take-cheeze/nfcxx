@@ -149,4 +149,20 @@ if ! grep -q '(call' "$out/goto_inline.ir" && [ "$(grep -o '(label "yes\.i[0-9]*
 # converter; QuickJS's js_create_resolving_functions jumps to `fail` from inside its own loop): one label, the loop stays.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa unroll_label.ir > "$out/unroll_label.ir" || fail=1
 if [ "$(grep -o '(label "fail")' "$out/unroll_label.ir" | wc -l)" = 1 ] && [ "$(grep -o '(loop' "$out/unroll_label.ir" | wc -l)" = 1 ]; then echo "no unroll over a label: ok"; else echo "no unroll over a label: FAIL"; fail=1; fi
+# A whole copy joins two slots into one group: a struct of an unsigned short copied to a char2 and read a byte at a time
+# has no one layout (the short at 0, chars at 0 and 1), so neither is replaced. Before, the char at 0 overwrote the short
+# in the group's fields, the short was stored to a 1-byte field and byte 1 was never written (cuda_fp4.h's
+# __nv_fp4x4_e2m1 read through char2 in llama.cpp's nvfp4 activation quantization).
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa sroa_group_types.ir > "$out/sroa_group_types.ir" || fail=1
+if grep -q '(slot "q" (struct "fp4x4") 2 2)' "$out/sroa_group_types.ir" && ! grep -q '"q.f0"' "$out/sroa_group_types.ir"; then
+  echo "sroa group field types: ok"; else echo "sroa group field types: FAIL"; fail=1; fi
+# --device-module: an object filled by a 16-byte copy of alignment 16 stays whole (pathb-ptx-emit moves it with one ld.v4);
+# a copy in of alignment 8 into unsigned short fields loads one 8-byte word and takes each field's bits from it. Without
+# --device-module both are split field by field.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa --device-module sroa_wide_copy.ir > "$out/sroa_wide_dev.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --no-prune --sroa sroa_wide_copy.ir > "$out/sroa_wide_host.ir" || fail=1
+if grep -q '(copy 16 $"t" %0 16)' "$out/sroa_wide_dev.ir" && [ "$(grep -o '(load unsigned_long ' "$out/sroa_wide_dev.ir" | wc -l)" = 1 ] \
+   && ! grep '^(function "k8"' "$out/sroa_wide_dev.ir" | grep -q '(load unsigned_short %' && grep -q '"t.f0"' "$out/sroa_wide_host.ir" \
+   && ! grep -q 'unsigned_long' "$out/sroa_wide_host.ir"; then
+  echo "sroa wide copy in: ok"; else echo "sroa wide copy in: FAIL"; fail=1; fi
 exit $fail

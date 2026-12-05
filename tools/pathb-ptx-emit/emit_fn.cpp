@@ -253,7 +253,13 @@ void Fn::release() {
   prologue_.shrink_to_fit();
 }
 
-void Fn::label(const std::string &l) { lines.push_back(l + ":"); }
+void Fn::label(const std::string &l) {
+  lines.push_back(l + ":");
+  // a label is where paths meet (an else, the end of an if, a loop's head and exit): what a slot held on one path (a value
+  // plus a constant, see add_regs) is forgotten. A let's register is set once, so its facts hold past it.
+  for (const std::string &r : add_slot_regs) add_regs.erase(r);
+  add_slot_regs.clear();
+}
 
 std::string Fn::named_label(const std::string &name) {
   auto it = named_labels_.find(name);
@@ -573,6 +579,7 @@ void Fn::stmt(const Node &s) {
       return;
     }
     std::string dest = ir_reg(at(s, 1).text, ty);
+    add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
     rval(at(s, 3), dest, ty);
     canon(dest, ty);
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && shared_regs.count(regs.at(at(s, 3).text).ptx))
@@ -593,6 +600,35 @@ void Fn::stmt(const Node &s) {
       return true;
     };
     if (long long v = 0; fold_int_op(at(s, 3), const_operand, v)) const_regs[dest] = v;
+    // an int that is a value plus a constant (wadd or wsub; the constant a literal or a counter of an unrolled copy): an
+    // element address through it is the value's moved by the constant times the element size (lower_mem's index), so
+    // the load takes the constant as its offset, as nvcc's code does (llama.cpp's get_int_b2 reads x16[2*i + 1] beside
+    // x16[2*i], and mul_mat_vec_q's iqs + i in each unrolled copy). The sum may not wrap: signed overflow is undefined in
+    // CUDA C++ (--index-fold=off keeps the wrapping sum). A register a set changes is not used.
+    if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && !set_target(at(s, 1).text)) {
+      // a copy of a register: the copy is what the register is
+      if (auto a = add_regs.find(regs.at(at(s, 3).text).ptx); a != add_regs.end()) add_regs[dest] = a->second;
+    }
+    if (set_target(at(s, 1).text)) add_regs.erase(dest);
+    if (g_index_fold && (head_of(at(s, 3)) == "wadd" || head_of(at(s, 3)) == "wsub")) {
+      const Node &rv = at(s, 3);
+      if (rv.items.size() == 4 && ty.kind == "int" && ty.is_signed && ty.size == 4 && !set_target(at(s, 1).text)) {
+        long long k = 0;
+        const Node *other = nullptr;
+        if (const_operand(rv.items[3], k)) other = &rv.items[2];
+        else if (head_of(rv) == "wadd" && const_operand(rv.items[2], k)) other = &rv.items[3];
+        if (other && other->kind == Node::Atom && regs.count(other->text) && !set_target(other->text) &&
+            !const_regs.count(regs.at(other->text).ptx)) {
+          if (head_of(rv) == "wsub") k = -k;
+          std::string base = regs.at(other->text).ptx;
+          if (auto b = add_regs.find(base); b != add_regs.end()) {
+            k += b->second.second;
+            base = b->second.first;
+          }
+          add_regs[dest] = {base, k};
+        }
+      }
+    }
     // a pointer to a struct: the struct's alignment (from the module's aggregate table) is the object's
     if (head_of(at(s, 2)) == "ptr" && at(s, 2).items.size() == 2) {
       const Node &pointee = at(s, 2).items[1];
@@ -1208,7 +1244,8 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     expect(*ty, *callee->ret);
   }
   if (callee->sret && head_of(args[0]) != "sret") throw BadIR("call of " + cname + " without its sret argument");
-  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee)) {
+  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee) &&
+      !keep_big_call(callee)) {
     inline_call(callee, x, dest);
     return;
   }
@@ -1281,6 +1318,45 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
 // lowering of `T a[N];` when T's default constructor does something, as llama.cpp's mma tiles of half2 do). The count and
 // the element size are constants, the constructor is a function of the module, and the destructor is null (device code
 // has no exceptions to unwind): one direct call of the constructor per element, at ARRAY + i * SIZE.
+// A callee of more than this many IR forms that a function calls at two places or more stays a call there: each inlined
+// copy is the callee's whole code (flash attention's tile kernel for a head size of 256 inlined flash_attn_tile_iter,
+// about 100K forms and 658K PTX lines after its unrolling, twice).
+constexpr size_t kBigCalleeForms = 32768;
+
+static size_t form_count(const Node &x) {
+  size_t n = x.kind == Node::List ? 1 : 0;
+  for (const Node &c : x.items) n += form_count(c);
+  return n;
+}
+
+static size_t calls_of(const Node &x, const std::string &name) {
+  size_t n = 0;
+  if (x.kind == Node::List && x.items.size() > 2 && x.items[0].kind == Node::Atom && x.items[0].text == "call" &&
+      x.items[2].kind == Node::Sym && x.items[2].sig == '&' && x.items[2].text == name)
+    n++;
+  for (const Node &c : x.items) n += calls_of(c, name);
+  return n;
+}
+
+bool Fn::keep_big_call(const Fn *callee) const {
+  auto it = big_call_.find(callee);
+  if (it != big_call_.end()) return it->second;
+  bool keep = false;
+  size_t calls = 0;
+  for (const Node *s : body_) calls += calls_of(*s, callee->name());
+  if (calls > 1) {
+    const Node *form = callee->form_.get();
+    std::unique_ptr<Node> loaded;
+    if (!form) {
+      loaded = callee->load_();
+      form = loaded.get();
+    }
+    keep = form_count(*form) > kBigCalleeForms;
+  }
+  big_call_[callee] = keep;
+  return keep;
+}
+
 bool Fn::inline_ok(const Fn *callee) const {
   if (callee->kernel) return false;
   for (size_t k = 0; k < callee->params.size(); k++)
@@ -1889,7 +1965,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     Fn *cf = found->second;
     cf->setup();
-    if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf)) {
+    if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf) || keep_big_call(cf)) {
       sra_fail(out, __LINE__);
       return;
     }

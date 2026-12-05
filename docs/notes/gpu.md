@@ -145,6 +145,13 @@ placeholders, and each device module is registered with the runtime.
   function or of a module object is never null, and is not checked in either mode.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
+- **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
+  value plus a constant (`x16[2*i + 1]`, or `iqs + i` in an unrolled copy, also through an inlined callee's parameter
+  slot) is the value's element moved by the constant times the element size, so the load takes it as an immediate
+  offset as in nvcc's code. This assumes the `int` sum does not wrap: signed overflow is undefined behavior in CUDA C++,
+  and nvcc assumes the same. `--index-fold=off` keeps the wrapping sum. A fact a promoted slot carries is forgotten at
+  each label (a merge of paths). mul_mat_vec_q's q4_0 inner loop: 90 to 78 SASS instructions (nvcc: 62; 70 with
+  `--checks=off`).
 - **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
   of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
 - **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread
@@ -161,7 +168,11 @@ placeholders, and each device module is registered with the runtime.
   `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
-  by field instead of keeping both in memory.
+  by field instead of keeping both in memory. With `--device-module`, an object filled by a 16-byte copy of alignment 16
+  (`ggml_cuda_memcpy_1<16>` of a K row into flash attention's `half2 tmp[4]`) stays whole, so the emitter moves it with
+  one `ld.v4`. Another copy into a scalar-replaced object loads each aligned word of its integer fields once and shifts
+  the fields out of it, where each field was a load of its own (flash_attn_ext_vec, head size 64: 216 two-byte loads to
+  27 `LD.E.128`, 7.12 to 5.77 us per launch on an RTX 5050).
 - **Partial aggregate initialization** of a local with constructors (`half2 s[8] = {{0.0f, 0.0f}}`): IL lowering
   makes only the constructor calls of the first element, and Path B zeroes the variable at its declaration first, as
   EDG's C back end does (`tests/pathb-qbe/cases/partial_init_ctor.cpp`).
@@ -177,7 +188,11 @@ placeholders, and each device module is registered with the runtime.
 - **Device image.** `cuda-rewrite --device` extracts the file's `__global__` and `__device__` functions into a
   device-only translation unit, with `threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x` (and y, z) rewritten to the
   intrinsic calls `__nfcxx_tid_x()` and the rest. `scripts/pathb-dump --ir` lowers it, `tools/pathb-ptx-emit`
-  lowers the IR to PTX, and `ptxas -arch=sm_$NFCXX_SM` (default 75) assembles it. `pathb-ptx-emit --embed` then appends
+  lowers the IR to PTX, and `ptxas -arch=sm_$NFCXX_SM` assembles it. With
+  `NFCXX_SM` unset the driver uses the machine's GPU (`nvidia-smi --query-gpu=compute_cap`, as nvcc's `-arch=native`;
+  9.0 and later get the arch-specific target, 12.0 is `120a`), and 75 when there is no GPU or `NFCXX_SM_DETECT=0`: a
+  cubin runs only on its own architecture family, so an sm_75 image did not load on newer GPUs ("no device kernel ...
+  in the device image"). `pathb-ptx-emit --embed` then appends
   a registration tail to the host copy: the cubin (an assembler `.incbin` of the file), the table of host function to entry name (the
   kernel's IR function, the name itself or `_Z<len><name>`), and a static object whose constructor calls
   `cudaLibraryLoadData` and `cudaLibraryGetKernel` before `main`.
@@ -193,6 +208,11 @@ placeholders, and each device module is registered with the runtime.
   `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
   them with a kernel table per module; the runtime registry maps each host address to its kernel in whichever module
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
+  A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not
+  emitted (a helper of external linkage is, as nvcc keeps it), and a static helper of more than 32768 IR forms that a
+  function calls at two places or more stays a call there. Flash attention's tile kernel for a head size of 256 was 2.66M
+  PTX lines, over the 2M budget the llama.cpp build uses: `flash_attn_tile_iter` (658K lines once unrolled) inlined twice
+  beside its unused `.func`. It is 1.34M lines now (ptxas: 24 s, 3.4 GB).
 
 Layout: one object per `.cu` file holds the host code and its device image (the cubin is a data array in it). The
 host copy of a `-c` compile goes to a per-user cache, `${NFCXX_CU_CACHE:-$XDG_CACHE_HOME/nfcxx or ~/.cache/nfcxx}/cu/<key>/<name>.cpp`,

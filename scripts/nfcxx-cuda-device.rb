@@ -62,6 +62,7 @@ require "digest"
 require "open3"
 require "rbconfig"
 require "securerandom"
+require_relative "nfcxx-cuda-sm"
 require_relative "trace"
 require_relative "amdgpu-env"
 require_relative "driver-state"
@@ -779,6 +780,9 @@ def plan_for(o)
   if o[:execute]
     # the driver's environment is the bash's (its exports); --nfcxx-env adds to it
     env = ENV.to_h.merge(o[:env])
+    if (sm = detected_sm(env))
+      env = env.merge("NFCXX_SM" => sm)
+    end
     return CudaDevicePlan.new(o.merge(env: env, live: true, tabs: true, exec: true, append_src_dir: false))
   end
   if o[:key]

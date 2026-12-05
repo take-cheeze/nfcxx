@@ -12,6 +12,7 @@
 # This is scripts/cuda-cub (bash) ported to Ruby: the same checks, the same compile of the driver, the same archive.
 require "fileutils"
 require "tmpdir"
+require_relative "nfcxx-cuda-sm"
 
 ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
 SELF = File.expand_path(__FILE__)
@@ -25,7 +26,7 @@ exit 0 if env("NFCXX_CUDA_CUB") == "0"
 cuda = env("CUDA_HOME") || "/usr/local/cuda"
 src = File.join(ROOT, "lib", "cuda", "cub", "device.cu")
 backend = env("NFCXX_BACKEND") || "pathb"
-sm = env("NFCXX_SM") || "75"   # the archive is device code for one architecture: keyed by it, as the driver's object cache is
+sm = env("NFCXX_SM") || detected_sm(ENV.to_h) || "75"   # the archive is device code for one architecture: keyed by it, as the driver's object cache is
 dir = File.join(env("NFCXX_CUDA_CUB_DIR") || File.join(ROOT, "build", "cuda-cub"), backend, "sm#{sm}")
 out = File.join(dir, "libnfcxx_cub.a")
 

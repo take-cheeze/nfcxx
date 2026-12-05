@@ -107,6 +107,7 @@ struct OrderedMap {
 struct FnRec {
   std::string name;
   bool is_static = false;   // static_fn?: a (static) child of the form
+  bool is_weak = false;     // a (weak) child: a template instance or inline function, which any unit may define
   std::vector<std::string> named;   // collect_calls' names, without repeats
   size_t index = 0;
   size_t chunk = 0;                  // the chunk of the form (chunked scans)
@@ -119,8 +120,10 @@ FnRec record(const Node &form, const std::string &name, size_t index) {
   r.name = name;
   r.index = index;
   r.named = named_functions(form);
-  for (const Node &x : form.items)
+  for (const Node &x : form.items) {
     if (head_is(x, "static")) r.is_static = true;
+    if (head_is(x, "weak")) r.is_weak = true;
+  }
   return r;
 }
 
@@ -364,6 +367,42 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     text_of[fns[k]->name()] = k;
   }
 
+  // The callees each function's PTX still names: a call the emitter inlined (--inline=device) is not in the text, so a
+  // function that every caller inlined is dead in the module and is left out. Flash attention's tile kernel for a head
+  // size of 256 inlines flash_attn_tile_iter twice: its .func (658K PTX lines) was emitted beside the two copies, and the
+  // kernel went over the 2M-line budget. A name in the text is a call's target or a function's address. Only a static or
+  // weak function is left out: one of external linkage is the module's interface, as nvcc keeps it.
+  std::set<std::string> live_fns;
+  {
+    for (size_t k = 0; k < fns.size(); k++) {
+      std::set<std::string> named;
+      const std::string &t = texts[k];
+      auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$'; };
+      for (size_t i = 0; i < t.size();) {
+        if (!ident(t[i])) {
+          i++;
+          continue;
+        }
+        size_t j = i;
+        while (j < t.size() && ident(t[j])) j++;
+        std::string w = t.substr(i, j - i);
+        if (w != fns[k]->name() && kept_names.count(w)) named.insert(w);
+        i = j;
+      }
+      std::vector<std::string> &cs = callees[fns[k]->name()];
+      cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const std::string &c) { return !named.count(c); }), cs.end());
+    }
+    std::vector<std::string> stack;
+    for (size_t k = 0; k < fns.size(); k++)
+      if (fns[k]->kernel || !(kept[k]->is_static || kept[k]->is_weak)) stack.push_back(fns[k]->name());
+    while (!stack.empty()) {
+      std::string f = stack.back();
+      stack.pop_back();
+      if (!live_fns.insert(f).second) continue;
+      for (const std::string &c : callees[f]) stack.push_back(c);
+    }
+  }
+
   bool uses_dynshared = false, uses_printf = false;
   for (const auto &fn : fns) {
     uses_dynshared = uses_dynshared || fn->uses_dynshared;
@@ -394,7 +433,7 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
       ordered.push_back(name);
     };
     for (const auto &fn : fns)
-      if (!only || only->count(fn->name())) visit(fn->name());
+      if ((!only || only->count(fn->name())) && live_fns.count(fn->name())) visit(fn->name());
     return ordered;
   };
 
