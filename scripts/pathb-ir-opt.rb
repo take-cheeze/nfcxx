@@ -1390,7 +1390,16 @@ def sroa_function(children, counter)
   refuse_names.each { |n| refused[groups.find(n)] = true }
   group_fields = Hash.new { |h, k| h[k] = {} }
   slots.each_key do |n|
-    fields[n].each { |k, t| group_fields[groups.find(n)][k] = t }
+    g = groups.find(n)
+    fields[n].each do |k, t|
+      # two slots of a group (joined by a whole copy) accessed at one offset with two types: the object has no one
+      # layout (a struct of an unsigned short copied to a char2 and read a byte at a time), so it stays in memory
+      if group_fields[g].key?(k) && group_fields[g][k] != t
+        $stderr.write("sroa: #{$sroa_fn} #{n}: field #{k} with two types in its group\n") if $sroa_debug
+        refused[g] = true
+      end
+      group_fields[g][k] = t
+    end
   end
   # the fields of each side of a partial copy, inside the copied range, are given to the other side (shifted), until
   # nothing changes; a field that crosses the range's edge, or two types at one offset, refuses both groups
