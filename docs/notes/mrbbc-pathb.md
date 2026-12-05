@@ -93,6 +93,11 @@ Emit and link this IR with the same QBE/runtime commands above. The harness exer
 `get`, shared value arrays, and NUL-delimited `records`; CI compares these with Ruby in all three layouts under GC stress.
 The full nfcxx command-line driver still needs modules, general constants, requires, and further host APIs.
 
+Ruby sources may define the core `Enumerable` module and include its methods in program
+classes. The runtime does not load Enumerable automatically or change builtin collection
+ancestry. `Array#__svalue` supports its rest-yield conversion, and String reflection
+recognizes the implemented `force_encoding` method.
+
 ### Native mrbgem methods (mruby_compat)
 
 A C++ gem written against mruby's C API can run on this runtime through `tests/mrbbc/runtime/mruby_compat`. It defines

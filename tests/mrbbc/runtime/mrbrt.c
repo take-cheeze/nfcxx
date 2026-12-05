@@ -1447,7 +1447,9 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (c == NULL) {
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
-    if (core_name(name) && !(native && strcmp(name, "IO") == 0)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
+    /* Enumerable is loaded from Ruby; the other core types remain runtime-owned. */
+    if (core_name(name) && !(native && strcmp(name, "IO") == 0) &&
+        !(is_module && outer == object_cls() && strcmp(name, "Enumerable") == 0)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
     c = gc_alloc(GC_CLS, sizeof *c);
     c->key = name;
     if (outer == object_cls()) {
@@ -1567,7 +1569,11 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     if (strcmp(name, "NAN") == 0) { *dst = flt_value(NAN); return; }
     if (strcmp(name, "EPSILON") == 0) { *dst = flt_value(DBL_EPSILON); return; }
   }
-  if (c == object_cls() && host_constant(dst, name)) return;
+  if (c == object_cls()) {
+    MClass *global = find_full(name);
+    if (global != NULL) { set_obj(dst, MRBBC_CLS, global); return; }
+    if (host_constant(dst, name)) return;
+  }
   /* the option bits of Regexp.new that CRuby and mruby-onig-regexp share (and the runtime's regex compile reads):
    * IGNORECASE, EXTENDED and MULTILINE. The other Onigmo option constants are not provided. */
   if (c == builtin_cls(BC_REGEXP)) {
@@ -8301,6 +8307,8 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       /* found */
     } else if (find_chain(from, "respond_to_missing?", &where) != NULL)
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
+    else if (strcmp(key, "force_encoding") == 0)
+      ans = tag_of(&roots[0]) == MRBBC_STR;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
     else if (builtin_name(key))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -8340,7 +8348,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     } else {
       /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
       static const struct { const char *name; int code; } sym_methods[] = {
-        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
+        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
         {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
         {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
         {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
@@ -12405,6 +12413,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     return;
   }
   switch (m) {
+    case MRBBC_M_SVALUE:
+      if (tag_of(recv) != MRBBC_ARY) no_method("__svalue", recv);
+      *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
+      return;
     case MRBBC_M_PATH:
       if (tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) no_method("path", recv);
       mrbbc_getiv(dst, recv, "@path");
