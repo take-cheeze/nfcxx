@@ -10,6 +10,7 @@ lean_lib NfcxxIR where
 
 lean_lib LeanPathB where
   roots := #[`LeanPathB]
+  precompileModules := true
 
 lean_exe nfcxx_ir where
   root := `Main

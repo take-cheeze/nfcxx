@@ -169,3 +169,30 @@ def runJitTypedSelfhost : Nat :=
     | .flt x => if x == 12.25 then 1 else 2
     | .int _ => 3
   | .error _ => 4
+
+def runSpecSelfhost : Nat :=
+  let e : Nfcxx.Spec.Expr :=
+    .ifE (.lt (.var "x") (.lit 10))
+         (.arith 0 .add (.var "x") (.neg 1 (.lit 3)))
+         (.lit 0)
+  let ρ : Nfcxx.Spec.Env := fun k => if k == "x" then some (.int 7) else none
+  let p : Nfcxx.Spec.Profile := fun i => if i == 0 then .int else .bool
+  match Nfcxx.Spec.specEval p ρ e, Nfcxx.Spec.eval ρ e with
+  | .ok (.int a), .ok (.int b) => if a == b then a.natAbs else 0
+  | _, _ => 0
+
+def runEncodeSelfhost : Nat :=
+  let src := "(ir-module (version 1) (target \"x86_64-linux-gnu\")) (function \"f\" (ret int) (params) (slot \"x\" int 4 4) (store int $\"x\" (const int 7)) (let %0 int (load int $\"x\")) (return %0))"
+  match Nfcxx.IR.parseFile src with
+  | .error _ => 0
+  | .ok forms =>
+    match forms[1]? with
+    | some fnForm =>
+      match Nfcxx.IR.decodeFunc fnForm with
+      | .ok fn =>
+        let printed := (Nfcxx.IR.encFunc fn).render
+        match Nfcxx.IR.parseFile printed with
+        | .ok #[again] => if again.render == printed then 1 else 0
+        | _ => 0
+      | .error _ => 0
+    | none => 0

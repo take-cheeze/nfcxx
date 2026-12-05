@@ -26,7 +26,15 @@ for w in tree list acc; do
   lcnf="$work/$w.lcnf"
   [ -f "$lcnf" ] || { echo "FAIL: $w.lcnf missing"; fail=1; continue; }
   "$work/lean_lower" "$lcnf" > "$work/$w.ir" || { echo "FAIL: lower $w"; fail=1; continue; }
-  ruby "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$w.ir" > "$work/$w.ssa" && \
+  ruby_bin=${RUBY:-ruby}; ruby_yjit=""
+  yjit_check='exit(defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? 0 : 1)'
+  if ! "$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null; then
+    for r in /nix/store/*-ruby-4.*/bin/ruby /nix/store/*-ruby-3.*/bin/ruby; do
+      [ -x "$r" ] && "$r" --yjit -e "$yjit_check" 2>/dev/null && { ruby_bin=$r; break; }
+    done
+  fi
+  "$ruby_bin" --yjit -e "$yjit_check" 2>/dev/null && ruby_yjit="--yjit"
+  "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/$w.ir" > "$work/$w.ssa" && \
     "${QBE:-$root/build/qbe/qbe}" "$work/$w.ssa" > "$work/$w.s" && \
     cc -O2 -c -DLEANRT_HAVE_GMP -o "$work/leanrt.o" "$root/tests/lean-pathb/runtime/leanrt.c" && \
     cc -O2 -pthread -DLEANRT_HAVE_GMP -c -o "$work/driver.o" "$root/tests/lean-pathb/runtime/driver.c" && \

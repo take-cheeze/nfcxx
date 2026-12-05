@@ -378,6 +378,8 @@ private def customWrappers : Array (Name × Nat × String) := #[
   (``Float.ofScientific, 3,
     "(fun __wrap_Float.ofScientific (params 0 1 2) (locals 4)\n" ++
     "(extern 3 \"leanrt_float_ofscientific\" 0 1 2)\n(return 3))"),
+  (``instDecidableEqBool, 2,
+    "(fun __wrap_instDecidableEqBool (params 0 1) (locals 3)\n(eq 2 0 1)\n(return 2))"),
   (``Nat.decidableBallLT, 2,
     "(fun __wrap_Nat.decidableBallLT (params 0 1) (locals 8)\n" ++
     "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
@@ -962,6 +964,12 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       let sb ← useSlot b "operand"
       let d ← slotOf fvar
       return #[s!"(eq {d} {sa} {sb})"]
+    | #[] =>
+      let d ← slotOf fvar
+      notNat
+      match calls ``instDecidableEqBool with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError "refused: internal error (missing instDecidableEqBool wrapper)"
     | _ => throwError "refused: malformed instDecidableEqBool application not lowered yet"
   else if n == ``instOfNatNat then
     match fvarArgs with
