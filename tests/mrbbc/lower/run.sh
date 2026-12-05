@@ -13,7 +13,7 @@
 #                    lowering exits 3, writes "refused:" on stderr and nothing on stdout. --report-all lists that
 #                    refusal first (and every one, as err/NAME.report says when it exists); it lists none for lower/*.rb.
 # Generated value programs cover the EXT prefixes: registers past 255 (EXT1), and symbols, strings and method bodies past
-# 255 in one irep (EXT2, and the TCLASS/METHOD/DEF form of a def past child 255).
+# 255 in one irep (EXT2, and the TCLASS/METHOD/DEF form of a def past child 255, SCLASS/METHOD/DEF for a `def self.x`).
 # A program that is refused never reaches the emitter, so a refusal is not a silent miscompile.
 #
 #   tests/mrbbc/lower/run.sh
@@ -179,16 +179,19 @@ pre=; post=
 for i in $(seq 1 100); do pre="$pre""v$i + ("; post=")$post"; done
 echo "x = ${pre}v101${post}" >> "$wide_ext"
 echo "x" >> "$wide_ext"
-# A class of 300 methods (the defs past child 255 are TCLASS, METHOD and DEF, and their names EXT2 symbols), and a main
+# A class of 300 methods (the defs past child 255 are TCLASS, METHOD and DEF, and their names EXT2 symbols) and three
+# singleton ones after them (a `def self.x` past child 255 is SCLASS, METHOD and DEF), and a main
 # program with 300 symbols and 300 strings, so that its sends, LOADSYM and STRING take EXT2 operands.
 wide_sym=$work/wide_sym.rb
 {
   echo "class S"
   for i in $(seq 0 299); do echo "  def s$i(x) = x + $i"; done
+  for i in 0 1 2; do echo "  def self.k$i(x) = x * $((i + 2))"; done
+  echo "  def via_k(x) = S.k1(x) + S.k2(x)"
   echo "end"
   echo "o = S.new"
   for i in $(seq 0 299); do echo "v = :w$i"; echo "t = \"str$i\""; done
-  echo "[v, t, o.s0(1), o.s299(1), S.new.s150(2), [1, 2].first, :w299]"
+  echo "[v, t, o.s0(1), o.s299(1), S.new.s150(2), [1, 2].first, :w299, S.k0(5), o.via_k(3), S.respond_to?(:k2), o.respond_to?(:k2)]"
 } > "$wide_sym"
 
 fail=0

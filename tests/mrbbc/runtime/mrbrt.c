@@ -8401,6 +8401,9 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
+void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) {
+  mrbbc_native_user_call(id, ret, argv, blk, argc + (kw == 1 ? 1 : 0));
+}
 
 static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
 
@@ -10889,7 +10892,6 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
     if (m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b')))
       mrbbc_raise("NotImplementedError", "File.open with this mode is not lowered yet");
   }
-  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
   path = host_string(&args[0], 1);
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
@@ -10904,6 +10906,12 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   set_obj(&roots[3], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[3], "file_data", &roots[2]);
   mrbbc_setiv(&roots[3], "@path", &roots[0]);
+  if (tag_of(blk) != MRBBC_BLK) {
+    /* File.open(path[, "r" | "rb"]) without a block: the IO itself, open (the file is already read and closed) */
+    *dst = roots[3];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   /* the yield's argument vector: argv[0] is the block's self (mrbbc_blk_args), the argument is argv[1] */
   roots[4] = nil_value();
   roots[5] = roots[3];
@@ -10936,10 +10944,34 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
     *dst = int_value(lb);
     return;
   }
-  if (strcmp(name, "read") != 0 || argc != 0) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
+  if (strcmp(name, "read") != 0 || argc > 1) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
   mrbbc_getiv(&closed, io, "file_closed");
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
   mrbbc_getiv(&data, io, "file_data");
+  if (argc == 1 && tag_of(arg) != MRBBC_NIL) {
+    /* io.read(length): at most length bytes (a binary String), "" for 0, and nil at the end of the content for a positive
+     * length, as CRuby's and mruby-io's; the rest stays to read */
+    int64_t want;
+    long len = str_of(&data)->len;
+    if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    want = int_of(arg);
+    if (want < 0) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "negative length %lld given", (long long)want);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (want > 0 && len == 0) {
+      *dst = nil_value();
+      return;
+    }
+    if (want > len) want = len;
+    *dst = new_str_value(str_of(&data)->p, (long)want);
+    str_of(dst)->enc = MRBBC_ENC_BINARY;
+    empty = new_str_value(str_of(&data)->p + want, len - (long)want);
+    str_of(&empty)->enc = str_of(&data)->enc;
+    mrbbc_setiv(io, "file_data", &empty);
+    return;
+  }
   *dst = new_str_value(str_of(&data)->p, str_of(&data)->len);
   empty = new_str_value("", 0);
   mrbbc_setiv(io, "file_data", &empty);
