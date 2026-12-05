@@ -623,6 +623,8 @@ unchanged when no handler is active.
 An exception object is an instance of its class with the message in a hidden ivar: `e.message` is the String, or the class
 name when there is none. The core exception classes (StandardError, ArgumentError, NoMethodError, ...) are made on first use
 and kept outside the class registry, so `class ArgumentError` still refuses. `raise` of an exception object re-raises it.
+Re-raising preserves identity and instance variables through rescue and ensure, including under GC.
+`Kernel#loop` catches `StopIteration` subclasses and returns the exception's `result`; the Ruby sources must supply that class and accessor.
 An `ensure` alone in a method or the main program lowers a `break` or `next` out of its body past the clause (see "Ensure
 jumps" below). Refused: a rescue or ensure in a class body (a block's is lowered, see
 tests/bc2cpp/mrbbc_block_rescue.rb), a jump into
