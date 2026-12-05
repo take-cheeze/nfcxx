@@ -1365,11 +1365,12 @@ module StaticDispatchRegistrations
           cite([name], "super in #{owner}##{name}")
         end
       end
-      irep.pool.each do |s|
+      symbol_only = symbol_only_pool(irep)
+      irep.pool.each_with_index do |s, k|
         next unless s.is_a?(String)
 
         literal_sites[s] << irep if s.match?(IDENT)
-        fragments << s if s.match?(FRAGMENT)
+        fragments << s if s.match?(FRAGMENT) && !symbol_only.include?(k)
       end
     end
     class_owners = superclass_of.keys.to_set
@@ -2032,6 +2033,20 @@ module StaticDispatchRegistrations
     # core_kept_report.rb: a Set that answers `note` (it records where each name comes from) for core_excluded to read
     # names into, and the [entries, names, fragments, proven] it ended with.
     attr_accessor :core_names, :core_state
+  end
+
+  # SYMBOL_POOL_ENTRIES: the pool indices of +irep+ only OP_SYMBOL reads (`%i[a b]`, `:"a"`). Such an entry is a Symbol
+  # literal like LOADSYM's operand, never a String a name is built from, so it is no fragment (FRAGMENT_USES).
+  def symbol_only_pool(irep)
+    symbol = Set.new
+    other = Set.new
+    BytecodeIR.for(irep).each_source do |insn, _|
+      k = insn.pool_index
+      next unless k
+
+      (insn.op == :SYMBOL ? symbol : other) << k
+    end
+    symbol - other
   end
 
   def cite(names, reason)
