@@ -19,6 +19,8 @@
 #   candidates
 #     - an operator name, a name some table of the class keeps, or a fragment-built name stays (a protocol name
 #       such as inspect is not kept by default in the closed build);
+#     - SUFFIX_BASES: a suffixed name stays for a reachable base only when the base was read as text (a naming
+#       macro's argument), and for every base once core Ruby holds a "=", "?" or "!" pool string;
 #   header
 #     - one MRB_MT_EXCLUDE_<Class>_<presym C name> 1 per listed entry;
 #   ram_candidates
@@ -237,6 +239,21 @@ Dir.mktmpdir('core-native') do |dir|
   suite.check("only unreachable entries of their own class's tables are listed (#{listed.join(', ')})",
               listed == %w[Widget#alias_body_send Widget#dead_send Widget#defined_beside_alias Widget#defined_only
                            Widget#empty? Widget#inspect Widget#size= Widget#spin Widget_singleton#single_only])
+  bang = [{ mt_class: 'Widget', kind: 'SYM_B', cname: 'called', name: 'called!', fn: 'w_called_bang', installed: 'Widget' }]
+  suite.check('SUFFIX_BASES: a suffixed entry stays for a reachable base only when the base was read as text',
+              names.include?('called') && CoreNativeCandidates.candidates(bang, names, fragments).empty? &&
+              CoreNativeCandidates.candidates(bang, names, fragments, suffix_bases: Set.new) == %w[Widget#called!] &&
+              CoreNativeCandidates.candidates(bang, names, fragments, suffix_bases: Set['called']).empty?)
+  macro_path = File.join(dir, 'macro.c')
+  File.write(macro_path, "#define POKE(name) mrb_funcall(mrb, self, #name, 0)\nvoid f(mrb_state *mrb, mrb_value self) { POKE(poked); }\n")
+  text = Set.new
+  CoreNativeCandidates.reachable({}, [macro_path], [], suffix_text: text)
+  suite.check("a naming macro's argument is a text-read base", text == Set['poked'])
+  builder = suite.compile('def bang(x) = "#{x}!"') { |ireps, _root| [{ ireps: ireps }] }
+  suite.check('a core "=", "?" or "!" pool string gives up the core bases',
+              StaticDispatchRegistrations.core_suffix_bases(Set['x'], Set['y'], core) == Set['x', 'y'] &&
+              StaticDispatchRegistrations.core_suffix_bases(nil, Set['y'], core).nil? &&
+              StaticDispatchRegistrations.core_suffix_bases(Set['x'], Set.new, builder).nil?)
   header = CoreNativeCandidates.header(%w[Widget#empty? Widget#size= Widget#spin], entries)
   suite.check('the header names each listed entry by its presym C name',
               header.lines.grep(/\A#define/).sort ==
