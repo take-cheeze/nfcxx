@@ -3839,7 +3839,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // The ensure clause's exit (pend_leave, the instruction after its RAISEIF): a jump held in retpend (its target + 2) is taken
     // here, otherwise the clause falls through to the instruction. A JMP there and a fall-through into the code after the clause
     // do the same.
-    if (in.pc == pend_leave && (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end))) pend_leave_check(c);
+    if (pend_leave != 0 && in.pc == pend_leave && (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end))) pend_leave_check(c);
     switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:

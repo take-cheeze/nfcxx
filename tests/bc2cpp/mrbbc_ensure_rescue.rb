@@ -38,15 +38,15 @@ Dir.mktmpdir('mrbbc-ensure-rescue') do |dir|
                                            return_status: true, value: value)
     [nil, '1'].each do |threshold|
       cases.each_with_index do |args, index|
-        out, _err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, *args)
+        out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, exe, *args)
         got = [out.b, status.exitstatus]
-        raise "ensure-rescue #{args.inspect} layout=#{value} GC=#{threshold.inspect}: got #{got.inspect}, CRuby #{expected[index].inspect}" unless got == expected[index]
+        raise "ensure-rescue #{args.inspect} layout=#{value} GC=#{threshold.inspect}: got #{got.inspect}, CRuby #{expected[index].inspect}; stderr: #{err.inspect}" unless got == expected[index]
         checks += 1
       end
       main_cases.each_with_index do |args, index|
-        out, _err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, main_exe, *args)
+        out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => threshold }, main_exe, *args)
         got = [out.b, status.exitstatus]
-        raise "ensure-rescue main #{args.inspect} layout=#{value} GC=#{threshold.inspect}: got #{got.inspect}, CRuby #{main_expected[index].inspect}" unless got == main_expected[index]
+        raise "ensure-rescue main #{args.inspect} layout=#{value} GC=#{threshold.inspect}: got #{got.inspect}, CRuby #{main_expected[index].inspect}; stderr: #{err.inspect}" unless got == main_expected[index]
         checks += 1
       end
     end
