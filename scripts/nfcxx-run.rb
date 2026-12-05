@@ -19,8 +19,9 @@
 # an empty field). The first field is the kind: RUN ARGV..., EXEC ARGV..., CP SRC DST (CP -R SRC DST for a directory), CAT FILE
 # (to standard output), and LN -s TARGET LINK; ENV NAME=VALUE exports a variable for the programs that follow (as the bash's
 # export does). The prefixes of the next RUN or EXEC, as the bash writes them: ENV1 NAME=VALUE (NAME=VALUE cmd), OUT FILE
-# (cmd > FILE) and APP FILE (cmd >> FILE). JOBS N does nothing (the bash's ptxas parallelism). RUN ensure_tool DIR OUT is the
-# bash's ensure_tool: it builds DIR with ninja when OUT is missing or older than a source of DIR, under the lock OUT.lock.
+# (cmd > FILE) and APP FILE (cmd >> FILE). JOBS N runs the RUN lines after it that run one program N at a time
+# (run_jobs). RUN ensure_tool DIR OUT is the bash's ensure_tool: it builds DIR with ninja when OUT is missing or older
+# than a source of DIR, under the lock OUT.lock.
 # Blank lines and lines that start with # are skipped. A plan is read and checked in full before it runs.
 # When a plan runs, each field that is ROOT or starts with ROOT/ has ROOT replaced by --root, and TMP likewise by --tmp (also after
 # -I or --NAME=, as in -IROOT/lib and --gen_c_file_name=TMP/out.c); and a
@@ -46,7 +47,7 @@ ROOT_DEFAULT = File.expand_path("..", __dir__)
 KINDS = %w[ENV RUN EXEC CP CAT LN TRACE TIMELOG START SPAN SPANF ENV1 OUT APP JOBS CHECK STORE].freeze
 TRACE_KINDS = %w[TRACE TIMELOG START SPAN SPANF].freeze
 # ENV1, OUT and APP are the prefixes of the next RUN or EXEC (the bash's NAME=VALUE cmd, cmd > FILE and cmd >> FILE): they
-# apply to that command only. JOBS N is the bash's ptxas parallelism, which the runner does not need: it does nothing.
+# apply to that command only. JOBS N is the bash's ptxas parallelism (run_jobs).
 # The Path B plan (scripts/nfcxx-pathb.rb --tabs --checks): a RUN that fails does not stop the plan at once; the CHECK after it
 # (or a span, then the CHECK) is the bash's rule for its status. CHECK exit ends the plan with the status; CHECK gcc BEFORE AFTER
 # ARGV... prints BEFORE, the status and AFTER on standard error and replaces the process with ARGV... (the bash's exec of the
@@ -263,12 +264,53 @@ end
 # Runs the plan; returns its status. A RUN that fails does not stop the plan at once: the bash's CHECK after it (or a span,
 # which is recorded first) decides, and a plan with no CHECK stops there, as set -e does. A CHECK's exec (see check_step)
 # ends the process: state[:before_exec] runs first, and state[:traced] tells whether the run traces.
+# JOBS N: the RUN lines right after it that run the same program (the ptxas of each module group, with no ENV1, OUT or APP
+# before them) run N at a time, as the bash's xargs -P N ran them; the status is 123 when any of them fails (xargs'), else 0.
+# The commands' output is not ordered between them.
+def run_jobs(plan, start, jobs, env, root, tmp)
+  runs = []
+  prog = nil
+  i = start
+  while i < plan.size
+    kind, fields = plan[i]
+    break unless kind == "RUN"
+    argv = fields.map { |field| expand(field, root, tmp) }
+    break if argv[0] == "ensure_tool" || argv[0] == "nfcxx" || (prog && argv[0] != prog)
+    prog ||= argv[0]
+    runs << argv
+    i += 1
+  end
+  status = 0
+  running = {}
+  pending = runs.dup
+  $stdout.flush
+  $stderr.flush
+  until pending.empty? && running.empty?
+    while running.size < jobs && !pending.empty?
+      argv = pending.shift
+      begin
+        running[Process.spawn(env, [argv[0], argv[0]], *argv[1..])] = argv
+      rescue SystemCallError => e
+        $stderr.puts "nfcxx-run: #{argv[0]}: #{e.message}"
+        status = 123
+      end
+    end
+    break if running.empty?
+    pid, st = Process.wait2
+    running.delete(pid)
+    status = 123 unless st.success?
+  end
+  [status, i]
+end
+
 def run_plan(plan, env, root, tmp, rec, state)
   exported = {}  # ENV lines: exported as the bash exports them, for the programs that follow
   vars = {}      # START variables: clock readings for SPAN
   prefix = { env: {}, out: nil }   # ENV1, OUT and APP: for the next RUN or EXEC only
   failed = 0     # the status of the last RUN when it failed (the bash's prc)
+  resume = 0     # the next line to run (past the RUN lines a JOBS line ran)
   plan.each_with_index do |(kind, fields), index|
+    next if index < resume
     # a failed command stops the plan (set -e), unless a CHECK comes next; a span before the CHECK is still recorded
     return failed if failed != 0 && kind != "CHECK" && !TRACE_KINDS.include?(kind)
     state[:traced] = true if kind == "TRACE"
@@ -300,6 +342,8 @@ def run_plan(plan, env, root, tmp, rec, state)
                prefix[:out] = [expand(fields[0], root, tmp), "a"]
                0
              when "JOBS"
+               st, resume = run_jobs(plan, index + 1, [fields[0].to_i, 1].max, env.merge(exported), root, tmp)
+               failed = st if st != 0   # as a RUN's: the CHECK after it, or the next step, decides
                0
              when "RUN", "EXEC"
                args[0] = File.join(root, "nfcxx") if args[0] == "nfcxx"
