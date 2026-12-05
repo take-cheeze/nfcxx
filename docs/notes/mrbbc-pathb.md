@@ -153,6 +153,48 @@ At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 48
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
 and `to_enum` (StringIO#each without a block).
 
+### Discourse census
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--max-refusals N] [--max-own N] [--refusals] [--require-checkout]
+[--only GLOB] [--jobs N] [--names N]` lowers every `lib/**/*.rb` of the pinned Discourse (`worlds/discourse/PIN`) one file at
+a time with `mrbbc_lower --report-all`. The checkout is a shallow fetch of the pin, as `scripts/discourse-discover.sh` makes
+it, kept in `build/discourse-census/upstream` and reused (no overlay); `DISCOURSE_CHECKOUT` points at another one (such as
+the discovery's `source`). Without a checkout and without the network it skips (exit 0), or fails with
+`--require-checkout`. Each file is compiled alone by the Ruby emitter (bc2cpp/tools/mrbc_rb, in process, as the other
+Discourse tests compile; `MRBC` names a C mrbc instead); a file the compiler does not take counts as "not compiled", not as
+a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
+file does not define is refused, and the report sorts those by the method's name, first match wins: `mruby core` (a name in
+`tests/mrbbc/runtime/mrbbc_builtin_names.inc`, the pinned mruby's methods: a builtin mrbbc lacks, or lacks in that form),
+`CRuby core` (a name only `ruby --disable-gems` has, and the `it` block parameter, which mruby's parser makes a call),
+`Discourse` (a `def`, attr_*, alias, `alias_method`, `define_method` or `delegate` of the name somewhere in `lib/` or
+`app/`) and `external` (Rails, ActiveSupport and the other gems). mrbbc's own refusals are those that name no method
+(opcodes and forms) and the mruby core ones; `--max-own N` fails above N of them, `--max-refusals N` above N in all. A
+name is only a name: `name` on a record counts as Module#name, `errors.add` as a CRuby Set's `add`. It is not in CI.
+
+At the pin (23ca858d9a5d), before the lowerings below: 1060 files, 1059 compiled (the one not compiled is
+`lib/discourse_webauthn/registration_service.rb`, a multi-line Range the emitter does not take), 171 of them without a
+refusal; 16001 refusals in 5390 of 15644 functions: 245 own forms, 1562 mruby core, 2622 CRuby core, 9205 Discourse, 2367
+external (mrbbc's own: 1807). The own forms are mostly `class << self` bodies with more than defs and accessors (63), the
+EXCEPT, RAISEIF and RESCUE of catch tables the lowering does not take (106, with the class bodies, blocks and methods that
+have them), zsuper with rest or keyword parameters (ARGARY 17, SUPER of a splat and keywords 12) and a return from a block of
+a class body (9). Six functions were reported malformed: four were the lowering's own reading of the registers of
+`recv.call(*args)` as fifteen arguments (fixed), and two remain (an ensure handler with no return in
+`lib/scheduler/thread_pool.rb`, a handler that does not bound its instructions in
+`lib/freedom_patches/pitchfork_sock_stream.rb`: the emitter's output or the reader, not looked into yet). The mruby core
+names most refused were `dig` 88, `options` 81, `log` 70, `Array` 58, `name` 54, `has_key?` 53, `slice` 48 and
+`exists?` 39; CRuby core is mostly records' attributes (`user` 241, `errors` 209) and `it` (209); Discourse is
+ActiveSupport's `present?` 843, `blank?` 605 and the records' `id` 717 and `where` 436, which other files define too.
+
+Lowered for it: `dig`, `Array#at`, `Hash#except` and `slice` (and an Array's or a String's `slice` as `[]`), `values_at`
+(these four of a splat too), `!~`, `has_key?` and `member?`, `flatten!` and `compact!`, `intersect?`, `one?` and `all?`
+without a block, `to_hash`, `String#lines`, `ceil`, `Kernel#Array` and `Kernel#sleep` (mrbbc_send_more, mrbbc_kernel_array,
+mrbbc_kernel_sleep), `detect`, `find_all` (an Array of pairs for a Hash) and `transform_keys` with a block (mrbbc_iter), and
+`partition`, `sort_by!`, `max_by`, `min_by` and `each_pair` with a block (mrbbc_blk_misc), and `call` of a splat of
+arguments. After them: 176 files without a refusal; 15558 refusals in 5246 functions: 241 own forms, 1162 mruby core, 2583
+CRuby core, 9205 Discourse, 2367 external (mrbbc's own: 1403). The mruby core names most refused now are `options` 81,
+`log` 70 (a self call of the files' own logging helpers), `name` 54, `exists?` 39, `backtrace` 35, `private_constant` 35
+(not in the pinned interpreter build) and `truncate` 35, most of them a record's or a gem's method of the same name.
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
