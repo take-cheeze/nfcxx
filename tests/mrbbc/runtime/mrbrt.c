@@ -12167,7 +12167,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 }
 
 /* ---- Fiber ----
- * Fiber.new { }, Fiber#resume, Fiber.yield (from any depth of calls) and Fiber#alive?, as stackful coroutines: each fiber
+ * Fiber.new { }, Fiber#resume, Fiber.yield (from any depth of calls), Fiber#transfer, Fiber.current and Fiber#alive?, as
+ * stackful coroutines: each fiber
  * runs on its own C stack, so a Fiber.yield in a method the fiber's block calls (or in a block an iterator of the runtime
  * yields to) suspends every C frame between it and the fiber's start, and the next resume continues them.
  *   - The stack: MRBBC_FIBER_STACK bytes (1 MiB by default on a hosted Unix or Windows target, 16 KiB elsewhere, as on a
@@ -12186,18 +12187,22 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  *     (ExecCtx): the collector's frame chain (gc_top) and the helpers' protected values (each fiber has its own array), the
  *     innermost protected region (runtime_guard: a raise longjmps on its own stack only), the pending return or break, $!
  *     and its stack, and the alias owner of the call being made.
+ *   - Switches (mruby-fiber's): each context has mruby's status and a resumer (mruby's prev). A resume makes the running
+ *     context the fiber's resumer; a transfer leaves the fiber entered without one and the running context TRANSFERRED.
+ *     A yield returns to the resumer (none: FiberError); the end of the block to the resumer, or else to the root. The
+ *     value passed is the entered context's xfer, which the call it waits in returns (fiber_arrive).
  *   - Exceptions: the block runs in mrbbc_protect on the fiber's stack. An error that leaves it ends the fiber (alive? is
- *     false) and is raised again by the resume, in the resumer's context. A break or a return out of the block is mruby's
- *     LocalJumpError.
+ *     false) and is raised again in the context its end switches to (fiber_arrive). A break or a return out of the block
+ *     is mruby's LocalJumpError.
  *   - The collector: the running context's roots are the globals, as without fibers. The contexts switched out on the way
- *     to the running one (its resumer, the resumer's resumer, ... the root) are always roots: their frame chains and saved
- *     values, or under MRBBC_GC_CONSERVATIVE their stacks from the saved stack pointer to the top (the switch spills the
- *     callee-saved registers to the stack first). A suspended fiber (one that yielded) is traced through its Fiber object:
- *     the object's mark (fiber_mark) traces the fiber's saved context, so a suspended fiber nothing references is freed,
- *     stack and all.
+ *     to the running one (its resumer, the resumer's resumer, ...) and the root are always roots: their frame chains and
+ *     saved values, or under MRBBC_GC_CONSERVATIVE their stacks from the saved stack pointer to the top (the switch spills
+ *     the callee-saved registers to the stack first). Any other fiber that is switched out (it yielded, transferred, or
+ *     resumed another) is traced through its Fiber object: the object's mark (fiber_mark) traces the fiber's saved
+ *     context and its resumer's object, so a switched-out fiber nothing references is freed, stack and all.
  * A Fiber is an instance of the builtin class Fiber whose hidden "fiber" ivar holds the record (a foreign value). The
- * messages are the pinned mruby's. Not done: Fiber#transfer, Fiber.current, fiber-local Thread.current[] (the one thread's
- * table is shared), and the Enumerator; a fiber's stack does not grow past MRBBC_FIBER_STACK. */
+ * messages are the pinned mruby's. Not done: Fiber#inspect, fiber-local Thread.current[] (the one thread's table is
+ * shared), and the Enumerator; a fiber's stack does not grow past MRBBC_FIBER_STACK. */
 #ifndef MRBBC_FIBER_STACK
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define MRBBC_FIBER_STACK ((size_t)1 << 20)
@@ -12280,20 +12285,25 @@ typedef struct ExecCtx {
   int unwind_pending, unwind_break;
   MV *unwind_home;
   MV unwind_value;
-  struct ExecCtx *resumer; /* while it runs or resumes another: the context that resumed it (NULL for the root) */
-  struct Fiber *fiber;     /* NULL for the root */
+  struct ExecCtx *resumer; /* while it runs or resumes another: the context that resumed it (NULL for the root, and for a
+                            * fiber entered by a transfer) */
+  struct Fiber *fiber;     /* the Fiber record; for the root, the one Fiber.current made (NULL before) */
+  int state;               /* FIBER_RUNNING, ... (mruby's statuses) */
+  MV xfer;                 /* the value the switch that enters this context passes it */
 #if MRBBC_FIBER_ASAN
   const void *asan_bottom;
   size_t asan_size;
 #endif
 } ExecCtx;
 
-enum { FIBER_CREATED, FIBER_RESUMED, FIBER_SUSPENDED, FIBER_TERMINATED };
+/* mruby's statuses: RUNNING the context that runs (the root's at the start), RESUMED one that resumed another and waits
+ * for it, SUSPENDED a fiber that yielded, TRANSFERRED one that transferred to another */
+enum { FIBER_RUNNING, FIBER_CREATED, FIBER_RESUMED, FIBER_SUSPENDED, FIBER_TRANSFERRED, FIBER_TERMINATED };
 typedef struct Fiber {
-  ExecCtx ctx;
-  int state;
+  ExecCtx ctx;    /* unused for the root's record (its context is root_ctx) */
+  int is_root;    /* the root fiber's record (Fiber.current on the root) */
   MV block;       /* the body */
-  MV xfer;        /* the value passed by the switch in progress (the first resume: an Array of the block's arguments) */
+  MV xfer;        /* the first switch: an Array of the block's arguments; at the end, the block's value */
   MV obj;         /* the Fiber object */
   long xfer_argc; /* the first resume: the count of the block's arguments */
   char *mem;      /* the stack's memory, the guard page or the canary included (NULL until the first resume, and once it
@@ -12306,8 +12316,6 @@ typedef struct Fiber {
 
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
-static Fiber root_fiber;
-static int root_fiber_ready;
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -12511,6 +12519,9 @@ static void ctx_mark(const ExecCtx *c) {
   long i;
   mark_error_roots(c->gc_top);
   mark_value(&c->unwind_value);
+  mark_value(&c->xfer);
+  /* the context a yield or the end of the block returns to */
+  if (c->resumer != NULL && c->resumer->fiber != NULL) mark_value(&c->resumer->fiber->obj);
   if (c->errinfo_ready) mark_value(&c->errinfo_cur);
   for (i = 0; i < c->errinfo_n; i++) mark_value(&c->errinfo_stack[i]);
 #if MRBBC_GC_CONSERVATIVE
@@ -12525,12 +12536,15 @@ static void ctx_mark(const ExecCtx *c) {
 
 static void fiber_mark_contexts(void) {
   const ExecCtx *c;
-  if (root_fiber_ready) mark_value(&root_fiber.obj);
   if (cur_ctx->fiber != NULL) mark_value(&cur_ctx->fiber->obj);
   for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
     ctx_mark(c);
     if (c->fiber != NULL) mark_value(&c->fiber->obj);
   }
+  /* the root waits in a transfer (or in a resume of a fiber that transferred): the end of a fiber that has no resumer
+   * returns to it */
+  if (cur_ctx != &root_ctx) ctx_mark(&root_ctx);
+  if (root_ctx.fiber != NULL) mark_value(&root_ctx.fiber->obj);
 }
 
 static void fiber_stack_free(Fiber *f) {
@@ -12543,14 +12557,17 @@ static void fiber_stack_free(Fiber *f) {
   f->ctx.stack_lo = NULL;
 }
 
-/* the collector traces a Fiber object's record: its block and the value in transit, and a suspended fiber's context */
+/* the collector traces a Fiber object's record: its block and the value in transit, and the context of a fiber that is
+ * switched out (suspended by a yield, a transfer, or a resume of another) */
 static void fiber_mark(void *data) {
   Fiber *f = data;
   mark_value(&f->block);
   mark_value(&f->xfer);
   mark_value(&f->obj);
   if (f->failed) mark_value(&f->err.exception);
-  if (f->state == FIBER_SUSPENDED) ctx_mark(&f->ctx);
+  if (!f->is_root && &f->ctx != cur_ctx &&
+      (f->ctx.state == FIBER_SUSPENDED || f->ctx.state == FIBER_TRANSFERRED || f->ctx.state == FIBER_RESUMED))
+    ctx_mark(&f->ctx);
 }
 
 static void fiber_release(void *data) {
@@ -12560,24 +12577,23 @@ static void fiber_release(void *data) {
   free(f);
 }
 
-static void fiber_new(MV *dst, const MV *blk) {
+/* A Fiber object and its record: a new fiber whose body is blk, or (blk NULL) the root's */
+static void fiber_make(MV *dst, const MV *blk) {
   MV roots[3];
   MrbbcGCFrame frame;
   Fiber *f;
   MObj *o;
-  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "no block given");
-#if MRBBC_FIBER_NONE
-  mrbbc_raise("NotImplementedError", "Fiber is not supported on this target (no context switch)");
-#endif
   mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *blk;
+  roots[0] = blk != NULL ? *blk : nil_value();
   f = calloc(1, sizeof *f);
   if (f == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  f->state = FIBER_CREATED;
+  f->ctx.state = FIBER_CREATED;
+  f->is_root = blk == NULL;
   f->block = roots[0];
   f->xfer = nil_value();
   f->obj = nil_value();
   f->ctx.fiber = f;
+  f->ctx.xfer = nil_value();
   mrbbc_foreign_new_marked(&roots[1], &fiber_domain, f, fiber_release, fiber_mark);
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = builtin_cls(BC_FIBER);
@@ -12586,9 +12602,21 @@ static void fiber_new(MV *dst, const MV *blk) {
   set_obj(&roots[2], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[2], "fiber", &roots[1]);
   f->obj = roots[2];
+  if (f->is_root) root_ctx.fiber = f;
   *dst = roots[2];
   mrbbc_gc_leave(&frame);
 }
+
+static void fiber_new(MV *dst, const MV *blk) {
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "no block given");
+#if MRBBC_FIBER_NONE
+  mrbbc_raise("NotImplementedError", "Fiber is not supported on this target (no context switch)");
+#endif
+  fiber_make(dst, blk);
+}
+
+/* the context of a fiber's record */
+static ExecCtx *fiber_ctx(Fiber *f) { return f->is_root ? &root_ctx : &f->ctx; }
 
 static Fiber *fiber_of(const MV *v, const char *name) {
   if (tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_FIBER)) {
@@ -12599,33 +12627,6 @@ static Fiber *fiber_of(const MV *v, const char *name) {
     if (f != NULL) return f;
   }
   no_method(name, v);
-}
-
-static void fiber_current(MV *dst) {
-  MV roots[2];
-  MrbbcGCFrame frame;
-  MObj *o;
-  if (cur_ctx->fiber != NULL) {
-    *dst = cur_ctx->fiber->obj;
-    return;
-  }
-  if (!root_fiber_ready) {
-    root_fiber.state = FIBER_RESUMED;
-    root_fiber.block = root_fiber.xfer = root_fiber.obj = nil_value();
-    mrbbc_gc_enter(&frame, roots, 2);
-    /* The root owns the process stack, so its record must never be released as a heap fiber. */
-    mrbbc_foreign_new_marked(&roots[0], &fiber_domain, &root_fiber, NULL, fiber_mark);
-    o = gc_alloc(GC_OBJ, sizeof *o);
-    o->cls = builtin_cls(BC_FIBER);
-    o->ivars = NULL;
-    o->sdefs = NULL;
-    set_obj(&roots[1], MRBBC_OBJ, o);
-    mrbbc_setiv(&roots[1], "fiber", &roots[0]);
-    root_fiber.obj = roots[1];
-    root_fiber_ready = 1;
-    mrbbc_gc_leave(&frame);
-  }
-  *dst = root_fiber.obj;
 }
 
 /* The body of a fiber, on its stack: the block with the first resume's arguments; its value is the last resume's. */
@@ -12649,6 +12650,32 @@ static void fiber_body(void *data) {
   mrbbc_gc_leave(&frame);
 }
 
+/* A switch of the fibers' API: to runs (its xfer set by the caller), from waits in the status the caller gave it. */
+static void fiber_switch_to(ExecCtx *from, ExecCtx *to, int dies) {
+  to->state = FIBER_RUNNING;
+  ctx_switch(from, to, dies);
+}
+
+/* Back in the running context after a switch: dst is the value passed to it. When the context that switched here was a
+ * fiber whose block ended, its stack is freed (this runs on another), and an error that ended it is raised here. */
+static void fiber_arrive(MV *dst) {
+  ExecCtx *from = switch_from;
+  MV v = cur_ctx->xfer;
+  cur_ctx->xfer = nil_value();
+  if (from->state == FIBER_TERMINATED && from->fiber != NULL) {
+    Fiber *g = from->fiber;
+    fiber_stack_free(g);
+    if (g->failed) {
+      MV roots[1];
+      MrbbcGCFrame frame;
+      mrbbc_gc_enter(&frame, roots, 1);
+      roots[0] = g->obj; /* keeps the record, and its error, while the error is raised */
+      mrbbc_reraise(&g->err);
+    }
+  }
+  *dst = v;
+}
+
 /* A fiber's first frame (mrbbc_ctx_start or makecontext): the body, then the last switch back to the resumer. */
 static void fiber_main(void) {
   ExecCtx *self = cur_ctx, *to;
@@ -12657,10 +12684,13 @@ static void fiber_main(void) {
   __sanitizer_finish_switch_fiber(NULL, &switch_from->asan_bottom, &switch_from->asan_size);
 #endif
   f->failed = !mrbbc_protect(fiber_body, f, &f->err);
-  f->state = FIBER_TERMINATED;
-  to = self->resumer;
+  self->state = FIBER_TERMINATED;
+  /* mruby's end of a fiber: back to its resumer, or to the root when a transfer entered it */
+  to = self->resumer != NULL ? self->resumer : &root_ctx;
   self->resumer = NULL;
-  ctx_switch(self, to, 1);
+  to->xfer = f->failed ? nil_value() : f->xfer;
+  f->xfer = nil_value();
+  fiber_switch_to(self, to, 1);
   abort(); /* an ended fiber is never switched to */
 }
 
@@ -12756,55 +12786,81 @@ static void fiber_pack(MV *dst, MV *argv, long argc) {
   for (i = 0; i < argc; i++) mrbbc_ary_push(dst, &argv[1 + i]);
 }
 
+/* The first switch to a fiber (resume or transfer of a created one): its block's arguments, and its stack. */
+static void fiber_start(Fiber *f, MV *argv, long argc) {
+  long i;
+  /* f->xfer is traced through the Fiber object, which argv[0] holds */
+  mrbbc_ary_new(&f->xfer, argc);
+  for (i = 0; i < argc; i++) mrbbc_ary_push(&f->xfer, &argv[1 + i]);
+  f->xfer_argc = argc;
+  fiber_ctx_init(f);
+}
+
+/* recv.resume(args): mruby's checks, in its order */
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc) {
   Fiber *f;
-  MV v;
+  ExecCtx *c;
   fiber_stack_check();
   f = fiber_of(&argv[0], "resume");
-  if (f->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
-  if (&f->ctx == cur_ctx || (f == &root_fiber && cur_ctx == &root_ctx)) mrbbc_raise("FiberError", "attempt to resume the current fiber");
-  if (f->state == FIBER_RESUMED) mrbbc_raise("FiberError", "double resume");
-  if (f->state == FIBER_CREATED) {
-    long i;
-    /* f->xfer is traced through the Fiber object, which argv[0] holds */
-    mrbbc_ary_new(&f->xfer, argc);
-    for (i = 0; i < argc; i++) mrbbc_ary_push(&f->xfer, &argv[1 + i]);
-    f->xfer_argc = argc;
-    fiber_ctx_init(f);
-  } else {
-    fiber_pack(&f->xfer, argv, argc);
+  c = fiber_ctx(f);
+  if (c == cur_ctx) mrbbc_raise("FiberError", "attempt to resume the current fiber");
+  if (c->state == FIBER_TRANSFERRED) mrbbc_raise("FiberError", "resuming transferred fiber");
+  if (c->state == FIBER_RUNNING || c->state == FIBER_RESUMED) mrbbc_raise("FiberError", "double resume");
+  if (c->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
+  if (c->state == FIBER_CREATED) fiber_start(f, argv, argc);
+  else fiber_pack(&c->xfer, argv, argc);
+  cur_ctx->state = FIBER_RESUMED;
+  c->resumer = cur_ctx;
+  fiber_switch_to(cur_ctx, c, 0);
+  fiber_arrive(dst);
+}
+
+/* recv.transfer(args): a switch that does not make the running context the fiber's resumer. The fiber entered has none,
+ * so its yield raises and the end of its block returns to the root; the context left is TRANSFERRED, which only a
+ * transfer enters again. A transfer to the root passes the arguments to the call it waits in. */
+void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc) {
+  Fiber *f;
+  ExecCtx *c, *self = cur_ctx;
+  fiber_stack_check();
+  f = fiber_of(&argv[0], "transfer");
+  c = fiber_ctx(f);
+  if (c->state == FIBER_RESUMED) mrbbc_raise("FiberError", "attempt to transfer to a resuming fiber");
+  if (c == self) {
+    fiber_pack(dst, argv, argc);
+    return;
   }
-  f->state = FIBER_RESUMED;
-  f->ctx.resumer = cur_ctx;
-  ctx_switch(cur_ctx, &f->ctx, 0);
-  v = f->xfer;
-  f->xfer = nil_value();
-  if (f->state == FIBER_TERMINATED) {
-    fiber_stack_free(f);
-    if (f->failed) mrbbc_reraise(&f->err);
-  }
-  *dst = v;
+  if (c->state == FIBER_RUNNING) mrbbc_raise("FiberError", "double resume");
+  if (c->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
+  if (c->state == FIBER_CREATED) fiber_start(f, argv, argc);
+  else fiber_pack(&c->xfer, argv, argc);
+  self->state = FIBER_TRANSFERRED;
+  if (c != &root_ctx) c->resumer = NULL;
+  fiber_switch_to(self, c, 0);
+  fiber_arrive(dst);
 }
 
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc) {
   ExecCtx *self, *to;
-  Fiber *f;
   fiber_stack_check();
   self = cur_ctx;
-  f = self->fiber;
   if (tag_of(&argv[0]) != MRBBC_CLS || cls_of(&argv[0]) != builtin_cls(BC_FIBER)) no_method("yield", &argv[0]);
-  if (f == NULL) mrbbc_raise("FiberError", "attempt to yield on a not resumed fiber");
-  fiber_pack(&f->xfer, argv, argc);
-  f->state = FIBER_SUSPENDED;
   to = self->resumer;
+  if (to == NULL || to->state == FIBER_TRANSFERRED) mrbbc_raise("FiberError", "attempt to yield on a not resumed fiber");
+  fiber_pack(&to->xfer, argv, argc);
+  self->state = FIBER_SUSPENDED;
   self->resumer = NULL;
-  ctx_switch(self, to, 0);
-  *dst = f->xfer;
-  f->xfer = nil_value();
+  fiber_switch_to(self, to, 0);
+  fiber_arrive(dst);
 }
 
 void mrbbc_fiber_alive(MV *dst, const MV *recv) {
-  mrbbc_set_bool(dst, fiber_of(recv, "alive?")->state != FIBER_TERMINATED);
+  mrbbc_set_bool(dst, fiber_ctx(fiber_of(recv, "alive?"))->state != FIBER_TERMINATED);
+}
+
+/* Fiber.current: the running fiber's object; on the root, the root fiber's (made by the first call, and kept) */
+static void fiber_current(MV *dst) {
+  if (cur_ctx->fiber != NULL) *dst = cur_ctx->fiber->obj;
+  else fiber_make(dst, NULL);
 }
 
 /* ---- accessors for the mruby compatibility header (mruby_compat/mruby.h) ---- */
@@ -15109,7 +15165,10 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
   if (m == MRBBC_M_CURRENT) {
-    if (sys_is(recv, "Fiber")) { fiber_current(dst); return; }
+    if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_FIBER)) {
+      fiber_current(dst);
+      return;
+    }
     if (!sys_is(recv, "Thread")) no_method("current", recv);
     if (tag_of(&thread_current_v) != MRBBC_OBJ) {
       MObj *t = gc_alloc(GC_OBJ, sizeof *t);

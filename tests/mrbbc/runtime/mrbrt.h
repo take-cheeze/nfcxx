@@ -685,9 +685,10 @@ void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
 /* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class), or
  * Fiber.new { block }: a new fiber whose body is blk (the receiver the builtin Fiber class). */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
-/* Fiber (mrbrt.c, "Fiber"): recv.resume(args) and Fiber.yield(args), argv[0] the receiver and argv[1..argc] the arguments;
- * dst = recv.alive? */
+/* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
+ * argv[1..argc] the arguments; dst = recv.alive? (Fiber.current is the zero-argument send MRBBC_M_CURRENT) */
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
+void mrbbc_fiber_transfer(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_yield(MV *dst, MV *argv, long argc);
 void mrbbc_fiber_alive(MV *dst, const MV *recv);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);

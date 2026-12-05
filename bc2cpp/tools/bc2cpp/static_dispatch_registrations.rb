@@ -64,6 +64,7 @@ require_relative 'static_dispatch_class_guards'
 require_relative 'static_dispatch_fragment_uses'
 require_relative 'static_dispatch_symbol_uses'
 require_relative 'static_dispatch_name_sinks'
+require_relative 'static_dispatch_respond_to_names'
 require_relative 'owner_call_direct'
 require_relative 'core_private_ruby'
 require_relative 'core_enumerator_free'
@@ -1249,6 +1250,7 @@ module StaticDispatchRegistrations
     block_sites = {}
     arg_names = Set.new
     symbol_lookups = closed_only ? StaticDispatchSymbolUses.lookups(ireps, block_sites: block_sites, arg_names: arg_names) : nil
+    all_lookups = symbol_lookups
     if symbol_lookups && closed_only
       covered = covered_block_sites(runs.values.map { |r| r[:gen] }, subclassed)
       symbol_lookups = symbol_lookups - covered_block_names(block_sites, arg_names, covered)
@@ -1502,7 +1504,9 @@ module StaticDispatchRegistrations
                                                 super_names: super_reach.keys.to_set | super_unknown, core_run: core_run,
                                                 suffix_bases: suffix_bases) : nil
 
-    { super_reach: super_reach, class_owners: class_owners,
+    respond_to = closed_only ? respond_to_names(repo_root, mrbc, ireps, body_of, all_lookups, outside, [*runs.values.map { |r| r[:gen] }, core_out]) : nil
+
+    { super_reach: super_reach, class_owners: class_owners, respond_to_names: respond_to,
       registered: candidates, dynamic: dynamic, fragments: fragments, load: load_names, load_bodies: load_bodies,
       closed_only: closed_only, suffix_bases: suffix_bases, symbol_lookups: symbol_lookups, proven: proven, ran: ran,
       core_excluded: core_excluded, initializers_proven: closed_only ? initializers_proven : Set.new,
@@ -1510,6 +1514,17 @@ module StaticDispatchRegistrations
                                          gens: runs.values.map { |r| NativeFrameUse.strip_rows(r[:gen]) }) : Set.new,
       engine_rows: closed_only ? engine_rows(candidates, core_excluded&.at(4), super_reach, super_unknown, class_owners) : Set.new,
       frame_free: closed_only ? frame_free_names(repo_root, registry) : [Set.new, Set.new, Set.new] }
+  end
+
+  # RESPOND_TO_NAMES (closed only; static_dispatch_respond_to_names.rb) over the engine and the core Ruby, or nil.
+  def respond_to_names(repo_root, mrbc, ireps, body_of, lookups, outside, gens)
+    groups = [{ ireps: ireps, name_of: body_of.transform_values(&:last), owner_of: body_of.transform_values(&:first) }]
+    core_files(repo_root, mrbc).each { |file| groups << { ireps: file[:ireps], name_of: file[:body_of] } }
+    why = []
+    names = StaticDispatchRespondToNames.names(groups, lookups: lookups, natives: outside_world_files(repo_root, closed_only: true).last,
+                                                       root: repo_root, gens: gens, outside: outside, why: why)
+    warn "RESPOND_TO_NAMES unproven: #{why.join('; ')}" unless names
+    names
   end
 
   # ENGINE_ROWS (closed only): compiled engine entries the closed build keeps as rows of their generated ROM table
@@ -2219,6 +2234,7 @@ module StaticDispatchRegistrations
                                    frame_free_ram: closed[:frame_free][2].freeze,
                                    unmade_classes: closed[:core_excluded][5]&.holds ? CoreFiberFree::UNMADE.to_set.freeze : Set.new.freeze,
                                    class_reach: Array(closed[:core_excluded][6]).to_set.freeze,
+                                   respond_to_names: closed[:respond_to_names]&.to_set&.freeze,
                                    digest: digest, world: ListsWorld.name)
   end
 
@@ -2237,7 +2253,7 @@ module StaticDispatchRegistrations
   end
 
   def same_lists?(a, b)
-    StaticDispatchLists::KEYS.all? { |key| a.public_send(key) == b.public_send(key) }
+    (StaticDispatchLists::KEYS + %w[respond_to_names]).all? { |key| a.public_send(key) == b.public_send(key) }
   end
 
   # EMIT: the lists for this tree, in `dir`/static_dispatch_lists.json. A file already there for the same inputs is

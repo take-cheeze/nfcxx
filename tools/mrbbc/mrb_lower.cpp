@@ -2319,10 +2319,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
   // Fiber.new { } is the same call (the runtime makes a fiber for the receiver Fiber).
   const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
-  // Fiber#resume(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_yield, mrbbc_fiber_alive): the
-  // runtime raises NoMethodError for another receiver. Fiber is a builtin constant, so Fiber.yield is not a send on an unknown
-  // constant (unknown_const_recv).
+  // Fiber#resume(args), Fiber#transfer(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_transfer,
+  // mrbbc_fiber_yield, mrbbc_fiber_alive): the runtime raises NoMethodError for another receiver. Fiber is a builtin
+  // constant, so Fiber.yield is not a send on an unknown constant (unknown_const_recv). Fiber.current is the zero-argument
+  // builtin current (kMCurrent, as Thread.current).
   const bool fiber_resume = !has_blk && k == 0 && n <= 14 && name == "resume";
+  const bool fiber_transfer = !has_blk && k == 0 && n <= 14 && name == "transfer";
   const bool fiber_yield = !has_blk && k == 0 && n <= 14 && name == "yield";
   const bool fiber_alive = !has_blk && k == 0 && n == 0 && name == "alive?";
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
@@ -2475,7 +2477,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
   {
     if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -2800,10 +2802,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
   } else if (hash_new_blk) {
     c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
-  } else if (fiber_resume || fiber_yield) {
+  } else if (fiber_resume || fiber_transfer || fiber_yield) {
     // the switch runs the program on another stack and comes back here: no pending return or break crosses it
     const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
-    c.line(std::string("(eval (call void &\"") + (fiber_resume ? "mrbbc_fiber_resume" : "mrbbc_fiber_yield") + "\" " + c.reg(a) + " " +
+    c.line(std::string("(eval (call void &\"") +
+           (fiber_resume ? "mrbbc_fiber_resume" : fiber_transfer ? "mrbbc_fiber_transfer" : "mrbbc_fiber_yield") + "\" " + c.reg(a) + " " +
            ca.argv + " " + ca.argc + "))");
   } else if (fiber_alive) {
     c.line("(eval (call void &\"mrbbc_fiber_alive\" " + c.reg(a) + " " + c.reg(a) + "))");
@@ -2858,7 +2861,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
 // found is called through the program's dispatcher (mrbbc_user_call), so a site costs one lookup and one call, not a test of
 // each name the program defines. With no program method, the name is tested against each builtin lower_send runs for the
 // arity: the first that is the name runs its call, and no name at all is a NoMethodError (mrbbc_send_fail_dyn), or a refusal
-// for a builtin name the lowering does not run. A dynamic name with a block, a splat or keyword arguments is refused.
+// for a builtin name the lowering does not run. Dynamic block calls dispatch program/native methods; keywords are refused.
 void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                        std::size_t idx, SendMode mode, const std::string &name, unsigned a, unsigned n, unsigned k,
                        bool has_blk) {
@@ -2925,7 +2928,24 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     lower_send(c, sh, in, literal, a, n - 1, 0, has_blk, mode);
     return;
   }
-  if (has_blk) refuse("with a block and a name known at run time is not lowered yet");
+  if (has_blk) {
+    const std::string slot = c.uniq();
+    c.add_slot(slot, kV());
+    c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
+    drop_name(c, a, n, true);
+    const CallArgs ca = emit_call_args(c, "dynblkargv" + c.uniq(), c.reg(a), a, n - 1, 0);
+    const std::string id = c.fresh(), missing = c.fresh();
+    const std::string pub = num(mode == SendMode::kPublic ? 1 : 0);
+    c.line("(let " + id + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + ca.argc + " " + ca.kw +
+           " (const int " + pub + ")))");
+    c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+    c.line("(if " + missing + " (then (eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot +
+           "\" (const int " + pub + ")))))");
+    c.line("(eval (call void &\"mrbbc_user_call\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
+           c.reg(block_reg(a, n - 1, 0)) + " " + ca.argc + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
+  }
   const std::string slot = c.uniq();
   c.add_slot(slot, kV());
   c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");

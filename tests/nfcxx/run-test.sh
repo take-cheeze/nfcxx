@@ -161,7 +161,8 @@ check "$st" "2" "usage: unknown option"
 ruby "$run" > /dev/null 2>&1; st=$?
 check "$st" "2" "usage: no plan and no port arguments"
 
-# the prefixes of a command (OUT, APP, ENV1) apply to the next RUN only; JOBS does nothing; CP -R copies a directory
+# the prefixes of a command (OUT, APP, ENV1) apply to the next RUN only; JOBS with no RUN after it runs nothing; CP -R copies a
+# directory
 mkdir -p "$work/pre/d/sub"; printf 'x\n' > "$work/pre/d/sub/f"
 printf 'OUT\t%s\nRUN\tsh\t-c\techo $NAMED\nRUN\tsh\t-c\techo $NAMED\nENV1\tNAMED=one\nAPP\t%s\nRUN\tsh\t-c\techo $NAMED\nJOBS\t4\nCP\t-R\t%s\t%s\n' \
   "$work/pre/out" "$work/pre/out" "$work/pre/d" "$work/pre/copy" > "$work/pre/plan"
@@ -171,6 +172,18 @@ check "$(cat "$work/pre/copy/sub/f")" "x" "CP -R: the directory is copied"
 printf 'ENV1\tZ=1\n' > "$work/pre/bad"
 ruby "$run" --plan="$work/pre/bad" 2> /dev/null; st=$?
 check "$st" "2" "prefixes: a prefix with no command after it is refused"
+
+# JOBS N (the ptxas of each module group): the RUN lines after it that run one program run N at a time; a RUN of another
+# program runs after them all; a failure of any is status 123 (xargs -P's), and the plan stops there
+mkdir -p "$work/jobs"
+printf 'JOBS\t3\nRUN\tsh\t-c\tsleep 1; echo a >> %s\nRUN\tsh\t-c\tsleep 1; echo b >> %s\nRUN\tsh\t-c\tsleep 1; echo c >> %s\nRUN\ttouch\t%s\n' \
+  "$work/jobs/out" "$work/jobs/out" "$work/jobs/out" "$work/jobs/after" > "$work/jobs/plan"
+t0=$(date +%s%N); ruby "$run" --plan="$work/jobs/plan"; st=$?; t1=$(date +%s%N)
+check "$st:$(sort "$work/jobs/out" | tr '\n' ' ')$([ -e "$work/jobs/after" ] && echo after)" "0:a b c after" "JOBS: every RUN ran, then the next program"
+check "$([ $(( (t1 - t0) / 1000000 )) -lt 2500 ] && echo parallel)" "parallel" "JOBS 3: three 1-second commands in under 2.5 seconds"
+printf 'JOBS\t2\nRUN\tsh\t-c\texit 0\nRUN\tsh\t-c\texit 5\nRUN\tsh\t-c\texit 0\nRUN\ttouch\t%s\n' "$work/jobs/after2" > "$work/jobs/fail"
+ruby "$run" --plan="$work/jobs/fail"; st=$?
+check "$st:$([ -e "$work/jobs/after2" ] && echo ran)" "123:" "JOBS: a failed RUN is status 123 and stops the plan"
 
 # ensure_tool: a fresh tool is not built (ninja is not on this PATH: a build would fail with 127)
 mkdir -p "$work/tool/src" "$work/tool/build"
