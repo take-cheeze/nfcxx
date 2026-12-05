@@ -97,12 +97,13 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
-typedef struct MrbbcCallError { char kind[96], message[256]; } MrbbcCallError;
+typedef struct MrbbcCallError { char kind[96], message[256]; MV exception; } MrbbcCallError;
+typedef char mrbbc_call_error_size[sizeof(MrbbcCallError) == 352 + MRBBC_VALUE ? 1 : -1];
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
 /* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
  * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
  * non-class is no match); RAISEIF raises the recorded error again. */
-void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error);
+void mrbbc_rescue_class(MV *dst, MrbbcCallError *error);
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass);
 void mrbbc_reraise(const MrbbcCallError *error) __attribute__((noreturn));
 /* $! (mrb_lower.cpp): a rescue clause pushes its exception when it starts (EXCEPT) and pops on each edge that leaves it; $!
@@ -111,7 +112,7 @@ void mrbbc_errinfo_get(MV *dst);
 void mrbbc_errinfo_push(const MV *exc);
 void mrbbc_errinfo_pop(void);
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
-void mrbbc_ensure_enter(MV *dst, const MrbbcCallError *error);
+void mrbbc_ensure_enter(MV *dst, MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
@@ -138,7 +139,11 @@ typedef struct MrbbcGCFrame {
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
+  MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
 } MrbbcGCFrame;
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
+/* Keep error records alive across allocations until their owning frame leaves. */
+void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 /* A frame on the heap of n values, nil-filled: it is registered like mrbbc_gc_enter and its owner is kept by the record, so a
  * closure made in it (mrbbc_clo_own_top) can outlive the call. Returns the frame. */

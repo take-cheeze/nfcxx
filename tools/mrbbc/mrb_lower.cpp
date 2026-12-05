@@ -195,7 +195,7 @@ constexpr int kFirstReg = 6;
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 56;
+constexpr std::size_t kGcFrameBytes = 72;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 
@@ -3028,7 +3028,7 @@ std::size_t slot_values(const Ctx &c) {
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
 // jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
-std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "") {
+std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, bool saved_error = false) {
   std::map<std::string, std::size_t> where;  // a slot's name, as the body names it ($"name"), and its offset in the frame
   std::size_t off = kV() * frame_regs;
   for (const auto &s : c.slots) {
@@ -3042,6 +3042,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"" << (c.kind == Kind::Block ? "mrbbc_gc_enter_block" : "mrbbc_gc_enter_heap") << "\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
+  }
+  if (errors) {
+    out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << (saved_error ? "rsave" : "rerr") << "\"))\n";
   }
   if (c.kind == Kind::Method && region_data.empty()) {
     out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
@@ -5337,7 +5340,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
-  const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str()));
+  const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two));
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
@@ -5355,15 +5358,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
-    // mrbbc_protect records (MrbbcCallError, 96 + 256 bytes); rsave keeps the body's error while the rescue clause runs
+    // mrbbc_protect records (MrbbcCallError, 96 + 256 bytes and one value); rsave keeps the body's error while the rescue clause runs
     fn << "  (slot \"rdata\" (struct \"MV\") 96 8)\n";
-    fn << "  (slot \"rerr\" (struct \"MV\") 352 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
-    if (two) fn << "  (slot \"rsave\" (struct \"MV\") 352 8)\n";
+    if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     if (kind == Kind::Block) fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
   }
   if (nest) {
-    fn << "  (slot \"rerr\" (struct \"MV\") 352 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     if (kind == Kind::Block) fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
     for (const Region *ch : regions) {
       if (ch->parent == nullptr) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
