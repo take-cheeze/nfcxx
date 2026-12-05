@@ -1072,7 +1072,8 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   the name. A name known at run time is tested in turn against each program name and each builtin of that arity, and a
   call with no match is `mrbbc_send_fail_dyn`: NoMethodError; under public_send a top-level def is private; a builtin name
   the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
-  name with a block or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+  name may forward a block to program/native methods; builtin fallback with a block and
+  keyword arguments remain unsupported. `send` also reaches top-level defs (`mrbbc_find_any`).
 - A splat (`send(*DISPATCH[op])`, `__send__(name, *args)`, `public_send(*a)`: R[a+1] is the Array [name, args...]) runs
   the program method of the name on the receiver (`mrbbc_send_splat`: the lookup of send or public_send, then
   `mrbbc_user_call` with the other elements as the arguments and the call's block); with none, a builtin of no argument or of
