@@ -1453,12 +1453,13 @@ Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was 
   from a method). The pinned mruby ends the class body there instead, so the tests carry CRuby's output
   (`class_block_return.rb` and `rterr/class_block_return.rb`, `.want`). A block that is, or is in, the block of `lambda { }`
   returns from the lambda (the pending return of the home, which the lambda's yield takes, `mrbbc_lambda_returns`). A return
-  in a block within the body of `define_method` or of a `->` lambda in a class body is refused.
+  in a block within a `define_method` body leaves the defined method (see "define_method and proc"); one in a block within
+  the body of a `->` lambda in a class body is refused.
 - The block of `define_method(name) { }` and `define_singleton_method(name) { }` (the literal block of the call, when the
   program does not define that name; `Shared::literal_block_of`) is the body of the method it defines: its RETURN_BLK is a
-  return from the block's function, as a lambda's, at any home (vm.c's RETURN_BLK of a strict proc). define_method itself is
-  not lowered yet (a self call mrbbc refuses by name), so this only takes the refusal off the block (the nine of
-  `lib/html_to_markdown.rb`'s `visit_*` bodies); `err/define_method_return.rb` and its `.report` check both.
+  return from the block's function, as a lambda's, at any home (vm.c's RETURN_BLK of a strict proc): the nine of
+  `lib/html_to_markdown.rb`'s `visit_*` bodies. `define_method_return.rb` checks it, with a return in a block nested in a
+  body, against CRuby.
 - LocalJumpError is a class of the runtime (a StandardError, `BC_LOCAL_JUMP_ERROR`): `rescue LocalJumpError` and
   `rescue => e` take the runtime's own raises of it (`local_jump_error_rescue.rb`); it had no class object, so no rescue
   matched it.
