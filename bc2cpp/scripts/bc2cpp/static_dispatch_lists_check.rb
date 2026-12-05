@@ -151,6 +151,18 @@ suite.check('without the verdict operators stay dynamic', none == Set['Game::Var
 partial = sdr.eligible(analysis.call({ '[]' => true, '[]=' => false })).to_set { |m| "#{m[:owner]}##{m[:name]}" }
 suite.check('a refused operator stays dynamic', partial == Set['Game::Variables#[]', 'Game::Variables#kept'])
 
+# SYMBOL_POOL_ENTRIES: a `%i[]` Symbol's pool entry is no fragment; one a String literal also reads still is.
+suite.compile("A = %i[save battle_save].freeze\nB = 'save'\nC = %i[item]\n") do |ireps, _root, _dir|
+  only = Set.new
+  strings = Set.new
+  ireps.each_value do |irep|
+    sdr.symbol_only_pool(irep).each { |k| only << irep.pool[k] }
+    BytecodeIR.for(irep).each_source { |insn, _| strings << irep.pool[insn.pool_index] if insn.op == :STRING }
+  end
+  suite.check('a pool entry only OP_SYMBOL reads is a Symbol entry', only.superset?(Set['battle_save', 'item']))
+  suite.check('a pool entry a String literal reads is not', strings.include?('save') && !only.include?('save'))
+end
+
 # INDEX_SEND_SHAPE (tools/bc2cpp/static_dispatch_registrations.rb): a generic
 # OP_SEND of the name refuses the verdict even when the planner proves its
 # classes, while helper-shaped sends (GETIDX for 1-argument `[]`) pass.
