@@ -2106,7 +2106,7 @@ end
 
 def sroa_pass_forked(forms, jobs)
   idx = forms.each_index.select { |i| head(forms[i]) == "function" }
-  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit || !(defined?(Process) && Process.respond_to?(:fork))
+  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit || !(Object.const_defined?(:Process) && Process.respond_to?(:fork))
 
   jobs = [jobs, idx.size].min
   shares = Array.new(jobs) { [] }
@@ -3010,9 +3010,10 @@ def hoist_pure_pass(forms, report)
   forms
 end
 
+# NFCXX_IR_OPT_JOBS, or 4 (a closed world has no ENV and no fork: the pass is serial there whatever this says)
 def default_jobs
-  v = ENV["NFCXX_IR_OPT_JOBS"].to_s
-  v.match?(/\A\d+\z/) ? v.to_i : 4
+  v = Object.const_defined?(:ENV) ? ENV["NFCXX_IR_OPT_JOBS"].to_s : ""
+  v =~ /\A\d+\z/ ? v.to_i : 4
 end
 
 def main(argv)
@@ -3091,7 +3092,7 @@ def main(argv)
     elsif a.start_with?("--kernel-roots=")
       # a file of the kernels' IR names, one a line (the CUDA driver's <dev>.kernels): the functions they do not reach are
       # dropped before the passes and again after the inliner (a template instance that only a folded dispatch table named)
-      prune = File.readlines(a[15..-1], chomp: true).reject(&:empty?)
+      prune = File.read(a[15..-1]).split("\n").reject(&:empty?)
     elsif a == "--no-prune"
       prune = false
     elsif a == "-" || !a.start_with?("--")
