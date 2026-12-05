@@ -2821,7 +2821,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
 // found is called through the program's dispatcher (mrbbc_user_call), so a site costs one lookup and one call, not a test of
 // each name the program defines. With no program method, the name is tested against each builtin lower_send runs for the
 // arity: the first that is the name runs its call, and no name at all is a NoMethodError (mrbbc_send_fail_dyn), or a refusal
-// for a builtin name the lowering does not run. A dynamic name with a block, a splat or keyword arguments is refused.
+// for a builtin name the lowering does not run. Dynamic block calls dispatch program/native methods; keywords are refused.
 void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                        std::size_t idx, SendMode mode, const std::string &name, unsigned a, unsigned n, unsigned k,
                        bool has_blk) {
@@ -2888,7 +2888,24 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     lower_send(c, sh, in, literal, a, n - 1, 0, has_blk, mode);
     return;
   }
-  if (has_blk) refuse("with a block and a name known at run time is not lowered yet");
+  if (has_blk) {
+    const std::string slot = c.uniq();
+    c.add_slot(slot, kV());
+    c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
+    drop_name(c, a, n, true);
+    const CallArgs ca = emit_call_args(c, "dynblkargv" + c.uniq(), c.reg(a), a, n - 1, 0);
+    const std::string id = c.fresh(), missing = c.fresh();
+    const std::string pub = num(mode == SendMode::kPublic ? 1 : 0);
+    c.line("(let " + id + " int (call int &\"mrbbc_find_dyn\" " + c.reg(a) + " $\"" + slot + "\" " + ca.argc + " " + ca.kw +
+           " (const int " + pub + ")))");
+    c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+    c.line("(if " + missing + " (then (eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot +
+           "\" (const int " + pub + ")))))");
+    c.line("(eval (call void &\"mrbbc_user_call\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
+           c.reg(block_reg(a, n - 1, 0)) + " " + ca.argc + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
+  }
   const std::string slot = c.uniq();
   c.add_slot(slot, kV());
   c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
