@@ -197,6 +197,11 @@ placeholders, and each device module is registered with the runtime.
   `NFCXX_CUDA_MAX_PTX_LINES` (default 60000). Each group is one cubin, and `pathb-ptx-emit --embed --groups=DIR` embeds
   them with a kernel table per module; the runtime registry maps each host address to its kernel in whichever module
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
+  A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not
+  emitted (a helper of external linkage is, as nvcc keeps it), and a static helper of more than 32768 IR forms that a
+  function calls at two places or more stays a call there. Flash attention's tile kernel for a head size of 256 was 2.66M
+  PTX lines, over the 2M budget the llama.cpp build uses: `flash_attn_tile_iter` (658K lines once unrolled) inlined twice
+  beside its unused `.func`. It is 1.34M lines now (ptxas: 24 s, 3.4 GB).
 
 Layout: one object per `.cu` file holds the host code and its device image (the cubin is a data array in it). The
 host copy of a `-c` compile goes to a per-user cache, `${NFCXX_CU_CACHE:-$XDG_CACHE_HOME/nfcxx or ~/.cache/nfcxx}/cu/<key>/<name>.cpp`,
