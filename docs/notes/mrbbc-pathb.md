@@ -202,8 +202,18 @@ CRuby core, 9205 Discourse, 2367 external (mrbbc's own: 1403). The mruby core na
 `log` 70 (a self call of the files' own logging helpers), `name` 54, `exists?` 39, `backtrace` 35, `private_constant` 35
 (not in the pinned interpreter build) and `truncate` 35, most of them a record's or a gem's method of the same name.
 
-Then the catch tables and zsuper (measured from 15555 refusals in 5243 functions, own forms 241, mruby's own 1403 on this
-branch): a rescue in a class body (eight bodies, all `defined?(Const)`), a rescue inside an ensure in a block (six), an else
+Lowered next: the `class << self` bodies with more than defs and accessors (constants of the singleton class, literals and
+calls on other receivers, `alias_method` and `alias` of singleton methods, `protected`; see "Classes") and
+`private_constant` (see "Methods"). Before them (this census run): 176 files without a refusal; 15555 refusals in 5243
+functions: 241 own forms, 1162 mruby core, 2580 CRuby core, 9205 Discourse, 2367 external (mrbbc's own: 1403). After them:
+180 files without a refusal; 15463 refusals in 5226 functions: 179 own forms, 1129 mruby core, 2582 CRuby core, 9205
+Discourse, 2368 external (mrbbc's own: 1308). Of the 63 `class << self` refusals one form remains (a class opened in
+`I18n`'s singleton class, `lib/freedom_patches/translate_accelerator.rb`); the others now name the self call they stop at:
+ActiveSupport's `delegate` (`lib/json_api_kit/timeline.rb`) and `define_method` in blocks of the body, with the self calls
+of the methods those define (`lib/post_action_creator.rb`). All 35 `private_constant` calls are lowered.
+
+The catch tables and zsuper were lowered alongside them (measured on their own from the same run: 15555 refusals in 5243
+functions, own forms 241, mruby's own 1403): a rescue in a class body (eight bodies, all `defined?(Const)`), a rescue inside an ensure in a block (six), an else
 clause and a bare `raise` in a rescue inside an ensure, an ensure with further rescues (mixed mode, "Ensure with rescues"),
 a `retry` in a rescue nested in the clause it retries, an ensure in a loop that ends its method (the "malformed: has no
 return" one) and a region at the main program's first pc (the "does not bound instructions" one), and zsuper with rest, post
@@ -924,8 +934,18 @@ leaves the mode unimplemented) and `private_class_method` (at least one name), i
 declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
 runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
 class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
-answer dynamic `send` calls of a literal name; `define_method`, `instance_method`, `singleton_class` and
-`private_constant` are refused (blocks as values, singleton objects and caller-scoped constant checks are not lowered yet).
+answer dynamic `send` calls of a literal name; `define_method`, `instance_method` and `singleton_class` are refused
+(blocks as values and singleton objects are not lowered yet).
+
+`private_constant(*names)` as a self call of a class or module body (not a `class << obj` one; no block, keywords or splat)
+is CRuby's (the pinned mruby has none): `mrbbc_private_constant` marks each named constant of self private (`MConst.priv`;
+a class or module nested in the body gets a constant entry of its own to carry the mark) and gives self. A name that is not
+a Symbol or a String is CRuby's TypeError (`3 is not a symbol nor a string`), one that is not a constant of self itself
+CRuby's NameError (`constant Foo::X not defined`). A private constant reads as before without a scope (the class's body,
+its methods and blocks, a nested class's, a subclass's), and with an explicit scope (`Foo::X`, `self::X`, `Sub::X` of an
+inherited one: `mrbbc_getmcnst`) it is CRuby's NameError `private constant Foo::X referenced`, naming the class that has
+it. `const_get` and `const_defined?` still see it (as CRuby's do). `private_constant.rb` (its `.want` is CRuby's run) and
+`rterr/private_constant_*` check it.
 
 ### Method visibility
 
@@ -933,7 +953,8 @@ answer dynamic `send` calls of a literal name; `define_method`, `instance_method
 names for existing program methods. The default is local to that execution of the body: a reopening starts public,
 and nested classes have their own defaults. Top-level definitions start private. Named declarations copy inherited
 entries locally without changing the superclass. Aliases retain the source visibility; redefinitions use the current
-default, and singleton definitions remain public. The initialization hooks are private unless explicitly made public
+default, and singleton definitions remain public (the defs of a `class << obj` body take that body's default, see
+"Classes"). The initialization hooks are private unless explicitly made public
 by a named declaration. Program-defined overrides of the declaration methods still dispatch normally.
 
 The lookup paths enforce stored visibility: implicit calls and `send`/`__send__` can reach private/protected methods,
@@ -1101,6 +1122,26 @@ same way: the cbase is nil there too, so the class is defined under the body's s
 - `TCLASS a`: R[a] = Object at the top level, the class body's self in a class body (a method or a block is refused).
 - `TCLASS a; METHOD a+1 c; DEF a b` is mrbc's def of a body past child 255 (TDEF has one byte for c), lowered as `TDEF a b c`.
 - `SCLASS a; METHOD a+1 c; DEF a b` is the same for a `def obj.b` (SDEF) past child 255, lowered as `SDEF a b c` (R[a] is obj).
+- `class << obj` (`SCLASS a; EXEC a b`) runs its body with self R(0) = obj, not obj's singleton class, which the lowering
+  does not make (`Shared::sclass_bodies`). Its defs and its attr_reader, attr_writer and attr_accessor of literal symbols
+  are singleton methods of obj (`mrbbc_def_singleton_mode`), with the body's visibility: `private`, `public` and
+  `protected` with no arguments set it (the call is nil, CRuby's value; the pinned mruby gives the singleton class, and
+  does not check a singleton method's visibility, which the runtime does). `alias new old` and `alias_method` of two
+  literal names (Symbols or Strings) copy obj's singleton method `old` visible when they run (a class's own, inherited
+  or extended class methods, `mrbbc_alias_singleton`; none is mruby's NameError `undefined method 'old' for class
+  #<Class:Foo>`); `alias_method` gives the new name's Symbol (CRuby's; mruby's is the singleton class). In a
+  `class << self` of a class or module body (`LOADSELF a; SCLASS a; EXEC a b`, `Shared::sclass_self`) a constant
+  `X = v` is a constant of the class's singleton class (`MClass.sconsts`, `mrbbc_setconst_singleton`): the body, the
+  methods defined in it and their blocks read it first (their lexical scope is `Outer::<<`, which
+  `mrbbc_getconst_lex` reads as the singleton class's constants, then the scope `Outer` as before, so the outer class's
+  constants and its superclasses' stay visible), while `Outer::X` and a `def self.m` outside the body do not see it
+  (CRuby's lookup; mruby finds it from any class method of Outer). Code that does not use self is lowered as in any class
+  body: literals, calls on other receivers, constant reads, and blocks that do not use self. What acts on self is refused
+  in the body and in the blocks it makes (`sclass_self_op`): a self call other than those above (named in the refusal:
+  `include`, `delegate`, `define_method`, `private :name`, ...), `self` itself, instance and class variables (the
+  singleton class's own), a class or module opened in it, a nested `class <<`, `undef`, `super`, and a constant of the
+  `class << obj` of an object. `sclass_body_more.rb`, `sclass_alias_redefine.rb`, `rterr/sclass_*` and `err/sclass_*`
+  check it.
 - A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
   splat included (an instance's self gives NoMethodError).
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
@@ -1571,7 +1612,8 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 (`bc2cpp/tools/optcarrot_probe/mrbbc_run.rb`): the bundle `build_bundle.rb` writes with `OPTCARROT_NATIVE=1`, compiled by
 mrbbc with the libuv runtime, runs 180 frames of `Lan_Master.nes` headless (the bundle's tail: video, audio and input
 `:none`, `print_fps`, `print_video_checksum`), and its checksum must be 59662 and CRuby's on the same bundle. It prints the
-hot-path frames per second of both. The native bundle is a closed program:
+hot-path frames per second of both. It is a world of `tests/bc2cpp/worlds-mrbbc.list`, so the mrbc-rb job's native
+shards run it on every bc2cpp change. The native bundle is a closed program:
 
 - It has no VM shims. The interpreter's gaps they fill are not the runtime's: `File.binread`, `Process.clock_gettime`,
   `Hash#compare_by_identity`, `String#sum` and `Integer#[]` are the runtime's own (below). The shims would compile too: a
@@ -2195,6 +2237,11 @@ core's.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
   shared by the fibers, a yield or transfer never raises `can't cross C function boundary`, and `Fiber#inspect` is not
   lowered.
+- **`class << self` values and constants.** A `class << obj` body's self is obj (the lowering makes no singleton class), so
+  what would show the singleton class is refused or takes CRuby's value: `private`, `public` and `protected` with no
+  arguments give nil and `alias_method` the new name's Symbol, where the pinned mruby gives the singleton class. A
+  constant set in a `class << self` body is read as CRuby reads it (the body and its methods, not `Outer::X` or a class
+  method defined outside the body, which mruby's lookup also reaches).
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 

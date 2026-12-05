@@ -253,6 +253,7 @@ typedef struct MConst {
   const char *name;
   long sym;
   MV val;
+  int priv;  /* made private by private_constant: an explicit scope's read (A::B, mrbbc_getmcnst) is a NameError */
   struct MConst *next;
 } MConst;
 
@@ -266,6 +267,7 @@ typedef struct MClass {
   struct MClass *next;
   int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
   int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
   int anon;             /* a Struct class not yet named by a constant */
   const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
@@ -1191,6 +1193,42 @@ static MDef *find_sdef_chain(MClass *c, const char *name) {
   return NULL;
 }
 
+/* alias (ALIAS) and alias_method (of two literal names) in a `class << obj` body (target is obj): the singleton method old of
+ * obj (a class's class methods, inherited ones and those of the modules it extends included, or an object's own) copied
+ * under the new name among obj's singleton methods, as mrbbc_alias copies an instance method. A name with no singleton
+ * method is mruby's NameError "undefined method 'old' for class #<Class:Foo>" (a builtin's name: NotImplementedError). */
+void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) {
+  MDef *d = NULL, **list = NULL;
+  if (tag_of(target) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(target), old);
+    list = &cls_of(target)->sdefs;
+  } else if (tag_of(target) == MRBBC_OBJ) {
+    d = find_obj_sdef(target, old);
+    list = &obj_of(target)->sdefs;
+  } else {
+    mrbbc_raise("NotImplementedError", "an alias in the singleton class of this value is not lowered yet");
+  }
+  check_mutable(target);
+  if (d == NULL) {
+    char msg[600];
+    if (builtin_name(old)) {
+      snprintf(msg, sizeof msg, "alias of the builtin method '%s' is not lowered yet", old);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    if (tag_of(target) == MRBBC_CLS) snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, cls_of(target)->name);
+    else snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, class_name(target));
+    mrbbc_raise("NameError", msg);
+  }
+  {
+    int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
+    long min = d->min, max = d->max;
+    const char *ivar = d->ivar;
+    add_def(list, name, id, min, max, flags);
+    find_def(*list, name)->ivar = ivar;
+    if (find_def(*list, name)->visibility == 0) find_def(*list, name)->visibility = visibility;
+  }
+}
+
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   if (tag_of(self) == MRBBC_CLS) {
     MDef *s = find_sdef_chain(cls_of(self), name);
@@ -1402,19 +1440,20 @@ static MClass *find_full(const char *name) {
   return NULL;
 }
 
-static MConst *const_find(const MClass *c, const char *name) {
+static MConst *const_find_in(MConst *list, const char *name) {
   MConst *e;
   long sym;
-  for (e = c->consts; e != NULL; e = e->next) {
+  for (e = list; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
   sym = intern_lookup(name);
   if (sym < 0) return NULL;
-  for (e = c->consts; e != NULL; e = e->next) {
+  for (e = list; e != NULL; e = e->next) {
     if (e->sym == sym) return e;
   }
   return NULL;
 }
+static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
 
 /* The names of the classes and modules of mruby's core: the program does not reopen or read them (not lowered). */
 static int core_name(const char *name) {
@@ -1584,7 +1623,7 @@ static MClass *core_class(const char *name) {
 /* Foo::X: a constant of the class (or module) cbase, else a class named Foo::X; NameError when neither is defined */
 /* A constant of the ancestors of c after c itself (the superclasses and the included modules, Object excluded: the caller
  * looks there). 0 when none has it. */
-static int anc_const(MV *dst, MClass *c, const char *name) {
+static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry, MClass **owner) {
   long n = 0, i;
   MClass **mro;
   int hit = 0;
@@ -1596,11 +1635,24 @@ static int anc_const(MV *dst, MClass *c, const char *name) {
     e = const_find(mro[i], name);
     if (e != NULL) {
       *dst = e->val;
+      if (entry != NULL) *entry = e;
+      if (owner != NULL) *owner = mro[i];
       hit = 1;
     }
   }
   free(mro);
   return hit;
+}
+static int anc_const(MV *dst, MClass *c, const char *name) { return anc_const_entry(dst, c, name, NULL, NULL); }
+
+/* A private constant read with an explicit scope (A::B): CRuby's NameError, which names the class that has it. */
+static void private_const_error(const MClass *owner, const char *name) __attribute__((noreturn));
+static const char *persist_name(const char *s);
+static void private_const_error(const MClass *owner, const char *name) {
+  char msg[600];
+  if (owner == object_cls()) snprintf(msg, sizeof msg, "private constant Object::%s referenced", name);
+  else snprintf(msg, sizeof msg, "private constant %s::%s referenced", owner->name, name);
+  mrbbc_raise("NameError", msg);
 }
 
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
@@ -1610,7 +1662,11 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
   c = cls_of(cbase);
   e = const_find(c, name);
-  if (e != NULL) { *dst = e->val; return; }
+  if (e != NULL) {
+    if (e->priv) private_const_error(c, name);
+    *dst = e->val;
+    return;
+  }
   if (sys_const(dst, c, name)) return;
   /* the Float constants: INFINITY, NAN, EPSILON (the double's values, as the C library gives them) */
   if (c == builtin_cls(BC_FLOAT)) {
@@ -1636,7 +1692,14 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
   /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
   if ((core = core_class(full)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
-  if (anc_const(dst, cls_of(cbase), name)) return;
+  {
+    MConst *found = NULL;
+    MClass *owner = NULL;
+    if (anc_const_entry(dst, cls_of(cbase), name, &found, &owner)) {
+      if (found->priv) private_const_error(owner, name);
+      return;
+    }
+  }
   {
     char msg[600];
     snprintf(msg, sizeof msg, "uninitialized constant %s", full);
@@ -1655,6 +1718,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     e = alloc(sizeof *e);
     e->name = name;
     e->sym = intern(name);
+    e->priv = 0;
     e->next = c->consts;
     c->consts = e;
   }
@@ -1664,6 +1728,69 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     cls_of(val)->key = name;
     cls_of(val)->anon = 0;
   }
+}
+
+/* X = v in a `class << self` body of a class body (target is the class): a constant of the class's singleton class
+ * (MClass.sconsts), which the body and the methods and blocks lexically in it read (their scope ends in "::<<",
+ * getconst_lex_walk); A::X does not see it. Another target (a `class << obj` of an object) is not lowered. */
+void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val) {
+  MClass *c;
+  MConst *e;
+  if (tag_of(target) != MRBBC_CLS)
+    mrbbc_raise("NotImplementedError", "a constant of the singleton class of an object is not lowered yet");
+  c = cls_of(target);
+  check_mutable(target);
+  e = const_find_in(c->sconsts, name);
+  meth_epoch++; /* the constant cache */
+  if (e == NULL) {
+    e = alloc(sizeof *e);
+    e->name = name;
+    e->sym = intern(name);
+    e->priv = 0;
+    e->next = c->sconsts;
+    c->sconsts = e;
+  }
+  e->val = *val;
+}
+
+/* private_constant(*names) as a self call of a class or module body (self is recv): each name (a Symbol or a String, else
+ * CRuby's TypeError) must be a constant of recv itself (else CRuby's NameError "constant A::X not defined"; a class or module
+ * nested in recv counts, and gets an entry of its own here). The constant becomes private: an explicit scope's read
+ * (A::X, mrbbc_getmcnst) raises NameError, while an unqualified read keeps working. The value is recv. The pinned mruby has
+ * no private_constant; this is CRuby's. */
+void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
+  MClass *c;
+  long k;
+  if (tag_of(recv) != MRBBC_CLS) no_method("private_constant", recv);
+  c = cls_of(recv);
+  check_mutable(recv);
+  for (k = 1; k <= argc; k++) {
+    char held[256];
+    const char *name = name_cstr(&argv[k], held, sizeof held);
+    MConst *e;
+    e = const_find(c, name);
+    if (e == NULL) {
+      char full[600];
+      MClass *nested;
+      if (c == object_cls()) snprintf(full, sizeof full, "%s", name);
+      else snprintf(full, sizeof full, "%s::%s", c->name, name);
+      nested = find_full(full);
+      if (nested == NULL) {
+        char msg[700];
+        snprintf(msg, sizeof msg, "constant %s::%s not defined", c->name, name);
+        mrbbc_raise("NameError", msg);
+      }
+      {
+        MV v;
+        set_obj(&v, MRBBC_CLS, nested);
+        mrbbc_setconst(recv, persist_name(name), &v);
+      }
+      e = const_find(c, name);
+    }
+    meth_epoch++;
+    e->priv = 1;
+  }
+  *dst = *recv;
 }
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
@@ -1708,6 +1835,21 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   size_t n = strlen(scope);
   if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
   memcpy(path, scope, n + 1);
+  /* "Outer::<<" is the body of a `class << self` in the body of Outer (and the methods and blocks lexically in it): the
+   * constants of Outer's singleton class (mrbbc_setconst_singleton) first, then the scope Outer as it is read there */
+  if (n > 4 && strcmp(path + n - 4, "::<<") == 0) {
+    MClass *c;
+    MConst *k;
+    path[n - 4] = '\0';
+    c = find_full(path);
+    k = c != NULL ? const_find_in(c->sconsts, name) : NULL;
+    if (k != NULL) {
+      *dst = k->val;
+      return;
+    }
+    getconst_lex_walk(dst, path, name);
+    return;
+  }
   while (n > 0) {
     MClass *c = find_full(path);
     MConst *k = c != NULL ? const_find(c, name) : NULL;
@@ -11816,6 +11958,7 @@ static void traverse(const void *p) {
       mark_obj(c->super);
       mark_obj(c->next);
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
+      for (e = c->sconsts; e != NULL; e = e->next) mark_value(&e->val);
       for (k = 0; k < c->ninc; k++) mark_obj(c->incs[k]);
       for (k = 0; k < c->next_; k++) mark_obj(c->exts[k]);
       break;
