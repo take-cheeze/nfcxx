@@ -659,26 +659,53 @@ class CodeGen
     path = lexical_scope_path(owner).map { |seg| presym_key(seg) }
     return false unless key && path.all?
 
-    (lo[:groups][[owner, optional]] ||= []) << key
+    (lo[:groups][[owner, optional, !optional && phantom_free?(name)]] ||= []) << key
     true
   end
 
-  # The half's stream (into the ROM tables) and the call that walks it; empty when no row was taken.
+  # RESPOND_TO_NAMES: whether the stream row of a left-out compiled entry or accessor named +name+ does nothing in this
+  # build. VM-free, nothing defines such an entry (no mrblib loads, a class unit skips a left-out def or accessor), so
+  # the walk removes nothing, and only a respond_to? of a name in the proof's set reads the phantom. Natives are
+  # registered, so their rows stay. A verify build still walks every row. BC2CPP_RESPOND_TO_NAMES=0 keeps them all.
+  def phantom_free?(name)
+    return false unless ENV['BC2CPP_VM_FREE'] == '1' && ENV['BC2CPP_LEFT_OUT_ATTR'] != '0' &&
+                        ENV['BC2CPP_RESPOND_TO_NAMES'] != '0' && StaticDispatchLists.closed_build?
+
+    asked = static_dispatch_lists.respond_to_names
+    !asked.nil? && !asked.include?(name)
+  end
+
+  # The half's stream (into the ROM tables) and the call that walks it; empty when no row was taken. The rows
+  # phantom_free? drops form a second stream, local to the registration, that only a verify build has.
   def left_out_table(tables, part)
     groups = @left_out_rows&.[](:groups)
     return '' if groups.nil? || groups.empty?
 
-    table = "bc2cpp_left_out_#{part}"
-    tables << "// LEFT_OUT_TABLE\nstatic constexpr uint16_t #{table}[] = {\n"
+    kept, dropped = groups.partition { |(_owner, _optional, free), _keys| !free }
+    call = +''
+    unless kept.empty?
+      table = "bc2cpp_left_out_#{part}"
+      tables << "// LEFT_OUT_TABLE\nstatic constexpr uint16_t #{table}[] = {\n" << left_out_rows_text(kept) << "};\n"
+      call << "  bc2cpp_left_out_walk(M, #{table});\n"
+    end
+    unless dropped.empty?
+      table = "bc2cpp_left_out_#{part}_verify"
+      call << "#ifdef BC2CPP_UNREGISTERED_VERIFY\n  {\n    static constexpr uint16_t #{table}[] = {\n" \
+           << left_out_rows_text(dropped) << "};\n    bc2cpp_left_out_walk(M, #{table});\n  }\n#endif\n"
+    end
+    call
+  end
+
+  def left_out_rows_text(groups)
+    text = +''
     groups.each do |(owner, optional), keys|
       path = lexical_scope_path(owner).map { |seg| "bc2cpp_lo_sym(#{presym_key(seg)})" }
       flags = (owner.end_with?('.singleton') ? 1 : 0) | (optional ? 2 : 0)
       keys = keys.uniq
-      tables << "  #{flags}, #{path.size}, #{path.join(', ')}, #{keys.size},\n"
-      keys.each_slice(4) { |slice| tables << "  #{slice.map { |k| "bc2cpp_lo_sym(#{k})" }.join(', ')},\n" }
+      text << "  #{flags}, #{path.size}, #{path.join(', ')}, #{keys.size},\n"
+      keys.each_slice(4) { |slice| text << "  #{slice.map { |k| "bc2cpp_lo_sym(#{k})" }.join(', ')},\n" }
     end
-    tables << "  0xffff\n};\n"
-    "  bc2cpp_left_out_walk(M, #{table});\n"
+    text << "  0xffff\n"
   end
 
   # The removal of each listed accessor (left_out_accessors), in the program half: its owner is a program class.

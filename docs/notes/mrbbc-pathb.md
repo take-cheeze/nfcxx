@@ -1162,7 +1162,8 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   the name. A name known at run time is tested in turn against each program name and each builtin of that arity, and a
   call with no match is `mrbbc_send_fail_dyn`: NoMethodError; under public_send a top-level def is private; a builtin name
   the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
-  name with a block or keyword arguments is refused. `send` also reaches top-level defs (`mrbbc_find_any`).
+  name may forward a block to program/native methods; builtin fallback with a block and
+  keyword arguments remain unsupported. `send` also reaches top-level defs (`mrbbc_find_any`).
 - A splat (`send(*DISPATCH[op])`, `__send__(name, *args)`, `public_send(*a)`: R[a+1] is the Array [name, args...]) runs
   the program method of the name on the receiver (`mrbbc_send_splat`: the lookup of send or public_send, then
   `mrbbc_user_call` with the other elements as the arguments and the call's block); with none, a builtin of no argument or of
@@ -1351,19 +1352,27 @@ NoMethodError `super called outside of method` when they run, and so does the lo
 
 ### Fiber
 
-`Fiber.current` returns the running fiber, or a stable, always-alive root fiber.
-Resuming the current fiber or the root from a child raises `FiberError`.
-
-`Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls) and `alive?` are lowered, so a program like
+`Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls), `transfer(args)`, `Fiber.current` and
+`alive?` are lowered, so a program like
 optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hclk_target <= @hclk` several calls deep) runs
 natively. The fibers are stackful: each runs on its own C stack, so a yield from a method the block calls, or from a block a
 runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame between it and the fiber's start.
 
 - Lowering: `Fiber.new { }` is the `new`-with-a-block call that `Hash.new { }` lowers to (`mrbbc_hash_new_blk`; the runtime
-  makes a fiber when the receiver is the builtin `Fiber`). `resume` and `yield` with up to 14 positional arguments pass the
-  argument vector (`mrbbc_fiber_resume`, `mrbbc_fiber_yield`), `alive?` its receiver (`mrbbc_fiber_alive`); the runtime raises
-  NoMethodError for any other receiver, and a program's own method of the name is dispatched first as for any send. `Fiber`
-  and `FiberError` (a StandardError) are core classes of the runtime.
+  makes a fiber when the receiver is the builtin `Fiber`). `resume`, `transfer` and `yield` with up to 14 positional
+  arguments pass the argument vector (`mrbbc_fiber_resume`, `mrbbc_fiber_transfer`, `mrbbc_fiber_yield`), `alive?` its
+  receiver (`mrbbc_fiber_alive`); `Fiber.current` is the zero-argument builtin `current` (`MRBBC_M_CURRENT`, as
+  `Thread.current`). The runtime raises NoMethodError for any other receiver, and a program's own method of the name is
+  dispatched first as for any send. `Fiber` and `FiberError` (a StandardError) are core classes of the runtime.
+- `Fiber.current` and `transfer` are mruby-fiber's: on the root, `Fiber.current` is the root fiber (one object, made by
+  the first call and kept, `alive?` and `==` only to itself); in a fiber, that fiber's object. Each context has mruby's
+  status (running, resumed, suspended, transferred, terminated) and a resumer (mruby's `prev`). A resume makes the
+  running context the fiber's resumer; a transfer does not (the fiber entered has none) and leaves the running context
+  transferred, which only a transfer enters again. A transfer to the root passes its arguments to the call the root
+  waits in, and a transfer to the running fiber returns them. A yield goes back to the resumer, so in a fiber a transfer
+  entered it raises; the end of a block (its value, or the error that ended it) goes to the resumer, or to the root when
+  there is none, whatever call (a resume or a transfer) the root waits in. The context entered frees the stack of a
+  fiber that ended and raises its error.
 - Values: a fiber's first resume passes its arguments to the block (a block's parameter rules: one Array argument splats
   over two parameters); a later resume's arguments are the value of the `Fiber.yield` that suspended it, and a yield's
   arguments the value of the resume (none: nil; one: itself; more: an Array). The block's value is the last resume's.
@@ -1389,23 +1398,31 @@ runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame betw
 - Exceptions: the block runs inside `mrbbc_protect` on the fiber's stack. An error that leaves it ends the fiber (`alive?`
   is false) and the resume raises it again in the resumer (the error's class and message, as every runtime error is
   carried). A `break` out of the block is mruby's `break from proc-closure (LocalJumpError)`; a `return` is a LocalJumpError.
-  Errors are mruby's: `resuming dead fiber`, `attempt to resume the current fiber`, `double resume` (resuming a fiber that
-  is resuming another), `attempt to yield on a not resumed fiber` (FiberError), and `no block given` (ArgumentError) for
-  `Fiber.new` with none.
+  Errors are mruby's: `resuming dead fiber` (a resume or transfer), `attempt to resume the current fiber`, `double resume`
+  (resuming a fiber that is resuming another, the root among them), `resuming transferred fiber`, `attempt to transfer to
+  a resuming fiber`, `attempt to yield on a not resumed fiber` (on the root, in a fiber a transfer entered) (FiberError),
+  and `no block given` (ArgumentError) for `Fiber.new` with none. mruby's `can't cross C function boundary` has no
+  counterpart: every switch is stackful.
 - The collector: the running context's roots are the globals, as without fibers. The contexts switched out on the way to the
-  running one (its resumer, the resumer's resumer, up to the root) are always roots: their frame chains and saved values,
-  or, under `MRBBC_GC_CONSERVATIVE`, their stacks from the saved stack pointer to the top (the switch leaves the
-  callee-saved registers on the stack), and the conservative scan of the running stack ends at the running fiber's top.
-  A suspended fiber is traced through its `Fiber` object (an instance of `Fiber` whose hidden `fiber` ivar is a foreign
-  value with a mark function), so one that nothing references is collected, stack and all.
-- Not lowered: `Fiber#transfer`, `Fiber.current`, `resume` with a splat or keyword arguments, Enumerator's external
+  running one (its resumer, the resumer's resumer, ...) and the root (which a transfer may have left) are always roots:
+  their frame chains and saved values, or, under `MRBBC_GC_CONSERVATIVE`, their stacks from the saved stack pointer to the
+  top (the switch leaves the callee-saved registers on the stack), and the conservative scan of the running stack ends at
+  the running fiber's top. Any other fiber that is switched out (suspended by a yield, a transfer or a resume of another)
+  is traced through its `Fiber` object (an instance of `Fiber` whose hidden `fiber` ivar is a foreign value with a mark
+  function), its resumer's object with it, so one that nothing references is collected, stack and all.
+- Not lowered: `resume` and `transfer` with a splat or keyword arguments, `Fiber#inspect`, Enumerator's external
   iteration. `Thread.current[]` is one table shared by every fiber (CRuby's is fiber-local), and a yield inside `inspect`
   of a nested Array would share its recursion guard. A fiber's stack does not grow: deep recursion in a fiber past
   `MRBBC_FIBER_STACK` aborts at the next check of the canary (or faults on the guard page).
 - Tests: `fiber_basic.rb`, `fiber_nested_yield.rb` (the PPU pattern, a generator through `map`, a yield 30 calls deep),
   `fiber_exception.rb` (rescue and ensure across a yield, an error through resume, nested fibers, the FiberErrors) and
-  `fiber_gc.rb` (fibers that allocate while others are suspended, and 200 dropped suspended fibers), and `rterr/fiber_dead.rb`,
-  `rterr/fiber_yield_root.rb`, `rterr/fiber_raise.rb`. The pinned mruby has mruby-fiber, so they compare with its output.
+  `fiber_gc.rb` (fibers that allocate while others are suspended, and 200 dropped suspended fibers), `fiber_current.rb`
+  (the root and nested fibers, `==` and `equal?`), `fiber_transfer.rb` (arguments and values both ways, to the root and to
+  itself, a ping-pong, a chain, a block that ends after a transfer, a yielded fiber transferred to),
+  `fiber_transfer_errors.rb` (the FiberErrors, and an error in a transferred fiber raised in the root) and
+  `fiber_transfer_gc.rb` (workers that allocate while the root waits in a transfer, a resumer left by a transfer, 150
+  dropped transferred fibers), and `rterr/fiber_dead.rb`, `rterr/fiber_yield_root.rb`, `rterr/fiber_raise.rb`,
+  `rterr/fiber_resume_transferred.rb`, `rterr/fiber_transfer_resuming.rb`, `rterr/fiber_transfer_raise.rb`. The pinned mruby has mruby-fiber, so they compare with its output.
   They pass in the three layouts, under `MRBBC_GC_THRESHOLD=1`, with `-DMRBBC_GC_CONSERVATIVE=1`, with
   `-DMRBBC_FIBER_UCONTEXT=1` and under `-fsanitize=address`. `tests/mrbbc/runtime/fiber_test.c` drives the same API from C
   (values both ways, a yield 40 C frames down, doubles and integers live across switches, two fibers interleaved, an error
@@ -2159,7 +2176,8 @@ core's.
   Array, String and Integer receivers (an Integer's is the shift). String append checks its argument
   directly rather than invoking `to_str`, as mruby does.
 - **Fibers.** Stackful, with a fixed stack of `MRBBC_FIBER_STACK` bytes per fiber (see "Fiber"); `Thread.current[]` is
-  shared by the fibers, and `transfer` and `Fiber.current` are not lowered.
+  shared by the fibers, a yield or transfer never raises `can't cross C function boundary`, and `Fiber#inspect` is not
+  lowered.
 - **`class << self` values and constants.** A `class << obj` body's self is obj (the lowering makes no singleton class), so
   what would show the singleton class is refused or takes CRuby's value: `private`, `public` and `protected` with no
   arguments give nil and `alias_method` the new name's Symbol, where the pinned mruby gives the singleton class. A

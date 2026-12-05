@@ -523,14 +523,13 @@ class CudaDevicePlan
       if @ext == "cubin"
         names = @exec ? groups_on_disk : @groups
         with_span("ptxas: #{File.basename(@src)}") do
-          group { emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", "4")]) }
-          status = 0
-          names.each do |g|
-            # xargs -P runs every group, then reports a failure (123) for any of them
-            st = group(soft: true) do
+          # one plan: the runner runs the ptxas lines after JOBS N at a time (scripts/nfcxx-run.rb run_jobs), and reports a
+          # failure of any of them as 123 (the bash's xargs -P)
+          status = group(soft: true) do
+            emit_line("JOBS", [env("NFCXX_PTXAS_JOBS", "4")])
+            names.each do |g|
               run_cmd(@ptxas, "-arch=sm_#{@sm}", "#{@groups_dir}/#{g}", "-o", "#{@groups_dir}/#{g.sub(/\.ptx\z/, "")}.cubin")
             end
-            status = 123 unless st.zero?
           end
           raise CudaStop.new(status) unless status.zero?
         end
@@ -567,9 +566,13 @@ class CudaDevicePlan
     group { cp(ir, "#{keep}.pre") } if keep
     opts = v.split(",").reject(&:empty?).map { |p| "--#{p}" }
     opts << "--device-module"   # the device unit is a whole program: a kernel instance its wrapper calls is inlined
+    # the kernels are the roots: a function they do not reach is dropped before the passes spend their time on it (most of
+    # an mmq instance's IR: the other types' template instances, which a folded dispatch table named)
+    opts << "--kernel-roots=#{@dev}.kernels"
     group(fail: "nfcxx: the IR passes failed on #{ir} (--ir-opt=off turns them off)", fail_status: 2) do
       out_to("#{ir}.opt")
-      run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt.rb", *opts, ir)
+      # pathb-ir-opt.rb with its scalar replacement on forked workers (NFCXX_IR_OPT_JOBS, default 4)
+      run_cmd(env("RUBY", "ruby"), "#{@root}/scripts/pathb-ir-opt-par.rb", *opts, ir)
       run_cmd("mv", "#{ir}.opt", ir)
     end
     group { cp(ir, "#{keep}.post") } if keep

@@ -32,6 +32,8 @@
 #                  Fiber, whose absence drops the resumable variants). A file without it reads as empty
 #   class_reach    the `core_excluded` and `core_left_out` keys whose names only owner calls of other owners spell
 #                  (CLASS_REACH, class_reach.rb); a CLASS_REACH_VERIFY build stubs them. A file without it reads as empty
+#   respond_to_names  every name a respond_to? of the world can be asked about (RESPOND_TO_NAMES,
+#                  static_dispatch_respond_to_names.rb). Absent when unproven, which reads as nil: any name may be asked
 #
 # `world` (LISTS_WORLD, lists_world.rb) names the one build the closed-only parts were proven for; a file without it
 # is the closed build's.
@@ -52,8 +54,8 @@ module StaticDispatchLists
   class Missing < StandardError; end
 
   Lists = Struct.new(:open, :closed, :core_excluded, :core_left_out, :engine_rom, :ctor_rows, :core_rows, :frame_free,
-                     :frame_free_fns, :frame_free_ram, :core_undef_left_out, :engine_rows, :unmade_classes, :class_reach, :digest,
-                     :world,
+                     :frame_free_fns, :frame_free_ram, :core_undef_left_out, :engine_rows, :unmade_classes, :class_reach,
+                     :respond_to_names, :digest, :world,
                      keyword_init: true) do
     # mruby's Struct.new forwards keyword-init values as a positional Hash.
     def initialize(kwargs = {})
@@ -94,7 +96,7 @@ module StaticDispatchLists
     raise Missing, "static dispatch lists lack #{missing.join(', ')}" unless missing.empty?
 
     Lists.new(**KEYS.to_h { |key| [key.to_sym, data.fetch(key, []).to_set.freeze] }, digest: data['digest'].to_s,
-              world: data.fetch('world', 'closed').to_s).freeze
+              world: data.fetch('world', 'closed').to_s, respond_to_names: data['respond_to_names']&.to_set&.freeze).freeze
   end
 
   # Whether this run's build takes the closed-only parts of its lists (LISTS_WORLD: the build they were proven for).
@@ -104,7 +106,8 @@ module StaticDispatchLists
 
   def dump(lists)
     world = lists.world == 'closed' ? {} : { 'world' => lists.world }
-    JSON.pretty_generate('digest' => lists.digest, **world, **KEYS.to_h { |key| [key, lists.public_send(key).to_a.sort] }) + "\n"
+    names = lists.respond_to_names ? { 'respond_to_names' => lists.respond_to_names.to_a.sort } : {}
+    JSON.pretty_generate('digest' => lists.digest, **world, **KEYS.to_h { |key| [key, lists.public_send(key).to_a.sort] }, **names) + "\n"
   end
 
   # The lists a run uses. `required` is true for a real gem build, which must never run without the proof's output:
