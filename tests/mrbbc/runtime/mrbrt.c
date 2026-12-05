@@ -376,10 +376,13 @@ static MClass *owner_of(int id, int *kind) {
   return NULL;
 }
 
-void mrbbc_raise(const char *cls, const char *message) {
+static MV nil_value(void);
+static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
+static void raise_record(const char *cls, const char *message, const MV *exception) {
   if (runtime_guard) {
     snprintf(runtime_guard->error->kind, sizeof runtime_guard->error->kind, "%s", cls);
     snprintf(runtime_guard->error->message, sizeof runtime_guard->error->message, "%s", message);
+    runtime_guard->error->exception = exception != NULL ? *exception : nil_value();
     /* Free live temporary buffers before longjmp invalidates the stack records that own them. */
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
     longjmp(runtime_guard->jump, 1);
@@ -389,6 +392,10 @@ void mrbbc_raise(const char *cls, const char *message) {
   if (message[0] == '\0') fprintf(stderr, "%s: %s\n", mrbbc_progname, cls);
   else fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
   exit(1);
+}
+
+void mrbbc_raise(const char *cls, const char *message) {
+  raise_record(cls, message, NULL);
 }
 
 /* A raw malloc'd buffer: the items of an array, the keys and values of a hash, a class's full name, or a temporary of one
@@ -2469,8 +2476,7 @@ void mrbbc_errinfo_pop(void) {
   else errinfo_cur = nil_value();
 }
 
-/* Uncaught class raises support the default exception protocol only. Custom construction and
- * formatting hooks must not be silently skipped; exception objects and rescue remain unsupported. */
+/* Class raises use the default exception protocol; custom construction and formatting hooks must not be skipped. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) {
     /* a bare raise re-raises $! (the exception of the rescue clause that is running), else it is RuntimeError */
@@ -2478,7 +2484,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     if (tag_of(&errinfo_cur) == MRBBC_OBJ && exception_class(obj_of(&errinfo_cur)->cls)) {
       MV message;
       mrbbc_getiv(&message, &errinfo_cur, "mesg");
-      mrbbc_raise(obj_of(&errinfo_cur)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "");
+      raise_record(obj_of(&errinfo_cur)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", &errinfo_cur);
     }
     mrbbc_raise("RuntimeError", "");
   }
@@ -2490,7 +2496,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
     MV message;
     mrbbc_getiv(&message, first, "mesg");
-    mrbbc_raise(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "");
+    raise_record(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
@@ -7284,19 +7290,48 @@ void mrbbc_then(MV *dst, const MV *recv, const MV *blk) {
   gc_unprotect(mark);
 }
 
-/* loop (lower_send's loop): yields forever; a break takes the value at the caller's block site, any other pending exit
- * passes through it the same way. */
-void mrbbc_loop(MV *dst, const MV *blk) {
-  MV argv[1], ignored;
-  int mark;
-  (void)dst;
-  mrbbc_blk_args(argv, blk);
-  mark = gc_protect(&argv[0]);
+typedef struct LoopCall {
+  MV roots[5]; /* block, self, ignored yield result, pending exit value, exception */
+  long status;
+  MV *home;
+} LoopCall;
+
+static void loop_body(void *data) {
+  LoopCall *call = data;
   for (;;) {
-    mrbbc_yield(&ignored, blk, argv, 0);
-    if (mrbbc_unwinding()) break;
+    mrbbc_yield(&call->roots[2], &call->roots[0], &call->roots[1], 0);
+    if (mrbbc_unwinding()) {
+      mrbbc_unwind_hold(&call->status, &call->roots[3], &call->home);
+      return;
+    }
   }
-  gc_unprotect(mark);
+}
+
+void mrbbc_loop(MV *dst, const MV *blk) {
+  LoopCall call;
+  MrbbcGCFrame frame;
+  MrbbcCallError error;
+  MClass *stop, *from;
+  int id;
+  mrbbc_gc_enter(&frame, call.roots, 5);
+  mrbbc_error_roots(&frame, &error, &error);
+  call.roots[0] = *blk;
+  call.status = 0;
+  call.home = NULL;
+  mrbbc_blk_args(&call.roots[1], &call.roots[0]);
+  if (mrbbc_protect(loop_body, &call, &error)) {
+    if (call.status != 0) mrbbc_unwind_release(call.status, &call.roots[3], &call.home);
+  } else {
+    mrbbc_rescue_class(&call.roots[4], &error);
+    stop = find_class("StopIteration");
+    from = tag_of(&call.roots[4]) == MRBBC_OBJ ? obj_of(&call.roots[4])->cls : NULL;
+    while (from != NULL && from != stop) from = from->super;
+    if (stop == NULL || from == NULL) mrbbc_reraise(&error);
+    id = mrbbc_find_send(&call.roots[4], "result", 0, 0);
+    if (id < 0) no_method("result", &call.roots[4]);
+    call_user(dst, id, &call.roots[4], NULL);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 /* alias_method, module_function and private_class_method (lowering's metadef): the declarations of a self call in the
@@ -11238,7 +11273,16 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->alias_owner = NULL;
   f->own = NULL;
   f->clo = NULL;
+  f->error = f->saved_error = NULL;
   gc_top = f;
+}
+
+void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
+  error->exception = saved_error->exception = nil_value();
+  error->kind[0] = error->message[0] = '\0';
+  saved_error->kind[0] = saved_error->message[0] = '\0';
+  f->error = error;
+  f->saved_error = saved_error;
 }
 
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
@@ -11294,7 +11338,11 @@ void mrbbc_method_frame(MrbbcGCFrame *f) {
 
 /* The method-level rescue of the lowering (mrbrt.h). The class of a recorded error is looked up by its name: a nested name
  * (A::B) by its full name, any other by the constant (a core class, or a class of the program). */
-void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
+void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
+  if (tag_of(&error->exception) != MRBBC_NIL) {
+    *dst = error->exception;
+    return;
+  }
   /* A kind with no class object (NameError, for one) gives nil, which no RESCUE matches: mruby's `@@x ||= v` is a
    * handler that takes every error, and must not fail on an error class the runtime does not have. */
   MV klass, msg;
@@ -11312,6 +11360,7 @@ void mrbbc_rescue_class(MV *dst, const MrbbcCallError *error) {
   o->ivars = NULL;
   o->sdefs = NULL;
   set_obj(dst, MRBBC_OBJ, o);
+  error->exception = *dst;
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
    * unrooted across that allocation. Storing into the existing ivar does not allocate. */
   msg = nil_value();
@@ -11338,7 +11387,7 @@ void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
 void mrbbc_reraise(const MrbbcCallError *error) {
   MrbbcCallError copy;
   memcpy(&copy, error, sizeof copy);
-  mrbbc_raise(copy.kind, copy.message);
+  raise_record(copy.kind, copy.message, &copy.exception);
 }
 
 /* The ensure clause of the lowering (mrb_lower.cpp): EXCEPT loads true when the protected body raised (its error is in
@@ -11355,7 +11404,7 @@ void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error) {
 /* The start of an ensure alone (the lowering pops the push on each edge that leaves the clause, as a rescue clause does): $! is the
  * pending error's exception while the clause runs with one (CRuby's $! in an ensure during an exception), and the $! the clause
  * started with otherwise. flag gets the same EXCEPT value as mrbbc_ensure_flag. */
-void mrbbc_ensure_enter(MV *flag, const MrbbcCallError *error) {
+void mrbbc_ensure_enter(MV *flag, MrbbcCallError *error) {
   errinfo_setup();
   if (error->kind[0] == '\0') {
     mrbbc_set_nil(flag);
@@ -11678,6 +11727,14 @@ static void fiber_mark_contexts(void);
 
 void mrbbc_gc_mark(const MV *v) { mark_value(v); }
 
+static void mark_error_roots(const MrbbcGCFrame *top) {
+  const MrbbcGCFrame *f;
+  for (f = top; f != NULL; f = f->prev) {
+    if (f->error != NULL) mark_value(&f->error->exception);
+    if (f->saved_error != NULL) mark_value(&f->saved_error->exception);
+  }
+}
+
 static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
@@ -11701,6 +11758,7 @@ static void mark_roots(void) {
   mark_value(&thread_locals_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   if (entry_ret != NULL) mark_value(entry_ret);
+  mark_error_roots(gc_top);
 #if MRBBC_GC_CONSERVATIVE
   scan_c_stack();
 #else
@@ -11887,6 +11945,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   int failed;
   if (!body || !error) return 0;
   error->kind[0] = error->message[0] = '\0';
+  error->exception = nil_value();
   errinfo_setup();
   mrbbc_gc_enter(&saved_frame, saved_value, 2);
   saved_value[0] = unwind_value;
@@ -12266,6 +12325,7 @@ static void *fiber_stack_hi(void) {
 /* The roots of a context that is switched out. */
 static void ctx_mark(const ExecCtx *c) {
   long i;
+  mark_error_roots(c->gc_top);
   mark_value(&c->unwind_value);
   if (c->errinfo_ready) mark_value(&c->errinfo_cur);
   for (i = 0; i < c->errinfo_n; i++) mark_value(&c->errinfo_stack[i]);
@@ -12304,6 +12364,7 @@ static void fiber_mark(void *data) {
   mark_value(&f->block);
   mark_value(&f->xfer);
   mark_value(&f->obj);
+  if (f->failed) mark_value(&f->err.exception);
   if (f->state == FIBER_SUSPENDED) ctx_mark(&f->ctx);
 }
 
