@@ -108,6 +108,13 @@ structure FunSt where
   arrayForInPrimes : Std.HashSet FVarId := {}
   exceptMonadExcepts : Std.HashSet FVarId := {}
   exceptThrows : Std.HashSet FVarId := {}
+  stateTMonads : Std.HashSet FVarId := {}
+  stateTApplicatives : Std.HashSet FVarId := {}
+  stateTFunctors : Std.HashSet FVarId := {}
+  stateTBinds : Std.HashSet FVarId := {}
+  stateTPures : Std.HashSet FVarId := {}
+  stateTMaps : Std.HashSet FVarId := {}
+  stateTMonadStates : Std.HashSet FVarId := {}
   nextSlot : Nat := 0
   nextLabel : Nat := 0
   /-- False once anything outside the unboxed subset is seen. -/
@@ -316,8 +323,10 @@ worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == natReprFast ||
   n == ``IO.println || n == ``IO.eprintln || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep || n == ``IO.FS.readFile || n == ``IO.FS.writeFile ||
-  n == ``Std.HashMap.empty || n == ``Std.HashMap.insert || n == ``Std.HashMap.get? || n == ``Std.HashMap.getD || n == ``Std.HashMap.contains || n == ``Std.HashMap.size || n == ``Std.HashMap.instEmptyCollection || n == ``Std.HashMap.instGetElem?Mem ||
-  n == ``Std.HashSet.empty || n == ``Std.HashSet.insert || n == ``Std.HashSet.contains || n == ``Std.HashSet.size || n == ``Std.HashSet.instEmptyCollection ||
+  n == ``Std.HashMap.empty || n == ``Std.HashMap.insert || n == ``Std.HashMap.get? || n == ``Std.HashMap.getD || n == ``Std.HashMap.contains || n == ``Std.HashMap.size || n == ``Std.HashMap.fold || n == ``Std.HashMap.toList || n == ``Std.HashMap.instEmptyCollection || n == ``Std.HashMap.instGetElem?Mem ||
+  n == ``Std.HashSet.empty || n == ``Std.HashSet.insert || n == ``Std.HashSet.contains || n == ``Std.HashSet.size || n == ``Std.HashSet.toList || n == ``Std.HashSet.instEmptyCollection ||
+  n == ``Id.instMonad || n == ``StateT.instMonad || n == ``instMonadStateOfStateTOfMonad || n == ``instMonadStateOfMonadStateOf || n == ``modify || n == ``get || n == ``set || n == ``StateT.run ||
+  n == ``String.intercalate || n == ``Array.filter || n == ``Array.any || n == ``Array.findIdx? ||
   n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
@@ -386,6 +395,18 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "(fun __wrap_instDecidableEqBool (params 0 1) (locals 3)\n(eq 2 0 1)\n(return 2))"),
   (``IO.FS.writeFile, 3,
     "(fun __wrap_IO.FS.writeFile (params 0 1 2) (locals 4)\n(extern 3 \"leanrt_io_write_file\" 0 1 2)\n(return 3))"),
+  (``StateT.bind, 3,
+    "(fun __wrap_StateT.bind (params 0 1 2) (locals 7)\n(apply 3 0 2)\n(proj 4 3 0)\n(proj 5 3 1)\n(apply 6 1 4 5)\n(return 6))"),
+  (``StateT.pure, 2,
+    "(fun __wrap_StateT.pure (params 0 1) (locals 3)\n(ctor 2 0 0 1)\n(return 2))"),
+  (``StateT.map, 3,
+    "(fun __wrap_StateT.map (params 0 1 2) (locals 8)\n(apply 3 1 2)\n(proj 4 3 0)\n(proj 5 3 1)\n(apply 6 0 4)\n(ctor 7 0 6 5)\n(return 7))"),
+  (``modify, 2,
+    "(fun __wrap_StateT.modify (params 0 1) (locals 5)\n(apply 2 0 1)\n(const 3 0)\n(ctor 4 0 3 2)\n(return 4))"),
+  (``get, 1,
+    "(fun __wrap_StateT.get (params 0) (locals 2)\n(ctor 1 0 0 0)\n(return 1))"),
+  (``set, 2,
+    "(fun __wrap_StateT.set (params 0 1) (locals 4)\n(const 2 0)\n(ctor 3 0 2 0)\n(return 3))"),
   (``Nat.decidableBallLT, 2,
     "(fun __wrap_Nat.decidableBallLT (params 0 1) (locals 8)\n" ++
     "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
@@ -630,6 +651,46 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         modify fun t => { t with getElemBangFns := t.getElemBangFns.insert fvar }
         return #[]
       throwError s!"refused: field {i} of the a[i]! instance not lowered yet"
+    if (← get).stateTMonads.contains s then
+      if i == 0 then
+        modify fun t => { t with stateTApplicatives := t.stateTApplicatives.insert fvar }
+        markErased fvar
+        return #[]
+      else if i == 1 then
+        modify fun t => { t with stateTBinds := t.stateTBinds.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of StateT.instMonad not lowered yet"
+    if (← get).stateTApplicatives.contains s then
+      if i == 0 then
+        modify fun t => { t with stateTFunctors := t.stateTFunctors.insert fvar }
+        markErased fvar
+        return #[]
+      else if i == 1 then
+        modify fun t => { t with stateTPures := t.stateTPures.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of StateT Applicative not lowered yet"
+    if (← get).stateTFunctors.contains s then
+      if i == 0 then
+        modify fun t => { t with stateTMaps := t.stateTMaps.insert fvar }
+        markErased fvar
+        return #[]
+      throwError s!"refused: field {i} of StateT Functor not lowered yet"
+    if (← get).stateTMonadStates.contains s then
+      if i == 0 then
+        let d ← slotOf fvar
+        notNat
+        match calls ``get with
+        | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+        | none => throwError "refused: internal error (missing StateT.get wrapper)"
+      else if i == 1 then
+        let d ← slotOf fvar
+        notNat
+        match calls ``set with
+        | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+        | none => throwError "refused: internal error (missing StateT.set wrapper)"
+      throwError s!"refused: field {i} of MonadStateOf not lowered yet"
     notNat
     let src ← useSlot s "projection base"
     let d ← slotOf fvar
@@ -660,6 +721,64 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
         | some (wi, _) => return #[s!"(call {d} {wi} {sfn} {sma})"]
         | none => throwError "refused: internal error (missing Except.map wrapper)"
       | _ => throwError "refused: Except.map with an unexpected argument count not lowered yet"
+    else if (← get).stateTBinds.contains f then
+      match valueArgs args with
+      | #[ma, fn] =>
+        let sma ← useSlot ma "StateT.bind lhs"
+        let sfn ← useSlot fn "StateT.bind rhs"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.bind with
+        | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sma} {sfn})"]
+        | none => throwError "refused: internal error (missing StateT.bind wrapper)"
+      | #[ma, fn, st] =>
+        let sma ← useSlot ma "StateT.bind lhs"
+        let sfn ← useSlot fn "StateT.bind rhs"
+        let sst ← useSlot st "StateT.bind state"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.bind with
+        | some (wi, _) => return #[s!"(call {d} {wi} {sma} {sfn} {sst})"]
+        | none => throwError "refused: internal error (missing StateT.bind wrapper)"
+      | _ => throwError "refused: StateT.bind with an unexpected argument count not lowered yet"
+    else if (← get).stateTPures.contains f then
+      match valueArgs args with
+      | #[v] =>
+        let sv ← useSlot v "StateT.pure value"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.pure with
+        | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sv})"]
+        | none => throwError "refused: internal error (missing StateT.pure wrapper)"
+      | #[v, st] =>
+        let sv ← useSlot v "StateT.pure value"
+        let sst ← useSlot st "StateT.pure state"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.pure with
+        | some (wi, _) => return #[s!"(call {d} {wi} {sv} {sst})"]
+        | none => throwError "refused: internal error (missing StateT.pure wrapper)"
+      | _ => throwError "refused: StateT.pure with an unexpected argument count not lowered yet"
+    else if (← get).stateTMaps.contains f then
+      match valueArgs args with
+      | #[fn, ma] =>
+        let sfn ← useSlot fn "StateT.map fn"
+        let sma ← useSlot ma "StateT.map arg"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.map with
+        | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sfn} {sma})"]
+        | none => throwError "refused: internal error (missing StateT.map wrapper)"
+      | #[fn, ma, st] =>
+        let sfn ← useSlot fn "StateT.map fn"
+        let sma ← useSlot ma "StateT.map arg"
+        let sst ← useSlot st "StateT.map state"
+        let d ← slotOf fvar
+        notNat
+        match calls ``StateT.map with
+        | some (wi, _) => return #[s!"(call {d} {wi} {sfn} {sma} {sst})"]
+        | none => throwError "refused: internal error (missing StateT.map wrapper)"
+      | _ => throwError "refused: StateT.map with an unexpected argument count not lowered yet"
     else if (← get).exceptBinds.contains f then
       match valueArgs args with
       | #[ma, fn] =>
@@ -1765,6 +1884,110 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Id.instMonad then
+    markErased fvar
+    return #[]
+  else if n == ``StateT.instMonad then
+    modify fun s => { s with stateTMonads := s.stateTMonads.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``instMonadStateOfStateTOfMonad || n == ``instMonadStateOfMonadStateOf then
+    modify fun s => { s with stateTMonadStates := s.stateTMonadStates.insert fvar }
+    markErased fvar
+    return #[]
+  else if n == ``modify then
+    match fvarArgs with
+    | #[_inst, fn] =>
+      let sfn ← useSlot fn "modify fn"
+      let d ← slotOf fvar
+      notNat
+      match calls ``modify with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sfn})"]
+      | none => throwError "refused: internal error (missing StateT.modify wrapper)"
+    | _ => throwError "refused: malformed modify application not lowered yet"
+  else if n == ``get then
+    let d ← slotOf fvar
+    notNat
+    match calls ``get with
+    | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+    | none => throwError "refused: internal error (missing StateT.get wrapper)"
+  else if n == ``set then
+    match fvarArgs with
+    | #[_inst, st] =>
+      let sst ← useSlot st "set state"
+      let d ← slotOf fvar
+      notNat
+      match calls ``set with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sst})"]
+      | none => throwError "refused: internal error (missing StateT.set wrapper)"
+    | _ => throwError "refused: malformed set application not lowered yet"
+  else if n == ``StateT.run then
+    match fvarArgs with
+    | #[act, st] =>
+      let sact ← useSlot act "StateT.run action"
+      let sst ← useSlot st "StateT.run state"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(apply {d} {sact} {sst})"]
+    | _ => throwError "refused: malformed StateT.run application not lowered yet"
+  else if n == ``Array.filter then
+    match fvarArgs with
+    | #[pred, arr, start, stop] =>
+      let spred ← useSlot pred "Array.filter pred"
+      let sarr ← useSlot arr "Array.filter array"
+      let sstart ← useSlot start "Array.filter start"
+      let sstop ← useSlot stop "Array.filter stop"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_filter\" {sarr} {spred} {sstart} {sstop})"]
+    | _ => throwError "refused: malformed Array.filter application not lowered yet"
+  else if n == ``Array.any then
+    match fvarArgs with
+    | #[arr, pred, start, stop] =>
+      let sarr ← useSlot arr "Array.any array"
+      let spred ← useSlot pred "Array.any pred"
+      let sstart ← useSlot start "Array.any start"
+      let sstop ← useSlot stop "Array.any stop"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_array_any\" {sarr} {spred} {sstart} {sstop})"]
+    | _ => throwError "refused: malformed Array.any application not lowered yet"
+  else if n == ``Array.findIdx? then
+    match fvarArgs with
+    | #[arr, pred] =>
+      let sarr ← useSlot arr "Array.findIdx? array"
+      let spred ← useSlot pred "Array.findIdx? pred"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_array_find_idx\" {sarr} {spred})"]
+    | _ => throwError "refused: malformed Array.findIdx? application not lowered yet"
+  else if n == ``String.intercalate then
+    match fvarArgs with
+    | #[sep, xs] =>
+      let ssep ← useSlot sep "String.intercalate sep"
+      let sxs ← useSlot xs "String.intercalate list"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_string_intercalate\" {ssep} {sxs})"]
+    | _ => throwError "refused: malformed String.intercalate application not lowered yet"
+  else if n == ``Std.HashMap.fold then
+    match fvarArgs with
+    | #[_beq, _hash, fn, init, m] =>
+      let sfn ← useSlot fn "HashMap.fold fn"
+      let sinit ← useSlot init "HashMap.fold init"
+      let sm ← useSlot m "HashMap.fold map"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_hashmap_fold\" {sfn} {sinit} {sm})"]
+    | _ => throwError "refused: malformed Std.HashMap.fold application not lowered yet"
+  else if n == ``Std.HashMap.toList || n == ``Std.HashSet.toList then
+    let helper := if n == ``Std.HashMap.toList then "leanrt_hashmap_tolist" else "leanrt_array_tolist"
+    match fvarArgs with
+    | #[_beq, _hash, m] =>
+      let sm ← useSlot m s!"{n} collection"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"{helper}\" {sm})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``Lean.Name.mkSimple then
     match fvarArgs with
     | #[s] =>
@@ -2250,6 +2473,30 @@ private partial def emitCases (calls : Name → Option (Nat × Nat)) (c : Cases)
 
 end
 
+private def isStateMProd (e : Expr) : Bool :=
+  match e with
+  | .app (.app (.const ``Prod _) (.const ``lcErased _)) _ => true
+  | _ => false
+
+/-- True when `t` is the LCNF-unboxed type of `Pure.pure` for `StateM σ`
+(`lcErased → lcErased → σ → Prod lcErased σ`). -/
+private def isStateMPureType : Expr → Bool
+  | .forallE _ (.const ``lcErased _)
+      (.forallE _ (.const ``lcErased _)
+        (.forallE _ _ ret _) _) _ => isStateMProd ret
+  | _ => false
+
+/-- True when `t` is the LCNF-unboxed type of `Bind.bind` for `StateM σ`
+(`lcErased → lcErased → (σ → Prod lcErased σ) → (lcErased → σ → Prod lcErased σ) → σ → Prod lcErased σ`). -/
+private def isStateMBindType : Expr → Bool
+  | .forallE _ (.const ``lcErased _)
+      (.forallE _ (.const ``lcErased _)
+        (.forallE _ (.forallE _ _ maRet _)
+          (.forallE _ (.forallE _ (.const ``lcErased _) (.forallE _ _ contRet _) _)
+            (.forallE _ _ ret _) _) _) _) _ =>
+      isStateMProd maRet && isStateMProd contRet && isStateMProd ret
+  | _ => false
+
 /-- Lower one compiled `Decl` to a `(fun ...)` form. `calls` resolves unit
 references (including synthetic IO wrappers) to dump indices and arities. -/
 private def emitFun (calls : Name → Option (Nat × Nat)) (d : Decl) : ExportM String := do
@@ -2261,6 +2508,19 @@ private def emitFun (calls : Name → Option (Nat × Nat)) (d : Decl) : ExportM 
     let _ ← slotOf p.fvarId
     if p.type.getAppFn.isConstOf ``MonadExcept || p.type.getAppFn.isConstOf ``MonadExceptOf then
       modify fun s => { s with exceptMonadExcepts := s.exceptMonadExcepts.insert p.fvarId }
+    else if p.type.getAppFn.isConstOf ``MonadState || p.type.getAppFn.isConstOf ``MonadStateOf then
+      modify fun s => { s with stateTMonadStates := s.stateTMonadStates.insert p.fvarId }
+    else if isStateMBindType p.type then
+      modify fun s => { s with stateTBinds := s.stateTBinds.insert p.fvarId }
+    else if isStateMPureType p.type then
+      modify fun s => { s with stateTPures := s.stateTPures.insert p.fvarId }
+    else if p.type.getAppArgs.any (fun a => a.getAppFn.isConstOf ``StateT || a.getAppFn.isConstOf ``StateM) then
+      if p.type.getAppFn.isConstOf ``Bind then
+        modify fun s => { s with stateTBinds := s.stateTBinds.insert p.fvarId }
+      else if p.type.getAppFn.isConstOf ``Pure then
+        modify fun s => { s with stateTPures := s.stateTPures.insert p.fvarId }
+      else if p.type.getAppFn.isConstOf ``Monad then
+        modify fun s => { s with stateTMonads := s.stateTMonads.insert p.fvarId }
   let ops ← emitCode calls d.value
   let s ← get
   let nslots := s.nextSlot
@@ -2289,6 +2549,7 @@ private partial def hasInstBinder : Expr → Bool
 private def isSpecInstance (n : Name) : Bool :=
   isErasedInstance n || n == ``Except.instMonad || n == ``instMonadOption || n == ``instAlternativeOption || n == exceptAppName || n == exceptFunName ||
   n == ``Except.bind || n == ``Except.pure || n == ``Except.error || n == ``Except.map ||
+  n == ``Id.instMonad || n == ``StateT.instMonad || n == ``instMonadStateOfStateTOfMonad || n == ``instMonadStateOfMonadStateOf ||
   n == ``List.instForIn'InferInstanceMembership || n == ``Array.instForIn'InferInstanceMembership || n == ``instMonadExceptOfExcept || n == ``instMonadExceptOfMonadExceptOf ||
   n == ``instNatPowNat || n == ``Int.instNatPow
 

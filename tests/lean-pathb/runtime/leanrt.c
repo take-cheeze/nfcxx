@@ -985,6 +985,120 @@ void leanrt_hashmap_size(LO *dst, LO *argv) {
   *dst = LEANRT_BOX(a->size);
 }
 
+void leanrt_hashmap_fold(LO *dst, LO *argv) {
+  LO fn = argv[0], acc = argv[1], map = argv[2];
+  Arr *a = arr_of(map);
+  leanrt_inc(&acc);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    LO args[3] = { acc, pair->fields[0], pair->fields[1] };
+    LO next = 0;
+    leanrt_apply(&next, &fn, 3, args);
+    leanrt_dec(&acc);
+    acc = next;
+  }
+  *dst = acc;
+}
+
+void leanrt_hashmap_tolist(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  LO head = LEANRT_BOX(0);
+  for (long i = a->size - 1; i >= 0; i--) {
+    LO node = 0;
+    leanrt_ctor2(&node, 1, &a->data[i], &head);
+    leanrt_dec(&head);
+    head = node;
+  }
+  *dst = head;
+}
+
+void leanrt_array_filter(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  if (start < 0) start = 0;
+  if (stop < 0 || stop > a->size) stop = a->size;
+  Arr *out = arr_new(stop > start ? stop - start : 0);
+  for (long i = start; i < stop; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      out->data[out->size] = a->data[i];
+      leanrt_inc(&out->data[out->size]);
+      out->size++;
+    }
+  }
+  *dst = (LO)(uintptr_t)out;
+}
+
+void leanrt_array_any(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  if (start < 0) start = 0;
+  if (stop < 0 || stop > a->size) stop = a->size;
+  for (long i = start; i < stop; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      *dst = LEANRT_BOX(1);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_array_find_idx(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  for (long i = 0; i < a->size; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      LO idx = LEANRT_BOX(i);
+      leanrt_ctor1(dst, 1, &idx);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_string_intercalate(LO *dst, LO *argv) {
+  LO sep = argv[0], xs = argv[1];
+  if (!is_kind(sep, LEANRT_STRING)) leanrt_panic("String.intercalate with non-String separator");
+  if (!LEANRT_IS_HEAP(xs)) {
+    *dst = new_str("", 0, "", 0);
+    return;
+  }
+  size_t sep_len = (size_t)str_len(sep);
+  const char *sep_p = str_chars(sep);
+  size_t total = 0, count = 0;
+  LO cur = xs;
+  while (LEANRT_IS_HEAP(cur)) {
+    Ctor *c = (Ctor *)(uintptr_t)cur;
+    if (!is_kind(c->fields[0], LEANRT_STRING)) leanrt_panic("String.intercalate with non-String element");
+    if (count > 0) total += sep_len;
+    total += (size_t)str_len(c->fields[0]);
+    count++;
+    cur = c->fields[1];
+  }
+  Str *s = (Str *)malloc(sizeof(Str) + total + 1);
+  if (!s) leanrt_panic("out of memory");
+  s->h.rc = 1; s->h.kind = LEANRT_STRING; s->len = (long)total;
+  size_t pos = 0, idx = 0;
+  cur = xs;
+  while (LEANRT_IS_HEAP(cur)) {
+    Ctor *c = (Ctor *)(uintptr_t)cur;
+    if (idx > 0 && sep_len > 0) { memcpy(s->chars + pos, sep_p, sep_len); pos += sep_len; }
+    size_t el = (size_t)str_len(c->fields[0]);
+    if (el > 0) { memcpy(s->chars + pos, str_chars(c->fields[0]), el); pos += el; }
+    idx++;
+    cur = c->fields[1];
+  }
+  s->chars[pos] = '\0';
+  *dst = (LO)(uintptr_t)s;
+}
+
 void leanrt_hashset_insert(LO *dst, LO *argv) {
   LO beq = argv[0], set = argv[1], key = argv[2];
   Arr *a = arr_of(set);
