@@ -2074,6 +2074,8 @@ typedef struct Clo {
   int mid, mkd, mfast, mbuiltin, mowner_kind;
   long mmin, mmax;
   struct MClass *malias, *mowner;
+  /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count) */
+  long collect;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -2091,6 +2093,7 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->home = home;
   c->frame_o = NULL;
   c->home_o = NULL;
+  c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -8492,6 +8495,21 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
       mrbbc_raise("TypeError", message);
     }
+    if (clo_of(&roots[0])->collect) {
+      /* the block of to_enum's call (mrbbc_to_enum): the yielded values are the Enumerator's elements */
+      MV item;
+      long k;
+      if (argc == 1) {
+        item = argv[1];
+      } else {
+        mrbbc_ary_new(&item, argc);
+        for (k = 1; k <= argc; k++) mrbbc_ary_push(&item, &argv[k]);
+      }
+      mrbbc_ary_push(&clo_of(&roots[0])->self, &item);
+      *ret = nil_value();
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
       method_invoke(ret, &roots[0], argv, argc);
@@ -8522,6 +8540,36 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
     }
   }
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(name = :each, *args) and enum_for of an object (argv[0], argv[1..argc] the name and the arguments) without a block:
+ * the Array of the values the program method `name` yields when called with args and a block (the Enumerator's to_a, as a
+ * blockless each_slice or step is lowered). The method runs at once; a builtin method is not lowered. */
+void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
+  /* roots: the Array, the collector, the result, then the receiver and the arguments of the call */
+  MV roots[3 + 16];
+  MrbbcGCFrame frame;
+  char buf[256];
+  const char *key = "each";
+  long n = argc > 0 ? argc - 1 : 0, k;
+  int id;
+  mrbbc_gc_enter(&frame, roots, 3 + 16);
+  if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
+  if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  id = user_method(&argv[0], key, n);
+  if (id < 0) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  mrbbc_ary_new(&roots[0], 0);
+  mrbbc_block(&roots[1], NULL, -1, &roots[0], NULL, NULL);
+  clo_of(&roots[1])->collect = 1;
+  roots[3] = argv[0];
+  for (k = 0; k < n; k++) roots[4 + k] = argv[k + 2];
+  mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
+  *ret = roots[0];
   mrbbc_gc_leave(&frame);
 }
 

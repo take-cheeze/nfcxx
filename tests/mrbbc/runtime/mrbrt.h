@@ -209,6 +209,7 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * lists: Array#[] and []=, Hash#[] and []=, String#[]). Yielding it (call, [], .(), &m) calls the method. NameError for a name
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
+void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);

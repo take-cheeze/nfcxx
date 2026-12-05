@@ -3,10 +3,11 @@
 
 # How much of rpg-maker-clone's closed world mrbbc lowers (docs/notes/mrbbc-pathb.md, "rpg-maker-clone census").
 #
-#   bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals]
+#   bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]
 #     --max-refusals N  fail (exit 1) when there are more than N refusals: a guard for progress
 #     --natives         also print the native method list, one name per line
 #     --refusals        also print every refusal line, as mrbbc_lower --report-all gives it
+#     --require-world   fail instead of skipping when the world checkout is absent (CI)
 #   Environment: BC2CPP_RPG_DIR (the world checkout; default build/bc2cpp/rpg-maker-clone, made by tests/bc2cpp/fetch.sh),
 #   MRBC (the mrbc; default the world's own 3rd/mruby/bin/mrbc, built as tests/bc2cpp/leaf.sh builds it when missing),
 #   BC2CPP_MRBBC_LOWER (default build/mrbbc/mrbbc_lower, built by scripts/setup-mrbbc.sh when missing).
@@ -31,11 +32,14 @@ OptionParser.new do |o|
   o.on('--max-refusals N', Integer) { |v| options[:max] = v }
   o.on('--natives') { options[:natives] = true }
   o.on('--refusals') { options[:refusals] = true }
+  o.on('--require-world') { options[:require_world] = true }
 end.parse!
 
 world = File.expand_path(ENV.fetch('BC2CPP_RPG_DIR', File.join(ROOT, 'build/bc2cpp/rpg-maker-clone')))
 unless File.file?(File.join(world, '3rd/mruby/lib/mruby/presym.rb')) && File.directory?(File.join(world, 'mruby-rpg2k/mrblib'))
-  puts "SKIP the rpg-maker-clone checkout is absent (#{world}; tests/bc2cpp/fetch.sh makes it)"
+  msg = "the rpg-maker-clone checkout is absent (#{world}; tests/bc2cpp/fetch.sh makes it)"
+  abort msg if options[:require_world]
+  puts "SKIP #{msg}"
   exit 0
 end
 ENV['BC2CPP_WORLD_ROOT'] = world

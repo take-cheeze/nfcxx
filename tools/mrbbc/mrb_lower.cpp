@@ -4630,6 +4630,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
+        // to_enum / enum_for(name = :each, *args) of a program that defines neither, without a block: the Array of the values
+        // the program method yields (mrbbc_to_enum, the Enumerator's to_a); the method runs at once
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && k == 0 && n <= 14 &&
+            in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+          c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          emit_unwind_check(c);
+          break;
+        }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under
         // mrbbc_run_status, the run)
         if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
