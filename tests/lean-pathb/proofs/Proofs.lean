@@ -1,4 +1,6 @@
 import NfcxxIR
+import Std.Data.HashMap
+import Std.Data.HashSet
 
 -- Proof-carrying Lean 4 programs and theorems verified by Lean's kernel
 -- and executed end-to-end through LeanPathB -> lean_lower -> QBE.
@@ -196,3 +198,8 @@ def runEncodeSelfhost : Nat :=
         | _ => 0
       | .error _ => 0
     | none => 0
+
+def runHashMapSelfhost : Nat :=
+  let m : Std.HashMap String Nat := ({} : Std.HashMap String Nat).insert "a" 10 |>.insert "b" 32 |>.insert "a" 11
+  let s : Std.HashSet Nat := ({} : Std.HashSet Nat).insert 7 |>.insert 9
+  (m.getD "a" 0) + (m.get? "b" |>.getD 0) + (if s.contains 7 && m.contains "a" && m.size == 2 && s.size == 2 then 1 else 0)
