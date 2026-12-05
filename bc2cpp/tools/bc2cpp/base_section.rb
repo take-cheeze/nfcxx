@@ -31,7 +31,7 @@ module BaseSection
     'mruby-compar-ext' => 'base_compar', 'mruby-random' => 'base_random', 'mruby-rgss' => 'base_rgss', 'mruby-rpg2k' => 'base_rpg',
     'mruby-sprintf' => 'base_sprintf', 'mruby-stringio' => 'base_stringio', 'mruby-symbol-ext' => 'base_symbol',
     'mruby-time' => 'base_time',
-    'mruby-wolf' => 'base_wolf', 'mruby-require' => 'base_require'
+    'mruby-wolf' => 'base_wolf', 'mruby-require' => 'base_require', 'mruby-rpgu2u' => 'base_rpgu2u'
   }.freeze
 
   # The tags of mruby's own core gems (a gem directory under 3rd/mruby/mrbgems). Their base stubs live in
