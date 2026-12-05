@@ -173,6 +173,7 @@ void mrbbc_method_frame(MrbbcGCFrame *f);
  * mrbbc_find_init is the initialize of a new object (-1 when there is none and no argument was given). */
 /* Copy the currently visible instance method; preserve its body and arity, and record the installing class for super. */
 void mrbbc_alias(const MV *target, const char *name, const char *old);
+void mrbbc_alias_singleton(const MV *target, const char *name, const char *old);
 void mrbbc_def(const char *name, int id, long min, long max, int flags);
 void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode);
@@ -661,6 +662,8 @@ void mrbbc_ary_set(MV *ary, long i, const MV *v);
 void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
 void mrbbc_setconst(const MV *target, const char *name, const MV *val);
+void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
+void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a string's length set to n, and bytes appended to it (the storage grows in place) */

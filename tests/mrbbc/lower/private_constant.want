@@ -1,0 +1,1 @@
+[[1, 2, 1], "private constant Foo::A referenced", 1, Foo, 3, "private constant Foo::B referenced", "private constant Foo::A referenced", "private constant Foo::Inner referenced"]
