@@ -285,7 +285,10 @@ if $PROGRAM_NAME == __FILE__
   argv = ARGV.first == "--" ? ARGV.drop(1) : ARGV
   begin
     output = Output.new
-    status = run_compile(argv, ENV.to_h, output)
+    env = ENV.to_h
+    sm = detected_sm(env)   # NFCXX_SM unset: the machine's GPU (scripts/nfcxx-cuda-device.rb)
+    env = env.merge("NFCXX_SM" => sm) if sm
+    status = run_compile(argv, env, output)
     output.flush
     exit(status)
   rescue Fallback => e
