@@ -2098,15 +2098,17 @@ end
 
 # The functions are independent, so with jobs > 1 they are shared out among forked workers (the largest first, each to the
 # least loaded worker), which send their results back in Marshal form; the result is the serial pass's, function by
-# function. Serial where Process.fork is missing (the script-world builds), with --unroll-limit (a count across
-# functions), for a single function, or when a worker fails.
+# function. Serial outside CRuby (the script-world builds), with --unroll-limit (a count across functions), for a single
+# function, or when a worker fails.
 def sroa_pass(forms, jobs = 1)
   sroa_pass_forked(forms, jobs) || forms.map { |f| head(f) == "function" ? sroa_function_form(f) : f }
 end
 
 def sroa_pass_forked(forms, jobs)
   idx = forms.each_index.select { |i| head(forms[i]) == "function" }
-  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit || !(Object.const_defined?(:Process) && Process.respond_to?(:fork))
+  # CRuby only: a closed world's mruby may have a fork without the pipes and Marshal the workers need
+  return nil unless Object.const_defined?(:RUBY_ENGINE) && RUBY_ENGINE == "ruby" && Process.respond_to?(:fork)
+  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit
 
   jobs = [jobs, idx.size].min
   shares = Array.new(jobs) { [] }
