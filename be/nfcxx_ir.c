@@ -2618,6 +2618,12 @@ static ir_val ir_constant(a_constant_ptr c, a_type_ptr t)
     case ck_void: /* `(void)0` as a constant expression: no value */
       ir_note(3, ck_void, 1);
       return ir_mk_void();
+    case ck_reflection:
+      /* a std::meta::info value at run time (-freflection: a constexpr local of it, or an object holding one such as
+         std::meta::access_context): consteval-only, so it has no run-time meaning; a null pointer, as EDG's lowering makes it
+         (its type is lowered to void *; lower_init.c) */
+      ir_note(3, ck_reflection, 1);
+      return ir_mk_value(ir_zero(t), t);
     case ck_aggregate:
       /* An aggregate-valued constant (`({ struct E c = {}; c; })`, folded by the front end): an object of its type, set by
          the same member-wise store as an initializer; the value is its address. */
@@ -6684,6 +6690,13 @@ static void ir_gi_scalar(unsigned long long off, a_constant_ptr c, a_type_ptr t)
     ir_val v = ir_const_value(c, t);
     ir_note(3, (int)c->kind, 1);
     fprintf(nf_out, "\n    (scalar %llu %s %s)", off, ir_valtext(t), v.s);
+    return;
+  }
+  if (c->kind == ck_reflection) {
+    /* a std::meta::info element of static data (the arrays std::define_static_array and std::meta::expand make): a null
+       pointer, as in ir_constant */
+    ir_note(3, ck_reflection, 1);
+    fprintf(nf_out, "\n    (scalar %llu %s %s)", off, ir_valtext(t), ir_zero(t));
     return;
   }
   if (c->kind == ck_string) {
