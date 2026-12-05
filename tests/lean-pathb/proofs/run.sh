@@ -56,6 +56,7 @@ check_entry runJitTypedSelfhost 1
 check_entry runSpecSelfhost 4
 check_entry runEncodeSelfhost 1
 check_entry runHashMapSelfhost 44
+check_entry runNameHashSelfhost 42
 
 for p in "${pids[@]}"; do wait "$p"; done
 fail=0

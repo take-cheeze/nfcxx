@@ -318,7 +318,8 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``IO.println || n == ``IO.eprintln || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep || n == ``IO.FS.readFile || n == ``IO.FS.writeFile ||
   n == ``Std.HashMap.empty || n == ``Std.HashMap.insert || n == ``Std.HashMap.get? || n == ``Std.HashMap.getD || n == ``Std.HashMap.contains || n == ``Std.HashMap.size || n == ``Std.HashMap.instEmptyCollection || n == ``Std.HashMap.instGetElem?Mem ||
   n == ``Std.HashSet.empty || n == ``Std.HashSet.insert || n == ``Std.HashSet.contains || n == ``Std.HashSet.size || n == ``Std.HashSet.instEmptyCollection ||
-  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar ||
+  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
+  n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
@@ -354,7 +355,7 @@ private def arithWrapperName (helper : String) : Name := Name.mkSimple s!"__wrap
 private def arithWrappers : Array (Name × String) :=
   (#["leanrt_nat_add_w", "leanrt_nat_sub_w", "leanrt_nat_mul_w", "leanrt_nat_div_w", "leanrt_nat_mod_w",
     "leanrt_int_add", "leanrt_int_sub", "leanrt_int_mul", "leanrt_int_ediv", "leanrt_int_emod"].map
-    fun h => (arithWrapperName h, h)) ++ #[(``Int.instDecidableEq, "leanrt_int_eq"), (``instDecidableEqString, "leanrt_string_eq"), (``Float.beq, "leanrt_float_beq")]
+    fun h => (arithWrapperName h, h)) ++ #[(``Int.instDecidableEq, "leanrt_int_eq"), (``instDecidableEqString, "leanrt_string_eq"), (``Float.beq, "leanrt_float_beq"), (``Lean.Name.instBEq, "leanrt_name_eq")]
 
 /-- Synthetic wrapper funs for unsaturated IO primitives (pap targets).
 Each takes [payload, world] and calls the extern. Fixed order = fixed suffix. -/
@@ -533,7 +534,7 @@ private def isErasedInstance (n : Name) : Bool :=
   n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod ||
   n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp || n == ``Nat.instXor ||
   n == ``instNatCastInt || n == ``Option.instOrElse || n == ``instNatPowNat || n == ``Int.instNatPow ||
-  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar ||
+  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Std.HashMap.instGetElem?Mem ||
   (uintArithHelper n).isSome || (floatArithHelper n).isSome
 
@@ -1764,6 +1765,56 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Lean.Name.mkSimple then
+    match fvarArgs with
+    | #[s] =>
+      let ss ← useSlot s "Name.mkSimple string"
+      let anon ← freshSlot
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(const {anon} 0)", s!"(ctor {d} 1 {anon} {ss})"]
+    | _ => throwError "refused: malformed Lean.Name.mkSimple application not lowered yet"
+  else if n == ``Lean.Name.str._override || n == ``Lean.Name.num._override then
+    let tag := if n == ``Lean.Name.str._override then 1 else 2
+    match fvarArgs with
+    | #[pre, arg] =>
+      let sp ← useSlot pre s!"{n} prefix"
+      let sa ← useSlot arg s!"{n} arg"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(ctor {d} {tag} {sp} {sa})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Lean.Name.beq || n == ``Lean.Name.instBEq then
+    match fvarArgs with
+    | #[a, b] =>
+      let sa ← useSlot a s!"{n} lhs"
+      let sb ← useSlot b s!"{n} rhs"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_name_eq\" {sa} {sb})"]
+    | #[] =>
+      let d ← slotOf fvar
+      notNat
+      match calls ``Lean.Name.instBEq with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa})"]
+      | none => throwError "refused: internal error (missing Lean.Name.instBEq wrapper)"
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Lean.Name.getPrefix then
+    match fvarArgs with
+    | #[a] =>
+      let sa ← useSlot a s!"{n} arg"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_name_prefix\" {sa})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Lean.Name.toString then
+    if let some a := fvarArgs[0]? then
+      let sa ← useSlot a s!"{n} arg"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_name_tostring\" {sa})"]
+    else
+      throwError s!"refused: malformed {n} application not lowered yet"
   else if n == ``IO.FS.writeFile then
     match args.toList with
     | [.fvar path, .fvar content, .fvar world] => do
