@@ -4292,15 +4292,61 @@ static int big_cmp_mv(const MV *a, const MV *b) {
   return c;
 }
 
-/* a << s for an Integer a (INT or BIG); a negative s shifts right (floor). The shift is limited to 2^24 bits: a larger
- * result is not lowered (its memory is not a program's to choose). */
-static void big_shift_mv(MV *dst, const MV *a, int64_t s) {
+/* The most bits of a Bignum a left shift makes: mruby's MRB_BIGINT_BIT_LIMIT (128 MiB of limbs) */
+#define BIG_SHIFT_BIT_LIMIT ((uint64_t)1 << 30)
+
+/* Integer#<< (left) and Integer#>> (!left) of an Integer a (INT or BIG) by the count b, as mruby 4.0's int_lshift and
+ * int_rshift. The count is an Integer, or a Float truncated (mrb_as_int); a Bignum count is "integer out of range" and
+ * another value "X cannot be converted to Integer" (TypeError). A count of 0 gives a, and so does a receiver 0; the least
+ * int64 count overflows ("integer overflow in bit shift", RangeError). A negative count shifts the other way. A right
+ * shift floors (a negative number rounds toward minus infinity, to -1 at the most). A result past 64 bits is a Bignum of
+ * at most 2^30 bits: a larger one, counting the receiver's 32-bit limbs and the shift, is "shift width too large"
+ * (RangeError), raised before anything is allocated. */
+static void int_shift(MV *dst, const MV *a, const MV *b, int left) {
+  int64_t w;
+  uint64_t mag;
   MBig x, r;
-  uint64_t mag = s < 0 ? (uint64_t)0 - (uint64_t)s : (uint64_t)s;
-  if (mag > ((uint64_t)1 << 24)) mrbbc_raise("NotImplementedError", "a shift of this many bits is not lowered yet");
+  if (tag_of(b) == MRBBC_BIG) mrbbc_raise("RangeError", "integer out of range");
+  w = int_arg(b);
+  if (w == 0) {
+    *dst = *a;
+    return;
+  }
+  if (w == INT64_MIN) mrbbc_raise("RangeError", "integer overflow in bit shift");
+  if (!left) w = -w;
+  if (tag_of(a) == MRBBC_INT) {
+    int64_t v = int_of(a);
+    if (v == 0) {
+      *dst = *a;
+      return;
+    }
+    if (w < 0) {
+      /* floor(v / 2^-w), without shifting a negative number (~v is not negative when v is) */
+      if (w <= -63) *dst = int_value(v < 0 ? -1 : 0);
+      else *dst = int_value(v < 0 ? ~(~v >> -w) : v >> -w);
+      return;
+    }
+    if (w < 63 && (v > 0 ? v <= (INT64_MAX >> w) : v >= -(INT64_MAX >> w) - 1)) {
+      *dst = int_value(v * ((int64_t)1 << w));
+      return;
+    }
+  }
+  mag = w < 0 ? (uint64_t)0 - (uint64_t)w : (uint64_t)w;
   bn_of(&x, a);
-  if (s >= 0) bn_shl(&r, &x, (size_t)mag);
-  else bn_shr(&r, &x, (size_t)mag);
+  if (w > 0) {
+    if (mag > BIG_SHIFT_BIT_LIMIT || (uint64_t)x.n * 32 + mag > BIG_SHIFT_BIT_LIMIT) {
+      bn_free(&x);
+      mrbbc_raise("RangeError", "shift width too large");
+    }
+    bn_shl(&r, &x, (size_t)mag);
+  } else if (mag >= (uint64_t)x.n * 32) {
+    /* every bit is shifted out */
+    *dst = int_value(x.neg ? -1 : 0);
+    bn_free(&x);
+    return;
+  } else {
+    bn_shr(&r, &x, (size_t)mag);
+  }
   bn_to_mv(dst, &r);
   bn_free(&x);
   bn_free(&r);
@@ -4311,6 +4357,10 @@ static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
   MBig x, y, r, q;
   char msg[160];
   int cmp;
+  if (op == MRBBC_OP_SHR) {
+    int_shift(dst, a, b, 0);
+    return;
+  }
   if (tag_of(b) == MRBBC_FLT) {
     dbl_op(op, dst, big_double_mv(a), flt_of(b));
     return;
@@ -4325,14 +4375,6 @@ static void big_binop(int op, MV *dst, const MV *a, const MV *b) {
     }
     snprintf(msg, sizeof msg, "can't convert %s into Integer", type_text(b));
     mrbbc_raise("TypeError", msg);
-  }
-  if (op == MRBBC_OP_SHR) {
-    int64_t s;
-    if (tag_of(b) != MRBBC_INT) mrbbc_raise("NotImplementedError", "a shift by a Bignum is not lowered yet");
-    s = int_of(b);
-    if (s == INT64_MIN) mrbbc_raise("NotImplementedError", "a shift by this many bits is not lowered yet");
-    big_shift_mv(dst, a, -s);
-    return;
   }
   if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE)) {
     cmp = big_cmp_mv(a, b);
@@ -4386,8 +4428,8 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   int64_t r = 0;
   MV out;
 
+  if (op == MRBBC_OP_SHR) { int_shift(dst, a, b, 0); return; }
   if (tag_of(b) == MRBBC_BIG) { big_binop(op, dst, a, b); return; }
-  if (op == MRBBC_OP_SHR) { big_binop(op, dst, a, b); return; }
 
   if (op >= MRBBC_OP_MOD && op <= MRBBC_OP_XOR) {
     /* % floors (the remainder takes the sign of the divisor); & | ^ are the bitwise operators on the two's complement */
@@ -4732,6 +4774,10 @@ static int builtin_op(const MV *a, int op) {
 }
 
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (op == MRBBC_OP_SHR && (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG)) {
+    int_shift(dst, a, b, 0);
+    return;
+  }
   if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT && op != MRBBC_OP_POW && op != MRBBC_OP_CMP) {
     int64_t x = int_of(a), y = int_of(b), r;
     switch (op) {
@@ -10022,7 +10068,12 @@ void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len) {
     int c = rec[i], d;
     if (c >= '0' && c <= '9') d = c - '0';
     else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
-    else d = c - 'A' + 10;
+    else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+    else d = radix;
+    if (d >= radix) {
+      bn_free(&acc);
+      mrbbc_raise("RuntimeError", "malformed bigint literal");
+    }
     bn_muladd(&acc, (uint32_t)radix, (uint32_t)d);
   }
   acc.neg = neg;
@@ -10661,8 +10712,7 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   }
   if (tag_of(&roots[0]) != MRBBC_STR) {
     if (tag_of(&roots[0]) == MRBBC_INT || tag_of(&roots[0]) == MRBBC_BIG) {
-      if (tag_of(&roots[1]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Integer#<< a non-Integer is not lowered yet");
-      big_shift_mv(dst, &roots[0], int_of(&roots[1]));
+      int_shift(dst, &roots[0], &roots[1], 1);
       mrbbc_gc_leave(&frame);
       return;
     }
