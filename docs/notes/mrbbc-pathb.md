@@ -256,6 +256,9 @@ parameter, `lib/scheduler/defer.rb`) and two `alias_method` on another receiver 
 ActiveSupport::Concern in `lib/json_api_kit/`) and a `def` in a method or a block (TDEF 9, SDEF 1: the `Class.new do def
 ... end end` and `instance_eval`/`class_eval` forms, whose self the lowering would have to rebind) are not lowered yet.
 
+With the own forms (one census run on the merged tree): 183 files without a refusal; 15156 refusals in 5153 of 15662
+functions: 2 own forms, 1024 mruby core, 2569 CRuby core, 9194 Discourse, 2367 external (mrbbc's own: 1026).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
