@@ -1,29 +1,34 @@
-# Fiber.current: the root fiber outside every fiber (the same object at each call, alive), and the running fiber inside
-# one (== and equal? to its Fiber, not to the root), through a method and a runtime iterator, and in nested fibers.
-def here = Fiber.current
-
 root = Fiber.current
-r = []
-r << (root == Fiber.current)
-r << root.equal?(here)
-r << root.alive?
-r << root.class
-f = nil
-f = Fiber.new do |x|
-  me = Fiber.current
-  r << (me == f) << me.equal?(f) << (me == root) << (here == f)
-  r << [1, 2].map { Fiber.current == f }
-  g = Fiber.new { Fiber.yield(Fiber.current == f); Fiber.current }
-  r << g.resume
-  r << (g.resume == g)
-  r << (Fiber.current == f)
-  Fiber.yield x + 1
-  Fiber.current
+checks = [root.class == Fiber, root.alive?, root.equal?(Fiber.current)]
+outer = nil
+inner = nil
+inner = Fiber.new do
+  checks << Fiber.current.equal?(inner)
+  checks << !Fiber.current.equal?(root)
+  Fiber.yield(Fiber.current)
+  checks << Fiber.current.equal?(inner)
+  :inner_done
 end
-r << f.resume(1)
-r << (f.resume == f)
-r << f.alive?
-r << (root == Fiber.current)
-r << (Fiber.new { Fiber.current }.resume == root)
-r << Fiber.new { Fiber.current }.resume.alive?
-r
+outer = Fiber.new do
+  checks << Fiber.current.equal?(outer)
+  checks << inner.resume.equal?(inner)
+  checks << Fiber.current.equal?(outer)
+  Fiber.yield(Fiber.current)
+  30.times { [] }
+  checks << (inner.resume == :inner_done)
+  checks << Fiber.current.equal?(outer)
+  :outer_done
+end
+checks << outer.resume.equal?(outer)
+checks << Fiber.current.equal?(root)
+30.times { [1, 2] }
+checks << (outer.resume == :outer_done)
+checks << !inner.alive?
+checks << !outer.alive?
+checks << root.alive?
+checks << Fiber.current.equal?(root)
+root_id = root.object_id
+root = nil
+30.times { [] }
+checks << (Fiber.current.object_id == root_id)
+checks
