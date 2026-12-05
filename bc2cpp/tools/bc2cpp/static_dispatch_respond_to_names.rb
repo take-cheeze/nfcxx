@@ -522,7 +522,10 @@ module StaticDispatchRespondToNames
       recv.each do |node|
         return nil unless node.is_a?(Table) && node.frozen
 
-        out.merge(elements(node, splat: !position && req > 1) || (return nil))
+        yielded = elements(node, splat: !position && req > 1)
+        return nil unless yielded
+
+        out.merge(yielded)
       end
     end
   end
@@ -576,8 +579,11 @@ module StaticDispatchRespondToNames
     when :ARRAY then array_table(irep, program, i, src, index, frozen: false)
     when :HASH
       pairs = (0...src.typed[1].value.to_i).map do |k|
-        [built(irep, program, i, src.reg.to_i + 2 * k, index) || (return nil),
-         built(irep, program, i, src.reg.to_i + 2 * k + 1, index) || (return nil)]
+        key = built(irep, program, i, src.reg.to_i + 2 * k, index)
+        value = built(irep, program, i, src.reg.to_i + 2 * k + 1, index)
+        return nil unless key && value
+
+        [key, value]
       end
       Set[Table.new(:hash, pairs.map(&:first).reduce(Set.new, :|), pairs.map(&:last).reduce(Set.new, :|), false)]
     else
@@ -588,7 +594,8 @@ module StaticDispatchRespondToNames
   # The Array literal +src+ at +at+ builds; +frozen+ when nothing can change it before it is read.
   def array_table(irep, program, at, src, index, frozen:)
     first, count = src.typed.size == 3 ? [src.typed[1].value, src.typed[2].value] : [src.reg, src.typed[1].value]
-    values = (0...count.to_i).map { |k| built(irep, program, at, first.to_i + k, index) || (return nil) }
+    values = (0...count.to_i).map { |k| built(irep, program, at, first.to_i + k, index) }
+    return nil unless values.all?
     Set[Table.new(:array, Set.new, values.reduce(Set.new, :|), frozen)]
   end
 
