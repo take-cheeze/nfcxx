@@ -3076,10 +3076,9 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   }
   out << "  (label \"gc_leave\")\n";
   if (!region_data.empty()) {
-    if (c.kind == Kind::Block) {
-      // A pending return or break of the block (its RETURN_BLK or BREAK ended the region, or a call passed one on) is taken off
-      // the global state here, before mrbbc_protect restores the state from before the region: status 2 (return) or 3 (break),
-      // the value and the home go to the slots the outer function gave (words 72 and 80 of the record, see emit_protect).
+    {
+      // Hold pending exits before mrbbc_protect restores its caller's unwind state.
+      // Words 72 and 80 point to the rooted value and home slots (see emit_protect).
       const std::string pv = c.fresh(), pval = c.fresh(), ph = c.fresh(), phome = c.fresh();
       out << "  (let " << pv << " (ptr (ptr unsigned_char)) (offset " << region_data << " 72))\n"
           << "  (let " << pval << " (ptr unsigned_char) (load (ptr unsigned_char) " << pv << "))\n"
@@ -3438,9 +3437,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   }
   Ctx &oc = c;
-  // A block's protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
+  // A protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
   // value, a root of the collector; rethome the home, a word); the region's epilogue writes them (root_frame).
-  if ((rescue || nest) && kind == Kind::Block) c.add_slot("retval", kV());
+  if (rescue || nest) c.add_slot("retval", kV());
   // The register frame in the region: the function's own (fpv), where its registers are. The region's `$"frame"` is its
   // slot of collector roots, not the frame, so the body's `$"frame"` (a block's creator frame, a unwind's identity) is fpv.
   const std::string kData = "%90000";  // the region function's parameter: its data record
@@ -3597,15 +3596,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       oc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
       oc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
       oc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+    } else {
+      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+      oc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+      oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    }
+    {
       const std::string rv = oc.fresh(), rh = oc.fresh();
       oc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
       oc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
       oc.line("(let " + rh + " (ptr unsigned_char) (offset $\"rethome\" 0))");
       oc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
-    } else {
-      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      oc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
-      oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
     }
     if (ensure) {
       // no return out of the body is pending yet (the handler's trailing RETURN checks it)
@@ -3651,6 +3652,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       pc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
       pc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
       pc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+    } else {
+      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+      pc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
+      pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    }
+    {
       const std::string rv = pc.fresh(), rh = pc.fresh();
       if (in_fn) {
         pc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
@@ -3664,10 +3671,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       pc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
       pc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
-    } else {
-      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      pc.line("(store long " + at(48) + " " + (top ? std::string("(const long 0)") : std::string("%3")) + ")");
-      pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
     }
     const std::string errsrc = in_fn ? std::string("$\"rerr\"") : r.parent->errp;
     const std::string pd = pc.fresh(), pe = pc.fresh(), ps = pc.fresh(), okf = pc.fresh(), eword = pc.fresh();
@@ -3711,7 +3714,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.line("(copy " + vsize() + " %0 " + val + ")");
     c.line("(return)");
   };
-  // A block's ensure clause, after its RAISEIF (reached only for a pending exit, see ensure_raise): a return (1) leaves with the
+  // After an ensure's RAISEIF, a pending return (1) leaves with the
   // value already in ret; a held return or break (2, 3) is put back (mrbbc_unwind_release) and leaves.
   auto emit_pending_exit = [&](Ctx &c) {
     const std::string rp = c.fresh(), v = c.fresh(), p1 = c.fresh();
@@ -5170,7 +5173,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else {
           c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
         }
-        if (kind == Kind::Block && ensure && in.op == mrb::OP_RAISEIF && in.pc == ensure_raise) emit_pending_exit(c);
+        if (ensure && in.op == mrb::OP_RAISEIF && in.pc == ensure_raise) emit_pending_exit(c);
         break;
       default:
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
@@ -5249,7 +5252,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         dc.line("(let " + pp + " (ptr unsigned_char) (offset " + kData + " 0))");
         dc.line("(if " + back + " (then (store long " + pp + " (const long 1)) (return)))");
       }
-      if (kind == Kind::Block) {
+      {
         // A pending return (2) or break (3) that the region held (its epilogue's mrbbc_unwind_hold, with the value and home in
         // the words 72 and 80 of its record) goes back into the global state, and this function leaves with it: the parent
         // holds it again in its own epilogue, and a block's function leaves with it for its caller (the single-region dispatch).
@@ -5293,8 +5296,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
     c.line("(let " + st + " long (load long " + sp + "))");
     c.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
-    if (kind == Kind::Block) {
-      // A block's region leaves with status 2 (a return) or 3 (a break) when it held a pending exit (the region's epilogue, and
+    {
+      // A region leaves with status 2 (a return) or 3 (a break) when it held a pending exit (the region's epilogue, and
       // the value and home are in retval and rethome). Without an ensure clause the exit goes on at once; with one, it is
       // held (retpend 2 or 3) while the clause runs, and the clause's RAISEIF puts it back (emit_pending_exit).
       const std::string h2 = c.fresh(), h3 = c.fresh();
@@ -5303,9 +5306,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (ensure) {
         const std::string rp = c.fresh();
         c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-        c.line("(if " + back + " (then (store long " + rp + " (const long 1)) (goto " + lbl(rt) + ")))");
-        c.line("(if " + h2 + " (then (store long " + rp + " (const long 2)) (goto " + lbl(rt) + ")))");
-        c.line("(if " + h3 + " (then (store long " + rp + " (const long 3)) (goto " + lbl(rt) + ")))");
+        c.line("(if " + back + " (then (store long " + rp + " (const long 1)) (goto " + lbl(kind == Kind::Block ? rt : ens) + ")))");
+        c.line("(if " + h2 + " (then (store long " + rp + " (const long 2)) (goto " + lbl(kind == Kind::Block ? rt : ens) + ")))");
+        c.line("(if " + h3 + " (then (store long " + rp + " (const long 3)) (goto " + lbl(kind == Kind::Block ? rt : ens) + ")))");
       } else {
         c.line("(if " + back + " (then (return)))");
         c.line("(if " + h2 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 2) $\"retval\" $\"rethome\"))");
@@ -5313,14 +5316,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         c.line("(if " + h3 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 3) $\"retval\" $\"rethome\"))");
         c.line("  (return)))");
       }
-    } else if (ensure) {
-      // a return out of the body runs the clause first; the handler's trailing RETURN then returns the value in ret
-      const std::string rp = c.fresh();
-      c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-      c.line("(if " + back + " (then (store long " + rp + " (const long 1))))");
-      c.line("(if " + back + " (then (goto " + lbl(ens) + ")))");
-    } else {
-      c.line("(if " + back + " (then (return)))");
     }
     c.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
     c.line("(if " + fell + " (then (goto " + lbl(r->end) + ")))");
@@ -5363,11 +5358,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
     if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << 352 + kV() << " 8)\n";
-    if (kind == Kind::Block) fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
+    fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
   }
   if (nest) {
     fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
-    if (kind == Kind::Block) fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
+    fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
     for (const Region *ch : regions) {
       if (ch->parent == nullptr) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
     }
