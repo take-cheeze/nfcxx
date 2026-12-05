@@ -626,7 +626,7 @@ std::int16_t s16(std::uint32_t v) { return static_cast<std::int16_t>(static_cast
 
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
 // number, so -10 is "-2147483648", which mruby writes for the INT32_MIN literal), then the digits in that base. Returns
-// false when the value does not fit in 64 bits; the producer refuses those constants.
+// false when the value does not fit in 64 bits; LOADL makes those a runtime Bignum from the record (mrbbc_bigint_lit).
 bool bigint_value(const mrb::Pool &k, std::int64_t &out) {
   if (k.s.size() < 2) return false;
   const std::size_t len = static_cast<unsigned char>(k.s[0]);
