@@ -301,7 +301,7 @@ recognized BaseIO/IO lifts aliases through (handled at emission, never
 compiled); anything else refuses. -/
 private def isIOAction (n : Name) : Bool :=
   n == ``IO.print || n == ``IO.println || n == ``IO.eprintln || n == ``IO.getEnv ||
-  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``IO.FS.readFile
+  n == ``IO.monoMsNow || n == ``IO.monoNanosNow || n == ``IO.sleep || n == ``IO.FS.readFile || n == ``IO.FS.writeFile
 
 /-- `Nat.repr` (its `implemented_by` target, private in Lean 4.14): the decimal String of a Nat, emitted as `USize.repr`. -/
 private def natReprFast : Name :=
@@ -315,7 +315,10 @@ private def exceptFunName : Name := Name.mkSimple "__except_functor"
 worklist must not try to compile them and must not refuse them as IO). -/
 private def isMappedPrimitive (n : Name) : Bool :=
   n == natReprFast ||
-  n == ``IO.println || n == ``IO.eprintln || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep || n == ``IO.FS.readFile ||
+  n == ``IO.println || n == ``IO.eprintln || n == ``IO.print || n == ``IO.getEnv || n == ``IO.sleep || n == ``IO.FS.readFile || n == ``IO.FS.writeFile ||
+  n == ``Std.HashMap.empty || n == ``Std.HashMap.insert || n == ``Std.HashMap.get? || n == ``Std.HashMap.getD || n == ``Std.HashMap.contains || n == ``Std.HashMap.size || n == ``Std.HashMap.instEmptyCollection || n == ``Std.HashMap.instGetElem?Mem ||
+  n == ``Std.HashSet.empty || n == ``Std.HashSet.insert || n == ``Std.HashSet.contains || n == ``Std.HashSet.size || n == ``Std.HashSet.instEmptyCollection ||
+  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar ||
   n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
@@ -380,6 +383,8 @@ private def customWrappers : Array (Name × Nat × String) := #[
     "(extern 3 \"leanrt_float_ofscientific\" 0 1 2)\n(return 3))"),
   (``instDecidableEqBool, 2,
     "(fun __wrap_instDecidableEqBool (params 0 1) (locals 3)\n(eq 2 0 1)\n(return 2))"),
+  (``IO.FS.writeFile, 3,
+    "(fun __wrap_IO.FS.writeFile (params 0 1 2) (locals 4)\n(extern 3 \"leanrt_io_write_file\" 0 1 2)\n(return 3))"),
   (``Nat.decidableBallLT, 2,
     "(fun __wrap_Nat.decidableBallLT (params 0 1) (locals 8)\n" ++
     "(const 2 0)\n(const 3 1)\n(const 7 0)\n" ++
@@ -528,6 +533,8 @@ private def isErasedInstance (n : Name) : Bool :=
   n == ``Int.instAdd || n == ``Int.instSub || n == ``Int.instMul || n == ``Int.instDiv || n == ``Int.instMod ||
   n == ``Nat.instShiftLeft || n == ``Nat.instShiftRight || n == ``Nat.instAndOp || n == ``Nat.instOrOp || n == ``Nat.instXor ||
   n == ``instNatCastInt || n == ``Option.instOrElse || n == ``instNatPowNat || n == ``Int.instNatPow ||
+  n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar ||
+  n == ``Std.HashMap.instGetElem?Mem ||
   (uintArithHelper n).isSome || (floatArithHelper n).isSome
 
 /-- Constructor info: (cidx, numFields), or none when `n` is not a constructor. -/
@@ -1757,6 +1764,85 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sm})"]
       | none => throwError s!"refused: internal error (missing {n} wrapper)"
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``IO.FS.writeFile then
+    match args.toList with
+    | [.fvar path, .fvar content, .fvar world] => do
+      let sp ← useSlot path "writeFile path"
+      let sc ← useSlot content "writeFile content"
+      let sw ← useSlot world "writeFile world"
+      let d ← slotOf fvar
+      notNat
+      return #[s!"(extern {d} \"leanrt_io_write_file\" {sp} {sc} {sw})"]
+    | [.fvar path, .fvar content] => do
+      let sp ← useSlot path "writeFile path"
+      let sc ← useSlot content "writeFile content"
+      let d ← slotOf fvar
+      notNat
+      match calls ``IO.FS.writeFile with
+      | some (wi, wa) => return #[s!"(pap {d} {wi} {wa} {sp} {sc})"]
+      | none => throwError "refused: internal error (missing writeFile wrapper)"
+    | _ => throwError "refused: malformed IO.FS.writeFile application not lowered yet"
+  else if n == ``Std.HashMap.empty || n == ``Std.HashSet.empty ||
+          n == ``Std.HashMap.instEmptyCollection || n == ``Std.HashSet.instEmptyCollection then
+    let d ← slotOf fvar
+    notNat
+    return #[s!"(extern {d} \"leanrt_hashmap_empty\")"]
+  else if n == ``Std.HashMap.size || n == ``Std.HashSet.size then
+    match fvarArgs with
+    | #[m] | #[_, _, m] =>
+      let sm ← useSlot m s!"{n} map"
+      let d ← slotOf fvar
+      return #[s!"(extern {d} \"leanrt_hashmap_size\" {sm})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Std.HashMap.insert then
+    match fvarArgs with
+    | #[beq, _hash, m, k, v] =>
+      let sm ← useSlot m "HashMap.insert map"
+      let sk ← useSlot k "HashMap.insert key"
+      let sv ← useSlot v "HashMap.insert val"
+      let d ← slotOf fvar
+      notNat
+      let (bOps, sb) ← match (← get).beqInsts[beq]? with
+        | some ``instDecidableEqNat | some ``instDecidableEqBool | some ``instDecidableEqChar | some ``instDecidableEqString =>
+          let z ← freshSlot
+          pure (#[s!"(const {z} 0)"], z)
+        | _ => pure (#[], ← useSlot beq "HashMap.insert beq")
+      return bOps ++ #[s!"(extern {d} \"leanrt_hashmap_insert\" {sb} {sm} {sk} {sv})"]
+    | _ => throwError "refused: malformed Std.HashMap.insert application not lowered yet"
+  else if n == ``Std.HashMap.get? || n == ``Std.HashMap.contains || n == ``Std.HashSet.insert || n == ``Std.HashSet.contains then
+    let helper :=
+      if n == ``Std.HashMap.get? then "leanrt_hashmap_get_opt"
+      else if n == ``Std.HashMap.contains then "leanrt_hashmap_contains"
+      else if n == ``Std.HashSet.insert then "leanrt_hashset_insert"
+      else "leanrt_hashset_contains"
+    match fvarArgs with
+    | #[beq, _hash, m, k] =>
+      let sm ← useSlot m s!"{n} collection"
+      let sk ← useSlot k s!"{n} key"
+      let d ← slotOf fvar
+      notNat
+      let (bOps, sb) ← match (← get).beqInsts[beq]? with
+        | some ``instDecidableEqNat | some ``instDecidableEqBool | some ``instDecidableEqChar | some ``instDecidableEqString =>
+          let z ← freshSlot
+          pure (#[s!"(const {z} 0)"], z)
+        | _ => pure (#[], ← useSlot beq s!"{n} beq")
+      return bOps ++ #[s!"(extern {d} \"{helper}\" {sb} {sm} {sk})"]
+    | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  else if n == ``Std.HashMap.getD then
+    match fvarArgs with
+    | #[beq, _hash, m, k, dflt] =>
+      let sm ← useSlot m "HashMap.getD map"
+      let sk ← useSlot k "HashMap.getD key"
+      let sd ← useSlot dflt "HashMap.getD default"
+      let d ← slotOf fvar
+      notNat
+      let (bOps, sb) ← match (← get).beqInsts[beq]? with
+        | some ``instDecidableEqNat | some ``instDecidableEqBool | some ``instDecidableEqChar | some ``instDecidableEqString =>
+          let z ← freshSlot
+          pure (#[s!"(const {z} 0)"], z)
+        | _ => pure (#[], ← useSlot beq "HashMap.getD beq")
+      return bOps ++ #[s!"(extern {d} \"leanrt_hashmap_get_d\" {sb} {sm} {sk} {sd})"]
+    | _ => throwError "refused: malformed Std.HashMap.getD application not lowered yet"
   else if n == ``IO.FS.readFile then
     match args.toList with
     | [.fvar path, .fvar world] => do
