@@ -138,8 +138,9 @@ Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, va
 
 ### rpg-maker-clone census
 
-`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals]` lowers the whole closed
-world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent) with
+`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
+whole closed world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent, and fails
+instead with `--require-world`) with
 `mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
 The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
 concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
@@ -147,11 +148,17 @@ methods are the names the closed build's non-core gems register (mruby-rgss with
 mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
 forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
 names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
-left out. It is not in CI: the world is fetched only by the jobs that run the worlds.
+left out. CI runs it in the mrbc-snapshot job (which fetches the world and builds its mrbc) with `--require-world
+--max-refusals 0`.
 
 At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
-and `to_enum` (StringIO#each without a block).
+and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
+
+`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
+Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
+Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
+lowered). A builtin method's name raises NotImplementedError.
 
 ### Discourse census
 
@@ -1302,6 +1309,9 @@ splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
 NoMethodError `super called outside of method` when they run, and so does the lowered code (`mrbbc_no_super`).
 
 ### Fiber
+
+`Fiber.current` returns the running fiber, or a stable, always-alive root fiber.
+Resuming the current fiber or the root from a child raises `FiberError`.
 
 `Fiber.new { }`, `resume(args)`, `Fiber.yield(args)` (from any depth of calls) and `alive?` are lowered, so a program like
 optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hclk_target <= @hclk` several calls deep) runs

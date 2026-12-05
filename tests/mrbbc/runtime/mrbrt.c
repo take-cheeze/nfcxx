@@ -2081,6 +2081,8 @@ typedef struct Clo {
   int mid, mkd, mfast, mbuiltin, mowner_kind;
   long mmin, mmax;
   struct MClass *malias, *mowner;
+  /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count) */
+  long collect;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -2098,6 +2100,7 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->home = home;
   c->frame_o = NULL;
   c->home_o = NULL;
+  c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -8527,6 +8530,21 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
       mrbbc_raise("TypeError", message);
     }
+    if (clo_of(&roots[0])->collect) {
+      /* the block of to_enum's call (mrbbc_to_enum): the yielded values are the Enumerator's elements */
+      MV item;
+      long k;
+      if (argc == 1) {
+        item = argv[1];
+      } else {
+        mrbbc_ary_new(&item, argc);
+        for (k = 1; k <= argc; k++) mrbbc_ary_push(&item, &argv[k]);
+      }
+      mrbbc_ary_push(&clo_of(&roots[0])->self, &item);
+      *ret = nil_value();
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
       method_invoke(ret, &roots[0], argv, argc);
@@ -8557,6 +8575,36 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_raise("LocalJumpError", was_break ? "break from proc-closure" : "unexpected return");
     }
   }
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(name = :each, *args) and enum_for of an object (argv[0], argv[1..argc] the name and the arguments) without a block:
+ * the Array of the values the program method `name` yields when called with args and a block (the Enumerator's to_a, as a
+ * blockless each_slice or step is lowered). The method runs at once; a builtin method is not lowered. */
+void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
+  /* roots: the Array, the collector, the result, then the receiver and the arguments of the call */
+  MV roots[3 + 16];
+  MrbbcGCFrame frame;
+  char buf[256];
+  const char *key = "each";
+  long n = argc > 0 ? argc - 1 : 0, k;
+  int id;
+  mrbbc_gc_enter(&frame, roots, 3 + 16);
+  if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
+  if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  id = user_method(&argv[0], key, n);
+  if (id < 0) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  mrbbc_ary_new(&roots[0], 0);
+  mrbbc_block(&roots[1], NULL, -1, &roots[0], NULL, NULL);
+  clo_of(&roots[1])->collect = 1;
+  roots[3] = argv[0];
+  for (k = 0; k < n; k++) roots[4 + k] = argv[k + 2];
+  mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
+  *ret = roots[0];
   mrbbc_gc_leave(&frame);
 }
 
@@ -12187,6 +12235,8 @@ typedef struct Fiber {
 
 static ExecCtx root_ctx;
 static ExecCtx *cur_ctx = &root_ctx;
+static Fiber root_fiber;
+static int root_fiber_ready;
 
 /* Whether home is the frame of a function that is running: on this stack's frame chain, or on the chain of a context that
  * resumed this fiber (and waits for it). */
@@ -12404,6 +12454,7 @@ static void ctx_mark(const ExecCtx *c) {
 
 static void fiber_mark_contexts(void) {
   const ExecCtx *c;
+  if (root_fiber_ready) mark_value(&root_fiber.obj);
   if (cur_ctx->fiber != NULL) mark_value(&cur_ctx->fiber->obj);
   for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
     ctx_mark(c);
@@ -12477,6 +12528,33 @@ static Fiber *fiber_of(const MV *v, const char *name) {
     if (f != NULL) return f;
   }
   no_method(name, v);
+}
+
+static void fiber_current(MV *dst) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  if (cur_ctx->fiber != NULL) {
+    *dst = cur_ctx->fiber->obj;
+    return;
+  }
+  if (!root_fiber_ready) {
+    root_fiber.state = FIBER_RESUMED;
+    root_fiber.block = root_fiber.xfer = root_fiber.obj = nil_value();
+    mrbbc_gc_enter(&frame, roots, 2);
+    /* The root owns the process stack, so its record must never be released as a heap fiber. */
+    mrbbc_foreign_new_marked(&roots[0], &fiber_domain, &root_fiber, NULL, fiber_mark);
+    o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = builtin_cls(BC_FIBER);
+    o->ivars = NULL;
+    o->sdefs = NULL;
+    set_obj(&roots[1], MRBBC_OBJ, o);
+    mrbbc_setiv(&roots[1], "fiber", &roots[0]);
+    root_fiber.obj = roots[1];
+    root_fiber_ready = 1;
+    mrbbc_gc_leave(&frame);
+  }
+  *dst = root_fiber.obj;
 }
 
 /* The body of a fiber, on its stack: the block with the first resume's arguments; its value is the last resume's. */
@@ -12613,7 +12691,7 @@ void mrbbc_fiber_resume(MV *dst, MV *argv, long argc) {
   fiber_stack_check();
   f = fiber_of(&argv[0], "resume");
   if (f->state == FIBER_TERMINATED) mrbbc_raise("FiberError", "resuming dead fiber");
-  if (&f->ctx == cur_ctx) mrbbc_raise("FiberError", "attempt to resume the current fiber");
+  if (&f->ctx == cur_ctx || (f == &root_fiber && cur_ctx == &root_ctx)) mrbbc_raise("FiberError", "attempt to resume the current fiber");
   if (f->state == FIBER_RESUMED) mrbbc_raise("FiberError", "double resume");
   if (f->state == FIBER_CREATED) {
     long i;
@@ -14960,6 +15038,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
   if (m == MRBBC_M_CURRENT) {
+    if (sys_is(recv, "Fiber")) { fiber_current(dst); return; }
     if (!sys_is(recv, "Thread")) no_method("current", recv);
     if (tag_of(&thread_current_v) != MRBBC_OBJ) {
       MObj *t = gc_alloc(GC_OBJ, sizeof *t);

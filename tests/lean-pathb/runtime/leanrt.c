@@ -985,6 +985,120 @@ void leanrt_hashmap_size(LO *dst, LO *argv) {
   *dst = LEANRT_BOX(a->size);
 }
 
+void leanrt_hashmap_fold(LO *dst, LO *argv) {
+  LO fn = argv[0], acc = argv[1], map = argv[2];
+  Arr *a = arr_of(map);
+  leanrt_inc(&acc);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    LO args[3] = { acc, pair->fields[0], pair->fields[1] };
+    LO next = 0;
+    leanrt_apply(&next, &fn, 3, args);
+    leanrt_dec(&acc);
+    acc = next;
+  }
+  *dst = acc;
+}
+
+void leanrt_hashmap_tolist(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  LO head = LEANRT_BOX(0);
+  for (long i = a->size - 1; i >= 0; i--) {
+    LO node = 0;
+    leanrt_ctor2(&node, 1, &a->data[i], &head);
+    leanrt_dec(&head);
+    head = node;
+  }
+  *dst = head;
+}
+
+void leanrt_array_filter(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  if (start < 0) start = 0;
+  if (stop < 0 || stop > a->size) stop = a->size;
+  Arr *out = arr_new(stop > start ? stop - start : 0);
+  for (long i = start; i < stop; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      out->data[out->size] = a->data[i];
+      leanrt_inc(&out->data[out->size]);
+      out->size++;
+    }
+  }
+  *dst = (LO)(uintptr_t)out;
+}
+
+void leanrt_array_any(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  long start = arr_index(argv[2]), stop = arr_index(argv[3]);
+  if (start < 0) start = 0;
+  if (stop < 0 || stop > a->size) stop = a->size;
+  for (long i = start; i < stop; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      *dst = LEANRT_BOX(1);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_array_find_idx(LO *dst, LO *argv) {
+  LO arr = argv[0], pred = argv[1];
+  Arr *a = arr_of(arr);
+  for (long i = 0; i < a->size; i++) {
+    LO b = 0;
+    leanrt_apply(&b, &pred, 1, &a->data[i]);
+    if (LEANRT_IS_SCALAR(b) && LEANRT_UNBOX(b) != 0) {
+      LO idx = LEANRT_BOX(i);
+      leanrt_ctor1(dst, 1, &idx);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_string_intercalate(LO *dst, LO *argv) {
+  LO sep = argv[0], xs = argv[1];
+  if (!is_kind(sep, LEANRT_STRING)) leanrt_panic("String.intercalate with non-String separator");
+  if (!LEANRT_IS_HEAP(xs)) {
+    *dst = new_str("", 0, "", 0);
+    return;
+  }
+  size_t sep_len = (size_t)str_len(sep);
+  const char *sep_p = str_chars(sep);
+  size_t total = 0, count = 0;
+  LO cur = xs;
+  while (LEANRT_IS_HEAP(cur)) {
+    Ctor *c = (Ctor *)(uintptr_t)cur;
+    if (!is_kind(c->fields[0], LEANRT_STRING)) leanrt_panic("String.intercalate with non-String element");
+    if (count > 0) total += sep_len;
+    total += (size_t)str_len(c->fields[0]);
+    count++;
+    cur = c->fields[1];
+  }
+  Str *s = (Str *)malloc(sizeof(Str) + total + 1);
+  if (!s) leanrt_panic("out of memory");
+  s->h.rc = 1; s->h.kind = LEANRT_STRING; s->len = (long)total;
+  size_t pos = 0, idx = 0;
+  cur = xs;
+  while (LEANRT_IS_HEAP(cur)) {
+    Ctor *c = (Ctor *)(uintptr_t)cur;
+    if (idx > 0 && sep_len > 0) { memcpy(s->chars + pos, sep_p, sep_len); pos += sep_len; }
+    size_t el = (size_t)str_len(c->fields[0]);
+    if (el > 0) { memcpy(s->chars + pos, str_chars(c->fields[0]), el); pos += el; }
+    idx++;
+    cur = c->fields[1];
+  }
+  s->chars[pos] = '\0';
+  *dst = (LO)(uintptr_t)s;
+}
+
 void leanrt_hashset_insert(LO *dst, LO *argv) {
   LO beq = argv[0], set = argv[1], key = argv[2];
   Arr *a = arr_of(set);
@@ -1012,6 +1126,85 @@ void leanrt_hashset_contains(LO *dst, LO *argv) {
     }
   }
   *dst = LEANRT_BOX(0);
+}
+
+/* Lean.Name helpers: tag 0 = anonymous (scalar 0), tag 1 = str (pre, str), tag 2 = num (pre, nat). */
+static int name_eq_impl(LO a, LO b) {
+  while (1) {
+    if (a == b) return 1;
+    if (!LEANRT_IS_HEAP(a) || !LEANRT_IS_HEAP(b)) return 0;
+    Ctor *ca = (Ctor *)(uintptr_t)a, *cb = (Ctor *)(uintptr_t)b;
+    if (ca->h.kind != LEANRT_CTOR || cb->h.kind != LEANRT_CTOR) return 0;
+    if (ca->tag != cb->tag || ca->nfields < 2 || cb->nfields < 2) return 0;
+    if (ca->tag == 1) {
+      if (!is_kind(ca->fields[1], LEANRT_STRING) || !is_kind(cb->fields[1], LEANRT_STRING)) return 0;
+      if (str_len(ca->fields[1]) != str_len(cb->fields[1])) return 0;
+      if (memcmp(str_chars(ca->fields[1]), str_chars(cb->fields[1]), (size_t)str_len(ca->fields[1])) != 0) return 0;
+    } else if (ca->tag == 2) {
+      LO eq = 0;
+      leanrt_nat_eq(&eq, &ca->fields[1], &cb->fields[1]);
+      if (!LEANRT_IS_SCALAR(eq) || LEANRT_UNBOX(eq) == 0) return 0;
+    } else {
+      return 0;
+    }
+    a = ca->fields[0];
+    b = cb->fields[0];
+  }
+}
+
+void leanrt_name_eq(LO *dst, LO *argv) {
+  *dst = LEANRT_BOX(name_eq_impl(argv[0], argv[1]));
+}
+
+void leanrt_name_prefix(LO *dst, LO *argv) {
+  LO n = argv[0];
+  if (!LEANRT_IS_HEAP(n)) { *dst = LEANRT_BOX(0); return; }
+  Ctor *c = (Ctor *)(uintptr_t)n;
+  if (c->h.kind == LEANRT_CTOR && c->nfields >= 1) {
+    *dst = c->fields[0];
+    leanrt_inc(dst);
+    return;
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+static void name_render_buf(LO n, char **buf, size_t *len, size_t *cap) {
+  if (!LEANRT_IS_HEAP(n)) return;
+  Ctor *c = (Ctor *)(uintptr_t)n;
+  if (c->h.kind != LEANRT_CTOR || c->nfields < 2) return;
+  if (LEANRT_IS_HEAP(c->fields[0])) {
+    name_render_buf(c->fields[0], buf, len, cap);
+    if (*len + 1 >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
+    (*buf)[(*len)++] = '.';
+  }
+  if (c->tag == 1 && is_kind(c->fields[1], LEANRT_STRING)) {
+    size_t sl = (size_t)str_len(c->fields[1]);
+    while (*len + sl >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
+    memcpy(*buf + *len, str_chars(c->fields[1]), sl);
+    *len += sl;
+  } else if (c->tag == 2) {
+    char tmp[32];
+    int k = snprintf(tmp, sizeof tmp, "%lld", (long long)LEANRT_UNBOX(c->fields[1]));
+    if (k > 0) {
+      while (*len + (size_t)k >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
+      memcpy(*buf + *len, tmp, (size_t)k);
+      *len += (size_t)k;
+    }
+  }
+}
+
+void leanrt_name_tostring(LO *dst, LO *argv) {
+  LO n = argv[0];
+  if (!LEANRT_IS_HEAP(n)) {
+    *dst = new_str("[anonymous]", 11, "", 0);
+    return;
+  }
+  size_t cap = 64, len = 0;
+  char *buf = malloc(cap);
+  if (!buf) leanrt_panic("out of memory");
+  name_render_buf(n, &buf, &len, &cap);
+  *dst = new_str(buf, (long)len, "", 0);
+  free(buf);
 }
 
 /* IO.sleep: sleep ms milliseconds (a scalar), then return `ok ((), world)`. EINTR retries. */
