@@ -96,7 +96,9 @@ The full nfcxx command-line driver still needs modules, general constants, requi
 Ruby sources may define the core `Enumerable` module and include its methods in program
 classes. The runtime does not load Enumerable automatically or change builtin collection
 ancestry. `Array#__svalue` supports its rest-yield conversion, and String reflection
-recognizes the implemented `force_encoding` method.
+recognizes the implemented `force_encoding` method. Hash reflection also recognizes
+that `string` and `parameters` are absent unless the program defines them; other
+builtin-method reflection keeps its existing refusals.
 
 ### Native mrbgem methods (mruby_compat)
 
