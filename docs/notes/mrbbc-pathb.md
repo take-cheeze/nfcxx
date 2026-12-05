@@ -223,6 +223,9 @@ refusals in 5218 functions: 82 own forms, 1159 mruby core, 2578 CRuby core, 9197
 ones; of the catch tables only `lib/backup_restore/creator.rb`'s add_path_to_archive, an ensure inside a rescue's body, is
 refused ("a rescue across the regions of an ensure").
 
+Both together (one census run on the merged tree): 182 files without a refusal; 15291 refusals in 5201 functions: 20 own
+forms, 1126 mruby core, 2580 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
