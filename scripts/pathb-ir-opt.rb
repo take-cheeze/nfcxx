@@ -3012,10 +3012,10 @@ def hoist_pure_pass(forms, report)
   forms
 end
 
-# NFCXX_IR_OPT_JOBS, or 4 (a closed world has no ENV and no fork: the pass is serial there whatever this says)
+# NFCXX_IR_OPT_JOBS, or 4 (the pass is serial outside CRuby whatever this says). No Regexp: the closed world has none.
 def default_jobs
-  v = Object.const_defined?(:ENV) ? ENV["NFCXX_IR_OPT_JOBS"].to_s : ""
-  v =~ /\A\d+\z/ ? v.to_i : 4
+  n = Object.const_defined?(:ENV) ? ENV["NFCXX_IR_OPT_JOBS"].to_i : 0
+  n > 0 ? n : 4
 end
 
 def main(argv)
