@@ -374,7 +374,7 @@ enum mrbbc_str_chomp { MRBBC_S_CHOMP, MRBBC_S_CHOMP_BANG, MRBBC_S_CHOP, MRBBC_S_
 enum mrbbc_str_mut { MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_STRIP_BANG, MRBBC_S_LSTRIP_BANG,
                      MRBBC_S_RSTRIP_BANG, MRBBC_S_DOWNCASE, MRBBC_S_UPCASE, MRBBC_S_CAPITALIZE, MRBBC_S_SWAPCASE,
                      MRBBC_S_DOWNCASE_BANG, MRBBC_S_UPCASE_BANG, MRBBC_S_CAPITALIZE_BANG, MRBBC_S_SWAPCASE_BANG };
-enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
+enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_FIND_INDEX };
 /* center, ljust and rjust (mrbbc_str_justify; the codes of mrb_lower.cpp): n is 1 (the width) or 2 (the width and a pad) */
 enum mrbbc_str_just { MRBBC_S_CENTER, MRBBC_S_LJUST, MRBBC_S_RJUST };
 void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
@@ -499,7 +499,7 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
-                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG };
+                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -508,7 +508,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
                        MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
                        MRBBC_X_CPX_POLAR, MRBBC_X_CPX_RECT,
-                       MRBBC_X_STEP };
+                       MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
@@ -724,6 +724,11 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
+/* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
+void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
+/* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional
+ * arguments (nargs, at most one), kw the keyword pairs (nkw pairs, key then value). The result is the receiver. */
+void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const MV *kw, long nkw);
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
 /* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
  * by its first constant assignment) with that superclass (Object for Class.new without one) */
