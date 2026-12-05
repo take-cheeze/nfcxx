@@ -1499,7 +1499,8 @@ module StaticDispatchRegistrations
                                                 engine_dynamic: symbol_lookups &&
                                                   (CoreRows.bytecode_sends_count?(closed_only, bytecode_blocks) ? rows_dynamic | rows_bytecode : rows_dynamic),
                                                 engine_compiled: CoreRows.engine_sends_compiled?(closed_only, bytecode_blocks),
-                                                super_names: super_reach.keys.to_set | super_unknown, core_run: core_run) : nil
+                                                super_names: super_reach.keys.to_set | super_unknown, core_run: core_run,
+                                                suffix_bases: suffix_bases) : nil
 
     { super_reach: super_reach, class_owners: class_owners,
       registered: candidates, dynamic: dynamic, fragments: fragments, load: load_names, load_bodies: load_bodies,
@@ -1541,7 +1542,8 @@ module StaticDispatchRegistrations
   # bodies count while their names are reachable (LIVE_CORE) -- and every native source, with the generated code.
   # The third list is CORE_ROWS (core_rows.rb): the ROM entries left only to proven-receiver lookups, kept as rows.
   def core_excluded(repo_root, mrbc, ireps, generated, engine_registry, engine_superclass_of, engine_tuple, symbol_lookups,
-                    proven = {}, engine_dynamic: nil, super_names: Set.new, core_run: nil, engine_compiled: false)
+                    proven = {}, engine_dynamic: nil, super_names: Set.new, core_run: nil, engine_compiled: false,
+                    suffix_bases: nil)
     _ruby, native = outside_world_files(repo_root, closed_only: true)
     third = "#{File.expand_path(repo_root)}/3rd/"
     core = core_files(repo_root, mrbc)
@@ -1553,8 +1555,9 @@ module StaticDispatchRegistrations
     # CLASS_REACH (class_reach.rb): name => the owners the generated owner calls reach it on.
     typed = first_engine && ClassReach.enabled? ? {} : nil
     ClassReach.classes = class_reach_classes(core, engine_superclass_of, engine_tuple) if typed
+    suffix_text = Set.new
     names, fragments, undef_only = CoreNativeCandidates.reachable(ireps, native, generated, core: core, exact_impls: true,
-                                                      engine_names: first_engine, typed: typed,
+                                                      engine_names: first_engine, typed: typed, suffix_text: suffix_text,
                                                       strip_generated: lambda { |src|
                                                         src = src.gsub(GENERATED_COMMENT, '').gsub(REGISTRATION_CALL, '').gsub(LEFT_OUT_CALL, '')
                                                         first_engine ? CoreRows.blank_inert_sym_entries(src, typed: typed) : src
@@ -1568,9 +1571,10 @@ module StaticDispatchRegistrations
                                                    operator_names: !proven.empty?)
     private_ruby = private_ruby_candidates(core, ireps, native, generated, entries, map, engine_registry, engine_superclass_of,
                                            engine_tuple, symbol_lookups, repo_root)
-    ruby = CoreNativeCandidates.ruby_candidates(core, names, fragments, entries, proven, typed: typed)
-    self.core_state = [entries, names, fragments, proven, typed] if core_names
-    rom = CoreNativeCandidates.candidates(entries, names, fragments, proven, typed: typed)
+    bases = core_suffix_bases(suffix_bases, suffix_text, core)
+    ruby = CoreNativeCandidates.ruby_candidates(core, names, fragments, entries, proven, typed: typed, suffix_bases: bases)
+    self.core_state = [entries, names, fragments, proven, typed, bases] if core_names
+    rom = CoreNativeCandidates.candidates(entries, names, fragments, proven, typed: typed, suffix_bases: bases)
     rows = []
     row_reach = nil
     if engine_dynamic
@@ -1589,7 +1593,8 @@ module StaticDispatchRegistrations
     end
     # The fifth element is the rows run's [names, fragments] (ENGINE_ROWS), nil when it did not run; the sixth
     # CORE_FIBER_FREE's result; the seventh the keys CLASS_REACH left out (an owner call names them on other owners).
-    left_out = (CoreNativeCandidates.ram_candidates(map, names, fragments, entries, proven, typed: typed) + private_ruby + ruby).uniq.sort
+    left_out = (CoreNativeCandidates.ram_candidates(map, names, fragments, entries, proven, typed: typed, suffix_bases: bases) +
+                private_ruby + ruby).uniq.sort
     # An undef's removal changes what every owner below it answers, so a name an owner call spells counts there as any.
     undef_names = typed ? names | typed.keys : names
     [rom, left_out, rows, CoreNativeCandidates.undef_candidates(map, undef_names, fragments, undef_only), row_reach,
@@ -1597,6 +1602,17 @@ module StaticDispatchRegistrations
      (rom + left_out).select { |key| (name = key.split('#', 2).last) && typed&.key?(name) && !proven[name] }.sort]
   ensure
     @enumerator_free_proof = @enumerator_free_inputs = nil
+  end
+
+  # SUFFIX_BASES for the core entries: the engine's text-read bases (`engine_bases`, nil when a suffix literal may build an
+  # engine name) and the natives' naming-macro arguments (`text`). Core Ruby is read as bytecode, exact unless one of its
+  # pool strings is a "=", "?" or "!" that could build a suffixed name: then nil, every base counts. Natives and the
+  # generated code look up only the names they spell, as everywhere in this proof.
+  def core_suffix_bases(engine_bases, text, core)
+    return nil unless engine_bases
+    return nil if core.any? { |file| file[:ireps].each_value.any? { |irep| irep.pool.any? { |s| s.is_a?(String) && s.match?(SUFFIX_LITERAL) } } }
+
+    engine_bases | text
   end
 
   # CLASS_REACH's NIL_SITES: the names the world declares or defines as classes (CoreHierarchySigs, every superclass_of
