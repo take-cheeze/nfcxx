@@ -151,6 +151,24 @@ else
   exit 1
 fi
 
+
+# An int index that is a value plus a constant (--index-fold, on by default): the element address is the value's, moved by
+# the constant times the element size, so the load can take it as an offset; through a promoted slot too. The kernel reads
+# in[i + 1] + in[i + 2] (i = 3, in[k] = 10 + k): 29 with the fold and without it.
+emit_ptx --kernel=k index_fold.ir > "$out/index_fold.ptx"
+emit_ptx --index-fold=off --kernel=k index_fold.ir > "$out/index_fold_off.ptx"
+folded=$(grep -cE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold.ptx" || true)
+for v in index_fold index_fold_off; do
+  r=$("$out/ptxi" "$out/$v.ptx" k --grid 1 --block 1 ptr:1 ptr:8:iota=10 s32:3 --dump 0)
+  [ "$r" = 29 ] || { echo "$v on the interpreter: $r, not 29" >&2; exit 1; }
+done
+if [ "$folded" = 2 ] && ! grep -qE 'add\.s64 %rd[0-9]+, %rd[0-9]+, (4|8);' "$out/index_fold_off.ptx"; then
+  echo "index plus a constant as an address offset: ok"
+else
+  echo "index plus a constant: FAIL ($folded offsets)" >&2
+  exit 1
+fi
+
 # Scheduling and synchronization: every schedule of the paper's megakernel, barriers, deadlock, and the caps (ptx-interp/run_sched.sh).
 ptx-interp/run_sched.sh
 # The timing model: per-thread cycle estimates, barriers, --sms, --lat, and the range over schedules (ptx-interp/timing).
