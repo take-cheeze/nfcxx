@@ -161,7 +161,11 @@ placeholders, and each device module is registered with the runtime.
   `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
-  by field instead of keeping both in memory.
+  by field instead of keeping both in memory. With `--device-module`, an object filled by a 16-byte copy of alignment 16
+  (`ggml_cuda_memcpy_1<16>` of a K row into flash attention's `half2 tmp[4]`) stays whole, so the emitter moves it with
+  one `ld.v4`. Another copy into a scalar-replaced object loads each aligned word of its integer fields once and shifts
+  the fields out of it, where each field was a load of its own (flash_attn_ext_vec, head size 64: 216 two-byte loads to
+  27 `LD.E.128`, 7.12 to 5.77 us per launch on an RTX 5050).
 - **Partial aggregate initialization** of a local with constructors (`half2 s[8] = {{0.0f, 0.0f}}`): IL lowering
   makes only the constructor calls of the first element, and Path B zeroes the variable at its declaration first, as
   EDG's C back end does (`tests/pathb-qbe/cases/partial_init_ctor.cpp`).
