@@ -295,7 +295,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_COUNT };
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
@@ -1637,6 +1637,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
   if (strcmp(name, "Complex") == 0) return builtin_cls(BC_COMPLEX);
+  if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
   return NULL;
 }
 
@@ -2307,6 +2308,17 @@ void mrbbc_lambda(MV *dst, void *clo, long id, const MV *self, long min, long ma
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp[k] = NULL;
 }
 
+/* A `->` lambda that is made as a block (it reads the frame it is made in, mrbbc_block): mrbbc_yield checks the arguments
+ * against min..max as for mrbbc_lambda's. */
+void mrbbc_lambda_arity(const MV *blk, long min, long max) {
+  Clo *c;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "tried to create Proc object without a block");
+  c = clo_of(blk);
+  c->lambda = 1;
+  c->lam_min = min;
+  c->lam_max = max;
+}
+
 /* A block made by a block: outer is the creator's %3 (the frame the creator was made in, the level 1 frame of the new block)
  * and pdisp is the creator's disp, of nd entries (its depth minus one): the new block's disp is outer, then pdisp. */
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
@@ -2380,6 +2392,10 @@ void mrbbc_return_block(const MV *value, MV *home) {
   unwind_home = home;
   unwind_value = *value;
 }
+
+/* A return out of a block whose home is a class body, and that is in no lambda { }: a class body is no frame a return can
+ * leave, so the return raises where it is, as CRuby's does (the pinned mruby ends the class body instead). */
+void mrbbc_return_unexpected(void) { mrbbc_raise("LocalJumpError", "unexpected return"); }
 
 /* A break out of a block: the call that the block was passed to (the frame that made the block, home) returns value. */
 void mrbbc_break(const MV *value, MV *home) {
@@ -3818,6 +3834,30 @@ void mrbbc_hash_cat(MV *hash, const MV *src) {
   }
   from = hash_of(src);
   for (k = 0; k < from->len; k++) mrbbc_hash_set(hash, &from->keys[k], &from->vals[k]);
+}
+
+/* HASHCAT in a program that defines to_hash: a splat `**obj` of an object whose class (or singleton) has a program method
+ * to_hash takes the pairs of what that method gives (CRuby's implicit conversion; the pinned mruby does not convert), which must
+ * be a Hash; any other value is mrbbc_hash_cat's. */
+void mrbbc_hash_cat_conv(MV *hash, const MV *src) {
+  int id = tag_of(src) == MRBBC_HASH ? -1 : user_method(src, "to_hash", 0);
+  MV roots[1];
+  MrbbcGCFrame frame;
+  if (id < 0) {
+    mrbbc_hash_cat(hash, src);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 1);
+  roots[0] = nil_value();
+  call_user(&roots[0], id, src, NULL);
+  if (tag_of(&roots[0]) != MRBBC_HASH) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "can't convert %s to Hash (%s#to_hash gives %s)", class_name(src), class_name(src),
+             class_name(&roots[0]));
+    mrbbc_raise("TypeError", msg);
+  }
+  mrbbc_hash_cat(hash, &roots[0]);
+  mrbbc_gc_leave(&frame);
 }
 
 /* The keyword flag of a `**h` splat: 1 when the hash has a key; 2 for an empty one, which vm.c still passes (a positional hash
@@ -6084,13 +6124,14 @@ static MClass *builtin_cls(int k) {
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
-                                               "Math::DomainError", "Method", "Fiber", "FiberError", "Complex"};
+                                               "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
-      k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR || k == BC_FIBER_ERROR)
+      k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR || k == BC_FIBER_ERROR ||
+      k == BC_LOCAL_JUMP_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   if (k == BC_MATH_DOMAIN_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
@@ -8841,11 +8882,40 @@ void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, lo
 static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
 
 static int frame_live(const MV *home);
+/* The block a call of a block value hands to it (`pr.call(args) { ... }`, mrbbc_call_any_blk): taken by the next yield, which
+ * leaves it in block_param_next for the block's prologue (mrbbc_blk_param: its &b parameter). Every block function is entered
+ * through mrbbc_yield, which sets block_param_next (nil when the call gave no block) just before it. */
+static MV yield_given;
+static int yield_given_on = 0;
+static MV block_param_next;
+
+void mrbbc_blk_param(MV *dst) {
+  *dst = block_param_next;
+  block_param_next = nil_value();
+}
+
+void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk) {
+  if (tag_of(recv) != MRBBC_BLK) mrbbc_raise("NoMethodError", "undefined method 'call' for this value");
+  if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_NIL)
+    mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
+  yield_given = *blk;
+  yield_given_on = 1;
+  mrbbc_yield(ret, recv, argv, argc);
+}
+
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
-  MV roots[1];
+  MV roots[2];
   MrbbcGCFrame frame;
-  mrbbc_gc_enter(&frame, roots, 1);
+  mrbbc_gc_enter(&frame, roots, 2);
   roots[0] = *blk;
+  roots[1] = nil_value();
+  if (yield_given_on) {
+    roots[1] = yield_given;
+    yield_given_on = 0;
+    yield_given = nil_value();
+    if (tag_of(&roots[1]) != MRBBC_NIL && (tag_of(&roots[0]) != MRBBC_BLK || clo_of(&roots[0])->meth || clo_of(&roots[0])->collect))
+      mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
+  }
   if (tag_of(&roots[0]) == MRBBC_SYM) {
     const char *name = sym_of(&roots[0]);
     int id, method = -1;
@@ -8914,6 +8984,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_raise("ArgumentError", msg);
     }
     mrbbc_blk_args(argv, &roots[0]);
+    block_param_next = roots[1];
     mrbbc_user_yield(ret, &roots[0], argv, argc);
     /* a return in the body of lambda { } (pending for the lambda's home) ends the lambda with its value */
     if (clo_of(&roots[0])->returns_here && unwind_pending && !unwind_break && unwind_home == clo_of(&roots[0])->home) {
