@@ -196,6 +196,10 @@ void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* The same call with the keyword flag of the call site (kw: 1 when it gave keywords, their hash in argv[argc+1]; 2 for an empty
+ * `**h` splat, which gives none): the hash is the last of argc + 1 arguments, as mruby's C API passes keywords to a function
+ * whose mrb_get_args format has no ':' (and as the arity check counts them). */
+void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw);
 /* The lowered module's block dispatcher. mrbbc_yield supplies the closure's self in argv[0]. */
 void mrbbc_user_yield(MV *ret, const MV *blk, MV *argv, long argc);
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
@@ -220,8 +224,10 @@ void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc);
 /* Borrow argv for the lifetime of mrbbc_run. ARGV is made lazily and remains a GC root. */
 void mrbbc_set_args(int argc, char **argv);
 void mrbbc_getglobal(MV *dst, const char *name);
-/* The optional hosted adapter (MRBBC_LIBUV=1); unsupported forms raise, never silently use libc I/O. */
-void mrbbc_host_send(MV *dst, const MV *recv, const MV *args, long argc, const char *name);
+/* argv[0].name(argv[1..argc]) for the host's objects: the standard streams' write, print, puts, << and flush (through
+ * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
+ * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
+void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
@@ -374,7 +380,7 @@ enum mrbbc_str_chomp { MRBBC_S_CHOMP, MRBBC_S_CHOMP_BANG, MRBBC_S_CHOP, MRBBC_S_
 enum mrbbc_str_mut { MRBBC_S_STRIP, MRBBC_S_LSTRIP, MRBBC_S_RSTRIP, MRBBC_S_STRIP_BANG, MRBBC_S_LSTRIP_BANG,
                      MRBBC_S_RSTRIP_BANG, MRBBC_S_DOWNCASE, MRBBC_S_UPCASE, MRBBC_S_CAPITALIZE, MRBBC_S_SWAPCASE,
                      MRBBC_S_DOWNCASE_BANG, MRBBC_S_UPCASE_BANG, MRBBC_S_CAPITALIZE_BANG, MRBBC_S_SWAPCASE_BANG };
-enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX };
+enum mrbbc_str_idx { MRBBC_S_BYTESLICE, MRBBC_S_INDEX, MRBBC_S_RINDEX, MRBBC_S_FIND_INDEX };
 /* center, ljust and rjust (mrbbc_str_justify; the codes of mrb_lower.cpp): n is 1 (the width) or 2 (the width and a pad) */
 enum mrbbc_str_just { MRBBC_S_CENTER, MRBBC_S_LJUST, MRBBC_S_RJUST };
 void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
@@ -499,7 +505,7 @@ enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_D
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
-                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG };
+                      MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -508,7 +514,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
                        MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
                        MRBBC_X_CPX_POLAR, MRBBC_X_CPX_RECT,
-                       MRBBC_X_STEP };
+                       MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
@@ -569,14 +575,15 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name);
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits);
 /* round(half: mode) and round(digits, half: mode): key and mode are the call's keyword and its value */
 void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const MV *key, const MV *mode);
-/* print of the main object: each argument's to_s, no separator, no newline */
-void mrbbc_kernel_print(const MV *argv, long argc);
+/* print of the main object: each argument's to_s, no separator, no newline (or $stdout's print once the program set it;
+ * argv[0] is replaced by it) */
+void mrbbc_kernel_print(MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
 
-/* Kernel#puts of argv[1..n] (argv[0] is self): see mrbbc_puts in mrbrt.c. */
-void mrbbc_puts(const MV *argv, long n);
+/* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
+void mrbbc_puts(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
@@ -724,6 +731,11 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
 void mrbbc_bigint_lit(MV *dst, const unsigned char *rec, long len);
 void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
+/* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
+void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
+/* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional
+ * arguments (nargs, at most one), kw the keyword pairs (nkw pairs, key then value). The result is the receiver. */
+void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, const MV *kw, long nkw);
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
 /* Class.new(superclass): 1 when recv is the class Class (so new makes a class), else 0; and the new anonymous class (named
  * by its first constant assignment) with that superclass (Object for Class.new without one) */
@@ -738,6 +750,7 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv);
 /* Struct.new of literal members: the class (mrbbc_struct_new), then each member's reader and writer (mrbbc_struct_member). */
 void mrbbc_struct_new(MV *dst);
 void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, const char *ivar, long get_id, long set_id);
-/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). */
+/* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
+ * (blk nil; a reading mode only) the value is that IO, open. */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
 #endif /* MRBBC_MRBRT_H */

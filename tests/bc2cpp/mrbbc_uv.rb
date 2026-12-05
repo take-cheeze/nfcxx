@@ -100,6 +100,21 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     $stdout.write([read_ok, write_ok, reader.path == ARGV[0], writer.path == ARGV[1], [reader, writer].map(&:path) == ARGV,
                    File.read(ARGV[1]) == "path bytes"].inspect)
   RUBY
+  # File.open without a block (rpg-maker-clone's `LCF::MapUnit.new(File.open(path))`): the IO itself, read whole or by length.
+  # The program defines an open of its own (as mruby-stringio's StringIO.open), so File.open is looked up first.
+  open_io = fixture.call('open_io', <<~'RUBY')
+    class Opener
+      def open(x)
+        x
+      end
+    end
+    raise 'Opener#open' unless Opener.new.open(1) == 1
+    io = File.open(ARGV[0])
+    rb = File.open(ARGV[0], "rb")
+    head = rb.read(4)
+    $stdout.write([io.path == ARGV[0], head.bytes, head.encoding.to_s, rb.read(0), rb.read(3).bytes, rb.read(1 << 20).bytesize,
+                   rb.read(1), rb.read(0), rb.read, rb.read(nil), io.read.bytesize, io.read, io.read(2)].inspect)
+  RUBY
   path_mutation = fixture.call('path_mutation', <<~'RUBY')
     original = String.new(ARGV[0])
     path = String.new(original)
@@ -109,6 +124,23 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     $stdout.write(File.read(original))
   RUBY
+  # IO#each_line of a File.open's IO (rpg-maker-clone's ini reader): the lines it has not read, then nothing is left
+  file_lines = fixture.call('file_lines', <<~'RUBY')
+    lines = []
+    rest = File.open(ARGV[0], "r") do |file|
+      file.each_line { |line| lines << line }
+      file.each_line { |line| lines << :again }
+      file.read
+    end
+    chomped = []
+    File.open(ARGV[0]) { |file| file.each_line(chomp: true) { |line| chomped << line } }
+    title = File.open(ARGV[0]) do |file|
+      file.each_line { |line| break line[10..-1] if line.start_with?("GameTitle=") }
+    end
+    $stdout.write([lines, rest, chomped, title].inspect)
+  RUBY
+  lines_file = File.join(dir, 'lines.ini')
+  File.write(lines_file, "[RPG_RT]\r\nGameTitle=Quest\n\nlast")
   predicates = fixture.call('predicates', <<~'RUBY')
     $stdout.write([File.exist?(ARGV[0]), File.file?(ARGV[0]), File.directory?(ARGV[0]), Dir.exist?(ARGV[0]),
                    File.exist?(ARGV[1]), File.file?(ARGV[1]), File.directory?(ARGV[1]), Dir.exist?(ARGV[1]),
@@ -137,6 +169,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'write_stdin' => ['$stdin.write("no")', 'IOError'],
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
     'host_new' => ['File.new', 'NotImplementedError'],
+    'missing_open' => ['File.open(ARGV[0])', 'Errno::ENOENT'],
+    'open_write' => ['File.open(ARGV[0], "w")', 'NotImplementedError'],
+    'read_negative' => ['File.open(ARGV[0]).read(-1)', 'ArgumentError'],
     'path_receiver' => ['Object.new.path', 'NoMethodError']
   }
   %w[8 4 16].each do |value|
@@ -156,7 +191,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
-     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]]].each do |src, name, args2|
+     [open_io, "open_io#{value}", [rom_file]],
+     [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
+     [file_lines, "file_lines#{value}", [lines_file]]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
@@ -173,10 +210,11 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
       check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'
     end
-    src = fixture.call('unhosted', '$stdout.write("no")')
+    # without libuv the standard streams' output goes through stdio, as Kernel#puts does; their input and files need the host
+    src = fixture.call('unhosted', '$stdout.write("ok")' + "\n" + '$stdin.read')
     exe = build.call(value, "unhosted#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
-    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out.empty? && err.include?('MRBBC_LIBUV=1'))
+    check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_LIBUV=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"
