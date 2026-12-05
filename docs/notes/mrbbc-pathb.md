@@ -226,6 +226,21 @@ refused ("a rescue across the regions of an ensure").
 Both together (one census run on the merged tree): 182 files without a refusal; 15291 refusals in 5201 functions: 20 own
 forms, 1126 mruby core, 2580 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146).
 
+Lowered next, from the mruby core names (see "Mruby core builtins of the Discourse census"): `Exception#backtrace` (33 SEND0)
+and `exception` (12), `reverse_each` without a block (12), `clamp` (10), `truncate` (26: of one argument, most of them
+ActiveSupport's String#truncate, which is a NoMethodError at run time, as any builtin's other receivers; of two,
+Onebox's helper, an arity error below), `select!`, `keep_if` and `filter!` with a block (10), `merge!` with keyword pairs
+(8), IO's `close`, `closed?` and `rewind` (47), and the counts outside an arity of one class's builtin
+(`mrbbc_arity_fail`): `key` without an argument (25, a record's or a gem's key; Hash#key takes one) and `ancestors` with
+one (9, Nokogiri's selector form). Before them: 182 files without a refusal; 15291 refusals in 5201 functions (mruby core 1126, mrbbc's own 1146).
+After them: 185 files without a refusal; 15099 refusals in 5158 functions: 20 own forms, 935 mruby core, 2579 CRuby core,
+9197 Discourse, 2368 external (mrbbc's own: 955). Left of those names: `truncate` and `key` with keyword arguments (9 and 1:
+ActiveSupport's `truncate(n, separator:)` and a gem's `key(builder:)`, which no mruby builtin takes), the self calls
+(`fetch` 8, `backtrace` 1, `key` 1: the program's own methods of those names, defined in other files), a `def backtrace`
+in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby or CRuby), and `select` with arguments
+(32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
+errors).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -717,7 +732,10 @@ inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` 
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
 length bytes (a binary String; nil at the end for a positive length). A writing mode without a block raises
-NotImplementedError, and other modes are refused. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
+NotImplementedError, and other modes are refused. `close` closes such an IO (a read, a write or a rewind after it is
+IOError; a second close is nil), `closed?` tells, and `rewind` (0) makes a reading IO's whole content readable again (a
+writing one's raises NotImplementedError); a standard stream's `closed?` is false, and its `close` and `rewind` raise
+NotImplementedError. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
@@ -768,7 +786,8 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. Not done: ensure, retry inside a block, exception `inspect`,
-backtraces, the `Exception` API beyond `message`, and Struct beyond the above.
+backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
+beyond `message`, `backtrace` and `exception`, and Struct beyond the above.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -1609,6 +1628,42 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 - `File.extname` and `File.basename` of one path. `File` is a constant without the libuv runtime too (its I/O still raises
   NotImplementedError there).
 
+### Mruby core builtins of the Discourse census (`mrbbc_core_more`)
+
+Builtins the Discourse census named most among the refused mruby core methods, on the receivers they have in mruby (any
+other receiver is NoMethodError at run time, as with every builtin here; a name the program defines dispatches first):
+
+- `Exception#backtrace`: an Array of Strings. Every exception object the runtime makes is a raised one (`mrbbc_rescue_class`;
+  `Exception.new` is not lowered), and the runtime keeps no source locations, so the Array has one String, the program's
+  name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
+- `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
+  (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
+  no backtrace). A class receiver (`ArgumentError.exception`) is the construction that is not lowered (NotImplementedError).
+- `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
+  last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
+  iterators here give the Enumerator's `to_a`; a Range's raises NotImplementedError.
+- `Comparable#clamp(min, max)` and `clamp(range)` of an Integer, a Float or a String (CRuby's `cmp_clamp`: nil is no bound,
+  `min argument must be less than or equal to max argument`, `cannot clamp with an exclusive range`, `wrong argument type
+  X (expected Range)`, and `comparison of X with Y failed`, with Y by its inspect for nil, true, false, an Integer, a
+  Symbol or a Float, as `rb_cmperr`); the pinned mruby has no clamp, so `clamp_values.want` and `rterr/clamp_*.want` are
+  CRuby's. An object's clamp (its `<=>`) raises NotImplementedError.
+- `Integer#truncate(ndigits)` and `Float#truncate(ndigits)`: an Integer is itself for ndigits >= 0, and is cut toward zero to
+  a multiple of `10 ** -ndigits` (0 past 18 digits) otherwise; a Float is truncated to an Integer and then so for ndigits
+  <= 0, and for ndigits > 0 it is CRuby's `rb_float_floor` (positive) or `rb_float_ceil` (negative): the Float itself when it
+  has no more digits than ndigits, 0.0 when ndigits cuts them all, else the scaled product's floor (ceil), corrected by one
+  unit when the product rounded across it (`0.29.truncate(2)` is 0.29; the pinned mruby's is 0.28, so
+  `truncate_digits.want` is CRuby's). A Bignum's to negative digits raises NotImplementedError. truncate takes 0..1
+  arguments: more is mruby's ArgumentError (`mrbbc_arity_fail`), as `Hash#key` without its argument and
+  `Module#ancestors` with one are.
+- `select!`, `keep_if` and `filter!` of an Array or a Hash with a block: the entries the block is falsy for are removed in
+  place (a Hash's block gets the key and the value); `select!` and `filter!` give nil when none was removed, `keep_if` the
+  receiver. A frozen receiver is FrozenError before the block runs, and a `break` keeps the entries not visited yet, as
+  CRuby's (the pinned mruby's select! replaces the receiver only at the end; `keep_if_select_bang.want` is CRuby's).
+- `Hash#merge!` with keyword pairs and no positional argument (`h.merge!(db: 1)`, and `merge!(**h)`): the pairs are set into
+  the receiver, as `merge` with keyword pairs builds its other Hash.
+- `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
+  exception objects, Struct and File.open".
+
 ### Optcarrot's native route
 
 `tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
@@ -2245,6 +2300,10 @@ core's.
   arguments give nil and `alias_method` the new name's Symbol, where the pinned mruby gives the singleton class. A
   constant set in a `class << self` body is read as CRuby reads it (the body and its methods, not `Outer::X` or a class
   method defined outside the body, which mruby's lookup also reaches).
+- **Backtraces and blockless reverse_each.** `Exception#backtrace` is an Array of one String, the program's name, where
+  mruby and CRuby list the raising method's caller frames as `file:line` entries; a program can count on an Array of
+  Strings, not on its entries. `reverse_each` without a block is an Array (the elements from the last), not an Enumerator,
+  so its inspect and class differ.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 
