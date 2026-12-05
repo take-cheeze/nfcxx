@@ -116,19 +116,40 @@ A lowered program calls such a method when its name is listed as a native name: 
 for bc2cpp, or `--native-method=NAME` for `build/mrbbc/mrbbc_lower`. A `new` of the class calls native `initialize` only
 when `initialize` is listed. Listed names also work in implicit self calls, including calls with blocks and forwarded
 block parameters; `print` and `puts` are the exception: listed, a call without a receiver stays `Kernel#print` or `puts`
-unless the program defines the name. Forwarding also works through loops and splatted positional arguments.
+unless the program defines the name. Ruby `print`/`puts` definitions dispatch on the receiver;
+an unrelated class defining them does not disable implicit Kernel output. Forwarding also works through loops and splatted positional arguments.
 Native methods can read their original arguments with `mrb_get_argc` and `mrb_get_argv`.
-A send of a listed name with keyword arguments is refused. The embedding defines the class
+A send of a listed name with keyword arguments passes them as mruby's C API passes them to a function whose
+`mrb_get_args` format has no `:`: their Hash is one more, last, argument (an `H` or `o`), counted by the arity check as
+mruby counts it; an empty `**h` gives none. A Ruby `initialize` behind a listed `new` (no native `new` for the class)
+still takes them as keywords. `tests/bc2cpp/mrbbc_native_kwargs.rb` checks both. The embedding defines the class
 before the program's top level runs. `tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh` is an example: a Ruby
 program calls a native class, and its output is checked.
 
-Not supported yet, and refused or raised as NotImplementedError: keyword arguments of a native method, floats, methods of
+Not supported yet, and refused or raised as NotImplementedError: the `:` specifier of `mrb_get_args`, floats, methods of
 core classes other than Object, arguments after a rest parameter, and `Proc` objects made in C. The native methods are not
 reached by the dynamic `send` of a name the program does not list. `mrb_data_object_alloc` keeps its pointer in an instance
 variable named `__nfcx_data`. `mrb_get_args` copies a String argument for `z` and `s`, and that copy is not freed.
 
 Checks: `tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh` (21 checks, value layouts 8, 4 and 16, and with
 `NATIVE_GC_STRESS=1`, which collects at every allocation) runs in `tests/mrbbc/runtime/run.sh`.
+
+### rpg-maker-clone census
+
+`bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals]` lowers the whole closed
+world of the pinned rpg-maker-clone (tests/bc2cpp/fetch.sh; it skips when the checkout is absent) with
+`mrbbc_lower --report-all` and prints the summary and the refusals grouped by reason; `--max-refusals N` fails above N.
+The program is mruby-stringio's mrblib and `closed_world_mrblib_srcs(world, core_gems: nil)` (bc2cpp's compiled_gems.rb)
+concatenated, compiled by the world's own mrbc (the fork's: a stock mrbc compiles `defined?(X)` to a call). The native
+methods are the names the closed build's non-core gems register (mruby-rgss without tts.cxx, mruby-lcf, mruby-stringio,
+mruby-marshal), read by bc2cpp's `extract_native_method_names` (the `mrb_define_*method*` calls, their `_id` and `_raw`
+forms, and the `MRB_MT_ENTRY` ROM tables with `MRB_SYM`, `MRB_SYM_Q/B/E` and `MRB_OPSYM`) plus `mrb_define_alias`'s new
+names and owners such as `M->array_class`; the closed build's Class.new wrapper (a re-registration of the core `new`) is
+left out. It is not in CI: the world is fetched only by the jobs that run the worlds.
+
+At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 4806 functions: 16 `reduce` and 1
+`find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
+and `to_enum` (StringIO#each without a block).
 
 ### Discourse boot discovery
 
@@ -314,6 +335,19 @@ standard-stream `write(string)`, `File.read(path)`, `File.write(path, string)`, 
 `File.directory?`, `File.executable?` and `Dir.exist?`. Reads and writes preserve binary bytes. `ARGV` is one shared,
 mutable, rooted array; custom embedding drivers supply the borrowed process arguments with `mrbbc_set_args` before
 `mrbbc_run`. `ARGV` and the program-name globals do not require libuv.
+
+The standard streams do not require it either for output: `$stdout`/`$stderr` (and `STDOUT`/`STDERR`) are IO objects
+whose `puts` (Kernel#puts's lines, any count of arguments), `print` and `write` (each argument's `to_s`; `write` gives the
+byte count), `<<` (gives the stream) and `flush` (gives the stream) go through stdio, or through libuv in the hosted build;
+a splat of the arguments (`@io.write(*args)`) is lowered too (`mrbbc_host_send`, whose argument vector holds the receiver
+first). Only `$stdin.read` needs the host. The program may assign `$stdin`, `$stdout` and `$stderr` (`SETGV`): the global
+then reads as the value it set, any value, while `STDOUT` and `STDERR` stay the streams. rpg-maker-clone's
+`RGSS::ErrorReport.install` does `$stderr = Tee.new($stderr)`, a class of its own with `write`, `print`, `puts`, `<<` and
+`flush` that records the lines and forwards them; `$stderr.puts` is then the Tee's (a program method found first, the
+stream's builtin otherwise). Kernel#puts and print write `$stdout`, as mruby's do: once the program has set `$stdout` to
+another value, they call its `puts` or `print` (`stdout_redirect`; a program method, so the unwind check follows them).
+A self call of `puts` or `print` in a program that defines the name on some class (the Tee's) finds self's method of the
+name when it has one (`mrbbc_find_any`) and is Kernel's otherwise. `stdio_tee.rb` covers these.
 
 For example, compile the unchanged state library with an entry that consumes process arguments and binary stdin,
 writes records to the file named by its first argument, copies them to stdout, and reports checks on stderr:
@@ -599,7 +633,10 @@ numbers fixed by the lowering, as attr_accessor's are), and `new` takes the memb
 many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
 inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
-`File#path` returns the original path before and after close; `::File` resolves the hosted class. Other modes and a blockless open are refused.
+`File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
+`File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
+length bytes (a binary String; nil at the end for a positive length). A writing mode without a block raises
+NotImplementedError, and other modes are refused. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
@@ -882,10 +919,25 @@ program is `mrb_irep_0`, as before). `argv[0]` is self and `argv[1..argc]` are t
 copies them into R(1)..R(n), n the method's required and optional parameters, and sets the other registers to nil. `argc`
 is the count at the call site (a constant of the SEND, or the count of a runtime call), which the optional parameters need.
 `blk` is the block the call gave, or a nil value. The signature gained a `kw` argument (`long`, 1 when the call gave
-keyword arguments; the hash is then `argv[argc+1]`; `%4`). A method's ENTER must be its first instruction and must not have
-a block parameter (bit 0) only when the body never reads its register (`block_param_unread`: mruby copies it into the
-parameter's local with MOVE, which is allowed, and any other read, such as `b.call` or `return b`, is refused); `**`
-(aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block with a `&nil` parameter is refused.
+keyword arguments; the hash is then `argv[argc+1]`; `%4`). A method's ENTER must be its first instruction. A method's block
+parameter (`def m(&b)`, bit 0) is the block the call gave, in the parameter's register from the prologue on (`blk`, or nil
+when the call gave none): an ordinary value the body may test (`b.nil?`), call (`b.call(args)`, a yield of the block when
+the register holds it; on any other register, such as an instance variable read later, the value's call,
+`mrbbc_call_any`), pass on (`h(&b)`), return or keep in an instance variable, and that its blocks read as an outer local
+(`xs.sort { |a, b| cmp.call(a, b) }`). The block outlives the call: a closure is a heap object, and the frame of a function
+that makes one is on the heap, owned by its closures (`makes_frame_closure`, `mrbbc_clo_own_top`), so a block kept in an
+instance variable and called after its method returned, with collections in between, still reads its creator's locals
+(`blk_param_proc.rb`, under `MRBBC_GC_THRESHOLD=1` in the suite's GC run). A block given as `&:name` is the Symbol in the
+register: `b.call(x)` on the register runs the method (as a yield does), and a call of a copy of it is refused at run time
+(NoMethodError: the runtime has no Proc of a Symbol). A block's own block parameter is refused when its body reads it
+(`block_param_unread`); `**` (aspec bit 1) and `&nil` (bit 23) are lowered, and any other parameter is too. A block with a
+`&nil` parameter is refused.
+
+A method of a builtin name defined on the core class of a primitive value (rpg-maker-clone's `class Array; def
+sort(&block)` and `sort!`, which normalize the comparator before calling a native sorter) replaces the builtin for that
+class: an explicit call's lookup (`mrbbc_find_send`, and send's `mrbbc_find_any`) takes the class's own method of the
+name before the builtin (`core_override`), and only the class's own: Object's or a module's method of a builtin name does
+not take the builtin's place (`blk_param_reopen.rb`).
 
 Parameters (vm.c's ENTER, mruby 4.0's layout): the required, optional, rest and post parameters fill R(1..len) in that
 order (len = req+opt+rest+post); with keyword parameters the keyword hash is R(len+1); the block slot is R(len+kd+1). The
@@ -978,7 +1030,11 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   use it. An explicit receiver that reaches a top-level def (Object's, private in mruby) is a NoMethodError.
 - `TCLASS a`: R[a] = Object at the top level, the class body's self in a class body (a method or a block is refused).
 - `TCLASS a; METHOD a+1 c; DEF a b` is mrbc's def of a body past child 255 (TDEF has one byte for c), lowered as `TDEF a b c`.
-  `METHOD` and `DEF` in any other sequence are refused.
+- `SCLASS a; METHOD a+1 c; DEF a b` is the same for a `def obj.b` (SDEF) past child 255, lowered as `SDEF a b c` (R[a] is obj).
+- A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
+  splat included (an instance's self gives NoMethodError).
+  `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
+  body, are refused.
 - `attr_reader`, `attr_writer` and `attr_accessor` of literal symbols in a class body define one generated method per
   accessor on the class (`mrbbc_def_in`, 0 or 1 argument), which reads or sets the instance variable; the call gives nil.
 - `attr_reader`, `attr_writer` and `attr_accessor` of names known only at run time (other arguments in a class body, a
@@ -1180,9 +1236,10 @@ Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was 
 - A pending return that no frame takes is impossible in this subset: a block is only yielded during the call of the
   method it is passed to, so its home is on the stack while the block runs.
 
-Lifetime: a closure is valid while its frame is alive. A block is passed to a method and yielded there, and the program
-has no way to keep it (a block parameter is refused when the body reads it), so no closure outlives its frame. This is the producer's reading,
-and a program that kept a block would make the closure dangle.
+Lifetime: a closure is a heap object, and the frame of a function that makes a block is a heap frame owned by its closures
+(`makes_frame_closure`), so a closure the program keeps (a method's block parameter stored or returned, a Hash default
+proc) keeps the frames it reads alive; the collector traces them. A block may be called after its home returned; a
+`return` or `break` out of it then has no frame to take it.
 
 Refused by name (exit 3, `refused: opcode NAME is not lowered yet (pc N)`): every other opcode, `LOADL` of a bigint past 64 bits (`LOADL` never holds a string: mruby compiles a
 string literal to `STRING`), and a main program with a catch table. In particular `SENDB` of a name the program does not
@@ -1191,7 +1248,7 @@ block of a class body (see above), `BREAK` outside a block), `GETUPVAR`/`SETUPVA
 cases above, `BLKPUSH` at a level other than those above (a yield in a block of depth 3, or in a block of depth 2 that names
 the block between), any other method name, `ASET`,
 `APOST`, `SYMBOL` (a quoted symbol), `LOADSYM` of a name with a NUL byte, a global variable that is special (`$~`, `$1`, ...), `TCLASS` and
-`CLASS` in a method or a block, a method or block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
+`CLASS` in a method or a block, a block with a block parameter (`&b`) that its body reads, a block with a `&nil` parameter, a method definition
 whose name is not plain and not an operator, a `def` inside a method or a block, a splat of keyword arguments with a splat of arguments, `ARGARY` other than the parameters of a method (or of a block a method
 makes, at level 1 or 2), with rest, post or keyword parameters, and `ENTER` with such parameters are refused. A keyword or
 splat call to a builtin method (`first(n: 1)`, `new(*a)`) is refused.
@@ -1520,6 +1577,25 @@ CRuby's where the pinned mruby differs or has no such method):
   `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
   before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+
+The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
+
+- `reduce` and `inject`, of an Array, a Hash (its `[key, value]` pairs, which a block destructures) or an Integer Range:
+  `reduce { |acc, x| }`, `reduce(init) { |acc, x| }` and a Symbol block (`reduce(&:+)`) (`mrbbc_blk_misc`), and the
+  blockless `reduce(:sym)` and `reduce(init, :sym)` (`mrbbc_send_more`; the operator may be a String too). Without a start
+  the first element is the start, and an empty receiver gives nil. A named method is the program's method of an instance,
+  else a builtin operator (`+ - * / % ** & | ^ <=> < <= > >= == != >> <<`); another name raises NotImplementedError, and a
+  start that is no Symbol or String is CRuby's TypeError. `reduce_forms.rb`, `rterr/reduce_not_symbol.rb`.
+- `find_index { |x| }` and `find_index(value)` of an Array, a Hash (its pairs) or an Integer Range (`mrbbc_find_index_blk`,
+  `mrbbc_str_idx`); `index { }` and `index(value)` of an Array were lowered already. `reduce_forms.rb`.
+- `String#each_line { |line| }`, `each_line(sep) { }` (a String separator; nil yields the whole String; `""` is CRuby's
+  paragraph mode, whose run of newlines ends a paragraph keeping two of them) and `chomp: true` (each line without its
+  separator; with `"\n"` a `"\r\n"` goes too), as `rb_str_enumerate_lines`; the lines keep their separator otherwise, come
+  from a copy of the receiver, and the value is the receiver (`mrbbc_each_line`). A limit argument is a NotImplementedError,
+  a separator of another class CRuby's TypeError. With the libuv runtime, `each_line` of a `File.open` block's IO yields the
+  lines of the content it has not read yet (then nothing is left to read). `each_line_forms.rb`, `each_line_chomp.rb`
+  (CRuby's, as the pinned mruby has no `chomp:` and keeps every newline of a paragraph), `rterr/each_line_sep_type.rb`,
+  `tests/bc2cpp/mrbbc_uv.rb`.
 
 ### Complex
 

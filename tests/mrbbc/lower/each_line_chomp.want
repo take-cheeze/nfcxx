@@ -1,0 +1,1 @@
+[["a", "b", "c"], ["a", "b", "", "c"], ["a\n\n", "b\n"], ["a", "b"], ["\n\n", "abc"], ["a\r\n\r\n", "b"], ["a\n"], ["k\n", "l\n"], "unknown keyword: :strip"]
