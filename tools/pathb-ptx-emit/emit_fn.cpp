@@ -253,7 +253,13 @@ void Fn::release() {
   prologue_.shrink_to_fit();
 }
 
-void Fn::label(const std::string &l) { lines.push_back(l + ":"); }
+void Fn::label(const std::string &l) {
+  lines.push_back(l + ":");
+  // a label is where paths meet (an else, the end of an if, a loop's head and exit): what a slot held on one path (a value
+  // plus a constant, see add_regs) is forgotten. A let's register is set once, so its facts hold past it.
+  for (const std::string &r : add_slot_regs) add_regs.erase(r);
+  add_slot_regs.clear();
+}
 
 std::string Fn::named_label(const std::string &name) {
   auto it = named_labels_.find(name);
@@ -573,6 +579,7 @@ void Fn::stmt(const Node &s) {
       return;
     }
     std::string dest = ir_reg(at(s, 1).text, ty);
+    add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
     rval(at(s, 3), dest, ty);
     canon(dest, ty);
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && shared_regs.count(regs.at(at(s, 3).text).ptx))
@@ -593,6 +600,35 @@ void Fn::stmt(const Node &s) {
       return true;
     };
     if (long long v = 0; fold_int_op(at(s, 3), const_operand, v)) const_regs[dest] = v;
+    // an int that is a value plus a constant (wadd or wsub; the constant a literal or a counter of an unrolled copy): an
+    // element address through it is the value's moved by the constant times the element size (lower_mem's index), so
+    // the load takes the constant as its offset, as nvcc's code does (llama.cpp's get_int_b2 reads x16[2*i + 1] beside
+    // x16[2*i], and mul_mat_vec_q's iqs + i in each unrolled copy). The sum may not wrap: signed overflow is undefined in
+    // CUDA C++ (--index-fold=off keeps the wrapping sum). A register a set changes is not used.
+    if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && !set_target(at(s, 1).text)) {
+      // a copy of a register: the copy is what the register is
+      if (auto a = add_regs.find(regs.at(at(s, 3).text).ptx); a != add_regs.end()) add_regs[dest] = a->second;
+    }
+    if (set_target(at(s, 1).text)) add_regs.erase(dest);
+    if (g_index_fold && (head_of(at(s, 3)) == "wadd" || head_of(at(s, 3)) == "wsub")) {
+      const Node &rv = at(s, 3);
+      if (rv.items.size() == 4 && ty.kind == "int" && ty.is_signed && ty.size == 4 && !set_target(at(s, 1).text)) {
+        long long k = 0;
+        const Node *other = nullptr;
+        if (const_operand(rv.items[3], k)) other = &rv.items[2];
+        else if (head_of(rv) == "wadd" && const_operand(rv.items[2], k)) other = &rv.items[3];
+        if (other && other->kind == Node::Atom && regs.count(other->text) && !set_target(other->text) &&
+            !const_regs.count(regs.at(other->text).ptx)) {
+          if (head_of(rv) == "wsub") k = -k;
+          std::string base = regs.at(other->text).ptx;
+          if (auto b = add_regs.find(base); b != add_regs.end()) {
+            k += b->second.second;
+            base = b->second.first;
+          }
+          add_regs[dest] = {base, k};
+        }
+      }
+    }
     // a pointer to a struct: the struct's alignment (from the module's aggregate table) is the object's
     if (head_of(at(s, 2)) == "ptr" && at(s, 2).items.size() == 2) {
       const Node &pointee = at(s, 2).items[1];

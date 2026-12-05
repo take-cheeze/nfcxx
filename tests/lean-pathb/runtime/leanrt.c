@@ -829,27 +829,35 @@ void leanrt_cli_args(LO *dst, LO *argv) {
   *dst = head;
 }
 
-void leanrt_io_read_file(LO *dst, LO *argv) {
-  LO path_obj = argv[0], world = argv[1];
+static void make_io_error(LO *dst, LO world) {
+  const char *msg = strerror(errno);
+  LO emsg = new_str(msg, (long)strlen(msg), "", 0);
+  Ctor *err = (Ctor *)malloc(sizeof(Ctor) + sizeof(LO));
+  Ctor *res = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
+  if (!err || !res) leanrt_panic("out of memory");
+  err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->tag = 18; err->nfields = 1; err->fields[0] = emsg;
+  res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->tag = 1; res->nfields = 2;
+  res->fields[0] = (LO)(uintptr_t)err;
+  res->fields[1] = world;
+  leanrt_inc(&res->fields[1]);
+  *dst = (LO)(uintptr_t)res;
+}
+
+static const char *path_str_of(LO path_obj, const char *what) {
   if (is_kind(path_obj, LEANRT_CTOR)) {
     Ctor *c = (Ctor *)(uintptr_t)path_obj;
     if (c->nfields >= 1) path_obj = c->fields[0];
   }
-  if (!is_kind(path_obj, LEANRT_STRING)) leanrt_panic("IO.FS.readFile on a non-String path");
-  const char *path = str_chars(path_obj);
+  if (!is_kind(path_obj, LEANRT_STRING)) leanrt_panic(what);
+  return str_chars(path_obj);
+}
+
+void leanrt_io_read_file(LO *dst, LO *argv) {
+  LO path_obj = argv[0], world = argv[1];
+  const char *path = path_str_of(path_obj, "IO.FS.readFile on a non-String path");
   FILE *fp = fopen(path, "rb");
   if (!fp) {
-    const char *msg = strerror(errno);
-    LO emsg = new_str(msg, (long)strlen(msg), "", 0);
-    Ctor *err = (Ctor *)malloc(sizeof(Ctor) + sizeof(LO));
-    Ctor *res = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
-    if (!err || !res) leanrt_panic("out of memory");
-    err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->tag = 18; err->nfields = 1; err->fields[0] = emsg;
-    res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->tag = 1; res->nfields = 2;
-    res->fields[0] = (LO)(uintptr_t)err;
-    res->fields[1] = world;
-    leanrt_inc(&res->fields[1]);
-    *dst = (LO)(uintptr_t)res;
+    make_io_error(dst, world);
     return;
   }
   if (fseek(fp, 0, SEEK_END) != 0) leanrt_panic("IO.FS.readFile fseek failed");
@@ -868,6 +876,142 @@ void leanrt_io_read_file(LO *dst, LO *argv) {
   LO str = (LO)(uintptr_t)s;
   make_ok(dst, &str, &world);
   leanrt_dec(&str);
+}
+
+void leanrt_io_write_file(LO *dst, LO *argv) {
+  LO path_obj = argv[0], content = argv[1], world = argv[2];
+  const char *path = path_str_of(path_obj, "IO.FS.writeFile on a non-String path");
+  if (!is_kind(content, LEANRT_STRING)) leanrt_panic("IO.FS.writeFile with non-String content");
+  FILE *fp = fopen(path, "wb");
+  if (!fp) {
+    make_io_error(dst, world);
+    return;
+  }
+  long len = str_len(content);
+  if (len > 0) fwrite(str_chars(content), 1, (size_t)len, fp);
+  fclose(fp);
+  LO unit = LEANRT_BOX(0);
+  make_ok(dst, &unit, &world);
+}
+
+/* Std.HashMap / Std.HashSet helpers backed by CoW Arrays. */
+static int beq_match(LO beq, LO a, LO b) {
+  if (beq == 0 || LEANRT_IS_SCALAR(beq)) {
+    if (a == b) return 1;
+    if (is_kind(a, LEANRT_STRING) && is_kind(b, LEANRT_STRING)) {
+      return str_len(a) == str_len(b) && memcmp(str_chars(a), str_chars(b), (size_t)str_len(a)) == 0;
+    }
+    return 0;
+  }
+  LO eq = 0;
+  LO args[2] = { a, b };
+  leanrt_apply(&eq, &beq, 2, args);
+  return LEANRT_IS_SCALAR(eq) && LEANRT_UNBOX(eq) != 0;
+}
+
+void leanrt_hashmap_empty(LO *dst, LO *argv) {
+  (void)argv;
+  LO z = LEANRT_BOX(0);
+  leanrt_array_mk_empty(dst, &z);
+}
+
+void leanrt_hashmap_insert(LO *dst, LO *argv) {
+  LO beq = argv[0], map = argv[1], key = argv[2], val = argv[3];
+  Arr *a = arr_of(map);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    if (beq_match(beq, pair->fields[0], key)) {
+      leanrt_inc(&map);
+      Arr *u = arr_unshare(a, 0);
+      LO np = 0;
+      leanrt_ctor2(&np, 0, &key, &val);
+      leanrt_dec(&u->data[i]);
+      u->data[i] = np;
+      *dst = (LO)(uintptr_t)u;
+      return;
+    }
+  }
+  leanrt_inc(&map);
+  Arr *u = arr_unshare(a, a->size + 1);
+  LO np = 0;
+  leanrt_ctor2(&np, 0, &key, &val);
+  u->data[u->size++] = np;
+  *dst = (LO)(uintptr_t)u;
+}
+
+void leanrt_hashmap_get_opt(LO *dst, LO *argv) {
+  LO beq = argv[0], map = argv[1], key = argv[2];
+  Arr *a = arr_of(map);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    if (beq_match(beq, pair->fields[0], key)) {
+      leanrt_ctor1(dst, 1, &pair->fields[1]);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_hashmap_get_d(LO *dst, LO *argv) {
+  LO beq = argv[0], map = argv[1], key = argv[2], dflt = argv[3];
+  Arr *a = arr_of(map);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    if (beq_match(beq, pair->fields[0], key)) {
+      *dst = pair->fields[1];
+      leanrt_inc(dst);
+      return;
+    }
+  }
+  *dst = dflt;
+  leanrt_inc(dst);
+}
+
+void leanrt_hashmap_contains(LO *dst, LO *argv) {
+  LO beq = argv[0], map = argv[1], key = argv[2];
+  Arr *a = arr_of(map);
+  for (long i = 0; i < a->size; i++) {
+    Ctor *pair = (Ctor *)(uintptr_t)a->data[i];
+    if (beq_match(beq, pair->fields[0], key)) {
+      *dst = LEANRT_BOX(1);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
+}
+
+void leanrt_hashmap_size(LO *dst, LO *argv) {
+  Arr *a = arr_of(argv[0]);
+  *dst = LEANRT_BOX(a->size);
+}
+
+void leanrt_hashset_insert(LO *dst, LO *argv) {
+  LO beq = argv[0], set = argv[1], key = argv[2];
+  Arr *a = arr_of(set);
+  for (long i = 0; i < a->size; i++) {
+    if (beq_match(beq, a->data[i], key)) {
+      *dst = (LO)(uintptr_t)set;
+      leanrt_inc(dst);
+      return;
+    }
+  }
+  leanrt_inc(&set);
+  Arr *u = arr_unshare(a, a->size + 1);
+  u->data[u->size++] = key;
+  leanrt_inc(&u->data[u->size - 1]);
+  *dst = (LO)(uintptr_t)u;
+}
+
+void leanrt_hashset_contains(LO *dst, LO *argv) {
+  LO beq = argv[0], set = argv[1], key = argv[2];
+  Arr *a = arr_of(set);
+  for (long i = 0; i < a->size; i++) {
+    if (beq_match(beq, a->data[i], key)) {
+      *dst = LEANRT_BOX(1);
+      return;
+    }
+  }
+  *dst = LEANRT_BOX(0);
 }
 
 /* IO.sleep: sleep ms milliseconds (a scalar), then return `ok ((), world)`. EINTR retries. */

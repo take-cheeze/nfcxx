@@ -141,6 +141,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (const RegInfo *p = promoted_slot(at(x, 2))) {
       if (ty.kind == "int" && ty.is_bool) emit("setp.ne.u32 " + dest + ", " + p->ptx + ", 0;");
       else emit(field_mov(ty) + " " + dest + ", " + p->ptx + ";");
+      if (auto a = add_regs.find(p->ptx); a != add_regs.end()) add_regs[dest] = a->second;
       return true;
     }
     Operand addr = operand(at(x, 2));
@@ -212,12 +213,19 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     std::string ireg = reg_of(idx.text, idx.ty);
     i128 size = as_int(&at(x, 3));
     std::string off = fresh("rd");
-    if (reg_class(idx.ty) == "r") {
+    if (auto a = add_regs.find(ireg); a != add_regs.end() && idx.ty.kind == "int" && idx.ty.is_signed && idx.ty.size == 4) {
+      // the index is a value plus a constant (emit_fn's let): the value's element, then the constant as a byte offset
+      std::string at_ = fresh("rd");
+      emit("mul.wide.s32 " + off + ", " + a->second.first + ", " + i128_text(size) + ";");
+      emit("add.s64 " + at_ + ", " + breg + ", " + off + ";");
+      emit("add.s64 " + dest + ", " + at_ + ", " + i128_text(size * a->second.second) + ";");
+    } else if (reg_class(idx.ty) == "r") {
       emit("mul.wide.s32 " + off + ", " + ireg + ", " + i128_text(size) + ";");
+      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
     } else {
       emit("mul.lo.s64 " + off + ", " + ireg + ", " + i128_text(size) + ";");
+      emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
     }
-    emit("add.s64 " + dest + ", " + breg + ", " + off + ";");
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
     if (shared_regs.count(breg)) shared_regs.insert(dest);
     return true;
@@ -266,6 +274,13 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       expect(ty, val.ty);
       if (ty.kind == "int" && ty.is_bool) emit("selp.u32 " + p->ptx + ", 1, 0, " + val.text + ";");
       else emit(field_mov(ty) + " " + p->ptx + ", " + reg_of(val.text, ty) + ";");
+      // the slot holds what the value is (a value plus a constant: an inlined callee's index parameter)
+      if (auto a = add_regs.find(reg_of(val.text, ty)); a != add_regs.end() && val.text[0] == '%') {
+        add_regs[p->ptx] = a->second;
+        add_slot_regs.insert(p->ptx);
+      } else {
+        add_regs.erase(p->ptx);
+      }
       return true;
     }
     Operand addr = operand(at(s, 2));
