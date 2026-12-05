@@ -8382,6 +8382,9 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
     else if (strcmp(key, "force_encoding") == 0)
       ans = tag_of(&roots[0]) == MRBBC_STR;
+    else if (tag_of(&roots[0]) == MRBBC_HASH &&
+             (strcmp(key, "string") == 0 || strcmp(key, "parameters") == 0))
+      ans = 0;  /* These names belong to other builtin classes, not Hash. */
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
     else if (builtin_name(key))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
