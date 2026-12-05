@@ -1208,7 +1208,8 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
     expect(*ty, *callee->ret);
   }
   if (callee->sret && head_of(args[0]) != "sret") throw BadIR("call of " + cname + " without its sret argument");
-  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee)) {
+  if (g_inline_device && (inline_depth_ < kMaxInlineDepth || always_inline(cname)) && inline_ok(callee) &&
+      !keep_big_call(callee)) {
     inline_call(callee, x, dest);
     return;
   }
@@ -1281,6 +1282,45 @@ void Fn::call_site(const Node &x, const std::string &dest, const Ty *ty) {
 // lowering of `T a[N];` when T's default constructor does something, as llama.cpp's mma tiles of half2 do). The count and
 // the element size are constants, the constructor is a function of the module, and the destructor is null (device code
 // has no exceptions to unwind): one direct call of the constructor per element, at ARRAY + i * SIZE.
+// A callee of more than this many IR forms that a function calls at two places or more stays a call there: each inlined
+// copy is the callee's whole code (flash attention's tile kernel for a head size of 256 inlined flash_attn_tile_iter,
+// about 100K forms and 658K PTX lines after its unrolling, twice).
+constexpr size_t kBigCalleeForms = 32768;
+
+static size_t form_count(const Node &x) {
+  size_t n = x.kind == Node::List ? 1 : 0;
+  for (const Node &c : x.items) n += form_count(c);
+  return n;
+}
+
+static size_t calls_of(const Node &x, const std::string &name) {
+  size_t n = 0;
+  if (x.kind == Node::List && x.items.size() > 2 && x.items[0].kind == Node::Atom && x.items[0].text == "call" &&
+      x.items[2].kind == Node::Sym && x.items[2].sig == '&' && x.items[2].text == name)
+    n++;
+  for (const Node &c : x.items) n += calls_of(c, name);
+  return n;
+}
+
+bool Fn::keep_big_call(const Fn *callee) const {
+  auto it = big_call_.find(callee);
+  if (it != big_call_.end()) return it->second;
+  bool keep = false;
+  size_t calls = 0;
+  for (const Node *s : body_) calls += calls_of(*s, callee->name());
+  if (calls > 1) {
+    const Node *form = callee->form_.get();
+    std::unique_ptr<Node> loaded;
+    if (!form) {
+      loaded = callee->load_();
+      form = loaded.get();
+    }
+    keep = form_count(*form) > kBigCalleeForms;
+  }
+  big_call_[callee] = keep;
+  return keep;
+}
+
 bool Fn::inline_ok(const Fn *callee) const {
   if (callee->kernel) return false;
   for (size_t k = 0; k < callee->params.size(); k++)
@@ -1889,7 +1929,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     Fn *cf = found->second;
     cf->setup();
-    if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf)) {
+    if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf) || keep_big_call(cf)) {
       sra_fail(out, __LINE__);
       return;
     }

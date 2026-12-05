@@ -128,6 +128,29 @@ if [ "$status" -eq 0 ] && check_struct "$out/struct_int_mut.out"; then
 fi
 echo "struct mutant caught (interpreter exit $status)"
 
+# Inlined helpers (--inline=device): a static helper every call of which is inlined is not emitted; a helper of external
+# linkage is (the module's interface, as nvcc keeps it); a static helper of more than 32768 IR forms that the kernel calls
+# twice stays one .func with two calls (flash attention's tile kernel for a head size of 256 had two 658K-line copies
+# of flash_attn_tile_iter beside its unused .func).
+{
+  echo '(ir-module "inline_dead.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))'
+  echo '(function "small_static" (ret int) (params (param %0 "x" int)) (static) (let %1 int (wadd int %0 (const int 1))) (return %1))'
+  echo '(function "small_extern" (ret int) (params (param %0 "x" int)) (let %1 int (wadd int %0 (const int 2))) (return %1))'
+  awk 'BEGIN { printf "(function \"big_static\" (ret int) (params (param %%0 \"x\" int)) (static)"
+               for (i = 1; i < 12000; i++) printf " (let %%%d int (wadd int %%%d (const int %d)))", i, i - 1, i % 7
+               print " (return %11999))" }'
+  echo '(function "k" (ret void) (params (param %0 "out" (ptr int)) (param %1 "v" int)) (let %2 int (call int &"small_static" %1)) (let %3 int (call int &"small_extern" %2)) (let %4 int (call int &"big_static" %3)) (let %5 int (call int &"big_static" %4)) (store int %0 %5) (return))'
+} > "$out/inline_dead.ir"
+emit_ptx --kernel=k "$out/inline_dead.ir" > "$out/inline_dead.ptx"
+if ! grep -q 'small_static' "$out/inline_dead.ptx" && grep -q '^\.func (\.reg \.b32 %rv) small_extern(' "$out/inline_dead.ptx" \
+   && [ "$(grep -c '^\.func (\.reg \.b32 %rv) big_static(' "$out/inline_dead.ptx")" = 1 ] \
+   && [ "$(grep -c 'call (%r[0-9]*), big_static' "$out/inline_dead.ptx")" = 2 ]; then
+  echo "inlined helpers: dead static helper dropped, big helper called: ok"
+else
+  echo "inlined helpers: FAIL" >&2
+  exit 1
+fi
+
 # Scheduling and synchronization: every schedule of the paper's megakernel, barriers, deadlock, and the caps (ptx-interp/run_sched.sh).
 ptx-interp/run_sched.sh
 # The timing model: per-thread cycle estimates, barriers, --sms, --lat, and the range over schedules (ptx-interp/timing).
