@@ -167,6 +167,9 @@ struct Shared {
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
   std::set<const mrb::Irep *> lambda_bodies;     // the bodies of LAMBDA: their RETURN_BLK is a return from the lambda (strict procs)
   std::set<const mrb::Irep *> sclass_bodies;     // the class bodies that a `class << obj` runs: their defs are singleton methods of self
+  // the `class << self` bodies of a class (or module) body (SCLASS of a LOADSELF there): their lexical scope is the class's
+  // name and "::<<", where their constants live (mrbbc_setconst_singleton; read by mrbbc_getconst_lex)
+  std::set<const mrb::Irep *> sclass_self;
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
   std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
   bool top_return = false;                       // a block of the main program has a RETURN_BLK (the main program takes it)
@@ -1468,18 +1471,60 @@ std::vector<std::string> attr_names(const mrb::Irep &irep, const std::vector<mrb
   return names;
 }
 
+bool alias_method_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::string &fresh,
+                        std::string &old);
+
 // A call that a `class << obj` body makes on its self and that is lowered there (lower_send's sclass cases): an attr_reader,
-// attr_writer or attr_accessor of literal symbols (attr_names), or private or public with no arguments, no block and no
-// keywords, when the program defines no method of that name. first gets the index of the call's first instruction (the
-// argument-setting instructions of attr_names come before the call). Any other instruction of such a body is refused.
+// attr_writer or attr_accessor of literal symbols (attr_names), private, public or protected with no arguments, no block and
+// no keywords, or alias_method of two literal names (alias_method_names), when the program defines no method of that name.
+// first gets the index of the call's first instruction (the argument-setting instructions of attr_names come before the
+// call). The other self calls of such a body are refused (sclass_self_op).
 bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, std::size_t &first) {
   const mrb::Insn &in = insns[i];
   if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (attr_names(irep, insns, i, &first).size() != 0) return true;
   first = i;
+  std::string fresh, old;
+  if (name == "alias_method" && sh.defined.count(name) == 0 && in.op == mrb::OP_SSEND && in.args[2] == 2 &&
+      alias_method_names(irep, insns, i, fresh, old) && (plain_symbol(fresh) || operator_symbol(fresh)) &&
+      (plain_symbol(old) || operator_symbol(old)))
+    return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
-  return bare && (name == "private" || name == "public") && sh.defined.count(name) == 0;
+  return bare && (name == "private" || name == "public" || name == "protected") && sh.defined.count(name) == 0;
+}
+
+// Whether an instruction reads or acts on self, which a `class << obj` body (and a block it makes) has as the object, not as
+// its singleton class: a self call, self itself, an instance or class variable (the singleton class's), a def target or a
+// class opened in it, super. Those are refused there, except the calls sclass_call takes and, in a `class << self` body of a
+// class, a constant (mrbbc_setconst_singleton), an alias (mrbbc_alias_singleton) and the defs (singleton methods).
+bool sclass_self_op(int op) {
+  switch (op) {
+    case mrb::OP_LOADSELF: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB: case mrb::OP_GETIV:
+    case mrb::OP_SETIV: case mrb::OP_GETCV: case mrb::OP_SETCV: case mrb::OP_TCLASS: case mrb::OP_CLASS:
+    case mrb::OP_MODULE: case mrb::OP_SCLASS: case mrb::OP_EXEC: case mrb::OP_DEF: case mrb::OP_METHOD:
+    case mrb::OP_UNDEF: case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BLKPUSH: case mrb::OP_SETCONST:
+    case mrb::OP_ALIAS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The `class << obj` body a body runs with the self of: the body itself, or for a block the body its chain of blocks starts in
+// (a block's self is its creator's). nullptr when that is not a `class << obj` body.
+const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind) {
+  const mrb::Irep *b = &irep;
+  if (kind == Kind::Block) {
+    while (sh.block_ids.count(b) != 0) {
+      auto it = sh.creator.find(b);
+      if (it == sh.creator.end()) return nullptr;
+      b = it->second;
+    }
+  } else if (kind != Kind::Class) {
+    return nullptr;
+  }
+  return sh.sclass_bodies.count(b) != 0 ? b : nullptr;
 }
 
 // An attr_reader, attr_writer or attr_accessor call (SSEND, no keyword arguments) whose names are known only at run time: in a
@@ -1579,6 +1624,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   // the class or module name each register was given by a CLASS or MODULE in this body, for the EXEC that runs its body
   std::map<std::uint32_t, std::string> pending_cls;
   std::map<std::uint32_t, std::string> child_name;  // child index -> the class name its body runs under
+  std::set<std::uint32_t> sclass_child;              // the children that are `class << self` bodies (sclass_self)
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
@@ -1687,7 +1733,15 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
       child_kind[in.args[1]] = std::make_pair(Kind::Class, false);
       // `class << obj` is SCLASS R[a] then EXEC R[a] of the body: a body run this way defines singleton methods
-      if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) sh.sclass_bodies.insert(body);
+      if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) {
+        sh.sclass_bodies.insert(body);
+        // `class << self` in a class body: LOADSELF R[a]; SCLASS R[a]; EXEC R[a] (sclass_self)
+        if (kind == Kind::Class && i > 1 && insns[i - 2].op == mrb::OP_LOADSELF && insns[i - 2].args[0] == in.args[0] &&
+            sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() && sh.sclass_bodies.count(&irep) == 0) {
+          sh.sclass_self.insert(body);
+          sclass_child.insert(in.args[1]);
+        }
+      }
     }
   }
   // the lexical scope of each child: a class body runs under its own name, and a method or block under its creator's scope
@@ -1695,6 +1749,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   for (std::size_t i = 0; i < irep.reps.size(); ++i) {
     std::string scope = own_scope;
     if (child_name.count(i) != 0) scope = own_scope.empty() ? child_name[i] : own_scope + "::" + child_name[i];
+    if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0) scope = own_scope + "::<<";
     sh.lexical[&irep.reps[i]] = scope;
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
@@ -3291,12 +3346,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
 
   // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
-  // private and public with no arguments) are lowered as such. Its self is the object, so a call or a constant in it would
-  // see the wrong self: any other instruction in such a body is refused, and so are the argument-setting instructions of
-  // a call that is not one of those.
-  if (sh.sclass_bodies.count(&irep) != 0) {
+  // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
+  // the object, not its singleton class, so what acts on self (sclass_self_op) is refused there and in the blocks it makes,
+  // except those calls, and in the body itself its defs, an alias and, in a `class << self` of a class body, a constant
+  // (a constant of the singleton class). Code that does not touch self (literals, calls on other receivers, constant reads in
+  // the body's lexical scope) is lowered as in any class body.
+  if (sclass_home(sh, irep, kind) != nullptr) {
     std::set<std::size_t> calls;  // the indices of the instructions of the calls that are lowered
-    for (std::size_t i = 0; i < insns.size(); ++i) {
+    for (std::size_t i = 0; kind == Kind::Class && i < insns.size(); ++i) {
       std::size_t first = i;
       if (sclass_call(sh, irep, insns, i, first)) {
         for (std::size_t t = first; t <= i; ++t) calls.insert(t);
@@ -3304,12 +3361,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
-      if (calls.count(i) == 0 && in.op != mrb::OP_TDEF && in.op != mrb::OP_LOADNIL && in.op != mrb::OP_LOADSELF &&
-          in.op != mrb::OP_RETURN && in.op != mrb::OP_STOP) {
-        refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
-                                           " (only defs, attr_reader, attr_writer and attr_accessor of symbols, and private or"
-                                           " public with no arguments are lowered; pc " + std::to_string(in.pc) + ")");
+      if (calls.count(i) != 0 || !sclass_self_op(in.op)) continue;
+      if (kind == Kind::Class && in.op == mrb::OP_ALIAS) continue;
+      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
+        // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
+        refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
+                                           "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
+                                           std::to_string(in.pc) + ")");
+        continue;
       }
+      refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
+                                         " (defs, attr_reader, attr_writer and attr_accessor of symbols, alias, alias_method of"
+                                         " symbols, private, public or protected with no arguments, constants of a class << self"
+                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")");
     }
   }
   std::set<std::size_t> starts;
@@ -4055,7 +4120,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string name = sym_at(irep, x[0], in.pc), old = sym_at(irep, x[1], in.pc);
         if ((!plain_symbol(name) && !operator_symbol(name)) || (!plain_symbol(old) && !operator_symbol(old)))
           throw Refused("refused: ALIAS of a name that is not plain or an operator (pc " + std::to_string(in.pc) + ")");
-        c.line("(eval (call void &\"mrbbc_alias\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" @\"" +
+        // in a `class << obj` body (self is obj): an alias among obj's singleton methods
+        const char *fn = sh.sclass_bodies.count(&irep) != 0 ? "mrbbc_alias_singleton" : "mrbbc_alias";
+        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" @\"" +
                symbol_data(sh, old) + "\"))");
         break;
       }
@@ -4438,12 +4505,35 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
           break;
         }
-        // private or public with no arguments in a `class << obj` body (sclass_call): the default visibility of the singleton
-        // defs and accessors that follow, which is the body's visibility slot (the mode they take). The call is nil.
-        if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public") && n == 0 && k == 0 &&
-            in.op != mrb::OP_SSENDB) {
-          store_int_const(c, "$\"visibility\"", name == "private" ? 1 : 0);
+        // private, public or protected with no arguments in a `class << obj` body (sclass_call): the default visibility of the
+        // singleton defs and accessors that follow, which is the body's visibility slot (the mode they take). The call is nil
+        // (CRuby's value; the pinned mruby gives the singleton class, which the lowering does not make).
+        if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") && n == 0 &&
+            k == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+          store_int_const(c, "$\"visibility\"", name == "private" ? 1 : name == "protected" ? 2 : 0);
           store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
+        // alias_method of two literal names in a `class << obj` body (sclass_call): an alias among the singleton methods of
+        // self, the object (mrbbc_alias_singleton). The value is the new name's Symbol (CRuby's; the pinned mruby gives the
+        // singleton class, which the lowering does not make).
+        if (sh.sclass_bodies.count(&irep) != 0 && name == "alias_method" && kind == Kind::Class) {
+          std::size_t first = idx;
+          std::string fresh, old;
+          if (sclass_call(sh, irep, insns, idx, first) && alias_method_names(irep, insns, idx, fresh, old)) {
+            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, fresh) + "\" @\"" +
+                   symbol_data(sh, old) + "\"))");
+            c.line("(eval (call void &\"mrbbc_sym\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, fresh) + "\"))");
+            break;
+          }
+        }
+        // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
+        // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
+        if (name == "private_constant" && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+            sh.defined.count(name) == 0 && k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_private_constant\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+                 "))");
           break;
         }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
@@ -5015,9 +5105,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (kind == Kind::Main) {
           c.line("(eval (call void &\"mrbbc_setconst_object\" @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " +
                  c.reg(x[0]) + "))");
-        } else if (kind == Kind::Class) {
+        } else if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+          // in a `class << self` body of a class: a constant of the class's singleton class (self, R0, is the class)
+          c.line("(eval (call void &\"mrbbc_setconst_singleton\" " + c.reg(0) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
+        } else if (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
           c.line("(eval (call void &\"mrbbc_setconst\" " + c.reg(0) + " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) +
                  "\" " + c.reg(x[0]) + "))");
+        } else if (kind == Kind::Class) {
+          throw Refused("refused: SETCONST in the class << body of a value other than a class body's self is not lowered yet (pc " +
+                        std::to_string(in.pc) + ")");
         } else {
           throw Refused("refused: SETCONST in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }

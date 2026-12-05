@@ -50,6 +50,9 @@
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
 # FrozenError text.
 # stop_iteration_bare is CRuby's result: the pinned mruby turns a bare raise in a rescue into RuntimeError.
+# private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
+# visibility of a singleton method).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
