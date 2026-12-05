@@ -2105,30 +2105,57 @@ def sroa_pass(forms, jobs = 1)
 end
 
 def sroa_pass_forked(forms, jobs)
-  idx = forms.each_index.select { |i| head(forms[i]) == "function" }
-  # CRuby only: a closed world's mruby may have a fork without the pipes and Marshal the workers need
+  # CRuby only: a closed world's mruby may have a fork without the pipes and Marshal the workers need. Plain loops and
+  # blocks only: the closed world's compilers (bc2cpp, mrbbc) build this method too.
   return nil unless Object.const_defined?(:RUBY_ENGINE) && RUBY_ENGINE == "ruby" && Process.respond_to?(:fork)
-  return nil if jobs <= 1 || idx.size < 2 || $unroll_limit
+  return nil if jobs <= 1 || $unroll_limit
 
-  jobs = [jobs, idx.size].min
-  shares = Array.new(jobs) { [] }
-  load = Array.new(jobs, 0)
-  idx.sort_by { |i| -form_weight(forms[i]) }.each do |i|
-    w = load.each_index.min_by { |k| load[k] }
-    shares[w] << i
-    load[w] += form_weight(forms[i])
+  idx = []
+  forms.each_with_index { |f, i| idx << i if head(f) == "function" }
+  return nil if idx.size < 2
+
+  jobs = idx.size if jobs > idx.size
+  weight = {}
+  idx.each { |i| weight[i] = form_weight(forms[i]) }
+  shares = []
+  load = []
+  jobs.times do
+    shares << []
+    load << 0
   end
-  workers = shares.map do |share|
+  rest = idx.dup
+  until rest.empty?
+    best = 0
+    k = 1
+    while k < rest.size
+      best = k if weight[rest[k]] > weight[rest[best]]
+      k += 1
+    end
+    i = rest.delete_at(best)
+    w = 0
+    k = 1
+    while k < jobs
+      w = k if load[k] < load[w]
+      k += 1
+    end
+    shares[w] << i
+    load[w] += weight[i]
+  end
+  workers = []
+  shares.each do |share|
     rd, wr = IO.pipe
-    pid = Process.fork do
+    pid = Process.fork
+    if pid.nil?
       rd.close
       wr.binmode
-      wr.write(Marshal.dump(share.map { |i| sroa_function_form(forms[i]) }))
+      res = []
+      share.each { |i| res << sroa_function_form(forms[i]) }
+      wr.write(Marshal.dump(res))
       wr.close
       exit!(0)
     end
     wr.close
-    [pid, rd, share]
+    workers << [pid, rd, share]
   end
   out = forms.dup
   ok = true
@@ -2136,9 +2163,14 @@ def sroa_pass_forked(forms, jobs)
     rd.binmode
     data = rd.read
     rd.close
-    _, st = Process.wait2(pid)
+    st = Process.wait2(pid)[1]
     if st.success? && !data.empty?
-      Marshal.load(data).each_with_index { |f, k| out[share[k]] = f }
+      res = Marshal.load(data)
+      k = 0
+      while k < share.size
+        out[share[k]] = res[k]
+        k += 1
+      end
     else
       ok = false
     end
@@ -2622,12 +2654,18 @@ def prune_pass(forms, substr, report)
     # a C++ function's mangled _Z<len><name>..., the rule pathb-ptx-emit uses. A kernel that matches no function keeps
     # everything (no pruning): a name this rule misses costs time, never a function.
     fnames = nodes.keys.select { |n| head(nodes[n]) == "function" }
-    roots = substr.map { |k| fnames.select { |n| n == k || n.start_with?("_Z#{k.size}#{k}") } }
-    return forms if roots.any?(&:empty?)
+    roots = []
+    missing = false
+    substr.each do |k|
+      hit = fnames.select { |n| n == k || n.start_with?("_Z#{k.size}#{k}") }
+      missing = true if hit.empty?
+      roots.concat(hit)
+    end
+    return forms if missing
   end
   queue = if substr.is_a?(Array)
             # and every global and data object (the image registers them for the host's symbol calls)
-            roots.flatten + nodes.keys.reject { |n| head(nodes[n]) == "function" }
+            roots + nodes.keys.reject { |n| head(nodes[n]) == "function" }
           elsif substr == UNUSED_ROOTS
             # An alias (the kernel's SYSCALL_DEFINE0: `long __x64_sys_getpid(...) __alias(__do_sys_getpid)`, the target a static
             # function) is emitted, so its target is a root: (alias NAME TARGET KIND).
@@ -3094,7 +3132,7 @@ def main(argv)
     elsif a.start_with?("--kernel-roots=")
       # a file of the kernels' IR names, one a line (the CUDA driver's <dev>.kernels): the functions they do not reach are
       # dropped before the passes and again after the inliner (a template instance that only a folded dispatch table named)
-      prune = File.read(a[15..-1]).split("\n").reject(&:empty?)
+      prune = File.read(a[15..-1]).split("\n").reject { |l| l.empty? }
     elsif a == "--no-prune"
       prune = false
     elsif a == "-" || !a.start_with?("--")
