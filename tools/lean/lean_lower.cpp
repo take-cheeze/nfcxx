@@ -185,6 +185,9 @@ static std::string emit_is_scalar(std::ostream &out, const RegFn &reg, const std
 }
 constexpr int kTagSmallNat = 1;
 constexpr int kLeanrtCtorKind = 4;  // LEANRT_CTOR in leanrt.h (heap kind word of a constructor)
+// A constructor cell (Ctor in leanrt.c): the count at 0, then one word at 8 holding the kind (bits 0-15), the field
+// count (bits 16-31) and the tag (bits 32-63), then the fields from 16.
+constexpr int kCtorFields = 16;
 
 }  // namespace
 
@@ -1646,7 +1649,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         << ")))) (else\n";
     for (const auto &fd : fds) {
       std::string fp = reg(), fw = reg();
-      out << "  (let " << fp << " (ptr long) (offset " << cp << " " << 32 + 8 * fd.first << "))\n";
+      out << "  (let " << fp << " (ptr long) (offset " << cp << " " << kCtorFields + 8 * fd.first << "))\n";
       out << "  (let " << fw << " long (load long " << fp << "))\n";
       emit_rc_val(out, fw, true, reg, true);
     }
@@ -2365,16 +2368,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << cw << " long (load long " << dst << "))\n";
         out << "  (let " << cell << " (ptr long) (i2p (ptr long) " << cw << "))\n";
         out << "  (store long " << cell << " (const long 1))\n";  // rc
-        const std::string kp = reg(), tp = reg(), nfp = reg();
+        const std::string kp = reg();
+        if (o.a < 0 || o.a > 0x7fffffffL) refuse("constructor tag out of range");
+        const long hw = (long)kLeanrtCtorKind | ((long)n << 16) | (o.a << 32);
         out << "  (let " << kp << " (ptr long) (offset " << cell << " 8))\n";
-        out << "  (store long " << kp << " (const long " << kLeanrtCtorKind << "))\n";
-        out << "  (let " << tp << " (ptr long) (offset " << cell << " 16))\n";
-        out << "  (store long " << tp << " (const long " << o.a << "))\n";
-        out << "  (let " << nfp << " (ptr long) (offset " << cell << " 24))\n";
-        out << "  (store long " << nfp << " (const long " << n << "))\n";
+        out << "  (store long " << kp << " (const long " << hw << "))\n";
         for (std::size_t i = 0; i < n; ++i) {
           const std::string fp = reg();
-          out << "  (let " << fp << " (ptr long) (offset " << cell << " " << 32 + 8 * i << "))\n";
+          out << "  (let " << fp << " (ptr long) (offset " << cell << " " << kCtorFields + 8 * i << "))\n";
           out << "  (store long " << fp << " " << fws[i] << ")\n";
           if (!moved[i] && !(o.args[i] >= 0 && o.args[i] < nloc && small[(std::size_t)o.args[i]]))
             emit_rc_val(out, fws[i], true, reg, true);
@@ -2411,10 +2412,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         const std::string pp = reg(), kp = reg(), kd = reg(), okc = reg(), fp = reg(), fw = reg();
         fast << "  (let " << pp << " (ptr long) (i2p (ptr long) " << sw << "))\n";
         fast << "  (let " << kp << " (ptr long) (offset " << pp << " 8))\n";
+        const std::string km = reg();
         fast << "  (let " << kd << " long (load long " << kp << "))\n";
-        fast << "  (let " << okc << " bool (eq long " << kd << " (const long " << kLeanrtCtorKind << ")))\n";
+        fast << "  (let " << km << " long (and long " << kd << " (const long 65535)))\n";
+        fast << "  (let " << okc << " bool (eq long " << km << " (const long " << kLeanrtCtorKind << ")))\n";
         std::ostringstream inl;
-        inl << "  (let " << fp << " (ptr long) (offset " << pp << " " << 32 + 8 * o.b << "))\n";
+        inl << "  (let " << fp << " (ptr long) (offset " << pp << " " << kCtorFields + 8 * o.b << "))\n";
         inl << "  (let " << fw << " long (load long " << fp << "))\n";
         inl << "  (store long " << dst << " " << fw << ")\n";
         // Deferred (see pend) when X is an owned slot of this frame and the field is not pending already.
@@ -2467,8 +2470,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         };
         const std::string pp = reg(), kp = reg(), kd = reg(), okc = reg(), tp = reg(), tg = reg();
         std::ostringstream tb;
-        tb << "  (let " << tp << " (ptr long) (offset " << pp << " 16))\n";
-        tb << "  (let " << tg << " long (load long " << tp << "))\n";
+        tb << "  (let " << tp << " long (cshr long " << kd << " (const long 32)))\n";
+        tb << "  (let " << tg << " long (and long " << tp << " (const long 4294967295)))\n";
         const std::string bw = emit_box(tb, reg, tg);
         tb << "  (store long " << dst << " " << bw << ")\n";
         out << "  (if " << odd << " (then\n  (store long " << dst << " " << sw << ")\n  ) (else\n";
@@ -2476,8 +2479,10 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (if " << nz << " (then\n";
         out << "  (let " << pp << " (ptr long) (i2p (ptr long) " << sw << "))\n";
         out << "  (let " << kp << " (ptr long) (offset " << pp << " 8))\n";
+        const std::string km = reg();
         out << "  (let " << kd << " long (load long " << kp << "))\n";
-        out << "  (let " << okc << " bool (eq long " << kd << " (const long " << kLeanrtCtorKind << ")))\n";
+        out << "  (let " << km << " long (and long " << kd << " (const long 65535)))\n";
+        out << "  (let " << okc << " bool (eq long " << km << " (const long " << kLeanrtCtorKind << ")))\n";
         out << "  (if " << okc << " (then\n" << tb.str() << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ))\n";

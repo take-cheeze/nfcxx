@@ -10,3 +10,4 @@
   constructors and self tail calls, known-constructor projections, inlined cell pools, string capacity, and shared
   string literals (`thread_local_init.ir`: 693 → 597 ms).
   Projections from an exclusive constructor take its fields over without an inc (Lean's expanded reset).
+  Constructor cells have a 16-byte header (the tag and field count share the kind's word).

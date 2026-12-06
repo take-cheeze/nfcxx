@@ -24,15 +24,18 @@
 #endif
 
 /* Heap layouts: every object starts with {rc, kind}, so a pointer value can be counted without a type. */
+/* Every heap object starts with the count and the kind. A constructor keeps its field count and tag in the rest of
+ * the kind's word (the lowered code writes and reads that word whole: kind | nfields << 16 | tag << 32), so its
+ * fields start at 16 bytes, as Lean's 8-byte header plus a word would; other kinds leave those bits unused. */
 typedef struct Hdr {
   int64_t rc;
-  int64_t kind;
+  uint16_t kind;
+  uint16_t nfields;
+  uint32_t tag;
 } Hdr;
 
 typedef struct Ctor {
   Hdr h;
-  int64_t tag;
-  int64_t nfields;
   LO fields[];
 } Ctor;
 
@@ -272,7 +275,7 @@ tail_free:;
   Hdr *h = hdr_of(w);
   if (h->kind == LEANRT_CTOR) {
     Ctor *c = (Ctor *)h;
-    long nf = c->nfields;
+    long nf = c->h.nfields;
     LO tail = 0;
     for (long i = 0; i < nf; i++) {
       LO f = c->fields[i];
@@ -599,7 +602,7 @@ void leanrt_list_reverse(LO *dst, LO *argv) {
   LO xs = argv[0], cur = LEANRT_BOX(0);
   while (is_kind(xs, LEANRT_CTOR)) {
     Ctor *src = (Ctor *)(uintptr_t)xs;
-    if (src->tag != 1 || src->nfields != 2) break;
+    if (src->h.tag != 1 || src->h.nfields != 2) break;
     Ctor *node = fresh_ctor(1, 2);
     fresh_set(node, 0, src->fields[0]);
     node->fields[1] = cur;
@@ -846,7 +849,7 @@ void leanrt_list_append(LO *dst, LO *argv) {
   LO *tail = &head;
   while (is_kind(xs, LEANRT_CTOR)) {
     Ctor *src = (Ctor *)(uintptr_t)xs;
-    if (src->tag != 1 || src->nfields != 2) break;
+    if (src->h.tag != 1 || src->h.nfields != 2) break;
     Ctor *node = fresh_ctor(1, 2);
     fresh_set(node, 0, src->fields[0]);
     node->fields[1] = ys;
@@ -863,8 +866,8 @@ static void make_ok(LO *dst, LO *val, LO *world) {
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
-  c->tag = 0;  // EStateM.Result.ok
-  c->nfields = 2;
+  c->h.tag = 0;  // EStateM.Result.ok
+  c->h.nfields = 2;
   c->fields[0] = *val;
   leanrt_inc(&c->fields[0]);
   c->fields[1] = *world;
@@ -926,8 +929,8 @@ void leanrt_print_value(LO v) {
     }
     case LEANRT_CTOR: {
       Ctor *c = (Ctor *)(uintptr_t)v;
-      printf("(%ld", (long)c->tag);
-      for (long i = 0; i < c->nfields; i++) {
+      printf("(%ld", (long)c->h.tag);
+      for (long i = 0; i < c->h.nfields; i++) {
         printf(" ");
         leanrt_print_value(c->fields[i]);
       }
@@ -976,15 +979,15 @@ void leanrt_set_cli_args(int argc, char **argv) {
 void leanrt_io_main_exit(LO *dst, LO *argv) {
   LO r = argv[0];
   int code = 0;
-  if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->tag == 0) {
+  if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->h.tag == 0) {
     LO v = ((Ctor *)(uintptr_t)r)->fields[0];
     code = LEANRT_IS_SCALAR(v) ? (int)(uint32_t)LEANRT_UNBOX(v) : 0;
-  } else if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->tag == 1) {
+  } else if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->h.tag == 1) {
     LO e = ((Ctor *)(uintptr_t)r)->fields[0];
     fflush(stdout);
     fputs("uncaught exception: ", stderr);
     /* IO.Error.userError msg (the runtime's own errors, make_io_error) prints as its message. */
-    if (is_kind(e, LEANRT_CTOR) && ((Ctor *)(uintptr_t)e)->tag == 18 && ((Ctor *)(uintptr_t)e)->nfields == 1)
+    if (is_kind(e, LEANRT_CTOR) && ((Ctor *)(uintptr_t)e)->h.tag == 18 && ((Ctor *)(uintptr_t)e)->h.nfields == 1)
       e = ((Ctor *)(uintptr_t)e)->fields[0];
     if (is_kind(e, LEANRT_STRING)) {
       fwrite(str_chars(e), 1, (size_t)str_len(e), stderr);
@@ -1012,8 +1015,8 @@ void leanrt_cli_args(LO *dst, LO *argv) {
     if (!node) leanrt_panic("out of memory");
     node->h.rc = 1;
     node->h.kind = LEANRT_CTOR;
-    node->tag = 1; /* List.cons */
-    node->nfields = 2;
+    node->h.tag = 1; /* List.cons */
+    node->h.nfields = 2;
     node->fields[0] = str;
     node->fields[1] = head;
     head = (LO)(uintptr_t)node;
@@ -1058,8 +1061,8 @@ static void make_io_error(LO *dst, LO world, const char *path) {
   Ctor *err = ctor_cell(1);
   Ctor *res = ctor_cell(2);
   if (!err || !res) leanrt_panic("out of memory");
-  err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->tag = 18; err->nfields = 1; err->fields[0] = emsg;
-  res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->tag = 1; res->nfields = 2;
+  err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->h.tag = 18; err->h.nfields = 1; err->fields[0] = emsg;
+  res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->h.tag = 1; res->h.nfields = 2;
   res->fields[0] = (LO)(uintptr_t)err;
   res->fields[1] = world;
   leanrt_inc(&res->fields[1]);
@@ -1069,7 +1072,7 @@ static void make_io_error(LO *dst, LO world, const char *path) {
 static const char *path_str_of(LO path_obj, const char *what) {
   if (is_kind(path_obj, LEANRT_CTOR)) {
     Ctor *c = (Ctor *)(uintptr_t)path_obj;
-    if (c->nfields >= 1) path_obj = c->fields[0];
+    if (c->h.nfields >= 1) path_obj = c->fields[0];
   }
   if (!is_kind(path_obj, LEANRT_STRING)) leanrt_panic(what);
   return str_chars(path_obj);
@@ -1359,12 +1362,12 @@ static int name_eq_impl(LO a, LO b) {
     if (!LEANRT_IS_HEAP(a) || !LEANRT_IS_HEAP(b)) return 0;
     Ctor *ca = (Ctor *)(uintptr_t)a, *cb = (Ctor *)(uintptr_t)b;
     if (ca->h.kind != LEANRT_CTOR || cb->h.kind != LEANRT_CTOR) return 0;
-    if (ca->tag != cb->tag || ca->nfields < 2 || cb->nfields < 2) return 0;
-    if (ca->tag == 1) {
+    if (ca->h.tag != cb->h.tag || ca->h.nfields < 2 || cb->h.nfields < 2) return 0;
+    if (ca->h.tag == 1) {
       if (!is_kind(ca->fields[1], LEANRT_STRING) || !is_kind(cb->fields[1], LEANRT_STRING)) return 0;
       if (str_len(ca->fields[1]) != str_len(cb->fields[1])) return 0;
       if (memcmp(str_chars(ca->fields[1]), str_chars(cb->fields[1]), (size_t)str_len(ca->fields[1])) != 0) return 0;
-    } else if (ca->tag == 2) {
+    } else if (ca->h.tag == 2) {
       LO eq = 0;
       leanrt_nat_eq(&eq, &ca->fields[1], &cb->fields[1]);
       if (!LEANRT_IS_SCALAR(eq) || LEANRT_UNBOX(eq) == 0) return 0;
@@ -1384,7 +1387,7 @@ void leanrt_name_prefix(LO *dst, LO *argv) {
   LO n = argv[0];
   if (!LEANRT_IS_HEAP(n)) { *dst = LEANRT_BOX(0); return; }
   Ctor *c = (Ctor *)(uintptr_t)n;
-  if (c->h.kind == LEANRT_CTOR && c->nfields >= 1) {
+  if (c->h.kind == LEANRT_CTOR && c->h.nfields >= 1) {
     *dst = c->fields[0];
     leanrt_inc(dst);
     return;
@@ -1395,18 +1398,18 @@ void leanrt_name_prefix(LO *dst, LO *argv) {
 static void name_render_buf(LO n, char **buf, size_t *len, size_t *cap) {
   if (!LEANRT_IS_HEAP(n)) return;
   Ctor *c = (Ctor *)(uintptr_t)n;
-  if (c->h.kind != LEANRT_CTOR || c->nfields < 2) return;
+  if (c->h.kind != LEANRT_CTOR || c->h.nfields < 2) return;
   if (LEANRT_IS_HEAP(c->fields[0])) {
     name_render_buf(c->fields[0], buf, len, cap);
     if (*len + 1 >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
     (*buf)[(*len)++] = '.';
   }
-  if (c->tag == 1 && is_kind(c->fields[1], LEANRT_STRING)) {
+  if (c->h.tag == 1 && is_kind(c->fields[1], LEANRT_STRING)) {
     size_t sl = (size_t)str_len(c->fields[1]);
     while (*len + sl >= *cap) { *cap *= 2; *buf = realloc(*buf, *cap); }
     memcpy(*buf + *len, str_chars(c->fields[1]), sl);
     *len += sl;
-  } else if (c->tag == 2) {
+  } else if (c->h.tag == 2) {
     char tmp[32];
     int k = snprintf(tmp, sizeof tmp, "%lld", (long long)LEANRT_UNBOX(c->fields[1]));
     if (k > 0) {
@@ -1460,8 +1463,8 @@ void leanrt_io_getenv(LO *dst, LO *argv) {
     if (!c) leanrt_panic("out of memory");
     c->h.rc = 1;
     c->h.kind = LEANRT_CTOR;
-    c->tag = 1;  // Option.some
-    c->nfields = 1;
+    c->h.tag = 1;  // Option.some
+    c->h.nfields = 1;
     c->fields[0] = lit;
     opt = (LO)(uintptr_t)c;
   }
@@ -1613,14 +1616,15 @@ void leanrt_io_monomsnow(LO *dst, LO *world) {
 /* Heap constructors for general inductives: a header plus a flexible field array. Field stores take
  * ownership (inc); freeing a constructor decs its fields (cascade in free_obj). */
 void leanrt_ctor(LO *dst, long tag, long nfields) {
-  if (nfields < 0) leanrt_panic("bad constructor arity");
+  if (nfields < 0 || nfields > 65535) leanrt_panic("bad constructor arity");
+  if (tag < 0 || tag > 0x7fffffffL) leanrt_panic("constructor tag out of range");
   size_t slots = nfields > 0 ? (size_t)nfields : 1;
   Ctor *c = cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
-  c->tag = tag;
-  c->nfields = nfields;
+  c->h.tag = tag;
+  c->h.nfields = nfields;
   for (long i = 0; i < nfields; i++) c->fields[i] = 0;
   *dst = (LO)(uintptr_t)c;
 }
@@ -1634,8 +1638,8 @@ static inline __attribute__((always_inline)) Ctor *fresh_ctor(long tag, long n) 
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
-  c->tag = tag;
-  c->nfields = n;
+  c->h.tag = tag;
+  c->h.nfields = n;
   return c;
 }
 
@@ -1685,7 +1689,7 @@ static Ctor *as_ctor(LO w, const char *what) {
 
 void leanrt_cstore(LO *dst, long i, LO *v) {
   Ctor *c = as_ctor(*dst, "store into a non-constructor");
-  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   leanrt_dec(&c->fields[i]);  // release any previous value (UNBOUND is a no-op)
   c->fields[i] = *v;
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
@@ -1696,14 +1700,14 @@ void leanrt_cstore(LO *dst, long i, LO *v) {
  * right after leanrt_ctor. */
 void leanrt_cinit(LO *dst, long i, LO *v) {
   Ctor *c = as_ctor(*dst, "store into a non-constructor");
-  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   c->fields[i] = *v;
   leanrt_inc(&c->fields[i]);  // the constructor owns a reference now
 }
 
 void leanrt_cfield(LO *dst, LO *src, long i) {
   Ctor *c = as_ctor(*src, "projection of a non-constructor");
-  if (i < 0 || i >= c->nfields) leanrt_panic("constructor field out of range");
+  if (i < 0 || i >= c->h.nfields) leanrt_panic("constructor field out of range");
   *dst = c->fields[i];
   leanrt_inc(dst);  // the destination slot owns a reference now
 }
@@ -1713,7 +1717,7 @@ void leanrt_ctag(LO *dst, LO *src) {
    * is the constructor index as a scalar Nat. */
   int64_t tag;
   if (is_kind(*src, LEANRT_CTOR)) {
-    tag = ((Ctor *)(uintptr_t)*src)->tag;
+    tag = ((Ctor *)(uintptr_t)*src)->h.tag;
   } else if (LEANRT_IS_SCALAR(*src)) {
     tag = LEANRT_UNBOX(*src);
   } else {
@@ -3158,7 +3162,7 @@ void leanrt_free_heap_v(LO v) { free_obj(v); }
  * released, and the cell goes back to its pool. */
 void leanrt_ctor_free_keep_v(LO v, long keep) {
   Ctor *c = (Ctor *)(uintptr_t)v;
-  long nf = c->nfields;
+  long nf = c->h.nfields;
   if (nf > 62 || (keep & ((1L << nf) - 1)) != (1L << nf) - 1) {  /* usually every field was projected */
     for (long i = 0; i < nf; i++) {
       if (i < 63 && (keep >> i) & 1) continue;

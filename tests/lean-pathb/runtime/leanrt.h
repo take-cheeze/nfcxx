@@ -2,8 +2,9 @@
  * An LO is one 64-bit word, Lean-style:
  *   0          UNBOUND (zeroed memory is an unbound slot)
  *   odd        a scalar: (n << 1) | 1 holds a 63-bit Nat n. Bool and Unit are scalars too (0/1, 0).
- *   even, !=0  a pointer to a heap object whose first two words are {int64 rc, int64 kind}; kind is one of
- *              LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM, LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
+ *   even, !=0  a pointer to a heap object whose header is {int64 rc, uint16 kind, uint16 nfields, uint32 tag} (the
+ *              last two are a constructor's); kind is one of LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM,
+ *              LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
  * The lowering reads and writes slots as plain words: LEANRT_BOX/LEANRT_UNBOX are the only conversions.
  *
  * Int: a non-negative Int is the same word as the Nat with that value (a scalar up to 2^63-1, else a BIGNUM).
@@ -21,7 +22,7 @@ typedef uint64_t LO;
 #define LEANRT_IS_SCALAR(w) (((LO)(w)) & 1)
 #define LEANRT_IS_HEAP(w) ((((LO)(w)) & 1) == 0 && ((LO)(w)) != 0)
 
-/* Heap object kinds (stored in the header's kind word). */
+/* Heap object kinds (the header's 16-bit kind, at byte 8). */
 enum {
   LEANRT_CTOR = 4,
   LEANRT_CLOSURE = 5,

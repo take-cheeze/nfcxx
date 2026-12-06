@@ -510,6 +510,13 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   field released first drops nothing. Each branch arm starts from the pending set before the branch.
   `thread_local_init.ir`: 6.70G → 5.79G instructions; the tree bench 96 → 83 ms (Lean AOT 83 ms).
 
-What remains of the gap to Lean AOT on the checker (about 2.6x): freeing (`free_obj`, 15%: the `String.toList` cells,
+- **A 16-byte constructor header.** A constructor carried its tag and field count in two words after the 16-byte
+  `{rc, kind}` header, so a cons cell took 48 bytes (Lean: 24). The kind is now 16 bits, and the field count (16
+  bits) and tag (32 bits) share its word; the fields start at 16. The lowered code writes that word whole when it
+  builds a cell and masks it to test the kind or read the tag. Other kinds keep their layouts (the header is still
+  16 bytes). `thread_local_init.ir`: 600 → 540 ms, 319 → 273 MB; the bench: tree 79, list 68, acc 35 ms (Lean
+  AOT 83–91 ms).
+
+What remains of the gap to Lean AOT on the checker (about 2.5x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).
