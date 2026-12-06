@@ -290,7 +290,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_ERROR_REPORTING: {
       int old = error_level;
       if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) error_level = (int)get_long(deref(&args[0]));
-      set_long(r, old);
+      set_long(r, phprt_silence ? (old & 4437) : old); /* under @, only the fatal levels */
       return 1;
     }
     case B_INI_SET:
@@ -325,6 +325,6 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_SET_TIME_LIMIT: set_bool(r, 1); return 1;
-    default: return pcre_builtin(id, r, args, nargs);
+    default: return pcre_builtin(id, r, args, nargs) || json_builtin(id, r, args, nargs) || lib_builtin(id, r, args, nargs);
   }
 }

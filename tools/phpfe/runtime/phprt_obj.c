@@ -586,6 +586,19 @@ PClass *phprt_class_begin(const char *name, const char *parent, int flags) {
   return c;
 }
 
+/* class_alias: another (lowercased) name for the same class */
+void phprt_class_alias(PClass *c, const char *alias) {
+  size_t n = strlen(alias);
+  char *l = xalloc(n + 1);
+  for (size_t i = 0; i <= n; i++) l[i] = (char)tolower((unsigned char)alias[i]);
+  PV k;
+  set_pstr(&k, new_str(l, (int64_t)n));
+  free(l);
+  set_ptr(arr_lookup_w(classes, &k), c);
+}
+
+PArr *phprt_all_classes(void) { return classes; }
+
 void phprt_class_iface(PClass *c, const char *iface) {
   PClass *i = phprt_class(iface);
   c->ifaces = realloc(c->ifaces, sizeof(PClass *) * (size_t)(c->nifaces + 1));
@@ -2080,7 +2093,9 @@ static void m_closure_bindto(PV *ret, PV *args, int nargs, PObj *self, PClass *c
   PClass *scope = ((PClosure *)self->native)->scope;
   if (nargs > 1) {
     const PV *s = deref(&args[1]);
-    scope = s->tag == PHP_OBJECT ? obj(s)->cls : phprt_class(to_str(s)->s);
+    if (s->tag == PHP_OBJECT) scope = obj(s)->cls;
+    else if (s->tag == PHP_NULL) scope = NULL;
+    else if (strcmp(to_str(s)->s, "static") != 0) scope = phprt_class(to_str(s)->s);
   } else if (t->tag == PHP_OBJECT && !scope) {
     scope = NULL;
   }
@@ -2181,6 +2196,10 @@ void phprt_shutdown(void) {}
 static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
 
 static void uncaught(PObj *o) {
+  if (phprt_user_exception(o)) {
+    fflush(stdout);
+    exit(255);
+  }
   fflush(stdout);
   PStr *s;
   if (o->cls->tostring && o->cls->tostring->fn != m_exc_tostring) {
