@@ -250,7 +250,7 @@ class Module {
   // The functions called directly: those declared at the top of the file.
   void index() {
     for (FnDecl &f : decls) {
-      if (builtins().count(f.lname)) refuse("redeclaring the builtin " + f.name + "()", f.line);
+      if (f.hoist && builtins().count(f.lname)) refuse("redeclaring the builtin " + f.name + "()", f.line);
       if (f.hoist && !fns.emplace(f.lname, &f).second) refuse("redeclaring " + f.name + "()", f.line);
     }
   }
@@ -300,6 +300,12 @@ struct TypeDecl {
 
 // The namespace of the code being lowered (Fn sets it), for the types of functions outside classes.
 const NsCtx *current_ns = nullptr;
+
+}  // namespace
+
+bool defer_missing = false;
+
+namespace {
 
 std::string type_text(const Value &tv, const ClassDecl *cls, int line) {
   const Node *t = N(tv);
@@ -2100,7 +2106,122 @@ class Fn {
     return t;
   }
 
+  // A literal of literals (null, booleans, numbers, strings, such arrays) as phprt_array_const's bytes: false if E is not.
+  static void put_u64(std::string &out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out += static_cast<char>((v >> (8 * i)) & 0xff);
+  }
+  static void put_str(std::string &out, const std::string &s) {
+    put_u64(out, s.size());
+    out += s;
+  }
+  // A string known when compiling: a literal, __FILE__, __DIR__, or a concatenation of those.
+  bool const_string(const Value &v, std::string &out) {
+    if (v.k == Value::Str) {
+      out += v.s;
+      return true;
+    }
+    const Node *n = N(v);
+    if (!n) return false;
+    if (n->is("MAGIC_CONST")) {
+      std::string f = n->flag_text();
+      if (f == "MAGIC_FILE") {
+        out += mod_.file;
+        return true;
+      }
+      if (f == "MAGIC_DIR") {
+        std::size_t sl = mod_.file.rfind('/');
+        out += sl == std::string::npos ? "." : sl == 0 ? "/" : mod_.file.substr(0, sl);
+        return true;
+      }
+      return false;
+    }
+    if (n->is("BINARY_OP") && n->flag_text() == "BINARY_CONCAT")
+      return const_string(n->get("left"), out) && const_string(n->get("right"), out);
+    return false;
+  }
+  bool const_scalar(const Value &v, std::string &out) {
+    if (v.k == Value::Int) {
+      out += 'i';
+      put_u64(out, static_cast<uint64_t>(v.i));
+      return true;
+    }
+    if (v.k == Value::Float) {
+      uint64_t bits;
+      std::memcpy(&bits, &v.d, 8);
+      out += 'd';
+      put_u64(out, bits);
+      return true;
+    }
+    if (v.k == Value::Str) {
+      out += 's';
+      put_str(out, v.s);
+      return true;
+    }
+    const Node *n = N(v);
+    if (!n) return false;
+    if (n->is("ARRAY")) return const_array(*n, out);
+    if (n->is("MAGIC_CONST") || n->is("BINARY_OP")) {
+      std::string sv;
+      if (!const_string(v, sv)) return false;
+      out += 's';
+      put_str(out, sv);
+      return true;
+    }
+    if (n->is("CONST") && n->node("name") && !n->node("name")->flag("NAME_RELATIVE")) {
+      std::string ln = lower_ascii(n->node("name")->str("name"));
+      if (!ln.empty() && ln[0] == '\\') ln = ln.substr(1);
+      if (ln == "null") out += 'N';
+      else if (ln == "true") out += 'T';
+      else if (ln == "false") out += 'F';
+      else return false;
+      return true;
+    }
+    if (n->is("UNARY_OP") && n->flag_text() == "UNARY_MINUS") {
+      const Value &x = n->get("expr");
+      if (x.k == Value::Int && x.i != 0) {  // -0 is int 0, and LONG_MIN's literal is a float
+        out += 'i';
+        put_u64(out, static_cast<uint64_t>(-x.i));
+        return true;
+      }
+      if (x.k == Value::Float) {
+        double d = -x.d;
+        uint64_t bits;
+        std::memcpy(&bits, &d, 8);
+        out += 'd';
+        put_u64(out, bits);
+        return true;
+      }
+    }
+    return false;
+  }
+  bool const_array(const Node &e, std::string &out) {
+    std::vector<const Value *> items = e.list();
+    out += 'A';
+    put_u64(out, items.size());
+    for (const Value *iv : items) {
+      const Node *item = N(*iv);
+      if (!item || !item->is("ARRAY_ELEM") || item->flag("ARRAY_ELEM_REF")) return false;
+      const Value &kv = item->get("key");
+      if (kv.is_null()) out += 'n';
+      else if (kv.k == Value::Int || kv.k == Value::Str) {
+        if (!const_scalar(kv, out)) return false;
+      } else return false;
+      if (!const_scalar(item->get("value"), out)) return false;
+    }
+    return true;
+  }
+
   int array(const Node &e) {
+    {
+      std::string bytes;
+      if (!e.list().empty() && const_array(e, bytes)) {
+        // built once (phprt_array_const), then shared until written
+        int t = tmp();
+        std::string cache = "@\"" + mod_.new_static() + "\"";
+        call("phprt_array_const", {P(t), cache, "@\"" + mod_.str_name(bytes) + "\"", c_long(static_cast<long long>(bytes.size()))});
+        return t;
+      }
+    }
     int t = tmp();
     call("phprt_new_array", {P(t)});
     for (const Value *iv : e.list()) {
@@ -2390,7 +2511,7 @@ class Fn {
       return t;
     }
     if (fit == mod_.fns.end() && bit == builtins().end()) {
-      if (is_php_internal(name)) refuse("the function " + name + "() (not in the runtime)", e.line);
+      if (!defer_missing && is_php_internal(name)) refuse("the function " + name + "() (not in the runtime)", e.line);
       // a function of another file, or declared when some code runs: found by name when the call runs
       int cs = tmp_n(PHPRT_CALL_SLOTS);
       call("phprt_resolve_fn", {P(cs), cstr_ptr(qn.first), qn.second.empty() ? kNullStr : cstr_ptr(qn.second)});

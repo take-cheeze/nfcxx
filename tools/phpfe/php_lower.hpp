@@ -12,6 +12,9 @@ namespace php {
 
 // The IR module of FILE (the tree of a PHP file, a STMT_LIST). SOURCE_NAME names the module. Throws Refused for a
 // construct outside the subset.
+// A call of a PHP library function the runtime does not have: refused (false), or a call by name that fails when it
+// runs, as in a php without that extension (true: programs that check function_exists and bring polyfills).
+extern bool defer_missing;
 std::string lower_module(const Node &file, const std::string &source_name, const std::string &id = "0");
 
 }  // namespace php

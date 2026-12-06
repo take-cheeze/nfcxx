@@ -331,6 +331,63 @@ void phprt_run_main(const char *path) {
 
 int phprt_static_fresh(PV *storage) { return storage->tag == PHP_UNDEF; }
 
+static uint64_t get_u64(const unsigned char **p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v |= (uint64_t)(*p)[i] << (8 * i);
+  *p += 8;
+  return v;
+}
+
+static PV decode_const(const unsigned char **p) {
+  PV v;
+  memset(&v, 0, sizeof v);
+  switch (*(*p)++) {
+    case 'N': set_null(&v); break;
+    case 'T': set_bool(&v, 1); break;
+    case 'F': set_bool(&v, 0); break;
+    case 'i': set_long(&v, (int64_t)get_u64(p)); break;
+    case 'd': {
+      uint64_t bits = get_u64(p);
+      double d;
+      memcpy(&d, &bits, 8);
+      set_double(&v, d);
+      break;
+    }
+    case 's': {
+      int64_t n = (int64_t)get_u64(p);
+      set_pstr(&v, new_str((const char *)*p, n));
+      *p += n;
+      break;
+    }
+    case 'A': {
+      int64_t n = (int64_t)get_u64(p);
+      PArr *a = new_arr(n + 1);
+      PV t;
+      set_parr(&t, a);
+      for (int64_t i = 0; i < n; i++) {
+        PV key;
+        int has_key = **p != 'n';
+        if (has_key) key = decode_const(p);
+        else (*p)++;
+        PV val = decode_const(p);
+        phprt_array_add(&t, has_key ? &key : NULL, &val);
+      }
+      v = t;
+      break;
+    }
+  }
+  return v;
+}
+
+void phprt_array_const(PV *dst, PV *cache, const char *data, long len) {
+  (void)len;
+  if (cache->tag != PHP_ARRAY) {
+    const unsigned char *p = (const unsigned char *)data;
+    *cache = decode_const(&p);
+  }
+  phprt_copy(dst, cache);
+}
+
 /* ---------------------------------------------------------------- constants */
 
 void phprt_define(const char *name, const PV *v) {

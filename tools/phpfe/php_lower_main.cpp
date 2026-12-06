@@ -66,10 +66,14 @@ int main(int argc, char **argv) {
   for (; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--tree") == 0) tree_file = argv[i + 1];
     else if (std::strcmp(argv[i], "--id") == 0) id = argv[i + 1];
+    else if (std::strcmp(argv[i], "--defer-missing") == 0) {
+      php::defer_missing = true;
+      --i;
+    }
     else break;
   }
   if (argc != i + 1) {
-    std::fprintf(stderr, "usage: %s [--tree prog.tree] [--id ID] prog.php\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--tree prog.tree] [--id ID] [--defer-missing] prog.php\n", argv[0]);
     return 2;
   }
   const char *file = argv[i];
