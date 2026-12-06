@@ -1692,6 +1692,46 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
 - A send with a splat of fewer than eight arguments (`f(*args)`) copies them into a GC-rooted array on the C stack
   instead of a new Array, `*a` of an Array copies its items in one `memcpy`, and `a[i, n] = b` with an Array `b` (other
   than `a`) and `i` within `a` moves the tail and copies `b`'s items in place.
+- The splat of `send(*a)`, `__send__(*a)` and `public_send(*a)` (the ARYCAT right before a SEND, or before an SSEND in a
+  method or a block, of one of those names the program does not define, with the splat as its only argument) is the
+  Array `a` itself, not a copy (`mrbbc_ary_cat_arg`): `mrbbc_send_splat` copies the elements out before the method runs,
+  and `mrbbc_splat_shift` only reads them, so nothing keeps or changes the Array. Any other ARYCAT appends an Array's items
+  from the Array itself rather than from a copy of it. `send_splat_alias.rb`.
+- `String#<<` and the other appends that go through `mrbbc_str_resize` double the String's capacity (`str_reserve`) and
+  count only the bytes added towards the collector's threshold. They grew it to the exact length and counted the whole
+  capacity each time, so `pixels.pack("C*")` (optcarrot's checksum, 61,440 one-byte appends) counted 1.9 GB and forced a
+  collection.
+- A method lookup that misses on a pointer comparison hashes the name for its interned id once per walk of a class
+  chain, on the first non-empty method list, not once per class.
+
+#### The hot-path figure and the collector
+
+The hot-path figure is optcarrot's own fps over the last 10 of the 180 frames, so one collection in frames 170-179 moves
+it by a quarter. The native figure fell from about 63 (bf4140b11, eb89a70e0 and a56fcccea: 60-66) to about 44-46 at
+de406a45c, whose runtime raised the collector's threshold (16 MiB at least, 3 times the live bytes, was 4 MiB and 2
+times). The CPU time hardly changed (a 600-frame run takes the same within the noise, and the steady frames run at 60-64
+on both). What moved is where the collections fall: optcarrot's CPU made about 9,900 Arrays a frame, a copy of
+`DISPATCH[@opcode]` for each `send(*DISPATCH[@opcode])`, and the collection that sweeps them (about 1.3 million dead
+Arrays: mark 8 ms, sweep 40 ms, `free` per object) now fell around frame 170. The last collection (1.9 GB counted of
+39 MB live) was the checksum's `pack("C*")` above, after the figure is taken.
+
+With the splat passed as it is no collection runs after start-up (two, both before the first frame; 120 MB counted in
+all, was 2.1 GB), and the figure is the steady rate. `tests/bc2cpp/run_optcarrot.sh` on a shared 4-core machine (load
+4-8), the same bundle, the executables of the main before the change and after it alternated:
+
+| run | native before | CRuby | native after | CRuby |
+| --- | --- | --- | --- | --- |
+| 1 | 46.49 | 61.35 | 66.29 | 58.55 |
+| 2 | 44.52 | 60.52 | 65.12 | 58.61 |
+| 3 | 42.46 | 59.88 | 65.80 | 59.36 |
+| 4 | 42.32 | 42.66 | 64.77 | 47.72 |
+
+Before, five more runs of the executable alone gave 41.8, 46.3, 46.3, 46.3 and 46.7; after, 50.2 to 63.7 while the test
+suites ran beside it (the dips are the machine's load: they move from run to run, and the per-frame history has no
+collection in them). CRuby's figure follows the load (42.66 and 47.72 in run 4). So the native route is about 1.1 times
+CRuby's interpreter again (0.71-0.76 before). The profile of the run (perf) has no single hot spot left: the lowered
+CPU loop and `mrbbc_getidx`, `mrbbc_user_yield`, `mrbbc_bind`, `mrbbc_find_ic` and the frame clearing of
+`mrbbc_gc_enter` (memset) are 4-8% each.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.

@@ -127,6 +127,7 @@ typedef struct MStr {
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
   char inline_buf[MRBBC_STR_INLINE];
 } MStr;
+static void str_reserve(MStr *s, size_t need);
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
@@ -841,19 +842,26 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
   d->fast = (flags & 2) != 0;
 }
 
-static MDef *find_def(MDef *d, const char *name) {
+/* find_def with the name's interned id in *sym, looked up on the first list that needs it (-2 before that), so a walk over
+ * a chain of classes hashes the name once; an empty list needs none. */
+static MDef *find_def_sym(MDef *d, const char *name, long *sym) {
   MDef *e;
-  long sym;
   /* the same static string first (no byte compared), then interned sym id */
+  if (d == NULL) return NULL;
   for (e = d; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
-  sym = intern_lookup(name);
-  if (sym < 0) return NULL;
+  if (*sym == -2) *sym = intern_lookup(name);
+  if (*sym < 0) return NULL;
   for (; d != NULL; d = d->next) {
-    if (d->sym == sym) return d;
+    if (d->sym == *sym) return d;
   }
   return NULL;
+}
+
+static MDef *find_def(MDef *d, const char *name) {
+  long sym = -2;
+  return find_def_sym(d, name, &sym);
 }
 
 /* A count outside min..max is mruby's ArgumentError, whose message names the required count only (vm.c's ENTER gives
@@ -885,12 +893,12 @@ static MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 
 /* The method of the name in the modules c includes (mrbbc_include): the last included first, each module before the modules it
  * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...). where gets the module it is found in. */
-static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
+static MDef *find_in_incs_sym(MClass *c, const char *name, MClass **where, long *sym) {
   long i;
   for (i = c->ninc; i-- > 0;) {
     MClass *m = c->incs[i];
-    MDef *d = find_def(m->defs, name);
-    if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, &m);
+    MDef *d = find_def_sym(m->defs, name, sym);
+    if (d == NULL && m->ninc != 0) d = find_in_incs_sym(m, name, &m, sym);
     if (d != NULL) {
       if (where != NULL) *where = m;
       return d;
@@ -899,16 +907,22 @@ static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
   return NULL;
 }
 
+static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
+  long sym = -2;
+  return find_in_incs_sym(c, name, where, &sym);
+}
+
 /* The first method of the name on c, the modules it includes, or its superclasses (every chain ends at Object). where gets the
  * class (or module) it is found in. */
 static MDef *find_chain_walk(MClass *c, const char *name, MClass **where) {
+  long sym = -2;
   for (; c != NULL; c = c->super) {
-    MDef *d = find_def(c->defs, name);
+    MDef *d = find_def_sym(c->defs, name, &sym);
     if (d != NULL) {
       if (where != NULL) *where = c;
       return d;
     }
-    if (c->ninc != 0 && (d = find_in_incs(c, name, where)) != NULL) return d;
+    if (c->ninc != 0 && (d = find_in_incs_sym(c, name, where, &sym)) != NULL) return d;
   }
   return NULL;
 }
@@ -3363,10 +3377,19 @@ void mrbbc_splat(MV *dst, const MV *v) {
   *dst = out;
 }
 
-/* ARYCAT: dst is an array to which the splat of src is appended, or the splat itself when dst is nil. */
+/* ARYCAT: dst is an array to which the splat of src is appended, or the splat itself when dst is nil. An Array src is
+ * appended from its own items (its length taken first, so `a` appended to itself doubles it), not from a copy. */
 void mrbbc_ary_cat(MV *dst, const MV *src) {
   MV s;
-  long k;
+  long k, n;
+  if (tag_of(dst) != MRBBC_NIL && tag_of(src) == MRBBC_ARY) {
+    if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+    check_mutable(dst);
+    n = ary_of(src)->len;
+    ary_reserve(ary_of(dst), ary_of(dst)->len + n);
+    for (k = 0; k < n && k < ary_of(src)->len; k++) mrbbc_ary_push(dst, &ary_of(src)->items[k]);
+    return;
+  }
   mrbbc_splat(&s, src);
   if (tag_of(dst) == MRBBC_NIL) {
     *dst = s;
@@ -3375,6 +3398,16 @@ void mrbbc_ary_cat(MV *dst, const MV *src) {
   if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
   check_mutable(dst);
   for (k = 0; k < ary_of(&s)->len; k++) mrbbc_ary_push(dst, &ary_of(&s)->items[k]);
+}
+
+/* ARYCAT whose result only a send of the send family reads (mrbbc_send_splat copies the elements out before the method
+ * runs, and mrbbc_splat_shift only reads them): an Array splatted alone is the array itself, not a copy. */
+void mrbbc_ary_cat_arg(MV *dst, const MV *src) {
+  if (tag_of(dst) == MRBBC_NIL && tag_of(src) == MRBBC_ARY) {
+    *dst = *src;
+    return;
+  }
+  mrbbc_ary_cat(dst, src);
 }
 
 void mrbbc_ary_cat_array(MV *dst, const MV *src) {
@@ -13094,19 +13127,7 @@ void mrbbc_str_resize(MV *s, long n) {
   check_mutable(s);
   st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
-  if ((size_t)n + 1 > st->cap) {
-    char *q;
-    if (st->p == st->inline_buf) {
-      q = alloc((size_t)n + 1);
-      memcpy(q, st->inline_buf, (size_t)st->len + 1);
-    } else {
-      q = realloc(st->p, (size_t)n + 1);
-      if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    }
-    st->p = q;
-    st->cap = (size_t)n + 1;
-    gc_grow(st, st->cap);
-  }
+  str_reserve(st, (size_t)n + 1); /* doubles the capacity, and counts only the bytes added (appends are amortized) */
   if (n > st->len) memset(st->p + st->len, 0, (size_t)(n - st->len));
   st->len = n;
   st->p[n] = '\0';
