@@ -2,7 +2,7 @@
 
 Status: **first implementation.** A PHP 8.3 subset compiles to native executables through the Path B IR and QBE.
 `tests/phpfe/run.sh` checks 26 programs (one of several files) whose stdout and exit status equal the `php` CLI's
-(8.3.6), 18 runtime errors whose status and first error line (file and line included) equal php's, and 6 constructs
+(8.3.6), 18 runtime errors whose status and first error line (file and line included) equal php's, and 5 constructs
 that are refused by name.
 
 ```
@@ -160,7 +160,8 @@ argument unpacking; classes, abstract and final classes, interfaces, traits, enu
 constants and interfaces), constructor promotion, static properties and methods, class constants, `self`, `parent`,
 `static`, `X::class`, `instanceof`, `clone`, `new` with a class name in a variable, `?->`; namespaces and `use`;
 `include`/`require` (`_once`); functions and classes declared anywhere; variable variables (`$$name`, `${expr}`),
-`$GLOBALS`, the superglobals, `func_get_args`; the `@` operator; `try`/`catch` (several and
+`$GLOBALS`, the superglobals, `func_get_args`; the `@` operator; dynamic member names (`$o->$name`,
+`$o->{expr}()`, `Cls::$m()`); `try`/`catch` (several and
 union types)/`finally`, `throw` as a statement and an expression; `match`; references (`=&`, `&` parameters,
 `foreach` by reference, `[&$x]`), `global`, `static` variables; `const` and `define`; integers, floats, strings with
 every escape and interpolation, heredoc and nowdoc; arrays (literals with keys and `...` spreads, nested reads and
@@ -169,7 +170,7 @@ logical operator, compound assignments, casts (`(object)` included), `isset`, `e
 magic constants; the alternative control syntax; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
 
 Refused (exit 3, `refused: WHAT (line N)`): anonymous classes, destructors (`__destruct`: objects are never freed),
-dynamic property and method names (`$o->$name`), named arguments, generators, `eval`, `goto`, string offsets as write
+named arguments, generators, `eval`, `goto`, string offsets as write
 targets, and the functions of PHP's own library the runtime does not have (`php_internal_functions.inc` lists PHP's;
 a function that is neither PHP's nor the program's is found by name when it is called, and is php's "Call to
 undefined function" error if it is missing then).

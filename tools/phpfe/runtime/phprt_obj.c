@@ -379,6 +379,15 @@ static PV decode_const(const unsigned char **p) {
   return v;
 }
 
+const char *phprt_name(const PV *v) {
+  const PV *d = deref(v);
+  if (d->tag == PHP_ARRAY || d->tag == PHP_OBJECT) {
+    if (d->tag == PHP_OBJECT && obj(d)->cls->tostring) return to_str(d)->s;
+    fatalf("Error", "Method name must be a string");
+  }
+  return to_str(d)->s;
+}
+
 void phprt_array_const(PV *dst, PV *cache, const char *data, long len) {
   (void)len;
   if (cache->tag != PHP_ARRAY) {
@@ -1187,7 +1196,8 @@ void phprt_prop_r(PV *dst, const PV *ov, const char *name, PClass *scope, int qu
     phprt_assign(dst, &o->props->vals[e]);
     return;
   }
-  if (o->cls->get && !quiet) {
+  /* ?? and the like ask __isset first when there is one, else read through __get as a plain read does */
+  if (o->cls->get && (!quiet || !o->cls->isset)) {
     PV r;
     magic_call1(o->cls->get, o, &r, name, NULL);
     *W(dst) = r;
