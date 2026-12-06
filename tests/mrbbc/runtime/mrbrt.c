@@ -70,9 +70,14 @@ typedef struct GCHdr {
   uint8_t kind;
   uint8_t marked : 1;
   uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
+  /* An Array that stands for an Enumerator whose each yields several values per element (a blockless each_with_index's
+   * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
+   * enum_multi_block */
+  uint8_t multi : 2;
   uint16_t block; /* the arena's size class of the block (raw_free) */
 } GCHdr;
 #define HDR(p) (((GCHdr *)(p)) - 1)
+enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
@@ -205,6 +210,8 @@ static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const 
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
 static void hash_invert(MV *dst, const MV *recv);
 static MV enum_elements(const MV *recv, const char *name);
+static int enum_multi_block(MV *out, const MV *recv, const MV *blk);
+static void multi_pairs_firsts(MV *dst, const MV *pairs);
 static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, const MV *op, const char *name);
 static int ary_spaceship(const MV *a, const MV *b);
 static void regex_inspect(Buf *b, const MV *v);
@@ -2519,8 +2526,11 @@ typedef struct Clo {
   struct MClass *mdm_owner; /* and the entry's MDef.dm_owner, dm_sym and dm_kind */
   long mdm_sym;
   int mdm_kind;
-  /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count) */
-  long collect;
+  /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count);
+   * collect_single is set once a yield gave fewer than two values */
+  long collect, collect_single;
+  /* A spreading block (enum_multi_block): self is the block, and a yield of one Array yields its items as the arguments */
+  long spread;
 } Clo;
 
 static Clo *clo_of(const MV *v) { return (Clo *)ptr_of(v); }
@@ -6943,6 +6953,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       MrbbcGCFrame frame;
       long i;
       if (tag_of(recv) == MRBBC_ARY) {
+        /* an Array that stands for an Enumerator (GCHdr.multi): its to_a is a plain Array of the same elements */
+        if (HDR(ptr_of(recv))->multi) {
+          long len = ary_of(recv)->len;
+          MV copy = new_ary_value(len);
+          for (i = 0; i < len; i++) mrbbc_ary_push(&copy, &ary_of(recv)->items[i]);
+          r = copy;
+          break;
+        }
         r = *recv;
         break;
       }
@@ -9363,6 +9381,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       /* the block of to_enum's call (mrbbc_to_enum): the yielded values are the Enumerator's elements */
       MV item;
       long k;
+      if (argc < 2) clo_of(&roots[0])->collect_single = 1;
       if (argc == 1) {
         item = argv[1];
       } else {
@@ -9371,6 +9390,31 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       }
       mrbbc_ary_push(&clo_of(&roots[0])->self, &item);
       *ret = nil_value();
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (clo_of(&roots[0])->spread) {
+      /* the block of a call on an Enumerator's values that are several per element (enum_multi_block): the element's items
+       * are the arguments, as the Enumerator's yield of several values gives them (|x| takes the first, |*x| all) */
+      MV sargv[17];
+      MrbbcGCFrame sframe;
+      long k, n;
+      if (tag_of(&roots[1]) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
+      if (argc != 1 || tag_of(&argv[1]) != MRBBC_ARY) {
+        MV inner = clo_of(&roots[0])->self;
+        mrbbc_yield(ret, &inner, argv, argc);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      n = ary_of(&argv[1])->len;
+      if (n > 16) mrbbc_raise("NotImplementedError", "an Enumerator's yield of more than 16 values is not lowered yet");
+      mrbbc_gc_enter(&sframe, sargv, 17);
+      sargv[0] = argv[0];
+      for (k = 0; k < n; k++) sargv[k + 1] = ary_of(&argv[1])->items[k];
+      for (k = n + 1; k < 17; k++) sargv[k] = nil_value();
+      roots[1] = clo_of(&roots[0])->self;
+      mrbbc_yield(ret, &roots[1], sargv, n);
+      mrbbc_gc_leave(&sframe);
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -9442,6 +9486,8 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   roots[3] = argv[0];
   for (k = 0; k < n; k++) roots[4 + k] = argv[k + 2];
   mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
+  /* every yield gave two or more values: the Enumerator yields them as several (enum_multi_block) */
+  if (!clo_of(&roots[1])->collect_single && ary_of(&roots[0])->len > 0) HDR(ptr_of(&roots[0]))->multi = MULTI_VALUES;
   *ret = roots[0];
   mrbbc_gc_leave(&frame);
 }
@@ -9625,6 +9671,158 @@ void mrbbc_method_query(MV *dst, const MV *recv, int which) {
     }
     default: *dst = c->self; break;
   }
+}
+
+/* A symbol of a name in a transient buffer (interned as a copy when it is new). */
+static long intern_copy(const char *name) {
+  long id = intern_lookup(name);
+  return id >= 0 ? id : intern(persist_name(name));
+}
+
+/* The line of number id of a parameter-list data item (mrbbc_blk_shapes, mrbbc_meth_shapes: a line per block or method), or
+ * NULL when there is none. */
+static const char *shape_line(const char *shapes, long id) {
+  long k;
+  if (shapes == NULL || id < 0) return NULL;
+  for (k = 0; k < id; k++) {
+    shapes = strchr(shapes, '\n');
+    if (shapes == NULL) return NULL;
+    shapes++;
+  }
+  return *shapes == '\0' ? NULL : shapes;
+}
+
+/* Proc#arity, parameters and lambda?, and Method#arity and parameters, of the lowering's parameter lists (mrb_lower.cpp's
+ * param_shape: "L" or "P", then " kind" or " kind:name" per parameter). The arity is CRuby's: min is the required
+ * parameters (and one for required keywords), max the required and optional ones (and one for any keyword), unlimited with
+ * a rest; a lambda's or a method's is min when min == max, a proc's when max is limited, else -min-1. A proc lists its
+ * required parameters as opt. A Symbol (a block given as &:name, Symbol#to_proc's lambda) is arity -2, [[:req], [:rest]]. */
+void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, const char *mshapes) {
+  static const char *const names[] = {"arity", "parameters", "lambda?"};
+  MV roots[3];
+  MrbbcGCFrame frame;
+  const Clo *c;
+  const char *line = NULL;
+  int lambda;
+  long req = 0, opt = 0, rest = 0, keyreq = 0, key = 0, min, max;
+  if (which < 0 || which > 2) mrbbc_raise("ArgumentError", "mrbbc_proc_query: unknown query");
+  if (tag_of(recv) == MRBBC_SYM) {
+    if (which == 0) *dst = int_value(-2);
+    else if (which == 2) *dst = bool_value(1);
+    else {
+      MV pair, item;
+      mrbbc_gc_enter(&frame, roots, 3);
+      roots[0] = new_ary_value(2);
+      roots[1] = new_ary_value(1);
+      item = sym_value(intern("req"));
+      mrbbc_ary_push(&roots[1], &item);
+      mrbbc_ary_push(&roots[0], &roots[1]);
+      roots[1] = new_ary_value(1);
+      item = sym_value(intern("rest"));
+      mrbbc_ary_push(&roots[1], &item);
+      mrbbc_ary_push(&roots[0], &roots[1]);
+      pair = roots[0];
+      *dst = pair;
+      mrbbc_gc_leave(&frame);
+    }
+    return;
+  }
+  if (tag_of(recv) != MRBBC_BLK) no_method(names[which], recv);
+  c = clo_of(recv);
+  if (c->collect || c->spread) mrbbc_raise("NotImplementedError", "Proc#arity of this block is not lowered yet");
+  if (c->meth) {
+    if (which == 2) mrbbc_raise("NotImplementedError", "lambda? of a Method is not lowered yet");
+    lambda = 1;
+    if (c->mid < 0) {
+      /* a builtin of method_builtins: its arity (-1: a rest) */
+      long a = method_builtins[c->mbuiltin].arity;
+      if (a < 0) rest = 1;
+      else req = a;
+    } else if (c->mhas_proc && tag_of(&c->mproc) == MRBBC_BLK) {
+      line = shape_line(bshapes, clo_of(&c->mproc)->id);
+    } else {
+      line = shape_line(mshapes, c->mid);
+      if (line != NULL && line[0] == 'U') {
+        /* an accessor or a body the lowering makes: its counts */
+        if (c->mkd) mrbbc_raise("NotImplementedError", "Method#arity of a method with keyword parameters is not lowered yet");
+        line = NULL;
+        req = c->mmin;
+        if (c->mmax < 0) rest = 1;
+        else opt = c->mmax - c->mmin;
+      } else if (line == NULL) {
+        mrbbc_raise("NotImplementedError", "Method#parameters of this method is not lowered yet");
+      }
+    }
+  } else {
+    line = shape_line(bshapes, c->id);
+    if (line == NULL || line[0] == 'U') {
+      char msg[96];
+      snprintf(msg, sizeof msg, "Proc#%s of this block is not lowered yet", names[which]);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    lambda = c->lambda || line[0] == 'L';
+  }
+  if (which == 2) {
+    *dst = bool_value(lambda);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = new_ary_value(0);
+  if (line == NULL) {
+    /* counts only: unnamed parameters */
+    long k;
+    for (k = 0; k < req + opt + rest; k++) {
+      MV item = sym_value(intern(k < req ? "req" : k < req + opt ? "opt" : "rest"));
+      roots[1] = new_ary_value(1);
+      mrbbc_ary_push(&roots[1], &item);
+      mrbbc_ary_push(&roots[0], &roots[1]);
+    }
+  } else {
+    const char *p = line + 1;
+    req = opt = rest = 0;
+    while (*p == ' ') {
+      char kind[16], name[256];
+      size_t kn = 0, nn = 0;
+      MV item;
+      p++;
+      while (*p != ' ' && *p != ':' && *p != '\n' && *p != '\0') {
+        if (kn + 1 < sizeof kind) kind[kn++] = *p;
+        p++;
+      }
+      kind[kn] = '\0';
+      if (*p == ':') {
+        p++;
+        while (*p != ' ' && *p != '\n' && *p != '\0') {
+          if (nn + 1 < sizeof name) name[nn++] = *p;
+          p++;
+        }
+      }
+      name[nn] = '\0';
+      if (strcmp(kind, "req") == 0) req++;
+      else if (strcmp(kind, "opt") == 0) opt++;
+      else if (strcmp(kind, "rest") == 0) rest = 1;
+      else if (strcmp(kind, "keyreq") == 0) keyreq++;
+      else if (strcmp(kind, "key") == 0 || strcmp(kind, "keyrest") == 0) key++;
+      if (which != 1) continue;
+      /* a proc's required parameters are optional ones */
+      item = sym_value(intern_copy(!lambda && strcmp(kind, "req") == 0 ? "opt" : kind));
+      roots[1] = new_ary_value(2);
+      mrbbc_ary_push(&roots[1], &item);
+      if (nn > 0) {
+        item = sym_value(intern_copy(name));
+        mrbbc_ary_push(&roots[1], &item);
+      }
+      mrbbc_ary_push(&roots[0], &roots[1]);
+    }
+  }
+  if (which == 1) {
+    *dst = roots[0];
+  } else {
+    min = req + (keyreq > 0 ? 1 : 0);
+    max = rest ? -1 : req + opt + (keyreq > 0 || key > 0 ? 1 : 0);
+    *dst = int_value((lambda ? min == max : max >= 0) ? min : -min - 1);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 /* The pinned mruby's Hash#each walks a shallow to_a snapshot. Capture every pair before the first yield so
@@ -9896,6 +10094,22 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
     mrbbc_raise("TypeError", message);
   }
+  if (method == MRBBC_I_MAP || method == MRBBC_I_EACH || method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP ||
+      method == MRBBC_I_ANY || method == MRBBC_I_ALL || method == MRBBC_I_TAKE_WHILE) {
+    MV sp[3];
+    MrbbcGCFrame sframe;
+    mrbbc_gc_enter(&sframe, sp, 3);
+    if (enum_multi_block(&sp[1], recv, blk)) {
+      sp[0] = *recv;
+      mrbbc_iter(&sp[2], &sp[0], &sp[1], method);
+      if (method == MRBBC_I_EACH && !mrbbc_unwinding() && HDR(ptr_of(&sp[0]))->multi == MULTI_PAIRS)
+        multi_pairs_firsts(&sp[2], &sp[0]);
+      *dst = sp[2];
+      mrbbc_gc_leave(&sframe);
+      return;
+    }
+    mrbbc_gc_leave(&sframe);
+  }
   if (tag_of(recv) == MRBBC_HASH && method == MRBBC_I_EACH) {
     hash_iter(dst, recv, blk, NULL);
     return;
@@ -10151,6 +10365,49 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
 }
 
 /* The block of an Array iteration with a block of one or two arguments (the checks of mrbbc_iter and mrbbc_iter2). */
+/* An Enumerator approximated by an Array whose elements stand for several yielded values (GCHdr.multi): a blockless
+ * each_with_index's [element, index] pairs and to_enum's values. Enumerable's map, flat_map, each, filter_map, find_index,
+ * count, all?, any?, none?, one?, take_while and uniq yield those values as several arguments (CRuby's rb_yield_values: a
+ * |x| block gets the element, |*x| all of them, a lambda checks the count), where select, find, sort_by, ... (and an
+ * Array) yield the element as one. For such a call on such an Array, *out is blk made to spread the element's items as its
+ * arguments (a Clo with spread set; mrbbc_yield), and the result is 1; else 0 and *out is untouched. */
+static int enum_multi_block(MV *out, const MV *recv, const MV *blk) {
+  Clo *c;
+  if (tag_of(recv) != MRBBC_ARY || !HDR(ptr_of(recv))->multi) return 0;
+  if (tag_of(blk) != MRBBC_SYM && (tag_of(blk) != MRBBC_BLK || clo_of(blk)->spread)) return 0;
+  {
+    MV roots[1];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, roots, 1);
+    roots[0] = *blk;
+    c = gc_alloc(GC_CLO, sizeof(Clo));
+    c->id = -1;
+    c->self = roots[0];
+    c->spread = 1;
+    set_obj(out, MRBBC_BLK, c);
+    mrbbc_gc_leave(&frame);
+  }
+  return 1;
+}
+
+/* An Array of a blockless each_with_index's pairs (MULTI_PAIRS) as the receiver of each_with_index: each with a block gives
+ * that receiver, the pairs' elements (an equal Array). */
+static void multi_pairs_firsts(MV *dst, const MV *pairs) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *pairs;
+  roots[1] = new_ary_value(ary_of(&roots[0])->len);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    const MV *e = &ary_of(&roots[0])->items[i];
+    MV first = tag_of(e) == MRBBC_ARY && ary_of(e)->len > 0 ? ary_of(e)->items[0] : nil_value();
+    mrbbc_ary_push(&roots[1], &first);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 static void iter_block_check(const MV *blk) {
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
@@ -11513,9 +11770,9 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
-  if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "each_with_index");
   mrbbc_gc_enter(&frame, roots, 4);
-  roots[0] = *recv;
+  /* a Hash's pairs and a Range's values too (enum_elements; NoMethodError for any other receiver) */
+  roots[0] = enum_elements(recv, "each_with_index");
   roots[1] = new_ary_value(0);
   for (i = 0; i < ary_of(&roots[0])->len; i++) {
     roots[2] = new_ary_value(2);
@@ -11524,6 +11781,8 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
     mrbbc_ary_push(&roots[2], &roots[3]);
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
+  /* the Enumerator yields the element and the index as two values (enum_multi_block) */
+  if (ary_of(&roots[1])->len > 0) HDR(ptr_of(&roots[1]))->multi = MULTI_PAIRS;
   *dst = roots[1];
   mrbbc_gc_leave(&frame);
 }
@@ -15588,6 +15847,19 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
+  if (which == MRBBC_B_COUNT || which == MRBBC_B_NONE || which == MRBBC_B_UNIQ) {
+    /* an Enumerator's several values per element: the block gets them as several (enum_multi_block) */
+    MV sp[2];
+    MrbbcGCFrame sframe;
+    mrbbc_gc_enter(&sframe, sp, 2);
+    if (enum_multi_block(&sp[1], recv, blk)) {
+      sp[0] = *recv;
+      mrbbc_blk_misc(dst, &sp[0], &sp[1], args, nargs, which);
+      mrbbc_gc_leave(&sframe);
+      return;
+    }
+    mrbbc_gc_leave(&sframe);
+  }
   if (which >= MRBBC_B_PARTITION) {
     blk_misc_more(dst, recv, blk, which, names[which]);
     return;
@@ -17412,11 +17684,19 @@ static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, 
 void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk) {
   MV r[2];
   MrbbcGCFrame frame;
-  if (tag_of(recv) == MRBBC_ARY) {
-    mrbbc_ary_index_blk(dst, recv, blk);
+  mrbbc_gc_enter(&frame, r, 2);
+  if (enum_multi_block(&r[1], recv, blk)) {
+    /* an Enumerator's several values per element: the block gets them as several (enum_multi_block) */
+    r[0] = *recv;
+    mrbbc_ary_index_blk(dst, &r[0], &r[1]);
+    mrbbc_gc_leave(&frame);
     return;
   }
-  mrbbc_gc_enter(&frame, r, 2);
+  if (tag_of(recv) == MRBBC_ARY) {
+    mrbbc_ary_index_blk(dst, recv, blk);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   r[0] = enum_elements(recv, "find_index");
   r[1] = *blk;
   mrbbc_ary_index_blk(dst, &r[0], &r[1]);
