@@ -1,8 +1,8 @@
 # PHP to Path B IR (tools/phpfe)
 
 Status: **first implementation.** A PHP 8.3 subset compiles to native executables through the Path B IR and QBE.
-`tests/phpfe/run.sh` checks 15 programs whose stdout and exit status equal the `php` CLI's (8.3.6), 15 runtime errors
-whose status and first error line equal php's, and 20 constructs that are refused by name.
+`tests/phpfe/run.sh` checks 23 programs whose stdout and exit status equal the `php` CLI's (8.3.6), 17 runtime errors
+whose status and first error line (file and line included) equal php's, and 12 constructs that are refused by name.
 
 ```
 ./nfcxx prog.php -o prog                  # the driver's .php route (scripts/nfcxx-php.rb), by scripts/php-build.sh
@@ -57,64 +57,99 @@ reference interpreter stays the oracle.
 
 ## Lowering
 
-Each PHP function is an IR function `php_fn_NAME(PV *ret, PV *args, int nargs)` (NAME lowercased, as PHP function
-names are case-insensitive); the file's top-level code is `php_main(PV *ret)`, called by `runtime/driver.c`.
+Every PHP function, method and closure body is an IR function with one signature,
+`(PV *ret, PV *args, int nargs, PObj *self, PClass *called)`: `php_fn_NAME` for a function (NAME lowercased, as PHP
+function names are case-insensitive), `php_m_CLASS_NAME` for a method (`self` is `$this`, `called` the class
+`static::` names), `php_cl_N` for a closure (`self` is the Closure object, which holds the bound variables, `$this` and
+the scope), and `php_main` for the top-level code, called by `runtime/driver.c`.
 
 - **Values.** A `PV` is 16 bytes, the IR's `(abi-type "PV" 16 8 (memory))`: the tag at offset 0 (Zend's `IS_UNDEF`
-  ... `IS_ARRAY` numbers), the payload at offset 8 (an integer, the bits of a double, or the address of a string or
-  array object).
+  ... `IS_OBJECT` numbers, and `IS_REFERENCE` for a value shared by `&`), the payload at offset 8 (an integer, the bits
+  of a double, or the address of a string, array, object or reference box).
 - **Frames.** A function's variables and temporaries are one stack slot, `frame`, an array of PV: the variables first
-  (parameters, then every `$name` of the body in order of appearance), then the temporaries of the statement being
-  lowered (reused from one statement to the next). `phprt_frame_init` marks them undefined.
-- **Control flow** is IR: `if`, `while`, `do`-`while`, `for`, `foreach`, `switch` (loose `==` matching, fallthrough),
-  `break N`/`continue N`, `&&`, `||`, `and`, `or`, `?:`, `??`, `??=` are labels and gotos. Calls between user
-  functions are direct calls; the arguments are consecutive values of the caller's frame. Missing arguments raise
-  ArgumentCountError (`phprt_check_args`); defaults are evaluated in the callee.
-- **Operations** on values are runtime calls (`phprt_binop`, `phprt_unop`, `phprt_incdec`, `phprt_dim_r`, ...).
+  (`$this`, the parameters, a closure's bound variables, then every `$name` of the body in order of appearance), then
+  the temporaries of the statement being lowered (reused from one statement to the next). `phprt_frame_init` marks them
+  undefined; `phprt_frame_release` lets go of the references a frame holds before it returns.
+- **Declarations.** `php_main` starts by registering the functions (for calls by name: callables, `call_user_func`)
+  and the classes, parents and interfaces first: `phprt_class_begin`, the constants, properties (promoted constructor
+  parameters included) and methods, `phprt_class_end` (which links the inherited members and checks abstract methods,
+  final and visibility rules), then the constant expressions (class constants, property defaults, enum case values).
+  A trait's members are copied into each class that uses it.
+- **Control flow** is IR: `if`, the loops, `switch`, `match` (strict `===` arms, UnhandledMatchError), `break N` and
+  `continue N`, `&&`, `||`, `?:`, `??`, `?->` (a null ends the chain) are labels and gotos. Calls between user functions
+  are direct calls; the arguments are consecutive values of the caller's frame. Method calls, static calls, `new`, calls
+  of a callable value and `...` unpacking resolve the target at run time (`phprt_resolve_*`, into three frame values)
+  and call through it; whether an argument goes by reference is the target's, read at run time for those.
+- **Exceptions.** `try` pushes a handler (`phprt_try_push`) and calls `_setjmp` on it; `throw` and every runtime
+  error longjmp to the innermost handler, whose code dispatches on the catch clauses (`phprt_exc_is`). `return`,
+  `break` and `continue` out of a `try` pop its handler and run its `finally` block on the way.
+- **References.** `=&`, by-reference parameters, `foreach (... as &$v)`, `[&$x]`, `use (&$x)`, `global` and `static`
+  make the two places share one reference box (`phprt_assign_ref`); reads see through it, writes go to it.
+- **Operations** on values are runtime calls (`phprt_binop`, `phprt_unop`, `phprt_incdec`, `phprt_dim_r`,
+  `phprt_prop_r`, ...). `phprt_line` follows the statement being run, for the file and line errors and new exceptions
+  name.
 - **Evaluation order** follows the Zend compiler where it shows: a variable operand is read when the operator runs (in
   `$i + $i++` the left operand sees the increment, as in php), the offsets of an assignment target are evaluated
   before the value, and the element is fetched for writing after it.
 
-## Runtime (tools/phpfe/runtime/phprt.c)
+## Runtime (tools/phpfe/runtime)
+
+`phprt.c` holds the values, operators, arrays and builtins; `phprt_obj.c` the references, classes, objects, closures
+and exceptions; `phprt_int.h` what the two share.
 
 - PHP 8 semantics: loose comparison with numeric strings (`"abc" == 0` is false, `"10" == "1e1"` is true), `>` as a
-  swapped `<`, `===`, `<=>` including arrays; integer overflow of `+ - * ** ++ --` to float; `/` giving an integer
-  when exact; `%` on integers; non-numeric strings and arrays in arithmetic raise TypeError, leading-numeric strings
-  warn.
+  swapped `<`, `===`, `<=>` including arrays and objects; integer overflow of `+ - * ** ++ --` to float; `/` giving an
+  integer when exact; `%` on integers; non-numeric strings and arrays in arithmetic raise TypeError, leading-numeric
+  strings warn.
 - Floats print as php does: `echo` and string conversion with precision 14 (`1.0E+25`, `0.33333333333333`),
   `var_dump` with serialize_precision -1 (the shortest round-trip digits, `float(0.30000000000000004)`).
 - Arrays are ordered hash tables with PHP's key normalization (`"7"` is 7, `true` is 1, `2.7` is 2, `null` is `""`)
   and the 8.3 rule for the next index after a negative key. Value semantics are copy-on-write through a reference
   count that is incremented on every copy and decremented only when a holder separates: a shared array is copied
-  before a write, which is correct and can copy more often than php. Nothing is freed.
-- Runtime errors print `PHP Fatal error:  Uncaught KIND: MESSAGE` on stderr (php's first line without the file and
-  line) and exit 255; warnings go to stderr and the program goes on, as with the CLI's default settings.
-- Builtins: the functions of `tools/phpfe/php_builtins.inc` (strings, math, arrays, `printf`/`sprintf`, `var_dump`,
-  `print_r`, `sort`/`rsort`, `array_push`/`array_pop`/`array_shift` by reference, ...). The test suite checks that php
-  has each of them.
+  before a write, which is correct and can copy more often than php. A copied array keeps the references that are
+  shared (Zend's rule). Nothing is freed.
+- Objects: properties by visibility (a subclass's private property of the same name as an ancestor's is a second
+  one), typed and readonly properties, dynamic properties (deprecated except on stdClass), magic methods (`__get`,
+  `__set`, `__isset`, `__unset`, `__call`, `__callStatic`, `__invoke`, `__toString`, `__clone`), `ArrayAccess`,
+  `Countable`, `Iterator` and `IteratorAggregate` in `foreach`, enums (cases, `from`, `tryFrom`, `cases()`), Closure
+  (`bind`, `bindTo`, `call`, `fromCallable`), and the Exception and Error classes with php's messages.
+- Errors are exceptions: an uncaught one prints `PHP Fatal error:  Uncaught ...` with php's text, file and line on
+  stderr and exits 255. Warnings go to stderr and the program goes on, as with the CLI's default settings.
+- Builtins: the functions of `tools/phpfe/php_builtins.inc` (strings, math, arrays, sorting by value, key and callback,
+  `array_map`/`array_filter`/`array_reduce`/`array_walk`, `call_user_func`, `printf`/`sprintf`, `var_dump`, `print_r`,
+  the class and object functions, `define`/`constant`, ...). The test suite checks that php has each of them.
 
 ## The subset
 
 Every syntax of PHP 8.3 is parsed (by PHP); the lowering takes the following and refuses the rest by name.
 
-Taken: functions at the top level (called before or after their declaration), parameters with defaults and scalar or
-array types (`int`, `float`, `string`, `bool`, `array`, `mixed`, nullable `?T`; coerced as weak mode does, or strict
-with `declare(strict_types=1)`), return types; integers (decimal, hex, octal, binary, `_` separators), floats, strings
-(single- and double-quoted with all escapes, interpolation of `$x`, `$x[k]`, `{$expr}`), heredoc and nowdoc; the alternative syntax of the control structures (`if: ... endif;`);
-constants `true false null PHP_EOL PHP_INT_MAX PHP_INT_MIN PHP_INT_SIZE PHP_FLOAT_EPSILON M_PI INF NAN STR_PAD_*`;
-arrays (literals with keys, nested reads and writes, `[]` appends, `unset`, destructuring `[$a, 'k' => $b] = ...`,
-also in `foreach`); every arithmetic, string, bitwise, comparison and logical operator, compound assignments, casts,
-`isset`, `empty`, `print`, `exit`/`die`, `__LINE__` and `__FUNCTION__`; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
+Taken: functions (called before or after their declaration) with defaults, by-reference and variadic parameters, and
+any declared type (scalar, class, nullable, union, `self`, `static`, `callable`, `iterable`; coerced as weak mode does,
+or strict with `declare(strict_types=1)`); closures and arrow functions (`use` by value and by reference, `static`,
+bound `$this`), first-class callables (`f(...)`, `$o->m(...)`), callable strings and arrays, calls of a callable value,
+argument unpacking; classes, abstract and final classes, interfaces, traits, enums (pure and backed, with methods,
+constants and interfaces), constructor promotion, static properties and methods, class constants, `self`, `parent`,
+`static`, `X::class`, `instanceof`, `clone`, `new` with a class name in a variable, `?->`; `try`/`catch` (several and
+union types)/`finally`, `throw` as a statement and an expression; `match`; references (`=&`, `&` parameters,
+`foreach` by reference, `[&$x]`), `global`, `static` variables; `const` and `define`; integers, floats, strings with
+every escape and interpolation, heredoc and nowdoc; arrays (literals with keys and `...` spreads, nested reads and
+writes, `[]` appends, `unset`, destructuring, also in `foreach`); every arithmetic, string, bitwise, comparison and
+logical operator, compound assignments, casts (`(object)` included), `isset`, `empty`, `print`, `exit`/`die`, the
+magic constants; the alternative control syntax; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
 
-Refused (exit 3, `refused: WHAT (line N)`): classes and objects, closures and arrow functions, references (`&`),
-`global` and `static` variables, variable variables, `try`/`throw`, `match`, namespaces, `include`/`require`,
-generators, union types, variadics and named arguments, string offsets as write targets, functions declared inside
-blocks, the superglobals and `$argv`, unknown functions and constants, and a builtin called with a wrong number of
-arguments.
+Refused (exit 3, `refused: WHAT (line N)`): anonymous classes, destructors (`__destruct`: objects are never freed),
+dynamic property and method names (`$o->$name`), variable variables, named arguments, generators, namespaces,
+`include`/`require`, `goto`, string offsets as write targets, functions and classes declared inside blocks or other
+functions, the superglobals and `$argv`, and unknown functions.
 
 ## Known differences
 
-- A runtime error names no file or line, and the `Stack trace:` lines php prints after the first line are not printed.
+- Objects are never freed, so php's reuse of a freed object's id (`#3` in `var_dump`) is not reproduced: a program
+  that drops objects and dumps later ones shows higher ids. `spl_object_id` differs in the same way.
+- Only the first line of an uncaught error is php's: the `Stack trace:` lines name `{main}` only.
+- `var_dump` of a first-class callable of a builtin (`strlen(...)`) omits the parameter list php shows.
+- Writing through an element of an `ArrayAccess` object (`$o['a']['b'] = 1`, `$o['a'] .= 'x'`) changes a copy, as php
+  does with its "Indirect modification" notice, but the notice is not printed.
 - `sprintf("%.2f")` and `round` follow php (round's pre-rounding is PHP 8.3's `_php_math_round`), but `%g` and `%G`
   stop the program with a ValueError.
 - Reading an undefined variable gives null without php's warning. The other warnings (undefined key, array to string

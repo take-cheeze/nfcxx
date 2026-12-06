@@ -4,7 +4,7 @@
 # build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
 #   run/*.php      stdout and the exit status must equal php's.
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
-#                  equal php's first line without the file and line numbers it names.
+#                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
 # Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
 # Exit 77 (skip) when php, or its php-ast extension, is not installed.
@@ -62,9 +62,8 @@ for f in "$dir"/rterr/*.php; do
   nr=$((nr + 1))
   "$work/$base" > "$work/$base.got" 2> "$work/$base.gerr"; gs=$?
   ref "$f" > "$work/$base.want" 2> "$work/$base.werr"; ws=$?
-  # php names the file and line (and the call site of a function); the runtime does not know them.
-  want=$(grep -m1 '^PHP Fatal error' "$work/$base.werr" |
-    sed 's/, called in [^ ]* on line [0-9]* and defined//; s/ in [^ ]* on line [0-9]*//; s/ in [^ ]*:[0-9]*$//')
+  # The whole first line, the file and line php names included.
+  want=$(grep -m1 '^PHP Fatal error' "$work/$base.werr")
   got=$(grep -m1 '^PHP Fatal error' "$work/$base.gerr")
   if [ "$gs" -ne "$ws" ] || [ "$want" != "$got" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws), [$got] (php [$want])"
@@ -114,7 +113,7 @@ done
 "$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
 [ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
 drv
-"$root/nfcxx" "$dir/refused/class.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+"$root/nfcxx" "$dir/refused/namespace.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
 { [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
 drv
 

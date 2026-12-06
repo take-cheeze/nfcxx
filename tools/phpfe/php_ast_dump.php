@@ -43,6 +43,8 @@ foreach (ast\get_metadata() as $kind => $meta) {
     }
     $flag_names[$kind] = [$meta->flagsCombinable, $names];
 }
+// A promoted constructor parameter's readonly (the engine's ZEND_ACC_READONLY) is missing from php-ast's metadata.
+$flag_names[ast\AST_PARAM][1]['PARAM_MODIFIER_READONLY'] = ast\flags\MODIFIER_READONLY;
 
 // The magic constants by the token id the engine stores in the node's flags: php-ast's MAGIC_* values come from the
 // headers it was built against, which do not always match the engine's tokens (php8.3-ast 1.1.0 on Ubuntu 24.04).
