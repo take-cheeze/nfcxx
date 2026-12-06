@@ -958,6 +958,42 @@ std::optional<Val> Fn::builtin(const std::string &name, const Node &x, const Ty 
     ins(b + " = bitcast half " + f + " to i16");
     return Val{b, *ty};
   }
+  if (name == "__nfcxx_h2add" || name == "__nfcxx_h2sub" || name == "__nfcxx_h2mul" || name == "__nfcxx_h2fma_rn") {
+    // the device prelude's half2 operations on the packed word (x in the low 16 bits): a <2 x half> operation
+    const bool fma = name == "__nfcxx_h2fma_rn";
+    nargs(fma ? 3 : 2);
+    value();
+    std::string vs[3];
+    for (int i = 0; i < (fma ? 3 : 2); i++) {
+      Val v = operand(*args[i]);
+      vs[i] = tmp();
+      ins(vs[i] + " = bitcast i32 " + v.text + " to <2 x half>");
+    }
+    std::string r = tmp(), b = tmp();
+    if (fma) {
+      m_.declare("declare <2 x half> @llvm.fma.v2f16(<2 x half>, <2 x half>, <2 x half>)");
+      ins(r + " = call <2 x half> @llvm.fma.v2f16(<2 x half> " + vs[0] + ", <2 x half> " + vs[1] + ", <2 x half> " +
+          vs[2] + ")");
+    } else {
+      const char *op = name == "__nfcxx_h2add" ? "fadd" : name == "__nfcxx_h2sub" ? "fsub" : "fmul";
+      ins(r + " = " + op + " <2 x half> " + vs[0] + ", " + vs[1]);
+    }
+    ins(b + " = bitcast <2 x half> " + r + " to i32");
+    return Val{b, *ty};
+  }
+  if (name == "__nfcxx_f22h2_rn") {
+    // two floats to the packed word of a half2 (the first in the low 16 bits), each rounded to nearest even
+    nargs(2);
+    value();
+    Val lo = operand(*args[0]), hi = operand(*args[1]);
+    std::string hl = tmp(), hh = tmp(), v0 = tmp(), v1 = tmp(), b = tmp();
+    ins(hl + " = fptrunc float " + lo.text + " to half");
+    ins(hh + " = fptrunc float " + hi.text + " to half");
+    ins(v0 + " = insertelement <2 x half> poison, half " + hl + ", i32 0");
+    ins(v1 + " = insertelement <2 x half> " + v0 + ", half " + hh + ", i32 1");
+    ins(b + " = bitcast <2 x half> " + v1 + " to i32");
+    return Val{b, *ty};
+  }
   if (name == "__nfcxx_h2f" || name == "__nfcxx_f2h_rn") {
     // the half conversions of the device prelude's __half: the bits in an unsigned short, round to nearest even
     nargs(1);

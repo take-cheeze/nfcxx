@@ -927,7 +927,7 @@ module StaticDispatchRegistrations
 
   # The gems of the other makers. The closed build is single-format (build_config.rb's
   # single_format_only loads mruby-rpg2k as its only maker gem), so their Ruby and C never run in it.
-  OTHER_MAKER_GEMS = %w[mruby-rpgxp mruby-rpgvx mruby-wolf mruby-rpgu2u mruby-mvjs].freeze
+  OTHER_MAKER_GEMS = %w[mruby-rpgxp mruby-rpgvx mruby-wolf mruby-rpgu2u mruby-renpy mruby-mvjs].freeze
 
   # C_TOKEN: one C or C++ token of strip_c_comments, in the order it tries them. A number swallows its digit
   # separators (`1'000`), so they open no character literal.
