@@ -57,7 +57,7 @@ guarded = "static inline mrb_value X_impl_unguarded(mrb_value self) {\n  return 
           "mrb_value X_impl(mrb_value self) {\n  mrb_value bc2cpp_declared_ret = X_impl_unguarded(self);\n" \
           "  return bc2cpp_declared_ret;\n}\n"
 suite.check("a declared-return guard's X_impl gives its body's arena entries back (CALLEE_ARENA)",
-            CalleeArena.wrap_code(guarded, 'X_impl').to_s.include?('bc2cpp_arena_exit(M, bc2cpp_ai'))
+            CalleeArena.wrap_code(guarded, 'X_impl').to_s.include?(CalleeArena::CLOSE))
 
 SOURCE = <<~RUBY
   class GcRoot
@@ -772,7 +772,7 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
         suite.check("#{name}: the process survives and compiled matches interpreted",
                     r[:ok] && r[:interpreted].size == 1 && r[:compiled] == r[:interpreted])
       end
-      exit_open = 'return bc2cpp_arena_exit(M, bc2cpp_ai, [&]() __attribute__((always_inline)) -> mrb_value {'
+      exit_open = 'return bc2cpp_arena_exit(M, [&]() __attribute__((always_inline)) -> mrb_value {'
       suite.check('a direct callee gives its arena back on return (CALLEE_ARENA)',
                   body_of.call(code, 'callee_store_kept').include?('GcRoot_reset_list_impl(') &&
                   body_of.call(code, 'reset_list').include?(exit_open))
