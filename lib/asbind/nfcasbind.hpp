@@ -15,8 +15,10 @@
 // Other classes are value types (asOBJ_VALUE) with native calling conventions; the asOBJ_APP_CLASS_* traits, asOBJ_POD and the
 // all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
-// std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), through generated wrappers. Members
-// whose types have no script spelling (other pointers, char, other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the
+// std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
+// script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
+// gives an overload without it. Members whose types have no script spelling (other pointers, char, other containers) are left
+// out. See docs/notes/reflection.md for what is mapped and what is not, and for the
 // EDG gaps the code below works around.
 #pragma once
 
@@ -24,6 +26,8 @@
 
 #include <compare>
 #include <concepts>
+#include <functional>
+#include <memory>
 #include <meta>
 #include <new>
 #include <string>
@@ -204,8 +208,64 @@ consteval std::string array_type(info t)
   return "array<" + b + ">";
 }
 
-// a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector
-consteval bool converted(info t) { return is_cstring(t) || is_string_view(t) || vector_element(t) != info{}; }
+// std::function<R(A...)>: its R and A..., taken apart by partial specialization (reflection has no queries for the parameters
+// of a function type)
+template <class... A> struct fn_args {};
+template <class F> struct fn_parts;
+template <class R, class... A> struct fn_parts<std::function<R(A...)>> {
+  using ret = R;
+  using args = fn_args<A...>;
+};
+template <class F> using fn_ret = typename fn_parts<F>::ret;
+template <class F> using fn_arglist = typename fn_parts<F>::args;
+
+// a std::function, by value or const reference (a callback the script passes: a funcdef handle)
+consteval bool is_callback(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  return is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::function;
+}
+consteval info callback_ret(info t) { return dealias(substitute(^^fn_ret, {dealias(remove_cv(remove_reference(t)))})); }
+consteval std::vector<info> callback_params(info t)
+{
+  return template_arguments_of(dealias(substitute(^^fn_arglist, {dealias(remove_cv(remove_reference(t)))})));
+}
+
+consteval std::string param_type(info t);
+consteval std::string return_type(info t);
+consteval bool is_mutable_ref(info t);
+
+// the funcdef of a callback type: "int fn_int_int(int)" (name 1, its declaration 0), or "" when a type has no script spelling
+// (a callback of callbacks included)
+consteval std::string funcdef(info t, bool name)
+{
+  std::string r = return_type(callback_ret(t)), n = "fn_", ps;
+  if (r.empty() || is_callback(callback_ret(t))) return "";
+  // a part of the name for each type: its base type, with _in or _out for a reference (int, const int &in and int &out are
+  // different signatures to the script); a namespace or class qualifier's :: becomes _
+  auto word = [](info ty, std::string spelled) {
+    std::string b = base_type(dealias(remove_cv(remove_reference(ty)))), o;
+    if (b.empty()) b = spelled;
+    for (char ch : b) o += (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ? ch : '_';
+    if (is_lvalue_reference_type(ty) || is_rvalue_reference_type(ty)) o += is_mutable_ref(ty) ? "_out" : "_in";
+    return o;
+  };
+  n += word(callback_ret(t), r);
+  bool first = true;
+  for (info a : callback_params(t)) {
+    std::string pt = is_callback(a) ? "" : param_type(a);
+    if (pt.empty()) return "";
+    n += "_" + word(a, pt);
+    if (!first) ps += ", ";
+    first = false;
+    ps += pt;
+  }
+  if (name) return n;
+  return r + " " + n + "(" + ps + ")";
+}
+
+// a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector, std::function
+consteval bool converted(info t) { return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t); }
 
 consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
 
@@ -215,6 +275,11 @@ consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !i
 consteval std::string param_type(info t)
 {
   if (is_cstring(t) || (is_string_view(t) && !is_mutable_ref(t))) return "const string &in";
+  if (is_callback(t)) {
+    std::string n = funcdef(t, true);
+    if (n.empty() || is_mutable_ref(t)) return "";
+    return n + " @"; // the native side gets the asIScriptFunction * and keeps its reference (arg_conv)
+  }
   if (vector_element(t) != info{}) {
     std::string a = array_type(t);
     if (a.empty()) return "";
@@ -269,9 +334,10 @@ consteval std::string property_type(info t)
 consteval bool starts_with(std::string_view s, std::string_view p) { return s.size() >= p.size() && s.substr(0, p.size()) == p; }
 
 // "R name(P1, P2) const" for f; drop 1 leaves out the first parameter (a free operator called on its first operand), drop 2
-// the last (on its last operand); "" when a type has no script counterpart. A method named get_x or set_x is the accessor
-// of the virtual property x.
-consteval std::string declaration(info f, std::string name, bool ctor, int drop)
+// the last (on its last operand); count, when not -1, takes only the first count parameters (the overload a default
+// argument gives); "" when a type has no script counterpart. A method named get_x or set_x is the accessor of the virtual
+// property x.
+consteval std::string declaration(info f, std::string name, bool ctor, int drop, int count = -1)
 {
   std::string d;
   if (ctor) {
@@ -285,7 +351,7 @@ consteval std::string declaration(info f, std::string name, bool ctor, int drop)
     d += "(";
   }
   auto ps = parameters_of(f);
-  std::size_t from = drop == 1 ? 1 : 0, to = drop == 2 ? ps.size() - 1 : ps.size();
+  std::size_t from = drop == 1 ? 1 : 0, to = drop == 2 ? ps.size() - 1 : count >= 0 ? (std::size_t)count : ps.size();
   bool first = true;
   for (std::size_t i = from; i < to; i++) {
     std::string pt = param_type(type_of(ps[i]));
@@ -308,9 +374,8 @@ consteval std::string declaration(info f, std::string name, bool ctor, int drop)
 
 consteval const char *cstr(std::string s) { return std::define_static_string(s); }
 
-// ^^T for a template's type parameter. dealias: EDG gives an invalid reflection for ^^T inside a lambda of a template whose T
-// came from a splice (typename[:m:]) in another expand lambda, as bind_namespace instantiates bind_members
-// (docs/notes/reflection.md, "EDG gaps")
+// ^^T for a template's type parameter. dealias: EDG gave an invalid reflection for ^^T when T came from a splice
+// (typename[:m:]), as bind_namespace instantiates bind_members (docs/notes/reflection.md, "EDG gaps" 3, fixed since)
 template <class T> consteval info self() { return dealias(^^T); }
 
 // the leaf members of T, bases and member classes flattened: 0 none, 1 all float or double, 2 all integral (enums and
@@ -421,6 +486,26 @@ consteval std::vector<info> params_after(info first, info f)
   return v;
 }
 
+// the parameter counts of the overloads f's default arguments give: one for each parameter that has one ({1, 2} for
+// f(int, int = 0, int = 1))
+consteval std::vector<int> default_counts(info f)
+{
+  std::vector<int> v;
+  auto ps = parameters_of(f);
+  for (std::size_t i = 0; i < ps.size(); i++)
+    if (has_default_argument(ps[i])) v.push_back((int)i);
+  return v;
+}
+
+// the first count parameter types of f, after `first` (a constructor's overload without its defaulted parameters)
+consteval std::vector<info> params_after(info first, info f, int count)
+{
+  std::vector<info> v{first};
+  auto ps = parameters_of(f);
+  for (int i = 0; i < count; i++) v.push_back(type_of(ps[i]));
+  return v;
+}
+
 // a function that has a converted type (converted()): whether its declaration needs conv_call
 consteval bool needs_conversion(info f)
 {
@@ -512,6 +597,74 @@ template <class T> struct ret_conv<std::vector<T>> {
 template <class T> struct ret_conv<const std::vector<T> &> : ret_conv<std::vector<T>> {};
 #endif
 
+// a callback: the script's function (or delegate) handle, kept (counted) by the std::function made of it, which runs it in a
+// context of the engine (a nested one when a script is already running). A script exception is passed on to the calling
+// script's context, and the callback returns a value-initialized R.
+template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
+{
+  using U = std::remove_cvref_t<T>;
+  if constexpr (std::is_lvalue_reference_v<T> && (std::is_arithmetic_v<U> || std::is_enum_v<U>))
+    c->SetArgAddress(i, const_cast<U *>(&a)); // const int &in, int &out
+  else if constexpr (std::is_same_v<U, bool> || (std::is_integral_v<U> && sizeof(U) == 1)) c->SetArgByte(i, (asBYTE)a);
+  else if constexpr (std::is_integral_v<U> && sizeof(U) == 2) c->SetArgWord(i, (asWORD)a);
+  else if constexpr ((std::is_integral_v<U> || std::is_enum_v<U>) && sizeof(U) == 4) c->SetArgDWord(i, (asDWORD)a);
+  else if constexpr (std::is_integral_v<U> && sizeof(U) == 8) c->SetArgQWord(i, (asQWORD)a);
+  else if constexpr (std::is_same_v<U, float>) c->SetArgFloat(i, a);
+  else if constexpr (std::is_same_v<U, double>) c->SetArgDouble(i, a);
+  else if constexpr (std::is_pointer_v<U>) c->SetArgObject(i, const_cast<void *>(static_cast<const void *>(a))); // a handle
+  else c->SetArgObject(i, const_cast<U *>(&a)); // a value type (a string too), by value or reference
+}
+
+template <class R> R get_ret(asIScriptContext *c)
+{
+  if constexpr (std::is_same_v<R, bool>) return c->GetReturnByte() != 0;
+  else if constexpr (std::is_integral_v<R> && sizeof(R) == 1) return (R)c->GetReturnByte();
+  else if constexpr (std::is_integral_v<R> && sizeof(R) == 2) return (R)c->GetReturnWord();
+  else if constexpr ((std::is_integral_v<R> || std::is_enum_v<R>) && sizeof(R) == 4) return (R)c->GetReturnDWord();
+  else if constexpr (std::is_integral_v<R> && sizeof(R) == 8) return (R)c->GetReturnQWord();
+  else if constexpr (std::is_same_v<R, float>) return c->GetReturnFloat();
+  else if constexpr (std::is_same_v<R, double>) return c->GetReturnDouble();
+  else if constexpr (std::is_pointer_v<R>) return static_cast<R>(c->GetReturnObject());
+  else return *static_cast<R *>(c->GetReturnObject()); // a copy, before the context is reused
+}
+
+template <class R, class... A> struct script_function {
+  std::shared_ptr<asIScriptFunction> fn;
+  R operator()(A... a) const
+  {
+    asIScriptContext *outer = asGetActiveContext();
+    asIScriptEngine *e = fn->GetEngine();
+    asIScriptContext *c = e->RequestContext();
+    c->Prepare(fn.get());
+    if (fn->GetFuncType() == asFUNC_DELEGATE) c->SetObject(fn->GetDelegateObject());
+    asUINT i = 0;
+    (set_arg<A>(c, i++, static_cast<A>(a)), ...);
+    int r = c->Execute();
+    if constexpr (std::is_void_v<R>) {
+      if (r != asEXECUTION_FINISHED && outer) outer->SetException(c->GetExceptionString() ? c->GetExceptionString() : "callback failed");
+      e->ReturnContext(c);
+    } else {
+      R v{};
+      if (r == asEXECUTION_FINISHED) v = get_ret<R>(c);
+      else if (outer) outer->SetException(c->GetExceptionString() ? c->GetExceptionString() : "callback failed");
+      e->ReturnContext(c);
+      return v;
+    }
+  }
+};
+
+template <class R, class... A> struct arg_conv<std::function<R(A...)>> {
+  using script = asIScriptFunction *;
+  static std::function<R(A...)> from(asIScriptFunction *f)
+  {
+    if (!f) return {};
+    // the engine handed the reference over with the handle (the parameter is `@`, not `@+`): the std::function owns it
+    return script_function<R, A...>{std::shared_ptr<asIScriptFunction>(f, [](asIScriptFunction *g) { g->Release(); })};
+  }
+};
+template <class R, class... A> struct arg_conv<const std::function<R(A...)> &> : arg_conv<std::function<R(A...)>> {};
+template <class R, class... A> struct arg_conv<std::function<R(A...)> &&> : arg_conv<std::function<R(A...)>> {};
+
 template <class A> using script_arg = typename arg_conv<A>::script;
 template <class R> using script_ret = typename ret_conv<R>::script;
 
@@ -543,6 +696,29 @@ template <auto F, class C, class R, class... A> struct conv_call<F, R (C::*)(A..
 template <auto F, class C, class R, class... A> struct conv_call<F, R (C::*)(A...) noexcept> : conv_call<F, R (C::*)(A...)> {};
 template <auto F, class C, class R, class... A>
 struct conv_call<F, R (C::*)(A...) const noexcept> : conv_call<F, R (C::*)(A...) const> {};
+
+// F (a free or static member function, or a member function called with the object first) with only its first parameters, the
+// others taking their default arguments: the overload a default argument gives
+template <info F, class S> struct prefix_call;
+template <info F, std::size_t... I> struct prefix_call<F, std::index_sequence<I...>> {
+  using R = typename[:return_type_of(F):];
+  template <std::size_t K> using P = typename[:type_of(parameters_of(F)[K]):];
+  static script_ret<R> call(script_arg<P<I>>... a)
+  {
+    if constexpr (std::is_void_v<R>) [:F:](arg_conv<P<I>>::from(std::forward<script_arg<P<I>>>(a))...);
+    else return ret_conv<R>::to([:F:](arg_conv<P<I>>::from(std::forward<script_arg<P<I>>>(a))...));
+  }
+};
+template <class T, info F, class S> struct prefix_method;
+template <class T, info F, std::size_t... I> struct prefix_method<T, F, std::index_sequence<I...>> {
+  using R = typename[:return_type_of(F):];
+  template <std::size_t K> using P = typename[:type_of(parameters_of(F)[K]):];
+  static script_ret<R> call(T *s, script_arg<P<I>>... a)
+  {
+    if constexpr (std::is_void_v<R>) s->[:F:](arg_conv<P<I>>::from(std::forward<script_arg<P<I>>>(a))...);
+    else return ret_conv<R>::to(s->[:F:](arg_conv<P<I>>::from(std::forward<script_arg<P<I>>>(a))...));
+  }
+};
 
 // a postfix ++ or -- (whose int parameter the script form has not), called with the object first
 template <auto F, class P = std::remove_const_t<decltype(F)>> struct postfix;
@@ -609,11 +785,42 @@ struct in_namespace {
   ~in_namespace() { e->SetDefaultNamespace(prev.c_str()); }
 };
 
+// whether the engine has the funcdef n in its current default namespace (GetTypeInfoByName does not look at funcdefs)
+inline bool has_funcdef(asIScriptEngine *e, const char *n)
+{
+  std::string_view ns = e->GetDefaultNamespace();
+  for (asUINT i = 0; i < e->GetFuncdefCount(); i++) {
+    asITypeInfo *f = e->GetFuncdefByIndex(i);
+    if (std::string_view(f->GetName()) == n && std::string_view(f->GetNamespace()) == ns) return true;
+  }
+  return false;
+}
+
+// the funcdefs of F's callback parameters, in the engine's current default namespace, each once
+template <info F> void bind_funcdefs(asIScriptEngine *e, counter &c)
+{
+  template for (constexpr info p : std::define_static_array(parameters_of(F))) {
+    if constexpr (is_callback(type_of(p)) && !funcdef(type_of(p), true).empty()) {
+      static constexpr const char *n = cstr(funcdef(type_of(p), true));
+      static constexpr const char *d = cstr(funcdef(type_of(p), false));
+      if (!has_funcdef(e, n)) c(e->RegisterFuncdef(d));
+    }
+  }
+}
+
 template <info F> void bind_function(asIScriptEngine *e, counter &c)
 {
+  bind_funcdefs<F>(e, c);
   constexpr const char *d = cstr(declaration(F, script_name(F), false, 0));
   if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:F:]>::call), asCALL_CDECL));
   else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(d, asFUNCTION(&[:F:]), asCALL_CDECL));
+  if constexpr (d[0] != '\0') {
+    // f(a, b = 1): also f(a)
+    template for (constexpr int k : std::define_static_array(default_counts(F))) {
+      static constexpr const char *dk = cstr(declaration(F, script_name(F), false, 0, k));
+      c(e->RegisterGlobalFunction(dk, asFUNCTION((&prefix_call<F, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+    }
+  }
 }
 
 // the class a free operator's parameter is (nothing for a type no script has)
@@ -673,7 +880,7 @@ template <class E> int bind_enum(asIScriptEngine *e)
   c(e->RegisterEnum(n));
   [:expand(enumerators_of(detail::self<E>())):] >> [&]<info v> {
     if constexpr (!detail::skipped(v)) {
-      // a constexpr local, not cstr(...) in the call: EDG refuses that immediate invocation as an argument there
+      // a constexpr local, not cstr(...) in the call: EDG made the lambda immediate for that (EDG gap 5, fixed since)
       constexpr const char *vn = detail::cstr(detail::script_name(v));
       c(e->RegisterEnumValue(n, vn, (int)[:v:]));
     }
@@ -765,14 +972,25 @@ template <class T> int bind_members(asIScriptEngine *e)
       if constexpr (is_constructor(m)) {
         if constexpr (kind != 2 && !is_copy_constructor(m) && !is_move_constructor(m)) {
           static constexpr const char *d = cstr(declaration(m, "", true, 0));
+          if constexpr (d[0] != '\0') bind_funcdefs<m>(e, c);
           if constexpr (d[0] != '\0' && kind == 0) {
             constexpr auto wrap = [:substitute(^^detail::construct, params_after(self<T>(), m)):];
             c(e->RegisterObjectBehaviour(tname, asBEHAVE_CONSTRUCT, d, asFUNCTION(wrap), asCALL_CDECL_OBJFIRST));
+            template for (constexpr int k : std::define_static_array(default_counts(m))) {
+              static constexpr const char *dk = cstr(declaration(m, "", true, 0, k));
+              constexpr auto wk = [:substitute(^^detail::construct, params_after(self<T>(), m, k)):];
+              c(e->RegisterObjectBehaviour(tname, asBEHAVE_CONSTRUCT, dk, asFUNCTION(wk), asCALL_CDECL_OBJFIRST));
+            }
           } else if constexpr (d[0] != '\0') {
             // a factory: the same parameters, returning the new object (counted once by its constructor)
             static constexpr const char *fd = cstr(std::string(tname) + "@ f" + std::string(d).substr(6));
             constexpr auto wrap = [:substitute(^^detail::make, params_after(self<T>(), m)):];
             c(e->RegisterObjectBehaviour(tname, asBEHAVE_FACTORY, fd, asFUNCTION(wrap), asCALL_CDECL));
+            template for (constexpr int k : std::define_static_array(default_counts(m))) {
+              static constexpr const char *fk = cstr(std::string(tname) + "@ f" + declaration(m, "", true, 0, k).substr(6));
+              constexpr auto wk = [:substitute(^^detail::make, params_after(self<T>(), m, k)):];
+              c(e->RegisterObjectBehaviour(tname, asBEHAVE_FACTORY, fk, asFUNCTION(wk), asCALL_CDECL));
+            }
           }
         }
       } else if constexpr (is_operator_function(m) && !is_static_member(m) && parameters_of(m).size() == 1 &&
@@ -791,14 +1009,25 @@ template <class T> int bind_members(asIScriptEngine *e)
             // a static member function is a global function in the class's namespace (Vec2::unit_x()), under the
             // engine's current default namespace
             in_namespace ns(e, tname);
+            bind_funcdefs<m>(e, c);
             if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:m:]>::call), asCALL_CDECL));
             else c(e->RegisterGlobalFunction(d, asFUNCTION(&[:m:]), asCALL_CDECL));
+            template for (constexpr int k : std::define_static_array(default_counts(m))) {
+              static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
+              c(e->RegisterGlobalFunction(dk, asFUNCTION((&prefix_call<m, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+            }
           } else {
+            bind_funcdefs<m>(e, c);
             constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
             if constexpr (needs_conversion(m))
               c(e->RegisterObjectMethod(tname, d, asFUNCTION(&conv_call<fp>::call), asCALL_CDECL_OBJFIRST));
             else
               c(e->RegisterObjectMethod(tname, d, asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
+            template for (constexpr int k : std::define_static_array(default_counts(m))) {
+              static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
+              c(e->RegisterObjectMethod(tname, dk, asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
+                                        asCALL_CDECL_OBJFIRST));
+            }
           }
         }
       }

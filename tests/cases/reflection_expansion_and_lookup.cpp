@@ -3,10 +3,13 @@
 // C++26 reflection through the front end fixes in docs/notes/reflection.md: `template for` over a range (an iterating
 // expansion statement: a constexpr std::array, a C array, and std::define_static_array of a member list, in a function
 // template too, with break and continue), ^^ of a name found through a using-directive or using-declaration, ^^T of a
-// type template argument written as a splice, has_parent of a namespace, and a consteval call as the argument of another
-// consteval call in a lambda (which must not make the lambda an immediate function).
+// type template argument written as a splice, has_parent of a namespace, a consteval call as the argument of another
+// consteval call in a lambda (which must not make the lambda an immediate function), template_of of an instance of a
+// partial specialization (the primary template), and a ?: of class prvalues initializing a variable in a constant
+// evaluation (a constructor's pointer into the object must not expire with the full-expression).
 #include <meta>
 #include <array>
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -36,6 +39,22 @@ namespace outer { namespace inner {} }
 template <class T> std::size_t name_length() {
   return [] { return identifier_of(^^T).size(); }();  // ^^T where T came from typename[:...:]
 }
+
+// a ?: whose operands are std::string prvalues, then grown past the small-string buffer
+consteval int grown(bool b)
+{
+  std::string d = b ? std::string("ab") : std::string("cde");
+  for (int i = 0; i < 20; i++) d += 'x';
+  return (int)d.size();
+}
+static_assert(grown(true) == 22 && grown(false) == 23);
+
+template <class T> struct Box {};
+template <class T> struct Box<T *> { T *p; };     // a partial specialization
+Box<int *> boxed;                                 // instantiated from it
+static_assert(template_of(^^Box<int *>) == ^^Box && template_arguments_of(^^Box<int *>)[0] == ^^int *);
+std::function<int(int)> callback;
+static_assert(template_of(dealias(^^std::function<int(int)>)) == ^^std::function);
 
 consteval int length(std::string_view s) { return (int)s.size(); }
 consteval std::string spelled(info e) { return std::string(identifier_of(e)); }

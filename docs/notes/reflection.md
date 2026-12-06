@@ -75,7 +75,9 @@ What it registers, from reflection alone:
 | `opImplCast`, `opCast` | between a reference type and a public base of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
 | `RegisterGlobalProperty` | the namespace's variables with a script type (`const` kept), and objects of a `nocount` class |
-| conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view` or `std::vector<T>` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
+| conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view`, `std::vector<T>` or `std::function` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
+| `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`, registered once), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running; a script exception is passed on to the calling script |
+| default arguments | a function, method, static member function, constructor or factory with defaulted parameters: one more registration for each, without it and the ones after it (`volume(w, h = 2, d = 3)` is also `volume(int)` and `volume(int, int)`), through a wrapper (`prefix_call`, `prefix_method`, or `construct`/`make` over the first parameter types) in which C++ supplies the default (reflection does not give its value) |
 
 Types: `bool`, the integers by size (`int8` ... `uint64`), `float`, `double`, `std::string` as `string` (the
 `scriptstdstring` add-on; `const char *` and `std::string_view` too, as parameters (`const string &in`) and results),
@@ -93,14 +95,14 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 its message callback says why.
 
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
-member: it is reached through methods), a vector of reference types, default arguments (`has_default_argument` says
-there is one, not its value), pointer parameters to anything but a reference type and `const char`, the conversions
-on free operators and factories' handles, function pointers and `std::function` (funcdefs), nested namespaces, virtual
+member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
+and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
+C function pointer; `std::function` is mapped), a `std::function` result or data member, nested namespaces, virtual
 bases, garbage collected types (`asOBJ_GC`), and the generic calling convention (`asCALL_GENERIC`, for targets without
 AngelScript's native calls).
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
-Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds two
+Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds four
 programs with nfcxx on both backends against it and compares their output. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
 a static member), an overload set, a renamed method, a non-POD class with a `std::string` member and a nested class
@@ -113,13 +115,18 @@ from a defaulted `<=>`; bitwise, shift and prefix `++` operators; a free operato
 class; a value type with two bases, the second at a non-zero offset, copied by the script.
 `tests/angelscript/extras.cpp` (`extras.expected.txt`): `const char *` and `std::string_view` parameters and results,
 `std::vector<std::string>` and `std::vector<int>` in, out through a non-`const` reference and returned, `opCmp` from
-`<` on a class declared in a class, postfix `++`/`--`, an implicit and an `explicit` conversion operator. It reports SKIP
+`<` on a class declared in a class, postfix `++`/`--`, an implicit and an `explicit` conversion operator.
+`tests/angelscript/calls.cpp` (`calls.expected.txt`): `std::function` parameters given script functions and lambdas
+(`int(int)`, a `std::string` and a value class in and out), one kept by the host and called later, a funcdef shared by
+two functions; default arguments on a free function, a method, a static member function, a value type's constructor and
+a reference type's factory. It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way
 
-Each was met writing `nfcasbind` (whose header still works around them, so it builds with either front end). Five are fixed
-in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers those.
+Each was met writing `nfcasbind` (whose header still has the workarounds it was written with). All but 6 are fixed in EDG
+now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them. `nfcasbind` itself uses `template for` over ranges
+(`bind_funcdefs`, the default-argument overloads) since the first fix.
 
 1. **Fixed: iterating expansion statements.** `template for` took only a brace list; over a range
    (`template for (constexpr info m : std::define_static_array(members_of(...)))`, a `constexpr std::array`) it said
@@ -129,11 +136,12 @@ in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers those.
    constant (`template for (auto x : v)` over a run-time `std::vector` is refused as not constant), and a reference
    declaration binds a copy of the element, not the element in the range. The destructuring form (a `std::tuple`, an
    aggregate, an array of run-time values) is still refused with `expected a "{"`. `std::meta::expand` keeps working.
-2. **Open: `?:` on class prvalues in a constant evaluation.** `std::string d = b ? std::string("ab") :
-   std::string("cd");` and then growing `d` fails with "attempt to access expired storage". Reduced: a class whose
-   constructor stores `this`-relative pointers (`p = buf`), built by `S d = b ? S('a') : S('b');`, has `d.p == d.buf`,
-   but reading `*d.p` reads expired storage: the arm constructs `d` in place, but the pointer it stores carries the
-   allocation number of a temporary. Assigning in `if`/`else` works.
+2. **Fixed: `?:` on class prvalues in a constant evaluation.** `std::string d = b ? std::string("ab") :
+   std::string("cd");` and then growing `d` failed with "attempt to access expired storage" (as did `std::string pt = c ?
+   "" : f();`). The interpreter builds the chosen operand (an `enk_temp_init` whose consumer wants a prvalue) directly in
+   `d`, but gave the addresses made during that construction the current full-expression's allocation number, so the
+   small-string pointer `std::string` stores into itself expired with the full-expression. `interpret.c` now gives them
+   the destination's.
 3. **Fixed: `^^T` of a type argument written as a splice.** `f<typename[:m:]>()` bound `T` to the splice's typeref,
    which `identifier_of` and its kin took for an invalid reflection (`dealias(^^T)` was valid). `strip_template_arg`
    (`il.h`) now sees through a non-dependent splice typeref; `has_identifier(^^T)` is true where `identifier_of` works.
@@ -151,6 +159,11 @@ in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers those.
 7. **Fixed: `has_parent` of a namespace.** `parent_of_reflection` (`interpret.c`) handled no namespaces, so
    `has_parent(^^std)` (and of any namespace) was false. A namespace's parent is now its enclosing namespace, and a
    namespace alias's the namespace it is declared in; the global namespace has none.
+8. **Fixed: `template_of` of an instance of a partial specialization.** Once `std::function<int(int)>` (an instance
+   of the partial specialization `function<R(A...)>`) was instantiated, `template_of` returned the partial
+   specialization, not `^^std::function` (before instantiation it returned the primary template). P2996 gives the primary
+   template; `template_instance_for_reflection` (`interpret.c`) now maps a partial specialization to it (the argument list
+   was already the primary template's).
 
 And one that is not about reflection, on the gcc backend: in a function template, a lambda that uses a
 `static constexpr const char *n = "E";` of the enclosing function together with another string literal was emitted as C
