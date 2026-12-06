@@ -1305,6 +1305,108 @@ PStr *buf_str(Buf *b) {
   return s;
 }
 
+/* var_export's text (php_var_export_ex). */
+static void export_str(Buf *b, const char *s, int64_t n) {
+  buf_puts(b, "'");
+  for (int64_t i = 0; i < n; i++) {
+    if (s[i] == 0) buf_puts(b, "' . \"\\0\" . '");
+    else if (s[i] == '\'' || s[i] == '\\') {
+      buf_put(b, "\\", 1);
+      buf_put(b, &s[i], 1);
+    } else buf_put(b, &s[i], 1);
+  }
+  buf_puts(b, "'");
+}
+
+static void var_export(Buf *b, const PV *v0, int level) {
+  const PV *v = deref(v0);
+  char tmp[64];
+  switch (v->tag) {
+    case PHP_NULL: buf_puts(b, "NULL"); break;
+    case PHP_FALSE: buf_puts(b, "false"); break;
+    case PHP_TRUE: buf_puts(b, "true"); break;
+    case PHP_LONG:
+      if (v->v == INT64_MIN) buf_puts(b, "-9223372036854775807-1");
+      else {
+        snprintf(tmp, sizeof tmp, "%lld", (long long)v->v);
+        buf_puts(b, tmp);
+      }
+      break;
+    case PHP_DOUBLE:
+      fmt_double(dbl(v), 17, 1, tmp);
+      buf_puts(b, tmp);
+      if (!strpbrk(tmp, ".EN")) buf_puts(b, ".0");
+      break;
+    case PHP_STRING: export_str(b, str(v)->s, str(v)->len); break;
+    case PHP_ARRAY: {
+      PArr *a = arr(v);
+      if (level > 1) {
+        buf_puts(b, "\n");
+        buf_pad(b, level - 1, ' ');
+      }
+      buf_puts(b, "array (\n");
+      for (int64_t e = 0; e < a->n; e++) {
+        if (a->vals[e].tag == PHP_UNDEF) continue;
+        buf_pad(b, level + 1, ' ');
+        if (a->keys[e].tag == PHP_LONG) {
+          snprintf(tmp, sizeof tmp, "%lld", (long long)a->keys[e].v);
+          buf_puts(b, tmp);
+        } else {
+          export_str(b, str(&a->keys[e])->s, str(&a->keys[e])->len);
+        }
+        buf_puts(b, " => ");
+        var_export(b, &a->vals[e], level + 2);
+        buf_puts(b, ",\n");
+      }
+      if (level > 1) buf_pad(b, level - 1, ' ');
+      buf_puts(b, ")");
+      break;
+    }
+    case PHP_OBJECT: {
+      PObj *o = obj(v);
+      if (level > 1) {
+        buf_puts(b, "\n");
+        buf_pad(b, level - 1, ' ');
+      }
+      if (o->cls->flags & PHPCLASS_ENUM) {
+        int64_t e = arr_find_cstr(o->props, "name");
+        buf_puts(b, "\\");
+        buf_puts(b, o->cls->name->s);
+        buf_puts(b, "::");
+        if (e >= 0) buf_puts(b, str(deref(&o->props->vals[e]))->s);
+        break;
+      }
+      int std = strcmp(o->cls->lname->s, "stdclass") == 0;
+      if (std) buf_puts(b, "(object) array(\n");
+      else {
+        buf_puts(b, "\\");
+        buf_puts(b, o->cls->name->s);
+        buf_puts(b, "::__set_state(array(\n");
+      }
+      PArr *p = o->props;
+      for (int64_t e = 0; p && e < p->n; e++) {
+        if (p->vals[e].tag == PHP_UNDEF || deref(&p->vals[e])->tag == PHP_UNDEF) continue;
+        buf_pad(b, level + 2, ' ');
+        if (p->keys[e].tag == PHP_LONG) {
+          snprintf(tmp, sizeof tmp, "%lld", (long long)p->keys[e].v);
+          buf_puts(b, tmp);
+        } else {
+          const char *k = str(&p->keys[e])->s, *last = strrchr(k, '\1');
+          if (last) k = last + 1;
+          export_str(b, k, (int64_t)strlen(k));
+        }
+        buf_puts(b, " => ");
+        var_export(b, &p->vals[e], level + 2);
+        buf_puts(b, ",\n");
+      }
+      if (level > 1) buf_pad(b, level - 1, ' ');
+      buf_puts(b, std ? ")" : "))");
+      break;
+    }
+    default: buf_puts(b, "NULL"); break;
+  }
+}
+
 static void var_dump(Buf *b, const PV *v0, int indent) {
   const PV *v = deref(v0);
   char tmp[64];
@@ -1685,6 +1787,7 @@ int builtin_lookup(const char *lname) {
 }
 
 const char *builtin_name(int id) { return builtin_info[id].name; }
+int64_t builtin_byref(int id) { return builtin_info[id].byref; }
 
 /* A builtin called through a value (a callable): its argument count is checked here (the front end checks direct calls). */
 void builtin_call(int id, PV *ret, PV *args, int nargs) {
@@ -1698,6 +1801,7 @@ void builtin_call(int id, PV *ret, PV *args, int nargs) {
   phprt_builtin(id, ret, args, nargs);
 }
 
+#include "phprt_builtins_pcre.inc"
 #include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
 
@@ -1841,6 +1945,17 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_GETTYPE: {
       static const char *names[] = {"NULL", "NULL", "boolean", "boolean", "integer", "double", "string", "array", "object"};
       set_pstr(&r, cstr(names[deref(&args[0])->tag]));
+      break;
+    }
+    case B_VAR_EXPORT: {
+      Buf b = {0};
+      var_export(&b, &args[0], 1);
+      if (nargs > 1 && phprt_truthy(&args[1])) {
+        set_pstr(&r, buf_str(&b));
+      } else {
+        fwrite(b.p, 1, (size_t)b.n, stdout);
+        free(b.p);
+      }
       break;
     }
     case B_VAR_DUMP:

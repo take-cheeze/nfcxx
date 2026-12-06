@@ -1745,6 +1745,7 @@ static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
     if (b >= 0) {
       c->builtin = b;
       c->name = builtin_name(b);
+      c->byref = builtin_byref(b);
       return 1;
     }
     if (err) fatalf("Error", "Call to undefined function %s()", s[0] == '\\' ? s + 1 : s);
@@ -2308,4 +2309,28 @@ static void init_builtins(void) {
   for (size_t i = 0; i < sizeof tree / sizeof tree[0]; i++) throwable_class(tree[i][0], tree[i][1]);
 }
 
-void phprt_init(void) { init_builtins(); }
+/* PHP's predefined constants (php_constants.inc), for constant() and defined(). */
+static void init_constants(void) {
+  if (!constants) constants = new_arr(1024);
+  PV v;
+#define L(x) set_long(&v, (x))
+#define D(x) set_double(&v, (x))
+#define S(x) set_pstr(&v, new_str(x, (int64_t)sizeof(x) - 1))
+#define B(x) set_bool(&v, (x))
+#define N(x) set_null(&v)
+#define CONST(name, kind, x) \
+  kind(x);                   \
+  *arr_set_cstr(constants, name) = v;
+#include "../php_constants.inc"
+#undef CONST
+#undef L
+#undef D
+#undef S
+#undef B
+#undef N
+}
+
+void phprt_init(void) {
+  init_builtins();
+  init_constants();
+}
