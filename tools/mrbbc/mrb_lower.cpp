@@ -3236,6 +3236,12 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
       kw = "$\"" + h + "\"";
     }
     ca.kw = kw_flag(c, k, a + 2);
+    if (k == 15) {
+      // The splatted-name send drops an empty keyword hash before calling the target.
+      const std::string empty = c.fresh();
+      c.line("(let " + empty + " bool (eq long " + ca.kw + " (const long 2)))");
+      c.line("(if " + empty + " (then (set " + ca.kw + " (const long 0))))");
+    }
     ca.argv = c.fresh();
     c.line("(let " + ca.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_name\" $\"" + slot + "\" " +
            c.reg(a) + " " + c.reg(a + 1) + " " + kw + "))");
