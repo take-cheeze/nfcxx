@@ -216,6 +216,9 @@ placeholders, and each device module is registered with the runtime.
   the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global` (not
   `.nc`: the IR does not say the memory is read-only for the kernel). A pointer that may be either stays generic
   (`tests/cuda/launch/shared_ptr_arg.cu`). flash_attn_tile's `Q_tmp`, `KV_tmp` and `KQ` reads were all generic `LD.E`.
+  A 1- or 2-byte integer's register holds its value extended to 32 bits (`FnCtx::canon`); right after an `ld.s16` (or
+  `.u16`, `.s8`, `.u8`) of the same signedness into it, the extension is already done and is not repeated: the
+  repeated `shl`/`shr` kept ptxas from merging `KQ`'s 2-byte `LDS.S16` reads into the `LDS.64` beside them.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
