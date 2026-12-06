@@ -1,0 +1,44 @@
+name: phpfe
+
+# The PHP front end (tools/phpfe, docs/notes/php-pathb.md): PHP programs lowered to Path B IR, emitted through
+# scripts/pathb-qbe-emit.rb and QBE, linked with tools/phpfe/runtime, and compared with the output of the php CLI
+# (tests/phpfe/run.sh). It needs QBE and the mruby tool that runs the emitter, not EDG.
+on:
+  pull_request:
+    paths:
+      - "tools/phpfe/**"
+      - "tests/phpfe/**"
+      - "scripts/php-build.sh"
+      - "scripts/pathb-qbe-emit.rb"
+      - ".github/workflows/phpfe.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Submodules (QBE and the mruby tool)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+
+      - name: Install php, ruby and rake
+        run: |
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends php-cli ruby rake
+
+      - name: Build QBE and the mruby tool
+        run: |
+          scripts/setup-qbe.sh
+          scripts/setup-mruby.sh
+
+      - name: PHP programs against php
+        run: tests/phpfe/run.sh
