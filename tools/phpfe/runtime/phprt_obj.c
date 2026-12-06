@@ -1,0 +1,1788 @@
+/* The runtime's references, classes and objects, exceptions, calls through values, closures, globals and constants
+ * (phprt.h; the semantics are PHP 8.3's, Zend/zend_objects.c, zend_object_handlers.c, zend_exceptions.c,
+ * zend_closures.c). Objects are never freed (a handle number is never reused, unlike php's). */
+#define _GNU_SOURCE
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "phprt_int.h"
+
+int phprt_line;
+int phprt_caller_line;
+const char *phprt_file = "";
+int phprt_strict;
+PClass *phprt_scope; /* the class of the code that calls a builtin taking a callback (visibility of [$this, 'm']) */
+const PClass *phprt_closure_class;
+
+static PArr *classes;   /* lowercased name -> PHP_PTR to PClass */
+static PArr *functions; /* lowercased name -> PHP_PTR to PCall template */
+static PArr *constants;
+static PArr *globals;   /* name -> PHP_PTR to the place */
+static int64_t next_obj_id;
+
+static PClass *builtin_class(const char *name, const char *parent, int flags);
+static void init_builtins(void);
+
+/* ---------------------------------------------------------------- references */
+
+static PRef *make_ref_at(PV *place) {
+  if (place->tag == PHP_REFERENCE) return ref_of(place);
+  PRef *r = xalloc(sizeof *r);
+  r->rc = 1;
+  r->val = *place;
+  if (r->val.tag == PHP_UNDEF) set_null(&r->val);
+  place->tag = PHP_REFERENCE;
+  place->pad = 0;
+  place->v = (int64_t)(intptr_t)r;
+  return r;
+}
+
+void phprt_release(PV *slot) {
+  if (slot->tag == PHP_REFERENCE && ref_of(slot)->rc > 0) ref_of(slot)->rc--;
+  memset(slot, 0, sizeof *slot);
+}
+
+void phprt_frame_release(PV *frame, int n) {
+  for (int i = 0; i < n; i++)
+    if (frame[i].tag == PHP_REFERENCE) phprt_release(&frame[i]);
+}
+
+void phprt_assign_ref(PV *dst, PV *src) {
+  if (dst == src) return;
+  PRef *r = make_ref_at(src);
+  if (dst->tag == PHP_REFERENCE && ref_of(dst) == r) return;
+  phprt_release(dst);
+  r->rc++;
+  dst->tag = PHP_REFERENCE;
+  dst->pad = 0;
+  dst->v = (int64_t)(intptr_t)r;
+}
+
+void phprt_make_ref(PV *slot, PV *target) {
+  PRef *r = make_ref_at(target);
+  r->rc++;
+  slot->tag = PHP_REFERENCE;
+  slot->pad = 0;
+  slot->v = (int64_t)(intptr_t)r;
+}
+
+void phprt_bind_param(PV *dst, PV *arg) {
+  if (arg->tag == PHP_REFERENCE) {
+    phprt_release(dst);
+    ref_of(arg)->rc++;
+    *dst = *arg;
+  } else {
+    phprt_assign(dst, arg);
+  }
+}
+
+void phprt_global_var(const char *name, PV *place) {
+  if (!globals) globals = new_arr(16);
+  set_ptr(arr_set_cstr(globals, name), place);
+}
+
+void phprt_bind_global(PV *dst, const char *name) {
+  if (!globals) globals = new_arr(16);
+  int64_t e = arr_find_cstr(globals, name);
+  PV *place;
+  if (e < 0) {
+    place = xalloc(sizeof *place);
+    memset(place, 0, sizeof *place);
+    set_ptr(arr_set_cstr(globals, name), place);
+  } else {
+    place = ptr_of(&globals->vals[e]);
+  }
+  phprt_assign_ref(dst, place);
+}
+
+int phprt_static_fresh(PV *storage) { return storage->tag == PHP_UNDEF; }
+
+/* ---------------------------------------------------------------- constants */
+
+void phprt_define(const char *name, const PV *v) {
+  if (!constants) constants = new_arr(16);
+  if (arr_find_cstr(constants, name) >= 0) {
+    warnf("Constant %s already defined", name);
+    return;
+  }
+  *arr_set_cstr(constants, name) = pv_copy(v);
+}
+
+void phprt_constant(PV *dst, const char *name) {
+  const char *n = name[0] == '\\' ? name + 1 : name;
+  int64_t e = constants ? arr_find_cstr(constants, n) : -1;
+  if (e < 0) fatalf("Error", "Undefined constant \"%s\"", n);
+  phprt_copy(dst, &constants->vals[e]);
+}
+
+int constant_lookup(const char *name, PV *out) {
+  int64_t e = constants ? arr_find_cstr(constants, name) : -1;
+  if (e < 0) return 0;
+  *out = pv_copy(&constants->vals[e]);
+  return 1;
+}
+
+/* ---------------------------------------------------------------- classes */
+
+static PClass *lookup_class(const char *name, int64_t len) {
+  init_builtins();
+  if (len > 0 && name[0] == '\\') {
+    name++;
+    len--;
+  }
+  PV k;
+  set_pstr(&k, lower_str(name, len));
+  int64_t e = arr_find(classes, &k);
+  free(str(&k));
+  return e < 0 ? NULL : ptr_of(&classes->vals[e]);
+}
+
+PClass *find_class(const char *name, int64_t len) { return lookup_class(name, len); }
+
+PClass *phprt_class(const char *name) {
+  PClass *c = lookup_class(name, (int64_t)strlen(name));
+  if (!c) fatalf("Error", "Class \"%s\" not found", name[0] == '\\' ? name + 1 : name);
+  return c;
+}
+
+PClass *phprt_class_parent(PClass *cls) {
+  if (!cls) phprt_fatal("Error", "Cannot use \"parent\" when no class scope is active");
+  if (!cls->parent) phprt_fatal("Error", "Cannot use \"parent\" when current class scope has no parent");
+  return cls->parent;
+}
+
+int instance_of_class(const PClass *c, const PClass *of) {
+  if (!of) return 0;
+  for (; c; c = c->parent) {
+    if (c == of) return 1;
+    for (int i = 0; i < c->nifaces; i++)
+      if (instance_of_class(c->ifaces[i], of)) return 1;
+  }
+  return 0;
+}
+
+PClass *phprt_class_of(const PV *v0) {
+  const PV *v = deref(v0);
+  if (v->tag == PHP_OBJECT) return obj(v)->cls;
+  if (v->tag == PHP_STRING) return phprt_class(str(v)->s);
+  phprt_fatal("Error", "Cannot use a scalar value as a class name");
+}
+
+void phprt_class_name(PV *dst, PClass *cls) { set_pstr(W(dst), cls->name); }
+
+void phprt_set_obj(PV *dst, PObj *o) {
+  if (o) set_pobj(W(dst), o);
+  else memset(dst, 0, sizeof *dst);
+}
+
+PClass *phprt_class_begin(const char *name, const char *parent, int flags) {
+  init_builtins();
+  if (lookup_class(name, (int64_t)strlen(name))) {
+    fflush(stdout);
+    fprintf(stderr, "PHP Fatal error:  Cannot declare class %s, because the name is already in use\n", name);
+    exit(255);
+  }
+  PClass *c = xalloc(sizeof *c);
+  memset(c, 0, sizeof *c);
+  c->name = cstr(name);
+  c->lname = lower_str(name, (int64_t)strlen(name));
+  c->flags = flags;
+  c->methods = new_arr(8);
+  c->consts = new_arr(4);
+  c->const_flags = new_arr(4);
+  c->sprops = new_arr(4);
+  c->sprop_flags = new_arr(4);
+  c->cases = new_arr(4);
+  if (parent) {
+    c->parent = phprt_class(parent);
+    if (c->parent->flags & PHPCLASS_FINAL) {
+      fflush(stdout);
+      fprintf(stderr, "PHP Fatal error:  Class %s cannot extend final class %s\n", name, c->parent->name->s);
+      exit(255);
+    }
+    if (c->parent->flags & PHPCLASS_INTERFACE) {
+      fflush(stdout);
+      fprintf(stderr, "PHP Fatal error:  Class %s cannot extend interface %s\n", name, c->parent->name->s);
+      exit(255);
+    }
+    c->native = c->parent->native;
+  }
+  PV k;
+  set_pstr(&k, c->lname);
+  set_ptr(arr_lookup_w(classes, &k), c);
+  return c;
+}
+
+void phprt_class_iface(PClass *c, const char *iface) {
+  PClass *i = phprt_class(iface);
+  c->ifaces = realloc(c->ifaces, sizeof(PClass *) * (size_t)(c->nifaces + 1));
+  c->ifaces[c->nifaces++] = i;
+}
+
+static PMethod *find_method(const PClass *c, const char *lname) {
+  int64_t e = arr_find_cstr(c->methods, lname);
+  return e < 0 ? NULL : ptr_of(&c->methods->vals[e]);
+}
+
+/* The parameter text of each PHP function (phprt_closure_new's INFO without bound variables), for the closures made of
+ * them. */
+static struct {
+  PFn fn;
+  const char *info;
+} *infos;
+static int ninfos, cap_infos;
+
+static void add_info(PFn fn, const char *info) {
+  if (!fn || !info) return;
+  if (ninfos == cap_infos) {
+    cap_infos = cap_infos ? 2 * cap_infos : 64;
+    infos = realloc(infos, (size_t)cap_infos * sizeof *infos);
+    if (!infos) exit(255);
+  }
+  infos[ninfos].fn = fn;
+  infos[ninfos].info = info;
+  ninfos++;
+}
+
+const char *fn_info(PFn fn) {
+  for (int i = 0; i < ninfos; i++)
+    if (infos[i].fn == fn) return infos[i].info;
+  return NULL;
+}
+
+void phprt_class_method(PClass *c, const char *name, PFn fn, int flags, int64_t byref, const char *info) {
+  add_info(fn, info);
+  PMethod *m = xalloc(sizeof *m);
+  m->name = cstr(name);
+  m->fn = fn;
+  m->flags = flags;
+  m->byref = byref;
+  m->decl = c;
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  set_ptr(arr_set_cstr(c->methods, ln->s), m);
+}
+
+static PProp *new_prop(PClass *c, const char *name, int flags, const char *type) {
+  PProp *p = xalloc(sizeof *p);
+  memset(p, 0, sizeof *p);
+  p->name = cstr(name);
+  p->key = p->name;
+  p->flags = flags;
+  p->type = type;
+  p->decl = c;
+  if (!type) set_null(&p->dflt);
+  return p;
+}
+
+/* The class's own declared properties until it is linked (then the full list, inherited first). */
+typedef struct PropList {
+  PProp **p;
+  int n;
+} PropList;
+
+void phprt_class_prop(PClass *c, const char *name, int flags, const char *type) {
+  PProp *p = new_prop(c, name, flags, type);
+  if (flags & PHPM_STATIC) {
+    PV *slot = arr_set_cstr(c->sprops, name);
+    memset(slot, 0, sizeof *slot);
+    PRef *r = make_ref_at(slot);
+    if (type) memset(&r->val, 0, sizeof r->val);
+    set_ptr(arr_set_cstr(c->sprop_flags, name), p);
+    return;
+  }
+  c->props = realloc(c->props, sizeof(PProp) * (size_t)(c->nprops + 1));
+  c->props[c->nprops++] = *p;
+}
+
+void phprt_class_prop_default(PClass *c, const char *name, const PV *v) {
+  int64_t e = arr_find_cstr(c->sprop_flags, name);
+  if (e >= 0) {
+    int64_t s = arr_find_cstr(c->sprops, name);
+    ref_of(&c->sprops->vals[s])->val = pv_copy(v);
+    return;
+  }
+  /* the linked list of a class holds pointers to the declaring class's PProp (see link_props) */
+  PProp **pp = (PProp **)c->props;
+  for (int i = 0; i < c->nprops; i++)
+    if (pp[i]->decl == c && strcmp(pp[i]->name->s, name) == 0) {
+      pp[i]->dflt = pv_copy(v);
+      pp[i]->has_default = 1;
+      return;
+    }
+}
+
+void phprt_class_const(PClass *c, const char *name, int flags) {
+  PV *slot = arr_set_cstr(c->consts, name);
+  memset(slot, 0, sizeof *slot);
+  PRef *r = make_ref_at(slot);
+  memset(&r->val, 0, sizeof r->val);
+  set_long(arr_set_cstr(c->const_flags, name), flags);
+}
+
+void phprt_class_const_set(PClass *c, const char *name, const PV *v) {
+  int64_t e = arr_find_cstr(c->consts, name);
+  ref_of(&c->consts->vals[e])->val = pv_copy(v);
+}
+
+void phprt_class_case(PClass *c, const char *name) {
+  PObj *o = xalloc(sizeof *o);
+  o->cls = c;
+  o->id = 0;
+  o->native = NULL;
+  o->props = new_arr(2);
+  set_pstr(arr_set_cstr(o->props, "name"), cstr(name));
+  set_pobj(arr_set_cstr(c->cases, name), o);
+}
+
+void phprt_class_case_set(PClass *c, const char *name, const PV *v) {
+  int64_t e = arr_find_cstr(c->cases, name);
+  *arr_set_cstr(obj(&c->cases->vals[e])->props, "value") = pv_copy(v);
+}
+
+static void die_compile(const char *fmt, ...) {
+  va_list ap;
+  fflush(stdout);
+  fputs("PHP Fatal error:  ", stderr);
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+  exit(255);
+}
+
+void phprt_class_end(PClass *c) {
+  PClass *p = c->parent;
+  /* properties: the parent's (shared PProp), redeclared ones replaced in place, then the new ones */
+  PProp **list = NULL;
+  int n = 0;
+  if (p) {
+    PProp **pl = (PProp **)p->props;
+    list = xalloc(sizeof(PProp *) * (size_t)(p->nprops + c->nprops + 1));
+    for (int i = 0; i < p->nprops; i++) list[n++] = pl[i];
+  } else {
+    list = xalloc(sizeof(PProp *) * (size_t)(c->nprops + 1));
+  }
+  for (int i = 0; i < c->nprops; i++) {
+    PProp *own = xalloc(sizeof *own);
+    *own = c->props[i];
+    int j;
+    for (j = 0; j < n; j++)
+      if (!(list[j]->flags & PHPM_PRIVATE) && strcmp(list[j]->name->s, own->name->s) == 0) break;
+    if (j == n)
+      for (int k = 0; k < n; k++)
+        if (strcmp(list[k]->name->s, own->name->s) == 0) {
+          /* an ancestor's private property of the same name stays: this one is stored apart */
+          Buf b = {0};
+          buf_puts(&b, "\1");
+          buf_puts(&b, c->name->s);
+          buf_puts(&b, "\1");
+          buf_puts(&b, own->name->s);
+          own->key = buf_str(&b);
+          break;
+        }
+    if (j < n) {
+      if ((list[j]->flags & PHPM_PUBLIC) && !(own->flags & PHPM_PUBLIC))
+        die_compile("Access level to %s::$%s must be public (as in class %s)", c->name->s, own->name->s,
+                    list[j]->decl->name->s);
+      list[j] = own;
+    } else {
+      list[n++] = own;
+    }
+  }
+  free(c->props);
+  c->props = (PProp *)list;
+  c->nprops = n;
+  /* interfaces: the parent's and the interfaces' own parents are found through instance_of_class */
+  /* methods: the parent's, then the interfaces' (abstract), then the class's own */
+  PArr *own = c->methods;
+  c->methods = new_arr(own->n + 8);
+  if (p)
+    for (int64_t e = 0; e < p->methods->n; e++) *arr_lookup_w(c->methods, &p->methods->keys[e]) = p->methods->vals[e];
+  for (int i = 0; i < c->nifaces; i++) {
+    PClass *f = c->ifaces[i];
+    for (int64_t e = 0; e < f->methods->n; e++)
+      if (arr_find(c->methods, &f->methods->keys[e]) < 0)
+        *arr_lookup_w(c->methods, &f->methods->keys[e]) = f->methods->vals[e];
+    for (int64_t e = 0; e < f->consts->n; e++)
+      if (arr_find(c->consts, &f->consts->keys[e]) < 0) {
+        PV *slot = arr_lookup_w(c->consts, &f->consts->keys[e]);
+        *slot = f->consts->vals[e];
+        *arr_lookup_w(c->const_flags, &f->consts->keys[e]) = f->const_flags->vals[arr_find(f->const_flags, &f->consts->keys[e])];
+      }
+  }
+  for (int64_t e = 0; e < own->n; e++) {
+    int64_t pe = arr_find(c->methods, &own->keys[e]);
+    if (pe >= 0) {
+      PMethod *pm = ptr_of(&c->methods->vals[pe]), *m = ptr_of(&own->vals[e]);
+      if ((pm->flags & PHPM_FINAL) && !(pm->flags & PHPM_PRIVATE))
+        die_compile("Cannot override final method %s::%s()", pm->decl->name->s, pm->name->s);
+      if ((pm->flags & PHPM_PUBLIC) && !(m->flags & PHPM_PUBLIC) && !(pm->flags & PHPM_PRIVATE) &&
+          strcmp(str(&own->keys[e])->s, "__construct") != 0)
+        die_compile("Access level to %s::%s() must be public (as in class %s)", c->name->s, m->name->s,
+                    pm->decl->name->s);
+    }
+    *arr_lookup_w(c->methods, &own->keys[e]) = own->vals[e];
+  }
+  /* constants and static properties: the parent's boxes are shared unless redeclared */
+  if (p) {
+    for (int64_t e = 0; e < p->consts->n; e++)
+      if (arr_find(c->consts, &p->consts->keys[e]) < 0) {
+        PV *slot = arr_lookup_w(c->consts, &p->consts->keys[e]);
+        *slot = p->consts->vals[e];
+        *arr_lookup_w(c->const_flags, &p->consts->keys[e]) = p->const_flags->vals[arr_find(p->const_flags, &p->consts->keys[e])];
+      }
+    for (int64_t e = 0; e < p->sprops->n; e++)
+      if (arr_find(c->sprops, &p->sprops->keys[e]) < 0) {
+        PProp *pp = ptr_of(&p->sprop_flags->vals[arr_find(p->sprop_flags, &p->sprops->keys[e])]);
+        if (pp->flags & PHPM_PRIVATE) continue;
+        *arr_lookup_w(c->sprops, &p->sprops->keys[e]) = p->sprops->vals[e];
+        set_ptr(arr_lookup_w(c->sprop_flags, &p->sprops->keys[e]), pp);
+      }
+  }
+  c->ctor = find_method(c, "__construct");
+  c->tostring = find_method(c, "__tostring");
+  c->invoke = find_method(c, "__invoke");
+  c->get = find_method(c, "__get");
+  c->set = find_method(c, "__set");
+  c->isset = find_method(c, "__isset");
+  c->unset = find_method(c, "__unset");
+  c->call = find_method(c, "__call");
+  c->callstatic = find_method(c, "__callstatic");
+  if (c->tostring && !instance_of_class(c, lookup_class("Stringable", 10))) {
+    PClass *s = lookup_class("Stringable", 10);
+    c->ifaces = realloc(c->ifaces, sizeof(PClass *) * (size_t)(c->nifaces + 1));
+    c->ifaces[c->nifaces++] = s;
+  }
+  /* an instantiable class implements every abstract method */
+  if (!(c->flags & (PHPCLASS_ABSTRACT | PHPCLASS_INTERFACE | PHPCLASS_TRAIT))) {
+    int nab = 0;
+    const char *first_c = NULL, *first_m = NULL;
+    for (int64_t e = 0; e < c->methods->n; e++) {
+      PMethod *m = ptr_of(&c->methods->vals[e]);
+      if (m->flags & PHPM_ABSTRACT || (m->decl->flags & PHPCLASS_INTERFACE)) {
+        if (!nab++) {
+          first_c = m->decl->name->s;
+          first_m = m->name->s;
+        }
+      }
+    }
+    if (nab)
+      die_compile("Class %s contains %d abstract method%s and must therefore be declared abstract or implement the "
+                  "remaining methods (%s::%s%s)",
+                  c->name->s, nab, nab == 1 ? "" : "s", first_c, first_m, nab > 1 ? ", ..." : "");
+  }
+  c->linked = 1;
+}
+
+/* ---------------------------------------------------------------- objects */
+
+/* The property of class C stored under KEY. */
+static int prop_index(const PClass *c, const char *key) {
+  PProp **pl = (PProp **)c->props;
+  for (int i = 0; i < c->nprops; i++)
+    if (strcmp(pl[i]->key->s, key) == 0) return i;
+  return -1;
+}
+
+/* The property NAME of class C as code in SCOPE sees it: SCOPE's own private one first, else the one that is not an
+ * ancestor's private property (the last declared). */
+static int prop_visible(const PClass *c, const char *name, const PClass *scope) {
+  PProp **pl = (PProp **)c->props;
+  int found = -1;
+  for (int i = 0; i < c->nprops; i++) {
+    if (strcmp(pl[i]->name->s, name) != 0) continue;
+    if ((pl[i]->flags & PHPM_PRIVATE) && pl[i]->decl == scope) return i;
+    if (found < 0 || !(pl[i]->flags & PHPM_PRIVATE) || pl[i]->decl == c) found = i;
+  }
+  return found;
+}
+
+const PProp *obj_prop_info(PObj *o, const PStr *key) {
+  int i = prop_index(o->cls, key->s);
+  return i < 0 ? NULL : ((PProp **)o->cls->props)[i];
+}
+
+PObj *new_obj(PClass *cls) {
+  PObj *o = xalloc(sizeof *o);
+  o->cls = cls;
+  o->id = ++next_obj_id;
+  o->native = NULL;
+  o->props = new_arr(cls->nprops + 2);
+  PProp **pl = (PProp **)cls->props;
+  for (int i = 0; i < cls->nprops; i++) {
+    PV *slot = arr_set_cstr(o->props, pl[i]->key->s);
+    if (pl[i]->has_default) *slot = pv_copy(&pl[i]->dflt);
+    else if (pl[i]->type) memset(slot, 0, sizeof *slot);
+    else set_null(slot);
+  }
+  if (cls->native == 2) {
+    set_pstr(arr_set_cstr(o->props, "file"), cstr(phprt_file));
+    set_long(arr_set_cstr(o->props, "line"), phprt_line);
+  }
+  return o;
+}
+
+static int can_access(int flags, const PClass *decl, const PClass *scope) {
+  if (flags & PHPM_PRIVATE) return scope == decl;
+  if (flags & PHPM_PROTECTED) return scope && (instance_of_class(scope, decl) || instance_of_class(decl, scope));
+  return 1;
+}
+
+static const char *scope_text(const PClass *scope, char *buf, size_t n) {
+  if (!scope) return "global scope";
+  snprintf(buf, n, "scope %s", scope->name->s);
+  return buf;
+}
+
+static const char *vis_word(int flags) { return flags & PHPM_PRIVATE ? "private" : "protected"; }
+
+PArr *obj_props_array(PObj *o, PClass *scope, int mangle) {
+  PArr *a = new_arr(o->props->n + 1);
+  if (o->cls == phprt_closure_class) {
+    /* php's debug info of a Closure: function (a first-class callable), static (the bound variables), this,
+     * parameter */
+    PClosure *k = o->native;
+    const char *info = k->info ? k->info : "|";
+    const char *bar = strchr(info, '|');
+    if (k->is_static == 2) set_pstr(arr_set_cstr(a, "function"), cstr(k->name));
+    if (bar && bar > info) {
+      PArr *st = new_arr(4);
+      const char *p = info;
+      int64_t i = 0;
+      while (p < bar) {
+        const char *e = p;
+        while (e < bar && *e != ' ') e++;
+        PV key;
+        set_pstr(&key, new_str(p, e - p));
+        if (i < k->uses->n) {
+          const PV *u = &k->uses->vals[i];
+          /* a variable bound by reference stays one (var_dump marks it) */
+          *arr_lookup_w(st, &key) = u->tag == PHP_REFERENCE ? *u : pv_copy(u);
+        }
+        i++;
+        p = e < bar ? e + 1 : e;
+      }
+      set_parr(arr_set_cstr(a, "static"), st);
+    }
+    if (k->self) {
+      set_pobj(arr_set_cstr(a, "this"), k->self);
+    }
+    if (bar && bar[1]) {
+      PArr *pa = new_arr(4);
+      const char *p = bar + 1;
+      while (*p) {
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        int opt = e > p && e[-1] == '?';
+        PV key;
+        set_pstr(&key, new_str(p, (e - p) - opt));
+        set_pstr(arr_lookup_w(pa, &key), cstr(opt ? "<optional>" : "<required>"));
+        p = *e ? e + 1 : e;
+      }
+      set_parr(arr_set_cstr(a, "parameter"), pa);
+    }
+    return a;
+  }
+  for (int64_t e = 0; e < o->props->n; e++) {
+    const PV *k = &o->props->keys[e];
+    if (o->props->vals[e].tag == PHP_UNDEF) continue;
+    const PProp *pi = obj_prop_info(o, str(k));
+    PV key = *k;
+    if (pi) {
+      set_pstr(&key, pi->name);
+      k = &key;
+    }
+    if (pi && (pi->flags & (PHPM_PRIVATE | PHPM_PROTECTED))) {
+      if (mangle) {
+        const char *cn = pi->flags & PHPM_PRIVATE ? pi->decl->name->s : "*";
+        Buf b = {0};
+        buf_put(&b, "", 1);
+        buf_puts(&b, cn);
+        buf_put(&b, "", 1);
+        buf_put(&b, str(k)->s, str(k)->len);
+        set_pstr(&key, buf_str(&b));
+      } else if (!can_access(pi->flags, pi->decl, scope)) {
+        continue;
+      }
+    }
+    PV *slot = arr_lookup_w(a, &key);
+    *slot = pv_copy(&o->props->vals[e]);
+  }
+  return a;
+}
+
+int compare_objects(PObj *a, PObj *b) {
+  if (a == b) return 0;
+  if (a->cls != b->cls || (a->cls->flags & PHPCLASS_ENUM)) return 1;
+  for (int64_t e = 0; e < a->props->n; e++) {
+    int64_t f = arr_find(b->props, &a->props->keys[e]);
+    if (f < 0) return 1;
+    int c = compare(&a->props->vals[e], &b->props->vals[f]);
+    if (c) return c;
+  }
+  return a->props->n == b->props->n ? 0 : 1;
+}
+
+static void call_method(PMethod *m, PObj *self, PClass *called, PV *ret, PV *args, int nargs) {
+  PV r;
+  memset(&r, 0, sizeof r);
+  m->fn(&r, args, nargs, (m->flags & PHPM_STATIC) ? NULL : self, called);
+  *ret = r;
+}
+
+/* $obj[...] on an ArrayAccess object: METHOD called with the N values of ARGS; 0 when O is no ArrayAccess. */
+int array_access(PObj *o, const char *method, PV *ret, const PV *args, int n) {
+  static PClass *aa;
+  if (!aa) aa = lookup_class("ArrayAccess", 11);
+  if (!instance_of_class(o->cls, aa)) return 0;
+  PCall c;
+  PV a[2], r;
+  memset(&r, 0, sizeof r);
+  for (int i = 0; i < n; i++) a[i] = pv_copy(deref(&args[i]));
+  phprt_resolve_method(&c, (PV[]){{.tag = PHP_OBJECT, .v = (int64_t)(intptr_t)o}}, method, NULL);
+  phprt_call(&c, &r, a, n);
+  if (ret) *ret = r;
+  return 1;
+}
+
+PStr *obj_to_str(PObj *o) {
+  if (!o->cls->tostring) fatalf("Error", "Object of class %s could not be converted to string", o->cls->name->s);
+  PV r;
+  call_method(o->cls->tostring, o, o->cls, &r, NULL, 0);
+  if (deref(&r)->tag != PHP_STRING)
+    fatalf("TypeError", "%s::__toString(): Return value must be of type string, %s returned", o->cls->name->s,
+           type_name(&r));
+  return str(deref(&r));
+}
+
+/* The object in the place or value V, or an Error naming WHAT (read, assign, ...) for another value. */
+static PObj *object_for(const PV *v, const char *name, const char *what) {
+  const PV *x = deref(v);
+  if (x->tag == PHP_OBJECT) return obj(x);
+  fatalf("Error", "Attempt to %s property \"%s\" on %s", what, name, type_name(x));
+}
+
+/* The property NAME of O: its entry in O->props (-1: none) after the visibility check from SCOPE (ERR 0: report
+ * nothing, return -2 when it is not visible). */
+static int64_t prop_entry(PObj *o, const char *name, PClass *scope, int err) {
+  int i = prop_visible(o->cls, name, scope);
+  if (i >= 0) {
+    PProp *pi = ((PProp **)o->cls->props)[i];
+    if (!can_access(pi->flags, pi->decl, scope)) {
+      if (!err) return -2;
+      fatalf("Error", "Cannot access %s property %s::$%s", vis_word(pi->flags), o->cls->name->s, name);
+    }
+    return arr_find_cstr(o->props, pi->key->s);
+  }
+  return arr_find_cstr(o->props, name);
+}
+
+static void magic_call1(PMethod *m, PObj *o, PV *ret, const char *name, const PV *extra) {
+  PV args[2];
+  set_pstr(&args[0], cstr(name));
+  if (extra) args[1] = pv_copy(extra);
+  call_method(m, o, o->cls, ret, args, extra ? 2 : 1);
+}
+
+void phprt_prop_r(PV *dst, const PV *ov, const char *name, PClass *scope, int quiet) {
+  const PV *x = deref(ov);
+  if (x->tag != PHP_OBJECT) {
+    if (!quiet) warnf("Attempt to read property \"%s\" on %s", name, type_name(x));
+    set_null(W(dst));
+    return;
+  }
+  PObj *o = obj(x);
+  int64_t e = prop_entry(o, name, scope, !o->cls->get && !quiet);
+  if (e >= 0 && o->props->vals[e].tag != PHP_UNDEF) {
+    phprt_assign(dst, &o->props->vals[e]);
+    return;
+  }
+  if (o->cls->get && !quiet) {
+    PV r;
+    magic_call1(o->cls->get, o, &r, name, NULL);
+    *W(dst) = r;
+    return;
+  }
+  if (o->cls->isset && quiet && o->cls->get) {
+    PV r;
+    magic_call1(o->cls->isset, o, &r, name, NULL);
+    if (phprt_truthy(&r)) {
+      magic_call1(o->cls->get, o, &r, name, NULL);
+      *W(dst) = r;
+      return;
+    }
+    set_null(W(dst));
+    return;
+  }
+  if (e == -2) {
+    set_null(W(dst));
+    return;
+  }
+  if (e >= 0) {
+    if (quiet) {
+      set_null(W(dst));
+      return;
+    }
+    fatalf("Error", "Typed property %s::$%s must not be accessed before initialization",
+           obj_prop_info(o, str(&o->props->keys[e]))->decl->name->s, name);
+  }
+  if (!quiet) warnf("Undefined property: %s::$%s", o->cls->name->s, name);
+  set_null(W(dst));
+}
+
+static int check_prop_type(PV *v, const PProp *pi, PObj *o);
+
+static PV *prop_place(PObj *o, const char *name, PClass *scope, int for_write) {
+  int64_t e = prop_entry(o, name, scope, 1);
+  if (e < 0) {
+    if (o->cls->flags & PHPCLASS_ENUM) fatalf("Error", "Cannot create dynamic property %s::$%s", o->cls->name->s, name);
+    if (strcmp(o->cls->name->s, "stdClass") != 0 && o->cls->native != 1)
+      deprecatedf("Creation of dynamic property %s::$%s is deprecated", o->cls->name->s, name);
+    PV *slot = arr_set_cstr(o->props, name);
+    set_null(slot);
+    return slot;
+  }
+  const PProp *pi = obj_prop_info(o, str(&o->props->keys[e]));
+  if (pi && (pi->flags & PHPM_READONLY)) {
+    if (o->props->vals[e].tag != PHP_UNDEF || !for_write)
+      fatalf("Error", "Cannot modify readonly property %s::$%s", o->cls->name->s, name);
+    if (scope != pi->decl) {
+      char buf[300];
+      fatalf("Error", "Cannot initialize readonly property %s::$%s from %s", o->cls->name->s, name,
+             scope_text(scope, buf, sizeof buf));
+    }
+  }
+  return &o->props->vals[e];
+}
+
+PV *phprt_prop_w(PV *ov, const char *name, PClass *scope) {
+  PV *x = W(ov);
+  if (x->tag != PHP_OBJECT) object_for(x, name, "modify");
+  PObj *o = obj(x);
+  PV *p = prop_place(o, name, scope, 0);
+  if (p->tag == PHP_UNDEF) {
+    int i = prop_visible(o->cls, name, scope);
+    const PProp *pi = i < 0 ? NULL : ((PProp **)o->cls->props)[i];
+    if (pi && pi->type)
+      fatalf("Error", "Typed property %s::$%s must not be accessed before initialization", pi->decl->name->s, name);
+  }
+  return p;
+}
+
+void phprt_prop_assign(PV *dst, PV *ov, const char *name, const PV *v, PClass *scope) {
+  PV *x = W(ov);
+  if (x->tag != PHP_OBJECT) object_for(x, name, "assign");
+  PObj *o = obj(x);
+  PV val = pv_copy(v);
+  if (o->cls->set) {
+    int64_t e = prop_entry(o, name, scope, 0);
+    if (e < 0) {
+      PV r;
+      magic_call1(o->cls->set, o, &r, name, &val);
+      if (dst) *dst = val;
+      return;
+    }
+  }
+  PV *p = prop_place(o, name, scope, 1);
+  int i = prop_visible(o->cls, name, scope);
+  if (i >= 0) {
+    PProp *pi = ((PProp **)o->cls->props)[i];
+    if (pi->type && !check_prop_type(&val, pi, o)) {
+      PV t = val;
+      fatalf("TypeError", "Cannot assign %s to property %s::$%s of type %s", type_name(&t), pi->decl->name->s, name,
+             pi->type);
+    }
+  }
+  *W(p) = val;
+  if (dst) *dst = pv_copy(&val);
+}
+
+int phprt_isset_prop(const PV *ov, const char *name, PClass *scope) {
+  const PV *x = deref(ov);
+  if (x->tag != PHP_OBJECT) return 0;
+  PObj *o = obj(x);
+  int64_t e = prop_entry(o, name, scope, 0);
+  if (e >= 0) return phprt_isset(&o->props->vals[e]);
+  if (o->cls->isset) {
+    PV r;
+    magic_call1(o->cls->isset, o, &r, name, NULL);
+    return phprt_truthy(&r);
+  }
+  return 0;
+}
+
+void phprt_unset_prop(PV *ov, const char *name, PClass *scope) {
+  PV *x = W(ov);
+  if (x->tag != PHP_OBJECT) return;
+  PObj *o = obj(x);
+  int64_t e = prop_entry(o, name, scope, 1);
+  if (e < 0) {
+    if (o->cls->unset) {
+      PV r;
+      magic_call1(o->cls->unset, o, &r, name, NULL);
+    }
+    return;
+  }
+  const PProp *pi = obj_prop_info(o, str(&o->props->keys[e]));
+  if (pi && (pi->flags & PHPM_READONLY)) fatalf("Error", "Cannot unset readonly property %s::$%s", o->cls->name->s, name);
+  if (pi) {
+    phprt_release(&o->props->vals[e]);
+  } else {
+    phprt_release(&o->props->vals[e]);
+    arr_remove(o->props, e);
+  }
+}
+
+PV *phprt_sprop(PClass *cls, const char *name, PClass *scope) {
+  int64_t e = arr_find_cstr(cls->sprops, name);
+  if (e < 0) fatalf("Error", "Access to undeclared static property %s::$%s", cls->name->s, name);
+  PProp *pi = ptr_of(&cls->sprop_flags->vals[arr_find_cstr(cls->sprop_flags, name)]);
+  if (!can_access(pi->flags, pi->decl, scope))
+    fatalf("Error", "Cannot access %s property %s::$%s", vis_word(pi->flags), cls->name->s, name);
+  PV *p = &cls->sprops->vals[e];
+  if (pi->type && ref_of(p)->val.tag == PHP_UNDEF)
+    fatalf("Error", "Typed static property %s::$%s must not be accessed before initialization", pi->decl->name->s, name);
+  return p;
+}
+
+void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope) {
+  int64_t e = arr_find_cstr(cls->cases, name);
+  if (e >= 0) {
+    phprt_copy(dst, &cls->cases->vals[e]);
+    return;
+  }
+  e = arr_find_cstr(cls->consts, name);
+  if (e < 0) fatalf("Error", "Undefined constant %s::%s", cls->name->s, name);
+  int flags = (int)cls->const_flags->vals[arr_find_cstr(cls->const_flags, name)].v;
+  if (!can_access(flags ? flags : PHPM_PUBLIC, cls, scope) && !(flags & PHPM_PROTECTED && scope))
+    fatalf("Error", "Cannot access %s constant %s::%s", vis_word(flags), cls->name->s, name);
+  const PV *v = &cls->consts->vals[e];
+  if (ref_of(v)->val.tag == PHP_UNDEF) fatalf("Error", "Cannot use %s::%s before it is evaluated", cls->name->s, name);
+  phprt_copy(dst, v);
+}
+
+int phprt_instanceof(const PV *v, PClass *cls) {
+  const PV *x = deref(v);
+  return x->tag == PHP_OBJECT && instance_of_class(obj(x)->cls, cls);
+}
+
+int phprt_instanceof_name(const PV *v, const char *name) {
+  const PV *x = deref(v);
+  if (x->tag != PHP_OBJECT) return 0;
+  PClass *c = lookup_class(name, (int64_t)strlen(name));
+  return c && instance_of_class(obj(x)->cls, c);
+}
+
+void phprt_clone(PV *dst, const PV *v, PClass *scope) {
+  const PV *x = deref(v);
+  if (x->tag != PHP_OBJECT) phprt_fatal("Error", "__clone method called on non-object");
+  PObj *o = obj(x);
+  if (o->cls->flags & PHPCLASS_ENUM) fatalf("Error", "Trying to clone an uncloneable object of class %s", o->cls->name->s);
+  PObj *c = xalloc(sizeof *c);
+  *c = *o;
+  c->id = ++next_obj_id;
+  c->props = arr_copy(o->props);
+  if (o->native && o->cls == phprt_closure_class) {
+    PClosure *k = xalloc(sizeof *k);
+    *k = *(PClosure *)o->native;
+    c->native = k;
+  }
+  set_pobj(W(dst), c);
+  PMethod *m = find_method(o->cls, "__clone");
+  if (m) {
+    if (!can_access(m->flags, m->decl, scope)) {
+      char buf[300];
+      fatalf("Error", "Call to %s %s::__clone() from %s", vis_word(m->flags), o->cls->name->s,
+             scope_text(scope, buf, sizeof buf));
+    }
+    PV r;
+    call_method(m, c, c->cls, &r, NULL, 0);
+  }
+}
+
+/* ---------------------------------------------------------------- types */
+
+/* Whether V matches the type TYPE (one name, lowercased compare) in mode STRICT; a weak scalar conversion is made in
+ * place when CONVERT. */
+static int match_one(PV *v, const char *t, size_t n, int strict, int convert, PClass *self_cls) {
+  char name[128];
+  if (n >= sizeof name) n = sizeof name - 1;
+  memcpy(name, t, n);
+  name[n] = 0;
+  char lname[128];
+  for (size_t i = 0; i <= n; i++) lname[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+  unsigned tag = v->tag == PHP_UNDEF ? PHP_NULL : v->tag;
+  int simple = 0;
+  if (!strcmp(lname, "mixed")) return 1;
+  if (!strcmp(lname, "null") || !strcmp(lname, "void")) return tag == PHP_NULL;
+  if (!strcmp(lname, "false")) return tag == PHP_FALSE;
+  if (!strcmp(lname, "true")) return tag == PHP_TRUE;
+  if (!strcmp(lname, "bool")) simple = PHPTYPE_BOOL;
+  else if (!strcmp(lname, "int")) simple = PHPTYPE_INT;
+  else if (!strcmp(lname, "float")) simple = PHPTYPE_FLOAT;
+  else if (!strcmp(lname, "string")) simple = PHPTYPE_STRING;
+  else if (!strcmp(lname, "array")) return tag == PHP_ARRAY;
+  else if (!strcmp(lname, "object")) return tag == PHP_OBJECT;
+  else if (!strcmp(lname, "iterable"))
+    return tag == PHP_ARRAY || (tag == PHP_OBJECT && instance_of_class(obj(v)->cls, lookup_class("Traversable", 11)));
+  else if (!strcmp(lname, "callable")) {
+    PCall c;
+    extern int resolve_callable_quiet(PCall *c, const PV *callable, PClass *scope);
+    return resolve_callable_quiet(&c, v, phprt_scope);
+  } else if (!strcmp(lname, "self") || !strcmp(lname, "static")) {
+    return tag == PHP_OBJECT && self_cls && instance_of_class(obj(v)->cls, self_cls);
+  } else {
+    if (tag != PHP_OBJECT) return 0;
+    PClass *c = lookup_class(name, (int64_t)n);
+    return c && instance_of_class(obj(v)->cls, c);
+  }
+  /* scalars */
+  if ((simple == PHPTYPE_BOOL && (tag == PHP_TRUE || tag == PHP_FALSE)) || (simple == PHPTYPE_INT && tag == PHP_LONG) ||
+      (simple == PHPTYPE_FLOAT && tag == PHP_DOUBLE) || (simple == PHPTYPE_STRING && tag == PHP_STRING))
+    return 1;
+  if (simple == PHPTYPE_FLOAT && tag == PHP_LONG) {
+    if (convert) set_double(v, (double)v->v);
+    return 1;
+  }
+  if (strict || !convert) return 0;
+  if (tag == PHP_NULL || tag == PHP_ARRAY || tag == PHP_OBJECT) {
+    if (tag == PHP_OBJECT && simple == PHPTYPE_STRING && obj(v)->cls->tostring) {
+      set_pstr(v, obj_to_str(obj(v)));
+      return 1;
+    }
+    return 0;
+  }
+  return coerce_core(v, simple, 0);
+}
+
+/* V against the type text TYPES (`?T`, `A|B`, `A&B`): 1 when it matches (converted in place in weak mode). */
+static int match_type(PV *v, const char *types, int strict, PClass *self_cls) {
+  if (v->tag == PHP_UNDEF) set_null(v);
+  const char *t = types;
+  if (*t == '?') {
+    if (v->tag == PHP_NULL) return 1;
+    t++;
+  }
+  if (strchr(t, '&')) {
+    for (const char *p = t;;) {
+      const char *q = strchr(p, '&');
+      size_t n = q ? (size_t)(q - p) : strlen(p);
+      if (!match_one(v, p, n, 1, 0, self_cls)) return 0;
+      if (!q) return 1;
+      p = q + 1;
+    }
+  }
+  /* exact matches first, then the weak conversions in PHP's order */
+  for (int pass = 0; pass < 2; pass++) {
+    for (const char *p = t;;) {
+      const char *q = strchr(p, '|');
+      size_t n = q ? (size_t)(q - p) : strlen(p);
+      if (match_one(v, p, n, strict, pass == 1, self_cls)) return 1;
+      if (!q) break;
+      p = q + 1;
+    }
+    if (strict) {
+      /* int to float is the one conversion strict mode makes */
+      if (v->tag == PHP_LONG && (strstr(t, "float"))) {
+        set_double(v, (double)v->v);
+        return 1;
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+static int check_prop_type(PV *v, const PProp *pi, PObj *o) {
+  (void)o;
+  return match_type(v, pi->type, phprt_strict, pi->decl);
+}
+
+void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int argno, const char *pname) {
+  PV *x = W(v);
+  if (match_type(x, types, strict, phprt_scope)) return;
+  const char *given = x->tag == PHP_TRUE || x->tag == PHP_FALSE ? "bool" : type_name(x);
+  if (argno == 0) fatalf("TypeError", "%s(): Return value must be of type %s, %s returned", fname, types, given);
+  fatalf("TypeError", "%s(): Argument #%d ($%s) must be of type %s, %s given%s", fname, argno, pname, types, given,
+         called_in());
+}
+
+/* ---------------------------------------------------------------- calls */
+
+void phprt_reg_fn(const char *name, PFn fn, int64_t byref, const char *info) {
+  add_info(fn, info);
+  if (!functions) functions = new_arr(16);
+  PCall *c = xalloc(sizeof *c);
+  memset(c, 0, sizeof *c);
+  c->fn = fn;
+  c->byref = byref;
+  c->builtin = -1;
+  c->name = name;
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  set_ptr(arr_set_cstr(functions, ln->s), c);
+}
+
+enum { CALL_NOOP = 1, CALL_MAGIC = 2, CALL_MAGIC_STATIC = 4 };
+
+static void set_method_call(PCall *c, PMethod *m, PObj *self, PClass *called) {
+  memset(c, 0, sizeof *c);
+  c->fn = m->fn;
+  c->byref = m->byref;
+  c->builtin = -1;
+  c->name = m->name->s;
+  c->self = (m->flags & PHPM_STATIC) ? NULL : self;
+  c->called = called;
+}
+
+/* Method NAME of class CLS for an object O (NULL: a static call) from SCOPE: 1 found (C set), 0 not found; an
+ * inaccessible one raises the Error when ERR, else returns 0. */
+static int resolve_in_class(PCall *c, PClass *cls, const char *name, PObj *o, PClass *called, PClass *scope, int err) {
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  PMethod *m = find_method(cls, ln->s);
+  /* a private method of the scope class is found before the object's own (zend_get_parent_private_method) */
+  if (scope && scope != cls && instance_of_class(cls, scope)) {
+    PMethod *sm = find_method(scope, ln->s);
+    if (sm && (sm->flags & PHPM_PRIVATE) && sm->decl == scope) m = sm;
+  }
+  if (!m) return 0;
+  if (!can_access(m->flags, m->decl, scope)) {
+    if (!err) return 0;
+    if ((o && cls->call) || (!o && cls->callstatic)) return 0;
+    char buf[300];
+    fatalf("Error", "Call to %s method %s::%s() from %s", vis_word(m->flags), cls->name->s, m->name->s,
+           scope_text(scope, buf, sizeof buf));
+  }
+  if ((m->flags & PHPM_ABSTRACT) && !o) {
+    if (!err) return 0;
+    fatalf("Error", "Cannot call abstract method %s::%s()", m->decl->name->s, m->name->s);
+  }
+  set_method_call(c, m, o, called);
+  return 1;
+}
+
+void phprt_resolve_method(PCall *c, const PV *ov, const char *name, PClass *scope) {
+  const PV *x = deref(ov);
+  if (x->tag != PHP_OBJECT) fatalf("Error", "Call to a member function %s() on %s", name, type_name(x));
+  PObj *o = obj(x);
+  if (o->cls == phprt_closure_class) {
+    PStr *ln = lower_str(name, (int64_t)strlen(name));
+    if (!strcmp(ln->s, "__invoke")) {
+      phprt_resolve_callable(c, x);
+      return;
+    }
+  }
+  if (resolve_in_class(c, o->cls, name, o, o->cls, scope, 1)) return;
+  if (o->cls->call) {
+    set_method_call(c, o->cls->call, o, o->cls);
+    c->flags = CALL_MAGIC;
+    c->name = name;
+    c->byref = 0;
+    return;
+  }
+  fatalf("Error", "Call to undefined method %s::%s()", o->cls->name->s, name);
+}
+
+void phprt_resolve_static(PCall *c, PClass *cls, const char *name, PObj *self, PClass *called, PClass *scope, int kind) {
+  PObj *o = self && instance_of_class(self->cls, cls) ? self : NULL;
+  PClass *fwd = kind != 0 && called ? called : cls;
+  if (o && kind == 0) fwd = o->cls;
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  PMethod *m = find_method(cls, ln->s);
+  if (m && !(m->flags & PHPM_STATIC) && !o) {
+    if (cls->callstatic) m = NULL;
+    else fatalf("Error", "Non-static method %s::%s() cannot be called statically", m->decl->name->s, m->name->s);
+  }
+  if (m && resolve_in_class(c, cls, name, o, fwd, scope, 1)) return;
+  if (o && cls->call) {
+    set_method_call(c, cls->call, o, fwd);
+    c->flags = CALL_MAGIC;
+    c->name = name;
+    c->byref = 0;
+    return;
+  }
+  if (cls->callstatic) {
+    set_method_call(c, cls->callstatic, NULL, fwd);
+    c->flags = CALL_MAGIC;
+    c->name = name;
+    c->byref = 0;
+    return;
+  }
+  fatalf("Error", "Call to undefined method %s::%s()", cls->name->s, name);
+}
+
+void phprt_resolve_new(PCall *c, PV *dst, PClass *cls, PClass *scope) {
+  if (cls->flags & PHPCLASS_INTERFACE) fatalf("Error", "Cannot instantiate interface %s", cls->name->s);
+  if (cls->flags & PHPCLASS_TRAIT) fatalf("Error", "Cannot instantiate trait %s", cls->name->s);
+  if (cls->flags & PHPCLASS_ENUM) fatalf("Error", "Cannot instantiate enum %s", cls->name->s);
+  if (cls->flags & PHPCLASS_ABSTRACT) fatalf("Error", "Cannot instantiate abstract class %s", cls->name->s);
+  if (cls == phprt_closure_class) phprt_fatal("Error", "Instantiation of class Closure is not allowed");
+  PObj *o = new_obj(cls);
+  set_pobj(dst, o);
+  memset(c, 0, sizeof *c);
+  c->builtin = -1;
+  if (!cls->ctor) {
+    c->flags = CALL_NOOP;
+    return;
+  }
+  PMethod *m = cls->ctor;
+  if (!can_access(m->flags, m->decl, scope)) {
+    char buf[300];
+    fatalf("Error", "Call to %s %s::__construct() from %s", vis_word(m->flags), cls->name->s,
+           scope_text(scope, buf, sizeof buf));
+  }
+  set_method_call(c, m, o, cls);
+}
+
+int phprt_call_byref(const PCall *c, int i) { return i < 64 && ((c->byref >> i) & 1); }
+
+void phprt_call(PCall *c, PV *ret, PV *args, int nargs) {
+  PV r;
+  memset(&r, 0, sizeof r);
+  if (c->flags & CALL_NOOP) {
+    set_null(ret);
+    return;
+  }
+  if (c->flags & CALL_MAGIC) {
+    PV margs[2];
+    set_pstr(&margs[0], cstr(c->name));
+    PArr *a = new_arr(nargs + 1);
+    for (int i = 0; i < nargs; i++) *arr_append(a) = pv_copy(&args[i]);
+    set_parr(&margs[1], a);
+    c->fn(&r, margs, 2, c->self, c->called);
+  } else if (c->fn) {
+    c->fn(&r, args, nargs, c->self, c->called);
+  } else {
+    builtin_call(c->builtin, &r, args, nargs);
+  }
+  *ret = r;
+}
+
+void call_fn(PCall *c, PV *ret, PV *args, int nargs) { phprt_call(c, ret, args, nargs); }
+
+void phprt_call_spread(PCall *c, PV *ret, const PV *list) {
+  PArr *a = arr(deref(list));
+  PV *args = xalloc(sizeof(PV) * (size_t)(a->n + 1));
+  int n = 0;
+  for (int64_t e = 0; e < a->n; e++) {
+    if (a->vals[e].tag == PHP_UNDEF) continue;
+    if (a->keys[e].tag == PHP_STRING) phprt_fatal("Error", "named arguments are not supported by the PHP front end");
+    args[n++] = pv_copy(deref(&a->vals[e]));
+  }
+  phprt_call(c, ret, args, n);
+  free(args);
+}
+
+int resolve_callable_quiet(PCall *c, const PV *v0, PClass *scope);
+
+static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
+  const PV *v = deref(v0);
+  memset(c, 0, sizeof *c);
+  c->builtin = -1;
+  if (v->tag == PHP_OBJECT) {
+    PObj *o = obj(v);
+    if (o->cls == phprt_closure_class) {
+      PClosure *k = o->native;
+      c->fn = k->fn;
+      c->builtin = k->builtin;
+      c->byref = k->byref;
+      c->name = k->name;
+      c->self = k->fn == NULL ? NULL : (k->is_static == 2 ? k->self : o);
+      c->called = k->called;
+      return 1;
+    }
+    if (o->cls->invoke) {
+      set_method_call(c, o->cls->invoke, o, o->cls);
+      return 1;
+    }
+    if (err) phprt_fatal("Error", "Object of type is not callable");
+    return 0;
+  }
+  if (v->tag == PHP_STRING) {
+    const char *s = str(v)->s;
+    const char *dc = strstr(s, "::");
+    if (dc) {
+      PClass *cls = lookup_class(s, dc - s);
+      if (!cls) {
+        if (err) fatalf("Error", "Class \"%.*s\" not found", (int)(dc - s), s);
+        return 0;
+      }
+      if (!err) {
+        PStr *ln = lower_str(dc + 2, (int64_t)strlen(dc + 2));
+        PMethod *m = find_method(cls, ln->s);
+        if (!m || !(m->flags & PHPM_STATIC) || !can_access(m->flags, m->decl, scope)) return 0;
+      }
+      phprt_resolve_static(c, cls, dc + 2, NULL, NULL, scope, 0);
+      return 1;
+    }
+    PStr *ln = lower_str(s[0] == '\\' ? s + 1 : s, (int64_t)strlen(s[0] == '\\' ? s + 1 : s));
+    int64_t e = functions ? arr_find_cstr(functions, ln->s) : -1;
+    if (e >= 0) {
+      *c = *(PCall *)ptr_of(&functions->vals[e]);
+      return 1;
+    }
+    int b = builtin_lookup(ln->s);
+    if (b >= 0) {
+      c->builtin = b;
+      c->name = builtin_name(b);
+      return 1;
+    }
+    if (err) fatalf("Error", "Call to undefined function %s()", s);
+    return 0;
+  }
+  if (v->tag == PHP_ARRAY) {
+    PArr *a = arr(v);
+    if (a->n != 2) {
+      if (err) phprt_fatal("Error", "Array callback must have exactly two elements");
+      return 0;
+    }
+    PV k0, k1;
+    set_long(&k0, 0);
+    set_long(&k1, 1);
+    int64_t e0 = arr_find(a, &k0), e1 = arr_find(a, &k1);
+    if (e0 < 0 || e1 < 0 || deref(&a->vals[e1])->tag != PHP_STRING) {
+      if (err) phprt_fatal("Error", "Array callback must have exactly two elements");
+      return 0;
+    }
+    const PV *target = deref(&a->vals[e0]);
+    const char *mname = str(deref(&a->vals[e1]))->s;
+    if (target->tag == PHP_OBJECT) {
+      PObj *o = obj(target);
+      if (!err) return resolve_in_class(c, o->cls, mname, o, o->cls, scope, 0) || o->cls->call;
+      phprt_resolve_method(c, target, mname, scope);
+      return 1;
+    }
+    if (target->tag == PHP_STRING) {
+      PClass *cls = lookup_class(str(target)->s, str(target)->len);
+      if (!cls) {
+        if (err) fatalf("Error", "Class \"%s\" not found", str(target)->s);
+        return 0;
+      }
+      if (!err) {
+        PStr *ln = lower_str(mname, (int64_t)strlen(mname));
+        PMethod *m = find_method(cls, ln->s);
+        return m && (m->flags & PHPM_STATIC) && can_access(m->flags, m->decl, scope);
+      }
+      phprt_resolve_static(c, cls, mname, NULL, NULL, scope, 0);
+      return 1;
+    }
+    if (err) phprt_fatal("Error", "First array member is not a valid class name or object");
+    return 0;
+  }
+  if (err) phprt_fatal("Error", "Value not callable");
+  return 0;
+}
+
+void phprt_resolve_callable(PCall *c, const PV *v) { resolve_callable_x(c, v, phprt_scope, 1); }
+int resolve_callable_quiet(PCall *c, const PV *v, PClass *scope) { return resolve_callable_x(c, v, scope, 0); }
+
+void phprt_variadic(PV *dst, PV *args, int nargs, int first) {
+  PArr *a = new_arr(nargs > first ? nargs - first : 1);
+  for (int i = first; i < nargs; i++) {
+    PV *slot = arr_append(a);
+    if (args[i].tag == PHP_REFERENCE) {
+      ref_of(&args[i])->rc++;
+      *slot = args[i];
+    } else {
+      *slot = pv_copy(&args[i]);
+    }
+  }
+  set_parr(W(dst), a);
+}
+
+/* ---------------------------------------------------------------- closures */
+
+static PObj *closure_obj(PClosure **out) {
+  init_builtins();
+  PObj *o = new_obj((PClass *)phprt_closure_class);
+  PClosure *k = xalloc(sizeof *k);
+  memset(k, 0, sizeof *k);
+  k->builtin = -1;
+  k->name = "{closure}";
+  o->native = k;
+  *out = k;
+  return o;
+}
+
+void phprt_closure_new(PV *dst, PFn fn, int64_t byref, int nuses, int is_static, PObj *self, PClass *scope, PClass *called,
+                       const char *info) {
+  PClosure *k;
+  PObj *o = closure_obj(&k);
+  k->info = info;
+  k->fn = fn;
+  k->byref = byref;
+  k->uses = new_arr(nuses ? nuses : 1);
+  k->self = is_static ? NULL : self;
+  k->scope = scope;
+  k->called = called ? called : scope;
+  k->is_static = is_static;
+  set_pobj(dst, o);
+}
+
+void phprt_closure_bind(PV *clo, int i, PV *val, int byref) {
+  PClosure *k = obj(clo)->native;
+  PV key;
+  set_long(&key, i);
+  PV *slot = arr_lookup_w(k->uses, &key);
+  if (byref) phprt_make_ref(slot, val);
+  else *slot = pv_copy(val);
+}
+
+void phprt_closure_use(PObj *self, int i, PV *slot) {
+  PClosure *k = self->native;
+  PV *u = &k->uses->vals[i];
+  if (u->tag == PHP_REFERENCE) phprt_assign_ref(slot, u);
+  else phprt_assign(slot, u);
+}
+
+PObj *phprt_closure_this(PObj *self) { return ((PClosure *)self->native)->self; }
+PClass *phprt_closure_scope(PObj *self) { return ((PClosure *)self->native)->scope; }
+PClass *phprt_closure_called(PObj *self) { return ((PClosure *)self->native)->called; }
+
+void phprt_closure_from_call(PV *dst, PCall *c) {
+  PClosure *k;
+  PObj *o = closure_obj(&k);
+  k->fn = c->fn;
+  k->builtin = c->builtin;
+  k->byref = c->byref;
+  k->name = c->name;
+  k->self = c->self;
+  k->called = c->called;
+  k->scope = c->called;
+  k->is_static = 2; /* calls FN with SELF as $this (a method), not with the closure */
+  if (c->fn) k->info = fn_info(c->fn);
+  k->uses = new_arr(1);
+  set_pobj(dst, o);
+}
+
+/* Closure::call($newThis, ...$args) and bindTo($newThis): the closure with another $this. */
+static void closure_bound(PV *dst, PObj *clo, PObj *nthis, PClass *scope) {
+  PClosure *k = clo->native, *nk;
+  PObj *o = closure_obj(&nk);
+  *nk = *k;
+  if (k->is_static == 2) {
+    nk->self = nthis;
+  } else {
+    nk->self = nthis;
+    nk->scope = scope;
+    nk->called = nthis ? nthis->cls : scope;
+  }
+  set_pobj(dst, o);
+}
+
+static void m_closure_call(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)called;
+  if (nargs < 1) phprt_fatal("ArgumentCountError", "Closure::call() expects at least 1 argument, 0 given");
+  const PV *t = deref(&args[0]);
+  if (t->tag != PHP_OBJECT) fatalf("TypeError", "Closure::call(): Argument #1 ($newThis) must be of type object, %s given", type_name(t));
+  PV b;
+  closure_bound(&b, self, obj(t), obj(t)->cls);
+  PCall c;
+  phprt_resolve_callable(&c, &b);
+  phprt_call(&c, ret, args + 1, nargs - 1);
+}
+
+static void m_closure_bindto(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)called;
+  const PV *t = nargs > 0 ? deref(&args[0]) : &phprt_null_value;
+  PClass *scope = ((PClosure *)self->native)->scope;
+  if (nargs > 1) {
+    const PV *s = deref(&args[1]);
+    scope = s->tag == PHP_OBJECT ? obj(s)->cls : phprt_class(to_str(s)->s);
+  } else if (t->tag == PHP_OBJECT && !scope) {
+    scope = NULL;
+  }
+  closure_bound(ret, self, t->tag == PHP_OBJECT ? obj(t) : NULL, scope);
+}
+
+static void m_closure_bind(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)self;
+  if (nargs < 1 || deref(&args[0])->tag != PHP_OBJECT || obj(deref(&args[0]))->cls != phprt_closure_class)
+    phprt_fatal("TypeError", "Closure::bind(): Argument #1 ($closure) must be of type Closure");
+  m_closure_bindto(ret, args + 1, nargs - 1, obj(deref(&args[0])), called);
+}
+
+static void m_closure_fromcallable(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)self;
+  (void)called;
+  if (nargs < 1) phprt_fatal("ArgumentCountError", "Closure::fromCallable() expects exactly 1 argument, 0 given");
+  const PV *v = deref(&args[0]);
+  if (v->tag == PHP_OBJECT && obj(v)->cls == phprt_closure_class) {
+    phprt_copy(ret, v);
+    return;
+  }
+  PCall c;
+  phprt_resolve_callable(&c, v);
+  phprt_closure_from_call(ret, &c);
+}
+
+static void m_closure_invoke(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)called;
+  PV v;
+  set_pobj(&v, self);
+  PCall c;
+  phprt_resolve_callable(&c, &v);
+  phprt_call(&c, ret, args, nargs);
+}
+
+/* ---------------------------------------------------------------- exceptions */
+
+static jmp_buf *handlers;
+static int nhandlers, caphandlers;
+static PV cur_exc;
+
+void *phprt_try_push(void) {
+  if (nhandlers == caphandlers) {
+    caphandlers = caphandlers ? caphandlers * 2 : 16;
+    handlers = realloc(handlers, sizeof(jmp_buf) * (size_t)caphandlers);
+  }
+  return &handlers[nhandlers++];
+}
+
+void phprt_try_pop(void) {
+  if (nhandlers > 0) nhandlers--;
+}
+
+static PV exc_prop(PObj *o, const char *name) {
+  int64_t e = arr_find_cstr(o->props, name);
+  return e < 0 ? phprt_null_value : *deref(&o->props->vals[e]);
+}
+
+/* Exception::__toString: the chain of previous exceptions, innermost first. */
+static PStr *exception_string(PObj *o) {
+  PStr *acc = NULL;
+  for (PObj *e = o; e;) {
+    PV msg = exc_prop(e, "message"), file = exc_prop(e, "file"), line = exc_prop(e, "line");
+    PStr *m = to_str(&msg), *f = to_str(&file);
+    Buf b = {0};
+    buf_puts(&b, e->cls->name->s);
+    if (m->len) {
+      buf_puts(&b, ": ");
+      buf_put(&b, m->s, m->len);
+      /* the argument errors of a user function name the call site: php adds where the function is defined */
+      if ((!strcmp(e->cls->name->s, "TypeError") || !strcmp(e->cls->name->s, "ArgumentCountError")) &&
+          strstr(m->s, ", called in "))
+        buf_puts(&b, " and defined");
+    }
+    buf_puts(&b, " in ");
+    buf_put(&b, f->s, f->len);
+    char tmp[64];
+    snprintf(tmp, sizeof tmp, ":%lld\nStack trace:\n#0 {main}", (long long)get_long(&line));
+    buf_puts(&b, tmp);
+    if (acc) {
+      buf_puts(&b, "\n\nNext ");
+      buf_put(&b, acc->s, acc->len);
+    }
+    acc = buf_str(&b);
+    PV prev = exc_prop(e, "previous");
+    e = prev.tag == PHP_OBJECT ? obj(&prev) : NULL;
+  }
+  return acc;
+}
+
+void phprt_shutdown(void) {}
+
+static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
+
+static void uncaught(PObj *o) {
+  fflush(stdout);
+  PStr *s;
+  if (o->cls->tostring && o->cls->tostring->fn != m_exc_tostring) {
+    /* a user __toString is used for the message, as php does */
+    s = obj_to_str(o);
+  } else {
+    s = exception_string(o);
+  }
+  PV file = exc_prop(o, "file"), line = exc_prop(o, "line");
+  fprintf(stderr, "PHP Fatal error:  Uncaught %s\n  thrown in %s on line %lld\n", s->s, to_str(&file)->s,
+          (long long)get_long(&line));
+  exit(255);
+}
+
+void phprt_throw(const PV *v0) {
+  const PV *v = deref(v0);
+  if (v->tag != PHP_OBJECT) phprt_fatal("Error", "Can only throw objects");
+  if (!instance_of_class(obj(v)->cls, lookup_class("Throwable", 9)))
+    phprt_fatal("Error", "Cannot throw objects that do not implement Throwable");
+  cur_exc = *v;
+  if (nhandlers == 0) uncaught(obj(v));
+  longjmp(handlers[--nhandlers], 1);
+}
+
+void phprt_throw_new(const char *cls, const char *msg) {
+  PClass *c = lookup_class(cls, (int64_t)strlen(cls));
+  PObj *o = new_obj(c);
+  set_pstr(arr_set_cstr(o->props, "message"), cstr(msg));
+  PV v;
+  set_pobj(&v, o);
+  phprt_throw(&v);
+  __builtin_unreachable();
+}
+
+void phprt_fatal(const char *kind, const char *msg) { phprt_throw_new(kind, msg); }
+
+int phprt_exc_is(const char *cls) {
+  PClass *c = lookup_class(cls, (int64_t)strlen(cls));
+  return c && instance_of_class(obj(&cur_exc)->cls, c);
+}
+
+void phprt_exc_take(PV *dst) {
+  phprt_assign(dst, &cur_exc);
+  set_null(&cur_exc);
+}
+
+void phprt_rethrow(const PV *v) { phprt_throw(v); }
+
+void phprt_match_error(const PV *v0) {
+  const PV *v = deref(v0);
+  char buf[128];
+  switch (v->tag) {
+    case PHP_LONG: fatalf("UnhandledMatchError", "Unhandled match case %lld", (long long)v->v);
+    case PHP_DOUBLE: fmt_double(dbl(v), 17, 1, buf); fatalf("UnhandledMatchError", "Unhandled match case %s", buf);
+    case PHP_STRING: {
+      PStr *s = str(v);
+      Buf b = {0};
+      buf_puts(&b, "Unhandled match case '");
+      for (int64_t i = 0; i < s->len && i < 15; i++) {
+        if (s->s[i] == '\'' || s->s[i] == '\\') buf_put(&b, "\\", 1);
+        buf_put(&b, &s->s[i], 1);
+      }
+      if (s->len > 15) buf_puts(&b, "...");
+      buf_puts(&b, "'");
+      phprt_fatal("UnhandledMatchError", buf_str(&b)->s);
+    }
+    case PHP_NULL: phprt_fatal("UnhandledMatchError", "Unhandled match case NULL");
+    case PHP_TRUE: phprt_fatal("UnhandledMatchError", "Unhandled match case true");
+    case PHP_FALSE: phprt_fatal("UnhandledMatchError", "Unhandled match case false");
+    default: fatalf("UnhandledMatchError", "Unhandled match case of type %s", type_name(v));
+  }
+}
+
+/* ---------------------------------------------------------------- builtin classes */
+
+static PV *this_prop(PObj *self, const char *name) {
+  int64_t e = arr_find_cstr(self->props, name);
+  return e < 0 ? arr_set_cstr(self->props, name) : &self->props->vals[e];
+}
+
+static void m_exc_construct(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)called;
+  const char *cn = self->cls->name->s;
+  if (nargs > 0) {
+    const PV *m = deref(&args[0]);
+    if (m->tag != PHP_STRING && (phprt_strict || m->tag == PHP_ARRAY || m->tag == PHP_OBJECT || m->tag == PHP_NULL))
+      fatalf("TypeError", "%s::__construct(): Argument #1 ($message) must be of type string, %s given", cn, type_name(m));
+    set_pstr(this_prop(self, "message"), to_str(m));
+  }
+  if (nargs > 1) {
+    const PV *c = deref(&args[1]);
+    if (c->tag != PHP_LONG && (phprt_strict || c->tag == PHP_ARRAY || c->tag == PHP_OBJECT || c->tag == PHP_NULL))
+      fatalf("TypeError", "%s::__construct(): Argument #2 ($code) must be of type int, %s given", cn, type_name(c));
+    set_long(this_prop(self, "code"), get_long(c));
+  }
+  if (nargs > 2) {
+    const PV *p = deref(&args[2]);
+    if (p->tag != PHP_NULL && !(p->tag == PHP_OBJECT && instance_of_class(obj(p)->cls, lookup_class("Throwable", 9))))
+      fatalf("TypeError", "%s::__construct(): Argument #3 ($previous) must be of type ?Throwable, %s given", cn, type_name(p));
+    *this_prop(self, "previous") = *p;
+  }
+  set_null(ret);
+}
+
+#define GETTER(fname, prop)                                                              \
+  static void fname(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {          \
+    (void)args, (void)nargs, (void)called;                                               \
+    phprt_copy(ret, this_prop(self, prop));                                              \
+  }
+GETTER(m_exc_getmessage, "message")
+GETTER(m_exc_getcode, "code")
+GETTER(m_exc_getprevious, "previous")
+GETTER(m_exc_getfile, "file")
+GETTER(m_exc_getline, "line")
+GETTER(m_exc_gettrace, "trace")
+GETTER(m_errexc_getseverity, "severity")
+
+/* ErrorException::__construct($message, $code, $severity, $filename, $line, $previous) */
+static void m_errexc_construct(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  PV base[3];
+  int nb = nargs < 2 ? nargs : 2;
+  for (int i = 0; i < nb; i++) base[i] = args[i];
+  if (nargs > 5) base[nb++] = args[5];
+  m_exc_construct(ret, base, nb, self, called);
+  if (nargs > 2) set_long(this_prop(self, "severity"), get_long(deref(&args[2])));
+  if (nargs > 3 && deref(&args[3])->tag != PHP_NULL) set_pstr(this_prop(self, "file"), to_str(deref(&args[3])));
+  if (nargs > 4 && deref(&args[4])->tag != PHP_NULL) set_long(this_prop(self, "line"), get_long(deref(&args[4])));
+}
+
+static void m_exc_gettraceasstring(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)args, (void)nargs, (void)self, (void)called;
+  set_pstr(ret, cstr("#0 {main}"));
+}
+
+static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)args, (void)nargs, (void)called;
+  set_pstr(ret, exception_string(self));
+}
+
+static void m_enum_cases(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)args, (void)nargs, (void)self;
+  PArr *a = new_arr(called->cases->n + 1);
+  for (int64_t e = 0; e < called->cases->n; e++) *arr_append(a) = called->cases->vals[e];
+  set_parr(ret, a);
+}
+
+static void enum_from(PV *ret, PV *args, int nargs, PClass *called, int try_) {
+  if (nargs < 1) fatalf("ArgumentCountError", "%s::%s() expects exactly 1 argument, 0 given", called->name->s, try_ ? "tryFrom" : "from");
+  const PV *v = deref(&args[0]);
+  for (int64_t e = 0; e < called->cases->n; e++) {
+    PObj *c = obj(&called->cases->vals[e]);
+    PV cv = exc_prop(c, "value");
+    if (compare(&cv, v) == 0 && (cv.tag == v->tag || (cv.tag == PHP_LONG && v->tag == PHP_STRING))) {
+      set_pobj(ret, c);
+      return;
+    }
+  }
+  if (try_) {
+    set_null(ret);
+    return;
+  }
+  PV first = called->cases->n ? exc_prop(obj(&called->cases->vals[0]), "value") : phprt_null_value;
+  if (first.tag == PHP_STRING) fatalf("ValueError", "\"%s\" is not a valid backing value for enum %s", to_str(v)->s, called->name->s);
+  fatalf("ValueError", "%s is not a valid backing value for enum %s", to_str(v)->s, called->name->s);
+}
+static void m_enum_from(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)self;
+  enum_from(ret, args, nargs, called, 0);
+}
+static void m_enum_tryfrom(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
+  (void)self;
+  enum_from(ret, args, nargs, called, 1);
+}
+
+/* An enum gets cases() (and from()/tryFrom() when backed): called by the front end after its cases. */
+void phprt_enum_methods(PClass *c, int backed) {
+  phprt_class_method(c, "cases", m_enum_cases, PHPM_PUBLIC | PHPM_STATIC, 0, NULL);
+  if (backed) {
+    phprt_class_method(c, "from", m_enum_from, PHPM_PUBLIC | PHPM_STATIC, 0, NULL);
+    phprt_class_method(c, "tryFrom", m_enum_tryfrom, PHPM_PUBLIC | PHPM_STATIC, 0, NULL);
+  }
+}
+
+static PClass *builtin_class(const char *name, const char *parent, int flags) {
+  PClass *c = phprt_class_begin(name, parent, flags);
+  return c;
+}
+
+static void throwable_class(const char *name, const char *parent) {
+  PClass *c = builtin_class(name, parent, 0);
+  if (!parent) {
+    c->native = 2;
+    phprt_class_iface(c, "Throwable");
+    phprt_class_prop(c, "message", PHPM_PROTECTED, NULL);
+    phprt_class_prop(c, "string", PHPM_PRIVATE, "string");
+    phprt_class_prop(c, "code", PHPM_PROTECTED, NULL);
+    phprt_class_prop(c, "file", PHPM_PROTECTED, "string");
+    phprt_class_prop(c, "line", PHPM_PROTECTED, "int");
+    phprt_class_prop(c, "trace", PHPM_PRIVATE, "array");
+    phprt_class_prop(c, "previous", PHPM_PRIVATE, "?Throwable");
+    phprt_class_method(c, "__construct", m_exc_construct, PHPM_PUBLIC, 0, NULL);
+    phprt_class_method(c, "getMessage", m_exc_getmessage, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getCode", m_exc_getcode, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getPrevious", m_exc_getprevious, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getFile", m_exc_getfile, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getLine", m_exc_getline, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getTrace", m_exc_gettrace, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "getTraceAsString", m_exc_gettraceasstring, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+    phprt_class_method(c, "__toString", m_exc_tostring, PHPM_PUBLIC, 0, NULL);
+  }
+  int errexc = !strcmp(name, "ErrorException");
+  if (errexc) {
+    phprt_class_prop(c, "severity", PHPM_PROTECTED, "int");
+    phprt_class_method(c, "__construct", m_errexc_construct, PHPM_PUBLIC, 0, NULL);
+    phprt_class_method(c, "getSeverity", m_errexc_getseverity, PHPM_PUBLIC | PHPM_FINAL, 0, NULL);
+  }
+  phprt_class_end(c);
+  if (errexc) {
+    PV one;
+    set_long(&one, 1);
+    phprt_class_prop_default(c, "severity", &one);
+  }
+  if (!parent) {
+    PV v;
+    set_pstr(&v, cstr(""));
+    phprt_class_prop_default(c, "message", &v);
+    phprt_class_prop_default(c, "string", &v);
+    phprt_class_prop_default(c, "file", &v);
+    set_long(&v, 0);
+    phprt_class_prop_default(c, "code", &v);
+    phprt_class_prop_default(c, "line", &v);
+    set_parr(&v, new_arr(1));
+    phprt_class_prop_default(c, "trace", &v);
+    set_null(&v);
+    phprt_class_prop_default(c, "previous", &v);
+  }
+}
+
+static void iface(const char *name, const char *parent, const char **methods) {
+  PClass *c = builtin_class(name, NULL, PHPCLASS_INTERFACE);
+  if (parent) phprt_class_iface(c, parent);
+  for (; methods && *methods; methods++) phprt_class_method(c, *methods, NULL, PHPM_PUBLIC | PHPM_ABSTRACT, 0, NULL);
+  phprt_class_end(c);
+}
+
+static void init_builtins(void) {
+  if (classes) return;
+  classes = new_arr(64);
+  iface("Stringable", NULL, (const char *[]){"__toString", NULL});
+  iface("Traversable", NULL, NULL);
+  iface("Iterator", "Traversable", (const char *[]){"current", "next", "key", "valid", "rewind", NULL});
+  iface("IteratorAggregate", "Traversable", (const char *[]){"getIterator", NULL});
+  iface("ArrayAccess", NULL, (const char *[]){"offsetExists", "offsetGet", "offsetSet", "offsetUnset", NULL});
+  iface("Countable", NULL, (const char *[]){"count", NULL});
+  iface("JsonSerializable", NULL, (const char *[]){"jsonSerialize", NULL});
+  iface("UnitEnum", NULL, NULL);
+  iface("BackedEnum", "UnitEnum", NULL);
+  iface("Throwable", "Stringable", NULL);
+  PClass *std = builtin_class("stdClass", NULL, 0);
+  phprt_class_end(std);
+  PClass *clo = builtin_class("Closure", NULL, PHPCLASS_FINAL);
+  clo->native = 1;
+  phprt_class_method(clo, "call", m_closure_call, PHPM_PUBLIC, 0, NULL);
+  phprt_class_method(clo, "bindTo", m_closure_bindto, PHPM_PUBLIC, 0, NULL);
+  phprt_class_method(clo, "bind", m_closure_bind, PHPM_PUBLIC | PHPM_STATIC, 0, NULL);
+  phprt_class_method(clo, "fromCallable", m_closure_fromcallable, PHPM_PUBLIC | PHPM_STATIC, 0, NULL);
+  phprt_class_method(clo, "__invoke", m_closure_invoke, PHPM_PUBLIC, 0, NULL);
+  phprt_class_end(clo);
+  phprt_closure_class = clo;
+  static const char *tree[][2] = {
+      {"Exception", NULL},
+      {"Error", NULL},
+      {"ErrorException", "Exception"},
+      {"TypeError", "Error"},
+      {"ValueError", "Error"},
+      {"ArithmeticError", "Error"},
+      {"DivisionByZeroError", "ArithmeticError"},
+      {"ArgumentCountError", "TypeError"},
+      {"AssertionError", "Error"},
+      {"UnhandledMatchError", "Error"},
+      {"RuntimeException", "Exception"},
+      {"LogicException", "Exception"},
+      {"InvalidArgumentException", "LogicException"},
+      {"DomainException", "LogicException"},
+      {"LengthException", "LogicException"},
+      {"OutOfRangeException", "LogicException"},
+      {"BadFunctionCallException", "LogicException"},
+      {"BadMethodCallException", "BadFunctionCallException"},
+      {"OutOfBoundsException", "RuntimeException"},
+      {"OverflowException", "RuntimeException"},
+      {"RangeException", "RuntimeException"},
+      {"UnderflowException", "RuntimeException"},
+      {"UnexpectedValueException", "RuntimeException"},
+      {"JsonException", "Exception"},
+  };
+  for (size_t i = 0; i < sizeof tree / sizeof tree[0]; i++) throwable_class(tree[i][0], tree[i][1]);
+}
+
+void phprt_init(void) { init_builtins(); }

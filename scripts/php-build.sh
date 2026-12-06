@@ -45,9 +45,13 @@ if stale "$build/php_lower" "${fe_srcs[@]}"; then
     "$src"/php_lower.cpp "$src"/php_lower_main.cpp
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
 fi
-rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt.h "$src"/php_builtins.inc)
+rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
+  "$src"/runtime/phprt_builtins_more.inc "$src"/php_builtins.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
-  cc -std=c11 -O2 -c -o "$build/phprt.o.tmp.$$" "$src"/runtime/phprt.c
+  cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c
+  cc -std=c11 -O2 -c -o "$build/phprt_obj.o.tmp.$$" "$src"/runtime/phprt_obj.c
+  ld -r -o "$build/phprt.o.tmp.$$" "$build/phprt_core.o.tmp.$$" "$build/phprt_obj.o.tmp.$$"
+  rm -f "$build/phprt_core.o.tmp.$$" "$build/phprt_obj.o.tmp.$$"
   mv "$build/phprt.o.tmp.$$" "$build/phprt.o"
 fi
 if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then

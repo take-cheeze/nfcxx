@@ -4,7 +4,7 @@
  * line PHP's CLI prints (with display_errors off) to stderr, without the file and line, and exits with status 255.
  * Warnings go to stderr too and the program goes on, as in PHP. */
 #define _GNU_SOURCE
-#include "phprt.h"
+#include "phprt_int.h"
 
 #include <errno.h>
 #include <float.h>
@@ -15,38 +15,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct PStr {
-  int64_t len;
-  char s[];
-} PStr;
-
-typedef struct PArr {
-  int64_t rc;         /* references; never decremented below the number of holders, so rc > 1 means "copy first" */
-  int64_t n, cap;     /* entries in insertion order */
-  PV *keys, *vals;    /* a key is a LONG or a STRING */
-  int64_t next;       /* nNextFreeElement; INT64_MIN when no integer key was used */
-  int64_t *hash;      /* open addressing: entry index, or -1 */
-  int64_t hcap;       /* a power of two, at least 2 * cap */
-} PArr;
-
 /* ---------------------------------------------------------------- errors */
 
-void phprt_fatal(const char *kind, const char *msg) {
-  fflush(stdout);
-  fprintf(stderr, "PHP Fatal error:  Uncaught %s: %s\n", kind, msg);
-  exit(255);
-}
-
-static void fatalf(const char *kind, const char *fmt, ...) {
-  char buf[512];
+void fatalf(const char *kind, const char *fmt, ...) {
+  char buf[1024];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  phprt_fatal(kind, buf);
+  phprt_throw_new(kind, buf);
 }
 
-static void warnf(const char *fmt, ...) {
+void warnf(const char *fmt, ...) {
   va_list ap;
   fflush(stdout);
   fputs("PHP Warning:  ", stderr);
@@ -56,13 +36,27 @@ static void warnf(const char *fmt, ...) {
   fputc('\n', stderr);
 }
 
-static void *xalloc(size_t n) {
-  void *p = malloc(n ? n : 1);
-  if (!p) phprt_fatal("Error", "out of memory");
+void deprecatedf(const char *fmt, ...) {
+  va_list ap;
+  fflush(stdout);
+  fputs("PHP Deprecated:  ", stderr);
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  fputc('\n', stderr);
+}
+
+void *xalloc(size_t n) {
+  void *p = n > (size_t)PTRDIFF_MAX ? NULL : malloc(n ? n : 1);
+  if (!p) {
+    fputs("PHP Fatal error:  Out of memory\n", stderr);
+    exit(255);
+  }
   return p;
 }
 
-static const char *type_name(const PV *v) {
+const char *type_name(const PV *v) {
+  v = deref(v);
   switch (v->tag) {
     case PHP_UNDEF:
     case PHP_NULL: return "null";
@@ -72,56 +66,53 @@ static const char *type_name(const PV *v) {
     case PHP_DOUBLE: return "float";
     case PHP_STRING: return "string";
     case PHP_ARRAY: return "array";
+    case PHP_OBJECT: return obj(v)->cls->name->s;
     default: return "unknown";
   }
 }
 
 /* ---------------------------------------------------------------- values */
 
-static double dbl(const PV *v) {
-  double d;
-  memcpy(&d, &v->v, sizeof d);
-  return d;
-}
-static PStr *str(const PV *v) { return (PStr *)(intptr_t)v->v; }
-static PArr *arr(const PV *v) { return (PArr *)(intptr_t)v->v; }
+const PV phprt_null_value = {PHP_NULL, 0, 0};
 
-static void set_null(PV *d) { d->tag = PHP_NULL; d->pad = 0; d->v = 0; }
-static void set_bool(PV *d, int b) { d->tag = b ? PHP_TRUE : PHP_FALSE; d->pad = 0; d->v = 0; }
-static void set_long(PV *d, int64_t l) { d->tag = PHP_LONG; d->pad = 0; d->v = l; }
-static void set_double(PV *d, double x) { d->tag = PHP_DOUBLE; d->pad = 0; memcpy(&d->v, &x, sizeof x); }
-static void set_pstr(PV *d, PStr *s) { d->tag = PHP_STRING; d->pad = 0; d->v = (int64_t)(intptr_t)s; }
-static void set_parr(PV *d, PArr *a) { d->tag = PHP_ARRAY; d->pad = 0; d->v = (int64_t)(intptr_t)a; }
-
-static PStr *new_str(const char *s, int64_t len) {
+PStr *new_str(const char *s, int64_t len) {
   PStr *p = xalloc(sizeof(PStr) + (size_t)len + 1);
   p->len = len;
   if (len) memcpy(p->s, s, (size_t)len);
   p->s[len] = 0;
   return p;
 }
-static PStr *cstr(const char *s) { return new_str(s, (int64_t)strlen(s)); }
+PStr *cstr(const char *s) { return new_str(s, (int64_t)strlen(s)); }
 
-void phprt_set_null(PV *dst) { set_null(dst); }
-void phprt_set_bool(PV *dst, int b) { set_bool(dst, b); }
-void phprt_set_long(PV *dst, int64_t v) { set_long(dst, v); }
-void phprt_set_double_bits(PV *dst, int64_t bits) { dst->tag = PHP_DOUBLE; dst->pad = 0; dst->v = bits; }
-void phprt_unset_var(PV *dst) { memset(dst, 0, sizeof *dst); }
+PStr *lower_str(const char *s, int64_t len) {
+  PStr *p = new_str(s, len);
+  for (int64_t i = 0; i < len; i++)
+    if (p->s[i] >= 'A' && p->s[i] <= 'Z') p->s[i] = (char)(p->s[i] + 32);
+  return p;
+}
 
-void phprt_str(PV *dst, const char *bytes, int64_t len) { set_pstr(dst, new_str(bytes, len)); }
+void phprt_set_null(PV *dst) { set_null(W(dst)); }
+void phprt_set_bool(PV *dst, int b) { set_bool(W(dst), b); }
+void phprt_set_long(PV *dst, int64_t v) { set_long(W(dst), v); }
+void phprt_set_double_bits(PV *dst, int64_t bits) { dst = W(dst); dst->tag = PHP_DOUBLE; dst->pad = 0; dst->v = bits; }
+void phprt_unset_var(PV *dst) { phprt_release(dst); }
+
+void phprt_str(PV *dst, const char *bytes, int64_t len) { set_pstr(W(dst), new_str(bytes, len)); }
 
 void phprt_frame_init(PV *frame, int n) { memset(frame, 0, sizeof(PV) * (size_t)n); }
 
-static const PV *deref(const PV *v) {
-  static const PV null_value = {PHP_NULL, 0, 0};
-  return v->tag == PHP_UNDEF ? &null_value : v;
+PV pv_copy(const PV *v) {
+  PV t = *deref(v);
+  if (t.tag == PHP_ARRAY) arr(&t)->rc++;
+  return t;
 }
 
 void phprt_assign(PV *dst, const PV *src) {
-  PV t = *deref(src);
-  if (t.tag == PHP_ARRAY) arr(&t)->rc++;
-  *dst = t;
+  PV t = pv_copy(src);
+  *W(dst) = t;
 }
+
+void phprt_copy(PV *dst, const PV *src) { *dst = pv_copy(src); }
 
 /* ---------------------------------------------------------------- arrays */
 
@@ -139,7 +130,7 @@ static int key_eq(const PV *a, const PV *b) {
   return str(a)->len == str(b)->len && memcmp(str(a)->s, str(b)->s, (size_t)str(a)->len) == 0;
 }
 
-static PArr *new_arr(int64_t cap) {
+PArr *new_arr(int64_t cap) {
   PArr *a = xalloc(sizeof *a);
   if (cap < 4) cap = 4;
   a->rc = 1;
@@ -164,7 +155,7 @@ static void rehash(PArr *a) {
   }
 }
 
-static int64_t arr_find(const PArr *a, const PV *k) {
+int64_t arr_find(const PArr *a, const PV *k) {
   uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(k) & m;
   while (a->hash[h] >= 0) {
     if (key_eq(&a->keys[a->hash[h]], k)) return a->hash[h];
@@ -174,12 +165,12 @@ static int64_t arr_find(const PArr *a, const PV *k) {
 }
 
 /* A new entry KEY (not present) with a null value; its index. */
-static int64_t arr_insert(PArr *a, const PV *k) {
+int64_t arr_insert(PArr *a, const PV *k) {
   if (a->n == a->cap) {
     a->cap *= 2;
     a->keys = realloc(a->keys, sizeof(PV) * (size_t)a->cap);
     a->vals = realloc(a->vals, sizeof(PV) * (size_t)a->cap);
-    if (!a->keys || !a->vals) phprt_fatal("Error", "out of memory");
+    if (!a->keys || !a->vals) xalloc((size_t)-1);
     free(a->hash);
     a->hcap *= 2;
     a->hash = xalloc(sizeof(int64_t) * (size_t)a->hcap);
@@ -196,7 +187,7 @@ static int64_t arr_insert(PArr *a, const PV *k) {
   return e;
 }
 
-static void arr_remove(PArr *a, int64_t e) {
+void arr_remove(PArr *a, int64_t e) {
   memmove(&a->keys[e], &a->keys[e + 1], sizeof(PV) * (size_t)(a->n - e - 1));
   memmove(&a->vals[e], &a->vals[e + 1], sizeof(PV) * (size_t)(a->n - e - 1));
   a->n--;
@@ -204,13 +195,13 @@ static void arr_remove(PArr *a, int64_t e) {
 }
 
 /* The value slot of KEY, created (null) when missing. */
-static PV *arr_lookup_w(PArr *a, const PV *k) {
+PV *arr_lookup_w(PArr *a, const PV *k) {
   int64_t e = arr_find(a, k);
   if (e < 0) e = arr_insert(a, k);
   return &a->vals[e];
 }
 
-static PV *arr_append(PArr *a) {
+PV *arr_append(PArr *a) {
   PV k;
   if (a->next == INT64_MAX) phprt_fatal("Error", "Cannot add element to the array as the next element is already occupied");
   set_long(&k, a->next == INT64_MIN ? 0 : a->next);
@@ -218,14 +209,36 @@ static PV *arr_append(PArr *a) {
   return &a->vals[e];
 }
 
-static PArr *arr_copy(const PArr *s) {
+PArr *arr_copy(const PArr *s) {
   PArr *a = new_arr(s->n);
   for (int64_t e = 0; e < s->n; e++) {
     PV *v = arr_lookup_w(a, &s->keys[e]);
-    phprt_assign(v, &s->vals[e]);
+    const PV *x = &s->vals[e];
+    if (x->tag == PHP_REFERENCE && ref_of(x)->rc > 1) {
+      /* a reference with other holders stays one (zend_array_dup); a lone one is copied as its value */
+      ref_of(x)->rc++;
+      *v = *x;
+    } else {
+      *v = pv_copy(x);
+    }
   }
   a->next = s->next;
   return a;
+}
+
+int64_t arr_find_cstr(const PArr *a, const char *s) {
+  PV k;
+  PStr *t = cstr(s);
+  set_pstr(&k, t);
+  int64_t e = arr_find(a, &k);
+  free(t);
+  return e;
+}
+
+PV *arr_set_cstr(PArr *a, const char *s) {
+  PV k;
+  set_pstr(&k, cstr(s));
+  return arr_lookup_w(a, &k);
 }
 
 /* PHP's key of a value used as an array offset (zend_hash.c, the "numeric string" rule of ZEND_HANDLE_NUMERIC_STR). */
@@ -248,7 +261,7 @@ static int canonical_long(const char *s, int64_t len, int64_t *out) {
   return 1;
 }
 
-static PV norm_key(const PV *k0) {
+PV norm_key(const PV *k0) {
   const PV *k = deref(k0);
   PV r;
   switch (k->tag) {
@@ -270,7 +283,8 @@ static PV norm_key(const PV *k0) {
     case PHP_TRUE: set_long(&r, 1); return r;
     case PHP_FALSE: set_long(&r, 0); return r;
     case PHP_NULL: set_pstr(&r, new_str("", 0)); return r;
-    default: phprt_fatal("TypeError", "Illegal offset type"); return r;
+    case PHP_ARRAY: phprt_fatal("TypeError", "Illegal offset type");
+    default: fatalf("TypeError", "Cannot access offset of type %s on array", type_name(k));
   }
 }
 
@@ -278,6 +292,7 @@ void phprt_new_array(PV *dst) { set_parr(dst, new_arr(4)); }
 
 void phprt_array_add(PV *a, const PV *key, const PV *val) {
   PV *slot;
+  a = W(a);
   if (key) {
     PV k = norm_key(key);
     slot = arr_lookup_w(arr(a), &k);
@@ -287,8 +302,53 @@ void phprt_array_add(PV *a, const PV *key, const PV *val) {
   phprt_assign(slot, val);
 }
 
+/* [..., &$x]: the element is the reference REF holds. */
+void phprt_array_add_ref(PV *a, const PV *key, PV *ref) {
+  PV *slot;
+  a = W(a);
+  if (key) {
+    PV k = norm_key(key);
+    slot = arr_lookup_w(arr(a), &k);
+  } else {
+    slot = arr_append(arr(a));
+  }
+  phprt_assign_ref(slot, ref);
+}
+
+/* [...$x]: the elements of the array (or Traversable) SRC; integer keys are renumbered, string keys kept. */
+void phprt_array_spread(PV *a, const PV *src) {
+  src = deref(src);
+  a = W(a);
+  if (src->tag == PHP_OBJECT) {
+    PV it, pos, k, v;
+    memset(&it, 0, sizeof it);
+    memset(&pos, 0, sizeof pos);
+    memset(&k, 0, sizeof k);
+    memset(&v, 0, sizeof v);
+    phprt_fe_reset(&it, &pos, src);
+    while (phprt_fe_fetch(&it, &pos, &k, &v)) {
+      if (deref(&k)->tag == PHP_STRING) phprt_assign(arr_lookup_w(arr(a), deref(&k)), &v);
+      else phprt_assign(arr_append(arr(a)), &v);
+    }
+    phprt_unset_var(&k);
+    phprt_unset_var(&v);
+    phprt_unset_var(&it);
+    return;
+  }
+  if (src->tag != PHP_ARRAY) fatalf("Error", "Only arrays and Traversables can be unpacked");
+  PArr *s = arr(src);
+  s->rc++;
+  for (int64_t e = 0; e < s->n; e++) {
+    if (s->vals[e].tag == PHP_UNDEF) continue;
+    const PV *v = deref(&s->vals[e]);
+    if (s->keys[e].tag == PHP_STRING) phprt_assign(arr_lookup_w(arr(a), &s->keys[e]), v);
+    else phprt_assign(arr_append(arr(a)), v);
+  }
+  s->rc--;
+}
+
 /* The array of CONTAINER, made writable (copied when shared). */
-static PArr *separate(PV *c) {
+PArr *separate(PV *c) {
   PArr *a = arr(c);
   if (a->rc > 1) {
     a->rc--;
@@ -298,9 +358,29 @@ static PArr *separate(PV *c) {
   return a;
 }
 
+void phprt_dim_assign(PV *c, const PV *key, const PV *v) {
+  PV *x = W(c);
+  if (x->tag == PHP_OBJECT) {
+    PV args[2];
+    if (key) args[0] = *key;
+    else set_null(&args[0]);
+    args[1] = *v;
+    if (array_access(obj(x), "offsetSet", NULL, args, 2)) return;
+  }
+  phprt_assign(phprt_dim_w(c, key), v);
+}
+
 PV *phprt_dim_w(PV *c, const PV *key) {
+  c = W(c);
+  if (c->tag == PHP_OBJECT) {
+    /* $obj[k][...] = ...: the write reaches a copy of offsetGet's value (php's "Indirect modification") */
+    PV *r = xalloc(sizeof *r);
+    memset(r, 0, sizeof *r);
+    if (array_access(obj(c), "offsetGet", r, key ? key : &(PV){0}, 1)) return r;
+  }
+  if (c->tag == PHP_OBJECT) fatalf("Error", "Cannot use object of type %s as array", obj(c)->cls->name->s);
   if (c->tag == PHP_UNDEF || c->tag == PHP_NULL || c->tag == PHP_FALSE) {
-    if (c->tag == PHP_FALSE) fprintf(stderr, "PHP Deprecated:  Automatic conversion of false to array is deprecated\n");
+    if (c->tag == PHP_FALSE) deprecatedf("Automatic conversion of false to array is deprecated");
     phprt_new_array(c);
   }
   if (c->tag == PHP_STRING) phprt_fatal("Error", "string offsets are not supported by the PHP front end");
@@ -359,6 +439,20 @@ void phprt_dim_r(PV *dst, const PV *c0, const PV *key, int quiet) {
     str_offset(dst, str(c), key, quiet);
     return;
   }
+  if (c->tag == PHP_OBJECT) {
+    PV r;
+    /* ?? asks offsetExists first */
+    if (quiet && array_access(obj(c), "offsetExists", &r, key, 1) && !phprt_truthy(&r)) {
+      set_null(dst);
+      return;
+    }
+    if (array_access(obj(c), "offsetGet", &r, key, 1)) {
+      *W(dst) = r;
+      return;
+    }
+    if (quiet) { set_null(dst); return; }
+    fatalf("Error", "Cannot use object of type %s as array", obj(c)->cls->name->s);
+  }
   if (!quiet) warnf("Trying to access array offset on value of type %s", type_name(c));
   set_null(dst);
 }
@@ -366,6 +460,10 @@ void phprt_dim_r(PV *dst, const PV *c0, const PV *key, int quiet) {
 int phprt_isset_dim(const PV *c0, const PV *key) {
   const PV *c = deref(c0);
   PV t;
+  if (c->tag == PHP_OBJECT) {
+    PV r;
+    return array_access(obj(c), "offsetExists", &r, key, 1) && phprt_truthy(&r);
+  }
   if (c->tag != PHP_ARRAY && c->tag != PHP_STRING) return 0;
   if (deref(key)->tag == PHP_ARRAY) return 0;
   phprt_dim_r(&t, c, key, 1);
@@ -373,16 +471,44 @@ int phprt_isset_dim(const PV *c0, const PV *key) {
 }
 
 void phprt_unset_dim(PV *c, const PV *key) {
+  c = W(c);
+  if (c->tag == PHP_OBJECT && array_access(obj(c), "offsetUnset", NULL, key, 1)) return;
+  if (c->tag == PHP_OBJECT) fatalf("Error", "Cannot use object of type %s as array", obj(c)->cls->name->s);
   if (c->tag != PHP_ARRAY) return;
   PV k = norm_key(key);
   PArr *a = arr(c);
   if (arr_find(a, &k) < 0) return;
   a = separate(c);
-  arr_remove(a, arr_find(a, &k));
+  int64_t e = arr_find(a, &k);
+  phprt_release(&a->vals[e]);
+  arr_remove(a, e);
 }
 
 void phprt_fe_reset(PV *iter, PV *pos, const PV *subject) {
   const PV *s = deref(subject);
+  if (s->tag == PHP_OBJECT) {
+    PObj *o = obj(s);
+    PClass *agg = find_class("IteratorAggregate", 17), *it = find_class("Iterator", 8);
+    while (instance_of_class(o->cls, agg)) {
+      PV r;
+      PCall c;
+      phprt_resolve_method(&c, s, "getIterator", NULL);
+      phprt_call(&c, &r, NULL, 0);
+      const PV *x = deref(&r);
+      if (x->tag != PHP_OBJECT || !instance_of_class(obj(x)->cls, find_class("Traversable", 11)))
+        fatalf("TypeError", "%s::getIterator(): Return value must be of type Traversable, %s returned", o->cls->name->s,
+               type_name(x));
+      o = obj(x);
+    }
+    if (instance_of_class(o->cls, it)) {
+      set_pobj(iter, o);
+      set_long(pos, 0);
+      return;
+    }
+    set_parr(iter, obj_props_array(o, phprt_scope, 0));
+    set_long(pos, 0);
+    return;
+  }
   if (s->tag != PHP_ARRAY) {
     warnf("foreach() argument must be of type array|object, %s given", type_name(s));
     phprt_new_array(iter);
@@ -392,7 +518,51 @@ void phprt_fe_reset(PV *iter, PV *pos, const PV *subject) {
   set_long(pos, 0);
 }
 
+void phprt_fe_reset_ref(PV *iter, PV *pos, PV *subject) {
+  PV *s = W(subject);
+  if (s->tag == PHP_UNDEF || s->tag == PHP_NULL || s->tag != PHP_ARRAY) {
+    if (s->tag == PHP_OBJECT) fatalf("Error", "foreach by reference over an object is not supported by the PHP front end");
+    warnf("foreach() argument must be of type array|object, %s given", type_name(s));
+    set_ptr(iter, NULL);
+  } else {
+    separate(s);
+    set_ptr(iter, s);
+  }
+  set_long(pos, 0);
+}
+
+int phprt_fe_fetch_ref(PV *iter, PV *pos, PV *key, PV *val) {
+  PV *s = ptr_of(iter);
+  if (!s || s->tag != PHP_ARRAY) return 0;
+  PArr *a = separate(s);
+  if (pos->v >= a->n) return 0;
+  phprt_assign_ref(val, &a->vals[pos->v]);
+  if (key) phprt_assign(key, &a->keys[pos->v]);
+  pos->v++;
+  return 1;
+}
+
+static void iter_call(PV *it, const char *m, PV *ret) {
+  PCall c;
+  phprt_resolve_method(&c, it, m, NULL);
+  phprt_call(&c, ret, NULL, 0);
+}
+
 int phprt_fe_fetch(PV *iter, PV *pos, PV *key, PV *val) {
+  if (iter->tag == PHP_OBJECT) {
+    PV r;
+    iter_call(iter, pos->v == 0 ? "rewind" : "next", &r);
+    pos->v = 1;
+    iter_call(iter, "valid", &r);
+    if (!phprt_truthy(&r)) return 0;
+    iter_call(iter, "current", &r);
+    phprt_assign(val, &r);
+    if (key) {
+      iter_call(iter, "key", &r);
+      phprt_assign(key, &r);
+    }
+    return 1;
+  }
   PArr *a = arr(iter);
   if (pos->v >= a->n) return 0;
   phprt_assign(val, &a->vals[pos->v]);
@@ -431,7 +601,7 @@ static void dtoa_digits(double d, int prec, char *digits, int *decpt) {
 }
 
 /* zend_gcvt: the format of echo (ndigit 14, mode 2) and of var_dump (ndigit 17, mode 0). */
-static void fmt_double(double d, int ndigit, int mode0, char *out) {
+void fmt_double(double d, int ndigit, int mode0, char *out) {
   if (isnan(d)) { strcpy(out, "NAN"); return; }
   if (isinf(d)) { strcpy(out, d < 0 ? "-INF" : "INF"); return; }
   char digits[40];
@@ -463,7 +633,7 @@ static void fmt_double(double d, int ndigit, int mode0, char *out) {
   }
 }
 
-static PStr *to_str(const PV *v0) {
+PStr *to_str(const PV *v0) {
   const PV *v = deref(v0);
   char buf[64];
   switch (v->tag) {
@@ -474,14 +644,15 @@ static PStr *to_str(const PV *v0) {
     case PHP_LONG: snprintf(buf, sizeof buf, "%lld", (long long)v->v); return cstr(buf);
     case PHP_DOUBLE: fmt_double(dbl(v), 14, 0, buf); return cstr(buf);
     case PHP_ARRAY: warnf("Array to string conversion"); return cstr("Array");
-    default: phprt_fatal("Error", "unknown value"); return NULL;
+    case PHP_OBJECT: return obj_to_str(obj(v));
+    default: phprt_fatal("Error", "unknown value");
   }
 }
 
 /* is_numeric_string_ex: 2 when S is an integer string (in *l), 1 a float string (in *d), 0 not numeric. Leading and
  * trailing whitespace are allowed. With TRAILING set, *trailing reports a numeric prefix followed by other bytes (the
  * value of the prefix is returned). */
-static int numeric_str(const char *s, int64_t len, int64_t *l, double *d, int *trailing) {
+int numeric_str(const char *s, int64_t len, int64_t *l, double *d, int *trailing) {
   const char *p = s, *end = s + len;
   if (trailing) *trailing = 0;
   while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\v' || *p == '\f')) p++;
@@ -557,7 +728,6 @@ static PV to_number_op(const PV *v0, const char *opname, const PV *a, const PV *
     default: break;
   }
   fatalf("TypeError", "Unsupported operand types: %s %s %s", type_name(deref(a)), opname, type_name(deref(b)));
-  return r;
 }
 
 static double num_d(const PV *n) { return n->tag == PHP_LONG ? (double)n->v : dbl(n); }
@@ -568,7 +738,7 @@ static int64_t dtol(double d) {
   return (int64_t)d;
 }
 
-static int64_t get_long(const PV *v0) {
+int64_t get_long(const PV *v0) {
   const PV *v = deref(v0);
   switch (v->tag) {
     case PHP_LONG: return v->v;
@@ -582,11 +752,12 @@ static int64_t get_long(const PV *v0) {
       return k == 2 ? l : k == 1 ? dtol(d) : 0;
     }
     case PHP_ARRAY: return arr(v)->n ? 1 : 0;
+    case PHP_OBJECT: warnf("Object of class %s could not be converted to int", obj(v)->cls->name->s); return 1;
     default: return 0;
   }
 }
 
-static double get_double(const PV *v0) {
+double get_double(const PV *v0) {
   const PV *v = deref(v0);
   switch (v->tag) {
     case PHP_LONG: return (double)v->v;
@@ -600,6 +771,7 @@ static double get_double(const PV *v0) {
       return k == 2 ? (double)l : k == 1 ? d : 0;
     }
     case PHP_ARRAY: return arr(v)->n ? 1 : 0;
+    case PHP_OBJECT: warnf("Object of class %s could not be converted to float", obj(v)->cls->name->s); return 1;
     default: return 0;
   }
 }
@@ -612,11 +784,15 @@ int phprt_truthy(const PV *v0) {
     case PHP_DOUBLE: return dbl(v) != 0.0;
     case PHP_STRING: return !(str(v)->len == 0 || (str(v)->len == 1 && str(v)->s[0] == '0'));
     case PHP_ARRAY: return arr(v)->n > 0;
+    case PHP_OBJECT: return 1;
     default: return 0;
   }
 }
 
-int phprt_isset(const PV *v) { return v->tag != PHP_UNDEF && v->tag != PHP_NULL; }
+int phprt_isset(const PV *v) {
+  if (v->tag == PHP_REFERENCE) v = &ref_of(v)->val;
+  return v->tag != PHP_UNDEF && v->tag != PHP_NULL;
+}
 
 /* ---------------------------------------------------------------- comparison */
 
@@ -629,7 +805,6 @@ static int cmp_bytes(const PStr *a, const PStr *b) {
   return norm3(a->len - b->len);
 }
 
-static int compare(const PV *a0, const PV *b0);
 
 /* A number against a string (compare_longs_to_string, compare_doubles_to_string). */
 static int cmp_num_str(const PV *n, const PStr *s) {
@@ -652,10 +827,23 @@ static int cmp_arrays(const PArr *a, const PArr *b) {
   return 0;
 }
 
-/* zend_compare: -1, 0 or 1. */
-static int compare(const PV *a0, const PV *b0) {
+/* zend_compare: -1, 0 or 1 (1 also for values that do not compare). */
+int compare(const PV *a0, const PV *b0) {
   const PV *a = deref(a0), *b = deref(b0);
   unsigned ta = a->tag, tb = b->tag;
+  if (ta == PHP_OBJECT || tb == PHP_OBJECT) {
+    if (ta == PHP_OBJECT && tb == PHP_OBJECT) return compare_objects(obj(a), obj(b));
+    const PV *o = ta == PHP_OBJECT ? a : b, *x = ta == PHP_OBJECT ? b : a;
+    int sign = ta == PHP_OBJECT ? 1 : -1, c;
+    if (x->tag == PHP_NULL) c = 1;
+    else if (x->tag == PHP_FALSE || x->tag == PHP_TRUE) c = x->tag == PHP_TRUE ? 0 : 1;
+    else if (x->tag == PHP_STRING && obj(o)->cls->tostring) c = cmp_bytes(obj_to_str(obj(o)), str(x));
+    else if (x->tag == PHP_LONG || x->tag == PHP_DOUBLE) {
+      warnf("Object of class %s could not be converted to %s", obj(o)->cls->name->s, x->tag == PHP_LONG ? "int" : "float");
+      c = cmp_d(1.0, num_d(x));
+    } else c = 1;
+    return sign * c;
+  }
   if (ta == PHP_LONG && tb == PHP_LONG) return a->v == b->v ? 0 : a->v < b->v ? -1 : 1;
   if ((ta == PHP_LONG || ta == PHP_DOUBLE) && (tb == PHP_LONG || tb == PHP_DOUBLE)) return cmp_d(num_d(a), num_d(b));
   if (ta == PHP_ARRAY && tb == PHP_ARRAY) return cmp_arrays(arr(a), arr(b));
@@ -683,7 +871,7 @@ static int compare(const PV *a0, const PV *b0) {
   return 1;
 }
 
-static int identical(const PV *a0, const PV *b0) {
+int identical(const PV *a0, const PV *b0) {
   const PV *a = deref(a0), *b = deref(b0);
   if (a->tag != b->tag) return 0;
   switch (a->tag) {
@@ -698,13 +886,14 @@ static int identical(const PV *a0, const PV *b0) {
         if (!key_eq(&x->keys[e], &y->keys[e]) || !identical(&x->vals[e], &y->vals[e])) return 0;
       return 1;
     }
+    case PHP_OBJECT: return obj(a) == obj(b);
     default: return 1;
   }
 }
 
 /* ---------------------------------------------------------------- operators */
 
-static PStr *concat(const PStr *a, const PStr *b) {
+PStr *concat(const PStr *a, const PStr *b) {
   PStr *p = xalloc(sizeof(PStr) + (size_t)(a->len + b->len) + 1);
   p->len = a->len + b->len;
   memcpy(p->s, a->s, (size_t)a->len);
@@ -841,10 +1030,11 @@ void phprt_binop(int op, PV *dst, const PV *a, const PV *b) {
     case PHPOP_SPACESHIP: set_long(&r, compare(a, b)); break;
     default: phprt_fatal("Error", "unknown binary operator");
   }
-  *dst = r;
+  *W(dst) = r;
 }
 
 static PArr *to_array(const PV *v) {
+  if (v->tag == PHP_OBJECT) return obj_props_array(obj(v), NULL, 1);
   PArr *a = new_arr(1);
   if (v->tag != PHP_NULL && v->tag != PHP_UNDEF) phprt_assign(arr_append(a), v);
   return a;
@@ -875,9 +1065,28 @@ void phprt_unop(int op, PV *dst, const PV *a0) {
       if (a->tag == PHP_ARRAY) phprt_assign(&r, a);
       else set_parr(&r, to_array(a));
       break;
+    case PHPOP_CAST_OBJECT: {
+      if (a->tag == PHP_OBJECT) {
+        r = *a;
+        break;
+      }
+      PObj *o = new_obj(find_class("stdClass", 8));
+      if (a->tag == PHP_ARRAY) {
+        const PArr *s = arr(a);
+        for (int64_t e = 0; e < s->n; e++) {
+          if (s->vals[e].tag == PHP_UNDEF) continue;
+          PStr *k = to_str(&s->keys[e]);
+          *arr_set_cstr(o->props, k->s) = pv_copy(deref(&s->vals[e]));
+        }
+      } else if (a->tag != PHP_NULL && a->tag != PHP_UNDEF) {
+        phprt_assign(arr_set_cstr(o->props, "scalar"), a);
+      }
+      set_pobj(&r, o);
+      break;
+    }
     default: phprt_fatal("Error", "unknown unary operator");
   }
-  *dst = r;
+  *W(dst) = r;
 }
 
 /* ++ on a non-numeric string: the Perl-style increment ("a" -> "b", "Az" -> "Ba", "zz" -> "aaa"). */
@@ -910,6 +1119,7 @@ static PStr *str_inc(const PStr *s) {
 }
 
 void phprt_incdec(int op, PV *var, PV *dst) {
+  var = W(var);
   PV old = *deref(var), nv;
   int inc = op == PHPOP_PRE_INC || op == PHPOP_POST_INC;
   if (var->tag == PHP_UNDEF) warnf("Undefined variable");
@@ -940,7 +1150,7 @@ void phprt_incdec(int op, PV *var, PV *dst) {
     }
     case PHP_FALSE:
     case PHP_TRUE: nv = old; break;
-    default: fatalf("TypeError", "Cannot %s array", inc ? "increment" : "decrement");
+    default: fatalf("TypeError", "Cannot %s %s", inc ? "increment" : "decrement", type_name(&old));
   }
   *var = nv;
   if (dst) {
@@ -956,28 +1166,34 @@ void phprt_echo(const PV *v) {
 
 /* ---------------------------------------------------------------- calls */
 
-void phprt_check_args(const char *name, int nargs, int required, int total) {
-  if (nargs < required)
-    fatalf("ArgumentCountError", "Too few arguments to function %s(), %d passed and %s %d expected", name, nargs,
-           required == total ? "exactly" : "at least", required);
+/* The caller's place, for the errors of a user function's arguments: ", called in F on line N". */
+const char *called_in(void) {
+  static char buf[4200];
+  if (phprt_caller_line <= 0) return "";
+  snprintf(buf, sizeof buf, ", called in %s on line %d", phprt_file, phprt_caller_line);
+  return buf;
 }
 
-void phprt_make_ref(PV *slot, PV *target) {
-  slot->tag = PHP_REF;
-  slot->pad = 0;
-  slot->v = (int64_t)(intptr_t)target;
+static const char *passed_in(void) {
+  static char buf[4200];
+  if (phprt_caller_line <= 0) return "";
+  snprintf(buf, sizeof buf, " in %s on line %d", phprt_file, phprt_caller_line);
+  return buf;
+}
+
+void phprt_check_args(const char *name, int nargs, int required, int total) {
+  if (nargs < required)
+    fatalf("ArgumentCountError", "Too few arguments to function %s(), %d passed%s and %s %d expected", name, nargs,
+           passed_in(), required == total ? "exactly" : "at least", required);
 }
 
 static const char *phptype_name(int type) {
-  static const char *names[] = {"", "int", "float", "string", "bool", "array", "mixed", "void"};
+  static const char *names[] = {"", "int", "float", "string", "bool", "array", "mixed", "void", "callable",
+                                "iterable", "object", "", "static", "null", "false", "true"};
   return names[type];
 }
 
-void phprt_coerce(PV *v, int type, int nullable, int strict, const char *fname, int argno, const char *pname) {
-  PV *x = v;
-  if (x->tag == PHP_UNDEF) set_null(x);
-  if (type == PHPTYPE_MIXED) return;
-  if (x->tag == PHP_NULL && nullable) return;
+int coerce_core(PV *x, int type, int strict) {
   int ok = 0;
   switch (type) {
     case PHPTYPE_INT:
@@ -1016,58 +1232,67 @@ void phprt_coerce(PV *v, int type, int nullable, int strict, const char *fname, 
       break;
     case PHPTYPE_STRING:
       if (x->tag == PHP_STRING) ok = 1;
+      else if (x->tag == PHP_OBJECT) { if (obj(x)->cls->tostring) { set_pstr(x, to_str(x)); ok = 1; } }
       else if (!strict && x->tag != PHP_ARRAY && x->tag != PHP_NULL) { set_pstr(x, to_str(x)); ok = 1; }
       break;
     case PHPTYPE_BOOL:
       if (x->tag == PHP_TRUE || x->tag == PHP_FALSE) ok = 1;
-      else if (!strict && x->tag != PHP_ARRAY && x->tag != PHP_NULL) { set_bool(x, phprt_truthy(x)); ok = 1; }
+      else if (!strict && x->tag != PHP_ARRAY && x->tag != PHP_NULL && x->tag != PHP_OBJECT) { set_bool(x, phprt_truthy(x)); ok = 1; }
       break;
     case PHPTYPE_ARRAY: ok = x->tag == PHP_ARRAY; break;
     case PHPTYPE_VOID: ok = 1; break;
+    case PHPTYPE_NULL: ok = x->tag == PHP_NULL; break;
   }
+  return ok;
+}
+
+void phprt_coerce(PV *v, int type, int nullable, int strict, const char *fname, int argno, const char *pname) {
+  PV *x = W(v);
+  if (x->tag == PHP_UNDEF) set_null(x);
+  if (type == PHPTYPE_MIXED) return;
+  if (x->tag == PHP_NULL && nullable) return;
+  int ok = coerce_core(x, type, strict);
   if (ok) return;
   const char *given = x->tag == PHP_TRUE || x->tag == PHP_FALSE ? "bool" : type_name(x);
+  if (type == PHPTYPE_NULL) nullable = 0;
   if (argno == 0)
     fatalf("TypeError", "%s(): Return value must be of type %s%s, %s returned", fname, nullable ? "?" : "",
            phptype_name(type), given);
   else
-    fatalf("TypeError", "%s(): Argument #%d ($%s) must be of type %s%s, %s given", fname, argno, pname,
-           nullable ? "?" : "", phptype_name(type), given);
+    fatalf("TypeError", "%s(): Argument #%d ($%s) must be of type %s%s, %s given%s", fname, argno, pname,
+           nullable ? "?" : "", phptype_name(type), given, called_in());
 }
 
 void phprt_exit(const PV *status) {
+  extern void phprt_shutdown(void);
   int code = 0;
   if (status) {
     const PV *s = deref(status);
     if (s->tag == PHP_LONG) code = (int)s->v;
     else phprt_echo(s);
   }
+  phprt_shutdown();
   fflush(stdout);
   exit(code);
 }
 
 /* ---------------------------------------------------------------- printing */
 
-typedef struct Buf {
-  char *p;
-  int64_t n, cap;
-} Buf;
-
-static void buf_put(Buf *b, const char *s, int64_t n) {
+void buf_put(Buf *b, const char *s, int64_t n) {
   if (b->n + n + 1 > b->cap) {
     b->cap = (b->n + n + 1) * 2;
     b->p = realloc(b->p, (size_t)b->cap);
-    if (!b->p) phprt_fatal("Error", "out of memory");
+    if (!b->p) xalloc((size_t)-1);
   }
   memcpy(b->p + b->n, s, (size_t)n);
   b->n += n;
   b->p[b->n] = 0;
 }
-static void buf_puts(Buf *b, const char *s) { buf_put(b, s, (int64_t)strlen(s)); }
-static void buf_pad(Buf *b, int n, char c) {
+void buf_puts(Buf *b, const char *s) { buf_put(b, s, (int64_t)strlen(s)); }
+void buf_pad(Buf *b, int n, char c) {
   for (int i = 0; i < n; i++) buf_put(b, &c, 1);
 }
-static PStr *buf_str(Buf *b) {
+PStr *buf_str(Buf *b) {
   PStr *s = new_str(b->p ? b->p : "", b->n);
   free(b->p);
   return s;
@@ -1077,6 +1302,8 @@ static void var_dump(Buf *b, const PV *v0, int indent) {
   const PV *v = deref(v0);
   char tmp[64];
   buf_pad(b, indent, ' ');
+  /* an element or property that shares a reference shows it */
+  if (indent > 0 && v0->tag == PHP_REFERENCE && ref_of(v0)->rc > 1) buf_puts(b, "&");
   switch (v->tag) {
     case PHP_NULL: buf_puts(b, "NULL\n"); break;
     case PHP_FALSE: buf_puts(b, "bool(false)\n"); break;
@@ -1114,26 +1341,113 @@ static void var_dump(Buf *b, const PV *v0, int indent) {
       buf_puts(b, "}\n");
       break;
     }
+    case PHP_OBJECT: {
+      PObj *o = obj(v);
+      if (o->cls->flags & PHPCLASS_ENUM) {
+        int64_t ne = arr_find_cstr(o->props, "name");
+        const PV *name = ne >= 0 ? &o->props->vals[ne] : NULL;
+        buf_puts(b, "enum(");
+        buf_puts(b, o->cls->name->s);
+        buf_puts(b, "::");
+        if (name) buf_put(b, str(deref(name))->s, str(deref(name))->len);
+        buf_puts(b, ")\n");
+        break;
+      }
+      if (o->cls == phprt_closure_class) {
+        PArr *info = obj_props_array(o, NULL, 0);
+        snprintf(tmp, sizeof tmp, "object(Closure)#%lld (%lld) {\n", (long long)o->id, (long long)info->n);
+        buf_puts(b, tmp);
+        for (int64_t e = 0; e < info->n; e++) {
+          buf_pad(b, indent + 2, ' ');
+          buf_puts(b, "[\"");
+          buf_put(b, str(&info->keys[e])->s, str(&info->keys[e])->len);
+          buf_puts(b, "\"]=>\n");
+          var_dump(b, &info->vals[e], indent + 2);
+        }
+        buf_pad(b, indent, ' ');
+        buf_puts(b, "}\n");
+        break;
+      }
+      int64_t n = 0;
+      for (int64_t e = 0; e < o->props->n; e++)
+        if (o->props->vals[e].tag != PHP_UNDEF) n++;
+      buf_puts(b, "object(");
+      buf_puts(b, o->cls->name->s);
+      snprintf(tmp, sizeof tmp, ")#%lld (%lld) {\n", (long long)o->id, (long long)n);
+      buf_puts(b, tmp);
+      for (int64_t e = 0; e < o->props->n; e++) {
+        const PV *k = &o->props->keys[e];
+        const PProp *pi = obj_prop_info(o, str(k));
+        const PStr *kn = pi ? pi->name : str(k);
+        buf_pad(b, indent + 2, ' ');
+        buf_puts(b, "[\"");
+        buf_put(b, kn->s, kn->len);
+        buf_puts(b, "\"");
+        if (pi && (pi->flags & PHPM_PROTECTED)) buf_puts(b, ":protected");
+        if (pi && (pi->flags & PHPM_PRIVATE)) {
+          buf_puts(b, ":\"");
+          buf_puts(b, pi->decl->name->s);
+          buf_puts(b, "\":private");
+        }
+        buf_puts(b, "]=>\n");
+        if (o->props->vals[e].tag == PHP_UNDEF) {
+          buf_pad(b, indent + 2, ' ');
+          buf_puts(b, "uninitialized(");
+          buf_puts(b, pi && pi->type ? pi->type : "mixed");
+          buf_puts(b, ")\n");
+        } else {
+          var_dump(b, &o->props->vals[e], indent + 2);
+        }
+      }
+      buf_pad(b, indent, ' ');
+      buf_puts(b, "}\n");
+      break;
+    }
     default: buf_puts(b, "(unknown)\n");
   }
 }
 
 static void print_r(Buf *b, const PV *v0, int indent) {
   const PV *v = deref(v0);
-  if (v->tag != PHP_ARRAY) {
+  if (v->tag != PHP_ARRAY && v->tag != PHP_OBJECT) {
     PStr *s = to_str(v);
     buf_put(b, s->s, s->len);
     return;
   }
-  const PArr *a = arr(v);
-  buf_puts(b, "Array\n");
+  PObj *o = v->tag == PHP_OBJECT ? obj(v) : NULL;
+  const PArr *a = o ? (o->cls == phprt_closure_class ? obj_props_array(o, NULL, 0) : o->props) : arr(v);
+  if (o && (o->cls->flags & PHPCLASS_ENUM)) {
+    /* Suit Enum:string (a backed enum names its value's type) */
+    buf_puts(b, o->cls->name->s);
+    buf_puts(b, " Enum");
+    int64_t ve = arr_find_cstr(o->props, "value");
+    const PV *val = ve >= 0 ? &o->props->vals[ve] : NULL;
+    if (val) buf_puts(b, deref(val)->tag == PHP_LONG ? ":int" : ":string");
+    buf_puts(b, "\n");
+  } else if (o) {
+    buf_puts(b, o->cls->name->s);
+    buf_puts(b, " Object\n");
+  } else {
+    buf_puts(b, "Array\n");
+  }
   buf_pad(b, indent, ' ');
   buf_puts(b, "(\n");
   for (int64_t e = 0; e < a->n; e++) {
+    if (a->vals[e].tag == PHP_UNDEF) continue;
     buf_pad(b, indent + 4, ' ');
     buf_puts(b, "[");
     PStr *k = to_str(&a->keys[e]);
+    const PProp *pi = o && o->cls != phprt_closure_class ? obj_prop_info(o, k) : NULL;
+    if (pi) k = pi->name;
     buf_put(b, k->s, k->len);
+    if (o && o->cls != phprt_closure_class) {
+      if (pi && (pi->flags & PHPM_PROTECTED)) buf_puts(b, ":protected");
+      if (pi && (pi->flags & PHPM_PRIVATE)) {
+        buf_puts(b, ":");
+        buf_puts(b, pi->decl->name->s);
+        buf_puts(b, ":private");
+      }
+    }
     buf_puts(b, "] => ");
     print_r(b, &a->vals[e], indent + 8);
     buf_puts(b, "\n");
@@ -1285,14 +1599,14 @@ static PArr *arg_array(const PV *v, const char *fn, int n, const char *pname) {
 }
 
 static PV *ref_target(PV *v, const char *fn) {
-  if (v->tag != PHP_REF) fatalf("Error", "%s(): argument 1 is not a variable", fn);
-  return (PV *)(intptr_t)v->v;
+  if (v->tag != PHP_REFERENCE) fatalf("Error", "%s(): Argument #1 could not be passed by reference", fn);
+  return &ref_of(v)->val;
 }
 
 static PArr *ref_array(PV *v, const char *fn) {
   PV *t = ref_target(v, fn);
   if (t->tag != PHP_ARRAY)
-    fatalf("TypeError", "%s(): Argument #1 ($array) must be of type array, %s given", fn, type_name(deref(t)));
+    fatalf("TypeError", "%s(): Argument #1 ($array) must be of type array, %s given", fn, type_name(t));
   return separate(t);
 }
 
@@ -1348,13 +1662,55 @@ static double php_round(double value, int places) {
   return tmp;
 }
 
+static const struct {
+  const char *name;
+  int min, max, byref;
+} builtin_info[] = {
+#define BUILTIN(id, name, min, max, byref) {name, min, max, byref},
+#include "../php_builtins.inc"
+#undef BUILTIN
+};
+
+int builtin_lookup(const char *lname) {
+  for (int i = 0; i < B_COUNT_; i++)
+    if (strcmp(builtin_info[i].name, lname) == 0) return i;
+  return -1;
+}
+
+const char *builtin_name(int id) { return builtin_info[id].name; }
+
+/* A builtin called through a value (a callable): its argument count is checked here (the front end checks direct calls). */
+void builtin_call(int id, PV *ret, PV *args, int nargs) {
+  int mn = builtin_info[id].min, mx = builtin_info[id].max;
+  if (nargs < mn || (mx >= 0 && nargs > mx)) {
+    const char *how = mx < 0 ? "at least" : mn == mx ? "exactly" : nargs < mn ? "at least" : "at most";
+    int want = nargs < mn ? mn : mx;
+    fatalf("ArgumentCountError", "%s() expects %s %d argument%s, %d given", builtin_info[id].name, how, want,
+           want == 1 ? "" : "s", nargs);
+  }
+  phprt_builtin(id, ret, args, nargs);
+}
+
+#include "phprt_builtins_more.inc"
+
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r;
   set_null(&r);
+  if (more_builtin(id, &r, args, nargs)) {
+    *W(ret) = r;
+    return;
+  }
   switch (id) {
     case B_STRLEN: set_long(&r, to_str(&args[0])->len); break;
     case B_COUNT: {
       const PV *a = deref(&args[0]);
+      if (a->tag == PHP_OBJECT && instance_of_class(obj(a)->cls, phprt_class("Countable"))) {
+        PCall c;
+        phprt_resolve_method(&c, a, "count", NULL);
+        phprt_call(&c, &r, NULL, 0);
+        set_long(&r, get_long(&r));
+        break;
+      }
       if (a->tag != PHP_ARRAY)
         fatalf("TypeError", "count(): Argument #1 ($value) must be of type Countable|array, %s given", type_name(a));
       set_long(&r, arr(a)->n);
@@ -1475,7 +1831,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       break;
     }
     case B_GETTYPE: {
-      static const char *names[] = {"NULL", "NULL", "boolean", "boolean", "integer", "double", "string", "array"};
+      static const char *names[] = {"NULL", "NULL", "boolean", "boolean", "integer", "double", "string", "array", "object"};
       set_pstr(&r, cstr(names[deref(&args[0])->tag]));
       break;
     }
@@ -1672,15 +2028,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       set_parr(&r, o);
       break;
     }
-    case B_TRIM: {
-      PStr *s = to_str(&args[0]);
-      int64_t a = 0, b = s->len;
-      const char *ws = " \n\r\t\v";
-      while (a < b && (s->s[a] == 0 || strchr(ws, s->s[a]))) a++;
-      while (b > a && (s->s[b - 1] == 0 || strchr(ws, s->s[b - 1]))) b--;
-      set_pstr(&r, new_str(s->s + a, b - a));
-      break;
-    }
+    case B_TRIM: set_pstr(&r, trim_str(to_str(&args[0]), nargs > 1 ? &args[1] : NULL, 1, 1)); break;
     case B_ORD: {
       PStr *s = to_str(&args[0]);
       set_long(&r, s->len ? (unsigned char)s->s[0] : 0);
@@ -1763,5 +2111,5 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     }
     default: fatalf("Error", "unknown builtin %d", id);
   }
-  *ret = r;
+  *W(ret) = r;
 }

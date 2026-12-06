@@ -18,7 +18,13 @@
 // and the element is fetched for writing after it.
 #include "php_lower.hpp"
 
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <stdexcept>
 #include <map>
 #include <set>
 #include <sstream>
@@ -111,27 +117,75 @@ std::string kind_text(const std::string &kind) {
 
 [[noreturn]] void refuse_node(const Node &n) { refuse(kind_text(n.kind), n.line); }
 
-// A function: its name as written, the PARAM_LIST, the STMT_LIST and the return type (null: none).
+const char *kPtr = "(ptr char)";
+const std::string kNullPtr = "(null (ptr char))";
+const std::string kNullStr = "(null (ptr (const char)))";
+
+struct ClassDecl;
+
+// A function the module defines: a PHP function, a method, a closure's body, or the top-level code.
 struct FnDecl {
-  std::string name, lname;
+  enum Kind { Function, Method, Closure, Main } kind = Function;
+  std::string name;   // as php names it in messages: f, Foo::bar, {closure}, {main}
+  std::string fname;  // __FUNCTION__
+  std::string lname;  // a function's lowercased name
+  std::string ir;     // the IR function
   const Node *params = nullptr;
-  const Node *stmts = nullptr;
+  Value stmts;        // a STMT_LIST (an arrow function's is its RETURN)
   Value ret_type;
   int line = 0;
+  const ClassDecl *cls = nullptr;  // the class of the code (methods, and closures written in them)
+  bool is_static = false;          // a static method or closure: no $this
+  bool is_ctor = false;
+  struct Use {
+    std::string name;
+    bool byref;
+  };
+  std::vector<Use> uses;           // a closure's bound variables
+  int64_t byref = 0;               // bit I: parameter I by reference
+  int flags = 0;                   // a method's PHPM_*
+  bool abstract = false;
 };
 
-// What the whole module shares: the user functions (by lowercased name) and the string data items.
+struct ClassDecl {
+  std::string name, lname;
+  int idx = 0;
+  const Node *node = nullptr;
+  std::string parent;
+  std::vector<std::string> ifaces;
+  int flags = 0;  // PHPCLASS_*
+  bool backed = false;
+  std::vector<const Node *> members;  // METHOD, PROP_GROUP, CLASS_CONST_GROUP, ENUM_CASE (traits inlined)
+  std::vector<FnDecl *> methods;
+  std::string global() const { return "phpc_" + std::to_string(idx); }
+};
+
+// What the whole module shares: the functions and classes, the string data items, the module's globals, and the
+// closure bodies still to lower.
 class Module {
  public:
   bool strict_types = false;
-  std::vector<FnDecl> decls;
-  std::map<std::string, const FnDecl *> fns;
+  bool uses_global = false;
+  std::string file;  // __FILE__
+  std::deque<FnDecl> decls;
+  std::map<std::string, FnDecl *> fns;
+  std::deque<ClassDecl> classes;
+  std::map<std::string, ClassDecl *> class_by_name;
+  std::deque<FnDecl> closures;
+  std::deque<FnDecl> methods;
+  std::vector<std::string> statics;
 
   void index() {
-    for (const FnDecl &f : decls) {
+    for (FnDecl &f : decls) {
       if (builtins().count(f.lname)) refuse("redeclaring the builtin " + f.name + "()", f.line);
       if (!fns.emplace(f.lname, &f).second) refuse("redeclaring " + f.name + "()", f.line);
     }
+  }
+
+  const ClassDecl *find_class(const std::string &name) const {
+    std::string n = lower_ascii(name[0] == '\\' ? name.substr(1) : name);
+    auto it = class_by_name.find(n);
+    return it == class_by_name.end() ? nullptr : it->second;
   }
 
   std::string str_name(const std::string &bytes) {
@@ -151,6 +205,11 @@ class Module {
     return name;
   }
 
+  std::string new_static() {
+    statics.push_back("phpst_" + std::to_string(statics.size()));
+    return statics.back();
+  }
+
   std::string data_text() const { return data_.str(); }
 
  private:
@@ -158,36 +217,77 @@ class Module {
   std::ostringstream data_;
 };
 
-// The declared type of a parameter or return value: the runtime's PHPTYPE_* and nullability, or refused.
+// A declared type: the runtime's PHPTYPE_* for the simple ones, else its text for phprt_coerce_t.
 struct TypeDecl {
-  int type = 0;  // 0: none
+  int type = 0;  // 0: none (or TEXT)
   bool nullable = false;
+  std::string text;  // a type phprt_coerce does not take: ?Foo, int|string, ...
+  bool none() const { return type == 0 && text.empty(); }
 };
 
-TypeDecl parse_type(const Value &tv, int line, bool is_return) {
+std::string type_text(const Value &tv, const ClassDecl *cls, int line) {
+  const Node *t = N(tv);
+  if (!t) refuse("this type", line);
+  if (t->is("NULLABLE_TYPE")) return "?" + type_text(t->get("type"), cls, line);
+  if (t->is("TYPE_UNION") || t->is("TYPE_INTERSECTION")) {
+    std::string out;
+    for (const Value *m : t->list()) {
+      if (!out.empty()) out += t->is("TYPE_UNION") ? "|" : "&";
+      out += type_text(*m, cls, line);
+    }
+    return out;
+  }
+  if (t->is("NAME")) {
+    std::string n = t->str("name");
+    if (!n.empty() && n[0] == '\\') n = n.substr(1);
+    std::string ln = lower_ascii(n);
+    if (ln == "self" || ln == "parent") {
+      if (!cls) refuse("the type " + n + " outside a class", t->line);
+      if (ln == "self") return cls->name;
+      if (cls->parent.empty()) refuse("the type parent in a class without a parent", t->line);
+      return cls->parent;
+    }
+    return n;
+  }
+  if (t->is("TYPE")) {
+    static const std::map<std::string, std::string> names = {
+        {"TYPE_LONG", "int"},       {"TYPE_DOUBLE", "float"},     {"TYPE_STRING", "string"},
+        {"TYPE_BOOL", "bool"},      {"TYPE_ARRAY", "array"},      {"TYPE_MIXED", "mixed"},
+        {"TYPE_VOID", "void"},      {"TYPE_NULL", "null"},        {"TYPE_FALSE", "false"},
+        {"TYPE_TRUE", "true"},      {"TYPE_ITERABLE", "iterable"}, {"TYPE_CALLABLE", "callable"},
+        {"TYPE_OBJECT", "object"},  {"TYPE_STATIC", "static"},    {"TYPE_NEVER", "never"},
+    };
+    auto it = names.find(t->flag_text());
+    if (it == names.end()) refuse("the type " + t->flag_text(), t->line);
+    return it->second;
+  }
+  refuse("this type", t->line);
+}
+
+TypeDecl parse_type(const Value &tv, int line, bool is_return, const ClassDecl *cls) {
   TypeDecl d;
   if (tv.is_null()) return d;
   const Node *t = N(tv);
   if (!t) refuse("this type", line);
+  const Node *inner = t;
   if (t->is("NULLABLE_TYPE")) {
     d.nullable = true;
-    t = t->node("type");
-    if (!t) refuse("this type", line);
+    inner = t->node("type");
   }
-  if (t->is("TYPE_UNION")) refuse("union types", t->line);
-  if (t->is("TYPE_INTERSECTION")) refuse("intersection types", t->line);
-  if (t->is("NAME")) refuse("the type " + t->str("name"), t->line);
-  if (!t->is("TYPE")) refuse("this type", t->line);
-  const std::string f = t->flag_text();
-  if (f == "TYPE_LONG") d.type = PHPTYPE_INT;
-  else if (f == "TYPE_DOUBLE") d.type = PHPTYPE_FLOAT;
-  else if (f == "TYPE_STRING") d.type = PHPTYPE_STRING;
-  else if (f == "TYPE_BOOL") d.type = PHPTYPE_BOOL;
-  else if (f == "TYPE_ARRAY") d.type = PHPTYPE_ARRAY;
-  else if (f == "TYPE_MIXED") d.type = PHPTYPE_MIXED;
-  else if (f == "TYPE_VOID" && is_return) d.type = PHPTYPE_VOID;
-  else if (f == "TYPE_NULL") d.type = PHPTYPE_MIXED;  // only null: checked as nothing
-  else refuse("the type " + lower_ascii(f.substr(5)), t->line);
+  if (inner && inner->is("TYPE")) {
+    const std::string f = inner->flag_text();
+    if (f == "TYPE_LONG") d.type = PHPTYPE_INT;
+    else if (f == "TYPE_DOUBLE") d.type = PHPTYPE_FLOAT;
+    else if (f == "TYPE_STRING") d.type = PHPTYPE_STRING;
+    else if (f == "TYPE_BOOL") d.type = PHPTYPE_BOOL;
+    else if (f == "TYPE_ARRAY") d.type = PHPTYPE_ARRAY;
+    else if (f == "TYPE_MIXED") d.type = PHPTYPE_MIXED;
+    else if (f == "TYPE_VOID" && is_return) d.type = PHPTYPE_VOID;
+    else if (f == "TYPE_NULL") d.type = PHPTYPE_NULL;
+    if (d.type) return d;
+  }
+  d.nullable = false;
+  d.text = type_text(tv, cls, line);
   return d;
 }
 
@@ -221,73 +321,282 @@ int binop_of(const Node &n) {
   return it->second;
 }
 
-// The variables PHP fills itself: refused (the runtime has no request, no $argv, no objects).
+// The variables PHP fills itself: refused (the runtime has no request and no $argv).
 bool is_superglobal(const std::string &name) {
-  static const std::set<std::string> super = {"GLOBALS", "_GET",     "_POST",    "_SERVER", "_ENV", "_COOKIE",
-                                              "_FILES",  "_REQUEST", "_SESSION", "this",    "argv", "argc"};
+  static const std::set<std::string> super = {"GLOBALS", "_GET",     "_POST",    "_SERVER", "_ENV",
+                                              "_COOKIE", "_FILES",   "_REQUEST", "_SESSION", "argv",
+                                              "argc"};
   return super.count(name) != 0;
+}
+
+int modifier_flags(const Node &n) {
+  int f = 0;
+  if (n.flag("MODIFIER_PUBLIC")) f |= PHPM_PUBLIC;
+  if (n.flag("MODIFIER_PROTECTED")) f |= PHPM_PROTECTED;
+  if (n.flag("MODIFIER_PRIVATE")) f |= PHPM_PRIVATE;
+  if (!(f & (PHPM_PROTECTED | PHPM_PRIVATE))) f |= PHPM_PUBLIC;
+  if (n.flag("MODIFIER_STATIC")) f |= PHPM_STATIC;
+  if (n.flag("MODIFIER_ABSTRACT")) f |= PHPM_ABSTRACT;
+  if (n.flag("MODIFIER_FINAL")) f |= PHPM_FINAL;
+  if (n.flag("MODIFIER_READONLY")) f |= PHPM_READONLY;
+  return f;
+}
+
+// The variables an arrow function takes from the code around it: those its body uses (nested arrow functions'
+// included) that are not its parameters.
+void arrow_free_vars(const Node &fn, std::vector<std::string> &out);
+
+void collect_vars(const Value &v, std::vector<std::string> &out) {
+  const Node *n = N(v);
+  if (!n) return;
+  if (n->is("VAR")) {
+    const Value &name = n->get("name");
+    if (name.k == Value::Str && name.s != "this") {
+      for (const std::string &x : out)
+        if (x == name.s) return;
+      out.push_back(name.s);
+    }
+  }
+  if (n->is("CLOSURE")) {
+    if (const Node *uses = n->node("uses"))
+      for (const Value *u : uses->list()) {
+        const std::string &name = N(*u)->str("name");
+        bool seen = false;
+        for (const std::string &x : out) seen |= x == name;
+        if (!seen) out.push_back(name);
+      }
+    return;
+  }
+  if (n->is("ARROW_FUNC")) {
+    std::vector<std::string> inner;
+    arrow_free_vars(*n, inner);
+    for (const std::string &name : inner) {
+      bool seen = false;
+      for (const std::string &x : out) seen |= x == name;
+      if (!seen) out.push_back(name);
+    }
+    return;
+  }
+  if (n->is("FUNC_DECL") || n->is("CLASS")) return;
+  for (const auto &kv : n->kids) collect_vars(kv.second, out);
+}
+
+void arrow_free_vars(const Node &fn, std::vector<std::string> &out) {
+  std::vector<std::string> all;
+  collect_vars(fn.get("stmts"), all);
+  std::set<std::string> params;
+  if (const Node *pl = fn.node("params"))
+    for (const Value *p : pl->list()) params.insert(N(*p)->str("name"));
+  for (const std::string &v : all)
+    if (!params.count(v) && !is_superglobal(v)) out.push_back(v);
+}
+
+// phprt_closure_new's INFO: the bound variables, '|', the parameters as var_dump shows them.
+std::string fn_info(const FnDecl &f) {
+  std::string out;
+  for (const FnDecl::Use &u : f.uses) {
+    if (!out.empty()) out += " ";
+    out += u.name;
+  }
+  out += "|";
+  bool first = true;
+  if (f.params)
+    for (const Value *pv : f.params->list()) {
+      const Node &p = *N(*pv);
+      if (!first) out += " ";
+      first = false;
+      if (p.flag("PARAM_REF")) out += "&";
+      out += "$" + p.str("name");
+      if (!p.get("default").is_null() || p.flag("PARAM_VARIADIC")) out += "?";
+    }
+  return out;
 }
 
 class Fn {
  public:
-  Fn(Module &mod, const FnDecl *f) : mod_(mod), f_(f) {}
+  Fn(Module &mod, const FnDecl *d) : mod_(mod), d_(d) {}
 
-  std::string lower(const std::vector<const Value *> &body) {
-    // The variables: the parameters first, then every $name of the body, in order.
-    if (f_)
-      for (const Value *p : f_->params->list()) cv(N(*p)->str("name"));
+  // MAIN_PROLOGUE: the start-up of the top-level code (class and function declarations), written by lower_module.
+  std::string lower(const std::vector<const Value *> &body, const std::function<void(Fn &)> &main_prologue = {}) {
+    has_this_ = (d_->kind == FnDecl::Method || d_->kind == FnDecl::Closure) && !d_->is_static && d_->cls;
+    if (d_->kind == FnDecl::Closure && !d_->is_static) has_this_ = true;
+    // The variables: $this, the parameters, a closure's bound variables, then every $name of the body, in order.
+    if (has_this_) cv("this");
+    if (d_->params)
+      for (const Value *p : d_->params->list()) cv(N(*p)->str("name"));
+    for (const FnDecl::Use &u : d_->uses) cv(u.name);
     for (const Value *s : body) scan(*s);
     scanning_ = false;
     ntmp_cur_ = ntmp_max_ = 0;
 
-    if (f_) prologue();
+    if (main_prologue) main_prologue(*this);
+    prologue();
     for (const Value *s : body) stmt(*s);
     // Falling off the end returns null (a void function, or the top-level code).
-    if (f_ && ret_.type != 0 && ret_.type != PHPTYPE_VOID && !ret_.nullable) {
+    if (d_->kind != FnDecl::Main && ret_.type != 0 && ret_.type != PHPTYPE_VOID && !ret_.nullable &&
+        ret_.type != PHPTYPE_MIXED && ret_.type != PHPTYPE_NULL) {
       // PHP raises "none returned" here; the coercion of null raises the TypeError.
-      call("phprt_coerce", {"%0", c_int(ret_.type), c_int(0), c_int(mod_.strict_types), fname_ptr(), c_int(0),
-                            "(null (ptr (const char)))"});
+      call("phprt_coerce", {"%0", c_int(ret_.type), c_int(0), c_int(mod_.strict_types), fname_ptr(), c_int(0), kNullStr});
+    } else if (d_->kind != FnDecl::Main && !ret_.text.empty() && ret_.text != "void") {
+      call("phprt_set_null", {"%0"});
+      coerce_t({"%0", cstr_ptr(ret_.text), c_int(mod_.strict_types), fname_ptr(), c_int(0), kNullStr});
     }
     call("phprt_set_null", {"%0"});
-    line("(return)");
+    epilogue();
 
     int n = ncv_ + ntmp_max_;
     if (n == 0) n = 1;
     std::ostringstream out;
-    if (f_) {
-      out << "(function \"php_fn_" << f_->lname << "\" (ret void) (params (param %0 \"ret\" " << kPV
-          << ") (param %1 \"args\" " << kPV << ") (param %2 \"nargs\" int))\n";
-    } else {
-      out << "(function \"php_main\" (ret void) (params (param %0 \"ret\" " << kPV << "))\n";
-    }
+    out << "(function \"" << d_->ir << "\" (ret void) (params (param %0 \"ret\" " << kPV << ") (param %1 \"args\" "
+        << kPV << ") (param %2 \"nargs\" int) (param %3 \"self\" " << kPtr << ") (param %4 \"called\" " << kPtr
+        << "))\n";
     out << "  (slot \"frame\" (array " << n << " (struct \"PV\")) " << n * 16 << " 8)\n";
     out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
     out << body_.str() << ")\n";
     return out.str();
   }
 
+  // ---------------------------------------------------------------- for the start-up code (lower_module)
+
+  std::string class_global_load(const ClassDecl &c) {
+    std::string r = reg();
+    line("(let " + r + " " + kPtr + " (load " + kPtr + " @\"" + c.global() + "\"))");
+    return r;
+  }
+
+  // The declarations of the module, at the start of the top-level code.
+  void declare_module() {
+    line("(store " + std::string(kPtr) + " @\"phprt_file\" " + std::string("@\"") + mod_.str_name(mod_.file) + "\")");
+    line("(store int @\"phprt_strict\" " + c_int(mod_.strict_types) + ")");
+    for (const FnDecl &f : mod_.decls)
+      call("phprt_reg_fn", {cstr_ptr(f.name), "&\"" + f.ir + "\"", c_long(f.byref), cstr_ptr(fn_info(f))});
+    for (const ClassDecl &c : mod_.classes) {
+      if (c.flags & PHPCLASS_TRAIT) continue;
+      std::string r = call_ret(kPtr, "phprt_class_begin",
+                               {cstr_ptr(c.name), c.parent.empty() ? kNullStr : cstr_ptr(c.parent), c_int(c.flags)});
+      line("(store " + std::string(kPtr) + " @\"" + c.global() + "\" " + r + ")");
+      for (const std::string &i : c.ifaces) call("phprt_class_iface", {r, cstr_ptr(i)});
+      if (c.flags & PHPCLASS_ENUM) call("phprt_class_iface", {r, cstr_ptr(c.backed ? "BackedEnum" : "UnitEnum")});
+      for (const Node *m : c.members) {
+        if (m->is("CLASS_CONST_GROUP")) {
+          int fl = modifier_flags(*m);
+          for (const Value *e : N(m->get("const"))->list()) call("phprt_class_const", {r, cstr_ptr(N(*e)->str("name")), c_int(fl)});
+        } else if (m->is("PROP_GROUP")) {
+          int fl = modifier_flags(*m);
+          if (c.node->flag("CLASS_READONLY")) fl |= PHPM_READONLY;
+          const Value &tv = m->get("type");
+          std::string ty = tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, m->line));
+          for (const Value *e : N(m->get("props"))->list()) call("phprt_class_prop", {r, cstr_ptr(N(*e)->str("name")), c_int(fl), ty});
+        } else if (m->is("ENUM_CASE")) {
+          call("phprt_class_case", {r, cstr_ptr(m->str("name"))});
+        }
+      }
+      for (const FnDecl *f : c.methods) {
+        // promoted constructor parameters are properties
+        if (f->is_ctor)
+          for (const Value *pv : f->params->list()) {
+            const Node &p = *N(*pv);
+            int fl = 0;
+            if (p.flag("PARAM_MODIFIER_PUBLIC")) fl |= PHPM_PUBLIC;
+            if (p.flag("PARAM_MODIFIER_PROTECTED")) fl |= PHPM_PROTECTED;
+            if (p.flag("PARAM_MODIFIER_PRIVATE")) fl |= PHPM_PRIVATE;
+            if (p.flag("PARAM_MODIFIER_READONLY")) fl |= PHPM_READONLY | (fl ? 0 : PHPM_PUBLIC);
+            if (!fl) continue;
+            if (c.node->flag("CLASS_READONLY")) fl |= PHPM_READONLY;
+            const Value &tv = p.get("type");
+            call("phprt_class_prop", {r, cstr_ptr(p.str("name")), c_int(fl),
+                                      tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, p.line))});
+          }
+        std::string fn = f->abstract ? kNullPtr : "&\"" + f->ir + "\"";
+        call("phprt_class_method", {r, cstr_ptr(f->fname), fn, c_int(f->flags), c_long(f->byref), cstr_ptr(fn_info(*f))});
+      }
+      if (c.flags & PHPCLASS_ENUM) call("phprt_enum_methods", {r, c_int(c.backed)});
+      call("phprt_class_end", {r});
+    }
+    // the constant expressions of the classes, in order
+    for (const ClassDecl &c : mod_.classes) {
+      if (c.flags & PHPCLASS_TRAIT) continue;
+      cls_override_ = &c;
+      for (const Node *m : c.members) {
+        int save = ntmp_cur_;
+        if (m->is("CLASS_CONST_GROUP")) {
+          for (const Value *e : N(m->get("const"))->list()) {
+            int v = expr(N(*e)->get("value"));
+            call("phprt_class_const_set", {class_global_load(c), cstr_ptr(N(*e)->str("name")), P(v)});
+            ntmp_cur_ = save;
+          }
+        } else if (m->is("PROP_GROUP")) {
+          for (const Value *e : N(m->get("props"))->list()) {
+            const Value &dv = N(*e)->get("default");
+            if (dv.is_null()) continue;
+            int v = expr(dv);
+            call("phprt_class_prop_default", {class_global_load(c), cstr_ptr(N(*e)->str("name")), P(v)});
+            ntmp_cur_ = save;
+          }
+        } else if (m->is("ENUM_CASE") && c.backed) {
+          if (m->get("expr").is_null()) refuse("a backed enum case without a value", m->line);
+          int v = expr(m->get("expr"));
+          call("phprt_class_case_set", {class_global_load(c), cstr_ptr(m->str("name")), P(v)});
+        }
+        ntmp_cur_ = save;
+      }
+      cls_override_ = nullptr;
+    }
+    if (mod_.uses_global)
+      for (const auto &kv : cv_) call("phprt_global_var", {cstr_ptr(kv.first), P(kv.second)});
+  }
+
  private:
   Module &mod_;
-  const FnDecl *f_;
+  const FnDecl *d_;
   std::ostringstream body_;
-  int next_reg_ = 3;  // %0 ret, %1 args, %2 nargs
+  int next_reg_ = 5;  // %0 ret, %1 args, %2 nargs, %3 self, %4 called
   std::map<std::string, int> cv_;
   int ncv_ = 0;
   int ntmp_cur_ = 0, ntmp_max_ = 0;
   int labels_ = 0;
   struct Loop {
     std::string brk, cont;
+    std::size_t tries;
   };
   std::vector<Loop> loops_;
+  // The try blocks around the code being lowered: whether a handler is pushed (try_pop on the way out) and the
+  // finally block that runs on the way out.
+  struct TryCtx {
+    bool handler;
+    const Value *finally;
+  };
+  std::vector<TryCtx> tries_;
   TypeDecl ret_;
   bool scanning_ = true;
+  bool has_this_ = false;
+  const ClassDecl *cls_override_ = nullptr;
+  // A ?-> chain being lowered: where a null short-circuits to, and the value of the whole chain.
+  std::string ns_end_;
+  int ns_res_ = -1;
+  int cur_line_ = -1;
 
   // ---------------------------------------------------------------- emission helpers
 
   void line(const std::string &s) { body_ << "  " << s << "\n"; }
   std::string reg() { return "%" + std::to_string(next_reg_++); }
   std::string label() { return "L" + std::to_string(labels_++); }
-  void put_label(const std::string &l) { line("(label \"" + l + "\")"); }
+  void put_label(const std::string &l) {
+    line("(label \"" + l + "\")");
+    cur_line_ = -1;  // control joins here: the line stored is not known
+  }
+  // phprt_line, the line errors and new exceptions name, follows the code being run.
+  void at_line(int l) {
+    if (l <= 0 || l == cur_line_) return;
+    line("(store int @\"phprt_line\" " + c_int(l) + ")");
+    cur_line_ = l;
+  }
+  // After a call of PHP code: the callee stored its own lines.
+  void after_call() {
+    int l = cur_line_;
+    cur_line_ = -1;
+    at_line(l);
+  }
   void jump(const std::string &l) { line("(goto \"" + l + "\")"); }
 
   // The address of value I of the frame.
@@ -302,20 +611,15 @@ class Fn {
     for (const std::string &a : args) s += " " + a;
     line(s + "))");
   }
-  std::string call_int(const std::string &fn, const std::vector<std::string> &args) {
+  std::string call_ret(const std::string &type, const std::string &fn, const std::vector<std::string> &args) {
     std::string r = reg();
-    std::string s = "(let " + r + " int (call int &\"" + fn + "\"";
+    std::string s = "(let " + r + " " + type + " (call " + type + " &\"" + fn + "\"";
     for (const std::string &a : args) s += " " + a;
     line(s + "))");
     return r;
   }
-  std::string call_ptr(const std::string &fn, const std::vector<std::string> &args) {
-    std::string r = reg();
-    std::string s = "(let " + r + " " + kPV + " (call " + kPV + " &\"" + fn + "\"";
-    for (const std::string &a : args) s += " " + a;
-    line(s + "))");
-    return r;
-  }
+  std::string call_int(const std::string &fn, const std::vector<std::string> &args) { return call_ret("int", fn, args); }
+  std::string call_ptr(const std::string &fn, const std::vector<std::string> &args) { return call_ret(kPV, fn, args); }
   // goto L when the int register R is zero (WHEN_ZERO) or not zero.
   void branch(const std::string &r, bool when_zero, const std::string &l) {
     std::string b = reg();
@@ -323,13 +627,18 @@ class Fn {
     line("(if " + b + " (then (goto \"" + l + "\")))");
   }
 
-  std::string fname_ptr() { return "@\"" + mod_.str_name(f_ ? f_->name : "{main}") + "\""; }
+  std::string fname_ptr() { return cstr_ptr(d_->name); }
   std::string cstr_ptr(const std::string &s) { return "@\"" + mod_.str_name(s) + "\""; }
 
   int tmp() {
     int i = ncv_ + ntmp_cur_++;
     if (ntmp_cur_ > ntmp_max_) ntmp_max_ = ntmp_cur_;
     return i;
+  }
+  int tmp_n(int n) {
+    int base = tmp();
+    for (int i = 1; i < n; ++i) tmp();
+    return base;
   }
 
   int cv(const std::string &name) {
@@ -348,42 +657,133 @@ class Fn {
     return cv_.at(name);
   }
 
+  // ---------------------------------------------------------------- the class context
+
+  const ClassDecl *lex_class() const { return cls_override_ ? cls_override_ : d_->cls; }
+
+  // $this as a PObj* register (null when the code has none).
+  std::string this_obj() {
+    if (cls_override_ || !has_this_) return kNullPtr;
+    if (d_->kind == FnDecl::Method) return "%3";
+    return call_ret(kPtr, "phprt_closure_this", {"%3"});
+  }
+  // The class of the code (self::, visibility), as a PClass* register.
+  std::string scope_cls() {
+    if (cls_override_) return class_global_load(*cls_override_);
+    if (d_->kind == FnDecl::Method) return class_global_load(*d_->cls);
+    if (d_->kind == FnDecl::Closure) return call_ret(kPtr, "phprt_closure_scope", {"%3"});
+    return kNullPtr;
+  }
+  // The class static:: names.
+  std::string called_cls() {
+    if (cls_override_) return class_global_load(*cls_override_);
+    if (d_->kind == FnDecl::Method) return "%4";
+    if (d_->kind == FnDecl::Closure) return call_ret(kPtr, "phprt_closure_called", {"%3"});
+    return kNullPtr;
+  }
+
+  // The class a NAME node names: KIND 0 a class, 1 self, 2 parent, 3 static.
+  std::string class_ref(const Value &cv, int &kind) {
+    const Node *n = N(cv);
+    if (!n || !n->is("NAME")) {
+      // $obj::m(), $name::CONST
+      kind = 0;
+      int v = expr(cv);
+      return call_ret(kPtr, "phprt_class_of", {P(v)});
+    }
+    std::string name = n->str("name");
+    std::string ln = lower_ascii(name);
+    if (ln == "self") {
+      kind = 1;
+      if (lex_class()) return class_global_load(*lex_class());
+      if (d_->kind == FnDecl::Closure) return scope_cls();
+      refuse("self:: outside a class", n->line);
+    }
+    if (ln == "parent") {
+      kind = 2;
+      if (!lex_class() && d_->kind != FnDecl::Closure) refuse("parent:: outside a class", n->line);
+      return call_ret(kPtr, "phprt_class_parent", {lex_class() ? class_global_load(*lex_class()) : scope_cls()});
+    }
+    if (ln == "static") {
+      kind = 3;
+      if (!lex_class() && d_->kind != FnDecl::Closure) refuse("static:: outside a class", n->line);
+      return called_cls();
+    }
+    kind = 0;
+    if (const ClassDecl *c = mod_.find_class(name)) {
+      if (c->flags & PHPCLASS_TRAIT) refuse("using a trait as a class", n->line);
+      return class_global_load(*c);
+    }
+    return call_ret(kPtr, "phprt_class", {cstr_ptr(name[0] == '\\' ? name.substr(1) : name)});
+  }
+
   // ---------------------------------------------------------------- the variable scan
 
   void scan(const Value &v) {
     const Node *n = N(v);
     if (!n) return;
-    // A nested function or class has variables of its own (and is refused when lowered).
-    if (n->is("FUNC_DECL") || n->is("CLOSURE") || n->is("ARROW_FUNC") || n->is("CLASS")) return;
+    if (n->is("FUNC_DECL") || n->is("CLASS")) return;
+    if (n->is("CLOSURE")) {
+      if (const Node *uses = n->node("uses"))
+        for (const Value *u : uses->list()) cv(N(*u)->str("name"));
+      return;
+    }
+    if (n->is("ARROW_FUNC")) {
+      std::vector<std::string> free;
+      arrow_free_vars(*n, free);
+      for (const std::string &name : free) cv(name);
+      return;
+    }
     if (n->is("VAR")) {
       const Value &name = n->get("name");
       if (name.k == Value::Str && !is_superglobal(name.s)) cv(name.s);
     }
+    if (n->is("GLOBAL")) mod_.uses_global = true;
     for (const auto &kv : n->kids) scan(kv.second);
   }
 
   // ---------------------------------------------------------------- functions
 
   void prologue() {
-    const FnDecl &f = *f_;
-    ret_ = parse_type(f.ret_type, f.line, true);
-    std::vector<const Value *> params = f.params->list();
+    if (has_this_) {
+      if (d_->kind == FnDecl::Method) call("phprt_set_obj", {P(cv_.at("this")), "%3"});
+      else call("phprt_set_obj", {P(cv_.at("this")), call_ret(kPtr, "phprt_closure_this", {"%3"})});
+    }
+    if (d_->kind == FnDecl::Main) return;
+    ret_ = parse_type(d_->ret_type, d_->line, true, d_->cls);
+    std::vector<const Value *> params = d_->params->list();
     int required = 0;
-    for (std::size_t i = 0; i < params.size(); ++i)
-      if (N(*params[i])->get("default").is_null()) required = static_cast<int>(i) + 1;
-    call("phprt_check_args", {fname_ptr(), "%2", c_int(required), c_int(static_cast<long long>(params.size()))});
+    bool variadic = false;
     for (std::size_t i = 0; i < params.size(); ++i) {
       const Node &p = *N(*params[i]);
-      if (p.flag("PARAM_REF")) refuse("by-reference parameters", p.line);
-      if (p.flag("PARAM_VARIADIC")) refuse("variadic parameters", p.line);
-      for (const std::string &fl : p.flags)
-        if (fl.rfind("PARAM_MODIFIER_", 0) == 0) refuse("promoted constructor parameters", p.line);
-      TypeDecl td = parse_type(p.get("type"), p.line, false);
+      if (p.flag("PARAM_VARIADIC")) variadic = true;
+      else if (p.get("default").is_null()) required = static_cast<int>(i) + 1;
+    }
+    {
+      std::string cl = reg();
+      line("(let " + cl + " int (load int @\"phprt_line\"))");
+      line("(store int @\"phprt_caller_line\" " + cl + ")");
+    }
+    at_line(d_->line);
+    call("phprt_check_args", {fname_ptr(), "%2", c_int(required),
+                              c_int(variadic ? -1 : static_cast<long long>(params.size()))});
+    for (std::size_t i = 0; i < params.size(); ++i) {
+      const Node &p = *N(*params[i]);
+      TypeDecl td = parse_type(p.get("type"), p.line, false, d_->cls);
       int slot = cv_.at(p.str("name"));
+      if (p.flag("PARAM_VARIADIC")) {
+        call("phprt_variadic", {P(slot), "%1", "%2", c_int(static_cast<long long>(i))});
+        if (!td.none()) {
+          // each element is checked
+          refuse_if(td.type == 0 && !td.text.empty() && false, p.line);
+        }
+        continue;
+      }
       std::string arg = reg();
       line("(let " + arg + " " + kPV + " (offset %1 " + std::to_string(i * 16) + "))");
+      const char *bind = p.flag("PARAM_REF") ? "phprt_bind_param" : "phprt_assign";
       if (static_cast<int>(i) < required) {
-        call("phprt_assign", {P(slot), arg});
+        call(bind, {P(slot), arg});
       } else {
         std::string has = reg(), lskip = label(), lend = label();
         line("(let " + has + " bool (lt.s int " + c_int(static_cast<long long>(i)) + " %2))");
@@ -394,18 +794,71 @@ class Fn {
         ntmp_cur_ = save;
         jump(lend);
         put_label(lskip);
-        call("phprt_assign", {P(slot), arg});
+        call(bind, {P(slot), arg});
         put_label(lend);
       }
-      if (td.type != 0)
-        call("phprt_coerce", {P(slot), c_int(td.type), c_int(td.nullable), c_int(mod_.strict_types), fname_ptr(),
-                              c_int(static_cast<long long>(i + 1)), cstr_ptr(p.str("name"))});
+      coerce_param(td, slot, static_cast<int>(i + 1), p.str("name"));
     }
+    // a closure's bound variables
+    for (std::size_t i = 0; i < d_->uses.size(); ++i)
+      call("phprt_closure_use", {"%3", c_int(static_cast<long long>(i)), P(cv_.at(d_->uses[i].name))});
+    // promoted constructor parameters
+    if (d_->is_ctor)
+      for (const Value *pv : params) {
+        const Node &p = *N(*pv);
+        if (!p.flag("PARAM_MODIFIER_PUBLIC") && !p.flag("PARAM_MODIFIER_PROTECTED") &&
+            !p.flag("PARAM_MODIFIER_PRIVATE") && !p.flag("PARAM_MODIFIER_READONLY"))
+          continue;
+        call("phprt_prop_assign", {kNullPV, P(cv_.at("this")), cstr_ptr(p.str("name")), P(cv_.at(p.str("name"))),
+                                   scope_cls()});
+      }
+  }
+
+  // phprt_coerce_t: phprt_scope says the class `static` (the called class) and `callable` (visibility) are checked from.
+  void coerce_t(const std::vector<std::string> &args) {
+    if (d_->kind != FnDecl::Main) {
+      std::string c = d_->kind == FnDecl::Method || d_->kind == FnDecl::Closure ? called_cls() : kNullPtr;
+      line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + c + ")");
+    }
+    call("phprt_coerce_t", args);
+  }
+
+  static void refuse_if(bool c, int line) {
+    if (c) refuse("this parameter", line);
+  }
+
+  void coerce_param(const TypeDecl &td, int slot, int argno, const std::string &pname) {
+    if (td.type != 0) {
+      if (td.type == PHPTYPE_MIXED) return;
+      call("phprt_coerce", {P(slot), c_int(td.type), c_int(td.nullable), c_int(mod_.strict_types), fname_ptr(),
+                            c_int(argno), cstr_ptr(pname)});
+    } else if (!td.text.empty()) {
+      coerce_t({P(slot), cstr_ptr(td.text), c_int(mod_.strict_types), fname_ptr(), c_int(argno),
+                              cstr_ptr(pname)});
+    }
+  }
+
+  // The way out of the function: the frame's references are released (not for the top-level code, whose variables
+  // are the globals), then return.
+  void epilogue() {
+    if (d_->kind != FnDecl::Main && ncv_ > 0)
+      line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + c_int(ncv_) + "))");
+    line("(return)");
+  }
+
+  // Leaves the try blocks above DEPTH: their handlers are popped and their finally blocks run.
+  void unwind_to(std::size_t depth) {
+    std::vector<TryCtx> saved = tries_;
+    for (std::size_t k = saved.size(); k-- > depth;) {
+      tries_.resize(k);
+      if (saved[k].handler) call("phprt_try_pop", {});
+      if (saved[k].finally) stmts(*saved[k].finally);
+    }
+    tries_ = saved;
   }
 
   // ---------------------------------------------------------------- statements
 
-  // A statement list (STMT_LIST), a single statement, or nothing.
   void stmts(const Value &v) {
     const Node *n = N(v);
     if (!n) return;
@@ -416,7 +869,6 @@ class Fn {
     }
   }
 
-  // The expressions of an EXPR_LIST (or none).
   static std::vector<const Value *> exprs_of(const Value &v) {
     const Node *n = N(v);
     if (!n) return {};
@@ -428,6 +880,7 @@ class Fn {
     if (!sp) return;  // a literal as a statement (`1;`) does nothing
     const Node &s = *sp;
     int save = ntmp_cur_;
+    at_line(s.line);
     if (s.is("STMT_LIST")) {
       stmts(sv);
     } else if (s.is("ECHO")) {
@@ -455,7 +908,7 @@ class Fn {
       put_label(ltop);
       cond_false(s.get("cond"), lend);
       ntmp_cur_ = save;
-      loops_.push_back({lend, ltop});
+      loops_.push_back({lend, ltop, tries_.size()});
       stmts(s.get("stmts"));
       loops_.pop_back();
       jump(ltop);
@@ -463,7 +916,7 @@ class Fn {
     } else if (s.is("DO_WHILE")) {
       std::string ltop = label(), lcont = label(), lend = label();
       put_label(ltop);
-      loops_.push_back({lend, lcont});
+      loops_.push_back({lend, lcont, tries_.size()});
       stmts(s.get("stmts"));
       loops_.pop_back();
       put_label(lcont);
@@ -477,14 +930,13 @@ class Fn {
         ntmp_cur_ = save;
       }
       put_label(ltop);
-      // Every condition is evaluated; the last one decides.
       std::vector<const Value *> conds = exprs_of(s.get("cond"));
       for (std::size_t i = 0; i < conds.size(); ++i) {
         if (i + 1 == conds.size()) cond_false(*conds[i], lend);
         else expr(*conds[i], true);
         ntmp_cur_ = save;
       }
-      loops_.push_back({lend, lcont});
+      loops_.push_back({lend, lcont, tries_.size()});
       stmts(s.get("stmts"));
       loops_.pop_back();
       put_label(lcont);
@@ -495,36 +947,11 @@ class Fn {
       jump(ltop);
       put_label(lend);
     } else if (s.is("FOREACH")) {
-      const Value &val = s.get("value");
-      const Value &key = s.get("key");
-      if (is_kind(val, "REF")) refuse("foreach by reference", s.line);
-      if (!is_kind(val, "VAR") && !is_kind(val, "ARRAY"))
-        refuse("a foreach value target other than a variable or a list", s.line);
-      if (!key.is_null() && !is_kind(key, "VAR")) refuse("a foreach key target other than a variable", s.line);
-      int subj = expr(s.get("expr"));
-      int iter = tmp(), pos = tmp();
-      call("phprt_fe_reset", {P(iter), P(pos), P(subj)});
-      int body_save = ntmp_cur_;
-      std::string ltop = label(), lend = label();
-      put_label(ltop);
-      std::string kp = key.is_null() ? kNullPV : P(var(*N(key)));
-      if (is_kind(val, "VAR")) {
-        branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(var(*N(val)))}), true, lend);
-      } else {
-        int t = tmp();
-        branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(t)}), true, lend);
-        destructure(*N(val), t);
-        ntmp_cur_ = body_save;
-      }
-      loops_.push_back({lend, ltop});
-      stmts(s.get("stmts"));
-      loops_.pop_back();
-      jump(ltop);
-      put_label(lend);
+      foreach_stmt(s);
     } else if (s.is("SWITCH")) {
       int subj = expr(s.get("cond"));
       int t = tmp();
-      call("phprt_assign", {P(t), P(subj)});
+      call("phprt_copy", {P(t), P(subj)});
       int case_save = ntmp_cur_;
       std::vector<const Value *> cases = N(s.get("stmts"))->list();
       std::vector<std::string> labels;
@@ -544,7 +971,7 @@ class Fn {
       }
       jump(ldefault.empty() ? lend : ldefault);
       // `continue` inside a switch acts as `break` (PHP's rule), so both leave the switch.
-      loops_.push_back({lend, lend});
+      loops_.push_back({lend, lend, tries_.size()});
       for (std::size_t i = 0; i < cases.size(); ++i) {
         put_label(labels[i]);
         stmts(N(*cases[i])->get("stmts"));
@@ -564,6 +991,7 @@ class Fn {
         refuse(std::string("cannot '") + word + "' " + std::to_string(depth) + " levels", s.line);
       }
       const Loop &l = loops_[loops_.size() - static_cast<std::size_t>(depth)];
+      unwind_to(l.tries);
       jump(brk ? l.brk : l.cont);
     } else if (s.is("RETURN")) {
       const Value &e = s.get("expr");
@@ -571,27 +999,57 @@ class Fn {
         call("phprt_set_null", {"%0"});
       } else {
         int v = expr(e);
-        call("phprt_assign", {"%0", P(v)});
+        call("phprt_copy", {"%0", P(v)});
       }
-      if (f_ && ret_.type != 0)
-        call("phprt_coerce", {"%0", c_int(ret_.type), c_int(ret_.nullable), c_int(mod_.strict_types), fname_ptr(),
-                              c_int(0), "(null (ptr (const char)))"});
-      if (!f_) call("phprt_set_null", {"%0"});  // `return` at the top level ends the script
-      line("(return)");
+      if (d_->kind != FnDecl::Main) {
+        if (ret_.type != 0 && ret_.type != PHPTYPE_MIXED)
+          call("phprt_coerce", {"%0", c_int(ret_.type), c_int(ret_.nullable), c_int(mod_.strict_types), fname_ptr(),
+                                c_int(0), kNullStr});
+        else if (!ret_.text.empty())
+          coerce_t({"%0", cstr_ptr(ret_.text), c_int(mod_.strict_types), fname_ptr(), c_int(0), kNullStr});
+      }
+      unwind_to(0);
+      if (d_->kind == FnDecl::Main) call("phprt_set_null", {"%0"});  // `return` at the top level ends the script
+      epilogue();
     } else if (s.is("UNSET")) {
-      const Value &tv = s.get("var");
-      const Node *t = N(tv);
-      if (t && t->is("VAR")) {
-        call("phprt_unset_var", {P(var(*t))});
-      } else if (t && t->is("DIM") && !t->get("dim").is_null()) {
-        int k = expr(t->get("dim"));
-        std::string c = lval_ptr(t->get("expr"));
-        call("phprt_unset_dim", {c, P(k)});
+      unset_target(s.get("var"), s.line);
+    } else if (s.is("TRY")) {
+      try_stmt(s);
+    } else if (s.is("GLOBAL")) {
+      const Node *v = s.node("var");
+      if (!v || !v->is("VAR") || v->get("name").k != Value::Str) refuse("global of this expression", s.line);
+      if (d_->kind == FnDecl::Main) {
+        // the top-level code's variables are the globals
       } else {
-        refuse("unset() of this expression", s.line);
+        call("phprt_bind_global", {P(var(*v)), cstr_ptr(v->str("name"))});
+      }
+    } else if (s.is("STATIC")) {
+      const Node *v = s.node("var");
+      if (!v || !v->is("VAR")) refuse("static of this expression", s.line);
+      std::string g = "@\"" + mod_.new_static() + "\"";
+      std::string lskip = label();
+      branch(call_int("phprt_static_fresh", {g}), true, lskip);
+      const Value &dv = s.get("default");
+      if (dv.is_null()) {
+        call("phprt_set_null", {g});
+      } else {
+        int x = expr(dv);
+        call("phprt_assign", {g, P(x)});
+      }
+      put_label(lskip);
+      call("phprt_assign_ref", {P(var(*v)), g});
+    } else if (s.is("CONST_DECL")) {
+      if (d_->kind != FnDecl::Main || !loops_.empty()) refuse("const declared inside a block or function", s.line);
+      for (const Value *ev : s.list()) {
+        const Node &el = *N(*ev);
+        int x = expr(el.get("value"));
+        call("phprt_define", {cstr_ptr(el.str("name")), P(x)});
+        ntmp_cur_ = save;
       }
     } else if (s.is("FUNC_DECL")) {
       refuse("a function declared inside a block or function", s.line);
+    } else if (s.is("CLASS")) {
+      refuse("a class declared inside a block or function", s.line);
     } else if (s.is("DECLARE")) {
       refuse("declare other than strict_types at the top of the file", s.line);
     } else if (is_statement_only(s)) {
@@ -603,10 +1061,118 @@ class Fn {
   }
 
   static bool is_statement_only(const Node &s) {
-    static const std::set<std::string> kinds = {"CLASS",  "TRY",   "GLOBAL",    "STATIC",         "NAMESPACE",
-                                                "USE",    "GROUP_USE", "GOTO",  "LABEL", "CONST_DECL",
-                                                "HALT_COMPILER", "THROW"};
+    static const std::set<std::string> kinds = {"NAMESPACE", "USE",  "GROUP_USE",    "GOTO",
+                                                "LABEL",     "HALT_COMPILER", "USE_TRAIT"};
     return kinds.count(s.kind) != 0;
+  }
+
+  void foreach_stmt(const Node &s) {
+    const Value &val = s.get("value");
+    const Value &key = s.get("key");
+    bool byref = is_kind(val, "REF");
+    const Value &target_v = byref ? N(val)->get("var") : val;
+    if (!is_kind(target_v, "VAR") && !is_kind(target_v, "ARRAY") && !is_kind(target_v, "PROP") &&
+        !is_kind(target_v, "DIM"))
+      refuse("a foreach value target of this kind", s.line);
+    if (byref && !is_kind(target_v, "VAR")) refuse("foreach by reference into this target", s.line);
+    if (!key.is_null() && !is_kind(key, "VAR")) refuse("a foreach key target other than a variable", s.line);
+    int iter = tmp(), pos = tmp();
+    if (byref) {
+      const Value &subj = s.get("expr");
+      if (is_place(subj)) {
+        Target t = target(subj);
+        call("phprt_fe_reset_ref", {P(iter), P(pos), ptr(t)});
+      } else {
+        int v = expr(subj);
+        int c = tmp();
+        call("phprt_copy", {P(c), P(v)});
+        call("phprt_fe_reset_ref", {P(iter), P(pos), P(c)});
+      }
+    } else {
+      int subj = expr(s.get("expr"));
+      call("phprt_fe_reset", {P(iter), P(pos), P(subj)});
+    }
+    int body_save = ntmp_cur_;
+    std::string ltop = label(), lend = label();
+    put_label(ltop);
+    std::string kp = key.is_null() ? kNullPV : P(var(*N(key)));
+    if (byref) {
+      branch(call_int("phprt_fe_fetch_ref", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
+    } else if (is_kind(target_v, "VAR")) {
+      branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
+    } else {
+      int t = tmp();
+      branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(t)}), true, lend);
+      if (is_kind(target_v, "ARRAY")) destructure(*N(target_v), t);
+      else assign_to(target_v, t);
+      ntmp_cur_ = body_save;
+    }
+    loops_.push_back({lend, ltop, tries_.size()});
+    stmts(s.get("stmts"));
+    loops_.pop_back();
+    jump(ltop);
+    put_label(lend);
+  }
+
+  // try { } catch (...) { } finally { }: _setjmp on a handler the runtime keeps; a throw returns there with 1.
+  void try_stmt(const Node &s) {
+    const Value &fin = s.get("finally");
+    const Value *finally = N(fin) && !N(fin)->list().empty() ? &fin : nullptr;
+    std::string lcatch = label(), lnormal = label(), lfin_exc = label();
+    std::string buf = call_ret(kPtr, "phprt_try_push", {});
+    branch(call_int("_setjmp", {buf}), false, lcatch);
+    tries_.push_back({true, finally});
+    stmts(s.get("try"));
+    tries_.pop_back();
+    call("phprt_try_pop", {});
+    jump(lnormal);
+    put_label(lcatch);
+    std::vector<const Value *> catches = exprs_of(s.get("catches"));
+    std::vector<std::string> clause_labels;
+    for (const Value *cv : catches) {
+      const Node &c = *N(*cv);
+      clause_labels.push_back(label());
+      for (const Value *nv : N(c.get("class"))->list()) {
+        std::string name = N(*nv)->str("name");
+        if (!name.empty() && name[0] == '\\') name = name.substr(1);
+        branch(call_int("phprt_exc_is", {cstr_ptr(name)}), false, clause_labels.back());
+      }
+    }
+    jump(lfin_exc);
+    for (std::size_t i = 0; i < catches.size(); ++i) {
+      const Node &c = *N(*catches[i]);
+      put_label(clause_labels[i]);
+      int save = ntmp_cur_;
+      const Value &v = c.get("var");
+      if (v.is_null()) {
+        int t = tmp();
+        call("phprt_exc_take", {P(t)});
+      } else {
+        call("phprt_exc_take", {P(var(*N(v)))});
+      }
+      ntmp_cur_ = save;
+      if (finally) {
+        // an exception or a return in the catch block still runs the finally block
+        std::string b2 = call_ret(kPtr, "phprt_try_push", {});
+        branch(call_int("_setjmp", {b2}), false, lfin_exc);
+      }
+      tries_.push_back({finally != nullptr, finally});
+      stmts(c.get("stmts"));
+      tries_.pop_back();
+      if (finally) call("phprt_try_pop", {});
+      jump(lnormal);
+    }
+    put_label(lfin_exc);
+    {
+      int save = ntmp_cur_;
+      int t = tmp();
+      call("phprt_exc_take", {P(t)});
+      if (finally) stmts(*finally);
+      call("phprt_rethrow", {P(t)});
+      ntmp_cur_ = save;
+    }
+    put_label(lnormal);
+    if (finally) stmts(*finally);
   }
 
   // goto L when E is falsy.
@@ -615,43 +1181,59 @@ class Fn {
     branch(call_int("phprt_truthy", {P(v)}), true, l);
   }
 
+  void unset_target(const Value &tv, int ln) {
+    const Node *t = N(tv);
+    if (t && t->is("VAR")) {
+      call("phprt_unset_var", {P(var(*t))});
+    } else if (t && t->is("DIM") && !t->get("dim").is_null()) {
+      Target base = target(t->get("expr"));
+      int k = expr(t->get("dim"));
+      call("phprt_unset_dim", {ptr(base), P(k)});
+    } else if (t && t->is("PROP") && t->get("prop").k == Value::Str) {
+      Target base = target_obj(t->get("expr"));
+      call("phprt_unset_prop", {ptr(base), cstr_ptr(t->str("prop")), scope_cls()});
+    } else {
+      refuse("unset() of this expression", ln);
+    }
+  }
+
   // ---------------------------------------------------------------- lvalues
 
   [[noreturn]] void refuse_target(const Value &v) {
     const Node *n = N(v);
     int ln = n ? n->line : 0;
-    if (n && n->is("CALL")) refuse("writing to the result of a call", ln);
-    if (n && (n->is("PROP") || n->is("STATIC_PROP") || n->is("NULLSAFE_PROP"))) refuse_node(*n);
+    if (n && (n->is("CALL") || n->is("METHOD_CALL") || n->is("STATIC_CALL")))
+      refuse("writing to the result of a call", ln);
+    if (n && (n->is("NULLSAFE_PROP") || n->is("NULLSAFE_METHOD_CALL"))) refuse("?-> in a write context", ln);
     refuse("an assignment to this expression", ln);
   }
 
-  // The address of the variable or element V, for a write (phprt_dim_w: a missing element is created, a shared array
-  // is copied). The offsets are evaluated here, base first.
-  std::string lval_ptr(const Value &v) {
+  static bool is_place(const Value &v) {
     const Node *n = N(v);
-    if (n && n->is("VAR")) return P(var(*n));
-    if (n && n->is("DIM")) {
-      std::string base = lval_ptr(n->get("expr"));
-      const Value &dim = n->get("dim");
-      if (dim.is_null()) return call_ptr("phprt_dim_w", {base, kNullPV});
-      int k = expr(dim);
-      return call_ptr("phprt_dim_w", {base, P(k)});
-    }
-    refuse_target(v);
+    return n && (n->is("VAR") || n->is("DIM") || n->is("PROP") || n->is("STATIC_PROP"));
   }
 
   // An assignment target with its offsets evaluated into values, in source order; ptr() fetches it for writing.
+  struct Step {
+    bool prop;
+    int key;           // dim: the offset value, -1 for [] (append)
+    std::string name;  // prop
+  };
   struct Target {
-    const Node *base = nullptr;  // the variable
-    std::vector<int> offsets;    // the offset values, -1 for [] (append)
+    enum { Var, Temp, SProp } base = Var;
+    const Node *var = nullptr;
+    int temp = -1;
+    std::string cls, name;  // SProp: the class register and the property
+    std::vector<Step> steps;
   };
 
   Target target(const Value &v) {
     const Node *n = N(v);
     if (n && n->is("VAR")) {
-      var(*n);  // refuses a superglobal
+      var(*n);
+      if (n->str("name") == "this") refuse("assigning to $this", n->line);
       Target t;
-      t.base = n;
+      t.var = n;
       return t;
     }
     if (n && n->is("DIM")) {
@@ -662,22 +1244,83 @@ class Fn {
         // A variable used as an offset is read now (its later changes do not move the target).
         if (is_kind(dim, "VAR")) {
           int c = tmp();
-          call("phprt_assign", {P(c), P(k)});
+          call("phprt_copy", {P(c), P(k)});
           k = c;
         }
-        t.offsets.push_back(k);
+        t.steps.push_back({false, k, ""});
       } else {
-        t.offsets.push_back(-1);
+        t.steps.push_back({false, -1, ""});
       }
+      return t;
+    }
+    if (n && n->is("PROP")) {
+      if (n->get("prop").k != Value::Str) refuse("dynamic property names", n->line);
+      Target t = target_obj(n->get("expr"));
+      t.steps.push_back({true, 0, n->str("prop")});
+      return t;
+    }
+    if (n && n->is("STATIC_PROP")) {
+      if (n->get("prop").k != Value::Str) refuse("dynamic property names", n->line);
+      int kind;
+      Target t;
+      t.base = Target::SProp;
+      t.cls = class_ref(n->get("class"), kind);
+      t.name = n->str("prop");
       return t;
     }
     refuse_target(v);
   }
 
-  std::string ptr(const Target &t) {
-    std::string p = P(var(*t.base));
-    for (int off : t.offsets) p = call_ptr("phprt_dim_w", {p, off < 0 ? kNullPV : P(off)});
+  // The object a property access is on: a place, or the value of an expression (an object is a handle, so a write
+  // through a temporary copy reaches it).
+  Target target_obj(const Value &v) {
+    if (is_place(v) && !(is_kind(v, "VAR") && N(v)->str("name") == "this")) return target(v);
+    Target t;
+    t.base = Target::Temp;
+    int x = expr(v);
+    t.temp = tmp();
+    call("phprt_copy", {P(t.temp), P(x)});
+    return t;
+  }
+
+  std::string base_ptr(const Target &t) {
+    if (t.base == Target::Temp) return P(t.temp);
+    if (t.base == Target::SProp) return call_ptr("phprt_sprop", {t.cls, cstr_ptr(t.name), scope_cls()});
+    return P(var(*t.var));
+  }
+
+  std::string ptr(const Target &t, std::size_t nsteps = static_cast<std::size_t>(-1)) {
+    std::string p = base_ptr(t);
+    for (std::size_t i = 0; i < t.steps.size() && i < nsteps; ++i) {
+      const Step &s = t.steps[i];
+      if (s.prop) p = call_ptr("phprt_prop_w", {p, cstr_ptr(s.name), scope_cls()});
+      else p = call_ptr("phprt_dim_w", {p, s.key < 0 ? kNullPV : P(s.key)});
+    }
     return p;
+  }
+
+  // TARGET = the value V (a value already evaluated); returns the value written.
+  int store(const Target &t, int v) {
+    if (!t.steps.empty() && t.steps.back().prop) {
+      std::string obj = ptr(t, t.steps.size() - 1);
+      int r = tmp();
+      call("phprt_prop_assign", {P(r), obj, cstr_ptr(t.steps.back().name), P(v), scope_cls()});
+      return r;
+    }
+    if (!t.steps.empty()) {
+      // the last offset: phprt_dim_assign (an ArrayAccess object's offsetSet)
+      const Step &last = t.steps.back();
+      std::string c = ptr(t, t.steps.size() - 1);
+      call("phprt_dim_assign", {c, last.key < 0 ? kNullPV : P(last.key), P(v)});
+      return v;
+    }
+    call("phprt_assign", {ptr(t), P(v)});
+    return v;
+  }
+
+  void assign_to(const Value &target_v, int v) {
+    Target t = target(target_v);
+    store(t, v);
   }
 
   // [$a, 'k' => $b, ...] = the value at slot V (LIST is an ARRAY node used as a target).
@@ -690,23 +1333,25 @@ class Fn {
         continue;
       }
       if (!item->is("ARRAY_ELEM")) refuse_node(*item);
-      if (item->flag("ARRAY_ELEM_REF")) refuse("references in a list", item->line);
       int key = tmp();
       const Value &kv = item->get("key");
       if (!kv.is_null()) {
         int k = expr(kv);
-        call("phprt_assign", {P(key), P(k)});
+        call("phprt_copy", {P(key), P(k)});
       } else {
         call("phprt_set_long", {P(key), c_long(next++)});
       }
+      const Value &target_v = item->get("value");
+      if (item->flag("ARRAY_ELEM_REF")) {
+        // [&$a] = $arr: $a refers to the element (the source must be a place; refused otherwise)
+        refuse("references in a list", item->line);
+      }
       int elem = tmp();
       call("phprt_dim_r", {P(elem), P(v), P(key), c_int(0)});
-      const Value &target_v = item->get("value");
       if (is_kind(target_v, "ARRAY")) {
         destructure(*N(target_v), elem);
       } else {
-        Target t = target(target_v);
-        call("phprt_assign", {ptr(t), P(elem)});
+        assign_to(target_v, elem);
       }
     }
   }
@@ -730,19 +1375,24 @@ class Fn {
     call("phprt_str", {P(t), cstr_ptr(s), c_long(static_cast<long long>(s.size()))});
     return t;
   }
+  int null_value() {
+    int t = tmp();
+    call("phprt_set_null", {P(t)});
+    return t;
+  }
 
   int constant(const Node &e) {
     const Node *nm = e.node("name");
     if (!nm) refuse("this constant", e.line);
-    const std::string &n = nm->str("name");
+    std::string n = nm->str("name");
+    if (!n.empty() && n[0] == '\\') n = n.substr(1);
     std::string ln = lower_ascii(n);
     int t;
     if (ln == "true" || ln == "false") {
       t = tmp();
       call("phprt_set_bool", {P(t), c_int(ln == "true")});
     } else if (ln == "null") {
-      t = tmp();
-      call("phprt_set_null", {P(t)});
+      t = null_value();
     } else if (n == "PHP_EOL") t = str("\n");
     else if (n == "PHP_INT_MAX") {
       t = tmp();
@@ -754,15 +1404,64 @@ class Fn {
     else if (n == "PHP_FLOAT_EPSILON") t = dbl(2.220446049250313e-16);
     else if (n == "PHP_FLOAT_MAX") t = dbl(1.7976931348623157e308);
     else if (n == "PHP_FLOAT_MIN") t = dbl(2.2250738585072014e-308);
+    else if (n == "PHP_FLOAT_DIG") t = lng(15);
     else if (n == "M_PI") t = dbl(3.14159265358979323846);
     else if (n == "M_E") t = dbl(2.7182818284590452354);
+    else if (n == "M_SQRT2") t = dbl(1.41421356237309504880);
     else if (n == "INF") t = dbl(__builtin_inf());
     else if (n == "NAN") t = dbl(__builtin_nan(""));
     else if (n == "STR_PAD_LEFT") t = lng(0);
     else if (n == "STR_PAD_RIGHT") t = lng(1);
     else if (n == "STR_PAD_BOTH") t = lng(2);
-    else refuse("the constant " + n, e.line);
+    else if (n == "SORT_REGULAR") t = lng(0);
+    else if (n == "SORT_NUMERIC") t = lng(1);
+    else if (n == "SORT_STRING") t = lng(2);
+    else if (n == "ARRAY_FILTER_USE_KEY") t = lng(2);
+    else if (n == "ARRAY_FILTER_USE_BOTH") t = lng(1);
+    else if (n == "PHP_VERSION") t = str("8.3.6");
+    else if (n == "PHP_MAJOR_VERSION") t = lng(8);
+    else if (n == "PHP_MINOR_VERSION") t = lng(3);
+    else if (n == "PHP_OS") t = str("Linux");
+    else if (n == "PHP_OS_FAMILY") t = str("Linux");
+    else if (n == "E_ALL") t = lng(32767);
+    else if (n == "E_ERROR") t = lng(1);
+    else if (n == "E_WARNING") t = lng(2);
+    else if (n == "E_NOTICE") t = lng(8);
+    else if (n == "E_STRICT") t = lng(2048);
+    else {
+      // a constant of define() or const: looked up when it runs
+      t = tmp();
+      call("phprt_constant", {P(t), cstr_ptr(n)});
+    }
     return t;
+  }
+
+  // Evaluates CHILD outside the ?-> chain being lowered (an argument, an offset).
+  int fresh(const Value &child) {
+    std::string save_end = ns_end_;
+    int save_res = ns_res_;
+    ns_end_.clear();
+    int v = expr(child);
+    ns_end_ = save_end;
+    ns_res_ = save_res;
+    return v;
+  }
+
+  static bool chain_has_nullsafe(const Value &v) {
+    for (const Node *n = N(v); n; n = N(n->get("expr"))) {
+      if (n->is("NULLSAFE_PROP") || n->is("NULLSAFE_METHOD_CALL")) return true;
+      if (!n->is("PROP") && !n->is("METHOD_CALL") && !n->is("DIM")) return false;
+    }
+    return false;
+  }
+
+  // For ?->: goto the end of the chain with null when the object value V is null.
+  void nullsafe_check(int v) {
+    std::string lgo = label(), lok = label();
+    branch(call_int("phprt_isset", {P(v)}), false, lok);
+    call("phprt_set_null", {P(ns_res_)});
+    jump(ns_end_);
+    put_label(lok);
   }
 
   // The value of V: the index of a frame value that holds it. A variable is its own value (not copied). VOID: the value
@@ -772,21 +1471,47 @@ class Fn {
       case Value::Int: return lng(v.i);
       case Value::Float: return dbl(v.d);
       case Value::Str: return str(v.s);
-      case Value::Null: {
-        int t = tmp();
-        call("phprt_set_null", {P(t)});
-        return t;
-      }
+      case Value::Null: return null_value();
       case Value::Node_: break;
     }
     const Node &e = *v.n;
     const std::string &k = e.kind;
+    // the start of a ?-> chain: its value is ns_res_, a null in the chain jumps to its end
+    if (ns_end_.empty() && (k == "PROP" || k == "METHOD_CALL" || k == "DIM" || k == "NULLSAFE_PROP" ||
+                            k == "NULLSAFE_METHOD_CALL") &&
+        chain_has_nullsafe(v)) {
+      int res = tmp();
+      std::string lend = label();
+      ns_end_ = lend;
+      ns_res_ = res;
+      int x = expr_node(e, void_ctx);
+      call("phprt_copy", {P(res), P(x)});
+      put_label(lend);
+      ns_end_.clear();
+      ns_res_ = -1;
+      return res;
+    }
+    return expr_node(e, void_ctx);
+  }
+
+  int expr_node(const Node &e, bool void_ctx) {
+    const std::string &k = e.kind;
+    at_line(e.line);
     if (k == "VAR") return var(e);
     if (k == "CONST") return constant(e);
     if (k == "MAGIC_CONST") {
       const std::string f = e.flag_text();
       if (f == "MAGIC_LINE") return lng(e.line);
-      if (f == "MAGIC_FUNCTION") return str(f_ ? f_->name : "");
+      if (f == "MAGIC_FUNCTION") return str(d_->kind == FnDecl::Main ? "" : d_->fname);
+      if (f == "MAGIC_CLASS") return str(lex_class() ? lex_class()->name : "");
+      if (f == "MAGIC_METHOD")
+        return str(d_->kind == FnDecl::Main ? "" : d_->kind == FnDecl::Method ? d_->name : d_->fname);
+      if (f == "MAGIC_FILE") return str(mod_.file);
+      if (f == "MAGIC_DIR") {
+        std::size_t sl = mod_.file.rfind('/');
+        return str(sl == std::string::npos ? "." : sl == 0 ? "/" : mod_.file.substr(0, sl));
+      }
+      if (f == "MAGIC_NAMESPACE") return str("");
       refuse("the magic constant " + f.substr(6), e.line);
     }
     if (k == "ARRAY") return array(e);
@@ -805,9 +1530,51 @@ class Fn {
       const Value &dim = e.get("dim");
       if (dim.is_null()) refuse("[] used for reading", e.line);
       int b = expr(e.get("expr"));
-      int kk = expr(dim);
+      int kk = fresh(dim);
       int t = tmp();
       call("phprt_dim_r", {P(t), P(b), P(kk), c_int(0)});
+      return t;
+    }
+    if (k == "PROP" || k == "NULLSAFE_PROP") {
+      if (e.get("prop").k != Value::Str) refuse("dynamic property names", e.line);
+      int o = expr(e.get("expr"));
+      if (k == "NULLSAFE_PROP") nullsafe_check(o);
+      int t = tmp();
+      call("phprt_prop_r", {P(t), P(o), cstr_ptr(e.str("prop")), scope_cls(), c_int(0)});
+      return t;
+    }
+    if (k == "STATIC_PROP") {
+      if (e.get("prop").k != Value::Str) refuse("dynamic property names", e.line);
+      int kind;
+      std::string c = class_ref(e.get("class"), kind);
+      std::string p = call_ptr("phprt_sprop", {c, cstr_ptr(e.str("prop")), scope_cls()});
+      int t = tmp();
+      call("phprt_copy", {P(t), p});
+      return t;
+    }
+    if (k == "CLASS_CONST") {
+      const Value &cv = e.get("class");
+      int kind;
+      std::string c = class_ref(cv, kind);
+      int t = tmp();
+      call("phprt_cconst", {P(t), c, cstr_ptr(e.str("const")), scope_cls()});
+      return t;
+    }
+    if (k == "CLASS_NAME") {
+      const Node *cn = e.node("class");
+      if (cn && cn->is("NAME")) {
+        std::string name = cn->str("name");
+        std::string ln = lower_ascii(name);
+        if (ln != "self" && ln != "static" && ln != "parent") {
+          if (const ClassDecl *c = mod_.find_class(name)) return str(c->name);
+          return str(name[0] == '\\' ? name.substr(1) : name);
+        }
+        if (ln == "self" && lex_class()) return str(lex_class()->name);
+      }
+      int kind;
+      std::string c = class_ref(e.get("class"), kind);
+      int t = tmp();
+      call("phprt_class_name", {P(t), c});
       return t;
     }
     if (k == "ASSIGN") {
@@ -816,12 +1583,13 @@ class Fn {
       if (is_kind(lhs, "ARRAY")) {
         int val = expr(rhs);
         int t = tmp();
-        call("phprt_assign", {P(t), P(val)});
+        call("phprt_copy", {P(t), P(val)});
         destructure(*N(lhs), t);
         return t;
       }
       if (is_kind(lhs, "VAR")) {
         int val = expr(rhs);
+        Target t = target(lhs);
         int c = var(*N(lhs));
         if (val != c) call("phprt_assign", {P(c), P(val)});
         return c;
@@ -831,11 +1599,27 @@ class Fn {
       if (is_kind(rhs, "VAR")) {
         // the value is read before the element is fetched (a write may copy the array the variable shares)
         int c = tmp();
-        call("phprt_assign", {P(c), P(val)});
+        call("phprt_copy", {P(c), P(val)});
         val = c;
       }
-      call("phprt_assign", {ptr(t), P(val)});
-      return val;
+      return store(t, val);
+    }
+    if (k == "ASSIGN_REF") {
+      const Value &lhs = e.get("var");
+      const Value &rhs = e.get("expr");
+      if (!is_place(rhs)) refuse("assignment by reference of this expression", e.line);
+      // the source becomes a reference first (a later write of the target may move its array)
+      Target src = target(rhs);
+      int r = tmp();
+      call("phprt_make_ref", {P(r), ptr(src)});
+      Target dst = target(lhs);
+      if (!dst.steps.empty() && dst.steps.back().prop) {
+        call("phprt_assign_ref", {ptr(dst), P(r)});
+      } else {
+        call("phprt_assign_ref", {ptr(dst), P(r)});
+      }
+      call("phprt_release", {P(r)});
+      return is_kind(lhs, "VAR") ? var(*N(lhs)) : r;
     }
     if (k == "ASSIGN_OP") {
       const Value &lhs = e.get("var");
@@ -850,11 +1634,11 @@ class Fn {
       Target t = target(lhs);
       int val = expr(e.get("expr"));
       int rv = tmp();
-      call("phprt_assign", {P(rv), P(val)});
+      call("phprt_copy", {P(rv), P(val)});
       std::string p = ptr(t);
       call("phprt_binop", {c_int(op), p, p, P(rv)});
       int r = tmp();
-      call("phprt_assign", {P(r), p});
+      call("phprt_copy", {P(r), p});
       return r;
     }
     if (k == "BINARY_OP") {
@@ -875,10 +1659,10 @@ class Fn {
         int t = tmp();
         std::string lend = label();
         int a = quiet(e.get("left"));
-        call("phprt_assign", {P(t), P(a)});
+        call("phprt_copy", {P(t), P(a)});
         branch(call_int("phprt_isset", {P(t)}), false, lend);
         int b = expr(e.get("right"));
-        call("phprt_assign", {P(t), P(b)});
+        call("phprt_copy", {P(t), P(b)});
         put_label(lend);
         return t;
       }
@@ -912,6 +1696,7 @@ class Fn {
       else if (f == "TYPE_STRING") op = PHPOP_CAST_STRING;
       else if (f == "TYPE_BOOL") op = PHPOP_CAST_BOOL;
       else if (f == "TYPE_ARRAY") op = PHPOP_CAST_ARRAY;
+      else if (f == "TYPE_OBJECT") op = PHPOP_CAST_OBJECT;
       else refuse("the (" + lower_ascii(f.substr(5)) + ") cast", e.line);
       int a = expr(e.get("expr"));
       int t = tmp();
@@ -922,7 +1707,7 @@ class Fn {
       int op = k == "PRE_INC" ? PHPOP_PRE_INC : k == "PRE_DEC" ? PHPOP_PRE_DEC : k == "POST_INC" ? PHPOP_POST_INC
                                                                                                   : PHPOP_POST_DEC;
       const Value &tv = e.get("var");
-      if (!is_kind(tv, "VAR") && !is_kind(tv, "DIM")) refuse("++/-- of this expression", e.line);
+      if (!is_place(tv)) refuse("++/-- of this expression", e.line);
       Target tg = target(tv);
       std::string p = ptr(tg);
       if (void_ctx) {
@@ -939,17 +1724,17 @@ class Fn {
       int c = expr(e.get("cond"));
       const Value &tv = e.get("true");
       if (tv.is_null()) {  // a ?: b
-        call("phprt_assign", {P(t), P(c)});
+        call("phprt_copy", {P(t), P(c)});
         branch(call_int("phprt_truthy", {P(t)}), false, lend);
       } else {
         branch(call_int("phprt_truthy", {P(c)}), true, lelse);
         int a = expr(tv);
-        call("phprt_assign", {P(t), P(a)});
+        call("phprt_copy", {P(t), P(a)});
         jump(lend);
       }
       put_label(lelse);
       int b = expr(e.get("false"));
-      call("phprt_assign", {P(t), P(b)});
+      call("phprt_copy", {P(t), P(b)});
       put_label(lend);
       return t;
     }
@@ -965,6 +1750,12 @@ class Fn {
         int b = quiet(n->get("expr"));
         int off = expr(n->get("dim"));
         r = call_int("phprt_isset_dim", {P(b), P(off)});
+      } else if (n && (n->is("PROP") || n->is("NULLSAFE_PROP")) && n->get("prop").k == Value::Str) {
+        int b = quiet(n->get("expr"));
+        r = call_int("phprt_isset_prop", {P(b), cstr_ptr(n->str("prop")), scope_cls()});
+      } else if (n && (n->is("STATIC_PROP") || n->is("CLASS_CONST"))) {
+        int x = expr(tv);
+        r = call_int("phprt_isset", {P(x)});
       } else {
         refuse("isset() of an expression", e.line);
       }
@@ -990,12 +1781,48 @@ class Fn {
         int val = expr(x);
         call("phprt_exit", {P(val)});
       }
+      return null_value();
+    }
+    if (k == "THROW") {
+      int val = expr(e.get("expr"));
+      line("(store int @\"phprt_line\" " + c_int(e.line) + ")");
+      call("phprt_throw", {P(val)});
+      return null_value();
+    }
+    if (k == "INSTANCEOF") {
+      int val = expr(e.get("expr"));
+      const Node *cn = e.node("class");
+      std::string r;
+      if (cn && cn->is("NAME") && !is_relative_class(cn->str("name")) && !mod_.find_class(cn->str("name"))) {
+        std::string name = cn->str("name");
+        r = call_int("phprt_instanceof_name", {P(val), cstr_ptr(name[0] == '\\' ? name.substr(1) : name)});
+      } else {
+        int kind;
+        std::string c = class_ref(e.get("class"), kind);
+        r = call_int("phprt_instanceof", {P(val), c});
+      }
       int t = tmp();
-      call("phprt_set_null", {P(t)});
+      call("phprt_set_bool", {P(t), r});
       return t;
     }
+    if (k == "CLONE") {
+      int val = expr(e.get("expr"));
+      int t = tmp();
+      call("phprt_clone", {P(t), P(val), scope_cls()});
+      return t;
+    }
+    if (k == "MATCH") return match(e);
+    if (k == "CLOSURE" || k == "ARROW_FUNC") return closure(e);
     if (k == "CALL") return call_expr(e);
+    if (k == "METHOD_CALL" || k == "NULLSAFE_METHOD_CALL") return method_call(e);
+    if (k == "STATIC_CALL") return static_call(e);
+    if (k == "NEW") return new_expr(e);
     refuse_node(e);
+  }
+
+  static bool is_relative_class(const std::string &name) {
+    std::string ln = lower_ascii(name);
+    return ln == "self" || ln == "static" || ln == "parent";
   }
 
   int short_circuit(const Node &e, bool is_and) {
@@ -1017,19 +1844,34 @@ class Fn {
     for (const Value *iv : e.list()) {
       const Node *item = N(*iv);
       if (!item) refuse("an empty element in an array literal", e.line);
-      if (!item->is("ARRAY_ELEM")) refuse_node(*item);
-      if (item->flag("ARRAY_ELEM_REF")) refuse("references in an array", item->line);
       int save = ntmp_cur_;
+      if (item->is("UNPACK")) {
+        int x = expr(item->get("expr"));
+        call("phprt_array_spread", {P(t), P(x)});
+        ntmp_cur_ = save;
+        continue;
+      }
+      if (!item->is("ARRAY_ELEM")) refuse_node(*item);
       std::string key = kNullPV;
       const Value &kv = item->get("key");
       if (!kv.is_null()) {
         int kk = expr(kv);
         int kc = tmp();
-        call("phprt_assign", {P(kc), P(kk)});
+        call("phprt_copy", {P(kc), P(kk)});
         key = P(kc);
       }
-      int val = expr(item->get("value"));
-      call("phprt_array_add", {P(t), key, P(val)});
+      if (item->flag("ARRAY_ELEM_REF")) {
+        const Value &x = item->get("value");
+        if (!is_place(x)) refuse("a reference to this expression in an array", item->line);
+        Target tg = target(x);
+        int r = tmp();
+        call("phprt_make_ref", {P(r), ptr(tg)});
+        call("phprt_array_add_ref", {P(t), key, P(r)});
+        call("phprt_release", {P(r)});
+      } else {
+        int val = expr(item->get("value"));
+        call("phprt_array_add", {P(t), key, P(val)});
+      }
       ntmp_cur_ = save;
     }
     return t;
@@ -1046,71 +1888,327 @@ class Fn {
       call("phprt_dim_r", {P(t), P(b), P(kk), c_int(1)});
       return t;
     }
+    if (n && (n->is("PROP") || n->is("NULLSAFE_PROP")) && n->get("prop").k == Value::Str) {
+      int b = quiet(n->get("expr"));
+      int t = tmp();
+      call("phprt_prop_r", {P(t), P(b), cstr_ptr(n->str("prop")), scope_cls(), c_int(1)});
+      return t;
+    }
     return expr(v);
   }
 
   int coalesce_assign(const Node &e) {
     const Value &lhs = e.get("var");
-    if (!is_kind(lhs, "VAR") && !is_kind(lhs, "DIM")) refuse("?\?= of this expression", e.line);
+    if (!is_place(lhs)) refuse("?\?= of this expression", e.line);
     int t = tmp();
     std::string lend = label();
     int cur = quiet(lhs);
-    call("phprt_assign", {P(t), P(cur)});
+    call("phprt_copy", {P(t), P(cur)});
     branch(call_int("phprt_isset", {P(t)}), false, lend);
     Target tg = target(lhs);
     int val = expr(e.get("expr"));
-    call("phprt_assign", {P(t), P(val)});
-    call("phprt_assign", {ptr(tg), P(t)});
+    call("phprt_copy", {P(t), P(val)});
+    store(tg, t);
     put_label(lend);
     return t;
   }
 
-  int call_expr(const Node &e) {
-    const Node *callee = e.node("expr");
-    if (!callee || !callee->is("NAME")) refuse("calling a value (closures, callable strings)", e.line);
+  int match(const Node &e) {
+    int subj = expr(e.get("cond"));
+    int t = tmp();
+    call("phprt_copy", {P(t), P(subj)});
+    int res = tmp();
+    std::vector<const Value *> arms = exprs_of(e.get("stmts"));
+    std::vector<std::string> labels;
+    std::string ldefault, lend = label();
+    int save = ntmp_cur_;
+    for (const Value *av : arms) {
+      const Node &a = *N(*av);
+      labels.push_back(label());
+      if (a.get("cond").is_null()) {
+        ldefault = labels.back();
+        continue;
+      }
+      for (const Value *cv : N(a.get("cond"))->list()) {
+        int v = expr(*cv);
+        int r = tmp();
+        call("phprt_binop", {c_int(PHPOP_IDENTICAL), P(r), P(t), P(v)});
+        branch(call_int("phprt_truthy", {P(r)}), false, labels.back());
+        ntmp_cur_ = save;
+      }
+    }
+    if (!ldefault.empty()) {
+      jump(ldefault);
+    } else {
+      call("phprt_match_error", {P(t)});
+    }
+    for (std::size_t i = 0; i < arms.size(); ++i) {
+      put_label(labels[i]);
+      int v = expr(N(*arms[i])->get("expr"));
+      call("phprt_copy", {P(res), P(v)});
+      ntmp_cur_ = save;
+      jump(lend);
+    }
+    put_label(lend);
+    return res;
+  }
+
+  // function (...) use (...) { } and fn (...) => ...: the body is a function of its own (queued in the module); here,
+  // the closure object with its bound variables.
+  int closure(const Node &e) {
+    if (e.flag("FUNC_RETURNS_REF")) refuse("closures returning by reference", e.line);
+    if (e.flag("FUNC_GENERATOR")) refuse("generators (yield)", e.line);
+    mod_.closures.emplace_back();
+    FnDecl &c = mod_.closures.back();
+    c.kind = FnDecl::Closure;
+    c.name = c.fname = "{closure}";
+    c.ir = "php_cl_" + std::to_string(mod_.closures.size() - 1);
+    c.params = e.node("params");
+    c.ret_type = e.get("returnType");
+    c.line = e.line;
+    c.cls = lex_class();
+    c.is_static = e.flag("MODIFIER_STATIC");  // one written outside a class can still be bound to an object
+    if (e.is("ARROW_FUNC")) {
+      c.stmts = e.get("stmts");
+      std::vector<std::string> free;
+      arrow_free_vars(e, free);
+      for (const std::string &n : free) c.uses.push_back({n, false});
+    } else {
+      c.stmts = e.get("stmts");
+      if (const Node *uses = e.node("uses"))
+        for (const Value *u : uses->list()) c.uses.push_back({N(*u)->str("name"), N(*u)->flag("CLOSURE_USE_REF")});
+    }
+    int i = 0;
+    for (const Value *p : c.params->list()) {
+      if (N(*p)->flag("PARAM_REF") && i < 64) c.byref |= int64_t(1) << i;
+      ++i;
+    }
+    int t = tmp();
+    call("phprt_closure_new", {P(t), "&\"" + c.ir + "\"", c_long(c.byref), c_int(static_cast<long long>(c.uses.size())),
+                               c_int(c.is_static), c.is_static ? kNullPtr : this_obj(), scope_cls(), called_cls(),
+                               cstr_ptr(fn_info(c))});
+    for (std::size_t u = 0; u < c.uses.size(); ++u) {
+      auto it = cv_.find(c.uses[u].name);
+      if (it == cv_.end() || is_superglobal(c.uses[u].name)) refuse("the variable $" + c.uses[u].name, e.line);
+      call("phprt_closure_bind", {P(t), c_int(static_cast<long long>(u)), P(it->second), c_int(c.uses[u].byref)});
+    }
+    return t;
+  }
+
+  // ---------------------------------------------------------------- calls
+
+  // The arguments ARGS into the consecutive values from BASE. BYREF (when known) says which are by reference; with CS
+  // (a PCall resolved at run time) the runtime says it for each argument that is a variable or an element.
+  void args_into(const std::vector<const Value *> &args, int base, int64_t byref, int cs) {
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      int save = ntmp_cur_;
+      const Value &a = *args[i];
+      bool place = is_place(a) && !(is_kind(a, "VAR") && N(a)->get("name").k == Value::Str &&
+                                    (N(a)->str("name") == "this" || is_superglobal(N(a)->str("name"))));
+      if (cs >= 0 && place) {
+        std::string lval = label(), lend = label();
+        branch(call_int("phprt_call_byref", {P(cs), c_int(static_cast<long long>(i))}), true, lval);
+        Target t = target(a);
+        call("phprt_make_ref", {P(base + static_cast<int>(i)), ptr(t)});
+        ntmp_cur_ = save;
+        jump(lend);
+        put_label(lval);
+        int v = fresh(a);
+        call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+        put_label(lend);
+      } else if (cs < 0 && i < 64 && (byref >> i) & 1) {
+        if (!place) refuse("passing this expression by reference", line_of(a, 0));
+        Target t = target(a);
+        call("phprt_make_ref", {P(base + static_cast<int>(i)), ptr(t)});
+      } else {
+        int v = fresh(a);
+        call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+      }
+      ntmp_cur_ = save;
+    }
+  }
+
+  // After a call: the argument slots that may hold references are emptied.
+  void release_args(const std::vector<const Value *> &args, int base, int64_t byref, bool dynamic) {
+    for (std::size_t i = 0; i < args.size(); ++i)
+      if ((dynamic && is_place(*args[i])) || (!dynamic && i < 64 && ((byref >> i) & 1)))
+        call("phprt_release", {P(base + static_cast<int>(i))});
+  }
+
+  std::vector<const Value *> call_args(const Node &e, bool &callable_convert) {
     const Node *argl = e.node("args");
-    if (!argl || argl->is("CALLABLE_CONVERT")) refuse("first-class callables", e.line);
-    std::string name = lower_ascii(callee->str("name"));
+    callable_convert = argl && argl->is("CALLABLE_CONVERT");
+    if (!argl || callable_convert) return {};
     std::vector<const Value *> args = argl->list();
     for (const Value *a : args)
-      if (is_kind(*a, "UNPACK") || is_kind(*a, "NAMED_ARG")) refuse_node(*N(*a));
+      if (is_kind(*a, "NAMED_ARG")) refuse_node(*N(*a));
+    return args;
+  }
+
+  static bool has_unpack(const std::vector<const Value *> &args) {
+    for (const Value *a : args)
+      if (is_kind(*a, "UNPACK")) return true;
+    return false;
+  }
+
+  // A call with ...$xs among its arguments: the arguments into one array, then phprt_call_spread (values only).
+  int spread_call(int cs, const std::vector<const Value *> &args) {
+    int list = tmp();
+    call("phprt_new_array", {P(list)});
+    for (const Value *a : args) {
+      int save = ntmp_cur_;
+      if (is_kind(*a, "UNPACK")) {
+        int v = fresh(N(*a)->get("expr"));
+        call("phprt_array_spread", {P(list), P(v)});
+      } else {
+        int v = fresh(*a);
+        call("phprt_array_add", {P(list), kNullPV, P(v)});
+      }
+      ntmp_cur_ = save;
+    }
+    int ret = tmp();
+    call("phprt_call_spread", {P(cs), P(ret), P(list)});
+    after_call();
+    return ret;
+  }
+
+  // A call through a PCall resolved into CS: the arguments, the call, the result.
+  int dynamic_call(int cs, const std::vector<const Value *> &args, int base, int ret) {
+    if (has_unpack(args)) return spread_call(cs, args);
+    args_into(args, base, 0, cs);
+    call("phprt_call", {P(cs), P(ret), P(base), c_int(static_cast<long long>(args.size()))});
+    after_call();
+    release_args(args, base, 0, true);
+    return ret;
+  }
+
+  int call_expr(const Node &e) {
+    bool cc;
+    std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
+    const Node *callee = e.node("expr");
+    if (!callee || !callee->is("NAME")) {
+      // $f(...), (expr)(...)
+      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int f = fresh(e.get("expr"));
+      call("phprt_resolve_callable", {P(cs), P(f)});
+      if (cc) {
+        int t = tmp();
+        call("phprt_closure_from_call", {P(t), P(cs)});
+        return t;
+      }
+      int base = tmp_n(n ? n : 1);
+      int ret = tmp();
+      return dynamic_call(cs, args, base, ret);
+    }
+    std::string name = lower_ascii(callee->str("name"));
+    if (!name.empty() && name[0] == '\\') name = name.substr(1);
     auto fit = mod_.fns.find(name);
     auto bit = builtins().find(name);
     if (fit == mod_.fns.end() && bit == builtins().end()) refuse("the function " + name + "()", e.line);
+    if (cc) {
+      // strlen(...): a Closure of the function
+      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
+      call("phprt_resolve_callable", {P(cs), P(nm)});
+      int t = tmp();
+      call("phprt_closure_from_call", {P(t), P(cs)});
+      return t;
+    }
+    if (name == "func_get_args" || name == "func_num_args") refuse(name + "()", e.line);
+    if (has_unpack(args)) {
+      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
+      call("phprt_resolve_callable", {P(cs), P(nm)});
+      return spread_call(cs, args);
+    }
     // The arguments: N consecutive values of the frame.
-    int base = ncv_ + ntmp_cur_;
-    for (int i = 0; i < (n ? n : 1); ++i) tmp();
+    int base = tmp_n(n ? n : 1);
     int ret = tmp();
     if (fit != mod_.fns.end()) {
-      for (int i = 0; i < n; ++i) {
-        int save = ntmp_cur_;
-        int v = expr(*args[i]);
-        call("phprt_assign", {P(base + i), P(v)});
-        ntmp_cur_ = save;
-      }
-      call("php_fn_" + name, {P(ret), P(base), c_int(n)});
+      const FnDecl &f = *fit->second;
+      args_into(args, base, f.byref, -1);
+      call(f.ir, {P(ret), P(base), c_int(n), kNullPtr, kNullPtr});
+      after_call();
+      release_args(args, base, f.byref, false);
       return ret;
     }
     const BuiltinInfo &b = bit->second;
-    if (n < b.min || (b.max >= 0 && n > b.max))
-      refuse(name + "() with " + std::to_string(n) + " arguments (PHP's ArgumentCountError)", e.line);
-    for (int i = b.byref ? 1 : 0; i < n; ++i) {
-      int save = ntmp_cur_;
-      int v = expr(*args[i]);
-      call("phprt_assign", {P(base + i), P(v)});
-      ntmp_cur_ = save;
+    if (n < b.min || (b.max >= 0 && n > b.max)) {
+      // the runtime's call raises PHP's ArgumentCountError
+      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int nm = str(name);
+      call("phprt_resolve_callable", {P(cs), P(nm)});
+      return dynamic_call(cs, args, base, ret);
     }
-    if (b.byref) {
-      const Value &a0 = *args[0];
-      if (!is_kind(a0, "VAR") && !is_kind(a0, "DIM")) refuse(name + "() of a value that is not a variable", e.line);
-      int save = ntmp_cur_;
-      Target t = target(a0);
-      call("phprt_make_ref", {P(base), ptr(t)});
-      ntmp_cur_ = save;
-    }
+    static const std::set<std::string> scoped = {"usort",  "uasort", "uksort", "array_map", "array_filter",
+                                                 "array_reduce", "array_walk", "call_user_func",
+                                                 "call_user_func_array", "is_callable", "get_object_vars",
+                                                 "iterator_to_array", "constant"};
+    if (scoped.count(name)) line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + scope_cls() + ")");
+    args_into(args, base, b.byref ? 1 : 0, -1);
     call("phprt_builtin", {c_int(b.id), P(ret), P(base), c_int(n)});
+    if (scoped.count(name)) after_call();
+    release_args(args, base, b.byref ? 1 : 0, false);
     return ret;
+  }
+
+  int method_call(const Node &e) {
+    if (e.get("method").k != Value::Str) refuse("dynamic method names", e.line);
+    bool cc;
+    std::vector<const Value *> args = call_args(e, cc);
+    int n = static_cast<int>(args.size());
+    int o = expr(e.get("expr"));
+    if (e.is("NULLSAFE_METHOD_CALL")) nullsafe_check(o);
+    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    call("phprt_resolve_method", {P(cs), P(o), cstr_ptr(e.str("method")), scope_cls()});
+    if (cc) {
+      int t = tmp();
+      call("phprt_closure_from_call", {P(t), P(cs)});
+      return t;
+    }
+    int base = tmp_n(n ? n : 1);
+    int ret = tmp();
+    return dynamic_call(cs, args, base, ret);
+  }
+
+  int static_call(const Node &e) {
+    if (e.get("method").k != Value::Str) refuse("dynamic method names", e.line);
+    bool cc;
+    std::vector<const Value *> args = call_args(e, cc);
+    int n = static_cast<int>(args.size());
+    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    int kind;
+    std::string c = class_ref(e.get("class"), kind);
+    call("phprt_resolve_static", {P(cs), c, cstr_ptr(e.str("method")), this_obj(), called_cls(), scope_cls(),
+                                  c_int(kind)});
+    if (cc) {
+      int t = tmp();
+      call("phprt_closure_from_call", {P(t), P(cs)});
+      return t;
+    }
+    int base = tmp_n(n ? n : 1);
+    int ret = tmp();
+    return dynamic_call(cs, args, base, ret);
+  }
+
+  int new_expr(const Node &e) {
+    const Node *cn = e.node("class");
+    if (cn && cn->is("CLASS")) refuse("anonymous classes", e.line);
+    bool cc;
+    std::vector<const Value *> args = call_args(e, cc);
+    if (cc) refuse("new with (...)", e.line);
+    int n = static_cast<int>(args.size());
+    int obj = tmp();
+    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    int kind;
+    std::string c = class_ref(e.get("class"), kind);
+    line("(store int @\"phprt_line\" " + c_int(e.line) + ")");
+    call("phprt_resolve_new", {P(cs), P(obj), c, scope_cls()});
+    int base = tmp_n(n ? n : 1);
+    int ret = tmp();
+    dynamic_call(cs, args, base, ret);
+    return obj;
   }
 };
 
@@ -1129,29 +2227,105 @@ bool strict_types_of(const Node &d) {
   return on;
 }
 
+int64_t byref_mask(const Node *params) {
+  int64_t m = 0;
+  int i = 0;
+  for (const Value *p : params->list()) {
+    if (N(*p)->flag("PARAM_REF") && i < 64) m |= int64_t(1) << i;
+    ++i;
+  }
+  return m;
+}
+
+void check_fn_flags(const Node &s) {
+  if (s.flag("FUNC_RETURNS_REF")) refuse("functions returning by reference", s.line);
+  if (s.flag("FUNC_GENERATOR")) refuse("generators (yield)", s.line);
+}
+
+std::string class_name_of(const Value &v) {
+  std::string n = N(v)->str("name");
+  return n[0] == '\\' ? n.substr(1) : n;
+}
+
+// The members of class C with its traits' members put in (a trait's code is the class's own, as in PHP).
+void collect_members(Module &mod, ClassDecl &c, const Node &cls_node, std::set<std::string> &seen) {
+  const Node *body = cls_node.node("stmts");
+  if (!body) return;
+  for (const Value *mv : body->list()) {
+    const Node *m = N(*mv);
+    if (!m) continue;
+    if (m->is("USE_TRAIT")) {
+      if (!m->get("adaptations").is_null()) refuse("trait adaptations (insteadof, as)", m->line);
+      for (const Value *tv : N(m->get("traits"))->list()) {
+        std::string tn = class_name_of(*tv);
+        const ClassDecl *t = mod.find_class(tn);
+        if (!t || !(t->flags & PHPCLASS_TRAIT)) refuse("the trait " + tn, m->line);
+        if (seen.count(t->lname)) continue;
+        seen.insert(t->lname);
+        collect_members(mod, c, *t->node, seen);
+      }
+    } else if (m->is("METHOD") || m->is("PROP_GROUP") || m->is("CLASS_CONST_GROUP") || m->is("ENUM_CASE")) {
+      c.members.push_back(m);
+    } else {
+      refuse_node(*m);
+    }
+  }
+}
+
 }  // namespace
 
 std::string lower_module(const Node &file, const std::string &source_name) {
   if (!file.is("STMT_LIST")) throw std::runtime_error("the tree is not a file (STMT_LIST)");
   Module mod;
-  // The top level: the functions (declared before the code runs, as PHP hoists them), strict_types (only as the first
-  // statement, PHP's rule) and the code.
+  {
+    char buf[PATH_MAX];
+    mod.file = realpath(source_name.c_str(), buf) ? std::string(buf) : source_name;
+  }
+  // The top level: the functions and classes (declared before the code runs, as PHP hoists them), strict_types (only
+  // as the first statement, PHP's rule) and the code.
   std::vector<const Value *> main_body;
   bool first = true;
   for (const Value *sv : file.list()) {
     const Node *s = N(*sv);
     if (s && s->is("FUNC_DECL")) {
+      check_fn_flags(*s);
       FnDecl f;
-      f.name = s->str("name");
+      f.kind = FnDecl::Function;
+      f.name = f.fname = s->str("name");
       f.lname = lower_ascii(f.name);
+      f.ir = "php_fn_" + f.lname;
       f.params = s->node("params");
-      f.stmts = s->node("stmts");
+      f.stmts = s->get("stmts");
       f.ret_type = s->get("returnType");
       f.line = s->line;
-      if (s->flag("FUNC_RETURNS_REF")) refuse("functions returning by reference", s->line);
-      if (s->flag("FUNC_GENERATOR")) refuse("generators (yield)", s->line);
-      if (!f.params || !f.stmts) refuse("this function declaration", s->line);
+      if (!f.params) refuse("this function declaration", s->line);
+      f.byref = byref_mask(f.params);
       mod.decls.push_back(f);
+    } else if (s && s->is("CLASS")) {
+      if (s->flag("CLASS_ANONYMOUS")) refuse("anonymous classes", s->line);
+      ClassDecl c;
+      c.name = s->str("name");
+      c.lname = lower_ascii(c.name);
+      c.idx = static_cast<int>(mod.classes.size());
+      c.node = s;
+      if (s->flag("CLASS_ABSTRACT")) c.flags |= PHPCLASS_ABSTRACT;
+      if (s->flag("CLASS_FINAL")) c.flags |= PHPCLASS_FINAL;
+      if (s->flag("CLASS_INTERFACE")) c.flags |= PHPCLASS_INTERFACE;
+      if (s->flag("CLASS_TRAIT")) c.flags |= PHPCLASS_TRAIT;
+      if (s->flag("CLASS_ENUM")) c.flags |= PHPCLASS_ENUM | PHPCLASS_FINAL;
+      if (s->flag("CLASS_READONLY")) c.flags |= PHPCLASS_READONLY;
+      c.backed = !s->get("type").is_null();
+      const Node *ext = s->node("extends");
+      if (ext && ext->is("NAME")) {
+        c.parent = class_name_of(s->get("extends"));
+      } else if (ext && ext->is("NAME_LIST")) {
+        for (const Value *iv : ext->list()) c.ifaces.push_back(class_name_of(*iv));
+      }
+      if (const Node *impl = s->node("implements"))
+        for (const Value *iv : impl->list()) c.ifaces.push_back(class_name_of(*iv));
+      if (mod.class_by_name.count(c.lname)) refuse("redeclaring the class " + c.name, s->line);
+      mod.classes.push_back(c);
+      mod.class_by_name[c.lname] = &mod.classes.back();
     } else if (s && s->is("DECLARE")) {
       if (!first) refuse("declare other than strict_types at the top of the file", s->line);
       mod.strict_types = strict_types_of(*s);
@@ -1162,20 +2336,124 @@ std::string lower_module(const Node &file, const std::string &source_name) {
   }
   mod.index();
 
+  // The classes: members (traits inlined) and methods; then the order of their declaration, a parent or an interface
+  // before the classes that use it.
+  for (ClassDecl &c : mod.classes) {
+    std::set<std::string> seen;
+    collect_members(mod, c, *c.node, seen);
+    std::set<std::string> own_methods;
+    for (const Node *m : c.members)
+      if (m->is("METHOD")) own_methods.insert(lower_ascii(m->str("name")));
+    std::set<std::string> done;
+    for (const Node *m : c.members) {
+      if (!m->is("METHOD")) continue;
+      std::string ln = lower_ascii(m->str("name"));
+      if (done.count(ln)) continue;  // a class's own method is before its traits' (collect_members order)
+      if (ln == "__destruct") refuse("destructors (__destruct): the runtime never frees an object", m->line);
+      done.insert(ln);
+      check_fn_flags(*m);
+      mod.methods.emplace_back();
+      FnDecl *f = &mod.methods.back();
+      f->kind = FnDecl::Method;
+      f->fname = m->str("name");
+      f->name = c.name + "::" + f->fname;
+      f->ir = "php_m_" + std::to_string(c.idx) + "_" + ln;
+      f->params = m->node("params");
+      f->stmts = m->get("stmts");
+      f->ret_type = m->get("returnType");
+      f->line = m->line;
+      f->cls = &c;
+      f->flags = modifier_flags(*m);
+      f->is_static = f->flags & PHPM_STATIC;
+      f->is_ctor = ln == "__construct";
+      f->abstract = m->get("stmts").is_null();
+      if (f->abstract) f->flags |= PHPM_ABSTRACT;
+      f->byref = byref_mask(f->params);
+      c.methods.push_back(f);
+    }
+  }
+  std::vector<ClassDecl *> order;
+  {
+    std::map<std::string, int> state;  // 1 visiting, 2 done
+    std::function<void(ClassDecl &)> visit = [&](ClassDecl &c) {
+      int &st = state[c.lname];
+      if (st == 2) return;
+      if (st == 1) refuse("a class that extends itself (" + c.name + ")", c.node->line);
+      st = 1;
+      std::vector<std::string> deps = c.ifaces;
+      if (!c.parent.empty()) deps.push_back(c.parent);
+      for (const std::string &d : deps) {
+        auto it = mod.class_by_name.find(lower_ascii(d));
+        if (it != mod.class_by_name.end()) visit(*it->second);
+      }
+      st = 2;
+      order.push_back(&c);
+    };
+    for (ClassDecl &c : mod.classes) visit(c);
+  }
+  // mod.classes in declaration order (the IR's registration walks it)
+  {
+    std::deque<ClassDecl> sorted;
+    std::map<const ClassDecl *, ClassDecl *> moved;
+    for (ClassDecl *c : order) sorted.push_back(*c);
+    mod.classes.swap(sorted);
+    mod.class_by_name.clear();
+    for (ClassDecl &c : mod.classes) {
+      mod.class_by_name[c.lname] = &c;
+      for (FnDecl *f : c.methods) f->cls = &c;
+    }
+  }
+
   std::ostringstream fns;
-  for (const FnDecl &f : mod.decls) {
+  for (FnDecl &f : mod.decls) {
     Fn g(mod, &f);
-    fns << "\n" << g.lower(f.stmts->list());
+    std::vector<const Value *> body;
+    if (const Node *b = N(f.stmts)) body = b->list();
+    fns << "\n" << g.lower(body);
+  }
+  for (ClassDecl &c : mod.classes) {
+    if (c.flags & PHPCLASS_TRAIT) continue;
+    for (FnDecl *f : c.methods) {
+      if (f->abstract) continue;
+      Fn g(mod, f);
+      std::vector<const Value *> body;
+      if (const Node *b = N(f->stmts)) body = b->list();
+      fns << "\n" << g.lower(body);
+    }
   }
   {
-    Fn g(mod, nullptr);
-    fns << "\n" << g.lower(main_body);
+    FnDecl main;
+    main.kind = FnDecl::Main;
+    main.name = "{main}";
+    main.ir = "php_main";
+    Fn g(mod, &main);
+    fns << "\n" << g.lower(main_body, [](Fn &fn) { fn.declare_module(); });
   }
+  // the closures (lowering one may queue more)
+  for (std::size_t i = 0; i < mod.closures.size(); ++i) {
+    FnDecl &c = mod.closures[i];
+    Fn g(mod, &c);
+    std::vector<const Value *> body;
+    const Node *b = N(c.stmts);
+    if (b && b->is("STMT_LIST")) body = b->list();
+    else body.push_back(&c.stmts);
+    fns << "\n" << g.lower(body);
+  }
+
   std::ostringstream out;
   out << "(ir-module \"" << source_name << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4)"
       << " (double 8) (long_double 16)))\n";
   out << "(producer \"php\")\n";
   out << "(abi-type \"PV\" 16 8 (memory))\n";
+  out << "(global \"phprt_file\" (ptr char) 8 8 (extern))\n";
+  out << "(global \"phprt_strict\" int 4 4 (extern))\n";
+  out << "(global \"phprt_line\" int 4 4 (extern))\n";
+  out << "(global \"phprt_caller_line\" int 4 4 (extern))\n";
+  out << "(global \"phprt_scope\" (ptr char) 8 8 (extern))\n";
+  for (const ClassDecl &c : mod.classes)
+    out << "(global \"" << c.global() << "\" (ptr char) 8 8 (static) (init (zero 0 8)))\n";
+  for (const std::string &s : mod.statics)
+    out << "(global \"" << s << "\" (array 2 long) 16 8 (static) (init (zero 0 16)))\n";
   out << mod.data_text();
   out << fns.str();
   return out.str();

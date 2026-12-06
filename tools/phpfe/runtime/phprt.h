@@ -23,8 +23,19 @@ typedef struct PV {
 #define PHP_DOUBLE 5u
 #define PHP_STRING 6u
 #define PHP_ARRAY 7u
-/* Not a PHP value: the address of a variable, for a by-reference argument of a builtin (phprt_make_ref). */
-#define PHP_REF 10u
+#define PHP_OBJECT 8u
+/* A PHP reference (`&`): the payload is the address of a shared box (PRef) that holds the value. Every holder of the
+ * reference (variables, array elements, a closure's by-reference use, a static or global binding) has this PV; reading
+ * one reads the box, writing one writes the box. A temporary of the frame never keeps one past the call it is passed to. */
+#define PHP_REFERENCE 10u
+/* Not PHP values: a raw address (the runtime's own tables, foreach by reference). */
+#define PHP_PTR 11u
+
+typedef struct PObj PObj;
+typedef struct PClass PClass;
+/* Every function PHP can call: a user function, a closure's body, a method, a native method of a builtin class. SELF is
+ * the closure object (closures), $this (instance methods) or NULL; CALLED is the class static:: names (methods). */
+typedef void (*PFn)(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
 
 /* Operators of phprt_binop and phprt_unop (the front end's numbering, php_lower.cpp). */
 enum {
@@ -32,14 +43,28 @@ enum {
   PHPOP_BAND, PHPOP_BOR, PHPOP_BXOR, PHPOP_SL, PHPOP_SR,
   PHPOP_EQ, PHPOP_NE, PHPOP_IDENTICAL, PHPOP_NOT_IDENTICAL, PHPOP_LT, PHPOP_LE, PHPOP_GT, PHPOP_GE, PHPOP_SPACESHIP,
   PHPOP_NEG = 40, PHPOP_PLUS, PHPOP_BNOT, PHPOP_NOT, PHPOP_CAST_INT, PHPOP_CAST_DOUBLE, PHPOP_CAST_STRING,
-  PHPOP_CAST_BOOL, PHPOP_CAST_ARRAY,
+  PHPOP_CAST_BOOL, PHPOP_CAST_ARRAY, PHPOP_CAST_OBJECT,
   PHPOP_PRE_INC = 60, PHPOP_PRE_DEC, PHPOP_POST_INC, PHPOP_POST_DEC
 };
 
-enum { PHPTYPE_INT = 1, PHPTYPE_FLOAT, PHPTYPE_STRING, PHPTYPE_BOOL, PHPTYPE_ARRAY, PHPTYPE_MIXED, PHPTYPE_VOID };
+enum {
+  PHPTYPE_INT = 1, PHPTYPE_FLOAT, PHPTYPE_STRING, PHPTYPE_BOOL, PHPTYPE_ARRAY, PHPTYPE_MIXED, PHPTYPE_VOID,
+  PHPTYPE_CALLABLE, PHPTYPE_ITERABLE, PHPTYPE_OBJECT, PHPTYPE_CLASS /* an instance of the class named in phprt_coerce */,
+  PHPTYPE_STATIC, PHPTYPE_NULL, PHPTYPE_FALSE, PHPTYPE_TRUE
+};
 
-/* The lowered program's entry point: the top-level code of the file. */
-void php_main(PV *ret);
+/* The lowered program's entry point: the top-level code of the file (after the classes and functions are registered). */
+void php_main(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
+/* The line of the `new` or `throw` being run (an exception's getLine()), and the file (__FILE__, set by php_main). */
+extern int phprt_line;
+extern int phprt_caller_line; /* the line of the call, set by a user function's start */
+extern const char *phprt_file;
+/* declare(strict_types=1) of the file (typed properties), and the class of the code calling a builtin that takes a
+ * callback (the visibility of [$this, 'm']); set by the IR. */
+extern int phprt_strict;
+extern PClass *phprt_scope;
+/* The builtin classes; php_main calls it first. */
+void phprt_init(void);
 
 void phprt_frame_init(PV *frame, int n);
 /* Constants and unset(): the value at DST becomes null, a boolean, an integer, the double whose bits are BITS, or
@@ -50,8 +75,27 @@ void phprt_set_long(PV *dst, int64_t v);
 void phprt_set_double_bits(PV *dst, int64_t bits);
 void phprt_unset_var(PV *dst);
 void phprt_str(PV *dst, const char *bytes, int64_t len);
-/* dst = src: a copy (an array gains a reference, so a write to either copies it first). */
+/* dst = src: a copy (an array gains a reference, so a write to either copies it first). DST is a place: when it holds a
+ * reference, the value is written into the reference. */
 void phprt_assign(PV *dst, const PV *src);
+/* The temporary DST gets the value of SRC (DST is overwritten, never written through). */
+void phprt_copy(PV *dst, const PV *src);
+
+/* References. phprt_assign_ref is `$dst = &$src` for the places DST and SRC (SRC becomes a reference when it is not;
+ * DST stops being a holder of what it held). phprt_make_ref puts in the temporary SLOT a reference to the place TARGET
+ * (a by-reference argument). phprt_bind_param binds the parameter DST to the argument ARG (a reference, or a value when
+ * the caller could not pass one). phprt_release empties a place (unset, or a temporary that held a reference);
+ * phprt_frame_release releases the N variables of a frame when a function that may hold references returns. */
+void phprt_assign_ref(PV *dst, PV *src);
+void phprt_make_ref(PV *slot, PV *target);
+void phprt_bind_param(PV *dst, PV *arg);
+void phprt_release(PV *slot);
+void phprt_frame_release(PV *frame, int n);
+/* `global $name` (the variable of the top-level code, registered by phprt_global_var) and `static $x` (STORAGE is a
+ * 16-byte zeroed global of the module; phprt_static_fresh is 1 the first time, when the initializer runs). */
+void phprt_global_var(const char *name, PV *place);
+void phprt_bind_global(PV *dst, const char *name);
+int phprt_static_fresh(PV *storage);
 void phprt_binop(int op, PV *dst, const PV *a, const PV *b);
 void phprt_unop(int op, PV *dst, const PV *a);
 /* ++ and --: VAR is changed; DST (NULL when unused) gets the value before (POST) or after (PRE). */
@@ -67,29 +111,151 @@ void phprt_echo(const PV *v);
  * nor fails on a missing key or a non-array. phprt_isset_dim is isset(CONTAINER[KEY]). */
 void phprt_new_array(PV *dst);
 void phprt_array_add(PV *arr, const PV *key, const PV *val);
+void phprt_array_add_ref(PV *arr, const PV *key, PV *ref);
+void phprt_array_spread(PV *arr, const PV *src);
 PV *phprt_dim_w(PV *container, const PV *key);
+/* CONTAINER[KEY] = V (offsetSet for an ArrayAccess object); KEY NULL appends. */
+void phprt_dim_assign(PV *container, const PV *key, const PV *v);
 void phprt_dim_r(PV *dst, const PV *container, const PV *key, int quiet);
 int phprt_isset_dim(const PV *container, const PV *key);
 void phprt_unset_dim(PV *container, const PV *key);
 
+/* foreach by reference: ITER gets the address of the place SUBJECT (an array, separated), phprt_fe_fetch_ref binds VAL
+ * to the next element (made a reference). */
+void phprt_fe_reset_ref(PV *iter, PV *pos, PV *subject);
+int phprt_fe_fetch_ref(PV *iter, PV *pos, PV *key, PV *val);
 /* foreach by value: ITER gets the array (a reference to it), POS its position. phprt_fe_fetch returns 0 at the end, else
  * assigns the next value to VAL and its key to KEY (when not NULL) and returns 1. */
 void phprt_fe_reset(PV *iter, PV *pos, const PV *subject);
 int phprt_fe_fetch(PV *iter, PV *pos, PV *key, PV *val);
 
 /* Calls. phprt_check_args raises PHP's ArgumentCountError when fewer than REQUIRED arguments were passed to the user
- * function NAME. phprt_make_ref puts the address of TARGET in SLOT (a by-reference argument of a builtin).
- * phprt_builtin runs builtin ID of tools/phpfe/php_builtins.inc. */
+ * function NAME. phprt_builtin runs builtin ID of tools/phpfe/php_builtins.inc. phprt_variadic collects the arguments
+ * from FIRST on into an array (a variadic parameter). */
 void phprt_check_args(const char *name, int nargs, int required, int total);
-void phprt_make_ref(PV *slot, PV *target);
+void phprt_variadic(PV *dst, PV *args, int nargs, int first);
+/* The user functions, for callables ('name', call_user_func, ...): registered by php_main before the code runs. BYREF has
+ * bit I set when parameter I is by reference. */
+void phprt_reg_fn(const char *name, PFn fn, int64_t byref, const char *info);
 /* A declared parameter or return type (TYPE: PHPTYPE_*), with NULLABLE for ?T: V is coerced in place as PHP's weak mode
  * does (STRICT: strict_types=1, where only int to float widens), or the TypeError is raised. ARGNO 0 is the return value
  * of FNAME; else PNAME is the parameter. */
 void phprt_coerce(PV *v, int type, int nullable, int strict, const char *fname, int argno, const char *pname);
+/* The same for a type the IR cannot pass as one number: TYPES is the type's text as PHP prints it (`?Foo`, `int|string`,
+ * `A&B`), checked by the runtime. */
+void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int argno, const char *pname);
 void phprt_builtin(int id, PV *ret, PV *args, int nargs);
 /* exit/die: STATUS NULL is exit with no argument; a string is printed, an integer is the status. */
 void phprt_exit(const PV *status);
-/* A runtime error: `PHP Fatal error:  Uncaught KIND: MESSAGE` on stderr, status 255 (as the CLI with display_errors off). */
-void phprt_fatal(const char *kind, const char *msg);
+/* A runtime error: throws a new exception of class KIND (Error, TypeError, ...) with MESSAGE. Uncaught, it prints
+ * `PHP Fatal error:  Uncaught KIND: MESSAGE in FILE:LINE` and the trace lines on stderr, status 255 (as the CLI with
+ * display_errors off). */
+__attribute__((noreturn)) void phprt_fatal(const char *kind, const char *msg);
+
+/* ---------------------------------------------------------------- calls through values
+ * A call whose function is known only when it runs (a closure, a callable, a method) is resolved into a PCall that
+ * the IR keeps in three temporaries of its frame (PHPRT_CALL_SLOTS), then run with its arguments. */
+typedef struct PCall {
+  PFn fn;          /* NULL: builtin BUILTIN */
+  PObj *self;
+  PClass *called;
+  int64_t byref;   /* bit I: parameter I by reference */
+  int32_t builtin;
+  int32_t flags;
+  const char *name;
+} PCall;
+#define PHPRT_CALL_SLOTS 3
+/* $f(...), call_user_func: a closure, 'name', 'Class::method', [obj, 'm'], [Class, 'm'], an object with __invoke. */
+void phprt_resolve_callable(PCall *c, const PV *callable);
+/* $obj->name(...) (SCOPE: the class of the code, for visibility; NULLSAFE: ?-> with a null object makes no call). */
+void phprt_resolve_method(PCall *c, const PV *obj, const char *name, PClass *scope);
+/* CLS::name(...); THIS: $this of the caller (a non-static method called as parent::m() keeps it); KIND: 0 a class by
+ * name, 1 self, 2 parent, 3 static (forwarding the called class CALLED). */
+void phprt_resolve_static(PCall *c, PClass *cls, const char *name, PObj *self, PClass *called, PClass *scope, int kind);
+/* new CLS(...): DST gets the object; C resolves its constructor (a call of nothing when the class has none). */
+void phprt_resolve_new(PCall *c, PV *dst, PClass *cls, PClass *scope);
+int phprt_call_byref(const PCall *c, int i);
+void phprt_call(PCall *c, PV *ret, PV *args, int nargs);
+/* f(...$xs): the call with the arguments listed by the array LIST. */
+void phprt_call_spread(PCall *c, PV *ret, const PV *list);
+
+/* ---------------------------------------------------------------- closures */
+/* function (...) use (...) { }: DST gets the closure of FN; NUSES values are bound with phprt_closure_bind (BYREF: VAL
+ * is a place, bound by reference). In the closure's body, phprt_closure_use copies or binds use I into SLOT;
+ * phprt_closure_this gives $this. NAME is {closure}. */
+/* INFO, for var_dump: the bound variables' names, '|', the parameters ("&$b" by reference, "$c?" optional), each
+ * list separated by spaces. */
+void phprt_closure_new(PV *dst, PFn fn, int64_t byref, int nuses, int is_static, PObj *self, PClass *scope, PClass *called,
+                       const char *info);
+void phprt_closure_bind(PV *clo, int i, PV *val, int byref);
+void phprt_closure_use(PObj *self, int i, PV *slot);
+PObj *phprt_closure_this(PObj *self);
+/* The class context of the code of a closure: its scope (self::, visibility) and called class (static::). */
+PClass *phprt_closure_scope(PObj *self);
+PClass *phprt_closure_called(PObj *self);
+/* strlen(...), $o->m(...), A::m(...): the callable C (resolved) as a Closure. */
+void phprt_closure_from_call(PV *dst, PCall *c);
+
+/* ---------------------------------------------------------------- classes and objects */
+/* Class declarations, at start-up (php_main): phprt_class_begin creates the class NAME (FLAGS: PHPCLASS_*), extending
+ * PARENT (NULL: none) and implementing the interfaces of phprt_class_iface; the members follow, then phprt_class_end
+ * links it (inherits from the parent, checks abstract methods). Constant expressions of members (defaults, constants)
+ * are evaluated after every class is declared: phprt_class_const_set, phprt_class_prop_default. */
+enum { PHPCLASS_ABSTRACT = 1, PHPCLASS_FINAL = 2, PHPCLASS_INTERFACE = 4, PHPCLASS_TRAIT = 8, PHPCLASS_ENUM = 16,
+       PHPCLASS_READONLY = 32 };
+enum { PHPM_PUBLIC = 1, PHPM_PROTECTED = 2, PHPM_PRIVATE = 4, PHPM_STATIC = 8, PHPM_ABSTRACT = 16, PHPM_FINAL = 32,
+       PHPM_READONLY = 64 };
+PClass *phprt_class_begin(const char *name, const char *parent, int flags);
+void phprt_class_iface(PClass *cls, const char *iface);
+void phprt_class_method(PClass *cls, const char *name, PFn fn, int flags, int64_t byref, const char *info);
+/* A property: TYPE is its declared type's text (NULL: none; a typed property starts uninitialized). */
+void phprt_class_prop(PClass *cls, const char *name, int flags, const char *type);
+void phprt_class_prop_default(PClass *cls, const char *name, const PV *v);
+void phprt_class_const(PClass *cls, const char *name, int flags);
+void phprt_class_const_set(PClass *cls, const char *name, const PV *v);
+void phprt_class_case(PClass *cls, const char *name);
+void phprt_class_case_set(PClass *cls, const char *name, const PV *v);
+void phprt_class_end(PClass *cls);
+/* An enum's cases(), from() and tryFrom() (BACKED). */
+void phprt_enum_methods(PClass *cls, int backed);
+/* The class NAME (Error "Class "NAME" not found" when there is none); the parent of CLS. */
+PClass *phprt_class(const char *name);
+PClass *phprt_class_parent(PClass *cls);
+/* The class of the object in V (static::class, $obj::CONST); its name as a string. */
+PClass *phprt_class_of(const PV *v);
+void phprt_class_name(PV *dst, PClass *cls);
+void phprt_set_obj(PV *dst, PObj *o);
+/* Properties: phprt_prop_r reads OBJ->NAME into DST (QUIET for ?? and isset); phprt_prop_w gives the place for a
+ * write (OBJ is a place: an undefined or null variable is an Error); phprt_prop_assign writes V (with the property's
+ * type and readonly checks) and gives the value written. SCOPE is the class of the code (visibility). */
+void phprt_prop_r(PV *dst, const PV *obj, const char *name, PClass *scope, int quiet);
+PV *phprt_prop_w(PV *obj, const char *name, PClass *scope);
+void phprt_prop_assign(PV *dst, PV *obj, const char *name, const PV *v, PClass *scope);
+int phprt_isset_prop(const PV *obj, const char *name, PClass *scope);
+void phprt_unset_prop(PV *obj, const char *name, PClass *scope);
+/* Static properties and class constants of CLS. */
+PV *phprt_sprop(PClass *cls, const char *name, PClass *scope);
+void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope);
+int phprt_instanceof(const PV *v, PClass *cls);
+/* instanceof NAME with a class that may not exist (false then). */
+int phprt_instanceof_name(const PV *v, const char *name);
+void phprt_clone(PV *dst, const PV *v, PClass *scope);
+
+/* ---------------------------------------------------------------- exceptions */
+/* try: phprt_try_push gives the jmp_buf the IR calls _setjmp on (a throw returns there with 1, the handler popped);
+ * phprt_try_pop pops it when the try block ends. phprt_throw throws the object V (TypeError when it is not a
+ * Throwable). In a catch: phprt_exc_is tests the exception against a class name, phprt_exc_take moves it into DST (the
+ * catch variable, or a temporary kept for a finally), phprt_rethrow throws it again. */
+void *phprt_try_push(void);
+void phprt_try_pop(void);
+void phprt_throw(const PV *v);
+int phprt_exc_is(const char *cls);
+void phprt_exc_take(PV *dst);
+void phprt_rethrow(const PV *v);
+/* A match without an arm for V: UnhandledMatchError. */
+void phprt_match_error(const PV *v);
+/* Constants: define() and const NAME = ...; phprt_constant reads one (Error "Undefined constant" when missing). */
+void phprt_define(const char *name, const PV *v);
+void phprt_constant(PV *dst, const char *name);
 
 #endif /* NFCXX_PHPRT_H */
