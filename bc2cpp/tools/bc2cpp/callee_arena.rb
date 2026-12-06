@@ -179,8 +179,9 @@ module CalleeArena
       }
       [[gnu::noinline]] inline void bc2cpp_loop_root(mrb_value v, mrb_state* M) { bc2cpp_root(M, v); }
       // The exit of a direct `X_impl`: drop the arena to the entry index `ai`, keep the recorded roots above it (moved
-      // down, in order), then root the result.
-      [[gnu::noinline]] inline mrb_value bc2cpp_arena_exit(mrb_state* M, int ai, mrb_value v) {
+      // down, in order), then root the result. The result comes first: a body's last call leaves it in the first
+      // argument register, so a call site only loads `ai`.
+      [[gnu::noinline]] inline mrb_value bc2cpp_arena_exit(mrb_state* M, mrb_value v, int ai) {
         mrb_gc* gc = &M->gc;
         int top = gc->arena_idx;
         if (top <= ai) return v;
@@ -196,8 +197,8 @@ module CalleeArena
   # The lines wrap_code adds around a body. KeepSummary blanks LAMBDA before reading the body (its brace-init rule).
   # The lambda is always inlined: an out-of-line body is a new symbol, which the device's QSPI placement does not list.
   LAMBDA = '[&]() __attribute__((always_inline)) -> mrb_value {'
-  OPEN = "  int bc2cpp_ai = M->gc.arena_idx;\n  return bc2cpp_arena_exit(M, bc2cpp_ai, #{LAMBDA}\n"
-  CLOSE = "  }());\n"
+  OPEN = "  int bc2cpp_ai = M->gc.arena_idx;\n  return bc2cpp_arena_exit(M, #{LAMBDA}\n"
+  CLOSE = "  }(), bc2cpp_ai);\n"
   # What makes a body's arena growth unbounded: a loop, or a call that may run compiled or Ruby code.
   # A declared-return guard's `X_impl` only calls its body, `X_impl_unguarded` (DECLARED_RETURN_GUARD).
   RUNS_CODE = /\bgoto[ ]L\w+;|\bwhile\b|\bfor[ ]\(|_impl\(|_impl_unguarded\(|_direct\(|owner_call|funcall|bc2cpp_send|yield|

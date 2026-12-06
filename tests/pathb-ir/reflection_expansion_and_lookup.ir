@@ -1,5 +1,6 @@
 (ir-module "reflection_expansion_and_lookup.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
 (abi-type "_ZZ4mainEUlvE_" 8 8 (leaf 0 l))
+(abi-type "P" 12 4 (leaf 0 w) (leaf 4 w) (leaf 8 w))
 (abi-type "_ZSt17integral_constantIbLb0EE" 1 1 (empty))
 (abi-type "_ZSt17integral_constantIbLb1EE" 1 1 (empty))
 (abi-type "__nfcxx_ld" 16 16 (memory))
@@ -511,6 +512,8 @@
 (global "_ZTVNSt7__cxx1115numpunct_bynameIcEE" (const (array 9 (const long))) 72 8 (extern))
 (global "_ZTVNSt7__cxx1115numpunct_bynameIwEE" (const (array 9 (const long))) 72 8 (extern))
 (global "_ZTVN10__cxxabiv115__forced_unwindE" (const (array 5 (const long))) 40 8 (extern))
+(global "_ZN6Holder4madeE" int 4 4 (weak) (init
+    (scalar 0 int (const int 0))))
 (global "_ZNSt17integral_constantIbLb1EE5valueE" (const bool) 1 1 (weak) (init
     (scalar 0 bool (const bool 0x1))))
 (global "_ZNSt17integral_constantIbLb0EE5valueE" (const bool) 1 1 (weak) (init
@@ -2806,7 +2809,10 @@
   (slot "tmp.2" (ptr (const (struct "_ZNSt4meta6__impl15replicator_typeIJ__REFL__L5Color0E__ENDREFL____REFL__LS2_1E__ENDREFL____REFL__LS2_2E__ENDREFL__EEE"))) 8 8)
   (slot "tmp.3" (struct "_ZZ4mainEUlvE_") 8 8)
   (slot "tmp.4" (struct "_ZZ4mainEUlvE_") 8 8)
-  (slot "tmp.5" int 4 4)
+  (slot "tmp.5" (struct "P") 12 4)
+  (slot "tmp.6" (struct "Holder") 12 4)
+  (slot "tmp.7" (struct "P") 12 4)
+  (slot "tmp.8" int 4 4)
   (store int $"r" (const int 0))
   (store int $"a" (const int 1))
   (let %0 (ptr int) (offset $"a" 4))
@@ -2970,12 +2976,35 @@
         (block
           (return (const int 4))))))
   (block
-    (let %54 int (load int $"r"))
-    (let %55 int (wadd int %54 (const int 2)))
-    (store int $"tmp.5" %55)
+    (store int $"tmp.5" (const int 1))
+    (let %54 (ptr int) (offset $"tmp.5" 4))
+    (store int %54 (const int 2))
+    (let %55 (ptr int) (offset $"tmp.5" 8))
+    (store int %55 (const int 3))
+    (copy 12 $"tmp.7" $"tmp.5")
+    (eval (call void &"_ZN6HolderC1E1P" $"tmp.6" (byval (struct "P") $"tmp.7")))
+    (let %56 (ptr int) (offset $"tmp.6" 8))
+    (let %57 int (load int %56))
+    (let %58 bool (ne int %57 (const int 3)))
+    (let %59 bool (const bool 1))
+    (if %58
+      (then)
+      (else
+        (let %60 int (load int @"_ZN6Holder4madeE"))
+        (let %61 bool (ne int %60 (const int 1)))
+        (set %59 %61)))
+    (if %59
+      (then
+        (block
+          (block
+            (return (const int 5)))))))
+  (block
+    (let %62 int (load int $"r"))
+    (let %63 int (wadd int %62 (const int 2)))
+    (store int $"tmp.8" %63)
     (block
-      (let %56 int (load int $"tmp.5"))
-      (return %56))))
+      (let %64 int (load int $"tmp.8"))
+      (return %64))))
 
 (function "_Z11sum_membersI1PEiRKT_"
   (ret int)
@@ -5121,6 +5150,32 @@
   (let %2 (ptr int) (offset %1 20))
   (let %3 int (load int %2))
   (let %4 int (call int &"pthread_setcanceltype" %3 (null (ptr int))))
+  (return))
+
+(function "_ZN6HolderC1E1P"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "Holder")))) (param %1 "q" (byval (struct "P"))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "Holder"))) 8 8)
+  (store (ptr (struct "Holder")) $"tmp" %0)
+  (let %2 (ptr (struct "Holder")) (load (ptr (struct "Holder")) $"tmp"))
+  (nonnull %2)
+  (copy 12 %2 %1)
+  (let %3 int (load int @"_ZN6Holder4madeE"))
+  (let %4 int (wadd int %3 (const int 1)))
+  (store int @"_ZN6Holder4madeE" %4)
+  (return))
+
+(function "_ZN6HolderC2E1P"
+  (ret void)
+  (params (param %0 "tmp" (const (ptr (struct "Holder")))) (param %1 "tmp" (byval (struct "P"))))
+  (weak)
+  (slot "tmp" (const (ptr (struct "Holder"))) 8 8)
+  (slot "tmp.1" (struct "P") 12 4)
+  (store (ptr (struct "Holder")) $"tmp" %0)
+  (let %2 (ptr (struct "Holder")) (load (ptr (struct "Holder")) $"tmp"))
+  (copy 12 $"tmp.1" %1)
+  (eval (call void &"_ZN6HolderC1E1P" %2 (byval (struct "P") $"tmp.1")))
   (return))
 
 (function "_ZNKSt17integral_constantIbLb1EEcvbEv"

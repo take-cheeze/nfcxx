@@ -65,15 +65,16 @@ What it registers, from reflection alone:
 | a class declared in a class | registered, with its members, in the outer class's namespace (`Inventory::Slot`) when it is public |
 | `RegisterObjectType(name, sizeof, flags)` | a value type: `asOBJ_VALUE`; the `asOBJ_APP_CLASS_*` traits as `asGetTypeTraits<T>()` computes them (not constexpr in `angelscript.h`, so computed again); `asOBJ_POD` for a trivially copyable and destructible class; `asOBJ_APP_CLASS_ALLFLOATS` or `_ALLINTS` from the leaf members (bases and member classes flattened), which the x64 native calls need to pass and return a small class in registers as g++ does. A class annotated `[[=nfcasbind::ref]]`: `asOBJ_REF`; `[[=nfcasbind::nocount]]`: `asOBJ_REF \| asOBJ_NOCOUNT` |
 | `asBEHAVE_ADDREF`, `asBEHAVE_RELEASE` | a `ref` class's `add_ref()`/`release()` (or `AddRef()`/`Release()`, its own or a base's), registered with the type name so that any declaration can take `T &inout` |
-| `RegisterObjectProperty` | public non-static data members with a script type, at `offset_of`, those of public non-virtual bases too (at the base's offset plus the member's); a pointer to a `nocount` class is a handle property |
-| `RegisterObjectMethod` | public member functions, a base's too unless the class declares one of the same name (as C++ hides it), each overload through `&[:m:]` converted to a member pointer of the class (the conversion adds a base's offset; a virtual function still dispatches); `const` kept; `get_x()`/`set_x()` as the accessors of the property `x`; operators as `opAdd`, `opSub`, `opNeg`, `opMul`, `opDiv`, `opMod`, `opAnd`, `opOr`, `opXor`, `opShl`, `opShr`, `opCom`, `opPreInc`, `opPreDec`, `opEquals`, the compound assignments (`opAddAssign` ... `opShrAssign`), `opIndex`, `opCall`; postfix `++`/`--` as `opPostInc`/`opPostDec` (through a wrapper passing the `int`); conversion functions as `opImplConv` (`opConv` when `explicit`), to a pointer as `opImplCast`/`opCast` |
+| `RegisterObjectProperty` | public non-static data members with a script type, at `offset_of`, those of public non-virtual bases too (at the base's offset plus the member's); a pointer to a `nocount` class is a handle property. A member of a virtual base has no fixed offset: it is a pair of property accessors (`int get_id() const property`, `void set_id(int) property`, by value, no setter for a `const` one) through a wrapper (`field_access`) |
+| `RegisterObjectMethod` | public member functions, a base's too unless the class declares one of the same name (as C++ hides it), each overload through `&[:m:]` converted to a member pointer of the class (the conversion adds a base's offset; a virtual function still dispatches), or, for a member of a virtual base (which has no such conversion), through a wrapper called with the object first (`prefix_method`), the counting behaviours too; a virtual base shared by several bases (a diamond) gives its members once; `const` kept; `get_x()`/`set_x()` as the accessors of the property `x`; operators as `opAdd`, `opSub`, `opNeg`, `opMul`, `opDiv`, `opMod`, `opAnd`, `opOr`, `opXor`, `opShl`, `opShr`, `opCom`, `opPreInc`, `opPreDec`, `opEquals`, the compound assignments (`opAddAssign` ... `opShrAssign`), `opIndex`, `opCall`; postfix `++`/`--` as `opPostInc`/`opPostDec` (through a wrapper passing the `int`); conversion functions as `opImplConv` (`opConv` when `explicit`), to a pointer as `opImplCast`/`opCast` |
 | `opCmp` | a value type for which `std::three_way_comparable<T>` holds: `a <=> b` as -1, 0 or 1 (the script's `<`, `<=`, `>`, `>=`); else one with `<`: from `a < b` and `b < a` |
 | free operators | an operator function of the namespace whose first operand is a bound value type: a method of it called with the object first (`asCALL_CDECL_OBJFIRST`, through a wrapper, so the function can take it by value); otherwise, whose last is: the reversed method (`opMul_r`, `asCALL_CDECL_OBJLAST`) |
 | `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
 | `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
 | copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
-| `opImplCast`, `opCast` | between a reference type and a public base of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
+| `opImplCast`, `opCast` | between a reference type and a public base (virtual too) of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
+| nested namespaces | `bind_namespace<^^game>` binds the namespaces declared in `game` too, each into the script namespace of its name under the engine's default namespace (`game::geo::Point` is `geo::Point`, or `app::geo::Point` when bound with `app` as the default namespace); an unnamed namespace's members with those of the namespace around it; one annotated `[[=nfcasbind::skip]]` is left out. All names are registered before any member, across the namespaces. A declaration names a class or enum of a namespace under the bound one by its script namespace in full (`type_name` marks the C++ namespace, and `qualify` rewrites it at registration time, when the default namespace is known: AngelScript resolves a qualified name from the global namespace, not from the current one, and takes no leading `::`), and other ones by their plain name. In `array<T>` the name stays plain (AngelScript takes no qualified subtype there), so an array of a type of another namespace is found only from that namespace or one inside it |
 | `RegisterGlobalProperty` | the namespace's variables with a script type (`const` kept), and objects of a `nocount` class |
 | conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view`, `std::vector<T>` or `std::function` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
 | `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`, registered once), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running; a script exception is passed on to the calling script |
@@ -97,13 +98,24 @@ its message callback says why.
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
 member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
 and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
-C function pointer; `std::function` is mapped), a `std::function` result or data member, nested namespaces, virtual
-bases, garbage collected types (`asOBJ_GC`), and the generic calling convention (`asCALL_GENERIC`, for targets without
-AngelScript's native calls).
+C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
+virtual base, and garbage collected types (`asOBJ_GC`). An inline namespace is a script namespace like any other (P2996 has no query for
+it).
+
+The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
+native calls do not support), every registration, the wrappers' too, is `asCALL_GENERIC` through `gen<F, K>`
+(`gen_method<T, F>` for a member function), which reads each argument from the `asIScriptGeneric` (in place, by the
+address a reference or handle argument holds, or the object the engine made for one passed by value), calls the same
+function a native registration would, and stores the result (a reference or handle by address, so an auto handle `T@+`
+is counted as for a native call; a value constructed in the return location). `NFCASBIND_FN(cdecl_, (&f))` gives the
+same pair of arguments (function pointer, calling convention) for a registration of one's own
+(`RegisterGlobalFunction("void print(const string &in)", NFCASBIND_FN(cdecl_, (&print)))`).
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
-Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds four
-programs with nfcxx on both backends against it and compares their output. `tests/angelscript/game.cpp`
+Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds five programs with nfcxx on both
+backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
+generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
 a static member), an overload set, a renamed method, a non-POD class with a `std::string` member and a nested class
 member, a `&out` parameter, free functions, the script's writes seen by the host, and the skipped class, skipped,
@@ -119,7 +131,10 @@ class; a value type with two bases, the second at a non-zero offset, copied by t
 `tests/angelscript/calls.cpp` (`calls.expected.txt`): `std::function` parameters given script functions and lambdas
 (`int(int)`, a `std::string` and a value class in and out), one kept by the host and called later, a funcdef shared by
 two functions; default arguments on a free function, a method, a static member function, a value type's constructor and
-a reference type's factory. It reports SKIP
+a reference type's factory. `tests/angelscript/spaces.cpp` (`spaces.expected.txt`): nested namespaces bound twice (into
+the global namespace and into `app`), types of a sibling, child and parent namespace in fields, methods, constructors, a
+free operator, a funcdef and a base class, an unnamed namespace; a diamond of virtual bases with the shared base's field
+as accessors, its methods and counting through wrappers, and handle casts to and from it. It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way
@@ -152,7 +167,15 @@ now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them. `nfcasbind` 
    (with `name_of` returning a `std::string`, so not a constant on its own) made the lambda an immediate function ("attempt
    to access run-time storage" for `e`): `consteval_failure` (`exprutil.c`) escalated before it asked whether the call was
    an argument of an enclosing call. Such a call is now left pending, as in a function that cannot escalate; it does not
-   escalate when the enclosing immediate invocation folds (P2564R3), and still does when it is left unfolded.
+   escalate when the enclosing immediate invocation folds (P2564R3), and still does when it is left unfolded. Not in a
+   consteval function, though: there no call is an immediate invocation, the enclosing call is not folded, and the
+   pending failure was left for the next elided copy constructor (`Holder(P q) : p(q)` reported "call to consteval
+   function `return_type_of` did not produce a valid constant expression" for an unrelated `return_type_of(f)` in a
+   consteval function earlier in the file). Nor after the arguments of an outermost call: the pending failure is kept
+   only for an enclosing constructor call that may be elided (`scan_ctor_arguments`), and nothing else consumed it, so
+   `template for (... : std::define_static_array(parameters_of(F)))` in one function template and `new (p) R(f())` in
+   another gave the same error; `scan_call_arguments` (`expr.c`) drops it there
+   (`tests/cases/reflection_pending_consteval_failure.cpp`).
 6. **Open: an unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct
    game::<unnamed>` with no counterpart in the source (at the line of a class with a `std::string` member);
    `has_identifier` filters it. Not reproduced in isolation.

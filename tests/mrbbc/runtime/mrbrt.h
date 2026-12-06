@@ -219,6 +219,10 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
+/* Proc#arity (which 0), parameters (1) and lambda? (2), and Method#arity and parameters, from the lowered module's parameter
+ * lists (bshapes: mrbbc_blk_shapes, a line per block; mshapes: mrbbc_meth_shapes, a line per method; mrb_lower.cpp's
+ * param_shape). */
+void mrbbc_proc_query(MV *dst, const MV *recv, int which, const char *bshapes, const char *mshapes);
 /* argv[0][] and argv[0][argv[1], ..., argv[argc]] for a count no builtin [] takes (0, or 3 and more): a Proc's or a Method's
  * call; ArgumentError for an Array, a String or a Hash, NoMethodError for any other value. */
 void mrbbc_aref_any(MV *dst, MV *argv, long argc);
@@ -682,6 +686,8 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
 void mrbbc_setconst(const MV *target, const char *name, const MV *val);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
+/* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
+void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);

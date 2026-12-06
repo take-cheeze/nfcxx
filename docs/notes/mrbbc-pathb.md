@@ -271,6 +271,25 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+
+`Proc#parameters`, `Proc#lambda?` and the other parameter queries (see "Blocks"; one census run before and after): 15156
+refusals in 5153 functions before, 15150 in 5152 after (mruby core 1024 to 1018: the five `parameters` calls of
+`lib/service/` and `lib/route_matcher.rb`, whose `ordinary_params_allowed?` now lowers whole, and `lambda?` in
+`lib/validators/stripped_length_validator.rb`; route_matcher's is `request.parameters`, a Rails request's, which the closed
+world answers with NoMethodError as for any other builtin name on a value it does not have); 183 files without a refusal either way. The census had no `proc` or `arity` refusal
+left. The `each_with_index` Enumerator fix changes no refusal (it was a wrong result, not a refusal).
+
+Then the last two own forms and the one file the emitter did not compile: a rescue around a `begin ... ensure`
+(`lib/backup_restore/creator.rb`'s add_path_to_archive; the ensure's host, see "Ensure with rescues"), a class opened in a
+`class << self` body (`lib/freedom_patches/translate_accelerator.rb`'s `I18n::MissingTranslation`; see "Classes"), and a
+Range whose right end spans lines (`lib/discourse_webauthn/registration_service.rb`, `auth_data[a..(\n b - 1\n)]`: the
+emitter's RANGE_INC takes the line of the last node its right end entered, as the fork's codegen_dot2 does; golden snippets
+and snapshot entries checked against the fork's mrbc). Before (one census run, same tree without them): 1059 of 1060 files
+compiled, 183 without a refusal; 15156 refusals in 5153 of 15662 functions: 2 own forms, 1024 mruby core, 2569 CRuby core,
+9194 Discourse, 2367 external (mrbbc's own: 1026). After: all 1060 files compiled, 183 without a refusal; 15167 refusals in
+5153 of 15669 functions (registration_service.rb's 7, with 13 refusals of Discourse's, CRuby's and the gems' methods): 0 own
+forms, 1024 mruby core, 2570 CRuby core, 9203 Discourse, 2370 external (mrbbc's own: 1024). add_path_to_archive now stops
+at the archive's `add_directory`, `add_file` and Set#add; translate_accelerator.rb has no refusal of mrbbc's own.
 Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
 compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
 option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
@@ -1310,9 +1329,21 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   body: literals, calls on other receivers, constant reads, and blocks that do not use self. What acts on self is refused
   in the body and in the blocks it makes (`sclass_self_op`): a self call other than those above (named in the refusal:
   `include`, `delegate`, `define_method`, `private :name`, ...), `self` itself, instance and class variables (the
-  singleton class's own), a class or module opened in it, a nested `class <<`, `undef`, `super`, and a constant of the
+  singleton class's own), a nested `class <<`, `undef`, `super`, and a constant, a class or a module of the
   `class << obj` of an object. `sclass_body_more.rb`, `sclass_alias_redefine.rb`, `rterr/sclass_*` and `err/sclass_*`
   check it.
+- A class or module opened in a `class << self` body of a class or module (`CLASS`/`MODULE`, then the `EXEC` of its body
+  unless it is empty; translate_accelerator.rb's `class MissingTranslation` in `I18n`'s) belongs to the singleton class
+  (`mrbbc_class_singleton`): a constant of it (`MClass.sconsts`), named as CRuby 4.0 names it, `#<Class:0x...>::Name` (the
+  singleton class is anonymous to `name`; the address here is the outer class's, CRuby's is the singleton class's), which
+  `name`, `inspect`, `to_s` and an error's class give, and a class nested in it is `#<Class:0x...>::Name::Inner`. It is
+  registered under that full name only, so a plain read of `Name` outside the body's lexical scope (another method of the
+  outer class, the top level) is CRuby's NameError, while the body, the methods and blocks defined in it and the class's
+  own body and methods read it: their lexical scopes are `Outer::<<` and `Outer::<<::Name`, which `getconst_lex_walk` resolves
+  through the outer class's sconsts (`scope_class`): the class's constants and nested classes, then the singleton class's
+  constants, then Outer's scopes, then the innermost class's ancestors. Opening it again in another `class << self` body
+  reopens it (a class of the name that is a module, or another superclass, is the TypeError). A `class A::B` with a cbase
+  there is any class body's. `sclass_class.rb` checks it, `err/sclass_object_class.rb` the object's `class << obj`.
 - A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
   splat included (an instance's self gives NoMethodError).
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
@@ -1481,6 +1512,20 @@ instance method or a builtin; a singleton method's is NotImplementedError), `rec
 lowered; `==` and Hash keys compare the receiver (identity) and the body, so optcarrot's `@peeks[peek] ||= peek` finds the
 Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was equal to any Proc). Tests:
 `method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
+
+`Proc#arity`, `Proc#parameters`, `Proc#lambda?`, `Method#arity` and `Method#parameters` (`mrbbc_proc_query`) read the
+parameter lists of the program's blocks and methods, which the lowering writes as two data items when the program makes
+one of these calls (`param_shapes_data`: `mrbbc_blk_shapes`, a line per block number, `mrbbc_meth_shapes`, a line per
+method number; each line `L` for a lambda's or a method's, `P` for a proc's, then the kind and name of each parameter
+from the ENTER's aspec and the local names, the keywords from the body's KARG and KEY_P). The arity is CRuby's: min is
+the required parameters plus one for any required keyword, max the required and optional ones plus one for any keyword,
+unlimited with a rest; a lambda or a method gives min when min == max, a proc min when max is limited, else -min-1
+(`proc { |x = 1| }` is 0, `lambda { |x = 1| }` -1). A proc lists its required parameters as `:opt`; an anonymous `*`,
+`**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
+strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
+`[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
+`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
@@ -2020,6 +2065,20 @@ CRuby's where the pinned mruby differs or has no such method):
   `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
   before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+- The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
+  `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
+  index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,
+  `find_index`, `count`, `all?`, `any?`, `none?`, `one?`, `take_while` and `uniq` yield them as several values (a `|x|`
+  block gets the element, `|*x|` both, a lambda of one parameter raises ArgumentError), where `select`, `reject`, `find`,
+  `sort_by`, `group_by`, `each_with_object`, `inject`, ... pack them into the pair (as an Array's yield does). The Array
+  is marked (`GCHdr.multi`: an each_with_index's pairs, or to_enum's values when every yield gave two or more), and the
+  first group's iterators on a marked Array (`mrbbc_iter`'s map, each, flat_map, filter_map, any?, all? and take_while,
+  `mrbbc_blk_misc`'s count, none? and uniq, `mrbbc_find_index_blk`) wrap the block in a spreading closure
+  (`enum_multi_block`; `Clo.spread`), whose yield hands the pair's items to the block as its arguments. `each` gives the
+  elements (each_with_index's receiver, an equal Array); `to_a` gives an unmarked copy. Before, `%w[x y].each_with_index.map
+  { |x| x }` gave the pairs (CRuby: `["x", "y"]`). `enum_multi_values.rb`, `rterr/enum_multi_lambda.rb` (CRuby's output,
+  `.want`). The other blockless forms (`each_slice`, `each_char`, the fused `with_index`) yield one value or yield the two
+  already.
 
 The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
 
@@ -2075,8 +2134,8 @@ closed default proc are lowered here too. A block call's fall-through out of a p
 exit trampoline, as every other exit does.
 
 Nested rescue regions are lowered (see "Nested rescue" below), and so are an `ensure` with further rescues ("Ensure with
-rescues"). Still refused: a `retry` out of a rescue clause inside an ensure, a rescue whose body holds an ensure, and catch
-tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+rescues"; a rescue whose body holds an ensure is the ensure's host there). Still refused: a `retry` out of a rescue clause
+inside an ensure, two ensures in one catch table, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
 `ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ### Ensure jumps
@@ -2117,9 +2176,32 @@ the frame roots both records. A jump out of an extra region inside a base one go
 checked as the base region's own exits are (held jumps included); the ensure clause's exit check runs before a region that
 starts right after the clause is entered. Covered by tests/mrbbc/lower/ensure_mixed_rescue.rb (a rescue in an ensure's body,
 one in its clause, rescues in the body and in the clause of a rescue inside an ensure, rescues before and after, `return`,
-`next` and `break` across them, in methods and blocks) and rterr/ensure_mixed_uncaught.rb. Refused: a rescue whose body holds
-an ensure ("a rescue across the regions of an ensure" or "around the clauses of an ensure"), a rescue whose clause end is not
-known, and a bare `raise` in the rescue clause of a rescue inside an ensure with another rescue in that clause.
+`next` and `break` across them, in methods and blocks) and rterr/ensure_mixed_uncaught.rb.
+
+A rescue around the whole ensure (`begin; begin b ensure e end; rescue; h; end`, a method's or a block's own rescue around a
+`begin ... ensure`, or the main program's) is the ensure's host: the smallest extra rescue whose region holds every base
+region and the ensure clause up to the end of its RAISEIF. The base regions become the host's children, so the ensure's
+machinery runs in the host's region function instead of the function's own code: the base regions' protect calls and their
+dispatch (retpend set on a return, a held break or next, or a block's pending return or break), the ensure clause with its
+EXCEPT, RAISEIF and pending-exit checks, and the held jumps (`pend_leave_check`, which with a host runs right after the
+clause's RAISEIF, as the clause's exit may be the host's end, in its parent's code). The host and the extra regions around it
+(the carriers) reach the function's records through their own record, 120 bytes instead of 96: retpend, rdata and rerr at
+96, 104 and 112, and retval and rethome at 72 and 80 as before, which replace the `$"..."` tokens of the region function's
+code; the function's frame still roots the error records. A raise in the ensure's body runs the clause in the host, whose
+RAISEIF raises out of the host to the outer rescue's handler; a raise in the clause itself does the same; a return leaves the
+host with status 1 after the clause (the value already in ret), and a held break or next whose target is outside the host
+leaves through the host's trampolines; the outer rescue's `retry` enters the host again (and so the base regions, retpend
+cleared). With a host every jump is nested mode's, and a jump out of a base region is still checked by `base_exit_ok`. `$!` in
+the clause of an extra rescue of a block's ensure (whose own clause does not track `$!`) is lowered, as that clause pushes and
+pops its exception. Covered by tests/mrbbc/lower/rescue_around_ensure.rb (methods and the main program: a raise in the body
+caught after the ensure ran once, a raise in the clause, return, break and next through the clause with the rescue around,
+held jumps leaving the rescue's region in a loop, retry, an else clause, a rescue inside the ensure with one around both, an
+unmatched outer rescue, two rescues around) and rescue_around_ensure_block.rb (the same in blocks, a return from the block
+through both, and an ensure inside a rescue inside a block run by a method's ensure). Refused: a rescue that crosses the base
+regions without holding them ("a rescue across the regions of an ensure") or that holds only part of the ensure's clauses
+("around the clauses of an ensure"), a rescue whose clause end is not known, a bare `raise` in the rescue clause of a rescue
+inside an ensure with another rescue in that clause, and two ensures in one catch table (an ensure inside a rescue inside an
+ensure in one method, err/ensure_rescue_ensure.rb: the ensure's records, regions and exit checks are one set per function).
 
 ### Nested rescue
 

@@ -54,12 +54,19 @@
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
+# enum_multi_values and rterr/enum_multi_lambda are CRuby's run and error (mruby yields an each_with_index Enumerator's pair as
+# two values to select and find too); proc_arity is CRuby's run (the pinned mruby lists a proc's required parameters as
+# req and has no Method#parameters).
 # class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 # return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
 # define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
 # class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 # define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 # differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
+# rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
+# error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
+# nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
+# pinned mruby has no Module#name (CRuby names a class of a singleton class "#<Class:0x...>::Name"; the test normalizes the address).
 # clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
 # keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
 # select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).

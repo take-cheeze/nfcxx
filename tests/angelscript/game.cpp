@@ -90,7 +90,7 @@ int main()
   asIScriptEngine *e = asCreateScriptEngine();
   e->SetMessageCallback(asFUNCTION(message), nullptr, asCALL_CDECL);
   RegisterStdString(e);
-  e->RegisterGlobalFunction("void print(const string &in)", asFUNCTION(print), asCALL_CDECL);
+  e->RegisterGlobalFunction("void print(const string &in)", NFCASBIND_FN(cdecl_, (&print))); // generic with NFCASBIND_GENERIC
 
   int failed = nfcasbind::bind_namespace<^^game>(e);
   std::printf("registration failures: %d\n", failed);
