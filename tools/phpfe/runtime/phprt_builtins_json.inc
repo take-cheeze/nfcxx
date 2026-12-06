@@ -135,6 +135,7 @@ static int json_value(Buf *b, const PV *v0, int64_t flags, int depth);
 /* An array as a list or an object; KEYS NULL: an object's visible properties already collected in A. */
 static int json_container(Buf *b, PArr *a, int64_t flags, int depth, int as_object) {
   int64_t count = 0;
+  int ok = 1;
   for (int64_t e = 0; e < a->n; e++)
     if (a->vals[e].tag != PHP_UNDEF) count++;
   if (!as_object) {
@@ -167,11 +168,14 @@ static int json_container(Buf *b, PArr *a, int64_t flags, int depth, int as_obje
       }
       buf_puts(b, (flags & JSON_PRETTY_PRINT) ? ": " : ":");
     }
-    if (!json_value(b, &a->vals[e], flags, depth + 1)) return 0;
+    if (!json_value(b, &a->vals[e], flags, depth + 1)) {
+      if (!(flags & JSON_PARTIAL_OUTPUT_ON_ERROR)) return 0;
+      ok = 0;  /* the value was written as its substitute (0 or null): go on */
+    }
   }
   if (count) json_nl(b, flags, depth);
   buf_puts(b, as_object ? "}" : "]");
-  return 1;
+  return ok;
 }
 
 static int json_value(Buf *b, const PV *v0, int64_t flags, int depth) {
@@ -190,6 +194,8 @@ static int json_value(Buf *b, const PV *v0, int64_t flags, int depth) {
         return 0;
       }
       fmt_double(d, 17, 1, t);
+      for (char *e = t; *e; e++)
+        if (*e == 'E') *e = 'e';  /* smart_str_append_double: json's exponent is lowercase */
       buf_puts(b, t);
       if ((flags & JSON_PRESERVE_ZERO_FRACTION) && !strpbrk(t, ".eE")) buf_puts(b, ".0");
       return 1;

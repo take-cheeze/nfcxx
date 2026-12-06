@@ -866,6 +866,7 @@ static int cmp_bytes(const PStr *a, const PStr *b) {
 static int cmp_num_str(const PV *n, const PStr *s) {
   int64_t l;
   double d;
+  if (n->tag == PHP_DOUBLE && isnan(dbl(n))) return 1;  /* NAN does not compare */
   int k = numeric_str(s->s, s->len, &l, &d, NULL);
   if (k == 2 && n->tag == PHP_LONG) return n->v == l ? 0 : n->v < l ? -1 : 1;
   if (k) return cmp_d(num_d(n), k == 2 ? (double)l : d);
@@ -924,7 +925,11 @@ int compare(const PV *a0, const PV *b0) {
   if (ta == PHP_NULL && tb == PHP_STRING) return str(b)->len ? -1 : 0;
   if (ta == PHP_STRING && tb == PHP_NULL) return str(a)->len ? 1 : 0;
   if ((ta == PHP_LONG || ta == PHP_DOUBLE) && tb == PHP_STRING) return cmp_num_str(a, str(b));
-  if (ta == PHP_STRING && (tb == PHP_LONG || tb == PHP_DOUBLE)) return -cmp_num_str(b, str(a));
+  if (ta == PHP_STRING && (tb == PHP_LONG || tb == PHP_DOUBLE)) {
+    /* NAN does not compare: 1 whichever side it is on, so <, <=, > and >= are all false */
+    if (tb == PHP_DOUBLE && isnan(dbl(b))) return 1;
+    return -cmp_num_str(b, str(a));
+  }
   if (ta < PHP_TRUE) return phprt_truthy(b) ? -1 : 0;
   if (ta == PHP_TRUE) return phprt_truthy(b) ? 0 : 1;
   if (tb < PHP_TRUE) return phprt_truthy(a) ? 1 : 0;
@@ -1004,13 +1009,24 @@ static const char *op_text(int op) {
 static int64_t int_operand(const PV *v, int op, const PV *a, const PV *b) {
   if (deref(v)->tag == PHP_ARRAY)
     fatalf("TypeError", "Unsupported operand types: %s %s %s", type_name(deref(a)), op_text(op), type_name(deref(b)));
-  if (deref(v)->tag == PHP_STRING) {
+  v = deref(v);  /* a global of the main script is a reference */
+  if (v->tag == PHP_STRING) {
     int64_t l;
     double d;
     int trailing;
     if (!numeric_str(str(v)->s, str(v)->len, &l, &d, &trailing))
       fatalf("TypeError", "Unsupported operand types: %s %s %s", type_name(deref(a)), op_text(op), type_name(deref(b)));
     if (trailing) warnf("A non-numeric value encountered");
+    if (numeric_str(str(v)->s, str(v)->len, &l, &d, NULL) == 1 && !(isfinite(d) && d == floor(d) && fabs(d) < 9.2e18))
+      deprecatedf("Implicit conversion from float-string \"%.*s\" to int loses precision", (int)str(v)->len,
+                  str(v)->s);
+  } else if (deref(v)->tag == PHP_DOUBLE) {
+    double d = dbl(deref(v));
+    if (!(isfinite(d) && d == floor(d) && fabs(d) < 9.2e18)) {
+      char buf[64];
+      fmt_double(d, 17, 1, buf);
+      deprecatedf("Implicit conversion from float %s to int loses precision", buf);
+    }
   }
   return get_long(v);
 }
@@ -1069,8 +1085,18 @@ void phprt_binop(int op, PV *dst, const PV *a, const PV *b) {
     case PHPOP_BAND:
     case PHPOP_BOR:
     case PHPOP_BXOR: {
-      if (deref(a)->tag == PHP_STRING && deref(b)->tag == PHP_STRING)
-        phprt_fatal("Error", "bitwise operators on two strings are not supported by the PHP front end");
+      if (deref(a)->tag == PHP_STRING && deref(b)->tag == PHP_STRING) {
+        /* bytewise: & and ^ as long as the shorter string, | as long as the longer */
+        const PStr *x = str(deref(a)), *y = str(deref(b));
+        if (op != PHPOP_BOR && x->len > y->len) { const PStr *t = x; x = y; y = t; }
+        if (op == PHPOP_BOR && x->len < y->len) { const PStr *t = x; x = y; y = t; }
+        PStr *o = new_str(x->s, x->len);
+        for (int64_t i = 0; i < y->len && i < x->len; i++)
+          o->s[i] = (char)(op == PHPOP_BAND ? (x->s[i] & y->s[i]) : op == PHPOP_BOR ? (x->s[i] | y->s[i])
+                                                                                    : (x->s[i] ^ y->s[i]));
+        set_pstr(&r, o);
+        break;
+      }
       int64_t x = int_operand(a, op, a, b), y = int_operand(b, op, a, b);
       set_long(&r, op == PHPOP_BAND ? (x & y) : op == PHPOP_BOR ? (x | y) : (x ^ y));
       break;

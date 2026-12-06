@@ -1,0 +1,1 @@
+- phpfe: `% & | ^ << >>` with a string operand in top-level code no longer throw TypeError; `& | ^` on two strings work bytewise; NAN compared with a string is false for `< <= > >=`; the "Implicit conversion from float to int loses precision" deprecation for those operators; json_encode writes a lowercase exponent and keeps going with JSON_PARTIAL_OUTPUT_ON_ERROR.

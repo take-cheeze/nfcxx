@@ -110,6 +110,16 @@ module. The file's top-level code is `php_file_ID`, the one exported name, run w
 - **Operations** on values are runtime calls (`phprt_binop`, `phprt_unop`, `phprt_incdec`, `phprt_dim_r`,
   `phprt_prop_r`, ...). `phprt_line` follows the statement being run, for the file and line errors and new exceptions
   name.
+- **Inline paths.** The common scalar cases of some of those calls are spelled in IR, in front of the call, which
+  stays for every other case, so the results (overflow to float, `% 0`, NAN, references, strings) are still the
+  runtime's: `+ - *` and the comparisons of two integers (`*` only for factors in [-2^31, 2^31), `+ -` with the
+  overflow test of the result), and an ordering of two integers as the condition of `if`, `while`, `for` and `?:`
+  branches on the comparison itself. In loops, and in every function declared with an `int` or `float` parameter or
+  return type, also `/`, `%`, `& | ^`, `== != === !==`, float and mixed int/float arithmetic and comparisons, `++`/`--`
+  of an integer below its limit, truthiness of booleans and integers, copies and assignments of scalars, setting an
+  integer, and a parameter or return value checked against `int`, `float`, `string` or `array` that already has that
+  type. The inline code costs size, so code run once (most of a framework) keeps the calls; the IR of a Laravel
+  class grows by about 6%.
 - **Evaluation order** follows the Zend compiler where it shows: a variable operand is read when the operator runs (in
   `$i + $i++` the left operand sees the increment, as in php), the offsets of an assignment target are evaluated
   before the value, and the element is fetched for writing after it.

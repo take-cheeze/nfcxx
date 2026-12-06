@@ -1130,6 +1130,269 @@ class Fn {
   }
   void jump(const std::string &l) { line("(goto \"" + l + "\")"); }
 
+
+  // ---------------------------------------------------------------- inline fast paths
+  //
+  // An operator on two integers (the common case of loops and counters) runs inline: the tags are checked, the
+  // operation is done on the payloads, and any other case (another type, a reference, an overflow that PHP turns into
+  // a float) calls the runtime as before. The results are the runtime's, so this changes no behaviour.
+
+  // A label that is not a join of PHP lines (both paths reach it with the same phprt_line).
+  void raw_label(const std::string &l) { line("(label \"" + l + "\")"); }
+  std::string tag_at(const std::string &p) {
+    std::string r = reg();
+    line("(let " + r + " int (load int " + p + "))");
+    return r;
+  }
+  std::string long_at(const std::string &p) {
+    std::string a = reg(), r = reg();
+    line("(let " + a + " (ptr long) (offset " + p + " 8))");
+    line("(let " + r + " long (load long " + a + "))");
+    return r;
+  }
+  // goto L unless the value at P has tag TAG.
+  void guard_tag(const std::string &p, unsigned tag, const std::string &l) {
+    std::string t = tag_at(p), c = reg();
+    line("(let " + c + " bool (ne int " + t + " " + c_int(static_cast<long long>(tag)) + "))");
+    line("(if " + c + " (then (goto \"" + l + "\")))");
+  }
+  void goto_if(const std::string &cond, const std::string &l) { line("(if " + cond + " (then (goto \"" + l + "\")))"); }
+  std::string op2(const char *o, const char *type, const std::string &a, const std::string &b, const char *rt = nullptr) {
+    std::string r = reg();
+    line("(let " + r + " " + (rt ? rt : type) + " (" + o + " " + type + " " + a + " " + b + "))");
+    return r;
+  }
+  void put_long(const std::string &p, const std::string &v) {
+    line("(store long " + p + " " + c_long(PHP_LONG) + ")");
+    std::string a = reg();
+    line("(let " + a + " (ptr long) (offset " + p + " 8))");
+    line("(store long " + a + " " + v + ")");
+  }
+  void put_bool(const std::string &p, const std::string &b) {
+    std::string w = reg(), t = reg();
+    line("(let " + w + " long (iconv long " + b + "))");
+    line("(let " + t + " long (wadd long " + w + " " + c_long(PHP_FALSE) + "))");
+    line("(store long " + p + " " + t + ")");
+  }
+  // goto L when the long X is outside [-2^31, 2^31) (a product of two such values cannot overflow).
+  void guard_half(const std::string &x, const std::string &l) {
+    std::string s = op2("wadd", "long", x, c_long(2147483648LL));
+    goto_if(op2("le.u", "long", c_long(4294967296LL), s, "bool"), l);
+  }
+
+  // The value at P as a double register: an integer is converted; goto L for any other type.
+  std::string num_at(const std::string &p, const std::string &l) {
+    std::string pa = reg(), r = reg(), lend = label(), lint = label();
+    line("(let " + pa + " (ptr double) (offset " + p + " 8))");
+    line("(let " + r + " double (load double " + pa + "))");
+    std::string t = tag_at(p);
+    goto_if(op2("eq", "int", t, c_int(PHP_DOUBLE), "bool"), lend);
+    goto_if(op2("ne", "int", t, c_int(PHP_LONG), "bool"), l);
+    std::string x = long_at(p), f = reg();
+    line("(let " + f + " double (i2f double " + x + "))");
+    line("(set " + r + " " + f + ")");
+    raw_label(lend);
+    (void)lint;
+    return r;
+  }
+  void put_double(const std::string &p, const std::string &v) {
+    line("(store long " + p + " " + c_long(PHP_DOUBLE) + ")");
+    std::string a = reg();
+    line("(let " + a + " (ptr double) (offset " + p + " 8))");
+    line("(store double " + a + " " + v + ")");
+  }
+  std::string not_bool(const std::string &b) {
+    std::string i = reg(), r = reg();
+    line("(let " + i + " int (iconv int " + b + "))");
+    line("(let " + r + " bool (eq int " + i + " (const int 0)))");
+    return r;
+  }
+
+  // DST = A op B, with an inline path when both are integers (and for arithmetic and comparisons, numbers).
+  void binop_at(int op, const std::string &dst, const std::string &a, const std::string &b) {
+    bool arith = op == PHPOP_ADD || op == PHPOP_SUB || op == PHPOP_MUL;
+    bool bits = op == PHPOP_BAND || op == PHPOP_BOR || op == PHPOP_BXOR;
+    bool ident = op == PHPOP_IDENTICAL || op == PHPOP_NOT_IDENTICAL;
+    bool cmp = op == PHPOP_EQ || op == PHPOP_NE || ident || op == PHPOP_LT || op == PHPOP_LE || op == PHPOP_GT ||
+               op == PHPOP_GE;
+    bool div = op == PHPOP_DIV, mod = op == PHPOP_MOD;
+    bool order = op == PHPOP_LT || op == PHPOP_LE || op == PHPOP_GT || op == PHPOP_GE;
+    // outside loops (code run once is most of a program) only the integer path of arithmetic and ordering
+    if ((!arith && !bits && !cmp && !div && !mod) || no_inline_ || (hot_ == 0 && !arith && !order)) {
+      call_out("phprt_binop", {c_int(op), dst, a, b});
+      return;
+    }
+    bool flt = hot_ > 0 && (arith || div || (cmp && !ident));  // a float path
+    std::string lslow = label(), ldone = label(), lflt = label();
+    std::string miss = flt ? lflt : lslow;
+    if (!div) {
+      guard_tag(a, PHP_LONG, miss);
+      guard_tag(b, PHP_LONG, miss);
+      std::string x = long_at(a), y = long_at(b);
+      if (arith) {
+        std::string r;
+        if (op == PHPOP_MUL) {
+          guard_half(x, lslow);
+          guard_half(y, lslow);
+          r = op2("wmul", "long", x, y);
+        } else {
+          r = op2(op == PHPOP_ADD ? "wadd" : "wsub", "long", x, y);
+          // add: overflow when both operands differ in sign from the result; sub: when x, y differ and x, r differ
+          std::string m = op == PHPOP_ADD ? op2("and", "long", op2("xor", "long", x, r), op2("xor", "long", y, r))
+                                          : op2("and", "long", op2("xor", "long", x, y), op2("xor", "long", x, r));
+          goto_if(op2("lt.s", "long", m, c_long(0), "bool"), lslow);
+        }
+        put_long(dst, r);
+      } else if (mod) {
+        // % 0 throws, % -1 is 0 (and INT64_MIN % -1 would trap): the runtime's
+        goto_if(op2("le.u", "long", op2("wadd", "long", y, c_long(1)), c_long(1), "bool"), lslow);
+        put_long(dst, op2("crem", "long", x, y));
+      } else if (bits) {
+        put_long(dst, op2(op == PHPOP_BAND ? "and" : op == PHPOP_BOR ? "or" : "xor", "long", x, y));
+      } else {
+        std::string c;
+        switch (op) {
+          case PHPOP_EQ: case PHPOP_IDENTICAL: c = op2("eq", "long", x, y, "bool"); break;
+          case PHPOP_NE: case PHPOP_NOT_IDENTICAL: c = op2("ne", "long", x, y, "bool"); break;
+          case PHPOP_LT: c = op2("lt.s", "long", x, y, "bool"); break;
+          case PHPOP_LE: c = op2("le.s", "long", x, y, "bool"); break;
+          case PHPOP_GT: c = op2("lt.s", "long", y, x, "bool"); break;
+          default: c = op2("le.s", "long", y, x, "bool"); break;
+        }
+        put_bool(dst, c);
+      }
+      jump(ldone);
+    }
+    if (flt) {
+      raw_label(lflt);
+      if (div) {
+        // an integer quotient is the runtime's (int when exact): one operand must be a float here
+        std::string ta = tag_at(a), tb = tag_at(b);
+        std::string bothint = op2("and", "bool", op2("eq", "int", ta, c_int(PHP_LONG), "bool"),
+                                  op2("eq", "int", tb, c_int(PHP_LONG), "bool"));
+        goto_if(bothint, lslow);
+      }
+      std::string x = num_at(a, lslow), y = num_at(b, lslow);
+      if (arith || div) {
+        if (div) goto_if(op2("eq", "double", y, "(const double 0)", "bool"), lslow);
+        const char *o = op == PHPOP_ADD ? "fadd" : op == PHPOP_SUB ? "fsub" : op == PHPOP_MUL ? "fmul" : "fdiv";
+        put_double(dst, op2(o, "double", x, y));
+      } else {
+        // IEEE comparisons are PHP's for floats: NAN compares false, and != is the negation of ==
+        std::string c;
+        switch (op) {
+          case PHPOP_EQ: c = op2("eq", "double", x, y, "bool"); break;
+          case PHPOP_NE: c = not_bool(op2("eq", "double", x, y, "bool")); break;
+          case PHPOP_LT: c = op2("lt.f", "double", x, y, "bool"); break;
+          case PHPOP_LE: c = op2("le.f", "double", x, y, "bool"); break;
+          case PHPOP_GT: c = op2("lt.f", "double", y, x, "bool"); break;
+          default: c = op2("le.f", "double", y, x, "bool"); break;
+        }
+        put_bool(dst, c);
+      }
+      jump(ldone);
+    }
+    raw_label(lslow);
+    call_out("phprt_binop", {c_int(op), dst, a, b});
+    raw_label(ldone);
+  }
+
+  // ++/-- of the value at P (DST: the result, or the null PV for none), inline for an integer not at its limit.
+  void incdec_at(int op, const std::string &p, const std::string &dst) {
+    std::string lslow = label(), ldone = label();
+    bool inc = op == PHPOP_PRE_INC || op == PHPOP_POST_INC;
+    guard_tag(p, PHP_LONG, lslow);
+    std::string x = long_at(p);
+    goto_if(op2("eq", "long", x, inc ? "(const long 9223372036854775807)" : "(const long -9223372036854775808)", "bool"),
+            lslow);
+    std::string n = op2(inc ? "wadd" : "wsub", "long", x, c_long(1));
+    put_long(p, n);
+    if (dst != kNullPV) put_long(dst, op == PHPOP_PRE_INC || op == PHPOP_PRE_DEC ? n : x);
+    jump(ldone);
+    raw_label(lslow);
+    call("phprt_incdec", {c_int(op), p, dst});
+    raw_label(ldone);
+  }
+
+  // Runtime calls with an inline path for scalars: the fast case is spelled in IR, the rest calls the runtime.
+  bool inline_call(const std::string &fn, const std::vector<std::string> &args) {
+    if (no_inline_) return false;
+    if (fn != "phprt_coerce" && hot_ == 0) return false;  // outside loops: the smaller call
+    if (fn == "phprt_set_long" && args.size() == 2) {
+      // the destination may be a reference (set_long writes through it)
+      std::string lslow = label(), ldone = label();
+      std::string t = tag_at(args[0]);
+      goto_if(op2("eq", "int", t, c_int(PHP_REFERENCE), "bool"), lslow);
+      put_long(args[0], args[1]);
+      jump(ldone);
+      raw_label(lslow);
+      call_out(fn, args);
+      raw_label(ldone);
+      return true;
+    }
+    if ((fn == "phprt_copy" || fn == "phprt_assign") && args.size() == 2) {
+      // a scalar source (undef, null, bool, int, float) is its 16 bytes; phprt_assign also writes through a reference
+      std::string lslow = label(), ldone = label();
+      std::string ts = tag_at(args[1]);
+      goto_if(op2("lt.u", "int", c_int(PHP_DOUBLE), ts, "bool"), lslow);
+      if (fn == "phprt_assign") goto_if(op2("eq", "int", tag_at(args[0]), c_int(PHP_REFERENCE), "bool"), lslow);
+      std::string pv = reg(), pd = reg(), v = reg();
+      line("(let " + pv + " (ptr long) (offset " + args[1] + " 8))");
+      line("(let " + v + " long (load long " + pv + "))");
+      line("(let " + pd + " (ptr long) (offset " + args[0] + " 8))");
+      std::string tl = reg();
+      line("(let " + tl + " long (iconv long " + ts + "))");
+      line("(store long " + args[0] + " " + tl + ")");
+      line("(store long " + pd + " " + v + ")");
+      jump(ldone);
+      raw_label(lslow);
+      call_out(fn, args);
+      raw_label(ldone);
+      return true;
+    }
+    if (fn == "phprt_coerce" && args.size() == 7) {
+      unsigned tag = args[1] == c_int(PHPTYPE_INT) ? PHP_LONG : args[1] == c_int(PHPTYPE_FLOAT) ? PHP_DOUBLE
+                     : args[1] == c_int(PHPTYPE_STRING) ? PHP_STRING : args[1] == c_int(PHPTYPE_ARRAY) ? PHP_ARRAY : 0;
+      if (!tag) return false;
+      std::string ldone = label();
+      goto_if(op2("eq", "int", tag_at(args[0]), c_int(static_cast<long long>(tag)), "bool"), ldone);
+      call_out(fn, args);
+      raw_label(ldone);
+      return true;
+    }
+    return false;
+  }
+  bool no_inline_ = false;
+  int hot_ = 0;  // loops being lowered
+
+  // The truth of the value at P as an int register, inline for booleans and integers.
+  std::string truthy_at(const std::string &p) {
+    if (hot_ == 0 || no_inline_) return call_int("phprt_truthy", {p});
+    std::string r = reg(), lslow = label(), ldone = label(), lint = label();
+    line("(let " + r + " int (const int 0))");
+    std::string t = tag_at(p);
+    std::string lt = reg();
+    line("(let " + lt + " bool (ne int " + t + " " + c_int(PHP_LONG) + "))");
+    // a boolean: tag - FALSE
+    std::string u = op2("wsub", "int", t, c_int(PHP_FALSE));
+    goto_if(op2("le.u", "int", u, c_int(1), "bool"), lint);
+    goto_if(lt, lslow);
+    std::string x = long_at(p);
+    std::string nz = op2("ne", "long", x, c_long(0), "bool");
+    std::string zi = reg();
+    line("(let " + zi + " int (iconv int " + nz + "))");
+    line("(set " + r + " " + zi + ")");
+    jump(ldone);
+    raw_label(lint);
+    line("(set " + r + " " + u + ")");
+    jump(ldone);
+    raw_label(lslow);
+    std::string s = call_int("phprt_truthy", {p});
+    line("(set " + r + " " + s + ")");
+    raw_label(ldone);
+    return r;
+  }
+
   // The address of value I of the frame.
   std::string P(int i) {
     std::string r = reg();
@@ -1138,6 +1401,10 @@ class Fn {
   }
 
   void call(const std::string &fn, const std::vector<std::string> &args) {
+    if (inline_call(fn, args)) return;
+    call_out(fn, args);
+  }
+  void call_out(const std::string &fn, const std::vector<std::string> &args) {
     std::string s = "(eval (call void &\"" + fn + "\"";
     for (const std::string &a : args) s += " " + a;
     line(s + "))");
@@ -1360,8 +1627,12 @@ class Fn {
     if (d_->params) params = d_->params->list();
     int required = 0;
     bool variadic = false;
+    // a function declared with int or float types is numeric code: all of it gets the inline paths
+    auto numeric = [](const TypeDecl &t) { return t.type == PHPTYPE_INT || t.type == PHPTYPE_FLOAT; };
+    if (numeric(ret_)) hot_ = 1;
     for (std::size_t i = 0; i < params.size(); ++i) {
       const Node &p = *N(*params[i]);
+      if (numeric(parse_type(p.get("type"), p.line, false, d_->cls))) hot_ = 1;
       if (p.flag("PARAM_VARIADIC")) variadic = true;
       else if (p.get("default").is_null()) required = static_cast<int>(i) + 1;
     }
@@ -1504,6 +1775,13 @@ class Fn {
     const Node &s = *sp;
     int save = ntmp_cur_;
     at_line(s.line);
+    // the statements of a loop are where the inline copies pay for their size
+    struct Hot {
+      int &n;
+      bool on;
+      ~Hot() { if (on) --n; }
+    } hot{hot_, s.is("WHILE") || s.is("DO_WHILE") || s.is("FOR") || s.is("FOREACH")};
+    if (hot.on) ++hot_;
     if (s.is("STMT_LIST")) {
       stmts(sv);
     } else if (s.is("ECHO")) {
@@ -1544,7 +1822,7 @@ class Fn {
       loops_.pop_back();
       put_label(lcont);
       int v = expr(s.get("cond"));
-      branch(call_int("phprt_truthy", {P(v)}), false, ltop);
+      branch(truthy_at(P(v)), false, ltop);
       put_label(lend);
     } else if (s.is("FOR")) {
       std::string ltop = label(), lcont = label(), lend = label();
@@ -1589,7 +1867,7 @@ class Fn {
         int v = expr(c.get("cond"));
         int r = tmp();
         call("phprt_binop", {c_int(PHPOP_EQ), P(r), P(t), P(v)});
-        branch(call_int("phprt_truthy", {P(r)}), false, labels.back());
+        branch(truthy_at(P(r)), false, labels.back());
         ntmp_cur_ = case_save;
       }
       jump(ldefault.empty() ? lend : ldefault);
@@ -1849,8 +2127,36 @@ class Fn {
 
   // goto L when E is falsy.
   void cond_false(const Value &e, const std::string &l) {
+    const Node *n = N(e);
+    if (n && n->is("BINARY_OP") && !no_inline_) {
+      const std::string f = n->flag_text();
+      int op = f == "BINARY_IS_SMALLER" ? PHPOP_LT : f == "BINARY_IS_SMALLER_OR_EQUAL" ? PHPOP_LE
+               : f == "BINARY_IS_GREATER" ? PHPOP_GT : f == "BINARY_IS_GREATER_OR_EQUAL" ? PHPOP_GE : 0;
+      if (op) {
+        // an ordering of two integers branches on the comparison itself
+        int a = expr(n->get("left"));
+        int b = expr(n->get("right"));
+        std::string pa = P(a), pb = P(b), lslow = label(), lcont = label();
+        guard_tag(pa, PHP_LONG, lslow);
+        guard_tag(pb, PHP_LONG, lslow);
+        std::string x = long_at(pa), y = long_at(pb), c;
+        if (op == PHPOP_LT) c = op2("lt.s", "long", x, y, "bool");
+        else if (op == PHPOP_LE) c = op2("le.s", "long", x, y, "bool");
+        else if (op == PHPOP_GT) c = op2("lt.s", "long", y, x, "bool");
+        else c = op2("le.s", "long", y, x, "bool");
+        goto_if(not_bool(c), l);
+        jump(lcont);
+        raw_label(lslow);
+        int t = tmp();
+        std::string pt = P(t);
+        binop_at(op, pt, pa, pb);
+        branch(call_int("phprt_truthy", {pt}), true, l);
+        raw_label(lcont);
+        return;
+      }
+    }
     int v = expr(e);
-    branch(call_int("phprt_truthy", {P(v)}), true, l);
+    branch(truthy_at(P(v)), true, l);
   }
 
   void unset_target(const Value &tv, int ln) {
@@ -2380,7 +2686,7 @@ class Fn {
       if (is_cv(lhs)) {
         int val = expr(e.get("expr"));
         int c = var(*N(lhs));
-        call("phprt_binop", {c_int(op), P(c), P(c), P(val)});
+        { std::string pc = P(c); binop_at(op, pc, pc, P(val)); }
         return c;
       }
       Target t = target(lhs);
@@ -2388,7 +2694,7 @@ class Fn {
       int rv = tmp();
       call("phprt_copy", {P(rv), P(val)});
       std::string p = ptr(t);
-      call("phprt_binop", {c_int(op), p, p, P(rv)});
+      binop_at(op, p, p, P(rv));
       int r = tmp();
       call("phprt_copy", {P(r), p});
       return r;
@@ -2399,10 +2705,10 @@ class Fn {
       if (f == "BINARY_BOOL_XOR") {
         int a = expr(e.get("left"));
         int ta = tmp();
-        call("phprt_set_bool", {P(ta), call_int("phprt_truthy", {P(a)})});
+        call("phprt_set_bool", {P(ta), truthy_at(P(a))});
         int b = expr(e.get("right"));
         int tb = tmp();
-        call("phprt_set_bool", {P(tb), call_int("phprt_truthy", {P(b)})});
+        call("phprt_set_bool", {P(tb), truthy_at(P(b))});
         int t = tmp();
         call("phprt_binop", {c_int(PHPOP_NOT_IDENTICAL), P(t), P(ta), P(tb)});
         return t;
@@ -2423,7 +2729,7 @@ class Fn {
       // A temporary left operand stays; a variable is read when the operator runs (Zend's CV operands).
       int b = expr(e.get("right"));
       int t = tmp();
-      call("phprt_binop", {c_int(op), P(t), P(a), P(b)});
+      binop_at(op, P(t), P(a), P(b));
       return t;
     }
     if (k == "UNARY_OP") {
@@ -2468,23 +2774,23 @@ class Fn {
       Target tg = target(tv);
       std::string p = ptr(tg);
       if (void_ctx) {
-        call("phprt_incdec", {c_int(op), p, kNullPV});
+        incdec_at(op, p, kNullPV);
         return ncv_;  // unused
       }
       int t = tmp();
-      call("phprt_incdec", {c_int(op), p, P(t)});
+      incdec_at(op, p, P(t));
       return t;
     }
     if (k == "CONDITIONAL") {
       int t = tmp();
       std::string lelse = label(), lend = label();
-      int c = expr(e.get("cond"));
       const Value &tv = e.get("true");
       if (tv.is_null()) {  // a ?: b
+        int c = expr(e.get("cond"));
         call("phprt_copy", {P(t), P(c)});
-        branch(call_int("phprt_truthy", {P(t)}), false, lend);
+        branch(truthy_at(P(t)), false, lend);
       } else {
-        branch(call_int("phprt_truthy", {P(c)}), true, lelse);
+        cond_false(e.get("cond"), lelse);
         int a = expr(tv);
         call("phprt_copy", {P(t), P(a)});
         jump(lend);
@@ -2620,11 +2926,11 @@ class Fn {
     int t = tmp();
     std::string lend = label();
     int a = expr(e.get("left"));
-    std::string ra = call_int("phprt_truthy", {P(a)});
+    std::string ra = truthy_at(P(a));
     call("phprt_set_bool", {P(t), ra});
     branch(ra, is_and, lend);
     int b = expr(e.get("right"));
-    call("phprt_set_bool", {P(t), call_int("phprt_truthy", {P(b)})});
+    call("phprt_set_bool", {P(t), truthy_at(P(b))});
     put_label(lend);
     return t;
   }
@@ -2857,7 +3163,7 @@ class Fn {
         int v = expr(*cv);
         int r = tmp();
         call("phprt_binop", {c_int(PHPOP_IDENTICAL), P(r), P(t), P(v)});
-        branch(call_int("phprt_truthy", {P(r)}), false, labels.back());
+        branch(truthy_at(P(r)), false, labels.back());
         ntmp_cur_ = save;
       }
     }
