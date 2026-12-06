@@ -6,7 +6,9 @@
 # spaces.cpp (nested namespaces, virtual bases), cycles.cpp (garbage collected types), handles.cpp (std::function
 # results and data members, arrays of handles), lists.cpp (list initialization: list constructors and factories from
 # std::initializer_list, std::span and std::vector constructors), behaviors.cpp (script classes implementing C++
-# interfaces) and kinds.cpp (scoped and nohandle reference types, weak references through the weakref add-on) are built
+# interfaces), kinds.cpp (scoped and nohandle reference types, weak references through the weakref add-on) and
+# containers.cpp (container data members, std::array, std::span parameters, maps as the dictionary add-on, std::optional
+# handles) are built
 # with nfcxx -std=c++26 -freflection once per backend, run, and their output compared with expected.txt and
 # <name>.expected.txt. Each is built twice per backend: with native calls against libangelscript.a, and with
 # -DAS_MAX_PORTABILITY (every registration through the generic calling convention) against libangelscript-portable.a,
@@ -19,17 +21,17 @@ backends=${NFCXX_BACKEND:-"pathb gcc"}
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 unset NFCXX
 as=build/angelscript
-if { [ ! -f "$as/libangelscript.a" ] || [ ! -f "$as/libangelscript-portable.a" ] || [ ! -f "$as/scriptarray.o" ] || [ ! -f "$as/weakref.o" ]; } && ! scripts/setup-angelscript.sh >"$tmp/setup.log" 2>&1; then
+if { [ ! -f "$as/libangelscript.a" ] || [ ! -f "$as/libangelscript-portable.a" ] || [ ! -f "$as/scriptarray.o" ] || [ ! -f "$as/scriptdictionary.o" ] || [ ! -f "$as/weakref.o" ]; } && ! scripts/setup-angelscript.sh >"$tmp/setup.log" 2>&1; then
   echo "SKIP angelscript: scripts/setup-angelscript.sh failed (network?)"; tail -3 "$tmp/setup.log"; exit 0
 fi
 for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors kinds; do
+  for prog in game world extras calls spaces cycles handles lists behaviors kinds containers; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
-    addons="$as/scriptstdstring.o $as/scriptarray.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
+    addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
     if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
                  $addons "$lib" -lpthread -o "$bin" 2>&1); then
       echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; fail=1; continue

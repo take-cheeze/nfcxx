@@ -80,7 +80,7 @@ typedef struct GCHdr {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -192,12 +192,55 @@ static void cpx_format(Buf *b, const MV *v);
 static int cpx_eq(const MV *a, const MV *b);
 static void num_complex_send0(MV *dst, const MV *recv, int m);
 static void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
+/* Time (the section at the end) */
+static int time_send0(MV *dst, const MV *recv, int m);
+static void time_binop(int op, MV *dst, const MV *a, const MV *b);
+struct MTime;
+static void time_inspect_buf(Buf *b, const struct MTime *t);
+static int time_eq_values(const MV *a, const MV *b);
+static int time_key_cmp(const MV *a, const MV *b);
+static void time_init(const MV *obj, long argc, long kw);
+static void time_alloc(MV *dst);
+static int time_class_p(const MV *v);
+static int time_responds(const char *name);
+static void time_floor_ceil(MV *dst, const MV *recv, int mode);
 /* grep, fill, uniq with a block, uniq! and Hash#invert (the section at the end) */
 static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int invert);
 static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang);
 static void hash_invert(MV *dst, const MV *recv);
 static MV enum_elements(const MV *recv, const char *name);
+/* Set, Mutex and Monitor (the section at the end) */
+static int is_set(const MV *v);
+static int set_eq(const MV *a, const MV *b);
+static int set_binop(int op, MV *dst, const MV *a, const MV *b);
+static void set_inspect(Buf *b, const MV *v);
+static int set_send0(MV *dst, const MV *recv, int m);
+static int set_member(const MV *set, const MV *v);
+static int set_put(const MV *set, const MV *v);
+static int set_drop(const MV *set, const MV *v);
+static void set_check_mutable(const MV *set);
+static void set_elements(MV *dst, const MV *set);
+static void set_merge_enum(const MV *set, const MV *v, int allow_nil);
+static void set_init(const MV *obj, long argc, long kw, const MV *blk);
+static int set_class_aref(MV *dst, const MV *cls, const MV *args, long nargs);
+static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_when_same);
+static void hash_of_value(MV *dst, const MV *v);
+static int user_key_eql(const MV *x, const MV *y);
+/* A Set receiver of an Enumerable method (recv): CALL runs with set_ary_ (the elements' Array) in its place, and the value is
+ * the Set itself when self_value is set (each and its kind); the caller returns after it. */
+#define SET_AS_ARRAY(recv, self_value, CALL)                         \
+  do {                                                              \
+    MV set_r_[2];                                                   \
+    MrbbcGCFrame set_f_;                                            \
+    const MV *set_ary_ = &set_r_[1];                                \
+    mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
+    set_r_[0] = *(recv);                                            \
+    set_elements(&set_r_[1], &set_r_[0]);                           \
+    CALL;                                                           \
+    if (self_value) *dst = set_r_[0];                               \
+    mrbbc_gc_leave(&set_f_);                                        \
+  } while (0)
 static int enum_multi_block(MV *out, const MV *recv, const MV *blk);
 static void multi_pairs_firsts(MV *dst, const MV *pairs);
 static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, const MV *op, const char *name);
@@ -318,8 +361,10 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR, BC_COUNT };
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
+       BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR, BC_TIME, BC_COUNT };
 static MClass *builtin_cls(int k);
+static void set_new(MV *dst, MClass *cls);
 static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
 static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
@@ -340,6 +385,13 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
+/* URI (the uri library; see "URI" at the end) */
+static MClass *uri_module_cls(void);
+static int is_uri_object(const MV *v);
+static MV uri_to_s_value(const MV *u);
+static void uri_inspect(Buf *b, const MV *u);
+static int uri_eq(const MV *a, const MV *b);
+static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name);
 
 /* The class each method body is defined on, by the method's number (the TDEF's class; Object for a top-level def). A SUPER
  * looks from the superclass of that class. */
@@ -519,10 +571,11 @@ static void raw_free(void *p, unsigned block) {
 /* The tag of the values that point to an object of a kind (only these kinds are values). */
 /* the tag of an object's kind: a table, since tag_of runs on nearly every value the runtime touches (a kind that is not a
  * value's, and GC_INT, read as MRBBC_INT) */
-static const unsigned char kind_tags[GC_CPX + 1] = {
+static const unsigned char kind_tags[GC_TIME + 1] = {
     MRBBC_INT,     MRBBC_STR, MRBBC_ARY,   MRBBC_HASH,    MRBBC_INT, MRBBC_OBJ,   MRBBC_INT,   MRBBC_INT,  MRBBC_CLS,
-    MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX};
-static inline int kind_tag(int kind) { return (unsigned)kind <= GC_CPX ? kind_tags[kind] : MRBBC_INT; }
+    MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX,
+    MRBBC_TIME};
+static inline int kind_tag(int kind) { return (unsigned)kind <= GC_TIME ? kind_tags[kind] : MRBBC_INT; }
 #endif
 
 /* The value representation (mrbrt.h, MRBBC_VALUE). The rest of the runtime reads and makes values only through these. */
@@ -1656,10 +1709,19 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     regex_init(obj, argc, kw);
     return -1;
   }
+  if (tag_of(obj) == MRBBC_TIME) {
+    time_init(obj, argc, kw);
+    return -1;
+  }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL && obj_of(obj)->cls->is_data)
     mrbbc_raise("NotImplementedError", "an initialize of a Data class (which Data#initialize's keywords reach) is not lowered yet");
   if (d != NULL) return check_arity(d, argc, kw);
+  if (is_set(obj)) {
+    /* Set.new and Set.new(enum) */
+    set_init(obj, argc, kw, NULL);
+    return -1;
+  }
   if (obj_of(obj)->cls->is_data) {
     data_init(obj, argc, kw);
     return -1;
@@ -1970,7 +2032,14 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Fiber") == 0) return builtin_cls(BC_FIBER);
   if (strcmp(name, "FiberError") == 0) return builtin_cls(BC_FIBER_ERROR);
   if (strcmp(name, "Complex") == 0) return builtin_cls(BC_COMPLEX);
+  if (strcmp(name, "Time") == 0) return builtin_cls(BC_TIME);
   if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
+  /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
+  if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
+  if (strcmp(name, "Mutex") == 0 || strcmp(name, "Thread::Mutex") == 0) return builtin_cls(BC_MUTEX);
+  if (strcmp(name, "Monitor") == 0) return builtin_cls(BC_MONITOR);
+  if (strcmp(name, "MonitorMixin") == 0) return builtin_cls(BC_MONITOR_MIXIN);
+  if (strcmp(name, "ThreadError") == 0) return builtin_cls(BC_THREAD_ERROR);
   return NULL;
 }
 
@@ -2032,6 +2101,7 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     MClass *global = find_full(name);
     if (global != NULL) { set_obj(dst, MRBBC_CLS, global); return; }
     if (host_constant(dst, name)) return;
+    if (strcmp(name, "URI") == 0) { set_obj(dst, MRBBC_CLS, uri_module_cls()); return; }
   }
   /* the option bits of Regexp.new that CRuby and mruby-onig-regexp share (and the runtime's regex compile reads):
    * IGNORECASE, EXTENDED and MULTILINE. The other Onigmo option constants are not provided. */
@@ -2394,6 +2464,7 @@ void mrbbc_getconst(MV *dst, const char *name) {
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
   if (c == NULL) c = core_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
+  if (c == NULL && strcmp(name, "URI") == 0) c = uri_module_cls();
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
     ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
@@ -2441,6 +2512,11 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_MATCH)) mrbbc_raise("NoMethodError", "undefined method 'new' for class MatchData");
+  if (cls_of(cls) == builtin_cls(BC_TIME)) {
+    /* a Time is set by its initialize, time_init (mrbbc_find_init) */
+    time_alloc(dst);
+    return;
+  }
   /* Fiber.new { } is mrbbc_hash_new_blk; without a block it is mruby's ArgumentError */
   if (cls_of(cls) == builtin_cls(BC_FIBER)) mrbbc_raise("ArgumentError", "no block given");
   if (cls_of(cls) == builtin_cls(BC_STRUCT))
@@ -2962,6 +3038,7 @@ static const char *class_name(const MV *v) {
     case MRBBC_MATCH: return "MatchData";
     case MRBBC_RANGE: return "Range";
     case MRBBC_CPX: return "Complex";
+    case MRBBC_TIME: return "Time";
     default: return "Integer";
   }
 }
@@ -3476,6 +3553,7 @@ static void inspect_value(Buf *b, const MV *v) {
       cpx_format(b, v);
       buf_char(b, ')');
       break;
+    case MRBBC_TIME: time_inspect_buf(b, ptr_of(v)); break;
     case MRBBC_OBJ: {
       /* the main object prints as "main"; else the program's inspect, as the p of an instance calls it (the default one
        * prints an address, which is not lowered) */
@@ -3497,8 +3575,16 @@ static void inspect_value(Buf *b, const MV *v) {
       MV s;
       int pm;
       int id = user_method(v, "inspect", 0);
+      if (id < 0 && is_set(v)) {
+        set_inspect(b, v);
+        break;
+      }
       if (id < 0 && obj_of(v)->cls->is_struct) {
         struct_inspect(b, v);
+        break;
+      }
+      if (id < 0 && is_uri_object(v)) {
+        uri_inspect(b, v);
         break;
       }
       if (id < 0 && obj_of(v)->cls->is_data) {
@@ -3604,7 +3690,20 @@ static int puts_value(Buf *b, const MV *v) {
     }
     case MRBBC_FLT: flo_format(h, flt_of(v)); buf_str(b, h); buf_char(b, '\n'); return 1;
     case MRBBC_CPX: cpx_format(b, v); buf_char(b, '\n'); return 1;
+    case MRBBC_TIME: {
+      MV r;
+      time_send0(&r, v, MRBBC_M_TO_S);
+      buf_put(b, str_of(&r)->p, (size_t)str_of(&r)->len);
+      buf_char(b, '\n');
+      return 1;
+    }
     case MRBBC_SYM: buf_str(b, sym_of(v)); buf_char(b, '\n'); return 1;
+    case MRBBC_OBJ:
+      /* a Set's to_s (its inspect), when the program gives it no to_s */
+      if (!is_set(v) || user_method(v, "to_s", 0) >= 0) return 0;
+      set_inspect(b, v);
+      buf_char(b, '\n');
+      return 1;
     case MRBBC_ARY: {
       long k;
       for (k = 0; k < ary_of(v)->len; k++)
@@ -3682,11 +3781,14 @@ static int method_eq(const MV *a, const MV *b) {
 }
 static int value_eq(const MV *a, const MV *b) {
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
+  if (tag_of(a) == MRBBC_TIME) return time_eq_values(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
     MV r = nil_value();
     int id;
     if (same_value(a, b)) return 1;
     id = user_method(a, "==", 1);
+    if (id < 0 && is_uri_object(a)) return uri_eq(a, b);
+    if (id < 0 && is_set(a)) return set_eq(a, b);
     /* a Struct instance without a program == (Struct#==): the same class, and every member equal */
     if (id < 0) {
       long i;
@@ -4035,17 +4137,19 @@ static int key_eql(const MV *x, const MV *y) {
     case MRBBC_STR: return str_of(x)->len == str_of(y)->len && memcmp(str_of(x)->p, str_of(y)->p, (size_t)str_of(y)->len) == 0;
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: return 1;
     case MRBBC_RANGE: return value_eq(x, y);
+    case MRBBC_TIME: return time_key_cmp(x, y) == 0; /* Time#eql?: the same instant */
     case MRBBC_CPX: /* Complex#eql?: the parts eql? */
       return key_eql(&((const MCpx *)ptr_of(x))->re, &((const MCpx *)ptr_of(y))->re) &&
              key_eql(&((const MCpx *)ptr_of(x))->im, &((const MCpx *)ptr_of(y))->im);
     case MRBBC_OBJ:
-      /* Struct#eql?: the same class and every member eql? (a Struct class with its own eql? or hash is compared by
-       * identity, as any other instance is: a program's eql? and hash are not called for a key) */
+      /* an instance whose class has a program eql? or hash: their hashes equal and eql?, as CRuby compares keys (the
+       * program's methods run) */
+      if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) return user_key_eql(x, y);
       if (same_value(x, y)) return 1;
-      if (!(obj_of(x)->cls->is_struct || obj_of(x)->cls->is_data) || obj_of(y)->cls != obj_of(x)->cls ||
-          user_method(x, "eql?", 1) >= 0 ||
-          user_method(x, "hash", 0) >= 0)
-        return 0;
+      /* Set#eql?: the same elements */
+      if (is_set(x)) return set_eq(x, y);
+      /* Struct#eql? and Data#eql?: the same class and every member eql? (a program eql? or hash returned above) */
+      if (!(obj_of(x)->cls->is_struct || obj_of(x)->cls->is_data) || obj_of(y)->cls != obj_of(x)->cls) return 0;
       for (i = 0; i < obj_of(x)->cls->nsmembers; i++) {
         MV a = nil_value(), b = nil_value();
         mrbbc_getiv(&a, x, obj_of(x)->cls->smembers[i]);
@@ -4197,6 +4301,7 @@ static long hash_index_linear(const MHash *h, const MV *key) {
       case MRBBC_FALSE: return k;
       case MRBBC_OBJ:
       case MRBBC_CPX:
+      case MRBBC_TIME:
         if (key_eql(x, key)) return k;
         break;
       case MRBBC_BLK:
@@ -4364,6 +4469,15 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
   MV out = nil_value(), result = nil_value();
   int mark;
   static const char *const names[] = {"fetch", "delete", "[]", "drop"};
+  if (which == MRBBC_A_SLICE && tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, args, argc)) return;  /* Set[a, b] */
+  if (is_set(recv)) {
+    /* Set#delete: the Set (delete? is mrbbc_set_send's); a Set has no fetch, [] or drop */
+    if (which != MRBBC_A_DELETE) no_method(names[which], recv);
+    set_check_mutable(recv);
+    set_drop(recv, &args[0]);
+    *dst = *recv;
+    return;
+  }
   if (which == MRBBC_A_DROP) {
     int64_t count;
     long k, start, len;
@@ -5326,31 +5440,51 @@ static void ary_op(int op, MV *dst, const MV *a, const MV *b) {
   }
   if (op == MRBBC_OP_SUB || op == MRBBC_OP_AND || op == MRBBC_OP_OR) {
     /* Array#- (the elements of a not eql? to any of b's), Array#& (those of a also in b, once each) and Array#| (those of a
-     * then those of b, once each), in order of first appearance, as CRuby's (which compares by hash and eql?). The result is
-     * allocated once, before the elements are read, so a and b (the caller's registers) are the only roots needed. */
-    MV r;
-    MAry *x, *y, *z;
-    long i, j, cap;
+     * then those of b, once each), in order of first appearance, as CRuby's, which compares by hash and eql? (a Hash of the
+     * keys here: a program's eql? and hash run, so every value is rooted) */
+    MV r[5];
+    MrbbcGCFrame frame;
+    long i, alen, blen;
     if (tag_of(b) != MRBBC_ARY) {
       snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(b));
       mrbbc_raise("TypeError", msg);
     }
-    cap = ary_of(a)->len + (op == MRBBC_OP_OR ? ary_of(b)->len : 0);
-    r = new_ary_value(cap);
-    x = ary_of(a);
-    y = ary_of(b);
-    z = ary_of(&r);
-    for (i = 0; i < x->len + (op == MRBBC_OP_OR ? y->len : 0); i++) {
-      const MV *item = i < x->len ? &x->items[i] : &y->items[i - x->len];
-      int in_b = 0, seen = 0;
-      if (op != MRBBC_OP_OR)
-        for (j = 0; j < y->len && !in_b; j++) in_b = key_eql(item, &y->items[j]);
-      if (op == MRBBC_OP_SUB ? in_b : (op == MRBBC_OP_AND && !in_b)) continue;
-      if (op != MRBBC_OP_SUB)
-        for (j = 0; j < z->len && !seen; j++) seen = key_eql(item, &z->items[j]);
-      if (!seen) z->items[z->len++] = *item;
+    mrbbc_gc_enter(&frame, r, 5);
+    r[0] = *a;
+    r[1] = *b;
+    r[2] = new_ary_value(0);
+    mrbbc_hash_new(&r[3], 0); /* b's elements (- and &), or those kept (|) */
+    mrbbc_hash_new(&r[4], 0); /* those kept (&) */
+    alen = ary_of(&r[0])->len;
+    blen = ary_of(&r[1])->len;
+    if (op != MRBBC_OP_OR)
+      for (i = 0; i < blen && i < ary_of(&r[1])->len; i++) {
+        MV t = bool_value(1), item = ary_of(&r[1])->items[i];
+        mrbbc_hash_set(&r[3], &item, &t);
+      }
+    for (i = 0; i < alen + (op == MRBBC_OP_OR ? blen : 0); i++) {
+      MV t = bool_value(1), item;
+      if (i < alen) {
+        if (i >= ary_of(&r[0])->len) continue;
+        item = ary_of(&r[0])->items[i];
+      } else {
+        if (i - alen >= ary_of(&r[1])->len) continue;
+        item = ary_of(&r[1])->items[i - alen];
+      }
+      if (op == MRBBC_OP_SUB) {
+        if (hash_index(hash_of(&r[3]), &item) < 0) mrbbc_ary_push(&r[2], &item);
+      } else if (op == MRBBC_OP_AND) {
+        if (hash_index(hash_of(&r[3]), &item) >= 0 && hash_index(hash_of(&r[4]), &item) < 0) {
+          mrbbc_hash_set(&r[4], &item, &t);
+          mrbbc_ary_push(&r[2], &item);
+        }
+      } else if (hash_index(hash_of(&r[3]), &item) < 0) {
+        mrbbc_hash_set(&r[3], &item, &t);
+        mrbbc_ary_push(&r[2], &item);
+      }
     }
-    *dst = r;
+    *dst = r[2];
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (op == MRBBC_OP_MUL) {
@@ -5390,6 +5524,7 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
     return;
   }
+  if (op == MRBBC_OP_ADD && uri_hook(dst, a, b, "+")) return;  /* URI::Generic#+ (merge) */
   no_method(op_method(op), a);
 }
 
@@ -5495,6 +5630,10 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     int_shift(dst, a, b, 0);
     return;
   }
+  if (tag_of(a) == MRBBC_TIME) {
+    time_binop(op, dst, a, b);
+    return;
+  }
   if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT && op != MRBBC_OP_POW && op != MRBBC_OP_CMP) {
     int64_t x = int_of(a), y = int_of(b), r;
     switch (op) {
@@ -5526,6 +5665,7 @@ void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (tag_of(a) == MRBBC_OBJ) {
+    if (is_set(a) && user_method(a, op_method(op), 1) < 0 && set_binop(op, dst, a, b)) return;
     obj_op(op, dst, a, b);
     return;
   }
@@ -5732,6 +5872,11 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   OnigRegion *region;
   long at;
   int mark;
+  if (which == MRBBC_RX_EQQ && is_set(recv) && user_method(recv, "===", 1) < 0) {
+    /* Set#=== is include? */
+    *dst = bool_value(set_member(recv, arg));
+    return;
+  }
   if (tag_of(recv) == MRBBC_ARY && which == MRBBC_RX_EQQ) {
     /* the splat of a when clause (mruby sends __case_eqq to the array): true when some element === arg */
     long i;
@@ -6339,6 +6484,7 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
+  if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i = (long)int_of(idx);
@@ -6604,15 +6750,17 @@ static MClass *builtin_cls(int k) {
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
                                                "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError",
-                                               "Data", "FrozenError"};
+                                               "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
+                                                "MonitorMixin", "ThreadError", "Time"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
       k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR || k == BC_FIBER_ERROR ||
-      k == BC_LOCAL_JUMP_ERROR)
+      k == BC_LOCAL_JUMP_ERROR || k == BC_THREAD_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
+  if (k == BC_MONITOR_MIXIN) sup = NULL;
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   if (k == BC_FROZEN_ERROR) sup = builtin_cls(BC_RUNTIME_ERROR);
   if (k == BC_MATH_DOMAIN_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
@@ -6622,6 +6770,7 @@ static MClass *builtin_cls(int k) {
   c->key = c->name = names[k];
   c->super = sup;
   meth_epoch++;
+  if (k == BC_MONITOR_MIXIN) c->is_module = 1;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
   return c;
@@ -6654,6 +6803,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_MATCH: return builtin_cls(BC_MATCH);
     case MRBBC_RANGE: return builtin_cls(BC_RANGE);
     case MRBBC_CPX: return builtin_cls(BC_COMPLEX);
+    case MRBBC_TIME: return builtin_cls(BC_TIME);
     default: return NULL;
   }
 }
@@ -6699,6 +6849,8 @@ static void send0_more(MV *dst, const MV *recv, int m);
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
   MV r;
   if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
+  if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
+  if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
     return;
@@ -6802,6 +6954,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             break;
           }
           id = user_method(recv, "to_s", 0);
+          if (id < 0 && is_uri_object(recv)) {
+            r = uri_to_s_value(recv);
+            break;
+          }
           if (id < 0 && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
             Buf b = BUF_INIT;
             if (obj_of(recv)->cls->is_data) data_inspect(&b, recv);
@@ -6904,36 +7060,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) != MRBBC_INT) no_method(m == MRBBC_M_EVEN_P ? "even?" : "odd?", recv);
       r = bool_value(((int_of(recv) % 2) == 0) == (m == MRBBC_M_EVEN_P));
       break;
-    case MRBBC_M_UNIQ: {
-      /* Array#uniq without a block: the elements in order, each one kept only at its first == occurrence */
-      MV roots[4];
-      MrbbcGCFrame uframe;
-      long i, j;
-      int dup;
+    case MRBBC_M_UNIQ:
+      /* Array#uniq without a block: each element kept at its first eql? occurrence (CRuby's hash and eql?: 1 and 1.0 are
+       * two, and a program's eql? and hash are honored) */
       if (tag_of(recv) != MRBBC_ARY) no_method("uniq", recv);
-      mrbbc_gc_enter(&uframe, roots, 4);
-      roots[0] = *recv;
-      roots[1] = new_ary_value(0);
-      for (i = 0; i < ary_of(&roots[0])->len; i++) {
-        dup = 0;
-        for (j = 0; j < ary_of(&roots[1])->len && !dup; j++) {
-          roots[2] = ary_of(&roots[1])->items[j];
-          roots[3] = ary_of(&roots[0])->items[i];
-          {
-            MV eq = nil_value();
-            mrbbc_binop(MRBBC_OP_EQ, &eq, &roots[2], &roots[3]);
-            dup = mrbbc_truthy_ptr(&eq);
-          }
-        }
-        if (!dup) {
-          roots[2] = ary_of(&roots[0])->items[i];
-          mrbbc_ary_push(&roots[1], &roots[2]);
-        }
-      }
-      r = roots[1];
-      mrbbc_gc_leave(&uframe);
+      ary_uniq_by(&r, recv, NULL, 0);
       break;
-    }
     case MRBBC_M_TALLY: {
       /* Array#tally: a Hash from each element to the count of its occurrences, in order of first appearance */
       MV roots[4];
@@ -6990,6 +7122,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             int c = ary_spaceship(&prev, &key);
             if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
             gt = c > 0;
+          } else if (tag_of(&prev) == MRBBC_TIME && tag_of(&key) == MRBBC_TIME) {
+            gt = time_key_cmp(&prev, &key) > 0;
           } else {
             char message[160];
             snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
@@ -7213,6 +7347,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
           greater = x > y;
         } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) greater = str_order(item, &r) > 0;
         else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) greater = strcmp(sym_of(item), sym_of(&r)) > 0;
+        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) greater = time_key_cmp(item, &r) > 0;
         else mrbbc_raise("NotImplementedError", "Array#max comparison of these values is not lowered yet");
         if (greater) r = *item;
       }
@@ -7383,6 +7518,14 @@ static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int ha
   MV self = *recv;
   int64_t nd = 0, i;
   double number, f;
+  if (tag_of(recv) == MRBBC_TIME) {
+    MV v[2];
+    if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
+    v[0] = *recv;
+    v[1] = n > 0 ? *digits : nil_value();
+    mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
+    return;
+  }
   if (n > 0) {
     if (tag_of(digits) == MRBBC_INT) {
       nd = int_of(digits);
@@ -7778,6 +7921,11 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   if (which == MRBBC_S_EQUAL) {
     *dst = bool_value(same_value(recv, arg));
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && is_set(recv)) {
+    /* Set#include? (member?, ===): an element eql? to the argument */
+    *dst = bool_value(set_member(recv, arg));
     return;
   }
   if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_CLS) {
@@ -9471,6 +9619,8 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     else if (tag_of(&roots[0]) == MRBBC_HASH &&
              (strcmp(key, "string") == 0 || strcmp(key, "parameters") == 0))
       ans = 0;  /* These names belong to other builtin classes, not Hash. */
+    else if (tag_of(&roots[0]) == MRBBC_TIME && time_responds(key))
+      ans = 1;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name */
     else if (builtin_name(key))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -9841,6 +9991,7 @@ static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) {
  * Array and String take one or two, Hash one. */
 void mrbbc_aref_any(MV *dst, MV *argv, long argc) {
   const MV *recv = &argv[0];
+  if (set_class_aref(dst, recv, argv + 1, argc)) return;  /* Set[] and Set[a, b, c, ...] */
   if (tag_of(recv) == MRBBC_BLK) {
     MV blk = *recv;
     mrbbc_yield(dst, &blk, argv, argc);
@@ -10283,6 +10434,19 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_ALL ? "all?" : method == MRBBC_I_TAKE_WHILE ? "take_while" : method == MRBBC_I_EACH_KEY ? "each_key" : method == MRBBC_I_EACH_VALUE ? "each_value" : method == MRBBC_I_EACH_INDEX ? "each_index" :
                      method == MRBBC_I_DETECT ? "detect" : method == MRBBC_I_FIND_ALL ? "find_all" : method == MRBBC_I_TRANSFORM_KEYS ? "transform_keys" :
                      chars ? "each_char" : "each_byte";
+  if (is_set(recv)) {
+    /* a Set's Enumerable methods run on its elements; map! and reject! change the Set (set_mutate) */
+    if (method == MRBBC_I_MAP_BANG || method == MRBBC_I_REJECT_BANG) {
+      set_mutate(dst, recv, blk, method == MRBBC_I_MAP_BANG ? 0 : 1, method == MRBBC_I_REJECT_BANG);
+      return;
+    }
+    if (method == MRBBC_I_TRANSFORM_VALUES || method == MRBBC_I_EACH_BYTE || method == MRBBC_I_EACH_CHAR ||
+        method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE || method == MRBBC_I_EACH_INDEX ||
+        method == MRBBC_I_TRANSFORM_VALUES_BANG || method == MRBBC_I_TRANSFORM_KEYS || method == MRBBC_I_EACH_OBJ)
+      no_method(name, recv);
+    SET_AS_ARRAY(recv, method == MRBBC_I_EACH, mrbbc_iter(dst, set_ary_, blk, method));
+    return;
+  }
   if (method == MRBBC_I_SELECT) method = MRBBC_I_FILTER;
   /* detect is find; find_all is select, except on a Hash, where it is Enumerable's (an Array of the pairs kept) */
   if (method == MRBBC_I_DETECT) method = MRBBC_I_FIND;
@@ -10425,15 +10589,15 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     hash_each_side(dst, recv, blk, method == MRBBC_I_EACH_VALUE);
     return;
   }
-  if (method == MRBBC_I_TAKE_WHILE && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+  if (method == MRBBC_I_TAKE_WHILE && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     ary_take_while(dst, recv, blk);
     return;
   }
-  if (method == MRBBC_I_ALL && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+  if (method == MRBBC_I_ALL && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     ary_all(dst, recv, blk);
     return;
   }
-  if (method == MRBBC_I_GROUP_BY && tag_of(recv) == MRBBC_ARY && tag_of(blk) == MRBBC_BLK) {
+  if (method == MRBBC_I_GROUP_BY && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     ary_group_by(dst, recv, blk);
     return;
   }
@@ -10488,6 +10652,17 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     no_method(name, recv);
   }
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", bytes ? "blockless String iteration is not lowered yet" : "blockless Array iteration is not lowered yet");
+  /* the loop below answers these; another method of a block of this kind (a Symbol's to_proc) is not lowered */
+  if (!bytes && method != MRBBC_I_MAP && method != MRBBC_I_FIND && method != MRBBC_I_EACH && method != MRBBC_I_REJECT &&
+      method != MRBBC_I_MAP_BANG && method != MRBBC_I_FILTER && method != MRBBC_I_FLAT_MAP && method != MRBBC_I_FILTER_MAP &&
+      method != MRBBC_I_ANY) {
+    char msg[160];
+    if (method == MRBBC_I_TRANSFORM_VALUES || method == MRBBC_I_TRANSFORM_VALUES_BANG || method == MRBBC_I_TRANSFORM_KEYS ||
+        method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE)
+      no_method(name, recv);  /* a Hash's */
+    snprintf(msg, sizeof msg, "Array#%s with a block of this kind is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
   mrbbc_gc_enter(&frame, roots, 7);
   roots[0] = *recv;
   roots[1] = *blk;
@@ -10550,6 +10725,10 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
   MrbbcGCFrame frame;
   long i;
   (void)method;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_iter2(dst, set_ary_, blk, extra, method));
+    return;
+  }
   if (tag_of(blk) != MRBBC_BLK) {
     if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
     if (tag_of(blk) == MRBBC_SYM) mrbbc_raise("NotImplementedError", "Symbol block with two arguments is not lowered yet");
@@ -10665,6 +10844,10 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 1, mrbbc_reverse_each(dst, set_ary_, blk));
+    return;
+  }
   if (tag_of(recv) == MRBBC_HASH) { hash_pairs_then(dst, recv, blk, mrbbc_reverse_each); return; }
   if (tag_of(recv) != MRBBC_ARY) no_method("reverse_each", recv);
   mrbbc_gc_enter(&frame, roots, 5);
@@ -10687,6 +10870,10 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 1, mrbbc_each_with_index(dst, set_ary_, blk));
+    return;
+  }
   if (tag_of(recv) == MRBBC_HASH) { hash_pairs_then(dst, recv, blk, mrbbc_each_with_index); return; }
   if (tag_of(recv) != MRBBC_ARY) no_method("each_with_index", recv);
   mrbbc_gc_enter(&frame, roots, 7);
@@ -10719,6 +10906,11 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
   if (cls_of(cls) == builtin_cls(BC_FIBER)) {
     fiber_new(dst, blk);
+    return;
+  }
+  if (cls_of(cls) == builtin_cls(BC_SET)) {
+    /* Set.new { }: no values to map */
+    set_new(dst, cls_of(cls));
     return;
   }
   if (cls_of(cls) != builtin_cls(BC_HASH)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
@@ -11657,6 +11849,7 @@ void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (tag_of(recv) != MRBBC_HASH && uri_hook(dst, recv, other, "merge!")) return;
   if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "merge!");
   if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge! of a non-Hash is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 4);
@@ -11707,6 +11900,10 @@ void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
   MV roots[8];
   MrbbcGCFrame frame;
   long i;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_max_blk(dst, set_ary_, blk));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "max");
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array#max without a block is not lowered here");
   mrbbc_gc_enter(&frame, roots, 8);
@@ -11750,6 +11947,7 @@ static int ary_spaceship(const MV *a, const MV *b) {
     if (c != 0) return c < 0 ? -1 : 1;
     return n < m ? -1 : n > m;
   }
+  if (ta == MRBBC_TIME && tb == MRBBC_TIME) return time_key_cmp(a, b);
   if (ta == MRBBC_ARY && tb == MRBBC_ARY) {
     long i, n = ary_of(a)->len, m = ary_of(b)->len;
     for (i = 0; i < n && i < m; i++) {
@@ -11768,6 +11966,10 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i, j, n;
   int *idx;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_sort_by_blk(dst, set_ary_, blk));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "sort_by");
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM)
     mrbbc_raise("NotImplementedError", "Array#sort_by without a block is not lowered here");
@@ -11873,6 +12075,14 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (tag_of(recv) != MRBBC_HASH && uri_hook(dst, recv, other, "merge")) return;
+  if (is_set(recv)) {
+    /* Set#merge(enum): the values added, the Set */
+    set_check_mutable(recv);
+    set_merge_enum(recv, other, 0);
+    *dst = *recv;
+    return;
+  }
   if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "merge");
   if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge of a non-Hash is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 4);
@@ -11948,6 +12158,10 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t n, i;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_first(dst, set_ary_, count));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "first");
   if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#first with a count of this kind is not lowered yet");
   n = int_of(count);
@@ -12080,6 +12294,7 @@ void mrbbc_flt_pred(MV *dst, const MV *recv, int which) {
 void mrbbc_floor(MV *dst, const MV *recv) {
   double f;
   if (tag_of(recv) == MRBBC_INT) { *dst = *recv; return; }
+  if (tag_of(recv) == MRBBC_TIME) { time_floor_ceil(dst, recv, 1); return; }
   if (tag_of(recv) != MRBBC_FLT) mrbbc_no_method(recv, "floor");
   f = floor(flt_of(recv));
   if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0) mrbbc_raise("FloatDomainError", "float out of range of integer");
@@ -12147,6 +12362,10 @@ void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
 void mrbbc_any(MV *dst, const MV *recv) {
   long i;
   if (tag_of(recv) == MRBBC_HASH) { mrbbc_set_bool(dst, hash_of(recv)->len > 0); return; }
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_any(dst, set_ary_));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "any?");
   for (i = 0; i < ary_of(recv)->len; i++) {
     MV v = ary_of(recv)->items[i];
@@ -12250,6 +12469,10 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_ary_each_with_index(dst, set_ary_));
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 4);
   /* a Hash's pairs and a Range's values too (enum_elements; NoMethodError for any other receiver) */
   roots[0] = enum_elements(recv, "each_with_index");
@@ -12273,6 +12496,19 @@ void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk)
   MrbbcGCFrame frame;
   int64_t n, i;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  if (cls_of(cls) == builtin_cls(BC_SET)) {
+    /* Set.new(enum) { |x| }: each value mapped by the block */
+    MV r[3];
+    MrbbcGCFrame sframe;
+    mrbbc_gc_enter(&sframe, r, 3);
+    r[2] = *blk;
+    set_new(&r[0], cls_of(cls));
+    r[1] = *count;
+    set_init(&r[0], 1, 0, &r[2]);
+    *dst = r[0];
+    mrbbc_gc_leave(&sframe);
+    return;
+  }
   if (cls_of(cls) != builtin_cls(BC_ARRAY)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
   if (tag_of(count) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array.new with a size of this kind is not lowered yet");
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Array.new with a block of this kind is not lowered yet");
@@ -12349,6 +12585,14 @@ void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   roots[1] = *value;
+  if (is_set(&roots[0])) {
+    /* Set#<< (add): the Set */
+    set_check_mutable(&roots[0]);
+    set_put(&roots[0], &roots[1]);
+    *dst = roots[0];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(&roots[0]) == MRBBC_ARY) {
     mrbbc_ary_push(&roots[0], &roots[1]);
     *dst = roots[0];
@@ -12444,6 +12688,11 @@ static void join_value(MV *dst, const MV *recv) {
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
   Buf buffer = BUF_INIT;
   const MStr *s = NULL;
+  if (tag_of(recv) != MRBBC_ARY && uri_hook(dst, recv, sep, "join")) return;  /* URI.join(str) */
+  if (is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) no_method("join", recv);
   if (tag_of(sep) != MRBBC_NIL) {
     if (tag_of(sep) != MRBBC_STR) {
@@ -13350,6 +13599,7 @@ static void mark_value(const MV *v) {
     case MRBBC_FOREIGN:
     case MRBBC_RANGE:
     case MRBBC_CPX:
+    case MRBBC_TIME:
     case MRBBC_BIG: mark_obj(ptr_of(v)); break;
     default: break;  /* nil, booleans, small integers, and symbols (their names are static) */
   }
@@ -14602,7 +14852,9 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
       return;
     case MRBBC_M_PATH:
-      if (tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) no_method("path", recv);
+      /* File#path, and a URI's path (its @path too) */
+      if ((tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) && !is_uri_object(recv))
+        no_method("path", recv);
       mrbbc_getiv(dst, recv, "@path");
       return;
     case MRBBC_M_HASH: {
@@ -14613,7 +14865,11 @@ static void send0_more(MV *dst, const MV *recv, int m) {
         *dst = int_value(data_hash(recv, 0));
         return;
       }
-      if (tag_of(recv) != MRBBC_STR) no_method("hash", recv);
+      if (tag_of(recv) != MRBBC_STR) {
+        /* Object#hash of the other values (Kernel#hash): consistent with eql? (value_hash) */
+        hash_of_value(dst, recv);
+        return;
+      }
       str = str_of(recv);
       for (i = 0; i < str->len; i++) {
         hash *= UINT32_C(0x01000193);
@@ -14717,6 +14973,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
           less = x < y;
         } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) less = str_order(item, &r) < 0;
         else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) less = strcmp(sym_of(item), sym_of(&r)) < 0;
+        else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) less = time_key_cmp(item, &r) < 0;
         else mrbbc_raise("NotImplementedError", "Array#min comparison of these values is not lowered yet");
         if (less) r = *item;
       }
@@ -14868,6 +15125,11 @@ static void count_set(unsigned char table[256], const MStr *set) {
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
   char msg[160];
   long i, n;
+  if (is_set(recv) && (which == MRBBC_S1_COUNT || which == MRBBC_S1_TAKE || which == MRBBC_S1_EACH_SLICE)) {
+    /* Enumerable's count(x), take(n) and each_slice(n) */
+    SET_AS_ARRAY(recv, 0, mrbbc_send1_more(dst, set_ary_, arg, which));
+    return;
+  }
   switch (which) {
     case MRBBC_S1_TO_I:
       if (tag_of(recv) != MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 1, expected 0)");
@@ -15487,10 +15749,39 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     for (i = 0; i < nargs; i++) spread[i] = ary_of(splat)->items[i];
     args = spread;
   }
+  if (is_set(recv)) {
+    if (which == MRBBC_X_MEMBER) {
+      if (nargs != 1) {
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      *dst = bool_value(set_member(recv, &args[0]));
+      return;
+    }
+    if (which == MRBBC_X_INTERSECT_P) {
+      MV argv[2];
+      argv[0] = *recv;
+      argv[1] = nargs >= 1 ? args[0] : nil_value();
+      mrbbc_set_send(dst, argv, nargs, &argv[0], "intersect?");
+      return;
+    }
+    if (which == MRBBC_X_ONE_P || which == MRBBC_X_ALL_P || which == MRBBC_X_GREP || which == MRBBC_X_GREP_V ||
+        which == MRBBC_X_ZIP || which == MRBBC_X_INJECT || which == MRBBC_X_REDUCE) {
+      /* Enumerable's: the elements' Array answers */
+      MV r[2];
+      MrbbcGCFrame frame;
+      mrbbc_gc_enter(&frame, r, 2);
+      r[0] = *recv;
+      set_elements(&r[1], &r[0]);
+      mrbbc_send_more(dst, &r[1], args, nargs, which);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
   switch (which) {
     case MRBBC_X_INTERSECT_P: {
-      /* Array#intersect?(other): whether an element of the receiver is == to one of other's (mruby's Hash of the elements
-       * finds 1.0 for 1) */
+      /* Array#intersect?(other): whether an element of the receiver is eql? to one of other's (CRuby's hash and eql?: 1.0
+       * is not 1) */
       int hit = 0;
       long j;
       if (tag_of(recv) != MRBBC_ARY) no_method("intersect?", recv);
@@ -15499,12 +15790,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
         mrbbc_raise("TypeError", msg);
       }
       for (i = 0; i < ary_of(recv)->len && !hit; i++) {
-        for (j = 0; j < ary_of(&args[0])->len && !hit; j++) {
-          MV eq = nil_value();
-          mrbbc_binop(MRBBC_OP_EQ, &eq, &ary_of(recv)->items[i], &ary_of(&args[0])->items[j]);
-          if (mrbbc_unwinding()) break;
-          hit = mrbbc_truthy_ptr(&eq);
-        }
+        for (j = 0; j < ary_of(&args[0])->len && !hit; j++) hit = key_eql(&ary_of(recv)->items[i], &ary_of(&args[0])->items[j]);
       }
       *dst = bool_value(hit);
       return;
@@ -15554,8 +15840,12 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       return;
     }
     case MRBBC_X_CEIL: {
-      /* Integer#ceil and Float#ceil without digits: the least Integer not below the receiver */
+      /* Integer#ceil and Float#ceil without digits: the least Integer not below the receiver (Time#ceil: Time's) */
       double f;
+      if (tag_of(recv) == MRBBC_TIME) {
+        time_floor_ceil(dst, recv, 2);
+        return;
+      }
       if (tag_of(recv) == MRBBC_INT) {
         *dst = *recv;
         return;
@@ -15591,8 +15881,15 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       return;
     }
     case MRBBC_X_AT: {
-      /* Array#at(index): the element, nil past either end */
+      /* Array#at(index): the element, nil past either end (Time.at(x): Time's) */
       MV idx;
+      if (time_class_p(recv) && nargs == 1) {
+        MV v[2];
+        v[0] = *recv;
+        v[1] = args[0];
+        mrbbc_time_send(dst, v, 1, 0, "at");
+        return;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method("at", recv);
       if (nargs != 1) {
         snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", nargs);
@@ -16124,6 +16421,10 @@ static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
  * or nil): Exception#backtrace and exception, reverse_each without a block, Comparable#clamp, Integer#truncate and
  * Float#truncate with digits, and select!, keep_if and filter! of an Array or a Hash with a block. */
 void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
+  if (which == MRBBC_CM_REVERSE_EACH && is_set(recv)) {
+    SET_AS_ARRAY(recv, 0, mrbbc_core_more(dst, set_ary_, blk, args, nargs, which));
+    return;
+  }
   switch (which) {
     case MRBBC_CM_BACKTRACE: {
       /* Exception#backtrace: every exception object the runtime makes is a raised one (mrbbc_rescue_class; Exception.new
@@ -16205,6 +16506,10 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     case MRBBC_CM_SELECT_BANG:
     case MRBBC_CM_KEEP_IF:
     case MRBBC_CM_FILTER_BANG:
+      if (is_set(recv)) {
+        set_mutate(dst, recv, blk, 2, which != MRBBC_CM_KEEP_IF);
+        return;
+      }
       core_keep(dst, recv, blk, which);
       return;
     default:
@@ -16318,6 +16623,17 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
+  if (is_set(recv)) {
+    if (which == MRBBC_B_DELETE_IF) {
+      set_mutate(dst, recv, blk, 3, 0);
+      return;
+    }
+    if (which == MRBBC_B_SORT_BANG || which == MRBBC_B_STEP || (which >= MRBBC_B_SUB && which <= MRBBC_B_SCAN) ||
+        which == MRBBC_B_FILL || which == MRBBC_B_UNIQ_BANG || which == MRBBC_B_SORT_BY_BANG || which == MRBBC_B_EACH_PAIR)
+      no_method(names[which], recv);
+    SET_AS_ARRAY(recv, 0, mrbbc_blk_misc(dst, set_ary_, blk, args, nargs, which));
+    return;
+  }
   if (which == MRBBC_B_COUNT || which == MRBBC_B_NONE || which == MRBBC_B_UNIQ) {
     /* an Enumerator's several values per element: the block gets them as several (enum_multi_block) */
     MV sp[2];
@@ -17799,6 +18115,11 @@ static MV enum_elements(const MV *recv, const char *name) {
   MrbbcGCFrame frame;
   long i;
   if (tag_of(recv) == MRBBC_ARY) return *recv;
+  if (is_set(recv)) {
+    MV out;
+    set_elements(&out, recv);
+    return out;
+  }
   if (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE) no_method(name, recv);
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
@@ -17957,13 +18278,13 @@ static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const 
 static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
   MV r[8];
   MrbbcGCFrame frame;
-  long i, j, n;
+  long i, n;
   if (tag_of(recv) != MRBBC_ARY) no_method(bang ? "uniq!" : "uniq", recv);
   if (bang) check_mutable(recv);
   mrbbc_gc_enter(&frame, r, 8);
   r[0] = *recv;
   r[1] = blk != NULL ? *blk : nil_value();
-  r[2] = new_ary_value(0); /* the keys kept */
+  mrbbc_hash_new(&r[2], 0); /* the keys kept */
   r[3] = new_ary_value(0); /* the elements kept */
   r[4] = nil_value();      /* argv[0] of a yield; the element is r[5] */
   n = ary_of(&r[0])->len;
@@ -17976,9 +18297,10 @@ static void ary_uniq_by(MV *dst, const MV *recv, const MV *blk, int bang) {
     } else {
       r[6] = r[5];
     }
-    for (j = 0; j < ary_of(&r[2])->len && !dup; j++) dup = key_eql(&ary_of(&r[2])->items[j], &r[6]);
+    dup = hash_index(hash_of(&r[2]), &r[6]) >= 0;
     if (!dup) {
-      mrbbc_ary_push(&r[2], &r[6]);
+      MV t = bool_value(1);
+      mrbbc_hash_set(&r[2], &r[6], &t);
       mrbbc_ary_push(&r[3], &r[5]);
     }
   }
@@ -18310,5 +18632,3822 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     if (mrbbc_unwinding()) break;
   }
   *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* ---- URI (CRuby 4.0's uri library: the RFC 3986 parser, URI::Generic, HTTP, HTTPS, WS, WSS and File) ----
+ * The module URI and its classes are made on first use (uri_init): the constant URI, the self call URI(str) and the URI
+ * builtins of the lowering (mrbbc_uri_send) make them. A URI is an object of its class with CRuby's instance variables
+ * (@scheme, @user, @password, @host, @port, @path, @query, @opaque, @fragment); its methods are here, by name. The parser is
+ * CRuby's: the patterns of URI::RFC3986_Parser (RFC3986_URI, RFC3986_relative_ref and the component patterns of its
+ * regexp Hash), compiled by Onigmo as CRuby compiles them, and the RFC 2396 pattern of URI.regexp (X_ABS_URI). The
+ * messages of URI::InvalidURIError, InvalidComponentError and BadURIError are CRuby's. A URI of the ftp, mailto, ldap and
+ * ldaps schemes (URI::FTP, MailTo, LDAP and LDAPS, whose components differ) raises NotImplementedError; the classes exist
+ * for is_a? and rescue. */
+
+/* (the group names are CRuby's with "_" for "-", which this Onigmo does not take in a name) */
+static const char uri_rx_abs[] =
+    "\\A\n"
+    "    (?<seg>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])){0}\n"
+    "    (?<URI>\n"
+    "      (?<scheme>[A-Za-z][+\\-.0-9A-Za-z]*+):\n"
+    "      (?<hier_part>//\n"
+    "        (?<authority>\n"
+    "          (?:(?<userinfo>(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)@)?\n"
+    "          (?<host>(?<IP_literal>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+))\n"
+    "          (?::(?<port>\\d*+))?\n"
+    "        )\n"
+    "        (?<path_abempty>(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_absolute>/((?!/)\\g<seg>++)?)\n"
+    "      | (?<path_rootless>(?!/)\\g<seg>++)\n"
+    "      | (?<path_empty>)\n"
+    "      )\n"
+    "      (?:\\?(?<query>[^\\#]*+))?\n"
+    "      (?:\\#(?<fragment>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/?])*+))?\n"
+    "    )\\z";
+static const char uri_rx_rel[] =
+    "\\A\n"
+    "    (?<seg>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])){0}\n"
+    "    (?<relative_ref>\n"
+    "      (?<relative_part>//\n"
+    "        (?<authority>\n"
+    "          (?:(?<userinfo>(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)@)?\n"
+    "          (?<host>(?<IP_literal>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+)(?<!/))?\n"
+    "          (?::(?<port>\\d*+))?\n"
+    "        )\n"
+    "        (?<path_abempty>(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_absolute>/\\g<seg>*+)\n"
+    "      | (?<path_noscheme>(?:%\\h\\h|[!$&-.0-9;=@A-Z_a-z~])++(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_empty>)\n"
+    "      )\n"
+    "      (?:\\?(?<query>[^#]*+))?\n"
+    "      (?:\\#(?<fragment>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/?])*+))?\n"
+    "    )\\z";
+static const char uri_rx_scheme[] =
+    "\\A[A-Za-z][+\\-.0-9A-Za-z]*+\\z";
+static const char uri_rx_userinfo[] =
+    "\\A(?-mix:(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)\\z";
+static const char uri_rx_host[] =
+    "\\A(?x-mi:\n"
+    "      (?<IP_literal>\\[(?:\n"
+    "          (?<IPv6address>\n"
+    "            (?:\\h{1,4}:){6}\n"
+    "            (?<ls32>\\h{1,4}:\\h{1,4}\n"
+    "            | (?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\n"
+    "                \\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>)\n"
+    "            )\n"
+    "          | ::(?:\\h{1,4}:){5}\\g<ls32>\n"
+    "          | \\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}\n"
+    "          | (?:(?:\\h{1,4}:){,6}\\h{1,4})?::\n"
+    "          )\n"
+    "        | (?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++)\n"
+    "        )\\])\n"
+    "    | \\g<IPv4address>\n"
+    "    | (?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+)\n"
+    "    )\\z";
+static const char uri_rx_abs_path[] =
+    "\\A/(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])*+\\z";
+static const char uri_rx_rel_path[] =
+    "\\A(?!/)(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])++\\z";
+static const char uri_rx_opaque[] =
+    "\\A(?:[^/].*)?\\z";
+static const char uri_rx_port[] =
+    "\\A[\\x09\\x0a\\x0c\\x0d ]*+\\d*[\\x09\\x0a\\x0c\\x0d ]*\\z";
+/* RFC2396_Parser's UNSAFE (the default of DEFAULT_PARSER.escape) */
+static const char uri_rx_unsafe[] = "[^\\-_.!~*'()a-zA-Z\\d;\\/?:@&=+$,\\[\\]]";
+static const char uri_rx_2396[] =
+    "\n"
+    "        ([a-zA-Z][\\-+.a-zA-Z\\d]*):                           (?# 1: scheme)\n"
+    "        (?:\n"
+    "           ((?:[\\-_.!~*'()a-zA-Z\\d;?:@&=+$,]|%[a-fA-F\\d]{2})(?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*)                    (?# 2: opaque)\n"
+    "        |\n"
+    "           (?:(?:\n"
+    "             //(?:\n"
+    "                 (?:(?:((?:[\\-_.!~*'()a-zA-Z\\d;:&=+$,]|%[a-fA-F\\d]{2})*)@)?        (?# 3: userinfo)\n"
+    "                   (?:((?:(?:[a-zA-Z0-9\\-.]|%\\h\\h)+|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|\\[(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})|(?:(?:[a-fA-F\\d]{1,4}:)*[a-fA-F\\d]{1,4})?::(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}))?)\\]))(?::(\\d*))?))? (?# 4: host, 5: port)\n"
+    "               |\n"
+    "                 ((?:[\\-_.!~*'()a-zA-Z\\d$,;:@&=+]|%[a-fA-F\\d]{2})+)                 (?# 6: registry)\n"
+    "               )\n"
+    "             |\n"
+    "             (?!//))                           (?# XXX: '//' is the mark for hostport)\n"
+    "             (/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*)*(?:/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*)*)*)?                    (?# 7: path)\n"
+    "           )(?:\\?((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*))?                 (?# 8: query)\n"
+    "        )\n"
+    "        (?:\\#((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*))?                  (?# 9: fragment)\n"
+    "      ";
+
+enum { UC_URI, UC_ERROR, UC_INVALID_URI, UC_INVALID_COMPONENT, UC_BAD_URI, UC_GENERIC, UC_HTTP, UC_HTTPS, UC_WS, UC_WSS,
+       UC_FTP, UC_FILE, UC_MAILTO, UC_LDAP, UC_LDAPS, UC_PARSER, UC_COUNT };
+static MClass *uri_cls[UC_COUNT];
+static int uri_ready = 0;
+
+/* the instance variables of a URI, in CRuby's order */
+enum { UI_SCHEME, UI_USER, UI_PASSWORD, UI_HOST, UI_PORT, UI_PATH, UI_QUERY, UI_OPAQUE, UI_FRAGMENT, UI_COUNT };
+static const char *const uri_ivars[UI_COUNT] = {"@scheme", "@user",  "@password", "@host",    "@port",
+                                                "@path",   "@query", "@opaque",   "@fragment"};
+
+/* the compiled patterns (uri_rx), by the order of uri_rx_src */
+enum { URX_ABS, URX_REL, URX_SCHEME, URX_USERINFO, URX_HOST, URX_ABS_PATH, URX_REL_PATH, URX_OPAQUE, URX_PORT, URX_UNSAFE,
+       URX_COUNT };
+static OnigRegex uri_rx_cache[URX_COUNT];
+
+static OnigRegex uri_rx(int k) {
+  static const char *const srcs[URX_COUNT] = {uri_rx_abs,        uri_rx_rel,      uri_rx_scheme, uri_rx_userinfo,
+                                              uri_rx_host,       uri_rx_abs_path, uri_rx_rel_path, uri_rx_opaque,
+                                              uri_rx_port,       uri_rx_unsafe};
+  if (uri_rx_cache[k] == NULL) {
+    OnigErrorInfo einfo;
+    const char *s = srcs[k];
+    /* RFC3986_URI and RFC3986_relative_ref are /x patterns; the component patterns embed their own options */
+    OnigOptionType opt = k == URX_ABS || k == URX_REL ? ONIG_OPTION_EXTEND : ONIG_OPTION_NONE;
+    int r = onig_new(&uri_rx_cache[k], (const OnigUChar *)s, (const OnigUChar *)s + strlen(s), opt, ONIG_ENCODING_UTF8,
+                     ONIG_SYNTAX_RUBY, &einfo);
+    if (r != ONIG_NORMAL) {
+      OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
+      char msg[ONIG_MAX_ERROR_MESSAGE_LEN + 64];
+      onig_error_code_to_str(err, r, &einfo);
+      snprintf(msg, sizeof msg, "a URI pattern does not compile: %s", (const char *)err);
+      mrbbc_raise("RegexpError", msg);
+    }
+  }
+  return uri_rx_cache[k];
+}
+
+/* Whether the pattern k matches the n bytes at p (each pattern is anchored at both ends, \A and \z, or is searched) */
+static int uri_rx_match(int k, const char *p, long n) {
+  int r = onig_search(uri_rx(k), (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p,
+                      (const OnigUChar *)p + n, NULL, ONIG_OPTION_NONE);
+  return r >= 0;
+}
+
+static MClass *uri_make_class(const char *name, MClass *super, int module) {
+  MClass *c = find_full(name);
+  if (c != NULL) return c;
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = name;
+  c->is_module = module;
+  c->super = module ? NULL : super;
+  meth_epoch++;
+  c->next = class_registry;
+  class_registry = c;
+  return c;
+}
+
+static void uri_init(void) {
+  static const struct { const char *name; int super; int module; } defs[UC_COUNT] = {
+      {"URI", -1, 1},           {"URI::Error", -2, 0},       {"URI::InvalidURIError", UC_ERROR, 0},
+      {"URI::InvalidComponentError", UC_ERROR, 0},          {"URI::BadURIError", UC_ERROR, 0},
+      {"URI::Generic", -1, 0},  {"URI::HTTP", UC_GENERIC, 0}, {"URI::HTTPS", UC_HTTP, 0},
+      {"URI::WS", UC_GENERIC, 0}, {"URI::WSS", UC_WS, 0},     {"URI::FTP", UC_GENERIC, 0},
+      {"URI::File", UC_GENERIC, 0}, {"URI::MailTo", UC_GENERIC, 0}, {"URI::LDAP", UC_GENERIC, 0},
+      {"URI::LDAPS", UC_LDAP, 0}, {"URI::RFC3986_Parser", -1, 0}};
+  static const struct { int k; int port; } ports[] = {{UC_HTTP, 80},  {UC_HTTPS, 443}, {UC_WS, 80},     {UC_WSS, 443},
+                                                      {UC_FTP, 21},   {UC_LDAP, 389},  {UC_LDAPS, 636}};
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int k;
+  size_t i;
+  if (uri_ready) return;
+  for (k = 0; k < UC_COUNT; k++) {
+    MClass *sup = defs[k].super == -2 ? builtin_cls(BC_STANDARD_ERROR) : defs[k].super >= 0 ? uri_cls[defs[k].super]
+                                                                                             : object_cls();
+    uri_cls[k] = uri_make_class(defs[k].name, sup, defs[k].module);
+  }
+  /* URI::Generic includes URI (a URI is_a? URI) */
+  if (!has_ancestor(uri_cls[UC_GENERIC], uri_cls[UC_URI]))
+    cls_list_add(&uri_cls[UC_GENERIC]->incs, &uri_cls[UC_GENERIC]->ninc, &uri_cls[UC_GENERIC]->capinc, uri_cls[UC_URI]);
+  uri_ready = 1;
+  mrbbc_gc_enter(&frame, roots, 2);
+  /* DEFAULT_PORT of each class, and URI::DEFAULT_PARSER and RFC3986_PARSER (the parser object) */
+  for (k = UC_GENERIC; k <= UC_LDAPS; k++) {
+    roots[0] = ptr_value(MRBBC_CLS, uri_cls[k]);
+    roots[1] = nil_value();
+    for (i = 0; i < sizeof ports / sizeof ports[0]; i++)
+      if (ports[i].k == k) roots[1] = int_value(ports[i].port);
+    mrbbc_setconst(&roots[0], "DEFAULT_PORT", &roots[1]);
+  }
+  {
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = uri_cls[UC_PARSER];
+    set_obj(&roots[1], MRBBC_OBJ, o);
+    roots[0] = ptr_value(MRBBC_CLS, uri_cls[UC_URI]);
+    mrbbc_setconst(&roots[0], "DEFAULT_PARSER", &roots[1]);
+    mrbbc_setconst(&roots[0], "RFC3986_PARSER", &roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+static MClass *uri_module_cls(void) {
+  uri_init();
+  return uri_cls[UC_URI];
+}
+
+/* The URI class of c (Generic, HTTP, ...: the nearest in its superclass chain), or -1 */
+static int uri_kind_of(const MClass *c) {
+  int k;
+  if (!uri_ready) return -1;
+  for (; c != NULL; c = c->super)
+    for (k = UC_GENERIC; k <= UC_LDAPS; k++)
+      if (c == uri_cls[k]) return k;
+  return -1;
+}
+
+static int uri_kind(const MV *v) {
+  if (!uri_ready || tag_of(v) != MRBBC_OBJ) return -1;
+  return uri_kind_of(obj_of(v)->cls);
+}
+
+static int is_uri_object(const MV *v) { return uri_kind(v) >= 0; }
+
+static int uri_http(int k) { return k == UC_HTTP || k == UC_HTTPS; }
+static int uri_ws(int k) { return k == UC_WS || k == UC_WSS; }
+
+static MV uri_default_port(int k) {
+  switch (k) {
+    case UC_HTTP: case UC_WS: return int_value(80);
+    case UC_HTTPS: case UC_WSS: return int_value(443);
+    case UC_FTP: return int_value(21);
+    case UC_LDAP: return int_value(389);
+    case UC_LDAPS: return int_value(636);
+    default: return nil_value();
+  }
+}
+
+static MV uri_get(const MV *u, int i) {
+  MV v;
+  mrbbc_getiv(&v, u, uri_ivars[i]);
+  return v;
+}
+
+static void uri_put(const MV *u, int i, const MV *v) { mrbbc_setiv(u, uri_ivars[i], v); }
+
+static void uri_raise(int k, const char *prefix, const char *a, long an) __attribute__((noreturn));
+/* raises URI::InvalidURIError, InvalidComponentError or BadURIError: the message is prefix and the an bytes at a */
+static void uri_raise(int k, const char *prefix, const char *a, long an) {
+  char msg[1024];
+  size_t m = strlen(prefix);
+  if (m > 120) m = 120;
+  memcpy(msg, prefix, m);
+  if (a == NULL) an = 0;
+  if (an > (long)(sizeof msg - m - 1)) an = (long)(sizeof msg - m - 1);
+  if (an > 0) memcpy(msg + m, a, (size_t)an);
+  msg[m + (size_t)an] = '\0';
+  mrbbc_raise(uri_cls[k]->name, msg);
+}
+
+/* a String's bytes, or NULL (a URI component of nil) */
+static const char *uri_bytes(const MV *v, long *n) {
+  if (tag_of(v) != MRBBC_STR) {
+    *n = 0;
+    return NULL;
+  }
+  *n = str_of(v)->len;
+  return str_of(v)->p;
+}
+
+static int uri_str_is(const MV *v, const char *s) {
+  return tag_of(v) == MRBBC_STR && str_of(v)->len == (long)strlen(s) && memcmp(str_of(v)->p, s, strlen(s)) == 0;
+}
+
+/* a String argument of a setter (CRuby compares it with a Regexp: anything else is a TypeError there) */
+static void uri_need_str(const MV *v) {
+  char msg[160];
+  if (tag_of(v) == MRBBC_STR) return;
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into String", tag_of(v) == MRBBC_NIL ? "nil" : type_text(v));
+  mrbbc_raise("TypeError", msg);
+}
+
+static int uri_hex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int uri_hexval(int c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+static MV uri_downcase(const MV *v) {
+  long i, n;
+  MV r;
+  if (tag_of(v) != MRBBC_STR) return *v;
+  n = str_of(v)->len;
+  r = new_str_enc(str_of(v)->enc, str_of(v)->p, n);
+  for (i = 0; i < n; i++) {
+    char c = str_of(&r)->p[i];
+    if (c >= 'A' && c <= 'Z') str_of(&r)->p[i] = (char)(c + 32);
+  }
+  return r;
+}
+
+/* Generic#set_port of a String: nil when empty, else its to_i */
+static MV uri_port_value(const MV *v) {
+  long i = 0, n;
+  const char *p;
+  int64_t x = 0;
+  int neg = 0;
+  if (tag_of(v) != MRBBC_STR) return *v;
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  if (n == 0) return nil_value();
+  while (i < n && (p[i] == ' ' || (p[i] >= '\t' && p[i] <= '\r'))) i++;
+  if (i < n && (p[i] == '+' || p[i] == '-')) neg = p[i++] == '-';
+  for (; i < n && p[i] >= '0' && p[i] <= '9'; i++) {
+    if (x > (INT64_MAX - 9) / 10) mrbbc_raise("NotImplementedError", "a URI port past 64 bits is not lowered yet");
+    x = x * 10 + (p[i] - '0');
+  }
+  return int_value(neg ? -x : x);
+}
+
+/* Generic#query= and fragment= of a String (nil clears it): tab, CR and LF are removed, and the bytes outside the component's
+ * characters are %-escaped (a query also raises "invalid percent escape" for a % before two non-hex bytes) */
+static void uri_set_escaped(const MV *u, int which, const MV *v) {
+  Buf b = BUF_INIT;
+  MV r;
+  const char *p;
+  long n, i;
+  int mark;
+  if (tag_of(v) == MRBBC_NIL) {
+    r = nil_value();
+    uri_put(u, which, &r);
+    return;
+  }
+  if (tag_of(v) != MRBBC_STR) no_method("to_str", v);
+  if (which == UI_QUERY) {
+    MV op = uri_get(u, UI_OPAQUE);
+    if (tag_of(&op) != MRBBC_NIL) uri_raise(UC_INVALID_URI, "query conflicts with opaque", NULL, 0);
+  }
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++) {
+    if (p[i] == '\t' || p[i] == '\r' || p[i] == '\n') continue;
+    buf_char(&b, p[i]);
+  }
+  p = b.p != NULL ? b.p : "";
+  n = (long)b.n;
+  if (which == UI_QUERY) {
+    for (i = 0; i + 2 < n; i++) {
+      if (p[i] == '%' && !uri_hex((unsigned char)p[i + 1]) && !uri_hex((unsigned char)p[i + 2])) {
+        char bad[4];
+        memcpy(bad, p + i, 3);
+        bad[3] = '\0';
+        buf_release(&b);
+        uri_raise(UC_INVALID_URI, "invalid percent escape: ", bad, 3);
+      }
+    }
+  }
+  {
+    Buf o = BUF_INIT;
+    for (i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)p[i];
+      int keep;
+      if (c == '%' && i + 2 < n + 0 && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2])) keep = 1;
+      else if (which == UI_QUERY)
+        keep = c == '!' || (c >= '$' && c <= '&') || (c >= '(' && c <= ';') || c == '=' || (c >= '?' && c <= '_') ||
+               (c >= 'a' && c <= '~');
+      else
+        keep = c >= '!' && c <= '~';
+      if (keep) {
+        buf_char(&o, (char)c);
+      } else {
+        char h[4];
+        snprintf(h, sizeof h, "%%%02X", c);
+        buf_str(&o, h);
+      }
+    }
+    buf_release(&b);
+    r = new_str_enc(MRBBC_ENC_USASCII, o.p != NULL ? o.p : "", (long)o.n);
+    buf_release(&o);
+  }
+  mark = gc_protect(&r);
+  uri_put(u, which, &r);
+  gc_unprotect(mark);
+}
+
+/* Generic#set_userinfo(user) of a "user:password" String (or nil): split at the first colon */
+static void uri_set_userinfo(const MV *u, const MV *ui) {
+  MV user = nil_value(), pass = nil_value();
+  int m1 = gc_protect(&user), m2 = gc_protect(&pass);
+  (void)m2;
+  if (uri_kind(u) == UC_FILE) {  /* URI::File keeps no userinfo */
+    gc_unprotect(m1);
+    return;
+  }
+  if (tag_of(ui) == MRBBC_STR) {
+    const char *p = str_of(ui)->p, *colon = memchr(p, ':', (size_t)str_of(ui)->len);
+    long n = str_of(ui)->len;
+    if (colon == NULL) {
+      user = new_str_value(p, n);
+    } else {
+      user = new_str_value(p, (long)(colon - p));
+      pass = new_str_value(colon + 1, n - (long)(colon - p) - 1);
+    }
+  }
+  uri_put(u, UI_USER, &user);
+  uri_put(u, UI_PASSWORD, &pass);
+  gc_unprotect(m1);
+}
+
+static void uri_set_host(const MV *u, const MV *v) {
+  if (uri_kind(u) == UC_FILE && (tag_of(v) == MRBBC_NIL || uri_str_is(v, "localhost"))) {
+    MV e = new_str_value("", 0);
+    int mark = gc_protect(&e);
+    uri_put(u, UI_HOST, &e);
+    gc_unprotect(mark);
+    return;
+  }
+  uri_put(u, UI_HOST, v);
+}
+
+static void uri_set_port(const MV *u, const MV *v) {
+  MV p;
+  if (uri_kind(u) == UC_FILE) return;  /* URI::File has no port */
+  p = uri_port_value(v);
+  uri_put(u, UI_PORT, &p);
+}
+
+/* A new URI of the class k with every instance variable nil (dst is a root of the caller) */
+static void uri_alloc(MV *dst, int k) {
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+  MV nil = nil_value();
+  int i;
+  o->cls = uri_cls[k];
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < UI_COUNT; i++) mrbbc_setiv(dst, uri_ivars[i], &nil);
+}
+
+/* URI.for and Generic#initialize (arg_check false): the components in c[] (scheme, userinfo, host, port, path, opaque, query,
+ * fragment; nil or Strings) */
+enum { UP_SCHEME, UP_USERINFO, UP_HOST, UP_PORT, UP_PATH, UP_OPAQUE, UP_QUERY, UP_FRAGMENT, UP_COUNT };
+static void uri_build(MV *dst, MV *c) {
+  int k = UC_GENERIC;
+  MV v;
+  if (tag_of(&c[UP_SCHEME]) == MRBBC_STR) {
+    char up[16];
+    long n = str_of(&c[UP_SCHEME])->len, i;
+    static const struct { const char *name; int k; } schemes[] = {
+        {"HTTP", UC_HTTP}, {"HTTPS", UC_HTTPS}, {"WS", UC_WS}, {"WSS", UC_WSS}, {"FILE", UC_FILE},
+        {"FTP", UC_FTP},   {"MAILTO", UC_MAILTO}, {"LDAP", UC_LDAP}, {"LDAPS", UC_LDAPS}};
+    if (n < (long)sizeof up) {
+      size_t s;
+      for (i = 0; i < n; i++) {
+        char ch = str_of(&c[UP_SCHEME])->p[i];
+        up[i] = ch >= 'a' && ch <= 'z' ? (char)(ch - 32) : ch;
+      }
+      up[n] = '\0';
+      for (s = 0; s < sizeof schemes / sizeof schemes[0]; s++)
+        if (strcmp(schemes[s].name, up) == 0) k = schemes[s].k;
+    }
+  }
+  if (k == UC_FTP || k == UC_MAILTO || k == UC_LDAP || k == UC_LDAPS) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s (a URI of its scheme) is not lowered yet", uri_cls[k]->name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  uri_alloc(dst, k);
+  v = uri_downcase(&c[UP_SCHEME]);
+  if (tag_of(&v) == MRBBC_STR) HDR(ptr_of(&v))->frozen = 1;
+  uri_put(dst, UI_SCHEME, &v);
+  uri_set_host(dst, &c[UP_HOST]);
+  uri_set_port(dst, &c[UP_PORT]);
+  uri_set_userinfo(dst, &c[UP_USERINFO]);
+  uri_put(dst, UI_PATH, &c[UP_PATH]);
+  uri_set_escaped(dst, UI_QUERY, &c[UP_QUERY]);
+  uri_put(dst, UI_OPAQUE, &c[UP_OPAQUE]);
+  uri_set_escaped(dst, UI_FRAGMENT, &c[UP_FRAGMENT]);
+  if (tag_of(&c[UP_PATH]) == MRBBC_NIL && tag_of(&c[UP_OPAQUE]) == MRBBC_NIL) {
+    v = new_str_value("", 0);
+    uri_put(dst, UI_PATH, &v);
+  }
+  v = uri_get(dst, UI_PORT);
+  if (tag_of(&v) == MRBBC_NIL) {
+    v = uri_default_port(k);
+    if (tag_of(&v) != MRBBC_NIL) uri_put(dst, UI_PORT, &v);
+  }
+}
+
+/* String#dump of a URI string for "URI must be ascii only" (UTF-8 characters as \uXXXX, other bytes as bytes_dump's) */
+static void uri_dump(Buf *b, const char *p, long n) {
+  long i = 0;
+  buf_char(b, '"');
+  while (i < n) {
+    unsigned char c = (unsigned char)p[i];
+    long len = c >= 0x80 ? utf8_span(p + i, n - i) : 1;
+    char tmp[32];
+    if (c >= 0x80 && len > 1) {
+      unsigned cp = (unsigned)utf8_codepoint(p + i, len);  /* at most U+10FFFF */
+      if (cp > 0xFFFF) snprintf(tmp, sizeof tmp, "\\u{%X}", cp);
+      else snprintf(tmp, sizeof tmp, "\\u%04X", cp);
+      buf_str(b, tmp);
+      i += len;
+      continue;
+    }
+    if (c == '#' && i + 1 < n && (p[i + 1] == '{' || p[i + 1] == '$' || p[i + 1] == '@')) {
+      buf_str(b, "\\#");
+      i++;
+      continue;
+    }
+    bytes_dump(tmp, sizeof tmp, p + i, 1);
+    buf_str(b, tmp);
+    i++;
+  }
+  buf_char(b, '"');
+}
+
+static void uri_bad(const MV *v) __attribute__((noreturn));
+static void uri_bad(const MV *v) {
+  Buf b = BUF_INIT;
+  char msg[1024];
+  inspect_value(&b, v);
+  snprintf(msg, sizeof msg, "bad URI (is not URI?): %.*s", (int)(b.n < 900 ? b.n : 900), b.p != NULL ? b.p : "");
+  buf_release(&b);
+  mrbbc_raise(uri_cls[UC_INVALID_URI]->name, msg);
+}
+
+/* the group of a named capture of the match, as a new String, or nil */
+static MV uri_group(OnigRegex re, OnigRegion *region, const char *p, const char *name) {
+  int g = onig_name_to_backref_number(re, (const OnigUChar *)name, (const OnigUChar *)name + strlen(name), region);
+  if (g < 0 || region->beg[g] < 0) return nil_value();
+  return new_str_value(p + region->beg[g], region->end[g] - region->beg[g]);
+}
+
+/* URI.parse(str) (RFC3986_Parser#split, then URI.for): dst a root of the caller */
+static void uri_parse(MV *dst, const MV *str) {
+  MV roots[UP_COUNT + 2];
+  MrbbcGCFrame frame;
+  OnigRegion *region;
+  const char *p;
+  long n, i;
+  OnigRegex re;
+  if (tag_of(str) != MRBBC_STR) uri_bad(str);
+  mrbbc_gc_enter(&frame, roots, UP_COUNT + 2);
+  roots[UP_COUNT] = *str;
+  p = str_of(str)->p;
+  n = str_of(str)->len;
+  for (i = 0; i < n; i++) {
+    if ((unsigned char)p[i] >= 0x80) {
+      Buf b = BUF_INIT;
+      char msg[1024];
+      uri_dump(&b, p, n);
+      snprintf(msg, sizeof msg, "URI must be ascii only %.*s", (int)(b.n < 900 ? b.n : 900), b.p);
+      buf_release(&b);
+      mrbbc_raise(uri_cls[UC_INVALID_URI]->name, msg);
+    }
+  }
+  region = onig_region_new();
+  re = uri_rx(URX_ABS);
+  if (onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p, (const OnigUChar *)p + n,
+                  region, ONIG_OPTION_NONE) >= 0) {
+    roots[UP_QUERY] = uri_group(re, region, p, "query");
+    roots[UP_SCHEME] = uri_group(re, region, p, "scheme");
+    roots[UP_OPAQUE] = uri_group(re, region, p, "path_rootless");
+    roots[UP_FRAGMENT] = uri_group(re, region, p, "fragment");
+    if (tag_of(&roots[UP_OPAQUE]) != MRBBC_NIL) {
+      if (tag_of(&roots[UP_QUERY]) != MRBBC_NIL) {
+        Buf b = BUF_INIT;
+        buf_put(&b, str_of(&roots[UP_OPAQUE])->p, (size_t)str_of(&roots[UP_OPAQUE])->len);
+        buf_char(&b, '?');
+        buf_put(&b, str_of(&roots[UP_QUERY])->p, (size_t)str_of(&roots[UP_QUERY])->len);
+        roots[UP_OPAQUE] = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+        roots[UP_QUERY] = nil_value();
+      }
+    } else {
+      roots[UP_USERINFO] = uri_group(re, region, p, "userinfo");
+      roots[UP_HOST] = uri_group(re, region, p, "host");
+      roots[UP_PORT] = uri_group(re, region, p, "port");
+      roots[UP_PATH] = uri_group(re, region, p, "path_abempty");
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+    }
+  } else {
+    re = uri_rx(URX_REL);
+    onig_region_free(region, 1);
+    region = onig_region_new();
+    if (onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p, (const OnigUChar *)p + n,
+                    region, ONIG_OPTION_NONE) < 0) {
+      onig_region_free(region, 1);
+      uri_bad(str);
+    }
+    roots[UP_USERINFO] = uri_group(re, region, p, "userinfo");
+    roots[UP_HOST] = uri_group(re, region, p, "host");
+    roots[UP_PORT] = uri_group(re, region, p, "port");
+    roots[UP_PATH] = uri_group(re, region, p, "path_abempty");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_noscheme");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+    roots[UP_QUERY] = uri_group(re, region, p, "query");
+    roots[UP_FRAGMENT] = uri_group(re, region, p, "fragment");
+  }
+  onig_region_free(region, 1);
+  uri_build(&roots[UP_COUNT + 1], roots);
+  *dst = roots[UP_COUNT + 1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* RFC3986_Parser#convert_to_uri (URI(), merge's and join's argument) */
+static void uri_convert(MV *dst, const MV *v) {
+  if (is_uri_object(v)) {
+    *dst = *v;
+    return;
+  }
+  if (tag_of(v) == MRBBC_STR) {
+    uri_parse(dst, v);
+    return;
+  }
+  mrbbc_raise("ArgumentError", "bad argument (expected URI object or URI string)");
+}
+
+static void uri_userinfo(MV *dst, const MV *u) {
+  MV user = uri_get(u, UI_USER), pass = uri_get(u, UI_PASSWORD);
+  Buf b = BUF_INIT;
+  if (tag_of(&user) == MRBBC_NIL || tag_of(&pass) == MRBBC_NIL) {
+    *dst = user;
+    return;
+  }
+  buf_put(&b, str_of(&user)->p, (size_t)str_of(&user)->len);
+  buf_char(&b, ':');
+  buf_put(&b, str_of(&pass)->p, (size_t)str_of(&pass)->len);
+  *dst = new_str_value(b.p, (long)b.n);
+  buf_release(&b);
+}
+
+static void uri_buf_value(Buf *b, const MV *v) {
+  if (tag_of(v) == MRBBC_STR) {
+    buf_put(b, str_of(v)->p, (size_t)str_of(v)->len);
+  } else if (tag_of(v) == MRBBC_INT) {
+    char h[32];
+    snprintf(h, sizeof h, "%lld", (long long)int_of(v));
+    buf_str(b, h);
+  } else if (tag_of(v) != MRBBC_NIL) {
+    MV s = to_s_string(v);
+    buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+  }
+}
+
+/* Generic#to_s */
+static void uri_to_s_buf(Buf *b, const MV *u) {
+  MV scheme = uri_get(u, UI_SCHEME), opaque = uri_get(u, UI_OPAQUE), host = uri_get(u, UI_HOST),
+     port = uri_get(u, UI_PORT), path = uri_get(u, UI_PATH), query = uri_get(u, UI_QUERY),
+     frag = uri_get(u, UI_FRAGMENT), user = uri_get(u, UI_USER), pass = uri_get(u, UI_PASSWORD),
+     dport = uri_default_port(uri_kind(u));
+  if (tag_of(&scheme) != MRBBC_NIL) {
+    uri_buf_value(b, &scheme);
+    buf_char(b, ':');
+  }
+  if (tag_of(&opaque) != MRBBC_NIL) {
+    uri_buf_value(b, &opaque);
+  } else {
+    if (tag_of(&host) != MRBBC_NIL || uri_str_is(&scheme, "file") || uri_str_is(&scheme, "postgres")) buf_str(b, "//");
+    if (tag_of(&user) != MRBBC_NIL) {
+      uri_buf_value(b, &user);
+      if (tag_of(&pass) != MRBBC_NIL) {
+        buf_char(b, ':');
+        uri_buf_value(b, &pass);
+      }
+      buf_char(b, '@');
+    }
+    if (tag_of(&host) != MRBBC_NIL) uri_buf_value(b, &host);
+    if (tag_of(&port) != MRBBC_NIL && !value_eq(&port, &dport)) {
+      buf_char(b, ':');
+      uri_buf_value(b, &port);
+    }
+    if (tag_of(&path) != MRBBC_STR) no_method("empty?", &path);
+    if ((tag_of(&host) != MRBBC_NIL || tag_of(&port) != MRBBC_NIL) && str_of(&path)->len > 0 && str_of(&path)->p[0] != '/')
+      buf_char(b, '/');
+    uri_buf_value(b, &path);
+    if (tag_of(&query) != MRBBC_NIL) {
+      buf_char(b, '?');
+      uri_buf_value(b, &query);
+    }
+  }
+  if (tag_of(&frag) != MRBBC_NIL) {
+    buf_char(b, '#');
+    uri_buf_value(b, &frag);
+  }
+}
+
+static MV uri_to_s_value(const MV *u) {
+  Buf b = BUF_INIT;
+  MV r;
+  uri_to_s_buf(&b, u);
+  r = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  return r;
+}
+
+/* Generic#inspect: #<URI::HTTP http://...> */
+static void uri_inspect(Buf *b, const MV *u) {
+  buf_str(b, "#<");
+  buf_str(b, obj_of(u)->cls->name);
+  buf_char(b, ' ');
+  uri_to_s_buf(b, u);
+  buf_char(b, '>');
+}
+
+/* dup: a new URI of the class with the same instance variables (dst a root) */
+static void uri_dup(MV *dst, const MV *u) {
+  int i;
+  MV src = *u, v;
+  int mark = gc_protect(&src);
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+  MV nil = nil_value();
+  o->cls = obj_of(&src)->cls;
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < UI_COUNT; i++) mrbbc_setiv(dst, uri_ivars[i], &nil);
+  for (i = 0; i < UI_COUNT; i++) {
+    v = uri_get(&src, i);
+    uri_put(dst, i, &v);
+  }
+  gc_unprotect(mark);
+}
+
+/* Generic#normalize! of u */
+static void uri_normalize_bang(MV *dst, const MV *u) {
+  MV v = uri_get(u, UI_PATH), w;
+  int mark = gc_protect(&v);
+  *dst = nil_value();
+  if (tag_of(&v) == MRBBC_STR && str_of(&v)->len == 0) {
+    v = new_str_value("/", 1);
+    uri_put(u, UI_PATH, &v);
+  }
+  v = uri_get(u, UI_SCHEME);
+  if (tag_of(&v) == MRBBC_STR) {
+    w = uri_downcase(&v);
+    if (!value_eq(&v, &w)) {
+      v = w;
+      uri_put(u, UI_SCHEME, &v);
+    }
+  }
+  v = uri_get(u, UI_HOST);
+  if (tag_of(&v) == MRBBC_STR) {
+    w = uri_downcase(&v);
+    if (!value_eq(&v, &w)) {
+      v = w;
+      uri_set_host(u, &v);
+      *dst = v;
+    }
+  }
+  gc_unprotect(mark);
+}
+
+/* Generic#==: the same class, and the components (the class's COMPONENT) of the normalized URIs equal */
+static int uri_eq(const MV *a, const MV *b) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int k = uri_kind(a), eq = 1, i;
+  if (uri_kind(b) < 0 || obj_of(a)->cls != obj_of(b)->cls) return 0;
+  mrbbc_gc_enter(&frame, roots, 3);
+  uri_dup(&roots[0], a);
+  uri_normalize_bang(&roots[2], &roots[0]);
+  uri_dup(&roots[1], b);
+  uri_normalize_bang(&roots[2], &roots[1]);
+  for (i = 0; i < UI_COUNT && eq; i++) {
+    MV x, y;
+    if (i == UI_OPAQUE && (uri_http(k) || uri_ws(k) || k == UC_FILE)) continue;
+    if (i == UI_FRAGMENT && (uri_ws(k) || k == UC_FILE)) continue;
+    if ((i == UI_USER || i == UI_PASSWORD || i == UI_PORT || i == UI_QUERY) && k == UC_FILE) continue;
+    x = uri_get(&roots[0], i);
+    y = uri_get(&roots[1], i);
+    if (i == UI_USER || i == UI_PASSWORD) {
+      /* the component is userinfo: user, or user:password */
+      if (i == UI_PASSWORD) continue;
+      uri_userinfo(&roots[2], &roots[0]);
+      x = roots[2];
+      {
+        int m = gc_protect(&x);
+        uri_userinfo(&roots[2], &roots[1]);
+        gc_unprotect(m);
+      }
+      y = roots[2];
+    }
+    eq = value_eq(&x, &y);
+  }
+  mrbbc_gc_leave(&frame);
+  return eq;
+}
+
+/* split(path, "/", -1) as pieces of the path's bytes */
+typedef struct UriSeg { const char *p; long n; } UriSeg;
+typedef struct UriSegs { UriSeg *v; long n, cap; } UriSegs;
+
+static void uri_seg_push(UriSegs *s, const char *p, long n) {
+  if (s->n == s->cap) {
+    UriSeg *g = realloc(s->v, (size_t)(s->cap = s->cap ? s->cap * 2 : 8) * sizeof *g);
+    if (g == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    s->v = g;
+  }
+  s->v[s->n].p = p;
+  s->v[s->n].n = n;
+  s->n++;
+}
+
+static void uri_seg_split(UriSegs *s, const char *p, long n) {
+  long i, start = 0;
+  if (n == 0) return;  /* "".split("/", -1) is [] */
+  for (i = 0; i <= n; i++) {
+    if (i == n || p[i] == '/') {
+      uri_seg_push(s, p + start, i - start);
+      start = i + 1;
+    }
+  }
+}
+
+static int uri_seg_is(const UriSeg *g, const char *s) { return g->n == (long)strlen(s) && memcmp(g->p, s, (size_t)g->n) == 0; }
+
+static void uri_seg_remove(UriSegs *s, long at, long count) {
+  if (at < 0 || at >= s->n) return;
+  if (at + count > s->n) count = s->n - at;
+  memmove(s->v + at, s->v + at + count, (size_t)(s->n - at - count) * sizeof *s->v);
+  s->n -= count;
+}
+
+/* Generic#merge_path(base, rel) into b */
+static void uri_merge_path(Buf *b, const MStr *base, const MStr *rel) {
+  UriSegs bp = {NULL, 0, 0}, rp = {NULL, 0, 0}, tmp = {NULL, 0, 0};
+  long i, j;
+  int trailer;
+  uri_seg_split(&bp, base->p, base->len);
+  uri_seg_split(&rp, rel->p, rel->len);
+  if (bp.n > 0 && uri_seg_is(&bp.v[bp.n - 1], "..")) uri_seg_push(&bp, "", 0);
+  for (;;) {
+    for (i = 0; i < bp.n && !uri_seg_is(&bp.v[i], ".."); i++) {}
+    if (i == bp.n) break;
+    /* slice!(i - 1, 2): at i 0 the start -1 is the last element */
+    if (i == 0) uri_seg_remove(&bp, bp.n - 1, 2);
+    else uri_seg_remove(&bp, i - 1, 2);
+  }
+  if (rp.n > 0 && rp.v[0].n == 0) {
+    bp.n = 0;
+    uri_seg_remove(&rp, 0, 1);
+  }
+  if (rp.n > 0 && (uri_seg_is(&rp.v[rp.n - 1], ".") || uri_seg_is(&rp.v[rp.n - 1], ".."))) uri_seg_push(&rp, "", 0);
+  for (i = 0; i < rp.n; i++) {
+    if (uri_seg_is(&rp.v[i], ".")) continue;
+    if (uri_seg_is(&rp.v[i], "..") && !(tmp.n == 0 || uri_seg_is(&tmp.v[tmp.n - 1], ".."))) tmp.n--;
+    else uri_seg_push(&tmp, rp.v[i].p, rp.v[i].n);
+  }
+  trailer = tmp.n > 0;
+  if (bp.n == 0) uri_seg_push(&bp, "", 0);
+  else if (trailer) bp.n--;
+  for (i = 0; i < tmp.n; i++) {
+    if (uri_seg_is(&tmp.v[i], "..")) {
+      if (bp.n > 1) bp.n--;
+    } else {
+      for (j = i; j < tmp.n; j++) uri_seg_push(&bp, tmp.v[j].p, tmp.v[j].n);
+      trailer = 0;
+      break;
+    }
+  }
+  if (trailer) uri_seg_push(&bp, "", 0);
+  for (i = 0; i < bp.n; i++) {
+    if (i) buf_char(b, '/');
+    buf_put(b, bp.v[i].p, (size_t)bp.v[i].n);
+  }
+  free(bp.v);
+  free(rp.v);
+  free(tmp.v);
+}
+
+/* Generic#merge(oth) (and +): RFC 3986's resolution of oth against u (dst a root) */
+static void uri_merge(MV *dst, const MV *u, const MV *oth) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  int authority, i;
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = *u;
+  uri_convert(&r[1], oth);
+  r[2] = uri_get(&r[1], UI_SCHEME);
+  if (tag_of(&r[2]) != MRBBC_NIL) {
+    *dst = r[1];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  r[2] = uri_get(&r[0], UI_SCHEME);
+  if (tag_of(&r[2]) == MRBBC_NIL) uri_raise(UC_BAD_URI, "both URI are relative", NULL, 0);
+  uri_dup(&r[2], &r[0]);
+  authority = 0;
+  for (i = UI_USER; i <= UI_PORT; i++) {
+    r[3] = uri_get(&r[1], i);
+    if (tag_of(&r[3]) != MRBBC_NIL) authority = 1;
+  }
+  r[3] = uri_get(&r[1], UI_PATH);
+  r[4] = uri_get(&r[1], UI_QUERY);
+  if ((tag_of(&r[3]) == MRBBC_NIL || (tag_of(&r[3]) == MRBBC_STR && str_of(&r[3])->len == 0)) && !authority &&
+      tag_of(&r[4]) == MRBBC_NIL) {
+    r[3] = uri_get(&r[1], UI_FRAGMENT);
+    if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_FRAGMENT, &r[3]);
+    *dst = r[2];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  r[3] = nil_value();
+  uri_put(&r[2], UI_QUERY, &r[3]);
+  uri_put(&r[2], UI_FRAGMENT, &r[3]);
+  if (authority) {
+    /* set_authority(user, password, host, port || default_port), then the reference's path */
+    for (i = UI_USER; i <= UI_PORT; i++) {
+      r[3] = uri_get(&r[1], i);
+      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) r[3] = uri_default_port(uri_kind(&r[2]));
+      uri_put(&r[2], i, &r[3]);
+    }
+    r[3] = uri_get(&r[1], UI_PATH);
+    uri_put(&r[2], UI_PATH, &r[3]);
+  } else {
+    r[3] = uri_get(&r[2], UI_PATH);
+    r[4] = uri_get(&r[1], UI_PATH);
+    if (tag_of(&r[3]) == MRBBC_STR && tag_of(&r[4]) == MRBBC_STR) {
+      Buf b = BUF_INIT;
+      uri_merge_path(&b, str_of(&r[3]), str_of(&r[4]));
+      r[3] = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+      buf_release(&b);
+      uri_put(&r[2], UI_PATH, &r[3]);
+    }
+  }
+  r[3] = uri_get(&r[1], UI_QUERY);
+  if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_QUERY, &r[3]);
+  r[3] = uri_get(&r[1], UI_FRAGMENT);
+  if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_FRAGMENT, &r[3]);
+  *dst = r[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.join(*strs) and RFC3986_Parser#join: the first converted, then each merged in turn */
+static void uri_join(MV *dst, const MV *args, long n) {
+  MV r[1];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 1);
+  uri_convert(&r[0], n > 0 ? &args[0] : &r[0]);
+  for (i = 1; i < n; i++) uri_merge(&r[0], &r[0], &args[i]);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* _encode_uri_component: the bytes of str.to_s, those outside [*\-.0-9A-Z_a-z] %-escaped (a space is + for www-form) */
+static void uri_encode_component(MV *dst, const MV *v, int www) {
+  MV s = to_s_string(v);
+  Buf b = BUF_INIT;
+  long i;
+  int mark = gc_protect(&s);
+  for (i = 0; i < str_of(&s)->len; i++) {
+    unsigned char c = (unsigned char)str_of(&s)->p[i];
+    if (c == '*' || c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+      buf_char(&b, (char)c);
+    } else if (c == ' ' && www) {
+      buf_char(&b, '+');
+    } else {
+      char h[4];
+      snprintf(h, sizeof h, "%%%02X", c);
+      buf_str(&b, h);
+    }
+  }
+  *dst = new_str_enc(MRBBC_ENC_USASCII, b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  gc_unprotect(mark);
+}
+
+/* the %XX escapes (and + as a space for www-form) of n bytes at p decoded into b */
+static void uri_decode_bytes(Buf *b, const char *p, long n, int www) {
+  long i;
+  for (i = 0; i < n; i++) {
+    if (www && p[i] == '+') {
+      buf_char(b, ' ');
+    } else if (p[i] == '%' && i + 2 < n + 0 && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2])) {
+      buf_char(b, (char)(uri_hexval((unsigned char)p[i + 1]) * 16 + uri_hexval((unsigned char)p[i + 2])));
+      i += 2;
+    } else {
+      buf_char(b, p[i]);
+    }
+  }
+}
+
+/* _decode_uri_component: ArgumentError for a % not before two hex digits; the String is UTF-8 */
+static void uri_decode_component(MV *dst, const MV *v, int www) {
+  const char *p;
+  long n, i;
+  Buf b = BUF_INIT;
+  uri_need_str(v);
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++) {
+    if (p[i] == '%' && !(i + 2 < n && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2]))) {
+      char msg[1024];
+      snprintf(msg, sizeof msg, "invalid %%-encoding (%.*s)", (int)(n < 900 ? n : 900), p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+  uri_decode_bytes(&b, p, n, www);
+  *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+}
+
+/* URI.encode_www_form(enum): a Hash's pairs, or an Array's [key, value] elements (a key alone has no =; an Array value
+ * gives one pair per element) */
+static void uri_encode_www_form(MV *dst, const MV *e) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  Buf out = BUF_INIT;
+  long i, n, j;
+  int first = 1;
+  mrbbc_gc_enter(&frame, r, 6);
+  r[0] = *e;
+  if (tag_of(e) == MRBBC_HASH) n = hash_of(e)->len;
+  else if (tag_of(e) == MRBBC_ARY) n = ary_of(e)->len;
+  else {
+    no_method("map", e);
+  }
+  for (i = 0; i < n; i++) {
+    if (tag_of(&r[0]) == MRBBC_HASH) {
+      if (i >= hash_of(&r[0])->len) break;
+      r[1] = hash_of(&r[0])->keys[i];
+      r[2] = hash_of(&r[0])->vals[i];
+    } else {
+      if (i >= ary_of(&r[0])->len) break;
+      r[3] = ary_of(&r[0])->items[i];
+      if (tag_of(&r[3]) == MRBBC_ARY) {
+        r[1] = ary_of(&r[3])->len > 0 ? ary_of(&r[3])->items[0] : nil_value();
+        r[2] = ary_of(&r[3])->len > 1 ? ary_of(&r[3])->items[1] : nil_value();
+      } else {
+        r[1] = r[3];
+        r[2] = nil_value();
+      }
+    }
+    if (!first) buf_char(&out, '&');
+    first = 0;
+    uri_encode_component(&r[4], &r[1], 1);
+    if (tag_of(&r[2]) == MRBBC_NIL) {
+      buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+    } else if (tag_of(&r[2]) == MRBBC_ARY) {
+      for (j = 0; j < ary_of(&r[2])->len; j++) {
+        if (j) buf_char(&out, '&');
+        buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+        r[3] = ary_of(&r[2])->items[j];
+        if (tag_of(&r[3]) != MRBBC_NIL) {
+          buf_char(&out, '=');
+          uri_encode_component(&r[5], &r[3], 1);
+          buf_put(&out, str_of(&r[5])->p, (size_t)str_of(&r[5])->len);
+        }
+      }
+    } else {
+      buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+      buf_char(&out, '=');
+      uri_encode_component(&r[5], &r[2], 1);
+      buf_put(&out, str_of(&r[5])->p, (size_t)str_of(&r[5])->len);
+    }
+  }
+  *dst = new_str_value(out.p != NULL ? out.p : "", (long)out.n);
+  buf_release(&out);
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.decode_www_form(str): the [key, value] pairs of the &-separated fields, each decoded and scrubbed as UTF-8 */
+static void uri_decode_www_form(MV *dst, const MV *v) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  long i, n, start;
+  uri_need_str(v);
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++)
+    if ((unsigned char)str_of(v)->p[i] >= 0x80)
+      mrbbc_raise("ArgumentError", "the input of URI.decode_www_form must be ASCII only string");
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = *v;
+  r[1] = new_ary_value(0);
+  start = 0;
+  while (start < n) {
+    const char *p = str_of(&r[0])->p;
+    const char *amp = memchr(p + start, '&', (size_t)(n - start));
+    long end = amp != NULL ? (long)(amp - p) : n, k;
+    const char *eq = memchr(p + start, '=', (size_t)(end - start));
+    long kend = eq != NULL ? (long)(eq - p) : end;
+    Buf b = BUF_INIT, c = BUF_INIT;
+    uri_decode_bytes(&b, p + start, kend - start, 1);
+    r[2] = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+    p = str_of(&r[0])->p;
+    if (eq != NULL) uri_decode_bytes(&c, p + kend + 1, end - kend - 1, 1);
+    r[3] = new_str_value(c.p != NULL ? c.p : "", (long)c.n);
+    buf_release(&c);
+    mrbbc_str_scrub(&r[2], &r[2], &r[2], 0);
+    mrbbc_str_scrub(&r[3], &r[3], &r[3], 0);
+    r[4] = new_ary_value(2);
+    mrbbc_ary_push(&r[4], &r[2]);
+    mrbbc_ary_push(&r[4], &r[3]);
+    mrbbc_ary_push(&r[1], &r[4]);
+    k = amp != NULL ? end + 1 : n;
+    start = k;
+  }
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* RFC2396_Parser#escape(str[, unsafe]): each match of unsafe (a Regexp, or a String's characters) as %XX of its bytes */
+static void uri_escape(MV *dst, const MV *str, const MV *unsafe) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  OnigRegex re;
+  OnigRegion *region;
+  Buf b = BUF_INIT;
+  long at = 0, n;
+  const char *p;
+  uri_need_str(str);
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *str;
+  if (unsafe == NULL) {
+    re = uri_rx(URX_UNSAFE);
+  } else if (tag_of(unsafe) == MRBBC_REGEXP) {
+    r[1] = *unsafe;
+    re = rx_of(&r[1])->re;
+  } else if (tag_of(unsafe) == MRBBC_STR) {
+    /* Regexp.new("[#{Regexp.quote(unsafe)}]") */
+    long m;
+    char *esc = escape_literal(str_of(unsafe), &m);
+    char *src = alloc((size_t)m + 3);
+    src[0] = '[';
+    memcpy(src + 1, esc, (size_t)m);
+    src[m + 1] = ']';
+    free(esc);
+    set_obj(&r[1], MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+    regex_compile(rx_of(&r[1]), src, m + 2, 0);
+    free(src);
+    re = rx_of(&r[1])->re;
+  } else {
+    uri_need_str(unsafe);
+    re = NULL;
+  }
+  region = onig_region_new();
+  p = str_of(&r[0])->p;
+  n = str_of(&r[0])->len;
+  while (at <= n) {
+    long s = onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p + at,
+                         (const OnigUChar *)p + n, region, ONIG_OPTION_NONE);
+    long e, k;
+    if (s < 0) break;
+    e = region->end[0];
+    buf_put(&b, p + at, (size_t)(s - at));
+    for (k = s; k < e; k++) {
+      char h[4];
+      snprintf(h, sizeof h, "%%%02X", (unsigned char)p[k]);
+      buf_str(&b, h);
+    }
+    if (e == s) {
+      if (s < n) buf_char(&b, p[s]);
+      at = s + 1;
+    } else {
+      at = e;
+    }
+  }
+  if (at < n) buf_put(&b, p + at, (size_t)(n - at));
+  onig_region_free(region, 1);
+  *dst = new_str_enc(str_of(&r[0])->enc, b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.regexp([schemes]) and RFC3986_Parser#make_regexp: RFC 2396's X_ABS_URI (/x), after a lookahead of the schemes */
+static void uri_regexp(MV *dst, const MV *schemes) {
+  Buf b = BUF_INIT;
+  MV r[1];
+  MrbbcGCFrame frame;
+  if (schemes != NULL && tag_of(schemes) != MRBBC_NIL) {
+    long i;
+    if (tag_of(schemes) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "URI.regexp of these schemes is not lowered yet");
+    buf_str(&b, "(?=(?i:");
+    if (ary_of(schemes)->len == 0) buf_str(&b, "(?!)");
+    for (i = 0; i < ary_of(schemes)->len; i++) {
+      const MV *s = &ary_of(schemes)->items[i];
+      long m;
+      char *esc;
+      if (tag_of(s) != MRBBC_STR) mrbbc_raise("NotImplementedError", "URI.regexp of these schemes is not lowered yet");
+      if (i) buf_char(&b, '|');
+      esc = escape_literal(str_of(s), &m);
+      buf_put(&b, esc, (size_t)m);
+      free(esc);
+    }
+    buf_str(&b, "):)");
+  }
+  buf_str(&b, uri_rx_2396);
+  mrbbc_gc_enter(&frame, r, 1);
+  set_obj(&r[0], MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+  regex_compile(rx_of(&r[0]), b.p, (long)b.n, 2 /* EXTENDED */);
+  buf_release(&b);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI(x) (Kernel#URI): a URI itself, a String parsed, else ArgumentError. argv[0] is self, argv[1] the argument. */
+void mrbbc_kernel_uri(MV *dst, MV *argv, long argc) {
+  MV r[1];
+  MrbbcGCFrame frame;
+  uri_init();
+  if (argc != 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  mrbbc_gc_enter(&frame, r, 1);
+  uri_convert(&r[0], &argv[1]);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+static void uri_arity(long argc, long lo, long hi) {
+  char msg[96];
+  if (argc >= lo && argc <= hi) return;
+  if (lo == hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, lo);
+  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, lo, hi);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+/* the methods of the module URI (URI.parse, join, the www-form codecs and regexp) and of the parser object */
+static int uri_module_send(MV *dst, const MV *args, long argc, const char *name, int parser) {
+  if (strcmp(name, "parse") == 0) {
+    uri_arity(argc, 1, 1);
+    uri_parse(dst, &args[0]);
+  } else if (strcmp(name, "join") == 0) {
+    uri_join(dst, args, argc);
+  } else if (parser ? strcmp(name, "make_regexp") == 0 : strcmp(name, "regexp") == 0) {
+    uri_arity(argc, 0, 1);
+    uri_regexp(dst, argc ? &args[0] : NULL);
+  } else if (parser && strcmp(name, "escape") == 0) {
+    uri_arity(argc, 1, 2);
+    uri_escape(dst, &args[0], argc == 2 ? &args[1] : NULL);
+  } else if (parser && strcmp(name, "unescape") == 0) {
+    Buf b = BUF_INIT;
+    uri_arity(argc, 1, 2);
+    if (argc == 2) mrbbc_raise("NotImplementedError", "unescape with a pattern is not lowered yet");
+    uri_need_str(&args[0]);
+    uri_decode_bytes(&b, str_of(&args[0])->p, str_of(&args[0])->len, 0);
+    *dst = new_str_enc(str_of(&args[0])->enc, b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (!parser && (strcmp(name, "encode_www_form_component") == 0 || strcmp(name, "encode_uri_component") == 0 ||
+                         strcmp(name, "decode_www_form_component") == 0 || strcmp(name, "decode_uri_component") == 0 ||
+                         strcmp(name, "encode_www_form") == 0 || strcmp(name, "decode_www_form") == 0)) {
+    int www = strstr(name, "www") != NULL;
+    uri_arity(argc, 1, 2);
+    if (argc == 2 && tag_of(&args[1]) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "the encoding argument of a URI codec is not lowered yet");
+    if (strcmp(name, "encode_www_form") == 0) uri_encode_www_form(dst, &args[0]);
+    else if (strcmp(name, "decode_www_form") == 0) uri_decode_www_form(dst, &args[0]);
+    else if (name[0] == 'e') uri_encode_component(dst, &args[0], www);
+    else uri_decode_component(dst, &args[0], www);
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+/* a setter of a URI (scheme=, host=, ...): CRuby's check_*, then set_* */
+static void uri_setter(MV *dst, const MV *u, const MV *v, const char *name) {
+  int k = uri_kind(u);
+  MV opaque = uri_get(u, UI_OPAQUE), user, tmp;
+  int has_opaque = tag_of(&opaque) != MRBBC_NIL, mark;
+  long n;
+  const char *p;
+  *dst = *v;
+  if (strcmp(name, "scheme=") == 0) {
+    if (tag_of(v) != MRBBC_NIL) {
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_SCHEME, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad component(expected scheme component): ", p, n);
+    }
+    tmp = uri_downcase(v);
+    mark = gc_protect(&tmp);
+    uri_put(u, UI_SCHEME, &tmp);
+    gc_unprotect(mark);
+  } else if (strcmp(name, "host=") == 0 || strcmp(name, "hostname=") == 0) {
+    MV nil = nil_value();
+    tmp = *v;
+    mark = gc_protect(&tmp);
+    if (name[4] == 'n' && tag_of(v) == MRBBC_STR) {
+      /* hostname=: an IPv6 address gets its brackets */
+      p = uri_bytes(v, &n);
+      if (!(n > 0 && p[0] == '[' && p[n - 1] == ']') && memchr(p, ':', (size_t)n) != NULL) {
+        Buf b = BUF_INIT;
+        buf_char(&b, '[');
+        buf_put(&b, p, (size_t)n);
+        buf_char(&b, ']');
+        tmp = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+      }
+    }
+    if (tag_of(&tmp) != MRBBC_NIL) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set host with registry or opaque", NULL, 0);
+      uri_need_str(&tmp);
+      p = uri_bytes(&tmp, &n);
+      if (!uri_rx_match(URX_HOST, p, n) || (uri_http(k) && n == 0))
+        uri_raise(UC_INVALID_COMPONENT, "bad component(expected host component): ", p, n);
+    }
+    uri_set_host(u, &tmp);
+    uri_set_userinfo(u, &nil);
+    gc_unprotect(mark);
+  } else if (strcmp(name, "port=") == 0) {
+    MV nil = nil_value();
+    if (tag_of(v) != MRBBC_NIL) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set port with registry or opaque", NULL, 0);
+      if (tag_of(v) != MRBBC_INT) {
+        uri_need_str(v);
+        p = uri_bytes(v, &n);
+        if (!uri_rx_match(URX_PORT, p, n)) {
+          Buf b = BUF_INIT;
+          inspect_value(&b, v);
+          tmp = new_str_value(b.p, (long)b.n);
+          buf_release(&b);
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected port component): ", str_of(&tmp)->p, str_of(&tmp)->len);
+        }
+      }
+    }
+    uri_set_port(u, v);
+    uri_set_userinfo(u, &nil);
+    *dst = uri_get(u, UI_PORT);
+  } else if (strcmp(name, "path=") == 0) {
+    MV scheme = uri_get(u, UI_SCHEME);
+    if (tag_of(v) != MRBBC_NIL && has_opaque) uri_raise(UC_INVALID_URI, "path conflicts with opaque", NULL, 0);
+    if (tag_of(v) != MRBBC_NIL) {
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (tag_of(&scheme) != MRBBC_NIL && !uri_str_is(&scheme, "ftp")) {
+        if (n > 0 && !uri_rx_match(URX_ABS_PATH, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected absolute path component): ", p, n);
+      } else if (n > 0 && !uri_rx_match(URX_ABS_PATH, p, n) && !uri_rx_match(URX_REL_PATH, p, n)) {
+        uri_raise(UC_INVALID_COMPONENT, "bad component(expected relative path component): ", p, n);
+      }
+    }
+    uri_put(u, UI_PATH, v);
+  } else if (strcmp(name, "query=") == 0) {
+    uri_set_escaped(u, UI_QUERY, v);
+  } else if (strcmp(name, "fragment=") == 0) {
+    uri_set_escaped(u, UI_FRAGMENT, v);
+  } else if (strcmp(name, "user=") == 0 || strcmp(name, "userinfo=") == 0) {
+    /* user=(v): check_user(v), then set_user (set_userinfo(v), which splits v at its first colon); userinfo=(v):
+     * check_userinfo (check_user of the user part, check_password of the password part), then set_userinfo */
+    MV uname = nil_value(), pass = nil_value();
+    int m1, info = name[4] != '=';
+    if (info && tag_of(v) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    if (k == UC_FILE)
+      uri_raise(UC_INVALID_URI, info ? "cannot set userinfo for file URI" : "cannot set user for file URI", NULL, 0);
+    m1 = gc_protect(&uname);
+    gc_protect(&pass);
+    if (!info) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set user with opaque", NULL, 0);
+      if (tag_of(v) != MRBBC_NIL) {
+        uri_need_str(v);
+        p = uri_bytes(v, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected userinfo component or user component): ", p, n);
+      }
+    }
+    if (info && tag_of(v) == MRBBC_ARY) {
+      uname = ary_of(v)->len > 0 ? ary_of(v)->items[0] : nil_value();
+      pass = ary_of(v)->len > 1 ? ary_of(v)->items[1] : nil_value();
+    } else if (tag_of(v) != MRBBC_NIL) {
+      const char *colon;
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      colon = memchr(p, ':', (size_t)n);
+      uname = new_str_value(p, colon != NULL ? (long)(colon - p) : n);
+      if (colon != NULL) {
+        p = uri_bytes(v, &n);
+        colon = memchr(p, ':', (size_t)n);
+        pass = new_str_value(colon + 1, n - (long)(colon - p) - 1);
+      }
+    }
+    if (info) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set user with opaque", NULL, 0);
+      if (tag_of(&uname) != MRBBC_NIL) {
+        uri_need_str(&uname);
+        p = uri_bytes(&uname, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected userinfo component or user component): ", p, n);
+      }
+      if (tag_of(&pass) != MRBBC_NIL) {
+        if (tag_of(&uname) == MRBBC_NIL) uri_raise(UC_INVALID_URI, "password component depends user component", NULL, 0);
+        uri_need_str(&pass);
+        p = uri_bytes(&pass, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad password component", NULL, 0);
+      }
+    }
+    uri_put(u, UI_USER, &uname);
+    uri_put(u, UI_PASSWORD, &pass);
+    if (info) {
+      *dst = new_ary_value(2);
+      mrbbc_ary_push(dst, &uname);
+      mrbbc_ary_push(dst, &pass);
+    }
+    gc_unprotect(m1);
+  } else if (strcmp(name, "password=") == 0) {
+    if (k == UC_FILE) uri_raise(UC_INVALID_URI, "cannot set password for file URI", NULL, 0);
+    if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set password with opaque", NULL, 0);
+    user = uri_get(u, UI_USER);
+    if (tag_of(v) != MRBBC_NIL) {
+      if (tag_of(&user) == MRBBC_NIL) uri_raise(UC_INVALID_URI, "password component depends user component", NULL, 0);
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_USERINFO, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad password component", NULL, 0);
+    }
+    uri_put(u, UI_PASSWORD, v);
+  } else if (strcmp(name, "opaque=") == 0) {
+    if (tag_of(v) != MRBBC_NIL) {
+      int i;
+      for (i = UI_USER; i <= UI_PATH; i++) {
+        MV c = uri_get(u, i);
+        if (i != UI_PASSWORD && tag_of(&c) != MRBBC_NIL)
+          uri_raise(UC_INVALID_URI, "cannot set opaque with host, port, userinfo or path", NULL, 0);
+      }
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_OPAQUE, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad component(expected opaque component): ", p, n);
+    }
+    uri_put(u, UI_OPAQUE, v);
+  } else {
+    no_method(name, u);
+  }
+}
+
+/* the methods of a URI object by name */
+static void uri_object_send(MV *dst, const MV *u, const MV *args, long argc, const char *name) {
+  static const struct { const char *name; int iv; } readers[] = {
+      {"scheme", UI_SCHEME}, {"host", UI_HOST},   {"port", UI_PORT},   {"path", UI_PATH},         {"query", UI_QUERY},
+      {"opaque", UI_OPAQUE}, {"user", UI_USER},   {"password", UI_PASSWORD}, {"fragment", UI_FRAGMENT}};
+  int k = uri_kind(u);
+  size_t i;
+  size_t len = strlen(name);
+  if (len > 1 && name[len - 1] == '=' && strcmp(name, "==") != 0) {
+    uri_arity(argc, 1, 1);
+    uri_setter(dst, u, &args[0], name);
+    return;
+  }
+  if (strcmp(name, "merge") == 0 || strcmp(name, "+") == 0 || strcmp(name, "join") == 0) {
+    uri_arity(argc, 1, 1);
+    if (name[0] == 'j') no_method(name, u);
+    uri_merge(dst, u, &args[0]);
+    return;
+  }
+  if (strcmp(name, "merge!") == 0) {
+    MV r[2];
+    MrbbcGCFrame frame;
+    int j;
+    uri_arity(argc, 1, 1);
+    mrbbc_gc_enter(&frame, r, 2);
+    r[0] = *u;
+    uri_merge(&r[1], &r[0], &args[0]);
+    if (uri_eq(&r[0], &r[1])) {
+      *dst = nil_value();
+    } else {
+      if (obj_of(&r[0])->cls != obj_of(&r[1])->cls) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "expected %s object", obj_of(&r[0])->cls->name);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      for (j = 0; j < UI_COUNT; j++) {
+        MV v = uri_get(&r[1], j);
+        uri_put(&r[0], j, &v);
+      }
+      *dst = r[0];
+    }
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  uri_arity(argc, 0, 0);
+  for (i = 0; i < sizeof readers / sizeof readers[0]; i++) {
+    if (strcmp(readers[i].name, name) == 0) {
+      *dst = uri_get(u, readers[i].iv);
+      return;
+    }
+  }
+  if (strcmp(name, "hostname") == 0) {
+    MV h = uri_get(u, UI_HOST);
+    if (tag_of(&h) == MRBBC_STR && str_of(&h)->len >= 2 && str_of(&h)->p[0] == '[' && str_of(&h)->p[str_of(&h)->len - 1] == ']')
+      *dst = new_str_value(str_of(&h)->p + 1, str_of(&h)->len - 2);
+    else
+      *dst = h;
+  } else if (strcmp(name, "userinfo") == 0) {
+    uri_userinfo(dst, u);
+  } else if (strcmp(name, "to_s") == 0 || strcmp(name, "to_str") == 0) {
+    *dst = uri_to_s_value(u);
+  } else if (strcmp(name, "inspect") == 0) {
+    Buf b = BUF_INIT;
+    uri_inspect(&b, u);
+    *dst = new_str_value(b.p, (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "absolute?") == 0 || strcmp(name, "absolute") == 0 || strcmp(name, "relative?") == 0) {
+    MV s = uri_get(u, UI_SCHEME);
+    *dst = bool_value((tag_of(&s) != MRBBC_NIL) == (name[0] == 'a'));
+  } else if (strcmp(name, "hierarchical?") == 0) {
+    MV s = uri_get(u, UI_PATH);
+    *dst = bool_value(tag_of(&s) != MRBBC_NIL);
+  } else if (strcmp(name, "default_port") == 0) {
+    *dst = uri_default_port(k);
+  } else if (strcmp(name, "normalize") == 0) {
+    MV r[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, r, 2);
+    uri_dup(&r[0], u);
+    uri_normalize_bang(&r[1], &r[0]);
+    *dst = r[0];
+    mrbbc_gc_leave(&frame);
+  } else if (strcmp(name, "normalize!") == 0) {
+    uri_normalize_bang(dst, u);
+  } else if (strcmp(name, "dup") == 0 || strcmp(name, "clone") == 0) {
+    uri_dup(dst, u);
+  } else if (strcmp(name, "request_uri") == 0 && (uri_http(k) || uri_ws(k))) {
+    MV path = uri_get(u, UI_PATH), query = uri_get(u, UI_QUERY);
+    Buf b = BUF_INIT;
+    if (tag_of(&path) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    if (!(str_of(&path)->len > 0 && str_of(&path)->p[0] == '/')) buf_char(&b, '/');
+    buf_put(&b, str_of(&path)->p, (size_t)str_of(&path)->len);
+    if (tag_of(&query) != MRBBC_NIL) {
+      buf_char(&b, '?');
+      uri_buf_value(&b, &query);
+    }
+    *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "authority") == 0 || (strcmp(name, "origin") == 0 && uri_http(k))) {
+    MV port = uri_get(u, UI_PORT), host = uri_get(u, UI_HOST), dport = uri_default_port(k);
+    Buf b = BUF_INIT;
+    if (!uri_http(k)) {
+      /* Generic#authority: [user, password, host, port], or nil */
+      MV r[1];
+      MrbbcGCFrame frame;
+      int j, any = 0;
+      for (j = UI_USER; j <= UI_PORT; j++) {
+        MV c = uri_get(u, j);
+        if (tag_of(&c) != MRBBC_NIL) any = 1;
+      }
+      if (!any) {
+        *dst = nil_value();
+        return;
+      }
+      mrbbc_gc_enter(&frame, r, 1);
+      r[0] = new_ary_value(4);
+      for (j = UI_USER; j <= UI_PORT; j++) {
+        MV c = uri_get(u, j);
+        mrbbc_ary_push(&r[0], &c);
+      }
+      *dst = r[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (name[0] == 'o') {
+      MV s = uri_get(u, UI_SCHEME);
+      uri_buf_value(&b, &s);
+      buf_str(&b, "://");
+    }
+    if (value_eq(&port, &dport) && name[0] == 'a') {
+      *dst = host;
+      buf_release(&b);
+      return;
+    }
+    uri_buf_value(&b, &host);
+    if (!value_eq(&port, &dport)) {
+      buf_char(&b, ':');
+      uri_buf_value(&b, &port);
+    }
+    *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "decoded_user") == 0 || strcmp(name, "decoded_password") == 0) {
+    MV v = uri_get(u, name[8] == 'u' ? UI_USER : UI_PASSWORD);
+    if (tag_of(&v) == MRBBC_NIL) *dst = v;
+    else uri_decode_component(dst, &v, 0);
+  } else {
+    no_method(name, u);
+  }
+}
+
+/* The URI builtins of the lowering (the names uri_method lists in mrb_lower.cpp): argv[0] is the receiver, argv[1..argc] the
+ * arguments. URI.parse and the module's other methods, URI::DEFAULT_PARSER's, a URI class's default_port, and a URI's
+ * readers and setters; any other receiver is NoMethodError (a core class's: NotImplementedError, as an unknown constant's
+ * send is). */
+void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
+  const MV *recv = &argv[0];
+  int k;
+  if (tag_of(recv) == MRBBC_CLS && strncmp(cls_of(recv)->name, "URI", 3) == 0) uri_init();
+  if (tag_of(recv) == MRBBC_CLS && uri_ready && cls_of(recv) == uri_cls[UC_URI]) {
+    if (uri_module_send(dst, &argv[1], argc, name, 0)) return;
+    {
+      char msg[200];
+      snprintf(msg, sizeof msg, "URI.%s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (tag_of(recv) == MRBBC_CLS && (k = uri_kind_of(cls_of(recv))) >= 0) {
+    if (strcmp(name, "default_port") == 0) {
+      uri_arity(argc, 0, 0);
+      *dst = uri_default_port(k);
+      return;
+    }
+    {
+      char msg[200];
+      snprintf(msg, sizeof msg, "%s.%s is not lowered yet", cls_of(recv)->name, name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (uri_ready && tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == uri_cls[UC_PARSER]) {
+    if (uri_module_send(dst, &argv[1], argc, name, 1)) return;
+    no_method(name, recv);
+  }
+  if (is_uri_object(recv)) {
+    uri_object_send(dst, recv, &argv[1], argc, name);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_CLS && core_name(cls_of(recv)->name)) mrbbc_send_unknown_const(recv, name);
+  no_method(name, recv);
+}
+
+/* the hooks of the generic builtins: a URI's to_s, ==, + and path (zero-argument path is File#path's builtin), merge and
+ * merge! (Hash's), and URI.join of one argument (Array#join's) */
+static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name) {
+  MV argv[2];
+  if (!uri_ready) return 0;
+  if (!(is_uri_object(recv) || (tag_of(recv) == MRBBC_CLS && cls_of(recv) == uri_cls[UC_URI]) ||
+        (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == uri_cls[UC_PARSER])))
+    return 0;
+  argv[0] = *recv;
+  argv[1] = arg != NULL ? *arg : nil_value();
+  mrbbc_uri_send(dst, argv, arg != NULL ? 1 : 0, name);
+  return 1;
+}
+
+/* ---- Time ----
+ * A Time (the tag MRBBC_TIME, the class Time) is its instant and its zone mode, following CRuby 4.0's time.c and strftime.c.
+ * The instant is whole seconds since the Epoch (floored) and a fraction: an exact count of nanoseconds (TF_NS: Integer
+ * seconds and subseconds), a Float's exact fraction when it is not a whole number of nanoseconds (TF_DY: the double, a
+ * dyadic rational, whose nanoseconds are floored exactly), or an approximation of a sum of the two (TF_AP: CRuby's exact
+ * Rational has no double; its inspect and its digits past the ninth are NotImplementedError). The zone mode is UTC, a fixed
+ * offset (Time.at(x, in: "+09:00"), getlocal("+09:00"): no zone name), or local: the C library's localtime_r and mktime
+ * in the process's TZ, the offset and the zone abbreviation read for each instant. Calendar fields of UTC and fixed-offset
+ * times are proleptic Gregorian over 64-bit days (days_from_civil). Rational values (subsec, to_r, a Rational argument)
+ * are not lowered: the runtime has no Rational. */
+enum { TM_LOCAL = 0, TM_UTC = 1, TM_FIXED = 2 };
+enum { TF_NS = 0, TF_DY = 1, TF_AP = 2 };
+typedef struct TV { int64_t sec; int32_t nsec; int kind; double fd; } TV;
+typedef struct MTime { TV v; int32_t off; int mode; } MTime;
+typedef struct TFields {
+  int64_t year;
+  int mon, mday, hour, min, sec, wday, yday, isdst;
+  long off;
+  int zone_kind; /* 0: no zone (nil), 1: "UTC", 2: the local abbreviation in zone */
+  char zone[64];
+} TFields;
+
+static MTime *time_of(const MV *v) { return (MTime *)ptr_of(v); }
+static int time_class_p(const MV *v) { return tag_of(v) == MRBBC_CLS && cls_of(v) == builtin_cls(BC_TIME); }
+
+static int64_t t_fdiv(int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); }
+static int64_t t_fmod(int64_t a, int64_t b) { return a - t_fdiv(a, b) * b; }
+
+static int64_t days_from_civil(int64_t y, int m, int d) {
+  int64_t era, yoe, doy, doe;
+  y -= m <= 2;
+  era = t_fdiv(y, 400);
+  yoe = y - era * 400;
+  doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+static void civil_from_days(int64_t z, int64_t *y, int *m, int *d) {
+  int64_t era, doe, yoe, doy, mp;
+  z += 719468;
+  era = t_fdiv(z, 146097);
+  doe = z - era * 146097;
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  mp = (5 * doy + 2) / 153;
+  *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+  *m = (int)(mp < 10 ? mp + 3 : mp - 9);
+  *y = yoe + era * 400 + (*m <= 2);
+}
+/* the three bytes of s equal t's, ignoring the ASCII case */
+static int t_casecmp3(const char *s, const char *t) {
+  int i;
+  for (i = 0; i < 3; i++)
+    if (tolower((unsigned char)s[i]) != tolower((unsigned char)t[i])) return 0;
+  return 1;
+}
+static int t_leap(int64_t y) { return (t_fmod(y, 4) == 0 && t_fmod(y, 100) != 0) || t_fmod(y, 400) == 0; }
+
+/* the fields of the local second ls (the instant plus the offset) */
+static void tfields_of_local(TFields *f, int64_t ls) {
+  int64_t days = t_fdiv(ls, 86400), rem = ls - days * 86400;
+  civil_from_days(days, &f->year, &f->mon, &f->mday);
+  f->hour = (int)(rem / 3600);
+  f->min = (int)(rem / 60 % 60);
+  f->sec = (int)(rem % 60);
+  f->wday = (int)t_fmod(days + 4, 7);
+  f->yday = (int)(days - days_from_civil(f->year, 1, 1) + 1);
+}
+
+/* the local time of sec in the process's zone: its offset, DST flag and abbreviation (ArgumentError past time_t) */
+static void local_tm(int64_t sec, struct tm *tm) {
+  time_t tt = (time_t)sec;
+  if ((int64_t)tt != sec || localtime_r(&tt, tm) == NULL) mrbbc_raise("ArgumentError", "time out of range");
+}
+static long local_offset_of(const struct tm *tm, int64_t sec) {
+  return (long)(days_from_civil((int64_t)tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday) * 86400 + tm->tm_hour * 3600 +
+                tm->tm_min * 60 + tm->tm_sec - sec);
+}
+
+static void time_fields(const MTime *t, TFields *f) {
+  memset(f, 0, sizeof *f);
+  if (t->mode == TM_LOCAL) {
+    struct tm tm;
+    local_tm(t->v.sec, &tm);
+    f->off = local_offset_of(&tm, t->v.sec);
+    f->isdst = tm.tm_isdst > 0;
+    f->zone_kind = 2;
+    if (strftime(f->zone, sizeof f->zone, "%Z", &tm) == 0) f->zone[0] = 0;
+  } else if (t->mode == TM_UTC) {
+    f->zone_kind = 1;
+    strcpy(f->zone, "UTC");
+  } else {
+    f->off = t->off;
+  }
+  tfields_of_local(f, t->v.sec + f->off);
+}
+
+/* ---- the instant: exact nanoseconds, a Float's dyadic fraction, or an approximation ---- */
+/* floor(m * 10^9 / 2^k) for an odd m < 2^53 and k > 9 */
+static int32_t dy_nsec(uint64_t m, int k) {
+  uint64_t mh = m >> 32, ml = m & 0xffffffffu, a = mh * 1953125u, b = ml * 1953125u, h = a + (b >> 32), bl = b & 0xffffffffu;
+  int s = k - 9;
+  if (s >= 32) return s - 32 >= 64 ? 0 : (int32_t)(h >> (s - 32));
+  return (int32_t)((h << (32 - s)) + (bl >> s));
+}
+/* the odd numerator and the power of two of a fraction fd in (0, 1) */
+static void dy_parts(double fd, uint64_t *m, int *k) {
+  int e;
+  double f = frexp(fd, &e);
+  *m = (uint64_t)ldexp(f, 53);
+  *k = 53 - e;
+  while (*k > 0 && (*m & 1) == 0) { *m >>= 1; (*k)--; }
+}
+/* sec + fd exactly, fd in [0, 1) */
+static TV tv_frac(int64_t sec, double fd) {
+  TV r;
+  uint64_t m;
+  int k;
+  r.sec = sec;
+  r.fd = fd;
+  r.kind = TF_NS;
+  r.nsec = 0;
+  if (fd == 0) return r;
+  dy_parts(fd, &m, &k);
+  if (k <= 9) {
+    r.nsec = (int32_t)((m * 1953125u) << (9 - k));
+  } else {
+    r.kind = TF_DY;
+    r.nsec = dy_nsec(m, k);
+  }
+  return r;
+}
+static TV tv_ns(int64_t sec, int64_t nsec) {
+  TV r;
+  r.sec = sec + t_fdiv(nsec, 1000000000);
+  r.nsec = (int32_t)t_fmod(nsec, 1000000000);
+  r.kind = TF_NS;
+  r.fd = r.nsec / 1e9;
+  return r;
+}
+static TV tv_approx(int64_t sec, double fd) {
+  TV r;
+  if (fd >= 1.0) { sec++; fd -= 1.0; }
+  if (fd < 0.0) { sec--; fd += 1.0; }
+  r.sec = sec;
+  r.fd = fd;
+  r.kind = TF_AP;
+  r.nsec = (int32_t)floor(fd * 1e9);
+  if (r.nsec > 999999999) r.nsec = 999999999;
+  if (r.nsec < 0) r.nsec = 0;
+  return r;
+}
+static double tv_fd(const TV *v) { return v->kind == TF_NS ? v->nsec / 1e9 : v->fd; }
+
+static void tv_range_fail(void) __attribute__((noreturn));
+static void tv_range_fail(void) { mrbbc_raise("RangeError", "time out of range"); }
+
+static TV tv_of_double(double x) {
+  double fl;
+  if (isnan(x)) mrbbc_raise("FloatDomainError", "NaN");
+  if (isinf(x)) mrbbc_raise("FloatDomainError", x > 0 ? "Infinity" : "-Infinity");
+  fl = floor(x);
+  if (!(fl >= -9.2e18 && fl < 9.2e18)) tv_range_fail();
+  if (x >= 0 || x <= -1) return tv_frac((int64_t)fl, x - fl);
+  {
+    double fd = x + 1.0; /* -1 < x < 0: exact when fd - 1 gives x back */
+    if (fd < 1.0 && fd - 1.0 == x) return tv_frac(-1, fd);
+    return tv_approx(-1, fd);
+  }
+}
+
+/* num_exact: an Integer or a Float as an instant (CRuby's TypeError for anything else) */
+static TV tv_of_num(const MV *v) {
+  char msg[160];
+  switch (tag_of(v)) {
+    case MRBBC_INT: return tv_ns(int_of(v), 0);
+    case MRBBC_FLT: return tv_of_double(flt_of(v));
+    case MRBBC_BIG: mrbbc_raise("NotImplementedError", "a Time past 64-bit seconds is not lowered yet");
+    default: break;
+  }
+  snprintf(msg, sizeof msg, "can't convert %s into an exact number", class_name(v));
+  mrbbc_raise("TypeError", msg);
+}
+
+static int64_t tv_add_sec(int64_t a, int64_t b) {
+  int64_t r;
+  if (__builtin_add_overflow(a, b, &r)) tv_range_fail();
+  return r;
+}
+static TV tv_add(TV a, TV b) {
+  int64_t sec = tv_add_sec(a.sec, b.sec);
+  if (a.kind == TF_NS && b.kind == TF_NS) return tv_ns(sec, (int64_t)a.nsec + b.nsec);
+  if (a.kind == TF_NS && a.nsec == 0) { b.sec = sec; return b; }
+  if (b.kind == TF_NS && b.nsec == 0) { a.sec = sec; return a; }
+  if (a.kind == TF_DY && b.kind == TF_DY) {
+    double s = a.fd + b.fd, err = a.fd >= b.fd ? b.fd - (s - a.fd) : a.fd - (s - b.fd);
+    if (err == 0) return s >= 1.0 ? tv_frac(tv_add_sec(sec, 1), s - 1.0) : tv_frac(sec, s);
+  }
+  {
+    TV r = tv_approx(sec, tv_fd(&a) + tv_fd(&b));
+    int64_t ns = (int64_t)a.nsec + b.nsec;
+    if (r.sec == sec + (ns >= 1000000000)) r.nsec = (int32_t)(ns % 1000000000);
+    return r;
+  }
+}
+static TV tv_neg(TV a) {
+  if (a.sec == INT64_MIN) tv_range_fail();
+  if (a.kind == TF_NS) return a.nsec == 0 ? tv_ns(-a.sec, 0) : tv_ns(-a.sec - 1, 1000000000 - a.nsec);
+  {
+    double r = 1.0 - a.fd;
+    if (a.kind == TF_DY && 1.0 - r == a.fd) return tv_frac(-a.sec - 1, r);
+    {
+      TV t = tv_approx(-a.sec - 1, r);
+      t.nsec = 999999999 - a.nsec;
+      return t;
+    }
+  }
+}
+/* -1, 0 or 1: the exact order where it is known (an inexact fraction past the nanoseconds is above an exact one) */
+static int tv_cmp(const TV *a, const TV *b) {
+  if (a->sec != b->sec) return a->sec < b->sec ? -1 : 1;
+  if (a->nsec != b->nsec) return a->nsec < b->nsec ? -1 : 1;
+  if (a->kind == TF_NS && b->kind == TF_NS) return 0;
+  if (a->kind == TF_NS) return -1;
+  if (b->kind == TF_NS) return 1;
+  return a->fd < b->fd ? -1 : a->fd > b->fd;
+}
+/* the instant as a Float (CRuby's rb_time_unmagnify_to_float: the nanoseconds as a double over 1e9) */
+static double tv_to_f(const TV *v) {
+  int64_t ns;
+  if (v->kind == TF_NS && !__builtin_mul_overflow(v->sec, (int64_t)1000000000, &ns) &&
+      !__builtin_add_overflow(ns, (int64_t)v->nsec, &ns)) {
+    if (ns % 1000000000 == 0) return (double)(ns / 1000000000);
+    return (double)ns / 1e9;
+  }
+  return (double)v->sec + tv_fd(v);
+}
+
+static MV time_value(TV v, int mode, int32_t off) {
+  MTime *t = gc_alloc(GC_TIME, sizeof *t);
+  t->v = v;
+  t->mode = mode;
+  t->off = mode == TM_FIXED ? off : 0;
+  return ptr_value(MRBBC_TIME, t);
+}
+
+/* ---- zones: utc_offset_arg ---- */
+/* 1: UTC, 2: the offset *off, 0: not an offset (a String CRuby would look up as a zone name) */
+static int utc_offset_str(const char *s, long len, long *off) {
+  long n = 0;
+  const char *min = NULL, *sec = NULL;
+  switch (len) {
+    case 1:
+      if (s[0] == 'Z') return 1;
+      if (s[0] >= 'A' && s[0] <= 'I') n = s[0] - 'A' + 1;
+      else if (s[0] >= 'K' && s[0] <= 'M') n = s[0] - 'A';
+      else if (s[0] >= 'N' && s[0] <= 'Y') n = 'M' - s[0];
+      else return 0;
+      *off = n * 3600;
+      return 2;
+    case 3:
+      if (t_casecmp3(s, "UTC")) return 1;
+      break;
+    case 7: sec = s + 5; /* fallthrough */
+    case 5: min = s + 3; break;
+    case 9:
+      if (s[6] != ':') return 0;
+      sec = s + 7;
+      /* fallthrough */
+    case 6:
+      if (s[3] != ':') return 0;
+      min = s + 4;
+      break;
+    default: return 0;
+  }
+  if (sec) {
+    if (sec == s + 7 && sec[-1] != ':') return 0;
+    if (!isdigit((unsigned char)sec[0]) || !isdigit((unsigned char)sec[1])) return 0;
+    n += (sec[0] - '0') * 10 + sec[1] - '0';
+  }
+  if (min) {
+    if (min == s + 4 && min[-1] != ':') return 0;
+    if (!isdigit((unsigned char)min[0]) || !isdigit((unsigned char)min[1]) || min[0] > '5') return 0;
+    n += ((min[0] - '0') * 10 + min[1] - '0') * 60;
+  }
+  if (s[0] != '+' && s[0] != '-') return 0;
+  if (!isdigit((unsigned char)s[1]) || !isdigit((unsigned char)s[2])) return 0;
+  n += ((s[1] - '0') * 10 + s[2] - '0') * 3600;
+  if (s[0] == '-') {
+    if (n == 0) return 1;
+    n = -n;
+  }
+  *off = n;
+  return 2;
+}
+static void time_offset_range(long off) {
+  if (off <= -86400 || off >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
+}
+/* a zone argument (in:, the zone of Time.new, getlocal's): 1 UTC, 2 a fixed offset; the errors are CRuby's */
+static int time_zone_arg(const MV *z, long *off) {
+  char msg[256];
+  if (tag_of(z) == MRBBC_STR) {
+    int r = utc_offset_str(str_of(z)->p, str_of(z)->len, off);
+    if (r == 0) {
+      snprintf(msg, sizeof msg, "\"+HH:MM\", \"-HH:MM\", \"UTC\" or \"A\"..\"I\",\"K\"..\"Z\" expected for utc_offset: %.*s",
+               (int)(str_of(z)->len < 120 ? str_of(z)->len : 120), str_of(z)->p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (r == 2) time_offset_range(*off);
+    return r;
+  }
+  if (tag_of(z) == MRBBC_INT) {
+    if (int_of(z) <= -86400 || int_of(z) >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
+    *off = (long)int_of(z);
+    return 2;
+  }
+  if (tag_of(z) == MRBBC_FLT && flt_of(z) == floor(flt_of(z))) {
+    double d = flt_of(z);
+    if (d <= -86400 || d >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
+    *off = (long)d;
+    return 2;
+  }
+  if (tag_of(z) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "a Rational UTC offset is not lowered yet");
+  if (tag_of(z) == MRBBC_SYM) mrbbc_raise("NotImplementedError", "a :dst or :std zone is not lowered yet");
+  (void)tv_of_num(z);
+  mrbbc_raise("NotImplementedError", "a timezone object is not lowered yet");
+}
+/* the zone of t becomes the argument's (time_zonelocal); nil leaves it */
+static void time_set_zone(MTime *t, const MV *z) {
+  long off = 0;
+  if (tag_of(z) == MRBBC_NIL) return;
+  if (time_zone_arg(z, &off) == 1) {
+    t->mode = TM_UTC;
+    t->off = 0;
+  } else {
+    t->mode = TM_FIXED;
+    t->off = (int32_t)off;
+  }
+}
+
+/* the keywords of Time.now, Time.at and Time.new: in: (and precision:, ignored, for new) */
+static MV time_kw_in(const MV *argv, long argc, long kw, int allow_precision) {
+  MV in = nil_value();
+  long i;
+  const MHash *h;
+  char msg[200];
+  if (kw != 1) return in;
+  h = hash_of(&argv[argc + 1]);
+  for (i = 0; i < h->len; i++) {
+    const MV *key = &h->keys[i];
+    if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "in") == 0) in = h->vals[i];
+    else if (!(allow_precision && tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "precision") == 0)) {
+      Buf b = BUF_INIT;
+      inspect_value(&b, key);
+      snprintf(msg, sizeof msg, "unknown keyword: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+      buf_release(&b);
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+  return in;
+}
+
+/* ---- Time.utc, Time.local and Time.new: the calendar arguments (time_arg) ---- */
+static int64_t time_obj2int64(const MV *v) {
+  char msg[200];
+  if (tag_of(v) == MRBBC_STR) {
+    const MStr *s = str_of(v);
+    long i = 0, start;
+    int neg = 0;
+    int64_t r = 0;
+    while (i < s->len && isspace((unsigned char)s->p[i])) i++;
+    if (i < s->len && (s->p[i] == '+' || s->p[i] == '-')) neg = s->p[i++] == '-';
+    start = i;
+    for (; i < s->len && (isdigit((unsigned char)s->p[i]) || (s->p[i] == '_' && i > start && i + 1 < s->len &&
+                                                               isdigit((unsigned char)s->p[i + 1]))); i++) {
+      if (s->p[i] == '_') continue;
+      if (__builtin_mul_overflow(r, (int64_t)10, &r) || __builtin_add_overflow(r, (int64_t)(s->p[i] - '0'), &r))
+        mrbbc_raise("NotImplementedError", "a Time past 64-bit fields is not lowered yet");
+    }
+    while (i < s->len && isspace((unsigned char)s->p[i])) i++;
+    if (i == start || i != s->len) {
+      Buf b = BUF_INIT;
+      inspect_value(&b, v);
+      snprintf(msg, sizeof msg, "invalid value for Integer(): %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+      buf_release(&b);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    return neg ? -r : r;
+  }
+  if (tag_of(v) == MRBBC_INT) return int_of(v);
+  if (tag_of(v) == MRBBC_FLT) return int_arg(v);
+  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+  if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Time past 64-bit fields is not lowered yet");
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", class_name(v));
+  mrbbc_raise("TypeError", msg);
+}
+/* obj2ubits: a field that must fit in bits (NUM2INT, so past 32 bits is CRuby's RangeError) */
+static int time_ubits(const MV *v, unsigned bits) {
+  int64_t r = time_obj2int64(v);
+  char msg[120];
+  if (r < INT_MIN || r > INT_MAX) {
+    snprintf(msg, sizeof msg, "integer %lld too %s to convert to 'int'", (long long)r, r < 0 ? "small" : "big");
+    mrbbc_raise("RangeError", msg);
+  }
+  if (r < 0 || r > (int64_t)((1u << bits) - 1)) mrbbc_raise("ArgumentError", "argument out of range");
+  return (int)r;
+}
+static int time_month_arg(const MV *v) {
+  static const char months[][4] = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"};
+  int i;
+  if (tag_of(v) == MRBBC_STR && str_of(v)->len == 3) {
+    for (i = 0; i < 12; i++)
+      if (t_casecmp3(str_of(v)->p, months[i])) return i + 1;
+  }
+  return time_ubits(v, 4);
+}
+/* the seconds argument: whole seconds and the subsecond instant (obj2subsecx) */
+static int time_sec_arg(const MV *v, TV *sub) {
+  TV t;
+  *sub = tv_ns(0, 0);
+  if (tag_of(v) == MRBBC_STR) return time_ubits(v, 6);
+  t = tv_of_num(v);
+  *sub = t;
+  sub->sec = 0;
+  if (t.sec < 0 || t.sec > 63) mrbbc_raise("ArgumentError", "argument out of range");
+  return (int)t.sec;
+}
+/* the usec argument (Time.utc's seventh): its instant in seconds */
+static TV time_usec_arg(const MV *v) {
+  if (tag_of(v) == MRBBC_STR) return tv_ns(0, time_obj2int64(v) * 1000);
+  if (tag_of(v) == MRBBC_INT) {
+    int64_t ns;
+    if (__builtin_mul_overflow(int_of(v), (int64_t)1000, &ns)) tv_range_fail();
+    return tv_ns(0, ns);
+  }
+  if (tag_of(v) == MRBBC_FLT) {
+    double ns = flt_of(v) * 1000.0;
+    if (ns == floor(ns) && ns / 1000.0 == flt_of(v) && fabs(ns) < 9e18) return tv_ns(0, (int64_t)ns);
+    return tv_of_double(flt_of(v) / 1e6);
+  }
+  return tv_of_num(v);
+}
+
+typedef struct TArgs { int64_t year; int mon, mday, hour, min, sec; TV sub; } TArgs;
+
+static void time_normalize_mday(TArgs *a) {
+  switch (a->mon) {
+    case 2: {
+      int m2 = t_leap(a->year) ? 29 : 28;
+      if (a->mday > m2) { a->mday -= m2; a->mon++; }
+      break;
+    }
+    case 4: case 6: case 9: case 11:
+      if (a->mday == 31) { a->mon++; a->mday = 1; }
+      break;
+  }
+}
+static void time_validate(const TArgs *a) {
+  if (a->mon < 1 || a->mon > 12) mrbbc_raise("ArgumentError", "mon out of range");
+  if (a->mday < 1 || a->mday > 31) mrbbc_raise("ArgumentError", "mday out of range");
+  if (a->hour < 0 || a->hour > 24) mrbbc_raise("ArgumentError", "hour out of range");
+  if (a->min < 0 || a->min > (a->hour == 24 ? 0 : 59)) mrbbc_raise("ArgumentError", "min out of range");
+  if (a->sec < 0 || a->sec > (a->hour == 24 ? 0 : 60)) mrbbc_raise("ArgumentError", "sec out of range");
+  if (a->hour == 24 && tv_cmp(&a->sub, &(TV){0, 0, TF_NS, 0}) != 0) mrbbc_raise("ArgumentError", "subsecx out of range");
+}
+/* the fields read as UTC (timegmw), plus the subseconds */
+static TV time_args_utc(const TArgs *a) {
+  int64_t days, s;
+  if (a->year < -100000000000LL || a->year > 100000000000LL) tv_range_fail();
+  days = days_from_civil(a->year, a->mon, a->mday);
+  s = days * 86400 + a->hour * 3600 + a->min * 60 + a->sec;
+  return tv_add(tv_ns(s, 0), a->sub);
+}
+/* the fields read in the process's zone (mktime; a time in a DST gap or overlap is the C library's choice) */
+static TV time_args_local(const TArgs *a) {
+  struct tm tm;
+  time_t tt;
+  TArgs b = *a;
+  int64_t extra = 0;
+  if (b.hour == 24) { b.hour = 23; extra = 3600; }
+  if (b.year - 1900 < INT_MIN || b.year - 1900 > INT_MAX) tv_range_fail();
+  memset(&tm, 0, sizeof tm);
+  tm.tm_year = (int)(b.year - 1900);
+  tm.tm_mon = b.mon - 1;
+  tm.tm_mday = b.mday;
+  tm.tm_hour = b.hour;
+  tm.tm_min = b.min;
+  tm.tm_sec = b.sec;
+  tm.tm_isdst = -1;
+  tt = mktime(&tm);
+  if (tt == (time_t)-1 && !(tm.tm_year == 69 && tm.tm_mon == 11 && tm.tm_mday == 31 && tm.tm_hour == 23 && tm.tm_min == 59))
+    mrbbc_raise("ArgumentError", "time out of range");
+  return tv_add(tv_ns((int64_t)tt + extra, 0), a->sub);
+}
+
+/* time_arg: Time.utc/gm/local/mktime's 1..8 arguments (the seventh is usec, the eighth ignored) or 10 (Time#to_a's) */
+static void time_read_args(TArgs *a, const MV *v, long argc) {
+  const MV *year, *mon = NULL, *mday = NULL, *hour = NULL, *min = NULL, *sec = NULL, *usec = NULL;
+  char msg[120];
+  if (argc == 10) {
+    year = &v[5]; mon = &v[4]; mday = &v[3]; hour = &v[2]; min = &v[1]; sec = &v[0];
+  } else if (argc >= 1 && argc <= 8) {
+    year = &v[0];
+    if (argc > 1) mon = &v[1];
+    if (argc > 2) mday = &v[2];
+    if (argc > 3) hour = &v[3];
+    if (argc > 4) min = &v[4];
+    if (argc > 5) sec = &v[5];
+    if (argc == 7 && tag_of(&v[6]) != MRBBC_NIL) usec = &v[6];
+  } else {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..8)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  a->year = time_obj2int64(year);
+  a->mon = mon == NULL || tag_of(mon) == MRBBC_NIL ? 1 : time_month_arg(mon);
+  a->mday = mday == NULL || tag_of(mday) == MRBBC_NIL ? 1 : time_ubits(mday, 5);
+  time_normalize_mday(a);
+  a->hour = hour == NULL || tag_of(hour) == MRBBC_NIL ? 0 : time_ubits(hour, 5);
+  a->min = min == NULL || tag_of(min) == MRBBC_NIL ? 0 : time_ubits(min, 6);
+  a->sub = tv_ns(0, 0);
+  if (usec != NULL) {
+    a->sec = sec == NULL || tag_of(sec) == MRBBC_NIL ? 0 : time_ubits(sec, 6);
+    a->sub = time_usec_arg(usec);
+  } else {
+    a->sec = sec == NULL || tag_of(sec) == MRBBC_NIL ? 0 : time_sec_arg(sec, &a->sub);
+  }
+  time_validate(a);
+}
+
+/* ---- the class methods ---- */
+static TV time_now_tv(void) {
+#if MRBBC_HAS_CLOCK_GETTIME
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) return tv_ns((int64_t)ts.tv_sec, ts.tv_nsec);
+#endif
+  return tv_ns((int64_t)time(NULL), 0);
+}
+
+static void time_s_at(MV *dst, const MV *argv, long argc, long kw) {
+  MV in = time_kw_in(argv, argc, kw, 0);
+  TV v;
+  int mode = TM_LOCAL;
+  int32_t off = 0;
+  char msg[200];
+  if (argc < 1 || argc > 3) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (argc == 1 && tag_of(&argv[1]) == MRBBC_TIME) {
+    const MTime *s = time_of(&argv[1]);
+    v = s->v;
+    mode = s->mode;
+    off = s->off;
+  } else if (argc == 1) {
+    v = tv_of_num(&argv[1]);
+  } else {
+    int64_t scale = 1000;  /* nanoseconds per unit: :microsecond, the default */
+    const MV *sub = &argv[2];
+    TV s;
+    if (argc == 3) {
+      const MV *u = &argv[3];
+      const char *un = tag_of(u) == MRBBC_SYM ? sym_of(u) : "";
+      if (strcmp(un, "nanosecond") == 0 || strcmp(un, "nsec") == 0) scale = 1;
+      else if (strcmp(un, "microsecond") == 0 || strcmp(un, "usec") == 0) scale = 1000;
+      else if (strcmp(un, "millisecond") == 0) scale = 1000000;
+      else {
+        MV s2 = to_s_string(u);
+        snprintf(msg, sizeof msg, "unexpected unit: %.*s", (int)(str_of(&s2)->len < 120 ? str_of(&s2)->len : 120), str_of(&s2)->p);
+        mrbbc_raise("ArgumentError", msg);
+      }
+    }
+    v = tv_of_num(&argv[1]);
+    if (tag_of(sub) == MRBBC_INT) {
+      int64_t ns;
+      if (__builtin_mul_overflow(int_of(sub), scale, &ns)) tv_range_fail();
+      s = tv_ns(0, ns);
+    } else if (tag_of(sub) == MRBBC_FLT) {
+      double ns = flt_of(sub) * (double)scale;
+      if (ns == floor(ns) && ns / (double)scale == flt_of(sub) && fabs(ns) < 9e18) s = tv_ns(0, (int64_t)ns);
+      else s = tv_of_double(flt_of(sub) * ((double)scale / 1e9));
+    } else {
+      s = tv_of_num(sub);
+    }
+    v = tv_add(v, s);
+  }
+  {
+    MTime tmp;
+    tmp.v = v;
+    tmp.mode = mode;
+    tmp.off = off;
+    time_set_zone(&tmp, &in);
+    *dst = time_value(tmp.v, tmp.mode, tmp.off);
+  }
+}
+
+static void time_s_utc_local(MV *dst, const MV *argv, long argc, int utc) {
+  TArgs a;
+  time_read_args(&a, &argv[1], argc);
+  if (utc) *dst = time_value(time_args_utc(&a), TM_UTC, 0);
+  else *dst = time_value(time_args_local(&a), TM_LOCAL, 0);
+}
+
+/* Time.new: now, or the calendar fields with a zone (time_init_args, time_init_vtm); a String argument is not lowered */
+static void time_init(const MV *obj, long argc, long kw) {
+  const MV *v = &obj[1];
+  MV in = time_kw_in(obj, argc, kw, 1);
+  MTime *t = time_of(obj);
+  const MV *zone = argc == 7 ? &v[6] : NULL;
+  char msg[120];
+  if (argc > 7) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..7)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (zone != NULL && tag_of(zone) != MRBBC_NIL && tag_of(&in) != MRBBC_NIL)
+    mrbbc_raise("ArgumentError", "timezone argument given as positional and keyword arguments");
+  if (zone == NULL || tag_of(zone) == MRBBC_NIL) zone = &in;
+  if (argc == 0) {
+    t->v = time_now_tv();
+    t->mode = TM_LOCAL;
+    t->off = 0;
+    time_set_zone(t, zone);
+    return;
+  }
+  if (argc == 1 && tag_of(&v[0]) == MRBBC_STR)
+    mrbbc_raise("NotImplementedError", "Time.new of a String is not lowered yet");
+  {
+    TArgs a;
+    long off = 0;
+    int zk = 0;
+    a.year = time_obj2int64(&v[0]);
+    a.mon = argc < 2 || tag_of(&v[1]) == MRBBC_NIL ? 1 : time_month_arg(&v[1]);
+    a.mday = argc < 3 || tag_of(&v[2]) == MRBBC_NIL ? 1 : time_ubits(&v[2], 5);
+    a.hour = argc < 4 || tag_of(&v[3]) == MRBBC_NIL ? 0 : time_ubits(&v[3], 5);
+    a.min = argc < 5 || tag_of(&v[4]) == MRBBC_NIL ? 0 : time_ubits(&v[4], 6);
+    a.sub = tv_ns(0, 0);
+    a.sec = argc < 6 || tag_of(&v[5]) == MRBBC_NIL ? 0 : time_sec_arg(&v[5], &a.sub);
+    if (tag_of(zone) != MRBBC_NIL) zk = time_zone_arg(zone, &off);
+    time_validate(&a);
+    time_normalize_mday(&a);
+    if (zk == 1) {
+      t->v = time_args_utc(&a);
+      t->mode = TM_UTC;
+      t->off = 0;
+    } else if (zk == 2) {
+      t->v = tv_add(time_args_utc(&a), tv_ns(-off, 0));
+      t->mode = TM_FIXED;
+      t->off = (int32_t)off;
+    } else {
+      t->v = time_args_local(&a);
+      t->mode = TM_LOCAL;
+      t->off = 0;
+    }
+  }
+}
+
+/* ---- strftime (CRuby's strftime.c) ---- */
+enum { TS_LEFT = 1, TS_CHCASE = 2, TS_LOWER = 4, TS_UPPER = 8 };
+
+static void ts_case(char *s, long n, int flags) {
+  long i;
+  if ((flags & (TS_UPPER | TS_LOWER)) == TS_UPPER) {
+    for (i = 0; i < n; i++) s[i] = (char)toupper((unsigned char)s[i]);
+  } else if ((flags & (TS_UPPER | TS_LOWER)) == TS_LOWER) {
+    for (i = 0; i < n; i++) s[i] = (char)tolower((unsigned char)s[i]);
+  }
+}
+static void ts_fill(Buf *b, int flags, int precision, char padding, long i) {
+  if (!(flags & TS_LEFT) && precision > i) {
+    long k;
+    for (k = 0; k < precision - i; k++) buf_char(b, padding ? padding : ' ');
+  }
+}
+/* FMT: a number with a default padding and width */
+static void ts_num(Buf *b, int flags, int precision, char padding, char def_pad, int def_prec, long long val) {
+  char t[96];
+  int prec = (flags & TS_LEFT) ? 1 : precision <= 0 ? def_prec : precision;
+  if (prec > 1024) prec = 1024;
+  if (padding == '0' || (!padding && def_pad == '0')) snprintf(t, sizeof t, "%0*lld", prec > 80 ? 80 : prec, val);
+  else snprintf(t, sizeof t, "%*lld", prec > 80 ? 80 : prec, val);
+  if (prec > 80) {
+    long n = (long)strlen(t), k;
+    for (k = n; k < prec; k++) buf_char(b, (padding == '0' || (!padding && def_pad == '0')) ? '0' : ' ');
+  }
+  buf_str(b, t);
+}
+static int ts_weeknumber(const TFields *f, int firstweekday) {
+  int wday = f->wday, ret;
+  if (firstweekday == 1) wday = wday == 0 ? 6 : wday - 1;
+  ret = (f->yday - 1 + 7 - wday) / 7;
+  return ret < 0 ? 0 : ret;
+}
+/* iso8601wknum of the fields (yday 0-based in y0, the year mod 400 for its leap years) */
+static int ts_iso_week(int64_t year, int mon, int mday, int wday, int yday0) {
+  int weeknum, jan1day, w = wday == 0 ? 6 : wday - 1;
+  weeknum = (yday0 + 7 - w) / 7;
+  if (weeknum < 0) weeknum = 0;
+  jan1day = wday - (yday0 % 7);
+  if (jan1day < 0) jan1day += 7;
+  switch (jan1day) {
+    case 1: break;
+    case 2: case 3: case 4: weeknum++; break;
+    default:
+      if (weeknum == 0) {
+        int64_t y = year - 1;
+        weeknum = ts_iso_week(y, 12, 31, jan1day == 0 ? 6 : jan1day - 1, 364 + t_leap(y));
+      }
+      break;
+  }
+  if (mon == 12) {
+    if ((wday == 1 && mday >= 29 && mday <= 31) || (wday == 2 && (mday == 30 || mday == 31)) || (wday == 3 && mday == 31))
+      weeknum = 1;
+  }
+  return weeknum;
+}
+/* the digits of the subseconds, p of them, floored (%L, %N, xmlschema) */
+static void ts_subsec(Buf *b, const TV *v, int p) {
+  char t[16];
+  int k;
+  if (p <= 9) {
+    snprintf(t, sizeof t, "%09ld", (long)v->nsec);
+    buf_put(b, t, (size_t)p);
+    return;
+  }
+  snprintf(t, sizeof t, "%09ld", (long)v->nsec);
+  buf_str(b, t);
+  if (v->kind == TF_NS) {
+    for (k = 9; k < p; k++) buf_char(b, '0');
+    return;
+  }
+  {
+    uint64_t m;
+    int kk;
+    if (v->kind != TF_DY) mrbbc_raise("NotImplementedError", "the digits of an inexact Time fraction are not lowered yet");
+    dy_parts(v->fd, &m, &kk);
+    if (kk > 59) mrbbc_raise("NotImplementedError", "the digits of this Time fraction are not lowered yet");
+    {
+      uint64_t mask = ((uint64_t)1 << kk) - 1, r = m;
+      for (k = 0; k < p; k++) {
+        r *= 10;
+        if (k >= 9) buf_char(b, (char)('0' + (r >> kk)));
+        r &= mask;
+      }
+    }
+  }
+}
+
+static int time_strftime(Buf *b, const char *fmt, long len, const MTime *t, const TFields *f);
+
+static void ts_composite(Buf *b, const char *sub, const MTime *t, const TFields *f, int flags, int precision, char padding) {
+  Buf o = BUF_INIT;
+  time_strftime(&o, sub, (long)strlen(sub), t, f);
+  if (o.n > 0) ts_case(o.p, (long)o.n, flags);
+  if (precision > (long)o.n) {
+    long k;
+    for (k = 0; k < precision - (long)o.n; k++) buf_char(b, padding ? padding : ' ');
+  }
+  if (o.n > 0) buf_put(b, o.p, o.n);
+  buf_release(&o);
+}
+
+/* 0 when the format ends inside a directive (CRuby's "invalid format") */
+static int time_strftime(Buf *b, const char *format, long flen, const MTime *t, const TFields *f) {
+  static const char *const days_l[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+  static const char *const months_l[] = {"January", "February", "March", "April", "May", "June", "July", "August",
+                                         "September", "October", "November", "December"};
+  const char *end = format + flen;
+  int gmt = t->mode == TM_UTC;
+  while (format < end) {
+    const char *sp, *tp = NULL;
+    long i = 0;
+    int precision = -1, flags = 0, colons = 0;
+    char padding = 0;
+    const char *pct = memchr(format, '%', (size_t)(end - format));
+    if (pct == NULL) pct = end;
+    buf_put(b, format, (size_t)(pct - format));
+    format = pct;
+    if (format == end) break;
+    sp = format;
+  again:
+    if (++format >= end) goto unknown;
+    switch (*format) {
+      case '%':
+        ts_fill(b, flags, precision, padding, 1);
+        buf_char(b, '%');
+        format++;
+        continue;
+      case 'a': case 'A':
+        if (flags & TS_CHCASE) { flags &= ~(TS_LOWER | TS_CHCASE); flags |= TS_UPPER; }
+        tp = days_l[f->wday];
+        i = *format == 'a' ? 3 : (long)strlen(tp);
+        break;
+      case 'h': case 'b': case 'B':
+        if (flags & TS_CHCASE) { flags &= ~(TS_LOWER | TS_CHCASE); flags |= TS_UPPER; }
+        tp = months_l[f->mon - 1];
+        i = *format == 'B' ? (long)strlen(tp) : 3;
+        break;
+      case 'c': ts_composite(b, "%a %b %e %H:%M:%S %Y", t, f, flags, precision, padding); format++; continue;
+      case 'd': ts_num(b, flags, precision, padding, '0', 2, f->mday); format++; continue;
+      case 'H': ts_num(b, flags, precision, padding, '0', 2, f->hour); format++; continue;
+      case 'I': case 'l': {
+        int h = f->hour == 0 ? 12 : f->hour > 12 ? f->hour - 12 : f->hour;
+        ts_num(b, flags, precision, padding, *format == 'I' ? '0' : ' ', 2, h);
+        format++;
+        continue;
+      }
+      case 'j': ts_num(b, flags, precision, padding, '0', 3, f->yday); format++; continue;
+      case 'm': ts_num(b, flags, precision, padding, '0', 2, f->mon); format++; continue;
+      case 'M': ts_num(b, flags, precision, padding, '0', 2, f->min); format++; continue;
+      case 'p': case 'P':
+        if ((*format == 'p' && (flags & TS_CHCASE)) || (*format == 'P' && !(flags & (TS_CHCASE | TS_UPPER)))) {
+          flags &= ~(TS_UPPER | TS_CHCASE);
+          flags |= TS_LOWER;
+        }
+        tp = f->hour < 12 ? "AM" : "PM";
+        i = 2;
+        break;
+      case 's': ts_num(b, flags, precision, padding, '0', 1, t->v.sec); format++; continue;
+      case 'S': ts_num(b, flags, precision, padding, '0', 2, f->sec); format++; continue;
+      case 'U': ts_num(b, flags, precision, padding, '0', 2, ts_weeknumber(f, 0)); format++; continue;
+      case 'W': ts_num(b, flags, precision, padding, '0', 2, ts_weeknumber(f, 1)); format++; continue;
+      case 'w': ts_num(b, flags, precision, padding, '0', 1, f->wday); format++; continue;
+      case 'u': ts_num(b, flags, precision, padding, '0', 1, f->wday == 0 ? 7 : f->wday); format++; continue;
+      case 'x': case 'D': ts_composite(b, "%m/%d/%y", t, f, flags, precision, padding); format++; continue;
+      case 'X': case 'T': ts_composite(b, "%H:%M:%S", t, f, flags, precision, padding); format++; continue;
+      case 'F': ts_composite(b, "%Y-%m-%d", t, f, flags, precision, padding); format++; continue;
+      case 'r': ts_composite(b, "%I:%M:%S %p", t, f, flags, precision, padding); format++; continue;
+      case 'R': ts_composite(b, "%H:%M", t, f, flags, precision, padding); format++; continue;
+      case 'v': ts_composite(b, "%e-%^b-%4Y", t, f, flags, precision, padding); format++; continue;
+      case 'y': ts_num(b, flags, precision, padding, '0', 2, t_fmod(f->year, 100)); format++; continue;
+      case 'Y': ts_num(b, flags, precision, padding, '0', f->year >= 0 ? 4 : 5, f->year); format++; continue;
+      case 'C': ts_num(b, flags, precision, padding, '0', 2, t_fdiv(f->year, 100)); format++; continue;
+      case 'e': ts_num(b, flags, precision, padding, ' ', 2, f->mday); format++; continue;
+      case 'k': ts_num(b, flags, precision, padding, ' ', 2, f->hour); format++; continue;
+      case 'n': ts_fill(b, flags, precision, padding, 1); buf_char(b, '\n'); format++; continue;
+      case 't': ts_fill(b, flags, precision, padding, 1); buf_char(b, '\t'); format++; continue;
+      case 'V': case 'G': case 'g': {
+        int64_t y4 = t_fmod(f->year, 400) + 100 + 1900;
+        int w = ts_iso_week(y4, f->mon, f->mday, f->wday, f->yday - 1);
+        if (*format == 'V') {
+          ts_num(b, flags, precision, padding, '0', 2, w);
+        } else {
+          int64_t yv = f->year;
+          if (f->mon == 12 && w == 1) yv++;
+          else if (f->mon == 1 && w >= 52) yv--;
+          if (*format == 'G') ts_num(b, flags, precision, padding, '0', yv >= 0 ? 4 : 5, yv);
+          else ts_num(b, flags, precision, padding, '0', 2, t_fmod(yv, 100));
+        }
+        format++;
+        continue;
+      }
+      case 'L': case 'N':
+        if (precision <= 0) precision = *format == 'L' ? 3 : 9;
+        if (precision > 4096) mrbbc_raise("NotImplementedError", "a strftime width this large is not lowered yet");
+        ts_subsec(b, &t->v, precision);
+        format++;
+        continue;
+      case 'z': {
+        long off = gmt ? 0 : f->off;
+        int sign = 1, zs;
+        char zb[160];
+        int n;
+        if (off < 0 || (gmt && (flags & TS_LEFT))) { off = -off; sign = -1; }
+        switch (colons) {
+          case 0: zs = 5; break;
+          case 1: zs = 6; break;
+          case 2: zs = 9; break;
+          case 3: zs = off % 3600 == 0 ? 3 : off % 60 == 0 ? 6 : 9; break;
+          default: format--; goto unknown;
+        }
+        if (precision < zs) precision = zs;
+        if (precision > 100) precision = 100;
+        precision -= zs - 2;
+        n = snprintf(zb, sizeof zb, padding == ' ' ? "%+*ld" : "%+.*ld", precision + (padding == ' '), sign * (off / 3600));
+        if (sign < 0 && off < 3600) *(padding == ' ' ? zb + n - 2 : zb) = '-';
+        buf_put(b, zb, (size_t)n);
+        off %= 3600;
+        format++;
+        if (colons == 3 && off == 0) continue;
+        if (colons >= 1) buf_char(b, ':');
+        snprintf(zb, sizeof zb, "%02d", (int)(off / 60));
+        buf_str(b, zb);
+        off %= 60;
+        if (colons == 3 && off == 0) continue;
+        if (colons >= 2) {
+          snprintf(zb, sizeof zb, ":%02d", (int)off);
+          buf_str(b, zb);
+        }
+        continue;
+      }
+      case 'Z':
+        if (flags & TS_CHCASE) { flags &= ~(TS_UPPER | TS_CHCASE); flags |= TS_LOWER; }
+        if (gmt) { tp = "UTC"; i = 3; }
+        else if (f->zone_kind == 0) i = 0;
+        else { tp = f->zone; i = (long)strlen(tp); }
+        break;
+      case 'E':
+        if (format + 1 >= end || !strchr("cCxXyY", format[1])) goto unknown;
+        goto again;
+      case 'O':
+        if (format + 1 >= end || !strchr("deHkIlmMSuUVwWy", format[1])) goto unknown;
+        goto again;
+      case '-':
+        if (precision > 0) goto unknown;
+        flags |= TS_LEFT;
+        padding = 0;
+        precision = 0;
+        goto again;
+      case '^':
+        if (precision > 0) goto unknown;
+        flags |= TS_UPPER;
+        goto again;
+      case '#':
+        if (precision > 0) goto unknown;
+        flags |= TS_CHCASE;
+        goto again;
+      case '_':
+        if (precision > 0) goto unknown;
+        padding = ' ';
+        goto again;
+      case ':':
+        for (colons = 1; colons <= 3; ++colons) {
+          if (format + colons >= end) goto unknown;
+          if (format[colons] == 'z') break;
+          if (format[colons] != ':') goto unknown;
+        }
+        format += colons - 1;
+        goto again;
+      case '0':
+        padding = '0';
+        /* fallthrough */
+      case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9': {
+        unsigned long u = 0;
+        int ov = 0;
+        while (format < end && isdigit((unsigned char)*format)) {
+          u = u * 10 + (unsigned long)(*format - '0');
+          if (u > INT_MAX) ov = 1;
+          format++;
+        }
+        format--;
+        if (ov) goto unknown;
+        precision = (int)u;
+        goto again;
+      }
+      default:
+      unknown:
+        if (format >= end) return 0;
+        i = format - sp + 1;
+        tp = sp;
+        precision = -1;
+        flags = 0;
+        padding = 0;
+        break;
+    }
+    if (i) {
+      long start;
+      if (precision > 1 << 20) mrbbc_raise("NotImplementedError", "a strftime width this large is not lowered yet");
+      ts_fill(b, flags, precision, padding, i);
+      start = (long)b->n;
+      buf_put(b, tp, (size_t)i);
+      ts_case(b->p + start, i, flags);
+    }
+    format++;
+  }
+  return 1;
+}
+
+static MV time_format(const MTime *t, const char *fmt, unsigned char enc) {
+  TFields f;
+  Buf b = BUF_INIT;
+  MV r;
+  time_fields(t, &f);
+  time_strftime(&b, fmt, (long)strlen(fmt), t, &f);
+  r = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+  return r;
+}
+
+/* Time#inspect (CRuby 4.0: the subseconds, their digits without trailing zeros, or a fraction for a Float's) */
+static void time_inspect_buf(Buf *b, const MTime *t) {
+  TFields f;
+  char h[64];
+  time_fields(t, &f);
+  time_strftime(b, "%Y-%m-%d %H:%M:%S", 17, t, &f);
+  if (t->v.kind == TF_NS) {
+    if (t->v.nsec != 0) {
+      int n;
+      snprintf(h, sizeof h, ".%09ld", (long)t->v.nsec);
+      for (n = (int)strlen(h); h[n - 1] == '0'; n--) {}
+      buf_put(b, h, (size_t)n);
+    }
+  } else {
+    uint64_t m;
+    int k;
+    if (t->v.kind != TF_DY) mrbbc_raise("NotImplementedError", "inspect of an inexact Time fraction is not lowered yet");
+    dy_parts(t->v.fd, &m, &k);
+    if (k > 63) mrbbc_raise("NotImplementedError", "inspect of this Time fraction is not lowered yet");
+    snprintf(h, sizeof h, " %llu/%llu", (unsigned long long)m, (unsigned long long)((uint64_t)1 << k));
+    buf_str(b, h);
+  }
+  if (t->mode == TM_UTC) {
+    buf_str(b, " UTC");
+  } else {
+    long off = f.off;
+    char sign = off < 0 ? (off = -off, '-') : '+';
+    snprintf(h, sizeof h, " %c%02ld%02ld", sign, off / 3600, off / 60 % 60);
+    buf_str(b, h);
+    if (off % 60) {
+      snprintf(h, sizeof h, "%02ld", off % 60);
+      buf_str(b, h);
+    }
+  }
+}
+
+/* Time#xmlschema / iso8601(digits) */
+static MV time_xmlschema(const MTime *t, const MV *digits) {
+  TFields f;
+  Buf b = BUF_INIT;
+  char h[64];
+  int64_t nd = 0;
+  MV r;
+  if (digits != NULL) {
+    nd = int_arg(digits);
+    if (nd < 0) nd = 0;
+    if (nd > 4096) mrbbc_raise("NotImplementedError", "xmlschema of this many digits is not lowered yet");
+  }
+  time_fields(t, &f);
+  if (f.year >= -9999 && f.year <= 9999) snprintf(h, sizeof h, "%0*lld", f.year < 0 ? 5 : 4, (long long)f.year);
+  else snprintf(h, sizeof h, "%lld", (long long)f.year);
+  buf_str(&b, h);
+  snprintf(h, sizeof h, "-%02d-%02dT%02d:%02d:%02d", f.mon, f.mday, f.hour, f.min, f.sec);
+  buf_str(&b, h);
+  if (nd > 0) {
+    buf_char(&b, '.');
+    ts_subsec(&b, &t->v, (int)nd);
+  }
+  if (t->mode == TM_UTC) {
+    buf_char(&b, 'Z');
+  } else {
+    long off = f.off;
+    char sign = off < 0 ? '-' : '+';
+    if (off < 0) off = -off;
+    off /= 60;
+    snprintf(h, sizeof h, "%c%02ld:%02ld", sign, off / 60, off % 60);
+    buf_str(&b, h);
+  }
+  r = new_str_enc(MRBBC_ENC_USASCII, b.p, (long)b.n);
+  buf_release(&b);
+  return r;
+}
+
+/* round, floor and ceil (digits 0..): mode 0 round (a half goes up), 1 floor, 2 ceil */
+static MV time_round_impl(const MTime *t, const MV *digits, int mode) {
+  int64_t nd = 0, unit = 1, r;
+  int k, extra;
+  TV v = t->v;
+  if (digits != NULL && tag_of(digits) != MRBBC_NIL) {
+    nd = int_arg(digits);
+    if (nd < 0) mrbbc_raise("ArgumentError", "negative ndigits given");
+  }
+  if (nd >= 9) {
+    if (v.kind == TF_NS) return time_value(v, t->mode, t->off);
+    mrbbc_raise("NotImplementedError", "rounding an inexact Time fraction past nanoseconds is not lowered yet");
+  }
+  for (k = 0; k < 9 - nd; k++) unit *= 10;
+  r = v.nsec % unit;
+  extra = v.kind != TF_NS; /* a fraction past the nanoseconds */
+  if (mode == 1 || (mode == 0 && (r * 2 + (extra ? 1 : 0) < unit))) {
+    v = tv_ns(v.sec, v.nsec - r);
+  } else if (mode == 2 && r == 0 && !extra) {
+    v = tv_ns(v.sec, v.nsec);
+  } else if (mode == 0 && extra && r * 2 + 1 == unit) {
+    /* r + e against unit / 2 with e in (0, 1): e < 1/2 rounds down */
+    int down;
+    if (v.kind == TF_DY) {
+      uint64_t m;
+      int kk;
+      dy_parts(v.fd, &m, &kk);
+      down = kk > 10 && dy_nsec(m, kk - 1) == 2 * (int64_t)v.nsec;
+    } else {
+      down = v.fd * 1e9 - floor(v.fd * 1e9) < 0.5;
+    }
+    v = down ? tv_ns(v.sec, v.nsec - r) : tv_ns(v.sec, v.nsec - r + unit);
+  } else {
+    v = tv_ns(v.sec, v.nsec - r + unit);
+  }
+  return time_value(v, t->mode, t->off);
+}
+
+static void time_check_mutable(const MV *v) {
+  if (HDR(ptr_of(v))->frozen) {
+    Buf b = BUF_INIT;
+    char msg[200];
+    time_inspect_buf(&b, time_of(v));
+    snprintf(msg, sizeof msg, "can't modify frozen Time: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+    buf_release(&b);
+    mrbbc_raise("FrozenError", msg);
+  }
+}
+
+static int time_eq_values(const MV *a, const MV *b) {
+  return tag_of(a) == MRBBC_TIME && tag_of(b) == MRBBC_TIME && tv_cmp(&time_of(a)->v, &time_of(b)->v) == 0;
+}
+
+/* + - < <= > >= == != <=> with a Time on the left */
+static void time_binop(int op, MV *dst, const MV *a, const MV *b) {
+  const MTime *t = time_of(a);
+  switch (op) {
+    case MRBBC_OP_ADD:
+    case MRBBC_OP_SUB:
+      if (tag_of(b) == MRBBC_TIME) {
+        if (op == MRBBC_OP_ADD) mrbbc_raise("TypeError", "time + time?");
+        {
+          const TV *x = &t->v, *y = &time_of(b)->v;
+          int64_t ds, ns;
+          if (x->kind == TF_NS && y->kind == TF_NS && !__builtin_sub_overflow(x->sec, y->sec, &ds) &&
+              !__builtin_mul_overflow(ds, (int64_t)1000000000, &ns) && !__builtin_add_overflow(ns, (int64_t)(x->nsec - y->nsec), &ns)) {
+            *dst = flt_value(ns % 1000000000 == 0 ? (double)(ns / 1000000000) : (double)ns / 1e9);
+          } else {
+            *dst = flt_value((double)(x->sec - y->sec) + (tv_fd(x) - tv_fd(y)));
+          }
+        }
+        return;
+      }
+      {
+        TV d = tv_of_num(b);
+        TV v = tv_add(t->v, op == MRBBC_OP_ADD ? d : tv_neg(d));
+        *dst = time_value(v, t->mode, t->off);
+      }
+      return;
+    case MRBBC_OP_EQ: *dst = bool_value(time_eq_values(a, b)); return;
+    case MRBBC_OP_NEQ: *dst = bool_value(!time_eq_values(a, b)); return;
+    case MRBBC_OP_CMP:
+      if (tag_of(b) != MRBBC_TIME) { *dst = nil_value(); return; }
+      *dst = int_value(tv_cmp(&t->v, &time_of(b)->v));
+      return;
+    case MRBBC_OP_LT: case MRBBC_OP_LE: case MRBBC_OP_GT: case MRBBC_OP_GE:
+      if (tag_of(b) != MRBBC_TIME) cmp_fail(a, b);
+      *dst = bool_value(compare_result(op, tv_cmp(&t->v, &time_of(b)->v)));
+      return;
+    default: no_method(op_method(op), a);
+  }
+}
+
+static uint64_t time_hash_code(const MV *v) {
+  const TV *x = &time_of(v)->v;
+  uint64_t h = (uint64_t)x->sec * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uint32_t)x->nsec * 0xC2B2AE3D27D4EB4Full;
+  if (x->kind != TF_NS) {
+    double fd = x->fd;
+    uint64_t bits;
+    memcpy(&bits, &fd, sizeof bits);
+    h ^= bits;
+  }
+  return h ^ (h >> 29);
+}
+
+/* the SEND0 builtins with a Time receiver (to_s, inspect, to_i, to_f, hash, to_a, min, dup, clone); 0 for the others */
+static int time_send0(MV *dst, const MV *recv, int m) {
+  const MTime *t = time_of(recv);
+  switch (m) {
+    case MRBBC_M_TO_S:
+      *dst = time_format(t, t->mode == TM_UTC ? "%Y-%m-%d %H:%M:%S UTC" : "%Y-%m-%d %H:%M:%S %z", MRBBC_ENC_USASCII);
+      return 1;
+    case MRBBC_M_INSPECT: {
+      Buf b = BUF_INIT;
+      time_inspect_buf(&b, t);
+      *dst = new_str_enc(MRBBC_ENC_USASCII, b.p, (long)b.n);
+      buf_release(&b);
+      return 1;
+    }
+    case MRBBC_M_TO_I: *dst = int_value(t->v.sec); return 1;
+    case MRBBC_M_TO_F: *dst = flt_value(tv_to_f(&t->v)); return 1;
+    case MRBBC_M_HASH: *dst = int_value((int64_t)(time_hash_code(recv) >> 2)); return 1;
+    case MRBBC_M_MIN: {
+      TFields f;
+      time_fields(t, &f);
+      *dst = int_value(f.min);
+      return 1;
+    }
+    case MRBBC_M_TO_A: {
+      TFields f;
+      MV r[2];
+      MrbbcGCFrame frame;
+      time_fields(t, &f);
+      mrbbc_gc_enter(&frame, r, 2);
+      r[0] = new_ary_value(10);
+      { MV x = int_value(f.sec); mrbbc_ary_push(&r[0], &x); }
+      { MV x = int_value(f.min); mrbbc_ary_push(&r[0], &x); }
+      { MV x = int_value(f.hour); mrbbc_ary_push(&r[0], &x); }
+      { MV x = int_value(f.mday); mrbbc_ary_push(&r[0], &x); }
+      { MV x = int_value(f.mon); mrbbc_ary_push(&r[0], &x); }
+      r[1] = int_value(f.year);
+      mrbbc_ary_push(&r[0], &r[1]);
+      { MV x = int_value(f.wday); mrbbc_ary_push(&r[0], &x); }
+      { MV x = int_value(f.yday); mrbbc_ary_push(&r[0], &x); }
+      { MV x = bool_value(f.isdst); mrbbc_ary_push(&r[0], &x); }
+      r[1] = f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone));
+      mrbbc_ary_push(&r[0], &r[1]);
+      *dst = r[0];
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    case MRBBC_M_DUP:
+    case MRBBC_M_CLONE: {
+      int frozen = m == MRBBC_M_CLONE && HDR(ptr_of(recv))->frozen;
+      MV c = time_value(t->v, t->mode, t->off);
+      if (frozen) HDR(ptr_of(&c))->frozen = 1;
+      *dst = c;
+      return 1;
+    }
+    default: return 0;
+  }
+}
+
+/* Process.clock_gettime(id, unit) */
+static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
+  MV f;
+  const char *u = tag_of(unit) == MRBBC_SYM ? sym_of(unit) : "";
+  char msg[160];
+  sys_clock_gettime(&f, recv, id);
+  if (strcmp(u, "float_second") == 0) { *dst = f; return; }
+  {
+    double s = flt_of(&f);
+    if (strcmp(u, "float_millisecond") == 0) *dst = flt_value(s * 1e3);
+    else if (strcmp(u, "float_microsecond") == 0) *dst = flt_value(s * 1e6);
+    else if (strcmp(u, "second") == 0) *dst = int_value((int64_t)floor(s));
+    else if (strcmp(u, "millisecond") == 0) *dst = int_value((int64_t)floor(s * 1e3));
+    else if (strcmp(u, "microsecond") == 0) *dst = int_value((int64_t)floor(s * 1e6));
+    else if (strcmp(u, "nanosecond") == 0) *dst = int_value((int64_t)floor(s * 1e9));
+    else {
+      Buf b = BUF_INIT;
+      inspect_value(&b, unit);
+      snprintf(msg, sizeof msg, "unexpected unit: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+      buf_release(&b);
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+}
+
+/* Time's methods by name (mrbbc_time_send): argv is the receiver then argc arguments, and the keyword hash after them when
+ * kw is 1. The class methods are now, at, utc/gm and local/mktime; Process.clock_gettime(id, unit) is here too. */
+void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name) {
+  const MV *recv = &argv[0];
+  char msg[200];
+  if (strcmp(name, "eql?") == 0 && argc == 1 && kw == 0) {
+    /* eql?: a Time's instant; the builtin values' (key_eql: the same class and value, an Array's elements eql?) */
+    switch (tag_of(recv)) {
+      case MRBBC_TIME: case MRBBC_INT: case MRBBC_FLT: case MRBBC_BIG: case MRBBC_STR: case MRBBC_SYM: case MRBBC_NIL:
+      case MRBBC_TRUE: case MRBBC_FALSE: case MRBBC_ARY: case MRBBC_RANGE: case MRBBC_CPX:
+        *dst = bool_value(key_eql(recv, &argv[1]));
+        return;
+      default:
+        snprintf(msg, sizeof msg, "eql? of %s is not lowered yet", class_name(recv));
+        mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (time_class_p(recv)) {
+    if (strcmp(name, "now") == 0 && argc == 0) {
+      MV in = time_kw_in(argv, argc, kw, 0);
+      MTime tmp;
+      tmp.v = time_now_tv();
+      tmp.mode = TM_LOCAL;
+      tmp.off = 0;
+      time_set_zone(&tmp, &in);
+      *dst = time_value(tmp.v, tmp.mode, tmp.off);
+      return;
+    }
+    if (strcmp(name, "at") == 0) { time_s_at(dst, argv, argc, kw); return; }
+    if (kw == 0 && (strcmp(name, "utc") == 0 || strcmp(name, "gm") == 0)) { time_s_utc_local(dst, argv, argc, 1); return; }
+    if (kw == 0 && (strcmp(name, "local") == 0 || strcmp(name, "mktime") == 0)) { time_s_utc_local(dst, argv, argc, 0); return; }
+    no_method(name, recv);
+  }
+  if (strcmp(name, "clock_gettime") == 0 && argc == 2 && kw == 0) {
+    time_clock_gettime(dst, recv, &argv[1], &argv[2]);
+    return;
+  }
+  if (tag_of(recv) != MRBBC_TIME) no_method(name, recv);
+  {
+    MTime *t = time_of(recv);
+    TFields f;
+    if (kw != 0) {
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %d)", argc + 1, 0);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (argc == 0) {
+      static const char *const fields[] = {"year", "month", "mon", "day", "mday", "hour", "sec", "wday", "yday",
+                                           "sunday?", "monday?", "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?",
+                                           "utc_offset", "gmt_offset", "gmtoff", "zone", "dst?", "isdst"};
+      size_t k;
+      for (k = 0; k < sizeof fields / sizeof fields[0]; k++) {
+        if (strcmp(name, fields[k]) != 0) continue;
+        time_fields(t, &f);
+        switch (k) {
+          case 0: *dst = int_value(f.year); return;
+          case 1: case 2: *dst = int_value(f.mon); return;
+          case 3: case 4: *dst = int_value(f.mday); return;
+          case 5: *dst = int_value(f.hour); return;
+          case 6: *dst = int_value(f.sec); return;
+          case 7: *dst = int_value(f.wday); return;
+          case 8: *dst = int_value(f.yday); return;
+          case 16: case 17: case 18: *dst = int_value(f.off); return;
+          case 19:
+            *dst = f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone));
+            return;
+          case 20: case 21: *dst = bool_value(f.isdst); return;
+          default: *dst = bool_value(f.wday == (int)(k - 9)); return;
+        }
+      }
+      if (strcmp(name, "usec") == 0 || strcmp(name, "tv_usec") == 0) { *dst = int_value(t->v.nsec / 1000); return; }
+      if (strcmp(name, "nsec") == 0 || strcmp(name, "tv_nsec") == 0) { *dst = int_value(t->v.nsec); return; }
+      if (strcmp(name, "tv_sec") == 0) { *dst = int_value(t->v.sec); return; }
+      if (strcmp(name, "subsec") == 0) {
+        if (t->v.kind == TF_NS && t->v.nsec == 0) { *dst = int_value(0); return; }
+        mrbbc_raise("NotImplementedError", "Time#subsec is a Rational, which is not lowered yet");
+      }
+      if (strcmp(name, "to_r") == 0) mrbbc_raise("NotImplementedError", "Time#to_r is a Rational, which is not lowered yet");
+      if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { *dst = bool_value(t->mode == TM_UTC); return; }
+      if (strcmp(name, "ctime") == 0 || strcmp(name, "asctime") == 0) {
+        *dst = time_format(t, "%a %b %e %H:%M:%S %Y", MRBBC_ENC_USASCII);
+        return;
+      }
+    }
+    if (argc <= 1 && (strcmp(name, "iso8601") == 0 || strcmp(name, "xmlschema") == 0)) {
+      *dst = time_xmlschema(t, argc == 1 ? &argv[1] : NULL);
+      return;
+    }
+    if (argc == 1 && strcmp(name, "strftime") == 0) {
+      const MV *fmt = &argv[1];
+      Buf b = BUF_INIT;
+      MV r;
+      if (tag_of(fmt) != MRBBC_STR) {
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", class_name(fmt));
+        mrbbc_raise("TypeError", msg);
+      }
+      time_fields(t, &f);
+      if (!time_strftime(&b, str_of(fmt)->p, str_of(fmt)->len, t, &f)) {
+        buf_release(&b);
+        snprintf(msg, sizeof msg, "invalid format: %.*s", (int)(str_of(fmt)->len < 150 ? str_of(fmt)->len : 150), str_of(fmt)->p);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      r = new_str_enc(str_of(fmt)->enc, b.p ? b.p : "", (long)b.n);
+      buf_release(&b);
+      *dst = r;
+      return;
+    }
+    if (argc <= 1 && (strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0 || strcmp(name, "round") == 0)) {
+      *dst = time_round_impl(t, argc == 1 ? &argv[1] : NULL, name[0] == 'f' ? 1 : name[0] == 'c' ? 2 : 0);
+      return;
+    }
+    if (argc == 0 && (strcmp(name, "utc") == 0 || strcmp(name, "gmtime") == 0)) {
+      if (t->mode != TM_UTC) time_check_mutable(recv);
+      t->mode = TM_UTC;
+      t->off = 0;
+      *dst = *recv;
+      return;
+    }
+    if (argc == 0 && (strcmp(name, "getutc") == 0 || strcmp(name, "getgm") == 0)) {
+      *dst = time_value(t->v, TM_UTC, 0);
+      return;
+    }
+    if (argc <= 1 && strcmp(name, "localtime") == 0) {
+      MTime tmp = *t;
+      tmp.mode = TM_LOCAL;
+      tmp.off = 0;
+      if (argc == 1) time_set_zone(&tmp, &argv[1]);
+      if (tmp.mode != t->mode || tmp.off != t->off) time_check_mutable(recv);
+      *t = tmp;
+      *dst = *recv;
+      return;
+    }
+    if (argc <= 1 && strcmp(name, "getlocal") == 0) {
+      MTime tmp = *t;
+      tmp.mode = TM_LOCAL;
+      tmp.off = 0;
+      if (argc == 1) time_set_zone(&tmp, &argv[1]);
+      *dst = time_value(tmp.v, tmp.mode, tmp.off);
+      return;
+    }
+  }
+  no_method(name, recv);
+}
+
+static int time_key_cmp(const MV *a, const MV *b) { return tv_cmp(&time_of(a)->v, &time_of(b)->v); }
+static void time_alloc(MV *dst) { *dst = time_value(tv_ns(0, 0), TM_LOCAL, 0); }
+static void time_floor_ceil(MV *dst, const MV *recv, int mode) { *dst = time_round_impl(time_of(recv), NULL, mode); }
+/* the instance methods of a Time the runtime answers (respond_to?) */
+static int time_responds(const char *name) {
+  static const char *const names[] = {
+      "year", "month", "mon", "day", "mday", "hour", "min", "sec", "usec", "tv_usec", "nsec", "tv_nsec", "tv_sec", "subsec",
+      "wday", "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "utc", "gmtime", "getutc", "getgm",
+      "localtime", "getlocal", "iso8601", "xmlschema", "strftime", "to_s", "inspect", "to_a", "to_i", "to_f", "to_r", "hash",
+      "eql?", "==", "<=>", "<", "<=", ">", ">=", "+", "-", "round", "floor", "ceil", "between?", "sunday?", "monday?",
+      "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?", "dst?", "isdst", "ctime", "asctime"};
+  size_t i;
+  for (i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (strcmp(names[i], name) == 0) return 1;
+  return 0;
+}
+
+/* ---- Set (core in Ruby 4.0), Mutex and Monitor ----
+ * A Set is an instance of the builtin class Set (BC_SET, or a subclass) whose hidden ivar "set" is a Hash of its elements to
+ * true: the Hash's order is the insertion order, and its key comparison is eql? and hash (key_eql), so 1 and 1.0 are two
+ * elements and a program class's eql? and hash are honored, as CRuby's. Set's own methods are mrbbc_set_send (the names
+ * only Set has) and the hooks of the shared builtins (size, include?, <<, delete, the operators, ==, inspect, ...);
+ * the Enumerable methods run on the elements as an Array (set_elements), as a Range's do, and each gives the Set itself.
+ * The mutating ones (select!, reject!, map!, delete_if, keep_if, filter!) run on that Array and the Set is made again from it.
+ * The program runs on one thread, so a Mutex's lock never waits: lock of a locked Mutex is the deadlock CRuby reports
+ * (ThreadError "deadlock; recursive locking"), and synchronize yields with the lock held and unlocks when the block
+ * finishes, breaks or raises. A Monitor (Monitor.new, or an object of a class that includes MonitorMixin) counts its
+ * entries, so synchronize re-enters it. */
+static int is_set(const MV *v) {
+  MClass *c;
+  if (tag_of(v) != MRBBC_OBJ || bcls[BC_SET] == NULL) return 0;
+  for (c = obj_of(v)->cls; c != NULL; c = c->super)
+    if (c == bcls[BC_SET]) return 1;
+  return 0;
+}
+
+static MHash *set_table(const MV *set) {
+  MV h = nil_value();
+  mrbbc_getiv(&h, set, "set");
+  if (tag_of(&h) != MRBBC_HASH) mrbbc_raise("TypeError", "uninitialized Set");
+  return hash_of(&h);
+}
+
+/* a new empty Set of the class cls (Set when NULL) */
+static void set_new(MV *dst, MClass *cls) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, r, 2);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = cls != NULL ? cls : builtin_cls(BC_SET);
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&r[0], MRBBC_OBJ, o);
+  mrbbc_setiv(&r[0], "set", &r[1]);  /* the ivar first: storing into it later does not allocate */
+  mrbbc_hash_new(&r[1], 0);
+  mrbbc_setiv(&r[0], "set", &r[1]);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* CRuby's FrozenError of a frozen Set names it: "can't modify frozen Set: Set[1, 2]" */
+static void set_check_mutable(const MV *set) {
+  if (value_frozen(set)) {
+    Buf b = BUF_INIT;
+    char msg[320];
+    inspect_value(&b, set);
+    snprintf(msg, sizeof msg, "can't modify frozen %s: %.*s", obj_of(set)->cls->name, (int)(b.n < 256 ? b.n : 256),
+             b.p ? b.p : "");
+    buf_release(&b);
+    mrbbc_raise("FrozenError", msg);
+  }
+}
+
+static int set_member(const MV *set, const MV *v) { return hash_index(set_table(set), v) >= 0; }
+
+/* adds v (no check of the frozen state); 1 when it was not there */
+static int set_put(const MV *set, const MV *v) {
+  MV h, t = bool_value(1);
+  mrbbc_getiv(&h, set, "set");
+  if (hash_index(hash_of(&h), v) >= 0) return 0;
+  mrbbc_hash_set(&h, v, &t);
+  return 1;
+}
+
+/* removes v (no check of the frozen state); 1 when it was there */
+static int set_drop(const MV *set, const MV *v) {
+  MHash *h = set_table(set);
+  long k = hash_index(h, v);
+  if (k < 0) return 0;
+  hash_dirty(h);
+  memmove(&h->keys[k], &h->keys[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+  memmove(&h->vals[k], &h->vals[k + 1], (size_t)(h->len - k - 1) * sizeof(MV));
+  h->len--;
+  return 1;
+}
+
+static void set_clear(const MV *set) {
+  MHash *h = set_table(set);
+  hash_dirty(h);
+  h->len = 0;
+}
+
+/* the elements, in order, as a new Array */
+static void set_elements(MV *dst, const MV *set) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *set;
+  r[1] = new_ary_value(set_table(&r[0])->len);
+  for (i = 0; i < set_table(&r[0])->len; i++) mrbbc_ary_push(&r[1], &set_table(&r[0])->keys[i]);
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* The values of an enumerable argument (Set.new, merge, the operators' other side): a Set's elements, an Array's, a
+ * Hash's [key, value] pairs, a Range's Integers. nil is none for Set.new (allow_nil); anything else is CRuby's
+ * ArgumentError. */
+static void set_enum_values(MV *dst, const MV *v, int allow_nil, const char *what) {
+  if (is_set(v)) {
+    set_elements(dst, v);
+    return;
+  }
+  if (tag_of(v) == MRBBC_ARY) {
+    *dst = *v;
+    return;
+  }
+  if (tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE) {
+    *dst = enum_elements(v, "each");
+    return;
+  }
+  if (allow_nil && tag_of(v) == MRBBC_NIL) {
+    *dst = new_ary_value(0);
+    return;
+  }
+  mrbbc_raise("ArgumentError", what);
+}
+
+/* adds each value of the enumerable v to set (merge, Set.new) */
+static void set_merge_enum(const MV *set, const MV *v, int allow_nil) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *set;
+  set_enum_values(&r[1], v, allow_nil, "value must be enumerable");
+  for (i = 0; i < ary_of(&r[1])->len; i++) set_put(&r[0], &ary_of(&r[1])->items[i]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* a new Set of the values of an Array */
+static void set_of_ary(MV *dst, const MV *ary, MClass *cls) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *ary;
+  set_new(&r[1], cls);
+  for (i = 0; i < ary_of(&r[0])->len; i++) set_put(&r[1], &ary_of(&r[0])->items[i]);
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* the Set's table made again from the Array ary (after a mutating method ran on its elements) */
+static void set_replace_from(const MV *set, const MV *ary) {
+  long i;
+  set_clear(set);
+  for (i = 0; i < ary_of(ary)->len; i++) set_put(set, &ary_of(ary)->items[i]);
+}
+
+/* Set#== (a Set of the same size whose every element is in the other), and eql? (the same, as CRuby's) */
+static int set_eq(const MV *a, const MV *b) {
+  MHash *x, *y;
+  long i;
+  if (!is_set(b)) return 0;
+  if (same_value(a, b)) return 1;
+  x = set_table(a);
+  y = set_table(b);
+  if (x->len != y->len) return 0;
+  for (i = 0; i < x->len; i++)
+    if (hash_index(y, &x->keys[i]) < 0) return 0;
+  return 1;
+}
+
+/* subset (a in b), with proper: a smaller */
+static int set_subset(const MV *a, const MV *b, int proper) {
+  MHash *x = set_table(a), *y = set_table(b);
+  long i;
+  if (x->len > y->len || (proper && x->len == y->len)) return 0;
+  for (i = 0; i < x->len; i++)
+    if (hash_index(y, &x->keys[i]) < 0) return 0;
+  return 1;
+}
+
+static void set_need_set(const MV *v) {
+  if (!is_set(v)) mrbbc_raise("ArgumentError", "value must be a set");
+}
+
+/* |, &, -, ^ of a Set and an enumerable, in CRuby 4.0's order: | is self's then the other's new values; & iterates self
+ * when it is the smaller Set, else the other; - keeps self's order; ^ is self's values not in the other, then the
+ * other's not in self */
+static void set_combine(MV *dst, const MV *a, const MV *b, int op) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 4);
+  r[0] = *a;
+  set_enum_values(&r[1], b, 0, "value must be enumerable");
+  set_new(&r[2], obj_of(&r[0])->cls);
+  if (op == MRBBC_OP_OR || op == MRBBC_OP_ADD) {
+    set_elements(&r[3], &r[0]);
+    for (i = 0; i < ary_of(&r[3])->len; i++) set_put(&r[2], &ary_of(&r[3])->items[i]);
+    for (i = 0; i < ary_of(&r[1])->len; i++) set_put(&r[2], &ary_of(&r[1])->items[i]);
+  } else if (op == MRBBC_OP_AND) {
+    if (is_set(b) && set_table(&r[0])->len < set_table(b)->len) {
+      set_elements(&r[3], &r[0]);
+      for (i = 0; i < ary_of(&r[3])->len; i++)
+        if (set_member(b, &ary_of(&r[3])->items[i])) set_put(&r[2], &ary_of(&r[3])->items[i]);
+    } else {
+      for (i = 0; i < ary_of(&r[1])->len; i++)
+        if (set_member(&r[0], &ary_of(&r[1])->items[i])) set_put(&r[2], &ary_of(&r[1])->items[i]);
+    }
+  } else {
+    /* -, and the first half of ^: self's values not in the other */
+    set_of_ary(&r[3], &r[1], NULL);
+    for (i = 0; i < set_table(&r[0])->len; i++) {
+      MV item = set_table(&r[0])->keys[i];
+      if (!set_member(&r[3], &item)) set_put(&r[2], &item);
+    }
+    if (op == MRBBC_OP_XOR) {
+      for (i = 0; i < ary_of(&r[1])->len; i++)
+        if (!set_member(&r[0], &ary_of(&r[1])->items[i])) set_put(&r[2], &ary_of(&r[1])->items[i]);
+    }
+  }
+  *dst = r[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* the operators of a Set receiver (mrbbc_binop); 0 for one Set does not have */
+static int set_binop(int op, MV *dst, const MV *a, const MV *b) {
+  switch (op) {
+    case MRBBC_OP_OR: case MRBBC_OP_ADD: case MRBBC_OP_AND: case MRBBC_OP_SUB: case MRBBC_OP_XOR:
+      set_combine(dst, a, b, op);
+      return 1;
+    case MRBBC_OP_EQ: case MRBBC_OP_NEQ: {
+      int eq = set_eq(a, b);
+      *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
+      return 1;
+    }
+    case MRBBC_OP_LE: case MRBBC_OP_LT:
+      set_need_set(b);
+      *dst = bool_value(set_subset(a, b, op == MRBBC_OP_LT));
+      return 1;
+    case MRBBC_OP_GE: case MRBBC_OP_GT:
+      set_need_set(b);
+      *dst = bool_value(set_subset(b, a, op == MRBBC_OP_GT));
+      return 1;
+    case MRBBC_OP_CMP:
+      /* Set#<=>: 0 when equal, -1 a proper subset, 1 a proper superset, else nil (a value that is no Set too) */
+      if (!is_set(b)) *dst = nil_value();
+      else if (set_eq(a, b)) *dst = int_value(0);
+      else if (set_subset(a, b, 1)) *dst = int_value(-1);
+      else if (set_subset(b, a, 1)) *dst = int_value(1);
+      else *dst = nil_value();
+      return 1;
+    default: return 0;
+  }
+}
+
+/* Set#inspect and to_s: CRuby 4.0's Set[1, 2] (Set[] when empty; a Set in itself is Set[...]); a subclass's name */
+static void set_inspect(Buf *b, const MV *v) {
+  const MHash *h = set_table(v);
+  long k;
+  int i, seen = 0, pushed;
+  for (i = 0; i < inspect_depth; i++)
+    if (inspecting[i] == (const MAry *)(const void *)h) seen = 1;
+  buf_str(b, obj_of(v)->cls->name);
+  if (seen) {
+    buf_str(b, "[...]");
+    return;
+  }
+  buf_char(b, '[');
+  pushed = inspect_depth < INSPECT_DEPTH;
+  if (pushed) inspecting[inspect_depth++] = (const MAry *)(const void *)h;
+  for (k = 0; k < h->len; k++) {
+    if (k) buf_str(b, ", ");
+    inspect_value(b, &h->keys[k]);
+  }
+  if (pushed) inspect_depth--;
+  buf_char(b, ']');
+}
+
+/* The hash of a value, consistent with key_eql (Object#hash; CRuby's values differ from run to run, so only equal hashes of
+ * eql? values matter): a String's is mruby's byte hash (kMHash); a program's hash method answers for its instances. */
+static uint32_t str_hash32(const MStr *str) {
+  uint32_t hash = UINT32_C(0x811c9dc5);
+  long i;
+  for (i = 0; i < str->len; i++) {
+    hash *= UINT32_C(0x01000193);
+    hash ^= (unsigned char)str->p[i];
+  }
+  return hash;
+}
+static uint64_t value_hash(const MV *v, int depth) {
+  uint64_t c;
+  long i;
+  if (depth > 32) return 0;
+  switch (tag_of(v)) {
+    case MRBBC_NIL: c = 1; break;
+    case MRBBC_TRUE: c = 2; break;
+    case MRBBC_FALSE: c = 3; break;
+    case MRBBC_INT: c = (uint64_t)int_of(v); break;
+    case MRBBC_FLT: {
+      double d = flt_of(v);
+      if (d == 0) d = 0;
+      memcpy(&c, &d, sizeof c);
+      break;
+    }
+    case MRBBC_STR: c = str_hash32(str_of(v)); break;
+    case MRBBC_SYM: c = bytes_code(sym_of(v), strlen(sym_of(v))); break;
+    case MRBBC_BIG: {
+      char *t = big_text_of(v);
+      c = bytes_code(t, strlen(t));
+      free(t);
+      break;
+    }
+    case MRBBC_ARY:
+      c = (uint64_t)ary_of(v)->len;
+      for (i = 0; i < ary_of(v)->len; i++) c = mix64(c * 31 + value_hash(&ary_of(v)->items[i], depth + 1));
+      break;
+    case MRBBC_HASH:
+      /* the pairs in any order */
+      c = (uint64_t)hash_of(v)->len;
+      for (i = 0; i < hash_of(v)->len; i++)
+        c += mix64(value_hash(&hash_of(v)->keys[i], depth + 1) * 31 + value_hash(&hash_of(v)->vals[i], depth + 1));
+      break;
+    case MRBBC_RANGE: {
+      const MRange *r = (const MRange *)ptr_of(v);
+      c = mix64(value_hash(&r->first, depth + 1) * 31 + value_hash(&r->last, depth + 1)) + (uint64_t)r->exclude;
+      break;
+    }
+    case MRBBC_CPX:
+      c = mix64(value_hash(&((const MCpx *)ptr_of(v))->re, depth + 1) * 31 + value_hash(&((const MCpx *)ptr_of(v))->im, depth + 1));
+      break;
+    case MRBBC_TIME:
+      /* the same instant, as Time#eql? (time_hash_code) */
+      c = time_hash_code(v);
+      break;
+    case MRBBC_OBJ: {
+      int id = user_method(v, "hash", 0);
+      if (id >= 0) {
+        MV out = nil_value();
+        int pm = gc_protect(&out);
+        call_user(&out, id, v, NULL);
+        gc_unprotect(pm);
+        if (tag_of(&out) == MRBBC_INT) c = (uint64_t)int_of(&out);
+        else if (tag_of(&out) == MRBBC_BIG) c = value_hash(&out, depth + 1);
+        else mrbbc_raise("TypeError", "the hash method must return an Integer");
+        break;
+      }
+      if (is_set(v)) {
+        /* the elements in any order */
+        const MHash *h = set_table(v);
+        c = (uint64_t)h->len;
+        for (i = 0; i < h->len; i++) c += mix64(value_hash(&h->keys[i], depth + 1));
+        break;
+      }
+      if ((obj_of(v)->cls->is_struct || obj_of(v)->cls->is_data) && user_method(v, "eql?", 1) < 0) {
+        c = (uint64_t)(uintptr_t)obj_of(v)->cls;
+        for (i = 0; i < obj_of(v)->cls->nsmembers; i++) {
+          MV m = nil_value();
+          mrbbc_getiv(&m, v, obj_of(v)->cls->smembers[i]);
+          c = mix64(c * 31 + value_hash(&m, depth + 1));
+        }
+        break;
+      }
+      c = (uint64_t)(uintptr_t)ptr_of(v);
+      break;
+    }
+    default: c = (uint64_t)(uintptr_t)ptr_of(v); break;
+  }
+  return mix64(c + (uint64_t)tag_of(v) * UINT64_C(0x9E3779B97F4A7C15));
+}
+
+/* Object#hash of a value (kMHash): a String's is mruby's byte hash, any other's value_hash (a non-negative Integer) */
+static void hash_of_value(MV *dst, const MV *v) {
+  if (tag_of(v) == MRBBC_STR) {
+    *dst = int_value((int64_t)str_hash32(str_of(v)));
+    return;
+  }
+  *dst = int_value((int64_t)(value_hash(v, 0) >> 2));
+}
+
+/* eql? and hash of an instance whose class has a program eql? or hash (key_eql): the hashes equal (a program's hash, else
+ * the identity), then eql? (a program's, else the identity), as CRuby's Hash and uniq compare keys */
+static int user_key_eql(const MV *x, const MV *y) {
+  MV r[3];
+  MrbbcGCFrame frame;
+  int id, eq;
+  if (value_hash(x, 0) != value_hash(y, 0)) return 0;
+  id = user_method(x, "eql?", 1);
+  if (id < 0) return same_value(x, y);
+  mrbbc_gc_enter(&frame, r, 3);
+  r[0] = *x;
+  r[1] = *y;
+  call_user(&r[2], id, &r[0], &r[1]);
+  eq = mrbbc_truthy_ptr(&r[2]);
+  mrbbc_gc_leave(&frame);
+  return eq;
+}
+
+/* Set.new's arguments: the enumerable (or nil), each value mapped by the block when one is given */
+static void set_init(const MV *obj, long argc, long kw, const MV *blk) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  long i;
+  if (kw == 1 || argc > 1) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", argc + (kw == 1));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = *obj;
+  r[1] = argc == 1 ? obj[1] : nil_value();
+  r[2] = blk != NULL ? *blk : nil_value();
+  mrbbc_hash_new(&r[3], 0);
+  mrbbc_setiv(&r[0], "set", &r[3]);
+  set_enum_values(&r[3], &r[1], 1, "value must be enumerable");
+  for (i = 0; i < ary_of(&r[3])->len; i++) {
+    if (tag_of(&r[2]) == MRBBC_BLK) {
+      MV args[2];
+      args[0] = nil_value();
+      args[1] = ary_of(&r[3])->items[i];
+      mrbbc_yield(&r[4], &r[2], args, 1);
+      if (mrbbc_unwinding()) break;
+    } else {
+      r[4] = ary_of(&r[3])->items[i];
+    }
+    set_put(&r[0], &r[4]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* Set[...] of a class (argv[1..argc-1]); 0 when cls is no Set class */
+static int set_class_aref(MV *dst, const MV *cls, const MV *args, long nargs) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  MClass *c;
+  long i;
+  if (tag_of(cls) != MRBBC_CLS || bcls[BC_SET] == NULL) return 0;
+  for (c = cls_of(cls); c != NULL && c != bcls[BC_SET]; c = c->super) {}
+  if (c == NULL) return 0;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *cls;
+  set_new(&r[1], cls_of(&r[0]));
+  for (i = 0; i < nargs; i++) set_put(&r[1], &args[i]);
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
+/* the SEND0 builtins of a Set receiver (mrbbc_send0); 0 for the others (class, frozen?, freeze, object_id, nil?, !, which
+ * any object has, and the names Set lacks) */
+static int set_send0(MV *dst, const MV *recv, int m) {
+  MV r[3];
+  MrbbcGCFrame frame;
+  switch (m) {
+    case MRBBC_M_SIZE: case MRBBC_M_LENGTH: case MRBBC_M_COUNT:
+      *dst = int_value(set_table(recv)->len);
+      return 1;
+    case MRBBC_M_EMPTY_P:
+      *dst = bool_value(set_table(recv)->len == 0);
+      return 1;
+    case MRBBC_M_TO_S: case MRBBC_M_INSPECT: {
+      Buf b = BUF_INIT;
+      set_inspect(&b, recv);
+      *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+      buf_release(&b);
+      return 1;
+    }
+    case MRBBC_M_HASH:
+      if (user_method(recv, "hash", 0) >= 0) return 0;
+      hash_of_value(dst, recv);
+      return 1;
+    case MRBBC_M_DUP: case MRBBC_M_CLONE: {
+      int frozen = m == MRBBC_M_CLONE && value_frozen(recv);
+      mrbbc_gc_enter(&frame, r, 3);
+      r[0] = *recv;
+      set_elements(&r[1], &r[0]);
+      set_of_ary(&r[2], &r[1], obj_of(&r[0])->cls);
+      if (frozen) HDR(ptr_of(&r[2]))->frozen = 1;
+      *dst = r[2];
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    case MRBBC_M_TO_A:
+      set_elements(dst, recv);
+      return 1;
+    case MRBBC_M_CLEAR:
+      set_check_mutable(recv);
+      set_clear(recv);
+      *dst = *recv;
+      return 1;
+    case MRBBC_M_FIRST: case MRBBC_M_MIN: case MRBBC_M_MAX: case MRBBC_M_MINMAX: case MRBBC_M_SORT: case MRBBC_M_SUM:
+    case MRBBC_M_TALLY: case MRBBC_M_UNIQ: case MRBBC_M_JOIN: case MRBBC_M_COMPACT:
+      /* Enumerable's: the elements' Array answers */
+      mrbbc_gc_enter(&frame, r, 3);
+      r[0] = *recv;
+      set_elements(&r[1], &r[0]);
+      mrbbc_send0(&r[2], &r[1], m);
+      *dst = r[2];
+      mrbbc_gc_leave(&frame);
+      return 1;
+    default: return 0;
+  }
+}
+
+/* ---- Mutex and Monitor of one thread ---- */
+static int mutex_obj(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && bcls[BC_MUTEX] != NULL && has_ancestor(obj_of(v)->cls, bcls[BC_MUTEX]);
+}
+/* a Monitor, or an object of a class that includes MonitorMixin (or that extends it) */
+static int monitor_obj(const MV *v) {
+  if (tag_of(v) != MRBBC_OBJ) return 0;
+  if (bcls[BC_MONITOR] != NULL && has_ancestor(obj_of(v)->cls, bcls[BC_MONITOR])) return 1;
+  if (bcls[BC_MONITOR_MIXIN] == NULL) return 0;
+  return has_ancestor(obj_of(v)->cls, bcls[BC_MONITOR_MIXIN]) ||
+         (obj_of(v)->ext != NULL && extends_module(v, bcls[BC_MONITOR_MIXIN]));
+}
+
+/* the lock count of a Mutex (0 or 1) or a Monitor (its entries) */
+static int64_t lock_count(const MV *v) {
+  MV n = nil_value();
+  mrbbc_getiv(&n, v, "mon_count");
+  return tag_of(&n) == MRBBC_INT ? int_of(&n) : 0;
+}
+static void lock_set(const MV *v, int64_t n) {
+  MV c = int_value(n);
+  MIvar **head = ivars_of(v), *node;
+  /* a frozen Mutex still locks (its state is not an attribute the program sees) */
+  if (head != NULL && (node = ivar_node(head, "mon_count")) != NULL) {
+    node->val = c;
+    return;
+  }
+  if (value_frozen(v)) mrbbc_raise("NotImplementedError", "locking a frozen Mutex or Monitor is not lowered yet");
+  mrbbc_setiv(v, "mon_count", &c);
+}
+static void lock_enter(const MV *v) {
+  int64_t n = lock_count(v);
+  if (mutex_obj(v) && n > 0) mrbbc_raise("ThreadError", "deadlock; recursive locking");
+  lock_set(v, n + 1);
+}
+static void lock_exit(const MV *v) {
+  int64_t n = lock_count(v);
+  if (n <= 0) {
+    if (mutex_obj(v)) mrbbc_raise("ThreadError", "Attempt to unlock a mutex which is not locked");
+    mrbbc_raise("ThreadError", "current thread not owner");
+  }
+  lock_set(v, n - 1);
+}
+
+typedef struct SyncCall {
+  MV roots[5]; /* block, self, the block's value, pending exit value, the lock */
+  long status;
+  MV *home;
+} SyncCall;
+
+static void sync_body(void *data) {
+  SyncCall *call = data;
+  mrbbc_yield(&call->roots[2], &call->roots[0], &call->roots[1], 0);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&call->status, &call->roots[3], &call->home);
+}
+
+/* synchronize { } of a Mutex or a Monitor: the lock is held while the block runs and released however it ends (a value,
+ * a break or a return out of it, a raise); the value is the block's */
+static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
+  SyncCall call;
+  MrbbcGCFrame frame;
+  MrbbcCallError error;
+  int ok;
+  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ThreadError", "must be called with a block");
+  mrbbc_gc_enter(&frame, call.roots, 5);
+  mrbbc_error_roots(&frame, &error, &error);
+  call.roots[0] = *blk;
+  call.roots[4] = *lock;
+  call.status = 0;
+  call.home = NULL;
+  mrbbc_blk_args(&call.roots[1], &call.roots[0]);
+  lock_enter(&call.roots[4]);
+  ok = mrbbc_protect(sync_body, &call, &error);
+  lock_exit(&call.roots[4]);
+  if (!ok) mrbbc_reraise(&error);
+  if (call.status != 0) mrbbc_unwind_release(call.status, &call.roots[3], &call.home);
+  *dst = call.roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+static int set_name_is(const char *name, const char *const *names) {
+  for (; *names != NULL; names++)
+    if (strcmp(name, *names) == 0) return 1;
+  return 0;
+}
+
+static void set_arity(long given, long lo, long hi) {
+  char msg[128];
+  if (given >= lo && (hi < 0 || given <= hi)) return;
+  if (hi < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", given, lo);
+  else if (lo == hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, lo);
+  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", given, lo, hi);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+/* Array#union, difference and intersection of any number of Arrays: |, - and & with each in turn */
+static void ary_multi_op(MV *dst, const MV *argv, long argc, int op) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = argv[0];
+  if (argc == 0) {
+    /* a copy (union and difference) or a new Array of the distinct elements (intersection, union) */
+    if (op == MRBBC_OP_SUB) {
+      r[1] = new_ary_value(0);
+      mrbbc_binop(MRBBC_OP_ADD, &r[0], &r[0], &r[1]);
+    } else {
+      mrbbc_send0(&r[0], &r[0], MRBBC_M_UNIQ);
+    }
+  }
+  for (i = 0; i < argc; i++) {
+    r[1] = argv[1 + i];
+    mrbbc_binop(op, &r[0], &r[0], &r[1]);
+  }
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* The methods only Set, Array#union/difference/intersection, eql?, to_set, Mutex and Monitor have, by name (mrb_lower.cpp's
+ * set_send): argv[0] is the receiver and argv[1..argc] the arguments; blk is the block or nil. Another receiver is
+ * NoMethodError. */
+void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name) {
+  static const char *const lock_names[] = {"synchronize", "mon_synchronize", "lock", "unlock", "try_lock", "locked?",
+                                           "owned?", "mon_enter", "mon_exit", "enter", "exit", "mon_locked?",
+                                           "mon_owned?", "try_enter", "mon_try_enter", "mon_initialize", NULL};
+  MV r[4];
+  MrbbcGCFrame frame;
+  const MV *recv = &argv[0];
+  long i;
+  if (strcmp(name, "eql?") == 0) {
+    set_arity(argc, 1, 1);
+    *dst = bool_value(key_eql(recv, &argv[1]));
+    return;
+  }
+  if (set_name_is(name, lock_names)) {
+    int mutex = mutex_obj(recv), monitor = !mutex && monitor_obj(recv);
+    if (strcmp(name, "mon_initialize") == 0) {
+      /* MonitorMixin#mon_initialize: the object's monitor, not entered */
+      if (!monitor) no_method(name, recv);
+      set_arity(argc, 0, 0);
+      lock_set(recv, 0);
+      *dst = nil_value();
+      return;
+    }
+    if (!mutex && !monitor) no_method(name, recv);
+    if (mutex && (strncmp(name, "mon_", 4) == 0 || strcmp(name, "enter") == 0 || strcmp(name, "exit") == 0 ||
+                  strcmp(name, "try_enter") == 0))
+      no_method(name, recv);
+    if (monitor && (strcmp(name, "lock") == 0 || strcmp(name, "unlock") == 0 || strcmp(name, "locked?") == 0 ||
+                    strcmp(name, "owned?") == 0 || strcmp(name, "try_lock") == 0))
+      no_method(name, recv);
+    set_arity(argc, 0, 0);
+    if (strcmp(name, "synchronize") == 0 || strcmp(name, "mon_synchronize") == 0) {
+      lock_synchronize(dst, recv, blk);
+    } else if (strcmp(name, "lock") == 0 || strcmp(name, "mon_enter") == 0 || strcmp(name, "enter") == 0) {
+      lock_enter(recv);
+      *dst = mutex ? *recv : nil_value();
+    } else if (strcmp(name, "unlock") == 0 || strcmp(name, "mon_exit") == 0 || strcmp(name, "exit") == 0) {
+      lock_exit(recv);
+      *dst = mutex ? *recv : nil_value();
+    } else if (strcmp(name, "try_lock") == 0) {
+      int free_now = lock_count(recv) == 0;
+      if (free_now) lock_enter(recv);
+      *dst = bool_value(free_now);
+    } else if (strcmp(name, "try_enter") == 0 || strcmp(name, "mon_try_enter") == 0) {
+      lock_enter(recv);
+      *dst = bool_value(1);
+    } else {
+      /* locked?, owned? (the one thread owns any lock that is held), mon_locked? and mon_owned? */
+      *dst = bool_value(lock_count(recv) > 0);
+    }
+    return;
+  }
+  if (strcmp(name, "to_set") == 0) {
+    set_arity(argc, 0, 0);
+    if (is_set(recv) && tag_of(blk) != MRBBC_BLK) {
+      *dst = *recv;
+      return;
+    }
+    if (!is_set(recv) && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE)
+      no_method(name, recv);
+    mrbbc_gc_enter(&frame, r, 4);
+    r[0] = *recv;
+    set_new(&r[1], NULL);
+    r[2] = r[0];  /* set_init's argument, after the new Set */
+    set_init(&r[1], 1, 0, blk);
+    *dst = r[1];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_ARY &&
+      (strcmp(name, "union") == 0 || strcmp(name, "difference") == 0 || strcmp(name, "intersection") == 0)) {
+    for (i = 1; i <= argc; i++) {
+      if (tag_of(&argv[i]) != MRBBC_ARY) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into Array", type_text(&argv[i]));
+        mrbbc_raise("TypeError", msg);
+      }
+    }
+    ary_multi_op(dst, argv, argc,
+                 name[0] == 'u' ? MRBBC_OP_OR : name[0] == 'd' ? MRBBC_OP_SUB : MRBBC_OP_AND);
+    return;
+  }
+  if (!is_set(recv)) no_method(name, recv);
+  if (strcmp(name, "add") == 0 || strcmp(name, "add?") == 0) {
+    int added;
+    set_arity(argc, 1, 1);
+    set_check_mutable(recv);
+    added = set_put(recv, &argv[1]);
+    *dst = name[3] == '?' && !added ? nil_value() : *recv;
+  } else if (strcmp(name, "delete?") == 0) {
+    set_arity(argc, 1, 1);
+    set_check_mutable(recv);
+    *dst = set_drop(recv, &argv[1]) ? *recv : nil_value();
+  } else if (strcmp(name, "subset?") == 0 || strcmp(name, "superset?") == 0 || strcmp(name, "proper_subset?") == 0 ||
+             strcmp(name, "proper_superset?") == 0) {
+    int super = strstr(name, "superset") != NULL, proper = name[0] == 'p';
+    set_arity(argc, 1, 1);
+    set_need_set(&argv[1]);
+    *dst = bool_value(super ? set_subset(&argv[1], recv, proper) : set_subset(recv, &argv[1], proper));
+  } else if (strcmp(name, "disjoint?") == 0 || strcmp(name, "intersect?") == 0) {
+    int hit = 0;
+    set_arity(argc, 1, 1);
+    mrbbc_gc_enter(&frame, r, 4);
+    r[0] = *recv;
+    if (!is_set(&argv[1]) && tag_of(&argv[1]) != MRBBC_ARY) mrbbc_raise("ArgumentError", "value must be enumerable");
+    set_enum_values(&r[1], &argv[1], 0, "value must be enumerable");
+    for (i = 0; i < ary_of(&r[1])->len && !hit; i++) hit = set_member(&r[0], &ary_of(&r[1])->items[i]);
+    *dst = bool_value(name[0] == 'd' ? !hit : hit);
+    mrbbc_gc_leave(&frame);
+  } else if (strcmp(name, "union") == 0 || strcmp(name, "intersection") == 0 || strcmp(name, "difference") == 0) {
+    set_arity(argc, 1, 1);
+    set_combine(dst, recv, &argv[1], name[0] == 'u' ? MRBBC_OP_OR : name[0] == 'i' ? MRBBC_OP_AND : MRBBC_OP_SUB);
+  } else if (strcmp(name, "subtract") == 0) {
+    set_arity(argc, 1, 1);
+    set_check_mutable(recv);
+    mrbbc_gc_enter(&frame, r, 4);
+    r[0] = *recv;
+    set_enum_values(&r[1], &argv[1], 0, "value must be enumerable");
+    for (i = 0; i < ary_of(&r[1])->len; i++) set_drop(&r[0], &ary_of(&r[1])->items[i]);
+    *dst = r[0];
+    mrbbc_gc_leave(&frame);
+  } else if (strcmp(name, "merge") == 0) {
+    set_check_mutable(recv);
+    for (i = 1; i <= argc; i++) set_merge_enum(recv, &argv[i], 0);
+    *dst = *recv;
+  } else if (strcmp(name, "clear") == 0) {
+    set_arity(argc, 0, 0);
+    set_check_mutable(recv);
+    set_clear(recv);
+    *dst = *recv;
+  } else {
+    no_method(name, recv);
+  }
+}
+
+/* a Set receiver of a mutating Enumerable-like method (select!, filter!, keep_if, reject!, delete_if, map!): the method
+ * runs on the elements' Array (fn's call), and the Set is made again from what remains; the value is the Set, or nil
+ * for select!, filter! and reject! when nothing was removed */
+static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_when_same) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  long before;
+  set_check_mutable(set);
+  mrbbc_gc_enter(&frame, r, 4);
+  r[0] = *set;
+  r[1] = *blk;
+  set_elements(&r[2], &r[0]);
+  before = ary_of(&r[2])->len;
+  if (kind == 0) mrbbc_iter(&r[3], &r[2], &r[1], MRBBC_I_MAP_BANG);
+  else if (kind == 1) mrbbc_iter(&r[3], &r[2], &r[1], MRBBC_I_REJECT_BANG);
+  else if (kind == 2) mrbbc_core_more(&r[3], &r[2], &r[1], NULL, 0, MRBBC_CM_KEEP_IF);
+  else mrbbc_blk_misc(&r[3], &r[2], &r[1], NULL, 0, MRBBC_B_DELETE_IF);
+  set_replace_from(&r[0], &r[2]);
+  *dst = nil_when_same && ary_of(&r[2])->len == before ? nil_value() : r[0];
   mrbbc_gc_leave(&frame);
 }

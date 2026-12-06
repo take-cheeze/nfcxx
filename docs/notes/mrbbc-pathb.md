@@ -326,6 +326,28 @@ in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby 
 (32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
 errors).
 
+CRuby's `URI` (see "URI"): before it, 197 files without a refusal; 14732 refusals in 4974 of 15677 functions: 0 own forms,
+817 mruby core, 2358 CRuby core, 9193 Discourse, 2364 external. After it: 197 files without a refusal; 14545 refusals in
+4953 functions: 817 mruby core, 2171 CRuby core (the 38 `URI` self calls, and in the files that read `URI`: `host` 63 to
+14, `port` 30 to 8, `scheme` 26 to 4, `hostname` 17 to 3, `query` 18 to 9, `fragment` 8 to 0, `request_uri` 4 to 1,
+`query=` 6 to 0, `scheme=` 4 to 0, `parse` 9 to 4), 9193 Discourse, 2364 external. The `host` and `port` left are a
+database configuration's and a request's, in files without URI; `user` (241) stays refused (a User's).
+Then Time (see "Time"): `iso8601` 38, `day` 23, `strftime` 15, `hour` 15, `year` 6, `month` 4, `wday` 2 and `getutc`,
+`utc_offset`, `sunday?` and `saturday?` were refused; `Time.now` and the other calls on the constant Time were run-time
+refusals (the constant was not lowered). `day` and `hour` are mostly ActiveSupport's `1.day`, now a NoMethodError at run time
+for an Integer. Before (one census run): 197 files without a refusal; 14739 refusals in 4975 of 15677 functions: 824 mruby
+core, 2358 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 824). After: 200 files without a refusal; 14632 refusals
+in 4956 functions: 772 mruby core, 2303 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 772). Of Time's names only
+ActiveSupport's are left (`ago` 55, `from_now` 4, `to_time` 2, `beginning_of_day`).
+Then Ruby 4.0's core Set, Mutex and Monitor (see "Set, Mutex and Monitor"; one census run each, before on the merged
+tree): before, 197 files without a refusal; 14739 refusals in 4975 of 15677 functions: 824 mruby core, 2358 CRuby core,
+9193 Discourse, 2364 external (mrbbc's own: 824), of which `to_set` 34 (SEND0), `synchronize` 55 (51 SENDB, 4 self calls
+of a MonitorMixin class), `add` 147, `add?` 2, `subset?` 2, `locked?` 2, `lock` 1, `unlock` 1 and `mon_initialize` 1.
+After: 198 files without a refusal; 14625 refusals in 4907 of 15677 functions: 824 mruby core, 2244 CRuby core, 9193
+Discourse, 2364 external (mrbbc's own: 824). None of `to_set`, `synchronize`, `add?`, `subset?`, `lock`, `unlock`,
+`locked?` or `mon_initialize` is left; `add` keeps 133, of two arguments (ActiveModel's `errors.add(:base, message)`,
+which no Set method takes). The `Set` and `Mutex` constants were no refusals (an unknown constant is a NameError at run
+time), and are the builtin classes now.
 With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
 run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
 Data member's reader is one more function): 2 own forms, 1003 mruby core, 2535 CRuby core, 9113 Discourse, 2359
@@ -2033,6 +2055,93 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
   exception objects, Struct and File.open".
 
+### URI (CRuby's uri library, `mrbbc_uri_send`)
+
+Discourse parses and rewrites URLs with CRuby's `URI` (CRuby 4.0's uri 1.1.1). The runtime has it (mrbrt.c, "URI"), made
+on first use: the constant `URI` (with no `require`: a closed program's require is a no-op), the self call `URI(x)`
+(`mrbbc_kernel_uri`) and the URI builtins below make the module and its classes.
+
+- Classes: the module `URI`; `URI::Error < StandardError` and `InvalidURIError`, `InvalidComponentError`, `BadURIError`
+  under it (raised by name, so `rescue URI::Error` and `rescue URI::InvalidURIError => e` match, with CRuby's messages);
+  `URI::Generic` (which includes `URI`, so a URI `is_a?(URI)`), `HTTP < Generic`, `HTTPS < HTTP`, `WS`, `WSS < WS`, `File`,
+  and `FTP`, `MailTo`, `LDAP`, `LDAPS` for `is_a?` and `===` only; each class's `DEFAULT_PORT` (80, 443, 80, 443, nil, 21,
+  ...) and `default_port`. `URI::DEFAULT_PARSER` (and `RFC3986_PARSER`) is an object of `URI::RFC3986_Parser`.
+- A URI is an object of its class with CRuby's instance variables (`@scheme`, `@user`, `@password`, `@host`, `@port`,
+  `@path`, `@query`, `@opaque`, `@fragment`); `dup`, `is_a?`, `instance_of?` and `class` are the generic object's.
+- `URI(str)`, `URI.parse(str)` and `DEFAULT_PARSER.parse`: CRuby's RFC3986_Parser#split, by its own patterns
+  (`RFC3986_URI`, `RFC3986_relative_ref`; the group names take `_` for `-`, which the runtime's Onigmo does not take in a
+  name), then `URI.for` and `Generic#initialize`: the class by the scheme, the scheme downcased and frozen, the port's
+  `to_i` (the default port when none), a `path-rootless` URI's opaque part, the query and fragment escaped as `query=` and
+  `fragment=` escape them. `bad URI (is not URI?): <inspect>`, `URI must be ascii only <dump>` and `invalid percent
+  escape: %zz` are CRuby's. `URI(uri)` is the URI itself; any other argument is `bad argument (expected URI object or URI
+  string)` (ArgumentError). An ftp, mailto, ldap or ldaps URI raises NotImplementedError (their classes parse the path,
+  typecode and headers differently).
+- Readers: `scheme`, `host`, `hostname` (an IPv6 host without its brackets), `port`, `path`, `query`, `fragment`,
+  `opaque`, `password`, `userinfo`, `decoded_user`, `decoded_password`, `request_uri` (HTTP, HTTPS, WS, WSS), `authority`
+  and `origin`, `absolute?`/`absolute`, `relative?`, `hierarchical?`, `default_port`, `to_s`/`to_str` (Generic#to_s: the
+  port only when it is not the default, `//` for a host or a file URI), `inspect` (`#<URI::HTTP http://...>`).
+- Setters, with CRuby's `check_*` (the component patterns of `RFC3986_PARSER.regexp`) and messages: `scheme=`, `host=` and
+  `hostname=` (a host clears the userinfo, as CRuby's does; HTTP's host may not be empty), `port=` (a String's `to_i`),
+  `path=`, `query=` and `fragment=` (escaping), `user=`, `password=`, `userinfo=` (a String or [user, password]),
+  `opaque=`; URI::File's host is "" for nil and "localhost", and it has no port or userinfo.
+- `normalize`, `normalize!`, `==` (the same class, and the normalized components of the class's COMPONENT equal),
+  `merge`, `+` and `merge!` (RFC 3986 resolution: CRuby's `merge` and `merge_path`, `both URI are relative` as
+  BadURIError) and `URI.join(*strs)` (also `DEFAULT_PARSER.join`).
+- `URI.encode_www_form(enum)` (a Hash, `key: value` pairs, or an Array of pairs; a nil value gives the key alone, an Array
+  value one pair per element; each key and value by its `to_s`), `encode_www_form_component`, `encode_uri_component`,
+  `decode_www_form_component`, `decode_uri_component` (`invalid %-encoding (str)`), `decode_www_form(str)` (the &-separated
+  fields, scrubbed as UTF-8); an encoding argument other than nil, and `decode_www_form`'s keywords, are not lowered.
+- `URI.regexp([schemes])` and `DEFAULT_PARSER.make_regexp`: RFC 2396's X_ABS_URI as CRuby builds it (the schemes as a
+  case-insensitive lookahead of their escaped Strings). `DEFAULT_PARSER.escape(str[, unsafe])` (RFC 2396's UNSAFE, a Regexp,
+  or a String's characters) and `unescape(str)`.
+
+The lowering (`uri_method`): only a program that reads the constant `URI` or calls `URI(...)` lowers these names
+(`Shared::uses_uri`), with any receiver (`mrbbc_uri_send`: another receiver is a NoMethodError at run time, as every
+builtin's). A program without URI keeps them refused: Discourse's `host` and `port` of a database configuration or a request
+are no URIs. `path`, `to_s`, `==`, `+`, `merge`, `merge!` and a one-argument `join` are the generic builtins', which hand a
+URI receiver to the URI code (`uri_hook`). A URI's `user` reader is not lowered (`err/uri_user`): in Discourse's URI files
+the name is a User's far more often. Not lowered: `route_to`/`route_from`, `select`, `hash`/`eql?` (a URI as a Hash key),
+`URI::HTTP.build`, `URI.split`, `find_proxy`, `URI.decode_www_form`'s keywords. Tests: `uri_parse`, `uri_classes`,
+`uri_errors`, `uri_setters`, `uri_merge`, `uri_www_form` and `rterr/uri_*` (CRuby's values and errors).
+### Set, Mutex and Monitor (`mrbbc_set_send`)
+
+CRuby core the Discourse census refused that a closed world on one thread can implement as CRuby 4.0 does
+(`set_core.rb`, `set_enum.rb`, `mutex_monitor.rb`, `eql_hash_keys.rb` and `rterr/set_*`, `rterr/mutex_*`: CRuby's runs, as
+the pinned mruby has none of them):
+
+- `Set` (core in Ruby 4.0): an instance of the builtin class `Set` (a subclass too) whose hidden ivar is a Hash of its
+  elements, so its order is the insertion order and its members compare by `hash` and `eql?` (1 and 1.0 are two). `Set.new`,
+  `Set.new(enum)` (nil, an Array, a Hash's pairs, a Range, a Set; another value is `value must be enumerable`),
+  `Set.new(enum) { |x| }` with a closed block, `Set[...]`, and `to_set` of an Array, a Hash, a Range or a Set (with a block,
+  each value mapped). The methods only Set has go through `mrbbc_set_send` by name: `add`, `add?`, `delete?`, `subset?`,
+  `superset?`, `proper_subset?`, `proper_superset?` (another argument than a Set is `value must be a set`), `disjoint?`,
+  `union`, `intersection`, `difference`, `subtract` and `merge` of several. The shared builtins take a Set receiver:
+  `size`/`length`/`count`, `empty?`, `<<`, `delete`, `include?`/`member?`/`===` (so a `when` of a Set), `intersect?`,
+  `merge`, `clear`, `|`/`+`, `&`, `-`, `^` (CRuby's order: `&` walks the smaller Set, else the argument; `^` is the receiver's
+  values not in the argument, then the argument's not in the receiver), `<=`, `<`, `>=`, `>`, `<=>`, `==`, `eql?` and
+  `hash` (a Set is a Hash key and a Set member), `dup`/`clone`, `freeze` (a change of a frozen Set is CRuby's
+  `can't modify frozen Set: Set[1, 2]`), `inspect`/`to_s`/`puts` (`Set[1, 2]`, `Set[...]` for a Set in itself), `class`
+  and `is_a?`. Enumerable's methods (each, map, select, reject, find, any?, all?, none?, count, sort, sort_by, min, max,
+  sum, first, group_by, partition, each_slice, each_with_index, each_with_object, inject, flat_map, filter_map, to_h,
+  zip, grep, join, take, tally, ...) run on the elements as an Array (as a Range's do), and `each` gives the Set; the
+  mutating ones (`select!`, `filter!`, `reject!` (nil when nothing goes), `keep_if`, `delete_if`, `map!`) run on that
+  Array and make the Set again. Not lowered: a Set of a non-closed block's `Set.new`, `classify`, `divide`, `flatten`,
+  `compare_by_identity`, `add` of more than one argument, and `Set#each` without a block.
+- `Mutex` (`Thread::Mutex`): `lock` (ThreadError `deadlock; recursive locking` when it is held: the one thread would wait
+  for itself), `unlock` (`Attempt to unlock a mutex which is not locked`), `try_lock`, `locked?`, `owned?` and
+  `synchronize { }`, which holds the lock while the block runs and releases it however the block ends (its value, a
+  `next`, a `break` or a `return` out of it, a raise: `mrbbc_protect` around the yield). `Monitor` and an object of a class
+  that includes MonitorMixin (`mon_initialize` as a self call, `require "monitor"` is a no-op) count their entries, so
+  `synchronize`/`mon_synchronize` re-enter; `mon_enter`, `mon_exit`, `mon_try_enter`, `mon_locked?` and `mon_owned?`.
+  `ThreadError` is a core class (rescued by name). Not lowered: `new_cond` and its waits (a wait on one thread never
+  ends), `Thread.new`, `Queue` and `ConditionVariable`.
+- `eql?` of any value, and `hash` of any value (a String's is mruby's byte hash, another's a value consistent with `eql?`;
+  CRuby's differ from run to run, so only their equality is compared). A Hash key, `Array#uniq` (with and without a
+  block), `uniq!`, `|`, `&`, `-`, `union`, `difference`, `intersection` (of any number of Arrays) and `intersect?` compare
+  by `hash` and `eql?`, as CRuby's: `[1, 1.0].uniq` is `[1, 1.0]` (`uniq` used `==`, and `intersect?` `==`), and a program
+  class's `eql?` and `hash` run (both must agree: an `eql?` without a `hash` of its own leaves every instance its own key).
+  `|`, `&` and `-` use a Hash of the keys (linear) instead of comparing each pair.
+
 ### Optcarrot's native route
 
 `tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
@@ -2172,8 +2281,9 @@ CRuby's where the pinned mruby differs or has no such method):
   (clamped to 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil-padded), a
   negative length fills nothing, and a Range starting before the first element is `a..b out of range` (RangeError).
   `ary_fill.rb`, `rterr/fill_range.rb`.
-- `Array#uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the element),
-  keys compared as Hash keys (`eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was removed. `uniq_block.rb`.
+- `Array#uniq`, `uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the
+  element), keys compared as Hash keys (`hash` and `eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was
+  removed. `uniq_block.rb`, `eql_hash_keys.rb`.
 - `Hash#invert` (a later key wins for a repeated value), and `Hash#sort` (the sort of its pairs); `Array#sort` compares
   Arrays element by element (`<=>`), as optcarrot's `clauses.invert.sort` needs. `hash_invert.rb`.
 - Integer shifts. `Integer#<<` and `Integer#>>` of an Integer or a Bignum receiver, as mruby 4.0's `int_lshift` and
@@ -2257,6 +2367,50 @@ gives the same 1536 Floats before rounding as CRuby):
   `conjugate`, `arg`, `abs2`, `rect`, `polar` and `real?` as Numeric does.
 - Not lowered: Rational parts, `**`, `Complex("1+2i")`, `fdiv`, `quo`, `finite?`/`infinite?`, and `<`, `%` and the other
   operators Complex does not have (NoMethodError). `complex_ops.rb`, `rterr/complex_not_real.rb`.
+
+### Time
+
+Time values are a runtime type (tag `MRBBC_TIME`, the class `Time`) following CRuby 4.0's `time.c` and `strftime.c`. A Time
+is its instant and its zone mode. The instant is whole seconds since the Epoch (floored, 64-bit) and a fraction: an exact
+count of nanoseconds (Integer seconds and subseconds), a Float's exact fraction when it is not a whole number of nanoseconds
+(the double is a dyadic rational, so `Time.at(1.1).inspect` prints CRuby's `225179981368525/2251799813685248`), or an
+approximation where CRuby's exact Rational is neither (a Float's fraction added to nanoseconds: `inspect` and the digits past
+the ninth are NotImplementedError there, the rest uses the floored nanoseconds). The zone mode is UTC, a fixed offset (no
+zone name, as CRuby's), or local: the C library's `localtime_r` and `mktime` in the process's `TZ`, with the offset and the
+abbreviation (`strftime("%Z")` of the C library) read for each instant. UTC and fixed-offset fields are proleptic Gregorian
+over 64-bit days. The lowering calls `mrbbc_time_send` with the name for the methods no other builtin lowers
+(`time_method`): the runtime answers by the receiver (the class Time, a Time, or Process) and raises NoMethodError for any
+other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as any builtin's other receivers).
+
+- Construction: `Time.now(in:)`, `Time.at(time[, subsec[, unit]], in:)` (`:millisecond`, `:usec`/`:microsecond`,
+  `:nsec`/`:nanosecond`; a Time copies its zone), `Time.utc`/`gm` and `Time.local`/`mktime` of 1 to 8 arguments (the seventh
+  is usec, the eighth ignored) or Time#to_a's 10, and `Time.new` (now, or year to sec with a zone positional or `in:`; both is
+  CRuby's ArgumentError; `precision:` is accepted and ignored). Fields take Integers, Strings (`"3"`, month names `"jan"`) and
+  a Float second; CRuby's validation (`mon out of range`, `argument out of range` of a field past its bits, `hour 24` as the
+  next day, `sec 60` as the next minute, the 30th of February as March) and zone arguments (`"UTC"`, `"Z"`, `"-00:00"` are
+  UTC; `"+HH"`, `"+HHMM"`, `"+HH:MM"`, `"+HH:MM:SS"`, military letters and Integer seconds are fixed offsets; anything else is
+  CRuby's message). `Time.at(Time.at(0), 1)` and other values are `can't convert X into an exact number`.
+- Accessors: `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`, `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`,
+  `zone`, `utc_offset`/`gmt_offset`/`gmtoff`, `utc?`/`gmt?`, `dst?`/`isdst`, `sunday?` .. `saturday?`, `to_i`/`tv_sec`,
+  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` (0 only: a Rational otherwise), `ctime`/`asctime`.
+- Conversion: `utc`/`gmtime` and `localtime([zone])` (in place; FrozenError on a frozen Time), `getutc`/`getgm`,
+  `getlocal([zone])`, `iso8601`/`xmlschema([digits])`, `to_s`, `inspect` (CRuby 4.0's subseconds), `strftime` (every
+  directive of CRuby's strftime.c, with its flags `-`, `_`, `0`, `^`, `#`, widths, `%:z`, `%::z`, `%:::z`, `%E`/`%O`, an
+  unknown directive copied as is and CRuby's `invalid format: ...` for a format ending inside one). `to_s`, `inspect` and
+  `iso8601` are US-ASCII, `strftime` the format's encoding.
+- Arithmetic and order: `+` and `-` of an Integer or a Float (TypeError `time + time?` and `can't convert ...`), `Time - Time`
+  (a Float), `<=>` (nil for another class), `==`, `!=`, `<`, `<=`, `>`, `>=` (CRuby's `comparison of Time with 1 failed`),
+  `eql?`, `between?`, Hash keys, `sort`, `max` and `min`, `round`, `floor` and `ceil` of digits (a half rounds up; `negative
+  ndigits given`), `dup`/`clone`, `respond_to?` of its methods. `eql?` is lowered for the other builtin values too (Hash
+  keys' eql?).
+- `Process.clock_gettime(id, unit)`: `:float_second`, `:float_millisecond`, `:float_microsecond`, `:second`,
+  `:millisecond`, `:microsecond`, `:nanosecond`.
+- Not lowered: Rational values (`to_r`, a non-zero `subsec`, a Rational argument or offset), `Time.new` of a String,
+  timezone objects and `:dst`/`:std` zones, `Comparable` as a constant, the `time` library (`Time.parse`, `Time.iso8601`,
+  `httpdate`) and ActiveSupport's (`Time.current`, `Time.zone`, `ago`, `to_time`). Tests: `time_utc_fields.rb`,
+  `time_strftime.rb`, `time_arith.rb` and `time_errors.rb` (CRuby's values: UTC and fixed offsets only),
+  `time_local_invariants.rb` (local time prints only what holds in every TZ: tested with several), and
+  `rterr/time_*.rb` (CRuby's errors).
 
 ### Main-program rescue, exception objects, Struct and File.open
 

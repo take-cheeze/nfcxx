@@ -1,0 +1,1 @@
+- phpfe: Random\Randomizer and its engines as a prelude (the Secure engine draws from random_bytes; the seeded ones are not php's sequences), and writing a byte of a string (`$s[i] = 'c'`).

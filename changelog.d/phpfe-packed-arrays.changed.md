@@ -1,0 +1,1 @@
+- phpfe: arrays whose keys are 0..n-1 in order (lists) are found by index without a hash table, and removing an entry updates the hash instead of rebuilding it; list-building loops run about 3x faster and `unset` in a loop over a large array is twice as fast.

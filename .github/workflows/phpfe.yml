@@ -32,10 +32,11 @@ jobs:
       - name: Submodules (QBE and the mruby tool)
         run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
-      - name: Install php, ruby and rake
+      - name: Install php (with php-ast, the parser of the front end, and pdo_sqlite), ruby, rake and the runtime's libraries
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
-          sudo apt-get install -y --no-install-recommends php-cli ruby rake
+          sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 ruby rake \
+            libpcre2-dev libsqlite3-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev curl
 
       - name: Build QBE and the mruby tool
         run: |

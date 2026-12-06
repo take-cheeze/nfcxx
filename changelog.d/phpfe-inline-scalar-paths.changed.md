@@ -1,0 +1,1 @@
+- phpfe: integer and float operators, comparisons, `++`/`--`, truthiness, scalar copies and type checks of `int`/`float`/`string`/`array` parameters run inline in IR in loops and in functions with `int`/`float` types, falling back to the runtime for every other case; numeric loops run 2-5x faster (faster than `php -n` on integer and float loops).

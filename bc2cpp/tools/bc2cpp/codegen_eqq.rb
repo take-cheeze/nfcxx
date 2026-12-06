@@ -32,6 +32,20 @@ class CodeGen
 
   EQQ_LITERAL_KINDS = { String: [:string], NilClass: [:nil], TrueClass: [:true], FalseClass: [:false] }.freeze
 
+  # EQQ_LITERAL_NATIVE: Kernel#=== of a literal receiver is mrb_equal, which sends `==` to the literal. While `==` has
+  # only its native bodies (eqq_literal_devirt_safe?) that is int_equal, str_equal or Kernel#==, all C, so the call runs
+  # no Ruby code and stores into no slot. The name says so to ElementReadRoots (PURE_CALLS) and KeepSummary.
+  EQQ_PRELUDE = <<~'CPP'
+    [[maybe_unused]] static inline mrb_bool bc2cpp_equal_literal(mrb_state* M, mrb_value lit, mrb_value v) {
+      return mrb_equal(M, lit, v);
+    }
+  CPP
+
+  def eqq_equal_call(recv, arg)
+    fn = eqq_literal_devirt_safe? ? 'bc2cpp_equal_literal' : 'mrb_equal'
+    "#{fn}(M, #{recv}, #{arg})"
+  end
+
   # `r<d> = <Class|Integer|String|...> === arg` for a receiver whose class the bytecode proves,
   # or nil to keep bc2cpp_eqq. The register `recv` holds that very value (the dominating
   # write), so the body is the tag's own `===`.
@@ -65,10 +79,10 @@ class CodeGen
                ''
              end
       "  // EQQ_DIRECT Integer constant/literal: Kernel#=== is mrb_equal (kernel.c mrb_eqq_m)\n" \
-        "  #{fast}{\n    r#{d} = mrb_bool_value(mrb_equal(M, #{recv}, #{arg}));\n  }\n"
+        "  #{fast}{\n    r#{d} = mrb_bool_value(#{eqq_equal_call(recv, arg)});\n  }\n"
     else
       "  // EQQ_DIRECT #{kind.first} literal: Kernel#=== is mrb_equal (kernel.c mrb_eqq_m)\n" \
-        "  r#{d} = mrb_bool_value(mrb_equal(M, #{recv}, #{arg}));\n"
+        "  r#{d} = mrb_bool_value(#{eqq_equal_call(recv, arg)});\n"
     end
   end
 
