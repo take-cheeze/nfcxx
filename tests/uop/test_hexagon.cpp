@@ -13,6 +13,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -302,8 +303,133 @@ static void script_runs() {
     }
   }
   CHECK(tiled >= 6);   // the matmuls at each tile
+  // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value): run like the rest
+  int prefetched = 0;
+  for (size_t k = 0; k < n; k++) {
+    for (const char* opt : {"--prefetch", "--prefetch --tile=2"}) {
+      Batch t = batches[k];
+      t.label = batches[k].label + ", uopgen " + opt;
+      std::vector<std::string> a;
+      std::istringstream in(opt);
+      for (std::string w; in >> w;) a.push_back(w);
+      t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
+      if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos) continue;
+      prefetched++;
+      batches.push_back(t);
+    }
+  }
+  CHECK(prefetched >= 4);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs\n", n, tiled);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches\n", n, tiled, prefetched);
+}
+
+static bool clang_has_hexagon(const std::string& clang);
+
+// The vector forms of scripts/uopgen/targets/hvx.rb (uopgen.rb --describe-target=hexagon): each form's Ruby semantics on its cases
+// against the interpreter, and the form's C, compiled for the host and for Hexagon (run under qemu when there is one), against them.
+static std::vector<int64_t> words(const std::string& line) {
+  std::vector<int64_t> v;
+  std::istringstream in(line);
+  for (int64_t x; in >> x;) v.push_back(x);
+  return v;
+}
+
+static void target_forms() {
+  const char* root = std::getenv("NFCXX_ROOT");
+  const std::string script = std::string(root && *root ? root : ".") + "/scripts/uopgen/uopgen.rb";
+  const char* ruby = std::getenv("NFCUOP_RUBY");
+  const std::string rb = ruby && *ruby ? ruby : "ruby";
+  if (!std::ifstream(script) || std::system((rb + " -e 1 > /dev/null 2>&1").c_str()) != 0) { std::printf("SKIP target forms: no ruby or no uopgen\n"); return; }
+  FILE* f = popen((rb + " " + script + " --describe-target=hexagon").c_str(), "r");
+  std::string text;
+  char buf[65536];
+  for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+  CHECK(pclose(f) == 0);
+  const size_t at = text.find("\nsource\n");
+  CHECK(at != std::string::npos);
+  if (at == std::string::npos) return;
+  std::istringstream head(text.substr(0, at + 1));
+  std::string line, key;
+  std::vector<int64_t> all;   // every form's wanted lanes, in order
+  int forms = 0, declared = 0;
+  std::getline(head, line);
+  CHECK(std::sscanf(line.c_str(), "forms %d", &declared) == 1);
+  std::string op, out, ins;
+  std::vector<std::vector<int64_t>> args;
+  auto finish = [&](const std::vector<int64_t>& want) {
+    forms++;
+    Op o = Op::Count_;
+    for (int k = 0; k < static_cast<int>(Op::Count_); k++)
+      if (op == name(static_cast<Op>(k))) o = static_cast<Op>(k);
+    auto dtype = [](const std::string& s) { return s == "bool" ? DType::Bool : DType::Int32; };
+    std::vector<DType> in_dt;
+    for (size_t p = 0; p < ins.size();) {
+      const size_t q = ins.find(',', p);
+      in_dt.push_back(dtype(ins.substr(p, q - p)));
+      p = q == std::string::npos ? ins.size() : q + 1;
+    }
+    CHECK(o != Op::Count_ && in_dt.size() == args.size());
+    if (o == Op::Count_ || in_dt.size() != args.size()) return;
+    Graph g;
+    std::vector<const UOp*> src;
+    Env env;
+    const int64_t n = static_cast<int64_t>(want.size());
+    for (size_t k = 0; k < args.size(); k++) {
+      const std::string v = "a" + std::to_string(k);
+      src.push_back(g.var(v, in_dt[k], {n}));
+      Array a;
+      a.dtype = in_dt[k];
+      a.shape = {n};
+      for (int64_t x : args[k]) {
+        if (in_dt[k] == DType::Bool) CHECK(x == 0 || x == -1);   // a mask lane
+        a.data.push_back(Scalar::from_int(in_dt[k], in_dt[k] == DType::Bool ? x != 0 : x));
+      }
+      env[v] = a;
+    }
+    const UOp* node = o == Op::Cast ? g.cast(src[0], dtype(out)) : g.alu(o, src);
+    CHECK(node->dtype == dtype(out));
+    const Array r = evaluate_array(node, env);
+    int bad = 0;
+    for (int64_t i = 0; i < n; i++) {
+      const int64_t got = node->dtype == DType::Bool ? (r.data[i].i ? -1 : 0) : r.data[i].i;
+      if (got != want[i] && bad++ < 3) std::printf("  form %s %s(%s) lane %lld: sem %lld, interpreter %lld\n", op.c_str(), out.c_str(), ins.c_str(), (long long)i, (long long)want[i], (long long)got);
+    }
+    CHECK(bad == 0);
+    all.insert(all.end(), want.begin(), want.end());
+  };
+  while (std::getline(head, line)) {
+    std::istringstream in(line);
+    in >> key;
+    if (key == "form") {
+      in >> op >> out >> ins;
+      args.clear();
+    } else if (key == "arg") {
+      args.push_back(words(line.substr(4)));
+    } else if (key == "want") {
+      finish(words(line.substr(5)));
+    }
+  }
+  CHECK(forms == declared && forms >= 18);
+  CProgram p;
+  p.source = text.substr(at + 8);
+  p.outputs.push_back(COutput{i32, {static_cast<int64_t>(all.size())}, {}, {}});
+  auto agree = [&](const std::vector<Array>& got, const char* where) {
+    CHECK(got.size() == 1 && got[0].data.size() == all.size());
+    if (got.size() != 1 || got[0].data.size() != all.size()) return;
+    int bad = 0;
+    for (size_t i = 0; i < all.size(); i++)
+      if (got[0].data[i].i != all[i] && bad++ < 3) std::printf("  %s: lane %zu of the forms: %lld, sem %lld\n", where, i, (long long)got[0].data[i].i, (long long)all[i]);
+    CHECK(bad == 0);
+  };
+  agree(CModule::compile(p)->run({}), "host");
+  const HexagonToolchain tc = HexagonToolchain::from_env();
+  int ran = 0;
+  if (clang_has_hexagon(tc.clang) && std::ifstream(tc.rt)) {
+    p.target = "hexagon";
+    std::shared_ptr<HexagonModule> m = HexagonModule::build(p, tc);
+    if (!tc.qemu.empty()) { agree(m->run({}), "qemu-hexagon"); ran = 1; }
+  }
+  std::printf("  target forms: %d forms of targets/hvx.rb against the interpreter and the host%s\n", forms, ran ? " and qemu-hexagon" : "");
 }
 
 static void host_runs() {
@@ -331,6 +457,7 @@ static void hexagon_runs() {
       CHECK(m->assembly().find(".w = vadd(") != std::string::npos || m->assembly().find(".w = vmpyie") != std::string::npos ||
             m->assembly().find(".w = vmax(") != std::string::npos);
     }
+    if (b.prog.source.find("nfc_l2fetch(&") != std::string::npos) CHECK(m->assembly().find("l2fetch(") != std::string::npos);
     if (tc.qemu.empty()) continue;
     for (const Env& env : b.envs) compare(b, m->run(env), env, "qemu-hexagon");
     ran++;
@@ -346,6 +473,7 @@ int main() {
     matmuls();
     scalar_dtypes();
     script_runs();
+    target_forms();
     host_runs();
     hexagon_runs();
   } catch (const Error& e) {

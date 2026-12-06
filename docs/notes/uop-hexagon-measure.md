@@ -18,7 +18,9 @@ qemu-hexagon has no timing model, so this counts **packets executed**: every VLI
 
 - **scalar**: `scripts/uopgen --no-vector`;
 - **hvx**: `render_hexagon`;
-- **tile 2 / tile 4**: `scripts/uopgen --tile=2|4`, where tiling applies.
+- **tile 2 / tile 4**: `scripts/uopgen --tile=2|4`, where tiling applies;
+- **prefetch**: `scripts/uopgen --prefetch` (`l2fetch` one outer iteration ahead; `docs/notes/uop-kernel-script.md`). qemu has no
+  cache, so this row shows only what the prefetches cost in packets.
 
 It runs each variant under qemu, compares the output with the interpreter bit for bit, then runs it again with logging and counts.
 
@@ -37,14 +39,18 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | hvx | 35,550 | 0.068 / MAC | 17.0× |
 | | tile 2 | 35,397 | 0.068 / MAC | 17.1× |
 | | tile 4 | 39,478 | 0.075 / MAC | 15.3× |
+| | prefetch | 35,647 | 0.068 / MAC | 17.0× |
 | numpy `relu(x @ w + bias)`, same sizes | scalar | 608,907 | 1.161 / MAC | 1.00× |
 | | hvx | 52,862 | 0.101 / MAC | 11.5× |
 | | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
 | | tile 4 | 38,743 | 0.074 / MAC | 15.7× |
+| | prefetch | 49,096 | 0.094 / MAC | 12.4× |
 | `relu(p*q + r)`, `[64,1000]` (31 vectors and a tail of 8 per row) | scalar | 144,233 | 2.254 / element | 1.00× |
 | | hvx | 17,708 | 0.277 / element | 8.1× |
+| | prefetch | 18,089 | 0.283 / element | 8.0× |
 | column sums `[128,512] -> [512]` | scalar | 56,632 | 0.864 / input element | 1.00× |
 | | hvx | 2,163 | 0.033 / input element | 26.2× |
+| | prefetch | 2,183 | 0.033 / input element | 25.9× |
 
 Every variant equals the interpreter. `test_hexagon` with `NFCUOP_HEXAGON_QEMU` set also passed: all 13 of its programs, the 9 tiled
 ones included, run under qemu and equal to the interpreter (6022 checks).
@@ -68,6 +74,19 @@ So for an int32 matmul:
   extra accumulators make clang's schedule worse (39.5k packets against 35.6k).
 - **It does help the numpy layer's matmul** (52.9k → 38.0k packets with `--tile=2`). The two programs reduce the same product, but
   the numpy graph's reduction loop came out less well scheduled untiled. Why was not investigated.
+
+## What prefetching costs
+
+The prefetch rows were measured on the same day with clang-18 and clang-19, with the same counts.
+
+- **Elementwise, column sums, plain matmul.** +0.3% to +2.2% packets: one `l2fetch` and its address per buffer per outer
+  iteration, plus one per buffer before the loops. On a device, a prefetch has to save more than that in cache-miss stalls to pay off.
+- **The numpy layer's matmul: 7% fewer packets** (52,862 → 49,096). The prefetch changes the loop's code, and clang schedules the
+  reduction loop differently. This is the same untiled loop that `--tile=2` speeds up. It is a side effect, not the prefetch at work.
+  Why was not investigated.
+
+Whether prefetching helps needs a device. These programs' data is small (at most 256 KB per buffer), so a device run should also use
+larger layers, or several layers in a row, which miss in L2.
 
 ## What follows
 

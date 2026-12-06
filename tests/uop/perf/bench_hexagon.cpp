@@ -7,7 +7,8 @@
 //
 //   NFCUOP_HEXAGON_QEMU=build/hexagon/qemu/usr/bin/qemu-hexagon-static NFCUOP_HEXAGON_CC=clang-18 bench_hexagon [quick]
 //
-// Variants: scalar (scripts/uopgen --no-vector), hvx (render_hexagon), and scripts/uopgen --tile=2|4 where it tiles something.
+// Variants: scalar (scripts/uopgen --no-vector), hvx (render_hexagon), scripts/uopgen --tile=2|4 where it tiles something, and
+// scripts/uopgen --prefetch (its cost only: qemu has no cache).
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -142,6 +143,11 @@ int main(int argc, char** argv) {
       bool tiled = false;
       for (const std::string& k : p.kernel_names) tiled = tiled || k.find("[tile ") != std::string::npos;
       if (tiled) variants.push_back({"tile " + std::to_string(t), p});
+    }
+    {
+      // l2fetch one outer iteration ahead: qemu has no cache, so this measures only what the prefetches cost in packets
+      CProgram p = render_script(c.roots, script, ScriptOptions{"hexagon", {"--prefetch"}});
+      if (p.source.find("nfc_l2fetch(&") != std::string::npos) variants.push_back({"prefetch", p});
     }
     double scalar = 0;
     for (const auto& v : variants) {

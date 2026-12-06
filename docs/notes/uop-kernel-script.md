@@ -30,7 +30,8 @@ The script renders a 300-line program in about 75 ms (most of it Ruby's start), 
 
 ## `scripts/uopgen`
 
-`graph.rb` reads the JSON, `render.rb` is the renderer, `uopgen.rb` the command line (CRuby 3.x, standard library only):
+`graph.rb` reads the JSON, `render.rb` is the renderer, `targets/hvx.rb` the HVX target (below), `uopgen.rb` the command line (CRuby
+3.x, standard library only):
 
     ruby scripts/uopgen/uopgen.rb --target=hexagon --tile=4 --c graph.json   # only the C source, to read it
 
@@ -47,14 +48,60 @@ Options (experiments; none changes a value):
   the rows (the `B` row of a matmul) is loaded once for all of them. Leftover rows and the scalar tail are as before. The kernel name gets
   `[tile N]`.
 - `--no-vector` (Hexagon): every loop nest scalar.
+- `--prefetch` (Hexagon): `l2fetch` in the HVX loop nests (below).
+
+## The HVX target as data (`targets/hvx.rb`)
+
+The vector forms the Hexagon renderer emits are a table, the first step of the plan in `docs/notes/npu-formalization.md`. Each form
+is a UOp op at given dtypes, the C it is rendered as, and its meaning on one lane, in Ruby:
+
+    Form.new("ADD", I, [I, I], "nfc_vadd(%0, %1)", ->(a, b) { WRAP[a + b] }),
+    Form.new("CMPLT", B, [I, I], "nfc_vlt(%0, %1)", ->(a, b) { MASK[a < b] }),
+
+A lane is an int32; a bool is a mask lane (-1 or 0). `render.rb` looks a node up by its op and dtypes, and a node with no form keeps its
+loop nest scalar. The 18 forms are what `render_hexagon` emits, so the output is unchanged. The loads, stores and splats stay in
+`render.rb`, because they depend on the index analysis, not on the op. The C definitions the forms call are in the same file
+(`HVX::PRELUDE`).
+
+`uopgen.rb --describe-target=hexagon` writes each form with its cases and a C program that computes them. The cases are the edge
+values (0, ±1, ±2, 31 to 33, the 16-bit boundaries, `INT32_MIN`, `INT32_MAX`) against each other, then random values; 320 lanes per
+operand. `target_forms` in `tests/uop/test_hexagon.cpp` checks each form twice:
+
+- its Ruby semantics against the interpreter (`evaluate_array` on the same op);
+- its C, compiled for the host and for Hexagon and run under qemu-hexagon, against the Ruby semantics.
+
+So a new form is one line in the table, and a wrong C or a wrong semantics fails that test before any program uses the form.
+
+## Prefetch (`--prefetch`)
+
+The first step of the overlap plan in `docs/notes/transfer-compute-overlap.md`. In a vector loop nest:
+
+- **Which data.** `render.rb` records every vector load and splat with its buffer and index expression, and evaluates the expressions
+  at the corners of the loop ranges. That gives the range of elements each buffer is read at in one iteration of the outer loop.
+- **Before the loops.** One `l2fetch` per buffer, for the first iteration's range.
+- **At the top of each iteration.** One `l2fetch` per buffer whose range moves by the same step each iteration, for the next
+  iteration's range. A buffer every row reads whole (the `B` of a matmul) is fetched once, before the loops.
+
+`nfc_l2fetch(p, bytes)` fetches rows of 128 bytes (`__builtin_HEXAGON_Y5_l2fetch`). It is a hint: no value depends on it, so the
+programs still equal the interpreter. Off Hexagon it does nothing, and under qemu it executes but has no effect, since qemu has no
+cache. For a matmul `[8,64] @ [64,128]`:
+
+    nfc_l2fetch(&in_0[0], 256);                 /* A row 0 */
+    nfc_l2fetch(&in_1[0], 32768);               /* B, whole */
+    for (int32_t i0 = 0; i0 < 8; i0++) {
+      if (i0 + 1 <= 7) nfc_l2fetch(&in_0[0 + (i0 + 1) * 64], 256);   /* A row i0 + 1 */
+
+What prefetching costs in packets is in `docs/notes/uop-hexagon-measure.md`. Whether it helps needs a device.
 
 ## Checks
 
-`script_runs` in `tests/uop/test_hexagon.cpp`, when `ruby` is there: for every batch, the script's Hexagon source equals
+`target_forms` (above) checks the HVX table. `script_runs` in `tests/uop/test_hexagon.cpp`, when `ruby` is there: for every batch, the script's Hexagon source equals
 `render_hexagon`'s and its host source equals `render_c`'s (when `render_c` places every intermediate in the arena), with the same kernel
 names, counts and arena size. Each batch is also rendered with `--tile=2`, `3` and `4`. The 9 programs that tile something (the random
 graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches: run on the host against the interpreter bit for bit, and
-built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. An unknown option is an `Error`. Also run by
+built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. Each batch is also rendered with
+`--prefetch` and with `--prefetch --tile=2`; those that prefetch something join the batches too, with an `l2fetch` in their assembly. An
+unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 
 ## What tiling does (static counts; executed packets in `docs/notes/uop-hexagon-measure.md`)

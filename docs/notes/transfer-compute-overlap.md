@@ -90,7 +90,9 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
 
 1. **`--overlap=l2fetch`.** Before computing row block *i* of a vector loop nest, `l2fetch` block *i+1* of each operand it streams
    (the generator already classifies every load). It cannot change a value, so the bit-exact tests and qemu still check it. Its gain can
-   only be measured on a device.
+   only be measured on a device. **Done** as `--prefetch` (`docs/notes/uop-kernel-script.md`, "Prefetch"): the range each buffer is read
+   at per outer iteration comes from evaluating the recorded load indices at the corners of the loop ranges. Its cost in packets is in
+   `docs/notes/uop-hexagon-measure.md`.
 2. **`--overlap=dma`.** Two VTCM buffers per streamed operand. The steady state is: `dmstart` tile *k+1*, compute tile *k*, `dmwait`,
    with the output written back by DMA as a third stage (RFC 0077's shape).
    - The tile size comes from `max(T_dma, T_compute)` and the VTCM budget. The static arena planner can place the buffers, since their
