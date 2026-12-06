@@ -114,6 +114,7 @@ void phprt_reg_file(const char *path, PFn fn);  /* the compiled files (build/...
 void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PClass *scope);
 void phprt_run_main(const char *path);
 void phprt_run_prelude(PFn fn);
+void phprt_unset_global(const PV *key);
 void phprt_init_globals(int argc, char **argv, const char *script);
 void phprt_autoload_register(const PV *callable, int prepend);
 void phprt_autoload_unregister(const PV *callable);

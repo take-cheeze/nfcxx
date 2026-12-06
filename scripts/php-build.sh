@@ -7,7 +7,8 @@
 # for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
 # "Whole programs"). --skip-refused leaves out the files the front end refuses or cannot read (including one fails at run time). -j N
 # compiles N files at a time. --defer-missing: a call of a PHP library function the runtime does not have is resolved
-# when it runs (php's "Call to undefined function" if nothing defines it), not refused.
+# when it runs (php's "Call to undefined function" if nothing defines it), not refused, and eval() is an Error when
+# it runs.
 #
 # prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
