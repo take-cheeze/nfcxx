@@ -22,7 +22,9 @@
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
 // script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
-// gives an overload without it. Namespaces in the bound one are script namespaces of their names; a virtual base's members go
+// gives an overload without it. A constructor taking a std::initializer_list<E>, std::span<const E> or std::vector<E> is
+// the type's list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an
+// initializer_list). Namespaces in the bound one are script namespaces of their names; a virtual base's members go
 // through wrappers (its fields as property accessors). Members whose types have no script spelling (other pointers, char,
 // other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the
 // code below works around.
@@ -32,10 +34,13 @@
 
 #include <compare>
 #include <concepts>
+#include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <meta>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -609,6 +614,59 @@ consteval bool needs_conversion(info f)
   return false;
 }
 
+// List initialization (`Poly p = {1, 2, 3};`): a constructor whose first parameter (the others defaulted) is one of these
+// is the type's list constructor (a value type) or list factory (a reference type), `{repeat E}`:
+// 1 std::initializer_list<E>, 2 std::span<const E> (or std::span<E>) of dynamic extent, 3 std::vector<E> by value, const
+// reference or rvalue reference; 0 otherwise
+consteval int list_form(info p)
+{
+  if (is_mutable_ref(p)) return 0;
+  info t = dealias(remove_cv(remove_reference(p)));
+  if (!is_class_type(t) || !has_template_arguments(t)) return 0;
+  info tm = template_of(t);
+  if (tm == ^^std::initializer_list) return 1;
+  if (tm == ^^std::span) return extract<std::size_t>(template_arguments_of(t)[1]) == std::dynamic_extent ? 2 : 0;
+  if (tm == ^^std::vector) return 3;
+  return 0;
+}
+consteval info list_element(info p) { return dealias(remove_cv(template_arguments_of(dealias(remove_cv(remove_reference(p))))[0])); }
+
+// the script type of a list's elements: a value type's name (a primitive, an enum, string, a bound value class), or the
+// handle of a reference type (`Bag@`, the pointer the C++ side gets, not counted for it); "" when there is none
+consteval std::string list_element_type(info e)
+{
+  if (is_pointer_type(e)) {
+    info u = remove_pointer(e);
+    if (type_kind(u) == 0 || is_const_type(u) || base_type(u).empty()) return "";
+    return base_type(u) + "@";
+  }
+  if (type_kind(e) != 0) return "";
+  return base_type(e);
+}
+
+// the constructor of t that makes its list initialization (public, not skipped), or a null reflection: an
+// std::initializer_list one before a std::span one before a std::vector one (the engine takes one per type)
+consteval info list_ctor(info t)
+{
+  info best{};
+  int form = 0;
+  for (info m : members_of(t, all())) {
+    if (is_template(m) || !is_constructor(m) || !is_public(m) || skipped(m) || is_deleted(m)) continue;
+    auto ps = parameters_of(m);
+    if (ps.empty()) continue;
+    bool rest = true;
+    for (std::size_t i = 1; i < ps.size(); i++)
+      if (!has_default_argument(ps[i])) rest = false;
+    int f = list_form(type_of(ps[0]));
+    if (!rest || f == 0 || list_element_type(list_element(type_of(ps[0]))).empty()) continue;
+    if (form == 0 || f < form) {
+      best = m;
+      form = f;
+    }
+  }
+  return best;
+}
+
 // a C++ parameter type A as the native side of its script type gets it (script), and back (from); identity but for the
 // converted types
 template <class A> struct arg_conv {
@@ -862,6 +920,119 @@ template <class T> T *notify_gc(T *p)
 template <class T, class... A> T *make(script_arg<A>... a)
 {
   T *p = new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+
+// The list buffer the engine passes a list constructor or factory (as_compiler.cpp, CompileInitListElement): an asUINT
+// count, then the elements, each at a multiple of 4 bytes when it is 4 bytes or more (no more alignment than that: a
+// double, an int64, a handle or a std::string at 8 bytes' alignment sits 4 bytes off it) and packed when smaller (int8,
+// int16, bool), its size the script type's (4 for an enum, a pointer's for a handle, sizeof for a primitive or a
+// registered value type). A value type's elements are objects the engine constructed (default constructor, then
+// opAssign) and destroys after the call; a handle's references the engine releases after the call. Each element is
+// copied out: a trivially copyable one with memcpy (unaligned), another (std::string, a non-trivial class) by its copy
+// constructor from where it is.
+template <class E> struct list_buffer {
+  static constexpr std::size_t size = std::is_enum_v<E> ? 4 : sizeof(E);
+  static constexpr std::size_t stride = size >= 4 ? (size + 3) / 4 * 4 : size;
+  static asUINT count(const void *b)
+  {
+    asUINT n;
+    std::memcpy(&n, b, sizeof n);
+    return n;
+  }
+  static E at(const void *b, asUINT i)
+  {
+    const unsigned char *p = static_cast<const unsigned char *>(b) + sizeof(asUINT) + i * stride;
+    if constexpr (std::is_enum_v<E>) {
+      int v;
+      std::memcpy(&v, p, sizeof v);
+      return static_cast<E>(v);
+    } else if constexpr (std::is_trivially_copyable_v<E>) {
+      alignas(E) unsigned char raw[sizeof(E)];
+      std::memcpy(raw, p, sizeof(E));
+      return *std::launder(reinterpret_cast<E *>(raw));
+    } else {
+      return *reinterpret_cast<const E *>(p);
+    }
+  }
+};
+
+// a std::initializer_list cannot be made with a length known at run time: one is made for each length up to
+// NFCASBIND_LIST_MAX (std::initializer_list<E>{at(0), ..., at(n - 1)}), and a longer list is refused (a script exception)
+#ifndef NFCASBIND_LIST_MAX
+#define NFCASBIND_LIST_MAX 16
+#endif
+#define NFCASBIND_STR2(x) #x
+#define NFCASBIND_STR(x) NFCASBIND_STR2(x)
+template <class E, class F, std::size_t... I> void ilist_call(const void *b, F &f, std::index_sequence<I...>)
+{
+  f(std::initializer_list<E>{list_buffer<std::remove_cv_t<E>>::at(b, (asUINT)I)...});
+}
+template <class E, class F, std::size_t... N> bool ilist_dispatch(const void *b, asUINT n, F &f, std::index_sequence<N...>)
+{
+  return ((n == N && (ilist_call<E>(b, f, std::make_index_sequence<N>{}), true)) || ...);
+}
+
+// the C++ argument of a list constructor's parameter type P (cv and reference removed) from the buffer, given to f; false
+// when it cannot be made (too long for a std::initializer_list)
+template <class P> struct list_param;
+template <class E> struct list_param<std::initializer_list<E>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    return ilist_dispatch<E>(b, list_buffer<std::remove_cv_t<E>>::count(b), f, std::make_index_sequence<NFCASBIND_LIST_MAX + 1>{});
+  }
+};
+template <class E> struct list_param<std::span<E>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    using U = std::remove_cv_t<E>;
+    asUINT n = list_buffer<U>::count(b);
+    if constexpr (std::is_same_v<U, bool>) { // (std::vector<bool> has no data())
+      std::unique_ptr<bool[]> v(new bool[n ? n : 1]);
+      for (asUINT i = 0; i < n; i++) v[i] = list_buffer<bool>::at(b, i);
+      f(std::span<E>(v.get(), n));
+    } else {
+      std::vector<U> v;
+      v.reserve(n);
+      for (asUINT i = 0; i < n; i++) v.push_back(list_buffer<U>::at(b, i));
+      f(std::span<E>(v));
+    }
+    return true;
+  }
+};
+template <class E, class A> struct list_param<std::vector<E, A>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    asUINT n = list_buffer<E>::count(b);
+    std::vector<E, A> v;
+    v.reserve(n);
+    for (asUINT i = 0; i < n; i++) v.push_back(list_buffer<E>::at(b, i));
+    f(std::move(v));
+    return true;
+  }
+};
+inline void list_too_long()
+{
+  if (asIScriptContext *c = asGetActiveContext())
+    c->SetException("more than " NFCASBIND_STR(NFCASBIND_LIST_MAX) " values in a list for a std::initializer_list constructor");
+}
+
+// asBEHAVE_LIST_CONSTRUCT (`void f(int &in) {repeat E}`, called with the object first): T constructed in place from the
+// list (not at all when it is too long: the engine frees the memory without destroying it)
+template <class T, class P> void list_construct(void *mem, void *buf)
+{
+  if (!list_param<std::remove_cvref_t<P>>::with(buf, [&](auto &&l) { new (mem) T(std::forward<decltype(l)>(l)); })) list_too_long();
+}
+// asBEHAVE_LIST_FACTORY (`T@ f(int &in) {repeat E}`): a new T, counted once by its constructor, the collector told of a
+// garbage collected one as by make; null (and a script exception) when the list is too long
+template <class T, class P> T *list_make(void *buf)
+{
+  T *p = nullptr;
+  if (!list_param<std::remove_cvref_t<P>>::with(buf, [&](auto &&l) { p = new T(std::forward<decltype(l)>(l)); })) {
+    list_too_long();
+    return nullptr;
+  }
   if constexpr (is_gc(^^T)) notify_gc(p);
   return p;
 }
@@ -1405,6 +1576,22 @@ template <class T> int bind_members(asIScriptEngine *e)
       }
     }
   };
+
+  // list initialization from a constructor taking a std::initializer_list, std::span or std::vector (list_ctor): a value
+  // type's list constructor (`Poly p = {1, 2, 3};`), a counted reference type's list factory (`Bag@ b = {1, 2};`)
+  if constexpr (kind != 2 && list_ctor(self<T>()) != info{}) {
+    constexpr info lp = type_of(parameters_of(list_ctor(self<T>()))[0]);
+    static constexpr const char *pat = cstr(" {repeat " + list_element_type(list_element(lp)) + "}");
+    if constexpr (kind == 0) {
+      static constexpr const char *d = cstr("void f(int &in)" + std::string(pat));
+      constexpr auto w = [:substitute(^^detail::list_construct, {self<T>(), lp}):];
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_LIST_CONSTRUCT, qualify(d), NFCASBIND_FN(objfirst, (w))));
+    } else {
+      static constexpr const char *d = cstr(std::string(tname) + "@ f(int &in)" + pat);
+      constexpr auto w = [:substitute(^^detail::list_make, {self<T>(), lp}):];
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_LIST_FACTORY, qualify(d), NFCASBIND_FN(cdecl_, (w))));
+    }
+  }
 
   // a reference type's handle converts to the handle of a public base (virtual too) that is a reference type of the same
   // kind (`Entity@ e = monster;`), and back with cast<Monster>(e) when the base is polymorphic
