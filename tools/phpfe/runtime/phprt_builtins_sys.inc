@@ -325,6 +325,6 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_SET_TIME_LIMIT: set_bool(r, 1); return 1;
-    default: return 0;
+    default: return pcre_builtin(id, r, args, nargs);
   }
 }

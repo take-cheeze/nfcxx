@@ -142,7 +142,11 @@ and exceptions; `phprt_int.h` what the two share.
   stderr and exits 255. Warnings go to stderr and the program goes on, as with the CLI's default settings.
 - Builtins: the functions of `tools/phpfe/php_builtins.inc` (strings, math, arrays, sorting by value, key and callback,
   `array_map`/`array_filter`/`array_reduce`/`array_walk`, `call_user_func`, `printf`/`sprintf`, `var_dump`, `print_r`,
-  the class and object functions, `define`/`constant`, ...). The test suite checks that php has each of them.
+  the class and object functions, `define`/`constant`, `var_export`, files, paths, the environment and settings, ...).
+  The test suite checks that php has each of them. `preg_*` run on PCRE2, the library php uses (the program links
+  `-lpcre2-8`), with php's delimiters, modifiers, match arrays and empty-match stepping. PHP's predefined constants
+  (`php_constants.inc`, generated from php by `gen_constants.php`) are folded by the front end and known to
+  `constant()` and `defined()`.
 
 ## The subset
 

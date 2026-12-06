@@ -1,6 +1,6 @@
 /* The PHP functions the front end calls in the runtime (tools/phpfe/runtime/phprt.c, phprt_builtin): one line each,
- * BUILTIN(ID, "name", MIN_ARGS, MAX_ARGS, BYREF). MAX_ARGS -1 is variadic. BYREF 1: the first argument is passed by
- * reference (the front end passes the address of the variable or element, see phprt_make_ref). The ids are the order of
+ * BUILTIN(ID, "name", MIN_ARGS, MAX_ARGS, BYREF). MAX_ARGS -1 is variadic. BYREF, bit I: argument I is passed by
+ * reference (the front end passes the address of the variable or element, see phprt_make_ref; 1: the first). The ids are the order of
  * this file; php_lower.cpp and phprt.c both include it. */
 BUILTIN(STRLEN, "strlen", 1, 1, 0)
 BUILTIN(COUNT, "count", 1, 1, 0)
@@ -30,6 +30,7 @@ BUILTIN(IS_NUMERIC, "is_numeric", 1, 1, 0)
 BUILTIN(GETTYPE, "gettype", 1, 1, 0)
 BUILTIN(VAR_DUMP, "var_dump", 1, -1, 0)
 BUILTIN(PRINT_R, "print_r", 1, 1, 0)
+BUILTIN(VAR_EXPORT, "var_export", 1, 2, 0)
 BUILTIN(ARRAY_KEYS, "array_keys", 1, 1, 0)
 BUILTIN(ARRAY_VALUES, "array_values", 1, 1, 0)
 BUILTIN(ARRAY_MERGE, "array_merge", 0, -1, 0)
@@ -153,3 +154,12 @@ BUILTIN(INI_GET, "ini_get", 1, 1, 0)
 BUILTIN(MEMORY_GET_USAGE, "memory_get_usage", 0, 1, 0)
 BUILTIN(EXTENSION_LOADED, "extension_loaded", 1, 1, 0)
 BUILTIN(SET_TIME_LIMIT, "set_time_limit", 1, 1, 0)
+BUILTIN(PREG_MATCH, "preg_match", 2, 5, 4)
+BUILTIN(PREG_MATCH_ALL, "preg_match_all", 2, 5, 4)
+BUILTIN(PREG_REPLACE, "preg_replace", 3, 5, 16)
+BUILTIN(PREG_REPLACE_CALLBACK, "preg_replace_callback", 3, 6, 16)
+BUILTIN(PREG_SPLIT, "preg_split", 2, 4, 0)
+BUILTIN(PREG_QUOTE, "preg_quote", 1, 2, 0)
+BUILTIN(PREG_GREP, "preg_grep", 2, 3, 0)
+BUILTIN(PREG_LAST_ERROR, "preg_last_error", 0, 0, 0)
+BUILTIN(PREG_LAST_ERROR_MSG, "preg_last_error_msg", 0, 0, 0)

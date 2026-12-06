@@ -40,14 +40,14 @@ namespace {
 struct BuiltinInfo {
   int id;
   int min, max;
-  bool byref;
+  int64_t byref;  // bit I: argument I by reference
 };
 
 const std::map<std::string, BuiltinInfo> &builtins() {
   static const std::map<std::string, BuiltinInfo> table = [] {
     std::map<std::string, BuiltinInfo> t;
     int id = 0;
-#define BUILTIN(ID, name, mn, mx, br) t[name] = BuiltinInfo{id++, mn, mx, br != 0};
+#define BUILTIN(ID, name, mn, mx, br) t[name] = BuiltinInfo{id++, mn, mx, br};
 #include "php_builtins.inc"
 #undef BUILTIN
     return t;
@@ -120,6 +120,37 @@ std::string kind_text(const std::string &kind) {
 }
 
 [[noreturn]] void refuse_node(const Node &n) { refuse(kind_text(n.kind), n.line); }
+
+// PHP's predefined constants (php_constants.inc), folded where they are named.
+struct PhpConst {
+  const char *name;
+  char kind;  // L D S B N
+  long long l;
+  double d;
+  const char *s;
+  std::size_t len;
+};
+const PhpConst *php_constant(const std::string &name) {
+  static const std::map<std::string, PhpConst> table = [] {
+    std::map<std::string, PhpConst> t;
+#define L(v) 'L', (v), 0.0, "", 0
+#define D(v) 'D', 0, (v), "", 0
+#define S(v) 'S', 0, 0.0, v, sizeof(v) - 1
+#define B(v) 'B', (v), 0.0, "", 0
+#define N(v) 'N', 0, 0.0, "", 0
+#define CONST(name, kind, v) t[name] = PhpConst{name, kind(v)};
+#include "php_constants.inc"
+#undef CONST
+#undef L
+#undef D
+#undef S
+#undef B
+#undef N
+    return t;
+  }();
+  auto it = table.find(name);
+  return it == table.end() ? nullptr : &it->second;
+}
 
 const char *kPtr = "(ptr char)";
 const std::string kNullPtr = "(null (ptr char))";
@@ -1621,41 +1652,21 @@ class Fn {
       call("phprt_set_bool", {P(t), c_int(ln == "true")});
     } else if (ln == "null") {
       t = null_value();
-    } else if (n == "PHP_EOL") t = str("\n");
-    else if (n == "PHP_INT_MAX") {
-      t = tmp();
-      call("phprt_set_long", {P(t), "(const long 9223372036854775807)"});
-    } else if (n == "PHP_INT_MIN") {
-      t = tmp();
-      call("phprt_set_long", {P(t), "(const long -9223372036854775808)"});
-    } else if (n == "PHP_INT_SIZE") t = lng(8);
-    else if (n == "PHP_FLOAT_EPSILON") t = dbl(2.220446049250313e-16);
-    else if (n == "PHP_FLOAT_MAX") t = dbl(1.7976931348623157e308);
-    else if (n == "PHP_FLOAT_MIN") t = dbl(2.2250738585072014e-308);
-    else if (n == "PHP_FLOAT_DIG") t = lng(15);
-    else if (n == "M_PI") t = dbl(3.14159265358979323846);
-    else if (n == "M_E") t = dbl(2.7182818284590452354);
-    else if (n == "M_SQRT2") t = dbl(1.41421356237309504880);
-    else if (n == "INF") t = dbl(__builtin_inf());
-    else if (n == "NAN") t = dbl(__builtin_nan(""));
-    else if (n == "STR_PAD_LEFT") t = lng(0);
-    else if (n == "STR_PAD_RIGHT") t = lng(1);
-    else if (n == "STR_PAD_BOTH") t = lng(2);
-    else if (n == "SORT_REGULAR") t = lng(0);
-    else if (n == "SORT_NUMERIC") t = lng(1);
-    else if (n == "SORT_STRING") t = lng(2);
-    else if (n == "ARRAY_FILTER_USE_KEY") t = lng(2);
-    else if (n == "ARRAY_FILTER_USE_BOTH") t = lng(1);
-    else if (n == "PHP_VERSION") t = str("8.3.6");
-    else if (n == "PHP_MAJOR_VERSION") t = lng(8);
-    else if (n == "PHP_MINOR_VERSION") t = lng(3);
-    else if (n == "PHP_OS") t = str("Linux");
-    else if (n == "PHP_OS_FAMILY") t = str("Linux");
-    else if (n == "E_ALL") t = lng(32767);
-    else if (n == "E_ERROR") t = lng(1);
-    else if (n == "E_WARNING") t = lng(2);
-    else if (n == "E_NOTICE") t = lng(8);
-    else if (n == "E_STRICT") t = lng(2048);
+    } else if (const PhpConst *pc = php_constant(n)) {
+      switch (pc->kind) {
+        case 'L':
+          t = tmp();
+          call("phprt_set_long", {P(t), c_long(pc->l)});
+          break;
+        case 'D': t = dbl(pc->d); break;
+        case 'S': t = str(std::string(pc->s, pc->len)); break;
+        case 'B':
+          t = tmp();
+          call("phprt_set_bool", {P(t), c_int(pc->l)});
+          break;
+        default: t = null_value(); break;
+      }
+    }
     else {
       // a constant of define() or const: looked up when it runs (in a namespace, its own first)
       auto r = resolve_fn_name(cur_ns_, n, nm, true);
@@ -2563,10 +2574,10 @@ class Fn {
                                                  "call_user_func_array", "is_callable", "get_object_vars",
                                                  "iterator_to_array", "constant"};
     if (scoped.count(name)) line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + scope_cls() + ")");
-    args_into(args, base, b.byref ? 1 : 0, -1);
+    args_into(args, base, b.byref, -1);
     call("phprt_builtin", {c_int(b.id), P(ret), P(base), c_int(n)});
     if (scoped.count(name)) after_call();
-    release_args(args, base, b.byref ? 1 : 0, false);
+    release_args(args, base, b.byref, false);
     return ret;
   }
 

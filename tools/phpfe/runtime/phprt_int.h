@@ -198,6 +198,7 @@ int compare_objects(PObj *a, PObj *b);
 void call_fn(PCall *c, PV *ret, PV *args, int nargs);
 /* The builtin's name and argument counts (php_builtins.inc). */
 int builtin_lookup(const char *lname);
+int64_t builtin_byref(int id);
 void builtin_call(int id, PV *ret, PV *args, int nargs);
 const char *builtin_name(int id);
 extern const PClass *phprt_closure_class;
