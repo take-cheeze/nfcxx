@@ -1,0 +1,1 @@
+- mrbbc constructs a lazy Enumerator for `to_enum` and `enum_for` when the Ruby Enumerator class is linked.

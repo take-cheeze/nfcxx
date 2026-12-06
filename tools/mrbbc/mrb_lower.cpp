@@ -2487,6 +2487,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
+    const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    emit_unwind_check(c);
+    return;
+  }
   // obj.singleton_class.alias_method(new, old) (singleton_alias_site): singleton_class leaves obj in R[a], and alias_method
   // aliases obj's singleton method (mrbbc_alias_singleton_dyn; the value is the new name's Symbol, CRuby's)
   if (name == "singleton_class" && !dispatch && sh.singleton_class_sites.count({&c.irep, in.pc}) != 0) return;
@@ -5594,13 +5600,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
-        // to_enum / enum_for(name = :each, *args) of a program that defines neither, without a block: the Array of the values
-        // the program method yields (mrbbc_to_enum, the Enumerator's to_a); the method runs at once
-        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && k == 0 && n <= 14 &&
-            in.op != mrb::OP_SSENDB) {
-          const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
-          c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
-          emit_unwind_check(c);
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
+            k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under

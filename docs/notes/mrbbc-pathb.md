@@ -155,10 +155,9 @@ At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 48
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
 and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
 
-`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
-Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
-Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
-lowered). A builtin method's name raises NotImplementedError.
+`to_enum` and `enum_for` construct the linked Ruby Enumerator when available. Without it, they eagerly collect
+the values yielded by a program method into an Array. Calls to the fallback support up to 14 fixed positional
+arguments and no block or keywords.
 
 ### Discourse census
 
