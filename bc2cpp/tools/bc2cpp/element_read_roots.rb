@@ -46,7 +46,8 @@ class ElementReadRoots < RegisterFlow
     'mrb_obj_eq', 'mrb_obj_equal', 'mrb_str_equal', 'mrb_obj_class', 'bc2cpp_obj_class', 'bc2cpp_class_is',
     'mrb_field_write_barrier', 'mrb_field_write_barrier_value', 'mrb_write_barrier',
     'mrb_ary_new', 'mrb_ary_new_capa', 'mrb_ary_new_from_values', 'mrb_str_new', 'mrb_str_new_cstr',
-    'mrb_str_new_static', 'mrb_str_new_lit', 'bc2cpp_pool_str', 'mrb_hash_new', 'mrb_hash_new_capa', 'mrb_int_value'
+    'mrb_str_new_static', 'mrb_str_new_lit', 'bc2cpp_pool_str', 'mrb_hash_new', 'mrb_hash_new_capa', 'mrb_int_value',
+    'bc2cpp_equal_literal'
   ].freeze
 
   def self.pure_calls?
@@ -212,7 +213,42 @@ class ElementReadRoots < RegisterFlow
   end
 
   def call?(node)
+    return false if literal_key_hash?(node)
+
     self.class.calls?(@texts[node])
+  end
+
+  # HASH_LITERAL_KEYS: a Hash literal stores into the fresh Hash it builds, so it unlinks nothing an element read
+  # came from, and a key mruby hashes and compares in C (mrb_obj_hash_code, obj_eql: Symbol, fixnum-sized Integer,
+  # Float, String, true, false) runs no Ruby code. Its text is then no call when every key is such a literal.
+  HASH_TEXT = /\A  \{\n    mrb_value h = mrb_hash_new_capa\(M, \d+\);\n(?:    mrb_hash_set\(M, h, r\d+, r\d+\);\n)*    r\d+ = h;\n  \}\n\z/
+  KEY_LITERAL_OPS = Set[:LOADSYM, :SYMBOL, :INTERN, :STRING, :STRCAT, :LOADTRUE, :LOADFALSE].freeze
+  KEY_POOL_TYPES = Set[:int32, :int64, :float].freeze
+
+  def self.hash_literal_keys?
+    ENV['BC2CPP_HASH_LITERAL_KEYS'] != '0'
+  end
+
+  def literal_key_hash?(node)
+    return false unless self.class.hash_literal_keys?
+
+    insn = @program.source_at(node)
+    return false unless insn&.op == :HASH && effect_text(node).match?(HASH_TEXT)
+
+    base = insn.reg.to_i
+    (0...insn.uint_operand.to_i).all? { |i| literal_key?(node, base + 2 * i) }
+  end
+
+  def literal_key?(node, reg)
+    producers = BytecodeIR.producers(@irep, node, reg)
+    producers && producers.all? do |prod|
+      src = prod.insn
+      next false unless src
+      next true if KEY_LITERAL_OPS.include?(src.op) || BytecodeIR::Ops::LOADI_OPS.include?(src.op)
+
+      entry = src.op == :LOADL && src.pool_index && @irep.pool && @irep.pool[src.pool_index]
+      entry.is_a?(Hash) && KEY_POOL_TYPES.include?(entry[:type])
+    end
   end
 
   # Whether generated text (comments aside) names a function the rule does not know to be safe.
