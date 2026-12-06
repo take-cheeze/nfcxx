@@ -303,11 +303,14 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       PCall c;
       phprt_resolve_callable(&c, &args[0]);
       PArr *a = arg_array(&args[1], "call_user_func_array", 2, "args");
+      for (int64_t e = 0; e < a->n; e++)
+        if (a->keys[e].tag == PHP_STRING) {
+          /* string keys are named arguments */
+          phprt_call_spread(&c, r, &args[1]);
+          return 1;
+        }
       PV *cargs = xalloc(sizeof(PV) * (size_t)(a->n + 1));
-      for (int64_t e = 0; e < a->n; e++) {
-        if (a->keys[e].tag == PHP_STRING) phprt_fatal("Error", "named arguments are not supported by the PHP front end");
-        cargs[e] = pv_copy(&a->vals[e]);
-      }
+      for (int64_t e = 0; e < a->n; e++) cargs[e] = pv_copy(&a->vals[e]);
       cb_call(&c, r, cargs, (int)a->n);
       return 1;
     }
