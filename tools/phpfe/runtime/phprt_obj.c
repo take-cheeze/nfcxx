@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "phprt_int.h"
 
@@ -20,10 +23,13 @@ const PClass *phprt_closure_class;
 static PArr *classes;   /* lowercased name -> PHP_PTR to PClass */
 static PArr *functions; /* lowercased name -> PHP_PTR to PCall template */
 static PArr *constants;
-static PArr *globals;   /* name -> PHP_PTR to the place */
+static PArr *globals;   /* the global variables: name -> REFERENCE */
+static PArr *cur_symtab; /* the variables of the code being included: name -> REFERENCE (globals at the top) */
 static int64_t next_obj_id;
 
 static PClass *builtin_class(const char *name, const char *parent, int flags);
+static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err);
+int resolve_callable_quiet(PCall *c, const PV *v0, PClass *scope);
 static void init_builtins(void);
 
 /* ---------------------------------------------------------------- references */
@@ -79,23 +85,248 @@ void phprt_bind_param(PV *dst, PV *arg) {
   }
 }
 
-void phprt_global_var(const char *name, PV *place) {
-  if (!globals) globals = new_arr(16);
-  set_ptr(arr_set_cstr(globals, name), place);
+static PArr *globals_table(void) {
+  if (!globals) globals = new_arr(64);
+  return globals;
 }
 
-void phprt_bind_global(PV *dst, const char *name) {
-  if (!globals) globals = new_arr(16);
-  int64_t e = arr_find_cstr(globals, name);
-  PV *place;
-  if (e < 0) {
-    place = xalloc(sizeof *place);
-    memset(place, 0, sizeof *place);
-    set_ptr(arr_set_cstr(globals, name), place);
-  } else {
-    place = ptr_of(&globals->vals[e]);
+/* The entry NAME of the symbol table T (made a reference box), created undefined. */
+static PV *symtab_entry(PArr *t, const char *name) {
+  int64_t e = arr_find_cstr(t, name);
+  PV *slot = e >= 0 ? &t->vals[e] : arr_set_cstr(t, name);
+  if (e < 0) memset(slot, 0, sizeof *slot);
+  make_ref_at(slot);
+  return slot;
+}
+
+void phprt_global_var(const char *name, PV *place) {
+  if (!cur_symtab) cur_symtab = globals_table();
+  phprt_assign_ref(place, symtab_entry(cur_symtab, name));
+}
+
+void phprt_bind_global(PV *dst, const char *name) { phprt_assign_ref(dst, symtab_entry(globals_table(), name)); }
+
+void phprt_symtab_add(PV *table, const char *name, PV *place) {
+  PV *t = W(table);
+  if (t->tag != PHP_ARRAY) phprt_new_array(t);
+  PV *slot = arr_set_cstr(arr(t), name);
+  memset(slot, 0, sizeof *slot);
+  phprt_assign_ref(slot, place); /* the table's entry is the variable itself */
+}
+
+static PArr *table_of(PV *table) {
+  if (!table) return phprt_cur_symtab();
+  PV *t = W(table);
+  if (t->tag != PHP_ARRAY) phprt_new_array(t);
+  return arr(t);
+}
+
+void phprt_symtab_get(PV *dst, PV *table, const PV *name, int quiet) {
+  PArr *t = table_of(table);
+  PStr *k = to_str(deref(name));
+  int64_t e = arr_find_cstr(t, k->s);
+  if (e < 0 || deref(&t->vals[e])->tag == PHP_UNDEF) {
+    if (!quiet) warnf("Undefined variable $%s", k->s);
+    set_null(W(dst));
+    return;
   }
-  phprt_assign_ref(dst, place);
+  phprt_copy(dst, deref(&t->vals[e]));
+}
+
+PV *phprt_symtab_place(PV *table, const PV *name) {
+  PStr *k = to_str(deref(name));
+  return W(symtab_entry(table_of(table), k->s));
+}
+
+PV *phprt_global_place(const PV *key) {
+  PStr *k = to_str(deref(key));
+  return W(symtab_entry(globals_table(), k->s));
+}
+
+void phprt_globals_copy(PV *dst) {
+  PArr *g = globals_table(), *a = new_arr(g->n + 1);
+  for (int64_t e = 0; e < g->n; e++) {
+    const PV *v = deref(&g->vals[e]);
+    if (v->tag == PHP_UNDEF || g->vals[e].tag == PHP_UNDEF) continue;
+    *arr_lookup_w(a, &g->keys[e]) = pv_copy(v);
+  }
+  set_parr(W(dst), a);
+}
+
+/* The current symbol table as an array value (get_defined_vars, compact, extract at the top level). */
+PArr *phprt_cur_symtab(void) {
+  if (!cur_symtab) cur_symtab = globals_table();
+  return cur_symtab;
+}
+
+/* ---------------------------------------------------------------- files and include */
+
+static PArr *files;    /* path -> PHP_PTR to the file's PFn */
+static PArr *included; /* path -> true */
+
+void phprt_reg_file(const char *path, PFn fn) {
+  if (!files) files = new_arr(64);
+  set_ptr(arr_set_cstr(files, path), (void *)fn);
+}
+
+/* PATH made absolute against DIR and normalized (no ., .. or //), without the file system. */
+static PStr *norm_path(const char *path, const char *dir) {
+  Buf b = {0};
+  if (path[0] != '/') {
+    buf_puts(&b, dir);
+    buf_puts(&b, "/");
+  }
+  buf_puts(&b, path);
+  PStr *in = buf_str(&b);
+  char *out = xalloc((size_t)in->len + 2);
+  int64_t n = 0;
+  const char *p = in->s;
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    const char *e = p;
+    while (*e && *e != '/') e++;
+    int64_t len = e - p;
+    if (len == 1 && p[0] == '.') {
+    } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+      while (n > 0 && out[n - 1] != '/') n--;
+      if (n > 0) n--;
+    } else {
+      out[n++] = '/';
+      memcpy(out + n, p, (size_t)len);
+      n += len;
+    }
+    p = e;
+  }
+  if (n == 0) out[n++] = '/';
+  PStr *r = new_str(out, n);
+  free(out);
+  return r;
+}
+
+static const char *dir_of(const char *file, char *buf, size_t size) {
+  snprintf(buf, size, "%s", file);
+  char *sl = strrchr(buf, '/');
+  if (sl == buf) sl[1] = 0;
+  else if (sl) *sl = 0;
+  else snprintf(buf, size, ".");
+  return buf;
+}
+
+static PFn find_file(const char *path, PStr **found) {
+  char cwd[4096], dir[4096];
+  const char *bases[2];
+  int nb = 0;
+  if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
+  /* PHP: a path with ./ or ../ is relative to the working directory; another relative one is looked for in the
+   * include_path (.) and then in the including file's directory */
+  bases[nb++] = cwd;
+  if (path[0] != '/' && strncmp(path, "./", 2) != 0 && strncmp(path, "../", 3) != 0)
+    bases[nb++] = dir_of(phprt_file, dir, sizeof dir);
+  for (int i = 0; i < nb; i++) {
+    PStr *p = norm_path(path, bases[i]);
+    int64_t e = files ? arr_find_cstr(files, p->s) : -1;
+    if (e >= 0) {
+      *found = p;
+      return (PFn)ptr_of(&files->vals[e]);
+    }
+  }
+  return NULL;
+}
+
+static const char *include_word(int kind) {
+  static const char *w[] = {"include", "include_once", "require", "require_once"};
+  return w[kind & 3];
+}
+
+void phprt_include(PV *dst, const PV *pathv, int kind, PV *symtab, PObj *self, PClass *scope) {
+  PStr *path = to_str(deref(pathv));
+  PStr *found = NULL;
+  PFn fn = path->len ? find_file(path->s, &found) : NULL;
+  if (!fn) {
+    if (path->len == 0) warnf("%s(): Filename cannot be empty", include_word(kind));
+    else warnf("%s(%s): Failed to open stream: No such file or directory", include_word(kind), path->s);
+    if (kind >= PHPRT_REQUIRE) {
+      char msg[4300];
+      snprintf(msg, sizeof msg, "Failed opening required '%s' (include_path='.:/usr/share/php')", path->s);
+      phprt_fatal("Error", msg);
+    }
+    warnf("%s(): Failed opening '%s' for inclusion (include_path='.:/usr/share/php')", include_word(kind), path->s);
+    set_bool(W(dst), 0);
+    return;
+  }
+  if (kind & 1) {
+    if (!included) included = new_arr(64);
+    if (arr_find_cstr(included, found->s) >= 0) {
+      set_bool(W(dst), 1);
+      return;
+    }
+  }
+  if (!included) included = new_arr(64);
+  set_bool(arr_set_cstr(included, found->s), 1);
+  PArr *save_tab = cur_symtab;
+  const char *save_file = phprt_file;
+  int save_line = phprt_line, save_strict = phprt_strict;
+  if (symtab) {
+    PV *t = W(symtab);
+    if (t->tag != PHP_ARRAY) phprt_new_array(t);
+    cur_symtab = arr(t);
+  } else if (!cur_symtab) {
+    cur_symtab = globals_table();
+  }
+  PV r;
+  memset(&r, 0, sizeof r);
+  fn(&r, NULL, 0, self, scope);
+  cur_symtab = save_tab;
+  phprt_file = save_file;
+  phprt_line = save_line;
+  phprt_strict = save_strict;
+  *W(dst) = r; /* a file that ends without return gives 1 (the file's code sets it) */
+}
+
+/* The global variables PHP's CLI fills: $argv, $argc, $_SERVER, $_ENV and the empty request arrays. */
+void phprt_init_globals(int argc, char **argv, const char *script) {
+  extern char **environ;
+  PArr *g = globals_table();
+  PArr *av = new_arr(argc + 1);
+  set_pstr(arr_append(av), cstr(script));
+  for (int i = 1; i < argc; i++) set_pstr(arr_append(av), cstr(argv[i]));
+  PArr *env = new_arr(64), *server = new_arr(64);
+  for (char **e = environ; e && *e; e++) {
+    const char *eq = strchr(*e, '=');
+    if (!eq) continue;
+    PV k;
+    set_pstr(&k, new_str(*e, eq - *e));
+    set_pstr(arr_lookup_w(env, &k), cstr(eq + 1));
+    set_pstr(arr_lookup_w(server, &k), cstr(eq + 1));
+  }
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  set_pstr(arr_set_cstr(server, "PHP_SELF"), cstr(script));
+  set_pstr(arr_set_cstr(server, "SCRIPT_NAME"), cstr(script));
+  set_pstr(arr_set_cstr(server, "SCRIPT_FILENAME"), cstr(script));
+  set_pstr(arr_set_cstr(server, "PATH_TRANSLATED"), cstr(script));
+  set_pstr(arr_set_cstr(server, "DOCUMENT_ROOT"), cstr(""));
+  set_double(arr_set_cstr(server, "REQUEST_TIME_FLOAT"), (double)ts.tv_sec + ts.tv_nsec / 1e9);
+  set_long(arr_set_cstr(server, "REQUEST_TIME"), (int64_t)ts.tv_sec);
+  av->rc++;
+  set_parr(arr_set_cstr(server, "argv"), av);
+  set_long(arr_set_cstr(server, "argc"), argc);
+  static const char *empty[] = {"_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", NULL};
+  for (const char **n = empty; *n; n++) phprt_new_array(W(symtab_entry(g, *n)));
+  set_parr(W(symtab_entry(g, "_ENV")), env);
+  set_parr(W(symtab_entry(g, "_SERVER")), server);
+  set_parr(W(symtab_entry(g, "argv")), av);
+  set_long(W(symtab_entry(g, "argc")), argc);
+}
+
+/* The program: runs the entry file with the global variables. */
+void phprt_run_main(const char *path) {
+  PV p, r;
+  set_pstr(&p, cstr(path));
+  memset(&r, 0, sizeof r);
+  cur_symtab = globals_table();
+  phprt_include(&r, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
 }
 
 int phprt_static_fresh(PV *storage) { return storage->tag == PHP_UNDEF; }
@@ -115,6 +346,14 @@ void phprt_constant(PV *dst, const char *name) {
   const char *n = name[0] == '\\' ? name + 1 : name;
   int64_t e = constants ? arr_find_cstr(constants, n) : -1;
   if (e < 0) fatalf("Error", "Undefined constant \"%s\"", n);
+  phprt_copy(dst, &constants->vals[e]);
+}
+
+/* An unqualified constant in a namespace: NAME (qualified), else the global FALLBACK. */
+void phprt_constant_ns(PV *dst, const char *name, const char *fallback) {
+  int64_t e = constants ? arr_find_cstr(constants, name) : -1;
+  if (e < 0) e = constants ? arr_find_cstr(constants, fallback) : -1;
+  if (e < 0) fatalf("Error", "Undefined constant \"%s\"", name);
   phprt_copy(dst, &constants->vals[e]);
 }
 
@@ -142,8 +381,72 @@ static PClass *lookup_class(const char *name, int64_t len) {
 
 PClass *find_class(const char *name, int64_t len) { return lookup_class(name, len); }
 
+/* spl_autoload_register's callables, in order */
+static PV *autoloaders;
+static int nautoloaders;
+
+void phprt_autoload_register(const PV *callable, int prepend) {
+  autoloaders = realloc(autoloaders, sizeof(PV) * (size_t)(nautoloaders + 1));
+  if (!autoloaders) exit(255);
+  if (prepend) {
+    memmove(autoloaders + 1, autoloaders, sizeof(PV) * (size_t)nautoloaders);
+    autoloaders[0] = pv_copy(callable);
+  } else {
+    autoloaders[nautoloaders] = pv_copy(callable);
+  }
+  nautoloaders++;
+}
+
+void phprt_autoload_unregister(const PV *callable) {
+  for (int i = 0; i < nautoloaders; i++)
+    if (identical(&autoloaders[i], callable)) {
+      memmove(autoloaders + i, autoloaders + i + 1, sizeof(PV) * (size_t)(nautoloaders - i - 1));
+      nautoloaders--;
+      return;
+    }
+}
+
+void phprt_autoload_functions(PV *dst) {
+  PArr *a = new_arr(nautoloaders + 1);
+  for (int i = 0; i < nautoloaders; i++) *arr_append(a) = pv_copy(&autoloaders[i]);
+  set_parr(W(dst), a);
+}
+
+/* The class NAME, loaded by the autoloaders when it is not declared yet. */
+PClass *load_class(const char *name, int64_t len) {
+  PClass *c = lookup_class(name, len);
+  if (c || !nautoloaders) return c;
+  if (len > 0 && name[0] == '\\') {
+    name++;
+    len--;
+  }
+  static const char *loading[64];
+  static int nloading;
+  for (int i = 0; i < nloading; i++)
+    if ((int64_t)strlen(loading[i]) == len && strncasecmp(loading[i], name, (size_t)len) == 0) return NULL;
+  PV arg;
+  set_pstr(&arg, new_str(name, len));
+  if (nloading < 64) loading[nloading++] = str(&arg)->s;
+  for (int i = 0; i < nautoloaders && !c; i++) {
+    PCall call;
+    PV r, a = arg;
+    memset(&r, 0, sizeof r);
+    phprt_resolve_callable(&call, &autoloaders[i]);
+    phprt_call(&call, &r, &a, 1);
+    c = lookup_class(name, len);
+  }
+  nloading--;
+  return c;
+}
+
+/* A class named in the code: cached in the module's SLOT once found. */
+PClass *phprt_class_cached(PClass **slot, const char *name) {
+  if (*slot) return *slot;
+  return *slot = phprt_class(name);
+}
+
 PClass *phprt_class(const char *name) {
-  PClass *c = lookup_class(name, (int64_t)strlen(name));
+  PClass *c = load_class(name, (int64_t)strlen(name));
   if (!c) fatalf("Error", "Class \"%s\" not found", name[0] == '\\' ? name + 1 : name);
   return c;
 }
@@ -353,7 +656,134 @@ static void die_compile(const char *fmt, ...) {
   exit(255);
 }
 
+static PTraitUse *uses_of(PClass *c) {
+  if (!c->uses) {
+    c->uses = xalloc(sizeof *c->uses);
+    memset(c->uses, 0, sizeof *c->uses);
+  }
+  return c->uses;
+}
+
+void phprt_class_use(PClass *c, const char *trait) {
+  PClass *t = phprt_class(trait);
+  if (!(t->flags & PHPCLASS_TRAIT))
+    die_compile("%s cannot use %s - it is not a trait", c->name->s, t->name->s);
+  PTraitUse *u = uses_of(c);
+  u->traits = realloc(u->traits, sizeof(PClass *) * (size_t)(u->ntraits + 1));
+  u->traits[u->ntraits++] = t;
+}
+
+static struct PTraitAdapt *new_adapt(PClass *c, const char *trait, const char *method) {
+  PTraitUse *u = uses_of(c);
+  u->ad = realloc(u->ad, sizeof *u->ad * (size_t)(u->nad + 1));
+  struct PTraitAdapt *a = &u->ad[u->nad++];
+  memset(a, 0, sizeof *a);
+  a->trait = trait ? phprt_class(trait) : NULL;
+  a->method = lower_str(method, (int64_t)strlen(method))->s;
+  return a;
+}
+
+void phprt_class_trait_exclude(PClass *c, const char *trait, const char *method) {
+  /* `T::m insteadof U`: U's m is left out */
+  new_adapt(c, trait, method)->exclude = 1;
+}
+
+void phprt_class_trait_alias(PClass *c, const char *trait, const char *method, const char *alias, int flags) {
+  struct PTraitAdapt *a = new_adapt(c, trait, method);
+  a->alias = alias ? (char *)cstr(alias)->s : NULL;
+  a->flags = flags;
+}
+
+static void add_trait_method(PClass *c, PArr *own, const char *name, PMethod *m, int flags) {
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  if (arr_find_cstr(own, ln->s) >= 0) return; /* the class's own (or an earlier trait's) wins */
+  PMethod *cp = xalloc(sizeof *cp);
+  *cp = *m;
+  cp->name = cstr(name);
+  cp->decl = c;
+  if (flags) cp->flags = (cp->flags & ~(PHPM_PUBLIC | PHPM_PROTECTED | PHPM_PRIVATE)) | flags;
+  set_ptr(arr_set_cstr(own, ln->s), cp);
+}
+
+/* The members of C's traits copied into C (its own methods win over a trait's). */
+static void merge_traits(PClass *c) {
+  PTraitUse *u = c->uses;
+  if (!u) return;
+  /* aliases first: `m as protected` changes the method's own entry */
+  for (int i = 0; i < u->nad; i++) {
+    struct PTraitAdapt *a = &u->ad[i];
+    if (a->exclude) continue;
+    for (int j = 0; j < u->ntraits; j++) {
+      PClass *t = u->traits[j];
+      if (a->trait && a->trait != t) continue;
+      PMethod *m = find_method(t, a->method);
+      if (!m) continue;
+      if (a->alias) add_trait_method(c, c->methods, a->alias, m, a->flags);
+      else add_trait_method(c, c->methods, m->name->s, m, a->flags);
+      break;
+    }
+  }
+  for (int j = 0; j < u->ntraits; j++) {
+    PClass *t = u->traits[j];
+    for (int64_t e = 0; e < t->methods->n; e++) {
+      PMethod *m = ptr_of(&t->methods->vals[e]);
+      const char *ln = str(&t->methods->keys[e])->s;
+      int excluded = 0;
+      for (int i = 0; i < u->nad; i++) {
+        struct PTraitAdapt *a = &u->ad[i];
+        /* `T::m insteadof U`: U loses m (phprt_class_trait_exclude(c, U, m)) */
+        if (a->exclude && strcmp(a->method, ln) == 0 && a->trait == t) excluded = 1;
+      }
+      if (!excluded) add_trait_method(c, c->methods, m->name->s, m, 0);
+    }
+    PProp **pl = (PProp **)t->props;
+    for (int i = 0; i < t->nprops; i++) {
+      int have = 0;
+      for (int k = 0; k < c->nprops; k++) have |= strcmp(c->props[k].name->s, pl[i]->name->s) == 0;
+      if (have) continue;
+      c->props = realloc(c->props, sizeof(PProp) * (size_t)(c->nprops + 1));
+      PProp *p = &c->props[c->nprops++];
+      *p = *pl[i];
+      p->decl = c;
+      p->key = p->name;
+    }
+    for (int64_t e = 0; e < t->sprops->n; e++) {
+      if (arr_find(c->sprops, &t->sprops->keys[e]) >= 0) continue;
+      PV *slot = arr_lookup_w(c->sprops, &t->sprops->keys[e]);
+      memset(slot, 0, sizeof *slot);
+      PRef *r = make_ref_at(slot);
+      r->val = pv_copy(&ref_of(&t->sprops->vals[e])->val);
+      PProp *tp = ptr_of(&t->sprop_flags->vals[arr_find(t->sprop_flags, &t->sprops->keys[e])]);
+      PProp *cp = xalloc(sizeof *cp);
+      *cp = *tp;
+      cp->decl = c;
+      set_ptr(arr_lookup_w(c->sprop_flags, &t->sprops->keys[e]), cp);
+    }
+    for (int64_t e = 0; e < t->consts->n; e++)
+      if (arr_find(c->consts, &t->consts->keys[e]) < 0) {
+        *arr_lookup_w(c->consts, &t->consts->keys[e]) = t->consts->vals[e];
+        *arr_lookup_w(c->const_flags, &t->consts->keys[e]) = t->const_flags->vals[arr_find(t->const_flags, &t->consts->keys[e])];
+      }
+  }
+  c->uses = NULL;
+}
+
+PClass *phprt_method_scope(PClass *called, PObj *self, const char *lname, PFn fn) {
+  PClass *k = self ? self->cls : called;
+  for (PClass *x = k; x; x = x->parent) {
+    PMethod *m = find_method(x, lname);
+    if (m && m->fn == fn) return m->decl;
+  }
+  for (PClass *x = k; x; x = x->parent)
+    for (int64_t e = 0; e < x->methods->n; e++) {
+      PMethod *m = ptr_of(&x->methods->vals[e]);
+      if (m->fn == fn) return m->decl;
+    }
+  return called ? called : k;
+}
+
 void phprt_class_end(PClass *c) {
+  merge_traits(c);
   PClass *p = c->parent;
   /* properties: the parent's (shared PProp), redeclared ones replaced in place, then the new ones */
   PProp **list = NULL;
@@ -1012,9 +1442,23 @@ void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int
 
 /* ---------------------------------------------------------------- calls */
 
+/* NAME(): the function NAME, else FALLBACK (an unqualified call in a namespace falls back to the global function). */
+void phprt_resolve_fn(PCall *c, const char *name, const char *fallback) {
+  PV v;
+  set_pstr(&v, cstr(name));
+  if (fallback && resolve_callable_quiet(c, &v, NULL)) return;
+  if (fallback) set_pstr(&v, cstr(fallback));
+  if (!resolve_callable_x(c, &v, NULL, 0)) fatalf("Error", "Call to undefined function %s()", name);
+}
+
 void phprt_reg_fn(const char *name, PFn fn, int64_t byref, const char *info) {
   add_info(fn, info);
   if (!functions) functions = new_arr(16);
+  {
+    PStr *ln = lower_str(name, (int64_t)strlen(name));
+    if (arr_find_cstr(functions, ln->s) >= 0 || builtin_lookup(ln->s) >= 0)
+      fatalf("Error", "Cannot redeclare %s()", name);
+  }
   PCall *c = xalloc(sizeof *c);
   memset(c, 0, sizeof *c);
   c->fn = fn;
@@ -1162,6 +1606,23 @@ void phprt_call(PCall *c, PV *ret, PV *args, int nargs) {
 
 void call_fn(PCall *c, PV *ret, PV *args, int nargs) { phprt_call(c, ret, args, nargs); }
 
+void phprt_func_num_args(PV *dst, int nargs) { set_long(W(dst), nargs); }
+
+void phprt_func_get_args(PV *dst, PV *args, int nargs, const PV *i) {
+  if (i) {
+    int64_t k = get_long(deref(i));
+    if (k < 0 || k >= nargs) {
+      if (k < 0) fatalf("ValueError", "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0");
+      fatalf("ValueError", "func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function");
+    }
+    phprt_copy(dst, deref(&args[k]));
+    return;
+  }
+  PArr *a = new_arr(nargs + 1);
+  for (int k = 0; k < nargs; k++) *arr_append(a) = pv_copy(deref(&args[k]));
+  set_parr(W(dst), a);
+}
+
 void phprt_call_spread(PCall *c, PV *ret, const PV *list) {
   PArr *a = arr(deref(list));
   PV *args = xalloc(sizeof(PV) * (size_t)(a->n + 1));
@@ -1229,7 +1690,7 @@ static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
       c->name = builtin_name(b);
       return 1;
     }
-    if (err) fatalf("Error", "Call to undefined function %s()", s);
+    if (err) fatalf("Error", "Call to undefined function %s()", s[0] == '\\' ? s + 1 : s);
     return 0;
   }
   if (v->tag == PHP_ARRAY) {
@@ -1433,11 +1894,15 @@ static jmp_buf *handlers;
 static int nhandlers, caphandlers;
 static PV cur_exc;
 
+static int *handler_silence; /* phprt_silence when each handler was pushed (an exception out of @expr ends it) */
+
 void *phprt_try_push(void) {
   if (nhandlers == caphandlers) {
     caphandlers = caphandlers ? caphandlers * 2 : 16;
     handlers = realloc(handlers, sizeof(jmp_buf) * (size_t)caphandlers);
+    handler_silence = realloc(handler_silence, sizeof(int) * (size_t)caphandlers);
   }
+  handler_silence[nhandlers] = phprt_silence;
   return &handlers[nhandlers++];
 }
 
@@ -1508,6 +1973,7 @@ void phprt_throw(const PV *v0) {
     phprt_fatal("Error", "Cannot throw objects that do not implement Throwable");
   cur_exc = *v;
   if (nhandlers == 0) uncaught(obj(v));
+  phprt_silence = handler_silence[nhandlers - 1];
   longjmp(handlers[--nhandlers], 1);
 }
 

@@ -6,6 +6,7 @@
 #ifndef NFCXX_PHPRT_H
 #define NFCXX_PHPRT_H
 
+#define PHPRT_PHP_VERSION "8.3.6" /* the PHP the runtime follows (PHP_VERSION, phpversion()) */
 #include <stdint.h>
 
 typedef struct PV {
@@ -95,6 +96,22 @@ void phprt_frame_release(PV *frame, int n);
  * 16-byte zeroed global of the module; phprt_static_fresh is 1 the first time, when the initializer runs). */
 void phprt_global_var(const char *name, PV *place);
 void phprt_bind_global(PV *dst, const char *name);
+/* Whole programs. A file's code binds its variables to the current symbol table by name (phprt_global_var): the global
+ * variables, or the including function's (phprt_symtab_add puts each of them in TABLE before phprt_include). */
+void phprt_symtab_add(PV *table, const char *name, PV *place);
+PV *phprt_global_place(const PV *key);
+/* $$name in a function with a symbol table (TABLE; NULL: the file's current one) */
+void phprt_symtab_get(PV *dst, PV *table, const PV *name, int quiet);
+PV *phprt_symtab_place(PV *table, const PV *name);           /* $GLOBALS[KEY] for writing */
+void phprt_globals_copy(PV *dst);                /* $GLOBALS read */
+enum { PHPRT_INCLUDE = 0, PHPRT_INCLUDE_ONCE = 1, PHPRT_REQUIRE = 2, PHPRT_REQUIRE_ONCE = 3 };
+void phprt_reg_file(const char *path, PFn fn);  /* the compiled files (build/.../files.c) */
+void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PClass *scope);
+void phprt_run_main(const char *path);
+void phprt_init_globals(int argc, char **argv, const char *script);
+void phprt_autoload_register(const PV *callable, int prepend);
+void phprt_autoload_unregister(const PV *callable);
+void phprt_autoload_functions(PV *dst);
 int phprt_static_fresh(PV *storage);
 void phprt_binop(int op, PV *dst, const PV *a, const PV *b);
 void phprt_unop(int op, PV *dst, const PV *a);
@@ -164,6 +181,7 @@ typedef struct PCall {
   int32_t flags;
   const char *name;
 } PCall;
+void phprt_resolve_fn(PCall *c, const char *name, const char *fallback);
 #define PHPRT_CALL_SLOTS 3
 /* $f(...), call_user_func: a closure, 'name', 'Class::method', [obj, 'm'], [Class, 'm'], an object with __invoke. */
 void phprt_resolve_callable(PCall *c, const PV *callable);
@@ -177,6 +195,9 @@ void phprt_resolve_new(PCall *c, PV *dst, PClass *cls, PClass *scope);
 int phprt_call_byref(const PCall *c, int i);
 void phprt_call(PCall *c, PV *ret, PV *args, int nargs);
 /* f(...$xs): the call with the arguments listed by the array LIST. */
+/* func_num_args(), func_get_args() and func_get_arg(I) (I NULL: all) of the function's ARGS. */
+void phprt_func_num_args(PV *dst, int nargs);
+void phprt_func_get_args(PV *dst, PV *args, int nargs, const PV *i);
 void phprt_call_spread(PCall *c, PV *ret, const PV *list);
 
 /* ---------------------------------------------------------------- closures */
@@ -216,10 +237,17 @@ void phprt_class_const_set(PClass *cls, const char *name, const PV *v);
 void phprt_class_case(PClass *cls, const char *name);
 void phprt_class_case_set(PClass *cls, const char *name, const PV *v);
 void phprt_class_end(PClass *cls);
+/* use T; T::m insteadof U; m as [visibility] [alias]; (a trait's members are the class's own, copied at class_end) */
+void phprt_class_use(PClass *cls, const char *trait);
+void phprt_class_trait_exclude(PClass *cls, const char *trait, const char *method);
+void phprt_class_trait_alias(PClass *cls, const char *trait, const char *method, const char *alias, int flags);
+/* The class a trait method's code runs as: the one whose method table holds FN (from SELF's class or CALLED). */
+PClass *phprt_method_scope(PClass *called, PObj *self, const char *lname, PFn fn);
 /* An enum's cases(), from() and tryFrom() (BACKED). */
 void phprt_enum_methods(PClass *cls, int backed);
 /* The class NAME (Error "Class "NAME" not found" when there is none); the parent of CLS. */
 PClass *phprt_class(const char *name);
+PClass *phprt_class_cached(PClass **slot, const char *name);
 PClass *phprt_class_parent(PClass *cls);
 /* The class of the object in V (static::class, $obj::CONST); its name as a string. */
 PClass *phprt_class_of(const PV *v);
@@ -248,6 +276,10 @@ void phprt_clone(PV *dst, const PV *v, PClass *scope);
  * catch variable, or a temporary kept for a finally), phprt_rethrow throws it again. */
 void *phprt_try_push(void);
 void phprt_try_pop(void);
+/* @expr: warnings and deprecations are not shown until phprt_silence_end(the value begin returned) */
+extern int phprt_silence;
+int phprt_silence_begin(void);
+void phprt_silence_end(int saved);
 void phprt_throw(const PV *v);
 int phprt_exc_is(const char *cls);
 void phprt_exc_take(PV *dst);
@@ -257,5 +289,6 @@ void phprt_match_error(const PV *v);
 /* Constants: define() and const NAME = ...; phprt_constant reads one (Error "Undefined constant" when missing). */
 void phprt_define(const char *name, const PV *v);
 void phprt_constant(PV *dst, const char *name);
+void phprt_constant_ns(PV *dst, const char *name, const char *fallback);
 
 #endif /* NFCXX_PHPRT_H */

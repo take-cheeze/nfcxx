@@ -69,6 +69,10 @@ std::string lower_ascii(std::string s) {
 // The node of V, or nullptr when V is not a node (a literal, or absent).
 const Node *N(const Value &v) { return v.is_node() ? v.n.get() : nullptr; }
 bool is_kind(const Value &v, const char *k) { return v.is_node() && v.n->kind == k; }
+// A variable the function holds in its frame ($x; not $$x or $GLOBALS).
+bool is_cv(const Value &v) {
+  return is_kind(v, "VAR") && v.n->get("name").k == Value::Str && v.n->get("name").s != "GLOBALS";
+}
 int line_of(const Value &v, int dflt) { return v.is_node() ? v.n->line : dflt; }
 
 // A refusal that names a node kind the lowering does not take: BINARY_OP -> "binary op".
@@ -123,6 +127,50 @@ const std::string kNullStr = "(null (ptr (const char)))";
 
 struct ClassDecl;
 
+// The namespace of a part of the file and its `use` imports: how a name written there resolves.
+struct NsCtx {
+  std::string ns;                                  // "" or App\Models
+  std::map<std::string, std::string> classes;      // lowercased alias -> qualified name
+  std::map<std::string, std::string> functions;    // lowercased alias -> qualified name
+  std::map<std::string, std::string> consts;       // alias -> qualified name
+};
+
+bool is_special_class(const std::string &ln) { return ln == "self" || ln == "parent" || ln == "static"; }
+
+// A class name as written (NAME node text and flags) to its qualified name.
+std::string resolve_class_name(const NsCtx *ns, const std::string &name, const Node *nn) {
+  if (nn && nn->flag("NAME_FQ")) return name;
+  if (nn && nn->flag("NAME_RELATIVE")) return ns && !ns->ns.empty() ? ns->ns + "\\" + name : name;
+  std::string ln = lower_ascii(name);
+  if (is_special_class(ln)) return name;
+  if (!ns) return name;
+  std::size_t sl = name.find('\\');
+  std::string first = lower_ascii(name.substr(0, sl));
+  auto it = ns->classes.find(first);
+  if (it != ns->classes.end()) return sl == std::string::npos ? it->second : it->second + name.substr(sl);
+  return ns->ns.empty() ? name : ns->ns + "\\" + name;
+}
+
+// A function or constant name: the qualified name, and the global fallback of an unqualified name in a namespace ("" when
+// there is none).
+std::pair<std::string, std::string> resolve_fn_name(const NsCtx *ns, const std::string &name, const Node *nn, bool is_const) {
+  if (nn && nn->flag("NAME_FQ")) return {name, ""};
+  if (nn && nn->flag("NAME_RELATIVE")) return {ns && !ns->ns.empty() ? ns->ns + "\\" + name : name, ""};
+  if (!ns) return {name, ""};
+  std::size_t sl = name.find('\\');
+  if (sl != std::string::npos) {
+    std::string first = lower_ascii(name.substr(0, sl));
+    auto it = ns->classes.find(first);
+    if (it != ns->classes.end()) return {it->second + name.substr(sl), ""};
+    return {ns->ns.empty() ? name : ns->ns + "\\" + name, ""};
+  }
+  const auto &m = is_const ? ns->consts : ns->functions;
+  auto it = m.find(is_const ? name : lower_ascii(name));
+  if (it != m.end()) return {it->second, ""};
+  if (ns->ns.empty()) return {name, ""};
+  return {ns->ns + "\\" + name, name};
+}
+
 // A function the module defines: a PHP function, a method, a closure's body, or the top-level code.
 struct FnDecl {
   enum Kind { Function, Method, Closure, Main } kind = Function;
@@ -145,6 +193,10 @@ struct FnDecl {
   int64_t byref = 0;               // bit I: parameter I by reference
   int flags = 0;                   // a method's PHPM_*
   bool abstract = false;
+  bool hoist = false;              // a function at the top of the file: declared when the file starts, called directly
+  bool in_trait = false;           // a trait's method: its class is the one using the trait, found at run time
+  const Node *node = nullptr;      // the FUNC_DECL
+  const NsCtx *ns = nullptr;
 };
 
 struct ClassDecl {
@@ -153,11 +205,13 @@ struct ClassDecl {
   const Node *node = nullptr;
   std::string parent;
   std::vector<std::string> ifaces;
+  std::vector<const Node *> uses;     // USE_TRAIT
   int flags = 0;  // PHPCLASS_*
   bool backed = false;
-  std::vector<const Node *> members;  // METHOD, PROP_GROUP, CLASS_CONST_GROUP, ENUM_CASE (traits inlined)
+  bool hoist = false;                 // declared when the file starts (else when its statement runs)
+  std::vector<const Node *> members;  // METHOD, PROP_GROUP, CLASS_CONST_GROUP, ENUM_CASE
   std::vector<FnDecl *> methods;
-  std::string global() const { return "phpc_" + std::to_string(idx); }
+  const NsCtx *ns = nullptr;
 };
 
 // What the whole module shares: the functions and classes, the string data items, the module's globals, and the
@@ -167,6 +221,23 @@ class Module {
   bool strict_types = false;
   bool uses_global = false;
   std::string file;  // __FILE__
+  std::string id;    // the file's IR names: php_file_ID, and pID_ before the module's own functions
+  std::map<const Node *, FnDecl *> fn_of_node;
+  std::map<const Node *, ClassDecl *> class_of_node;
+  std::map<std::string, std::string> class_slots;  // lowercased class name -> the module's PClass * slot
+  std::deque<NsCtx> nss;
+  std::map<const Node *, const NsCtx *> ns_of_node;  // NAMESPACE statements
+
+  // The module's cache of the class NAME (phprt_class_cached).
+  std::string class_slot(const std::string &name) {
+    std::string ln = lower_ascii(name);
+    auto it = class_slots.find(ln);
+    if (it != class_slots.end()) return it->second;
+    std::string g = "phpc_" + std::to_string(class_slots.size());
+    class_slots[ln] = g;
+    return g;
+  }
+  std::string ir_name(const std::string &base) const { return "p" + id + "_" + base; }
   std::deque<FnDecl> decls;
   std::map<std::string, FnDecl *> fns;
   std::deque<ClassDecl> classes;
@@ -174,11 +245,13 @@ class Module {
   std::deque<FnDecl> closures;
   std::deque<FnDecl> methods;
   std::vector<std::string> statics;
+  std::vector<ClassDecl *> hoisted_classes;  // in declaration order
 
+  // The functions called directly: those declared at the top of the file.
   void index() {
     for (FnDecl &f : decls) {
       if (builtins().count(f.lname)) refuse("redeclaring the builtin " + f.name + "()", f.line);
-      if (!fns.emplace(f.lname, &f).second) refuse("redeclaring " + f.name + "()", f.line);
+      if (f.hoist && !fns.emplace(f.lname, &f).second) refuse("redeclaring " + f.name + "()", f.line);
     }
   }
 
@@ -225,10 +298,14 @@ struct TypeDecl {
   bool none() const { return type == 0 && text.empty(); }
 };
 
+// The namespace of the code being lowered (Fn sets it), for the types of functions outside classes.
+const NsCtx *current_ns = nullptr;
+
 std::string type_text(const Value &tv, const ClassDecl *cls, int line) {
   const Node *t = N(tv);
   if (!t) refuse("this type", line);
   if (t->is("NULLABLE_TYPE")) return "?" + type_text(t->get("type"), cls, line);
+  const NsCtx *ns = cls ? cls->ns : current_ns;
   if (t->is("TYPE_UNION") || t->is("TYPE_INTERSECTION")) {
     std::string out;
     for (const Value *m : t->list()) {
@@ -243,11 +320,13 @@ std::string type_text(const Value &tv, const ClassDecl *cls, int line) {
     std::string ln = lower_ascii(n);
     if (ln == "self" || ln == "parent") {
       if (!cls) refuse("the type " + n + " outside a class", t->line);
+      if (cls->flags & PHPCLASS_TRAIT) return ln;  // the using class, at run time
       if (ln == "self") return cls->name;
       if (cls->parent.empty()) refuse("the type parent in a class without a parent", t->line);
       return cls->parent;
     }
-    return n;
+    if (ln == "static") return n;
+    return resolve_class_name(ns, n, t);
   }
   if (t->is("TYPE")) {
     static const std::map<std::string, std::string> names = {
@@ -391,6 +470,22 @@ void arrow_free_vars(const Node &fn, std::vector<std::string> &out) {
     if (!params.count(v) && !is_superglobal(v)) out.push_back(v);
 }
 
+bool is_php_internal(const std::string &lname) {
+  static const std::set<std::string> names = {
+#include "php_internal_functions.inc"
+  };
+  return names.count(lname) != 0;
+}
+
+// declare(...) with strict_types only.
+bool strict_types_ok(const Node &d) {
+  const Node *decls = d.node("declares");
+  if (!decls) return false;
+  for (const Value *ev : decls->list())
+    if (!N(*ev) || lower_ascii(N(*ev)->str("name")) != "strict_types") return false;
+  return true;
+}
+
 // phprt_closure_new's INFO: the bound variables, '|', the parameters as var_dump shows them.
 std::string fn_info(const FnDecl &f) {
   std::string out;
@@ -414,7 +509,7 @@ std::string fn_info(const FnDecl &f) {
 
 class Fn {
  public:
-  Fn(Module &mod, const FnDecl *d) : mod_(mod), d_(d) {}
+  Fn(Module &mod, const FnDecl *d) : mod_(mod), d_(d), cur_ns_(d->ns) { current_ns = cur_ns_; }
 
   // MAIN_PROLOGUE: the start-up of the top-level code (class and function declarations), written by lower_module.
   std::string lower(const std::vector<const Value *> &body, const std::function<void(Fn &)> &main_prologue = {}) {
@@ -426,9 +521,13 @@ class Fn {
       for (const Value *p : d_->params->list()) cv(N(*p)->str("name"));
     for (const FnDecl::Use &u : d_->uses) cv(u.name);
     for (const Value *s : body) scan(*s);
+    if (d_->kind == FnDecl::Main && cv_.count("this")) has_this_ = true;  // a file included by a method
+    if (needs_symtab_) symtab_ = cv("\1symtab");
     scanning_ = false;
     ntmp_cur_ = ntmp_max_ = 0;
 
+    // the file and its strict_types, for errors and the builtins
+    at_file();
     if (main_prologue) main_prologue(*this);
     prologue();
     for (const Value *s : body) stmt(*s);
@@ -441,7 +540,8 @@ class Fn {
       call("phprt_set_null", {"%0"});
       coerce_t({"%0", cstr_ptr(ret_.text), c_int(mod_.strict_types), fname_ptr(), c_int(0), kNullStr});
     }
-    call("phprt_set_null", {"%0"});
+    if (d_->kind == FnDecl::Main) call("phprt_set_long", {"%0", c_long(1)});  // include gives 1
+    else call("phprt_set_null", {"%0"});
     epilogue();
 
     int n = ncv_ + ntmp_max_;
@@ -449,101 +549,144 @@ class Fn {
     std::ostringstream out;
     out << "(function \"" << d_->ir << "\" (ret void) (params (param %0 \"ret\" " << kPV << ") (param %1 \"args\" "
         << kPV << ") (param %2 \"nargs\" int) (param %3 \"self\" " << kPtr << ") (param %4 \"called\" " << kPtr
-        << "))\n";
+        << "))" << (d_->kind == FnDecl::Main ? "" : " (static)") << "\n";
     out << "  (slot \"frame\" (array " << n << " (struct \"PV\")) " << n * 16 << " 8)\n";
     out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
     out << body_.str() << ")\n";
     return out.str();
   }
 
-  // ---------------------------------------------------------------- for the start-up code (lower_module)
+  // ---------------------------------------------------------------- declarations
 
-  std::string class_global_load(const ClassDecl &c) {
-    std::string r = reg();
-    line("(let " + r + " " + kPtr + " (load " + kPtr + " @\"" + c.global() + "\"))");
-    return r;
+  // The class C's PClass *, from the module's slot (set by its declaration, or found by name and cached).
+  std::string class_global_load(const ClassDecl &c) { return class_by_name(c.name); }
+  std::string class_by_name(const std::string &name) {
+    return call_ret(kPtr, "phprt_class_cached", {"@\"" + mod_.class_slot(name) + "\"", cstr_ptr(name)});
   }
 
-  // The declarations of the module, at the start of the top-level code.
-  void declare_module() {
-    line("(store " + std::string(kPtr) + " @\"phprt_file\" " + std::string("@\"") + mod_.str_name(mod_.file) + "\")");
-    line("(store int @\"phprt_strict\" " + c_int(mod_.strict_types) + ")");
+  // The start of a file's code: its variables bound to the current symbol table, its top-level functions and the
+  // classes that need nothing from other files declared.
+  void file_prologue() {
+    for (const auto &kv : cv_) {
+      if (kv.first == "this" || kv.first[0] == '\1' || is_superglobal(kv.first)) continue;
+      call("phprt_global_var", {cstr_ptr(kv.first), P(kv.second)});
+    }
     for (const FnDecl &f : mod_.decls)
-      call("phprt_reg_fn", {cstr_ptr(f.name), "&\"" + f.ir + "\"", c_long(f.byref), cstr_ptr(fn_info(f))});
-    for (const ClassDecl &c : mod_.classes) {
-      if (c.flags & PHPCLASS_TRAIT) continue;
-      std::string r = call_ret(kPtr, "phprt_class_begin",
-                               {cstr_ptr(c.name), c.parent.empty() ? kNullStr : cstr_ptr(c.parent), c_int(c.flags)});
-      line("(store " + std::string(kPtr) + " @\"" + c.global() + "\" " + r + ")");
-      for (const std::string &i : c.ifaces) call("phprt_class_iface", {r, cstr_ptr(i)});
-      if (c.flags & PHPCLASS_ENUM) call("phprt_class_iface", {r, cstr_ptr(c.backed ? "BackedEnum" : "UnitEnum")});
-      for (const Node *m : c.members) {
-        if (m->is("CLASS_CONST_GROUP")) {
-          int fl = modifier_flags(*m);
-          for (const Value *e : N(m->get("const"))->list()) call("phprt_class_const", {r, cstr_ptr(N(*e)->str("name")), c_int(fl)});
-        } else if (m->is("PROP_GROUP")) {
-          int fl = modifier_flags(*m);
+      if (f.hoist) declare_fn(f);
+    for (const ClassDecl *c : mod_.hoisted_classes) emit_class(*c);
+  }
+
+  void declare_fn(const FnDecl &f) {
+    call("phprt_reg_fn", {cstr_ptr(f.name), "&\"" + f.ir + "\"", c_long(f.byref), cstr_ptr(fn_info(f))});
+  }
+
+  // The declaration of class C: phprt_class_begin ... phprt_class_end, then its constant expressions.
+  void emit_class(const ClassDecl &c) {
+    const NsCtx *save_ns = cur_ns_;
+    cur_ns_ = current_ns = c.ns;
+    at_line(c.node->line);
+    emit_class_body(c);
+    cur_ns_ = current_ns = save_ns;
+  }
+  void emit_class_body(const ClassDecl &c) {
+    std::string r = call_ret(kPtr, "phprt_class_begin",
+                             {cstr_ptr(c.name), c.parent.empty() ? kNullStr : cstr_ptr(c.parent), c_int(c.flags)});
+    line("(store " + std::string(kPtr) + " @\"" + mod_.class_slot(c.name) + "\" " + r + ")");
+    for (const Node *u : c.uses) {
+      for (const Value *tv : N(u->get("traits"))->list()) call("phprt_class_use", {r, cstr_ptr(resolve_class(*N(*tv)))});
+      if (const Node *ad = u->node("adaptations"))
+        for (const Value *av : ad->list()) trait_adaptation(r, *N(*av));
+    }
+    for (const std::string &i : c.ifaces) call("phprt_class_iface", {r, cstr_ptr(i)});
+    if (c.flags & PHPCLASS_ENUM) call("phprt_class_iface", {r, cstr_ptr(c.backed ? "BackedEnum" : "UnitEnum")});
+    for (const Node *m : c.members) {
+      if (m->is("CLASS_CONST_GROUP")) {
+        int fl = modifier_flags(*m);
+        for (const Value *e : N(m->get("const"))->list())
+          call("phprt_class_const", {r, cstr_ptr(N(*e)->str("name")), c_int(fl)});
+      } else if (m->is("PROP_GROUP")) {
+        int fl = modifier_flags(*m);
+        if (c.node->flag("CLASS_READONLY")) fl |= PHPM_READONLY;
+        const Value &tv = m->get("type");
+        std::string ty = tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, m->line));
+        for (const Value *e : N(m->get("props"))->list())
+          call("phprt_class_prop", {r, cstr_ptr(N(*e)->str("name")), c_int(fl), ty});
+      } else if (m->is("ENUM_CASE")) {
+        call("phprt_class_case", {r, cstr_ptr(m->str("name"))});
+      }
+    }
+    for (const FnDecl *f : c.methods) {
+      // promoted constructor parameters are properties
+      if (f->is_ctor)
+        for (const Value *pv : f->params->list()) {
+          const Node &p = *N(*pv);
+          int fl = 0;
+          if (p.flag("PARAM_MODIFIER_PUBLIC")) fl |= PHPM_PUBLIC;
+          if (p.flag("PARAM_MODIFIER_PROTECTED")) fl |= PHPM_PROTECTED;
+          if (p.flag("PARAM_MODIFIER_PRIVATE")) fl |= PHPM_PRIVATE;
+          if (p.flag("PARAM_MODIFIER_READONLY")) fl |= PHPM_READONLY | (fl ? 0 : PHPM_PUBLIC);
+          if (!fl) continue;
           if (c.node->flag("CLASS_READONLY")) fl |= PHPM_READONLY;
-          const Value &tv = m->get("type");
-          std::string ty = tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, m->line));
-          for (const Value *e : N(m->get("props"))->list()) call("phprt_class_prop", {r, cstr_ptr(N(*e)->str("name")), c_int(fl), ty});
-        } else if (m->is("ENUM_CASE")) {
-          call("phprt_class_case", {r, cstr_ptr(m->str("name"))});
+          const Value &tv = p.get("type");
+          call("phprt_class_prop", {r, cstr_ptr(p.str("name")), c_int(fl),
+                                    tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, p.line))});
         }
-      }
-      for (const FnDecl *f : c.methods) {
-        // promoted constructor parameters are properties
-        if (f->is_ctor)
-          for (const Value *pv : f->params->list()) {
-            const Node &p = *N(*pv);
-            int fl = 0;
-            if (p.flag("PARAM_MODIFIER_PUBLIC")) fl |= PHPM_PUBLIC;
-            if (p.flag("PARAM_MODIFIER_PROTECTED")) fl |= PHPM_PROTECTED;
-            if (p.flag("PARAM_MODIFIER_PRIVATE")) fl |= PHPM_PRIVATE;
-            if (p.flag("PARAM_MODIFIER_READONLY")) fl |= PHPM_READONLY | (fl ? 0 : PHPM_PUBLIC);
-            if (!fl) continue;
-            if (c.node->flag("CLASS_READONLY")) fl |= PHPM_READONLY;
-            const Value &tv = p.get("type");
-            call("phprt_class_prop", {r, cstr_ptr(p.str("name")), c_int(fl),
-                                      tv.is_null() ? kNullStr : cstr_ptr(type_text(tv, &c, p.line))});
-          }
-        std::string fn = f->abstract ? kNullPtr : "&\"" + f->ir + "\"";
-        call("phprt_class_method", {r, cstr_ptr(f->fname), fn, c_int(f->flags), c_long(f->byref), cstr_ptr(fn_info(*f))});
-      }
-      if (c.flags & PHPCLASS_ENUM) call("phprt_enum_methods", {r, c_int(c.backed)});
-      call("phprt_class_end", {r});
+      std::string fn = f->abstract ? kNullPtr : "&\"" + f->ir + "\"";
+      call("phprt_class_method", {r, cstr_ptr(f->fname), fn, c_int(f->flags), c_long(f->byref), cstr_ptr(fn_info(*f))});
     }
-    // the constant expressions of the classes, in order
-    for (const ClassDecl &c : mod_.classes) {
-      if (c.flags & PHPCLASS_TRAIT) continue;
-      cls_override_ = &c;
-      for (const Node *m : c.members) {
-        int save = ntmp_cur_;
-        if (m->is("CLASS_CONST_GROUP")) {
-          for (const Value *e : N(m->get("const"))->list()) {
-            int v = expr(N(*e)->get("value"));
-            call("phprt_class_const_set", {class_global_load(c), cstr_ptr(N(*e)->str("name")), P(v)});
-            ntmp_cur_ = save;
-          }
-        } else if (m->is("PROP_GROUP")) {
-          for (const Value *e : N(m->get("props"))->list()) {
-            const Value &dv = N(*e)->get("default");
-            if (dv.is_null()) continue;
-            int v = expr(dv);
-            call("phprt_class_prop_default", {class_global_load(c), cstr_ptr(N(*e)->str("name")), P(v)});
-            ntmp_cur_ = save;
-          }
-        } else if (m->is("ENUM_CASE") && c.backed) {
-          if (m->get("expr").is_null()) refuse("a backed enum case without a value", m->line);
-          int v = expr(m->get("expr"));
-          call("phprt_class_case_set", {class_global_load(c), cstr_ptr(m->str("name")), P(v)});
+    if (c.flags & PHPCLASS_ENUM) call("phprt_enum_methods", {r, c_int(c.backed)});
+    call("phprt_class_end", {r});
+    // the constant expressions, in the class's scope
+    const ClassDecl *save_cls = cls_override_;
+    cls_override_ = &c;
+    for (const Node *m : c.members) {
+      int save = ntmp_cur_;
+      if (m->is("CLASS_CONST_GROUP")) {
+        for (const Value *e : N(m->get("const"))->list()) {
+          int v = expr(N(*e)->get("value"));
+          call("phprt_class_const_set", {r, cstr_ptr(N(*e)->str("name")), P(v)});
+          ntmp_cur_ = save;
         }
-        ntmp_cur_ = save;
+      } else if (m->is("PROP_GROUP")) {
+        for (const Value *e : N(m->get("props"))->list()) {
+          const Value &dv = N(*e)->get("default");
+          if (dv.is_null()) continue;
+          int v = expr(dv);
+          call("phprt_class_prop_default", {r, cstr_ptr(N(*e)->str("name")), P(v)});
+          ntmp_cur_ = save;
+        }
+      } else if (m->is("ENUM_CASE") && c.backed) {
+        if (m->get("expr").is_null()) refuse("a backed enum case without a value", m->line);
+        int v = expr(m->get("expr"));
+        call("phprt_class_case_set", {r, cstr_ptr(m->str("name")), P(v)});
       }
-      cls_override_ = nullptr;
+      ntmp_cur_ = save;
     }
-    if (mod_.uses_global)
-      for (const auto &kv : cv_) call("phprt_global_var", {cstr_ptr(kv.first), P(kv.second)});
+    cls_override_ = save_cls;
+  }
+
+  // `T::m insteadof U;` and `m as [visibility] [alias];` of a `use T` block.
+  void trait_adaptation(const std::string &r, const Node &a) {
+    const Node *ref = a.node("method");
+    if (!ref) refuse("this trait adaptation", a.line);
+    std::string trait = ref->get("class").is_null() ? "" : resolve_class(*N(ref->get("class")));
+    std::string method = ref->str("method");
+    if (a.is("TRAIT_PRECEDENCE")) {
+      for (const Value *iv : N(a.get("insteadof"))->list())
+        call("phprt_class_trait_exclude", {r, cstr_ptr(resolve_class(*N(*iv))), cstr_ptr(method)});
+      return;
+    }
+    if (a.is("TRAIT_ALIAS")) {
+      int fl = 0;
+      if (a.flag("MODIFIER_PUBLIC")) fl |= PHPM_PUBLIC;
+      if (a.flag("MODIFIER_PROTECTED")) fl |= PHPM_PROTECTED;
+      if (a.flag("MODIFIER_PRIVATE")) fl |= PHPM_PRIVATE;
+      const Value &alias = a.get("alias");
+      call("phprt_class_trait_alias", {r, trait.empty() ? kNullStr : cstr_ptr(trait), cstr_ptr(method),
+                                       alias.is_null() ? kNullStr : cstr_ptr(alias.s), c_int(fl)});
+      return;
+    }
+    refuse("this trait adaptation", a.line);
   }
 
  private:
@@ -571,6 +714,10 @@ class Fn {
   bool scanning_ = true;
   bool has_this_ = false;
   const ClassDecl *cls_override_ = nullptr;
+  const NsCtx *cur_ns_;
+  bool needs_symtab_ = false;  // include, extract, compact, get_defined_vars, $$name: the variables by name
+  int symtab_ = -1;            // the frame value holding the function's symbol table
+  std::string trait_scope_;    // a trait method's class (phprt_method_scope), computed at its start
   // A ?-> chain being lowered: where a null short-circuits to, and the value of the whole chain.
   std::string ns_end_;
   int ns_res_ = -1;
@@ -595,6 +742,7 @@ class Fn {
   void after_call() {
     int l = cur_line_;
     cur_line_ = -1;
+    at_file();  // the callee may be another file's
     at_line(l);
   }
   void jump(const std::string &l) { line("(goto \"" + l + "\")"); }
@@ -651,10 +799,8 @@ class Fn {
 
   // The frame value of the variable node V (a VAR).
   int var(const Node &v) {
-    if (v.get("name").k != Value::Str) refuse("variable variables", v.line);
-    const std::string &name = v.str("name");
-    if (is_superglobal(name)) refuse("the variable $" + name, v.line);
-    return cv_.at(name);
+    if (v.get("name").k != Value::Str) refuse("variable variables here", v.line);
+    return cv_.at(v.str("name"));
   }
 
   // ---------------------------------------------------------------- the class context
@@ -664,14 +810,15 @@ class Fn {
   // $this as a PObj* register (null when the code has none).
   std::string this_obj() {
     if (cls_override_ || !has_this_) return kNullPtr;
-    if (d_->kind == FnDecl::Method) return "%3";
+    if (d_->kind == FnDecl::Method || d_->kind == FnDecl::Main) return "%3";
     return call_ret(kPtr, "phprt_closure_this", {"%3"});
   }
   // The class of the code (self::, visibility), as a PClass* register.
   std::string scope_cls() {
     if (cls_override_) return class_global_load(*cls_override_);
-    if (d_->kind == FnDecl::Method) return class_global_load(*d_->cls);
+    if (d_->kind == FnDecl::Method) return d_->in_trait ? trait_scope_ : class_global_load(*d_->cls);
     if (d_->kind == FnDecl::Closure) return call_ret(kPtr, "phprt_closure_scope", {"%3"});
+    if (d_->kind == FnDecl::Main) return "%4";  // an included file runs in the scope of its includer
     return kNullPtr;
   }
   // The class static:: names.
@@ -679,8 +826,12 @@ class Fn {
     if (cls_override_) return class_global_load(*cls_override_);
     if (d_->kind == FnDecl::Method) return "%4";
     if (d_->kind == FnDecl::Closure) return call_ret(kPtr, "phprt_closure_called", {"%3"});
+    if (d_->kind == FnDecl::Main) return "%4";
     return kNullPtr;
   }
+  bool in_trait() const { return lex_class() && (lex_class()->flags & PHPCLASS_TRAIT); }
+
+  std::string resolve_class(const Node &n) { return resolve_class_name(cur_ns_, n.str("name"), &n); }
 
   // The class a NAME node names: KIND 0 a class, 1 self, 2 parent, 3 static.
   std::string class_ref(const Value &cv, int &kind) {
@@ -691,30 +842,27 @@ class Fn {
       int v = expr(cv);
       return call_ret(kPtr, "phprt_class_of", {P(v)});
     }
-    std::string name = n->str("name");
-    std::string ln = lower_ascii(name);
+    std::string ln = lower_ascii(n->str("name"));
     if (ln == "self") {
       kind = 1;
-      if (lex_class()) return class_global_load(*lex_class());
-      if (d_->kind == FnDecl::Closure) return scope_cls();
+      if (lex_class() && !in_trait()) return class_global_load(*lex_class());
+      if (lex_class() || d_->kind == FnDecl::Closure || d_->kind == FnDecl::Main) return scope_cls();
       refuse("self:: outside a class", n->line);
     }
     if (ln == "parent") {
       kind = 2;
-      if (!lex_class() && d_->kind != FnDecl::Closure) refuse("parent:: outside a class", n->line);
-      return call_ret(kPtr, "phprt_class_parent", {lex_class() ? class_global_load(*lex_class()) : scope_cls()});
+      if (!lex_class() && d_->kind != FnDecl::Closure && d_->kind != FnDecl::Main)
+        refuse("parent:: outside a class", n->line);
+      return call_ret(kPtr, "phprt_class_parent", {lex_class() && !in_trait() ? class_global_load(*lex_class()) : scope_cls()});
     }
     if (ln == "static") {
       kind = 3;
-      if (!lex_class() && d_->kind != FnDecl::Closure) refuse("static:: outside a class", n->line);
+      if (!lex_class() && d_->kind != FnDecl::Closure && d_->kind != FnDecl::Main)
+        refuse("static:: outside a class", n->line);
       return called_cls();
     }
     kind = 0;
-    if (const ClassDecl *c = mod_.find_class(name)) {
-      if (c->flags & PHPCLASS_TRAIT) refuse("using a trait as a class", n->line);
-      return class_global_load(*c);
-    }
-    return call_ret(kPtr, "phprt_class", {cstr_ptr(name[0] == '\\' ? name.substr(1) : name)});
+    return class_by_name(resolve_class(*n));
   }
 
   // ---------------------------------------------------------------- the variable scan
@@ -736,9 +884,17 @@ class Fn {
     }
     if (n->is("VAR")) {
       const Value &name = n->get("name");
-      if (name.k == Value::Str && !is_superglobal(name.s)) cv(name.s);
+      if (name.k == Value::Str) cv(name.s);
+      else needs_symtab_ = true;  // $$name
     }
-    if (n->is("GLOBAL")) mod_.uses_global = true;
+    if (n->is("INCLUDE_OR_EVAL")) needs_symtab_ = true;
+    if (n->is("CALL")) {
+      const Node *callee = n->node("expr");
+      if (callee && callee->is("NAME")) {
+        static const std::set<std::string> by_name = {"extract", "compact", "get_defined_vars"};
+        if (by_name.count(lower_ascii(callee->str("name")))) needs_symtab_ = true;
+      }
+    }
     for (const auto &kv : n->kids) scan(kv.second);
   }
 
@@ -746,10 +902,20 @@ class Fn {
 
   void prologue() {
     if (has_this_) {
-      if (d_->kind == FnDecl::Method) call("phprt_set_obj", {P(cv_.at("this")), "%3"});
+      if (d_->kind == FnDecl::Method || d_->kind == FnDecl::Main) call("phprt_set_obj", {P(cv_.at("this")), "%3"});
       else call("phprt_set_obj", {P(cv_.at("this")), call_ret(kPtr, "phprt_closure_this", {"%3"})});
     }
+    // the superglobals are the global variables of that name, in every scope ($GLOBALS is read apart)
+    for (const auto &kv : cv_)
+      if (is_superglobal(kv.first) && kv.first != "GLOBALS")
+        call("phprt_bind_global", {P(kv.second), cstr_ptr(kv.first)});
+    if (d_->kind == FnDecl::Method && d_->in_trait)
+      trait_scope_ = call_ret(kPtr, "phprt_method_scope", {"%4", "%3", cstr_ptr(lower_ascii(d_->fname)), "&\"" + d_->ir + "\""});
     if (d_->kind == FnDecl::Main) return;
+    struct SymtabAtEnd {
+      Fn &f;
+      ~SymtabAtEnd() { f.bind_symtab(); }
+    } at_end{*this};
     ret_ = parse_type(d_->ret_type, d_->line, true, d_->cls);
     std::vector<const Value *> params = d_->params->list();
     int required = 0;
@@ -821,6 +987,23 @@ class Fn {
       line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + c + ")");
     }
     call("phprt_coerce_t", args);
+  }
+
+  // A function that uses its variables by name: they all go into one symbol table (at the end of its prologue).
+  void bind_symtab() {
+    if (!needs_symtab_ || d_->kind == FnDecl::Main) return;
+    call("phprt_new_array", {P(symtab_)});
+    for (const auto &kv : cv_) {
+      if (kv.first == "this" || kv.first[0] == '\1' || is_superglobal(kv.first)) continue;
+      call("phprt_symtab_add", {P(symtab_), cstr_ptr(kv.first), P(kv.second)});
+    }
+  }
+  // The symbol table of the code, as a PV * (NULL: the file's, the runtime's current one).
+  std::string symtab_ptr() { return d_->kind == FnDecl::Main ? kNullPV : P(symtab_); }
+
+  void at_file() {
+    line("(store " + std::string(kPtr) + " @\"phprt_file\" @\"" + mod_.str_name(mod_.file) + "\")");
+    line("(store int @\"phprt_strict\" " + c_int(mod_.strict_types) + ")");
   }
 
   static void refuse_if(bool c, int line) {
@@ -1009,7 +1192,6 @@ class Fn {
           coerce_t({"%0", cstr_ptr(ret_.text), c_int(mod_.strict_types), fname_ptr(), c_int(0), kNullStr});
       }
       unwind_to(0);
-      if (d_->kind == FnDecl::Main) call("phprt_set_null", {"%0"});  // `return` at the top level ends the script
       epilogue();
     } else if (s.is("UNSET")) {
       unset_target(s.get("var"), s.line);
@@ -1018,11 +1200,7 @@ class Fn {
     } else if (s.is("GLOBAL")) {
       const Node *v = s.node("var");
       if (!v || !v->is("VAR") || v->get("name").k != Value::Str) refuse("global of this expression", s.line);
-      if (d_->kind == FnDecl::Main) {
-        // the top-level code's variables are the globals
-      } else {
-        call("phprt_bind_global", {P(var(*v)), cstr_ptr(v->str("name"))});
-      }
+      call("phprt_bind_global", {P(var(*v)), cstr_ptr(v->str("name"))});
     } else if (s.is("STATIC")) {
       const Node *v = s.node("var");
       if (!v || !v->is("VAR")) refuse("static of this expression", s.line);
@@ -1039,19 +1217,39 @@ class Fn {
       put_label(lskip);
       call("phprt_assign_ref", {P(var(*v)), g});
     } else if (s.is("CONST_DECL")) {
-      if (d_->kind != FnDecl::Main || !loops_.empty()) refuse("const declared inside a block or function", s.line);
       for (const Value *ev : s.list()) {
         const Node &el = *N(*ev);
         int x = expr(el.get("value"));
-        call("phprt_define", {cstr_ptr(el.str("name")), P(x)});
+        std::string name = cur_ns_ && !cur_ns_->ns.empty() ? cur_ns_->ns + "\\" + el.str("name") : el.str("name");
+        call("phprt_define", {cstr_ptr(name), P(x)});
         ntmp_cur_ = save;
       }
     } else if (s.is("FUNC_DECL")) {
-      refuse("a function declared inside a block or function", s.line);
+      // a function declared where its statement runs (one at the top of the file is declared when the file starts)
+      const FnDecl *f = mod_.fn_of_node.at(&s);
+      if (!f->hoist) declare_fn(*f);
     } else if (s.is("CLASS")) {
-      refuse("a class declared inside a block or function", s.line);
+      const ClassDecl *c = mod_.class_of_node.at(&s);
+      if (!c->hoist) emit_class(*c);
+    } else if (s.is("NAMESPACE")) {
+      // namespace X; changes the resolution of the statements after it; namespace X { } of its block
+      const NsCtx *ns = mod_.ns_of_node.at(&s);
+      if (s.get("stmts").is_null()) {
+        cur_ns_ = current_ns = ns;
+      } else {
+        const NsCtx *save_ns = cur_ns_;
+        cur_ns_ = current_ns = ns;
+        stmts(s.get("stmts"));
+        cur_ns_ = current_ns = save_ns;
+      }
+    } else if (s.is("USE") || s.is("GROUP_USE")) {
+      // the imports were read before lowering (lower_module)
     } else if (s.is("DECLARE")) {
-      refuse("declare other than strict_types at the top of the file", s.line);
+      if (!N(s.get("stmts")) && strict_types_ok(s)) {
+        // declare(strict_types=...) at the top of the file: read before lowering
+      } else {
+        refuse("declare other than strict_types at the top of the file", s.line);
+      }
     } else if (is_statement_only(s)) {
       refuse_node(s);
     } else {
@@ -1061,8 +1259,7 @@ class Fn {
   }
 
   static bool is_statement_only(const Node &s) {
-    static const std::set<std::string> kinds = {"NAMESPACE", "USE",  "GROUP_USE",    "GOTO",
-                                                "LABEL",     "HALT_COMPILER", "USE_TRAIT"};
+    static const std::set<std::string> kinds = {"GOTO", "LABEL", "HALT_COMPILER", "USE_TRAIT"};
     return kinds.count(s.kind) != 0;
   }
 
@@ -1133,8 +1330,7 @@ class Fn {
       const Node &c = *N(*cv);
       clause_labels.push_back(label());
       for (const Value *nv : N(c.get("class"))->list()) {
-        std::string name = N(*nv)->str("name");
-        if (!name.empty() && name[0] == '\\') name = name.substr(1);
+        std::string name = resolve_class(*N(*nv));
         branch(call_int("phprt_exc_is", {cstr_ptr(name)}), false, clause_labels.back());
       }
     }
@@ -1220,7 +1416,7 @@ class Fn {
     std::string name;  // prop
   };
   struct Target {
-    enum { Var, Temp, SProp } base = Var;
+    enum { Var, Temp, SProp, VarVar, Global } base = Var;  // VarVar: $$name (temp: the name); Global: $GLOBALS[key]
     const Node *var = nullptr;
     int temp = -1;
     std::string cls, name;  // SProp: the class register and the property
@@ -1229,7 +1425,27 @@ class Fn {
 
   Target target(const Value &v) {
     const Node *n = N(v);
+    if (n && n->is("VAR") && n->get("name").k != Value::Str) {
+      Target t;
+      t.base = Target::VarVar;
+      int x = expr(n->get("name"));
+      t.temp = tmp();
+      call("phprt_copy", {P(t.temp), P(x)});
+      return t;
+    }
+    if (n && n->is("DIM") && is_kind(n->get("expr"), "VAR") && N(n->get("expr"))->get("name").k == Value::Str &&
+        N(n->get("expr"))->str("name") == "GLOBALS") {
+      // $GLOBALS['x'] = ...: the global variable x
+      if (n->get("dim").is_null()) refuse("$GLOBALS[] = ...", n->line);
+      Target t;
+      t.base = Target::Global;
+      int x = expr(n->get("dim"));
+      t.temp = tmp();
+      call("phprt_copy", {P(t.temp), P(x)});
+      return t;
+    }
     if (n && n->is("VAR")) {
+      if (n->str("name") == "GLOBALS") refuse("writing $GLOBALS as a whole", n->line);
       var(*n);
       if (n->str("name") == "this") refuse("assigning to $this", n->line);
       Target t;
@@ -1285,6 +1501,8 @@ class Fn {
 
   std::string base_ptr(const Target &t) {
     if (t.base == Target::Temp) return P(t.temp);
+    if (t.base == Target::VarVar) return call_ptr("phprt_symtab_place", {symtab_ptr(), P(t.temp)});
+    if (t.base == Target::Global) return call_ptr("phprt_global_place", {P(t.temp)});
     if (t.base == Target::SProp) return call_ptr("phprt_sprop", {t.cls, cstr_ptr(t.name), scope_cls()});
     return P(var(*t.var));
   }
@@ -1388,7 +1606,11 @@ class Fn {
     if (!n.empty() && n[0] == '\\') n = n.substr(1);
     std::string ln = lower_ascii(n);
     int t;
-    if (ln == "true" || ln == "false") {
+    if (n.find('\\') != std::string::npos || (cur_ns_ && !cur_ns_->ns.empty() && cur_ns_->consts.count(n))) {
+      auto r = resolve_fn_name(cur_ns_, n, nm, true);
+      t = tmp();
+      call("phprt_constant", {P(t), cstr_ptr(r.first)});
+    } else if (ln == "true" || ln == "false") {
       t = tmp();
       call("phprt_set_bool", {P(t), c_int(ln == "true")});
     } else if (ln == "null") {
@@ -1429,9 +1651,11 @@ class Fn {
     else if (n == "E_NOTICE") t = lng(8);
     else if (n == "E_STRICT") t = lng(2048);
     else {
-      // a constant of define() or const: looked up when it runs
+      // a constant of define() or const: looked up when it runs (in a namespace, its own first)
+      auto r = resolve_fn_name(cur_ns_, n, nm, true);
       t = tmp();
-      call("phprt_constant", {P(t), cstr_ptr(n)});
+      if (r.second.empty()) call("phprt_constant", {P(t), cstr_ptr(r.first)});
+      else call("phprt_constant_ns", {P(t), cstr_ptr(r.first), cstr_ptr(r.second)});
     }
     return t;
   }
@@ -1497,13 +1721,41 @@ class Fn {
   int expr_node(const Node &e, bool void_ctx) {
     const std::string &k = e.kind;
     at_line(e.line);
-    if (k == "VAR") return var(e);
+    if (k == "VAR") {
+      if (e.get("name").k != Value::Str) return var_var(e);
+      if (e.str("name") == "GLOBALS") {
+        int t = tmp();
+        call("phprt_globals_copy", {P(t)});
+        return t;
+      }
+      return var(e);
+    }
+    if (k == "INCLUDE_OR_EVAL") {
+      const std::string f = e.flag_text();
+      int kind;
+      if (f == "EXEC_INCLUDE") kind = PHPRT_INCLUDE;
+      else if (f == "EXEC_INCLUDE_ONCE") kind = PHPRT_INCLUDE_ONCE;
+      else if (f == "EXEC_REQUIRE") kind = PHPRT_REQUIRE;
+      else if (f == "EXEC_REQUIRE_ONCE") kind = PHPRT_REQUIRE_ONCE;
+      else refuse("eval()", e.line);
+      int path = expr(e.get("expr"));
+      int t = tmp();
+      call("phprt_include", {P(t), P(path), c_int(kind), symtab_ptr(), this_obj(), scope_cls()});
+      after_call();
+      return t;
+    }
     if (k == "CONST") return constant(e);
     if (k == "MAGIC_CONST") {
       const std::string f = e.flag_text();
       if (f == "MAGIC_LINE") return lng(e.line);
       if (f == "MAGIC_FUNCTION") return str(d_->kind == FnDecl::Main ? "" : d_->fname);
+      if (f == "MAGIC_CLASS" && in_trait()) {
+        int t = tmp();
+        call("phprt_class_name", {P(t), scope_cls()});
+        return t;
+      }
       if (f == "MAGIC_CLASS") return str(lex_class() ? lex_class()->name : "");
+      if (f == "MAGIC_TRAIT") return str(in_trait() ? lex_class()->name : "");
       if (f == "MAGIC_METHOD")
         return str(d_->kind == FnDecl::Main ? "" : d_->kind == FnDecl::Method ? d_->name : d_->fname);
       if (f == "MAGIC_FILE") return str(mod_.file);
@@ -1511,7 +1763,7 @@ class Fn {
         std::size_t sl = mod_.file.rfind('/');
         return str(sl == std::string::npos ? "." : sl == 0 ? "/" : mod_.file.substr(0, sl));
       }
-      if (f == "MAGIC_NAMESPACE") return str("");
+      if (f == "MAGIC_NAMESPACE") return str(cur_ns_ ? cur_ns_->ns : "");
       refuse("the magic constant " + f.substr(6), e.line);
     }
     if (k == "ARRAY") return array(e);
@@ -1565,11 +1817,8 @@ class Fn {
       if (cn && cn->is("NAME")) {
         std::string name = cn->str("name");
         std::string ln = lower_ascii(name);
-        if (ln != "self" && ln != "static" && ln != "parent") {
-          if (const ClassDecl *c = mod_.find_class(name)) return str(c->name);
-          return str(name[0] == '\\' ? name.substr(1) : name);
-        }
-        if (ln == "self" && lex_class()) return str(lex_class()->name);
+        if (ln != "self" && ln != "static" && ln != "parent") return str(resolve_class(*cn));
+        if (ln == "self" && lex_class() && !in_trait()) return str(lex_class()->name);
       }
       int kind;
       std::string c = class_ref(e.get("class"), kind);
@@ -1587,7 +1836,7 @@ class Fn {
         destructure(*N(lhs), t);
         return t;
       }
-      if (is_kind(lhs, "VAR")) {
+      if (is_cv(lhs)) {
         int val = expr(rhs);
         Target t = target(lhs);
         int c = var(*N(lhs));
@@ -1619,13 +1868,13 @@ class Fn {
         call("phprt_assign_ref", {ptr(dst), P(r)});
       }
       call("phprt_release", {P(r)});
-      return is_kind(lhs, "VAR") ? var(*N(lhs)) : r;
+      return is_cv(lhs) ? var(*N(lhs)) : r;
     }
     if (k == "ASSIGN_OP") {
       const Value &lhs = e.get("var");
       if (e.flag_text() == "BINARY_COALESCE") return coalesce_assign(e);
       int op = binop_of(e);
-      if (is_kind(lhs, "VAR")) {
+      if (is_cv(lhs)) {
         int val = expr(e.get("expr"));
         int c = var(*N(lhs));
         call("phprt_binop", {c_int(op), P(c), P(c), P(val)});
@@ -1681,7 +1930,12 @@ class Fn {
       else if (f == "UNARY_PLUS") op = PHPOP_PLUS;
       else if (f == "UNARY_BITWISE_NOT") op = PHPOP_BNOT;
       else if (f == "UNARY_BOOL_NOT") op = PHPOP_NOT;
-      else if (f == "UNARY_SILENCE") refuse("the @ operator", e.line);
+      else if (f == "UNARY_SILENCE") {
+        std::string saved = call_ret("int", "phprt_silence_begin", {});
+        int a = expr(e.get("expr"));
+        call("phprt_silence_end", {saved});
+        return a;
+      }
       else refuse("the operator " + f, e.line);
       int a = expr(e.get("expr"));
       int t = tmp();
@@ -1745,7 +1999,7 @@ class Fn {
       const Node *n = N(tv);
       std::string r;
       if (n && n->is("VAR")) {
-        r = call_int("phprt_isset", {P(var(*n))});
+        r = call_int("phprt_isset", {P(quiet(tv))});
       } else if (n && n->is("DIM") && !n->get("dim").is_null()) {
         int b = quiet(n->get("expr"));
         int off = expr(n->get("dim"));
@@ -1793,9 +2047,9 @@ class Fn {
       int val = expr(e.get("expr"));
       const Node *cn = e.node("class");
       std::string r;
-      if (cn && cn->is("NAME") && !is_relative_class(cn->str("name")) && !mod_.find_class(cn->str("name"))) {
-        std::string name = cn->str("name");
-        r = call_int("phprt_instanceof_name", {P(val), cstr_ptr(name[0] == '\\' ? name.substr(1) : name)});
+      if (cn && cn->is("NAME") && !is_relative_class(cn->str("name"))) {
+        // no autoload for instanceof: an undeclared class is no object's
+        r = call_int("phprt_instanceof_name", {P(val), cstr_ptr(resolve_class(*cn))});
       } else {
         int kind;
         std::string c = class_ref(e.get("class"), kind);
@@ -1823,6 +2077,14 @@ class Fn {
   static bool is_relative_class(const std::string &name) {
     std::string ln = lower_ascii(name);
     return ln == "self" || ln == "static" || ln == "parent";
+  }
+
+  // $$name read: the variable of that name in the symbol table.
+  int var_var(const Node &e) {
+    int x = expr(e.get("name"));
+    int t = tmp();
+    call("phprt_symtab_get", {P(t), symtab_ptr(), P(x), c_int(0)});
+    return t;
   }
 
   int short_circuit(const Node &e, bool is_and) {
@@ -1880,6 +2142,13 @@ class Fn {
   // The value of V for ?? and isset: no warning for an undefined variable, a missing key or a non-array.
   int quiet(const Value &v) {
     const Node *n = N(v);
+    if (n && n->is("VAR") && !is_cv(v)) {
+      if (n->get("name").k == Value::Str) return expr(v);  // $GLOBALS
+      int x = expr(n->get("name"));
+      int t = tmp();
+      call("phprt_symtab_get", {P(t), symtab_ptr(), P(x), c_int(1)});
+      return t;
+    }
     if (n && n->is("VAR")) return var(*n);
     if (n && n->is("DIM") && !n->get("dim").is_null()) {
       int b = quiet(n->get("expr"));
@@ -1962,7 +2231,8 @@ class Fn {
     FnDecl &c = mod_.closures.back();
     c.kind = FnDecl::Closure;
     c.name = c.fname = "{closure}";
-    c.ir = "php_cl_" + std::to_string(mod_.closures.size() - 1);
+    c.ir = mod_.ir_name("cl_" + std::to_string(mod_.closures.size() - 1));
+    c.ns = cur_ns_;
     c.params = e.node("params");
     c.ret_type = e.get("returnType");
     c.line = e.line;
@@ -2101,11 +2371,38 @@ class Fn {
       int ret = tmp();
       return dynamic_call(cs, args, base, ret);
     }
-    std::string name = lower_ascii(callee->str("name"));
-    if (!name.empty() && name[0] == '\\') name = name.substr(1);
-    auto fit = mod_.fns.find(name);
+    auto qn = resolve_fn_name(cur_ns_, callee->str("name"), callee, false);
+    std::string name = lower_ascii(qn.second.empty() ? qn.first : qn.second);  // the builtin it may be
+    auto fit = mod_.fns.find(lower_ascii(qn.first));
     auto bit = builtins().find(name);
-    if (fit == mod_.fns.end() && bit == builtins().end()) refuse("the function " + name + "()", e.line);
+    if (name == "func_get_args" || name == "func_num_args" || name == "func_get_arg") {
+      if (d_->kind == FnDecl::Main) refuse(name + "() outside a function", e.line);
+      int t = tmp();
+      if (name == "func_num_args") {
+        call("phprt_func_num_args", {P(t), "%2"});
+      } else if (name == "func_get_args") {
+        call("phprt_func_get_args", {P(t), "%1", "%2", kNullPV});
+      } else {
+        if (n != 1) refuse("func_get_arg() without one argument", e.line);
+        int i = fresh(*args[0]);
+        call("phprt_func_get_args", {P(t), "%1", "%2", P(i)});
+      }
+      return t;
+    }
+    if (fit == mod_.fns.end() && bit == builtins().end()) {
+      if (is_php_internal(name)) refuse("the function " + name + "() (not in the runtime)", e.line);
+      // a function of another file, or declared when some code runs: found by name when the call runs
+      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      call("phprt_resolve_fn", {P(cs), cstr_ptr(qn.first), qn.second.empty() ? kNullStr : cstr_ptr(qn.second)});
+      if (cc) {
+        int t = tmp();
+        call("phprt_closure_from_call", {P(t), P(cs)});
+        return t;
+      }
+      int base = tmp_n(n ? n : 1);
+      int ret = tmp();
+      return dynamic_call(cs, args, base, ret);
+    }
     if (cc) {
       // strlen(...): a Closure of the function
       int cs = tmp_n(PHPRT_CALL_SLOTS);
@@ -2115,7 +2412,6 @@ class Fn {
       call("phprt_closure_from_call", {P(t), P(cs)});
       return t;
     }
-    if (name == "func_get_args" || name == "func_num_args") refuse(name + "()", e.line);
     if (has_unpack(args)) {
       int cs = tmp_n(PHPRT_CALL_SLOTS);
       int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
@@ -2242,127 +2538,163 @@ void check_fn_flags(const Node &s) {
   if (s.flag("FUNC_GENERATOR")) refuse("generators (yield)", s.line);
 }
 
-std::string class_name_of(const Value &v) {
-  std::string n = N(v)->str("name");
-  return n[0] == '\\' ? n.substr(1) : n;
+// The runtime's own classes and interfaces (phprt_obj.c init_builtins): a class extending one is declared when the file
+// starts.
+bool is_runtime_class(const std::string &name) {
+  static const std::set<std::string> names = {
+      "stringable", "traversable", "iterator", "iteratoraggregate", "arrayaccess", "countable", "jsonserializable",
+      "unitenum", "backedenum", "throwable", "stdclass", "closure", "exception", "error", "errorexception",
+      "typeerror", "valueerror", "arithmeticerror", "divisionbyzeroerror", "argumentcounterror", "assertionerror",
+      "unhandledmatcherror", "runtimeexception", "logicexception", "invalidargumentexception", "domainexception",
+      "lengthexception", "outofrangeexception", "badfunctioncallexception", "badmethodcallexception",
+      "outofboundsexception", "overflowexception", "rangeexception", "underflowexception",
+      "unexpectedvalueexception", "jsonexception"};
+  return names.count(lower_ascii(name)) != 0;
 }
 
-// The members of class C with its traits' members put in (a trait's code is the class's own, as in PHP).
-void collect_members(Module &mod, ClassDecl &c, const Node &cls_node, std::set<std::string> &seen) {
-  const Node *body = cls_node.node("stmts");
-  if (!body) return;
-  for (const Value *mv : body->list()) {
-    const Node *m = N(*mv);
-    if (!m) continue;
-    if (m->is("USE_TRAIT")) {
-      if (!m->get("adaptations").is_null()) refuse("trait adaptations (insteadof, as)", m->line);
-      for (const Value *tv : N(m->get("traits"))->list()) {
-        std::string tn = class_name_of(*tv);
-        const ClassDecl *t = mod.find_class(tn);
-        if (!t || !(t->flags & PHPCLASS_TRAIT)) refuse("the trait " + tn, m->line);
-        if (seen.count(t->lname)) continue;
-        seen.insert(t->lname);
-        collect_members(mod, c, *t->node, seen);
-      }
-    } else if (m->is("METHOD") || m->is("PROP_GROUP") || m->is("CLASS_CONST_GROUP") || m->is("ENUM_CASE")) {
-      c.members.push_back(m);
-    } else {
-      refuse_node(*m);
-    }
-  }
+// An IR name piece for a PHP name (App\Foo -> App_Foo).
+std::string ir_safe(const std::string &s) {
+  std::string out;
+  for (unsigned char c : s) out += std::isalnum(c) ? static_cast<char>(c) : '_';
+  return out;
 }
 
-}  // namespace
+// The declarations of a file: every function and class (nested ones included), with the namespace each is written in.
+class Collector {
+ public:
+  explicit Collector(Module &mod) : mod_(mod) {}
 
-std::string lower_module(const Node &file, const std::string &source_name) {
-  if (!file.is("STMT_LIST")) throw std::runtime_error("the tree is not a file (STMT_LIST)");
-  Module mod;
-  {
-    char buf[PATH_MAX];
-    mod.file = realpath(source_name.c_str(), buf) ? std::string(buf) : source_name;
-  }
-  // The top level: the functions and classes (declared before the code runs, as PHP hoists them), strict_types (only
-  // as the first statement, PHP's rule) and the code.
-  std::vector<const Value *> main_body;
-  bool first = true;
-  for (const Value *sv : file.list()) {
-    const Node *s = N(*sv);
-    if (s && s->is("FUNC_DECL")) {
-      check_fn_flags(*s);
-      FnDecl f;
-      f.kind = FnDecl::Function;
-      f.name = f.fname = s->str("name");
-      f.lname = lower_ascii(f.name);
-      f.ir = "php_fn_" + f.lname;
-      f.params = s->node("params");
-      f.stmts = s->get("stmts");
-      f.ret_type = s->get("returnType");
-      f.line = s->line;
-      if (!f.params) refuse("this function declaration", s->line);
-      f.byref = byref_mask(f.params);
-      mod.decls.push_back(f);
-    } else if (s && s->is("CLASS")) {
-      if (s->flag("CLASS_ANONYMOUS")) refuse("anonymous classes", s->line);
-      ClassDecl c;
-      c.name = s->str("name");
-      c.lname = lower_ascii(c.name);
-      c.idx = static_cast<int>(mod.classes.size());
-      c.node = s;
-      if (s->flag("CLASS_ABSTRACT")) c.flags |= PHPCLASS_ABSTRACT;
-      if (s->flag("CLASS_FINAL")) c.flags |= PHPCLASS_FINAL;
-      if (s->flag("CLASS_INTERFACE")) c.flags |= PHPCLASS_INTERFACE;
-      if (s->flag("CLASS_TRAIT")) c.flags |= PHPCLASS_TRAIT;
-      if (s->flag("CLASS_ENUM")) c.flags |= PHPCLASS_ENUM | PHPCLASS_FINAL;
-      if (s->flag("CLASS_READONLY")) c.flags |= PHPCLASS_READONLY;
-      c.backed = !s->get("type").is_null();
-      const Node *ext = s->node("extends");
-      if (ext && ext->is("NAME")) {
-        c.parent = class_name_of(s->get("extends"));
-      } else if (ext && ext->is("NAME_LIST")) {
-        for (const Value *iv : ext->list()) c.ifaces.push_back(class_name_of(*iv));
+  // The file's statements; TOP: the top of the file (or of a namespace block), where declarations are hoisted.
+  void top(const Node &list, NsCtx *ns) {
+    for (const Value *sv : list.list()) {
+      const Node *s = N(*sv);
+      if (!s) continue;
+      if (s->is("NAMESPACE")) {
+        mod_.nss.emplace_back();
+        NsCtx *n = &mod_.nss.back();
+        n->ns = s->get("name").is_null() ? "" : s->str("name");
+        mod_.ns_of_node[s] = n;
+        if (const Node *b = s->node("stmts")) top(*b, n);
+        else ns = n;
+        continue;
       }
-      if (const Node *impl = s->node("implements"))
-        for (const Value *iv : impl->list()) c.ifaces.push_back(class_name_of(*iv));
-      if (mod.class_by_name.count(c.lname)) refuse("redeclaring the class " + c.name, s->line);
-      mod.classes.push_back(c);
-      mod.class_by_name[c.lname] = &mod.classes.back();
-    } else if (s && s->is("DECLARE")) {
-      if (!first) refuse("declare other than strict_types at the top of the file", s->line);
-      mod.strict_types = strict_types_of(*s);
-    } else {
-      main_body.push_back(sv);
+      if (s->is("USE")) {
+        use(*s, *ns, "", s);
+        continue;
+      }
+      if (s->is("GROUP_USE")) {
+        std::string prefix = s->str("prefix");
+        use(*N(s->get("uses")), *ns, prefix, s);
+        continue;
+      }
+      walk(*sv, ns, true);
     }
-    first = false;
   }
-  mod.index();
 
-  // The classes: members (traits inlined) and methods; then the order of their declaration, a parent or an interface
-  // before the classes that use it.
-  for (ClassDecl &c : mod.classes) {
-    std::set<std::string> seen;
-    collect_members(mod, c, *c.node, seen);
-    std::set<std::string> own_methods;
-    for (const Node *m : c.members)
-      if (m->is("METHOD")) own_methods.insert(lower_ascii(m->str("name")));
+ private:
+  Module &mod_;
+
+  void use(const Node &u, NsCtx &ns, const std::string &prefix, const Node *outer) {
+    for (const Value *ev : u.list()) {
+      const Node &el = *N(*ev);
+      std::string name = el.str("name");
+      if (!prefix.empty()) name = prefix + "\\" + name;
+      if (!name.empty() && name[0] == '\\') name = name.substr(1);
+      std::string alias = el.get("alias").is_null() ? name.substr(name.rfind('\\') == std::string::npos ? 0 : name.rfind('\\') + 1)
+                                                    : el.str("alias");
+      // the kind: the element's flags in a group use, else the statement's
+      const Node &kn = el.flag("USE_FUNCTION") || el.flag("USE_CONST") || el.flag("USE_NORMAL") ? el : *outer;
+      if (kn.flag("USE_FUNCTION")) ns.functions[lower_ascii(alias)] = name;
+      else if (kn.flag("USE_CONST")) ns.consts[alias] = name;
+      else ns.classes[lower_ascii(alias)] = name;
+    }
+  }
+
+  void walk(const Value &v, const NsCtx *ns, bool top) {
+    const Node *n = N(v);
+    if (!n) return;
+    if (n->is("FUNC_DECL")) function(*n, ns, top);
+    else if (n->is("CLASS") && !n->flag("CLASS_ANONYMOUS")) klass(*n, ns, top);
+    for (const auto &kv : n->kids) walk(kv.second, ns, false);
+  }
+
+  void function(const Node &s, const NsCtx *ns, bool top) {
+    check_fn_flags(s);
+    mod_.decls.emplace_back();
+    FnDecl &f = mod_.decls.back();
+    f.kind = FnDecl::Function;
+    f.name = ns && !ns->ns.empty() ? ns->ns + "\\" + s.str("name") : s.str("name");
+    f.fname = f.name;
+    f.lname = lower_ascii(f.name);
+    f.ir = mod_.ir_name("fn_" + std::to_string(mod_.decls.size() - 1) + "_" + ir_safe(f.lname));
+    f.params = s.node("params");
+    f.stmts = s.get("stmts");
+    f.ret_type = s.get("returnType");
+    f.line = s.line;
+    f.hoist = top;
+    f.node = &s;
+    f.ns = ns;
+    if (!f.params) refuse("this function declaration", s.line);
+    f.byref = byref_mask(f.params);
+    mod_.fn_of_node[&s] = &f;
+  }
+
+  void klass(const Node &s, const NsCtx *ns, bool top) {
+    mod_.classes.emplace_back();
+    ClassDecl &c = mod_.classes.back();
+    c.name = s.str("name");
+    if (ns && !ns->ns.empty()) c.name = ns->ns + "\\" + c.name;
+    c.lname = lower_ascii(c.name);
+    c.idx = static_cast<int>(mod_.classes.size() - 1);
+    c.node = &s;
+    c.ns = ns;
+    c.hoist = top;
+    if (s.flag("CLASS_ABSTRACT")) c.flags |= PHPCLASS_ABSTRACT;
+    if (s.flag("CLASS_FINAL")) c.flags |= PHPCLASS_FINAL;
+    if (s.flag("CLASS_INTERFACE")) c.flags |= PHPCLASS_INTERFACE;
+    if (s.flag("CLASS_TRAIT")) c.flags |= PHPCLASS_TRAIT;
+    if (s.flag("CLASS_ENUM")) c.flags |= PHPCLASS_ENUM | PHPCLASS_FINAL;
+    if (s.flag("CLASS_READONLY")) c.flags |= PHPCLASS_READONLY;
+    c.backed = !s.get("type").is_null();
+    auto rn = [&](const Value &v) { return resolve_class_name(ns, N(v)->str("name"), N(v)); };
+    const Node *ext = s.node("extends");
+    if (ext && ext->is("NAME")) {
+      c.parent = rn(s.get("extends"));
+    } else if (ext && ext->is("NAME_LIST")) {
+      for (const Value *iv : ext->list()) c.ifaces.push_back(rn(*iv));
+    }
+    if (const Node *impl = s.node("implements"))
+      for (const Value *iv : impl->list()) c.ifaces.push_back(rn(*iv));
+    mod_.class_of_node[&s] = &c;
+    if (const Node *body = s.node("stmts"))
+      for (const Value *mv : body->list()) {
+        const Node *m = N(*mv);
+        if (!m) continue;
+        if (m->is("USE_TRAIT")) c.uses.push_back(m);
+        else if (m->is("METHOD") || m->is("PROP_GROUP") || m->is("CLASS_CONST_GROUP") || m->is("ENUM_CASE"))
+          c.members.push_back(m);
+        else refuse_node(*m);
+      }
     std::set<std::string> done;
     for (const Node *m : c.members) {
       if (!m->is("METHOD")) continue;
       std::string ln = lower_ascii(m->str("name"));
-      if (done.count(ln)) continue;  // a class's own method is before its traits' (collect_members order)
+      if (!done.insert(ln).second) refuse("redeclaring the method " + c.name + "::" + m->str("name"), m->line);
       if (ln == "__destruct") refuse("destructors (__destruct): the runtime never frees an object", m->line);
-      done.insert(ln);
       check_fn_flags(*m);
-      mod.methods.emplace_back();
-      FnDecl *f = &mod.methods.back();
+      mod_.methods.emplace_back();
+      FnDecl *f = &mod_.methods.back();
       f->kind = FnDecl::Method;
       f->fname = m->str("name");
       f->name = c.name + "::" + f->fname;
-      f->ir = "php_m_" + std::to_string(c.idx) + "_" + ln;
+      f->ir = mod_.ir_name("m_" + std::to_string(c.idx) + "_" + ir_safe(ln));
       f->params = m->node("params");
       f->stmts = m->get("stmts");
       f->ret_type = m->get("returnType");
       f->line = m->line;
       f->cls = &c;
+      f->ns = ns;
+      f->in_trait = c.flags & PHPCLASS_TRAIT;
       f->flags = modifier_flags(*m);
       f->is_static = f->flags & PHPM_STATIC;
       f->is_ctor = ln == "__construct";
@@ -2372,37 +2704,63 @@ std::string lower_module(const Node &file, const std::string &source_name) {
       c.methods.push_back(f);
     }
   }
+};
+
+}  // namespace
+
+std::string lower_module(const Node &file, const std::string &source_name, const std::string &id) {
+  if (!file.is("STMT_LIST")) throw std::runtime_error("the tree is not a file (STMT_LIST)");
+  Module mod;
+  mod.id = id;
+  {
+    char buf[PATH_MAX];
+    mod.file = realpath(source_name.c_str(), buf) ? std::string(buf) : source_name;
+  }
+  // declare(strict_types=...): only as the first statement (PHP's rule)
+  {
+    std::vector<const Value *> top = file.list();
+    if (!top.empty() && is_kind(*top[0], "DECLARE") && strict_types_ok(*N(*top[0])))
+      mod.strict_types = strict_types_of(*N(*top[0]));
+  }
+  mod.nss.emplace_back();
+  NsCtx *file_ns = &mod.nss.back();
+  Collector(mod).top(file, file_ns);
+  mod.index();
+
+  // Hoisting: a class at the top whose parent, interfaces and traits are the runtime's or other hoisted classes of the
+  // file (PHP declares the others when their statement runs); in an order that has each one's dependencies first.
+  std::map<std::string, ClassDecl *> top_classes;
+  for (ClassDecl &c : mod.classes)
+    if (c.hoist && !top_classes.emplace(c.lname, &c).second) c.hoist = false;
+  auto deps_of = [](const ClassDecl &c) {
+    std::vector<std::string> deps = c.ifaces;
+    if (!c.parent.empty()) deps.push_back(c.parent);
+    for (const Node *u : c.uses)
+      for (const Value *tv : N(u->get("traits"))->list()) deps.push_back(resolve_class_name(c.ns, N(*tv)->str("name"), N(*tv)));
+    return deps;
+  };
   std::vector<ClassDecl *> order;
   {
-    std::map<std::string, int> state;  // 1 visiting, 2 done
-    std::function<void(ClassDecl &)> visit = [&](ClassDecl &c) {
+    std::map<std::string, int> state;  // 1 visiting, 2 done, 3 not hoistable
+    std::function<bool(ClassDecl &)> visit = [&](ClassDecl &c) -> bool {
       int &st = state[c.lname];
-      if (st == 2) return;
-      if (st == 1) refuse("a class that extends itself (" + c.name + ")", c.node->line);
+      if (st == 2) return true;
+      if (st == 3 || st == 1) return false;
       st = 1;
-      std::vector<std::string> deps = c.ifaces;
-      if (!c.parent.empty()) deps.push_back(c.parent);
-      for (const std::string &d : deps) {
-        auto it = mod.class_by_name.find(lower_ascii(d));
-        if (it != mod.class_by_name.end()) visit(*it->second);
+      bool ok = true;
+      for (const std::string &d : deps_of(c)) {
+        auto it = top_classes.find(lower_ascii(d));
+        if (it != top_classes.end()) ok = visit(*it->second) && ok;
+        else ok = is_runtime_class(d) && ok;
       }
-      st = 2;
-      order.push_back(&c);
+      state[c.lname] = ok ? 2 : 3;
+      if (ok) order.push_back(&c);
+      return ok;
     };
-    for (ClassDecl &c : mod.classes) visit(c);
+    for (ClassDecl &c : mod.classes)
+      if (c.hoist) c.hoist = visit(c);
   }
-  // mod.classes in declaration order (the IR's registration walks it)
-  {
-    std::deque<ClassDecl> sorted;
-    std::map<const ClassDecl *, ClassDecl *> moved;
-    for (ClassDecl *c : order) sorted.push_back(*c);
-    mod.classes.swap(sorted);
-    mod.class_by_name.clear();
-    for (ClassDecl &c : mod.classes) {
-      mod.class_by_name[c.lname] = &c;
-      for (FnDecl *f : c.methods) f->cls = &c;
-    }
-  }
+  mod.hoisted_classes = order;
 
   std::ostringstream fns;
   for (FnDecl &f : mod.decls) {
@@ -2412,7 +2770,6 @@ std::string lower_module(const Node &file, const std::string &source_name) {
     fns << "\n" << g.lower(body);
   }
   for (ClassDecl &c : mod.classes) {
-    if (c.flags & PHPCLASS_TRAIT) continue;
     for (FnDecl *f : c.methods) {
       if (f->abstract) continue;
       Fn g(mod, f);
@@ -2422,12 +2779,15 @@ std::string lower_module(const Node &file, const std::string &source_name) {
     }
   }
   {
+    std::vector<const Value *> main_body;
+    for (const Value *sv : file.list()) main_body.push_back(sv);
     FnDecl main;
     main.kind = FnDecl::Main;
     main.name = "{main}";
-    main.ir = "php_main";
+    main.ir = "php_file_" + id;
+    main.ns = file_ns;
     Fn g(mod, &main);
-    fns << "\n" << g.lower(main_body, [](Fn &fn) { fn.declare_module(); });
+    fns << "\n" << g.lower(main_body, [](Fn &fn) { fn.file_prologue(); });
   }
   // the closures (lowering one may queue more)
   for (std::size_t i = 0; i < mod.closures.size(); ++i) {
@@ -2450,8 +2810,8 @@ std::string lower_module(const Node &file, const std::string &source_name) {
   out << "(global \"phprt_line\" int 4 4 (extern))\n";
   out << "(global \"phprt_caller_line\" int 4 4 (extern))\n";
   out << "(global \"phprt_scope\" (ptr char) 8 8 (extern))\n";
-  for (const ClassDecl &c : mod.classes)
-    out << "(global \"" << c.global() << "\" (ptr char) 8 8 (static) (init (zero 0 8)))\n";
+  for (const auto &kv : mod.class_slots)
+    out << "(global \"" << kv.second << "\" (ptr char) 8 8 (static) (init (zero 0 8)))\n";
   for (const std::string &s : mod.statics)
     out << "(global \"" << s << "\" (array 2 long) 16 8 (static) (init (zero 0 16)))\n";
   out << mod.data_text();

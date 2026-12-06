@@ -3,6 +3,7 @@
 # PHP=...). Every program is lowered to Path B IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb, assembled by
 # build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
 #   run/*.php      stdout and the exit status must equal php's.
+#   progs/*/       the same for a program of several files (main.php, with every *.php of the directory compiled in).
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
 #                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
@@ -44,6 +45,24 @@ for f in "$dir"/run/*.php; do
   n=$((n + 1))
   (cd "$dir/run" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
   (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
+  if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
+    echo "FAIL $base: status $gs (php $ws)"
+    diff "$work/$base.want" "$work/$base.got" | head -10
+    fail=1
+  fi
+done
+
+# progs/NAME/main.php: a program of several files (include, autoloading), every *.php under progs/NAME compiled in.
+for d in "$dir"/progs/*/; do
+  base=prog_$(basename "$d")
+  if ! "$root/scripts/php-build.sh" "$d/main.php" --root "$d" -o "$work/$base" 2> "$work/$base.err"; then
+    echo "FAIL $base: $(head -3 "$work/$base.err")"
+    fail=1
+    continue
+  fi
+  n=$((n + 1))
+  (cd "$d" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
+  (cd "$d" && ref main.php > "$work/$base.want" 2> /dev/null); ws=$?
   if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws)"
     diff "$work/$base.want" "$work/$base.got" | head -10
@@ -113,7 +132,7 @@ done
 "$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
 [ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
 drv
-"$root/nfcxx" "$dir/refused/namespace.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+"$root/nfcxx" "$dir/refused/generator.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
 { [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
 drv
 
