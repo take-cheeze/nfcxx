@@ -154,7 +154,7 @@ static size_t unit_len(Regex *r, PStr *s, size_t at) {
 
 /* The value of group I of the last match: a string, null, or [value, offset]. */
 static void group_value(PV *dst, PStr *s, PCRE2_SIZE *ov, uint32_t i, int flags) {
-  PV v;
+  PV v = {0};
   int unset = ov[2 * i] == PCRE2_UNSET;
   if (unset) {
     if (flags & PREG_UNMATCHED_AS_NULL) set_null(&v);
@@ -179,7 +179,7 @@ static PArr *match_array(Regex *r, PStr *s, int count, int flags) {
   PArr *a = new_arr(r->ncap * 2 + 1);
   uint32_t upto = (flags & PREG_UNMATCHED_AS_NULL) ? r->ncap : (uint32_t)count;
   for (uint32_t i = 0; i < upto; i++) {
-    PV v;
+    PV v = {0};
     if (i < (uint32_t)count) {
       group_value(&v, s, ov, i, flags);
     } else {
@@ -187,7 +187,7 @@ static PArr *match_array(Regex *r, PStr *s, int count, int flags) {
       group_value(&v, s, unset, 0, flags);
     }
     if (r->names && r->names[i]) *arr_set_cstr(a, r->names[i]->s) = pv_copy(&v);
-    PV k;
+    PV k = {0};
     set_long(&k, i);
     *arr_lookup_w(a, &k) = v;
   }
@@ -213,7 +213,7 @@ static void preg_match_impl(PV *r, PV *args, int nargs, int global) {
   if (off > s->len) {
     preg_error = 1;
     if (nargs > 2) {
-      PV e;
+      PV e = {0};
       set_parr(&e, new_arr(1));
       set_out(&args[2], e);
     }
@@ -229,7 +229,7 @@ static void preg_match_impl(PV *r, PV *args, int nargs, int global) {
     int rc = regex_exec(re, s, (size_t)off, 0);
     if (rc < 0 && rc != PCRE2_ERROR_NOMATCH) {
       if (nargs > 2) {
-        PV e;
+        PV e = {0};
         set_parr(&e, new_arr(1));
         set_out(&args[2], e);
       }
@@ -237,7 +237,7 @@ static void preg_match_impl(PV *r, PV *args, int nargs, int global) {
       return;
     }
     if (nargs > 2) {
-      PV m;
+      PV m = {0};
       set_parr(&m, rc > 0 ? match_array(re, s, rc, sub_flags) : new_arr(1));
       set_out(&args[2], m);
     }
@@ -273,7 +273,7 @@ static void preg_match_impl(PV *r, PV *args, int nargs, int global) {
     PCRE2_SIZE *ov = pcre2_get_ovector_pointer(mdata);
     if (sets) {
       for (uint32_t i = 0; i < re->ncap; i++) {
-        PV v;
+        PV v = {0};
         if (i < (uint32_t)rc) {
           group_value(&v, s, ov, i, sub_flags);
         } else {
@@ -290,14 +290,14 @@ static void preg_match_impl(PV *r, PV *args, int nargs, int global) {
     opts = mstart == mend ? PCRE2_NOTEMPTY_ATSTART | PCRE2_ANCHORED : 0;
   }
   if (nargs > 2) {
-    PV m;
+    PV m = {0};
     if (sets) {
       PArr *a = new_arr(re->ncap * 2 + 1);
       for (uint32_t i = 0; i < re->ncap; i++) {
-        PV v;
+        PV v = {0};
         set_parr(&v, sets[i]);
         if (re->names && re->names[i]) *arr_set_cstr(a, re->names[i]->s) = pv_copy(&v);
-        PV k;
+        PV k = {0};
         set_long(&k, i);
         *arr_lookup_w(a, &k) = v;
       }
@@ -376,7 +376,7 @@ static PStr *replace_one(Regex *re, PStr *s, PStr *rep, PCall *cb, int cb_flags,
     size_t mstart = ov[0], mend = ov[1];
     buf_put(&b, s->s + last_end, (int64_t)(mstart - last_end));
     if (cb) {
-      PV m, res;
+      PV m = {0}, res = {0};
       set_parr(&m, match_array(re, s, rc, cb_flags));
       memset(&res, 0, sizeof res);
       phprt_call(cb, &res, &m, 1);
@@ -407,7 +407,7 @@ static void preg_replace_impl(PV *r, PV *args, int nargs, int callback) {
     fatalf("TypeError", "preg_replace(): Argument #1 ($pattern) must be of type array when argument #2 ($replacement) is an array, string given");
   int nsubj = subj->tag == PHP_ARRAY ? (int)arr(subj)->n : 1;
   PArr *out = subj->tag == PHP_ARRAY ? new_arr(nsubj + 1) : NULL;
-  PV result;
+  PV result = {0};
   set_null(&result);
   for (int si = 0; si < nsubj; si++) {
     PStr *s;
@@ -456,7 +456,7 @@ static void preg_replace_impl(PV *r, PV *args, int nargs, int callback) {
   }
   if (out) set_parr(&result, out);
   if (nargs > 4) {
-    PV c;
+    PV c = {0};
     set_long(&c, count);
     set_out(&args[4], c);
   }
@@ -464,7 +464,7 @@ static void preg_replace_impl(PV *r, PV *args, int nargs, int callback) {
 }
 
 static void split_piece(PArr *a, PStr *s, size_t from, size_t to, int offsets) {
-  PV v;
+  PV v = {0};
   set_pstr(&v, new_str(s->s + from, (int64_t)(to - from)));
   if (offsets) {
     PArr *pair = new_arr(2);

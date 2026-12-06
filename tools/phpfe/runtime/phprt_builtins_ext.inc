@@ -244,7 +244,7 @@ static void do_unpack(PV *r, PV *args, int nargs) {
       int fbig = size ? big : (c == 'G' || c == 'E');
       uint64_t u = 0;
       for (int q = 0; q < fsize; q++) u |= (uint64_t)p[fbig ? fsize - 1 - q : q] << (8 * q);
-      PV v;
+      PV v = {0};
       if (size) {
         int64_t x = (int64_t)u;
         if (c == 'c') x = (int8_t)u;
@@ -264,7 +264,7 @@ static void do_unpack(PV *r, PV *args, int nargs) {
       char key[160];
       if (times > 1 || star || cnt > 1) snprintf(key, sizeof key, "%s%lld", name, (long long)(k + 1));
       else snprintf(key, sizeof key, "%s", name[0] ? name : "1");
-      PV kv;
+      PV kv = {0};
       set_pstr(&kv, cstr(key));
       PV nk = norm_key(&kv);
       *arr_lookup_w(a, &nk) = v;
@@ -567,7 +567,7 @@ static PArr *scan_str(const char *s, int64_t len, const char *f, int *matched_al
         }
       }
     }
-    PV v;
+    PV v = {0};
     set_null(&v);
     if (conv == 'n') {
       if (!suppress) set_long(arr_append(out), i);
@@ -795,7 +795,7 @@ static void do_proc_open(PV *r, PV *args, int nargs) {
     if (fds[i][2] < 0) continue;
     FILE *f = fdopen(fds[i][2], modes[i] == 'w' ? "w" : "r");
     setvbuf(f, NULL, _IONBF, 0);
-    PV k;
+    PV k = {0};
     set_long(&k, fds[i][0]);
     PRes *res = phprt_new_res(arr_lookup_w(pa, &k), f, NULL);
     res->pipe = 1;
@@ -1401,9 +1401,9 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       PArr *cargs = nargs > 2 && deref(&args[2])->tag == PHP_ARRAY ? arr(deref(&args[2])) : NULL;
       int64_t n = 0;
       for (int64_t e = 0; e < items->n; e++) {
-        PV ret;
+        PV ret = {0};
         memset(&ret, 0, sizeof ret);
-        PV list;
+        PV list = {0};
         if (cargs) set_parr(&list, cargs);
         else set_parr(&list, new_arr(0));
         phprt_call_spread(&c, &ret, &list);
@@ -1416,7 +1416,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_JSON_VALIDATE: {
       PV a[1];
       a[0] = args[0];
-      PV out;
+      PV out = {0};
       memset(&out, 0, sizeof out);
       json_builtin(B_JSON_DECODE, &out, a, 1);
       int ok = json_error == 0;
@@ -1464,7 +1464,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       for (int c = 0; c < 256; c++) {
         if (mode == 1 && !counts[c]) continue;
         if (mode == 2 && counts[c]) continue;
-        PV k;
+        PV k = {0};
         set_long(&k, c);
         set_long(arr_lookup_w(a, &k), counts[c]);
       }
@@ -1810,7 +1810,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       /* from the class's Reflection array: its traits */
       PArr *a = new_arr(4);
       if (c->refl) {
-        PV info;
+        PV info = {0};
         if (phprt_unserialize(c->refl, (int64_t)strlen(c->refl), &info) && info.tag == PHP_ARRAY) {
           int64_t e = arr_find_cstr(arr(&info), "traits");
           if (e >= 0 && arr(&info)->vals[e].tag == PHP_ARRAY) {
@@ -2088,7 +2088,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       set_long(arr_set_cstr(a, "yday"), tm.tm_yday);
       set_pstr(arr_set_cstr(a, "weekday"), cstr(days[tm.tm_wday]));
       set_pstr(arr_set_cstr(a, "month"), cstr(months[tm.tm_mon]));
-      PV z;
+      PV z = {0};
       set_long(&z, 0);
       set_long(arr_lookup_w(a, &z), ts);
       set_parr(r, a);

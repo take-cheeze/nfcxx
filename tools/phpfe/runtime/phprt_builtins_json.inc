@@ -206,7 +206,7 @@ static int json_value(Buf *b, const PV *v0, int64_t flags, int depth) {
       PObj *o = obj(v);
       if (instance_of_class(o->cls, find_class("JsonSerializable", 16))) {
         PCall c;
-        PV r;
+        PV r = {0};
         memset(&r, 0, sizeof r);
         phprt_resolve_method(&c, v, "jsonSerialize", NULL);
         phprt_call(&c, &r, NULL, 0);
@@ -351,7 +351,7 @@ static int jp_value(JP *p, PV *out) {
     } else {
       for (;;) {
         jp_ws(p);
-        PV key, val;
+        PV key = {0}, val = {0};
         if (obj_) {
           if (p->s >= p->end || *p->s != '"') {
             json_error = 4;
@@ -483,7 +483,7 @@ static void json_fail(PV *r, int64_t flags) {
     PObj *o = new_obj(find_class("JsonException", 13));
     set_pstr(arr_set_cstr(o->props, "message"), cstr(json_msg(code)));
     set_long(arr_set_cstr(o->props, "code"), code);
-    PV v;
+    PV v = {0};
     set_pobj(&v, o);
     phprt_throw(&v);
   }
@@ -525,7 +525,7 @@ int phprt_user_error(int level, const char *msg) {
     in_error_handler = 0;
     phprt_file = file;
     phprt_line = line;
-    PV e;
+    PV e = {0};
     memset(&e, 0, sizeof e);
     phprt_exc_take(&e);
     phprt_throw(&e);
@@ -545,7 +545,7 @@ int phprt_user_exception(PObj *o) {
   set_null(&exception_handler);
   PCall c;
   phprt_resolve_callable(&c, &h);
-  PV arg, r;
+  PV arg = {0}, r = {0};
   set_pobj(&arg, o);
   memset(&r, 0, sizeof r);
   phprt_call(&c, &r, &arg, 1);
@@ -582,7 +582,7 @@ static int json_builtin(int id, PV *r, PV *args, int nargs) {
         return 1;
       }
       JP p = {s->s, s->s + s->len, assoc, 0, (int)depth, flags};
-      PV v;
+      PV v = {0};
       memset(&v, 0, sizeof v);
       if (jp_value(&p, &v)) {
         jp_ws(&p);

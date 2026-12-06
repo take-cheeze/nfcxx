@@ -217,11 +217,11 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       while ((de = readdir(d))) set_pstr(arr_append(a), cstr(de->d_name));
       closedir(d);
       set_parr(r, a);
-      PV fn;
+      PV fn = {0};
       set_pstr(&fn, cstr(nargs > 1 && get_long(deref(&args[1])) == 1 ? "rsort" : "sort"));
       PCall c;
       phprt_resolve_callable(&c, &fn);
-      PV ref, res;
+      PV ref = {0}, res = {0};
       memset(&ref, 0, sizeof ref);
       phprt_make_ref(&ref, r);
       phprt_call(&c, &res, &ref, 1);
@@ -317,7 +317,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       else set_pstr(r, cstr(dflt));
       if (id == B_INI_SET) {
         const PV *v = deref(&args[1]);
-        PV s;
+        PV s = {0};
         if (v->tag == PHP_TRUE || v->tag == PHP_FALSE) set_pstr(&s, cstr(v->tag == PHP_TRUE ? "1" : ""));
         else if (v->tag == PHP_NULL) set_pstr(&s, cstr(""));
         else set_pstr(&s, to_str(v));

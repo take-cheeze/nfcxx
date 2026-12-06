@@ -150,7 +150,7 @@ static PArr *iter_entries(const PV *v, const char *fn, int keys) {
   const PV *x = deref(v);
   if (x->tag == PHP_ARRAY) return arr(x);
   if (x->tag == PHP_OBJECT) {
-    PV iter, pos, key, val;
+    PV iter = {0}, pos = {0}, key = {0}, val = {0};
     PArr *a = new_arr(4);
     phprt_fe_reset(&iter, &pos, x);
     memset(&key, 0, sizeof key);
@@ -227,7 +227,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
           if (e < as[i]->n) cargs[i - 1] = pv_copy(&as[i]->vals[e]);
           else set_null(&cargs[i - 1]);
         }
-        PV res;
+        PV res = {0};
         if (has_cb) {
           cb_call(&c, &res, cargs, nargs - 1);
         } else {
@@ -275,7 +275,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       PArr *a = arg_array(&args[0], "array_reduce", 1, "array");
       PCall c;
       phprt_resolve_callable(&c, &args[1]);
-      PV acc;
+      PV acc = {0};
       if (nargs > 2) acc = pv_copy(&args[2]);
       else set_null(&acc);
       for (int64_t e = 0; e < a->n; e++) {
@@ -356,7 +356,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FUNCTION_EXISTS: {
       PCall c;
       extern int resolve_callable_quiet(PCall *c, const PV *callable, PClass *scope);
-      PV name;
+      PV name = {0};
       set_pstr(&name, to_str(&args[0]));
       set_bool(r, !strstr(str(&name)->s, "::") && resolve_callable_quiet(&c, &name, NULL));
       return 1;
@@ -484,7 +484,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
         return 1;
       }
       extern int constant_lookup(const char *name, PV *out);
-      PV v;
+      PV v = {0};
       int found = constant_lookup(n->s, &v);
       if (id == B_DEFINED) set_bool(r, found);
       else if (found) *r = v;
@@ -513,7 +513,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       PArr *o = new_arr(a->n + 1);
       PArr *seen = new_arr(a->n + 1);
       for (int64_t e = 0; e < a->n; e++) {
-        PV k;
+        PV k = {0};
         set_pstr(&k, to_str(&a->vals[e]));
         if (arr_find(seen, &k) >= 0) continue;
         set_null(arr_lookup_w(seen, &k));
@@ -542,7 +542,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       if (n < 0) phprt_fatal("ValueError", "array_fill(): Argument #2 ($count) must be greater than or equal to 0");
       PArr *o = new_arr(n + 1);
       for (int64_t i = 0; i < n; i++) {
-        PV k;
+        PV k = {0};
         set_long(&k, start + i);
         *arr_lookup_w(o, &k) = pv_copy(&args[2]);
       }
@@ -569,7 +569,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
         phprt_fatal("ValueError", "array_combine(): Argument #1 ($keys) and argument #2 ($values) must have the same number of elements");
       PArr *o = new_arr(k->n + 1);
       for (int64_t e = 0; e < k->n; e++) {
-        PV key;
+        PV key = {0};
         const PV *kv = deref(&k->vals[e]);
         if (kv->tag == PHP_LONG) key = *kv;
         else {
@@ -588,7 +588,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       PArr *o = new_arr(a->n + 1);
       for (int64_t e = 0; e < a->n; e++) {
         const PV *row = deref(&a->vals[e]);
-        PV val, key;
+        PV val = {0}, key = {0};
         int has_val = 0, has_key = 0;
         if (row->tag == PHP_ARRAY) {
           if (col->tag == PHP_NULL) {

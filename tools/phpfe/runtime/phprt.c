@@ -94,6 +94,9 @@ const PV phprt_null_value = {PHP_NULL, 0, 0};
 
 PStr *new_str(const char *s, int64_t len) {
   PStr *p = xalloc(sizeof(PStr) + (size_t)len + 1);
+  p->s = (char *)(p + 1);
+  p->buf = NULL;
+  p->shared = 0;
   p->len = len;
   if (len) memcpy(p->s, s, (size_t)len);
   p->s[len] = 0;
@@ -121,6 +124,7 @@ void phprt_frame_init(PV *frame, int n) { memset(frame, 0, sizeof(PV) * (size_t)
 PV pv_copy(const PV *v) {
   PV t = *deref(v);
   if (t.tag == PHP_ARRAY) arr(&t)->rc++;
+  else if (t.tag == PHP_STRING) str(&t)->shared = 1;
   return t;
 }
 
@@ -220,7 +224,7 @@ PV *arr_lookup_w(PArr *a, const PV *k) {
 }
 
 PV *arr_append(PArr *a) {
-  PV k;
+  PV k = {0};
   if (a->next == INT64_MAX) phprt_fatal("Error", "Cannot add element to the array as the next element is already occupied");
   set_long(&k, a->next == INT64_MIN ? 0 : a->next);
   int64_t e = arr_insert(a, &k); /* before reading a->vals: the insert may move it */
@@ -246,7 +250,7 @@ PArr *arr_copy(const PArr *s) {
 }
 
 int64_t arr_find_cstr(const PArr *a, const char *s) {
-  PV k;
+  PV k = {0};
   PStr *t = cstr(s);
   set_pstr(&k, t);
   int64_t e = arr_find(a, &k);
@@ -255,7 +259,7 @@ int64_t arr_find_cstr(const PArr *a, const char *s) {
 }
 
 PV *arr_set_cstr(PArr *a, const char *s) {
-  PV k;
+  PV k = {0};
   set_pstr(&k, cstr(s));
   return arr_lookup_w(a, &k);
 }
@@ -282,7 +286,7 @@ static int canonical_long(const char *s, int64_t len, int64_t *out) {
 
 PV norm_key(const PV *k0) {
   const PV *k = deref(k0);
-  PV r;
+  PV r = {0};
   switch (k->tag) {
     case PHP_LONG: return *k;
     case PHP_STRING: {
@@ -339,7 +343,7 @@ void phprt_array_spread(PV *a, const PV *src) {
   src = deref(src);
   a = W(a);
   if (src->tag == PHP_OBJECT) {
-    PV it, pos, k, v;
+    PV it = {0}, pos = {0}, k = {0}, v = {0};
     memset(&it, 0, sizeof it);
     memset(&pos, 0, sizeof pos);
     memset(&k, 0, sizeof k);
@@ -491,7 +495,7 @@ void phprt_dim_r(PV *dst, const PV *c0, const PV *key, int quiet) {
     return;
   }
   if (c->tag == PHP_OBJECT) {
-    PV r;
+    PV r = {0};
     /* ?? asks offsetExists first */
     if (quiet && array_access(obj(c), "offsetExists", &r, key, 1) && !phprt_truthy(&r)) {
       set_null(dst);
@@ -510,9 +514,9 @@ void phprt_dim_r(PV *dst, const PV *c0, const PV *key, int quiet) {
 
 int phprt_isset_dim(const PV *c0, const PV *key) {
   const PV *c = deref(c0);
-  PV t;
+  PV t = {0};
   if (c->tag == PHP_OBJECT) {
-    PV r;
+    PV r = {0};
     return array_access(obj(c), "offsetExists", &r, key, 1) && phprt_truthy(&r);
   }
   if (c->tag != PHP_ARRAY && c->tag != PHP_STRING) return 0;
@@ -541,7 +545,7 @@ void phprt_fe_reset(PV *iter, PV *pos, const PV *subject) {
     PObj *o = obj(s);
     PClass *agg = find_class("IteratorAggregate", 17), *it = find_class("Iterator", 8);
     while (instance_of_class(o->cls, agg)) {
-      PV r;
+      PV r = {0};
       PCall c;
       phprt_resolve_method(&c, s, "getIterator", NULL);
       phprt_call(&c, &r, NULL, 0);
@@ -602,7 +606,7 @@ static void iter_call(PV *it, const char *m, PV *ret) {
 
 int phprt_fe_fetch(PV *iter, PV *pos, PV *key, PV *val) {
   if (iter->tag == PHP_OBJECT) {
-    PV r;
+    PV r = {0};
     iter_call(iter, pos->v == 0 ? "rewind" : "next", &r);
     pos->v = 1;
     iter_call(iter, "valid", &r);
@@ -760,7 +764,7 @@ int numeric_str(const char *s, int64_t len, int64_t *l, double *d, int *trailing
  * raises the TypeError of the operator OPNAME with the other operand OTHER. */
 static PV to_number_op(const PV *v0, const char *opname, const PV *a, const PV *b) {
   const PV *v = deref(v0);
-  PV r;
+  PV r = {0};
   switch (v->tag) {
     case PHP_LONG:
     case PHP_DOUBLE: return *v;
@@ -964,10 +968,35 @@ int identical(const PV *a0, const PV *b0) {
 
 PStr *concat(const PStr *a, const PStr *b) {
   PStr *p = xalloc(sizeof(PStr) + (size_t)(a->len + b->len) + 1);
+  p->s = (char *)(p + 1);
+  p->buf = NULL;
+  p->shared = 0;
   p->len = a->len + b->len;
   memcpy(p->s, a->s, (size_t)a->len);
   memcpy(p->s + a->len, b->s, (size_t)b->len);
   p->s[p->len] = 0;
+  return p;
+}
+
+/* A .= B: in place when A's bytes end its buffer and no other value holds A, else into a new buffer with room to
+ * grow (so a loop of .= copies each byte a bounded number of times). */
+static PStr *append(PStr *a, const PStr *b) {
+  int64_t n = a->len + b->len;
+  PBuf *f = a->buf;
+  if (!(f && !a->shared && a->len == f->used && n + 1 <= f->cap)) {
+    int64_t cap = n + 1 < 64 ? 64 : (n + 1) * 2;
+    f = xalloc(sizeof(PBuf) + (size_t)cap);
+    f->cap = cap;
+    memcpy(f->data, a->s, (size_t)a->len);
+  }
+  memcpy(f->data + a->len, b->s, (size_t)b->len);
+  f->data[n] = 0;
+  f->used = n;
+  PStr *p = xalloc(sizeof(PStr));
+  p->len = n;
+  p->s = f->data;
+  p->buf = f;
+  p->shared = 0;
   return p;
 }
 
@@ -1032,7 +1061,7 @@ static int64_t int_operand(const PV *v, int op, const PV *a, const PV *b) {
 }
 
 void phprt_binop(int op, PV *dst, const PV *a, const PV *b) {
-  PV r;
+  PV r = {0};
   switch (op) {
     case PHPOP_ADD:
     case PHPOP_SUB:
@@ -1081,7 +1110,19 @@ void phprt_binop(int op, PV *dst, const PV *a, const PV *b) {
       pow_op(&r, x, y);
       break;
     }
-    case PHPOP_CONCAT: set_pstr(&r, concat(to_str(a), to_str(b))); break;
+    case PHPOP_CONCAT:
+      /* `$s .= x` (the destination is the left operand): appended in place when it can be */
+      if (dst == a && deref(a)->tag == PHP_STRING && deref(b)->tag == PHP_STRING) {
+        set_pstr(&r, append(str(deref(a)), str(deref(b))));
+        break;
+      }
+      if (dst == a && deref(a)->tag == PHP_STRING) {
+        PStr *bs = to_str(b);
+        set_pstr(&r, append(str(deref(a)), bs));
+        break;
+      }
+      set_pstr(&r, concat(to_str(a), to_str(b)));
+      break;
     case PHPOP_BAND:
     case PHPOP_BOR:
     case PHPOP_BXOR: {
@@ -1132,11 +1173,11 @@ static PArr *to_array(const PV *v) {
 
 void phprt_unop(int op, PV *dst, const PV *a0) {
   const PV *a = deref(a0);
-  PV r;
+  PV r = {0};  /* phprt_binop writes it through W(), which reads the tag */
   switch (op) {
     case PHPOP_NEG:
     case PHPOP_PLUS: {
-      PV m;
+      PV m = {0};
       set_long(&m, op == PHPOP_NEG ? -1 : 1);
       phprt_binop(PHPOP_MUL, &r, a, &m);
       break;
@@ -1231,7 +1272,7 @@ void phprt_incdec(int op, PV *var, PV *dst) {
       int64_t l;
       double d;
       int k = numeric_str(str(&old)->s, str(&old)->len, &l, &d, NULL);
-      PV n, one;
+      PV n = {0}, one = {0};
       if (k == 2) set_long(&n, l);
       else if (k == 1) set_double(&n, d);
       if (k) {
@@ -1957,7 +1998,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_ext.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
-  PV r;
+  PV r = {0};
   set_null(&r);
   if (more_builtin(id, &r, args, nargs)) {
     *W(ret) = r;
@@ -2203,7 +2244,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         /* the keys of the values == (=== when STRICT) to the search value */
         int strict = nargs > 2 && phprt_truthy(&args[2]);
         for (int64_t e = 0; e < a->n; e++) {
-          PV t;
+          PV t = {0};
           phprt_binop(strict ? PHPOP_IDENTICAL : PHPOP_EQ, &t, &a->vals[e], &args[1]);
           if (phprt_truthy(&t)) phprt_assign(arr_append(o), &a->keys[e]);
         }
@@ -2243,7 +2284,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       for (int64_t e = 0; e < a->n; e++) {
         const PV *v = deref(&a->vals[e]);
         if (v->tag == PHP_ARRAY) continue;
-        PV n;
+        PV n = {0};
         if (v->tag == PHP_LONG || v->tag == PHP_DOUBLE) n = *v;
         else if (v->tag == PHP_DOUBLE) n = *v;
         else {

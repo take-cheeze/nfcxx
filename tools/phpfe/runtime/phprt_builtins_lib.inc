@@ -46,7 +46,7 @@ static void merge_into(PArr *dst, PArr *src, int recursive) {
     if (t->tag != PHP_ARRAY) {
       PArr *w = new_arr(4);
       phprt_assign(arr_append(w), t);
-      PV nv;
+      PV nv = {0};
       set_parr(&nv, w);
       *t = nv;
     }
@@ -967,7 +967,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       int has_dir = memchr(p->s, '/', (size_t)p->len) != NULL;
       if ((opt & 1) && has_dir) set_pstr(arr_set_cstr(a, "dirname"), dir);
       else if ((opt & 1) && p->len) set_pstr(arr_set_cstr(a, "dirname"), cstr("."));
-      PV base;
+      PV base = {0};
       basename_of(&base, p, NULL);
       if (opt & 2) *arr_set_cstr(a, "basename") = base;
       const char *bs = str(&base)->s, *dot = strrchr(bs, '.');
@@ -1146,7 +1146,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
             buf_put(&kb, prefix->s, prefix->len);
             PStr *ks = to_str(&a->keys[e]);
             buf_put(&kb, ks->s, ks->len);
-            PV k;
+            PV k = {0};
             set_pstr(&k, buf_str(&kb));
             *arr_lookup_w(c, &k) = a->vals[e];
           } else {
@@ -1166,7 +1166,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       cargs[n++] = *deref(&args[0]);
       for (int64_t e = 0; e < a->n; e++)
         if (a->vals[e].tag != PHP_UNDEF) cargs[n++] = *deref(&a->vals[e]);
-      PV fn;
+      PV fn = {0};
       set_pstr(&fn, cstr("sprintf"));
       PCall c;
       phprt_resolve_callable(&c, &fn);
@@ -1194,7 +1194,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_KEY_EXISTS: {
-      PV fn;
+      PV fn = {0};
       set_pstr(&fn, cstr("array_key_exists"));
       PCall c;
       phprt_resolve_callable(&c, &fn);
@@ -1242,10 +1242,10 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
         while (i < s->len && (isalpha((unsigned char)s->s[i]) || s->s[i] == '\'' || s->s[i] == '-')) i++;
         if (i > st) {
           count++;
-          PV w;
+          PV w = {0};
           set_pstr(&w, new_str(s->s + st, i - st));
           if (fmt == 2) {
-            PV k;
+            PV k = {0};
             set_long(&k, st);
             *arr_lookup_w(a, &k) = w;
           } else {
@@ -1410,7 +1410,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
         subject = buf_str(&b);
       }
       if (nargs > 3) {
-        PV c;
+        PV c = {0};
         set_long(&c, count);
         phprt_assign(W(&args[3]), &c);
       }

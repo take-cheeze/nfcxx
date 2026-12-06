@@ -192,7 +192,7 @@ void phprt_yield(PV *dst, const PV *key, const PV *value) {
   }
   if (value) g->value = pv_copy(value);
   else set_null(&g->value);
-  PV sent;
+  PV sent = {0};
   set_null(&sent);
   gen_suspend(g, &sent);
   phprt_assign(dst, &sent);
@@ -219,7 +219,7 @@ void phprt_yield_from(PV *dst, const PV *src) {
     while (in->state != GEN_DONE) {
       g->key = pv_copy(&in->key);
       g->value = pv_copy(&in->value);
-      PV sent;
+      PV sent = {0};
       set_null(&sent);
       /* an exception thrown into the outer generator goes into the inner one */
       int n = nhandlers - g->base;
@@ -255,7 +255,7 @@ void phprt_yield_from(PV *dst, const PV *src) {
     return;
   }
   if (s->tag == PHP_OBJECT && instance_of_class(obj(s)->cls, lookup_class("Traversable", 11))) {
-    PV it, pos, k, v;
+    PV it = {0}, pos = {0}, k = {0}, v = {0};
     set_null(&k);
     set_null(&v);
     phprt_fe_reset(&it, &pos, s);

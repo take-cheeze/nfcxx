@@ -27,7 +27,7 @@ PRes *phprt_new_res(PV *dst, FILE *fp, void *dir) {
 
 /* STDIN, STDOUT and STDERR: resources 1, 2 and 3 */
 void phprt_init_std_streams(void) {
-  PV v;
+  PV v = {0};
   phprt_new_res(&v, stdin, NULL)->std = 1;
   phprt_define("STDIN", &v);
   phprt_new_res(&v, stdout, NULL)->std = 1;
@@ -194,11 +194,11 @@ static void ser(Buf *b, const PV *v0, int depth) {
   buf_puts(b, t);
   buf_put(b, c->name->s, c->name->len);
   buf_puts(b, "\":");
-  PV self;
+  PV self = {0};
   set_pobj(&self, o);
   PCall call;
   if (has_method(c, "__serialize")) {
-    PV r;
+    PV r = {0};
     phprt_resolve_method(&call, &self, "__serialize", NULL);
     phprt_call(&call, &r, NULL, 0);
     const PV *d = deref(&r);
@@ -208,7 +208,7 @@ static void ser(Buf *b, const PV *v0, int depth) {
   }
   PArr *props = obj_props_array(o, NULL, 1);
   if (has_method(c, "__sleep")) {
-    PV r;
+    PV r = {0};
     phprt_resolve_method(&call, &self, "__sleep", NULL);
     phprt_call(&call, &r, NULL, 0);
     const PV *d = deref(&r);
@@ -272,7 +272,7 @@ int phprt_unserialize(const char *s, int64_t len, PV *out) {
 
 static int unser_props(Unser *u, PArr *a, int64_t n) {
   for (int64_t i = 0; i < n; i++) {
-    PV k, v;
+    PV k = {0}, v = {0};
     if (!unser(u, &k) || (k.tag != PHP_LONG && k.tag != PHP_STRING)) return 0;
     if (!unser(u, &v)) return 0;
     *arr_lookup_w(a, &k) = v;
@@ -367,11 +367,11 @@ static int unser(Unser *u, PV *out) {
       PArr *data = new_arr(np + 1);
       if (!unser_props(u, data, np)) return 0;
       PObj *o = new_obj(c);
-      PV self;
+      PV self = {0};
       set_pobj(&self, o);
       if (has_method(c, "__unserialize")) {
         PCall call;
-        PV a, r;
+        PV a = {0}, r = {0};
         set_parr(&a, data);
         phprt_resolve_method(&call, &self, "__unserialize", NULL);
         phprt_call(&call, &r, &a, 1);
@@ -391,7 +391,7 @@ static int unser(Unser *u, PV *out) {
         }
         if (has_method(c, "__wakeup")) {
           PCall call;
-          PV r;
+          PV r = {0};
           phprt_resolve_method(&call, &self, "__wakeup", NULL);
           phprt_call(&call, &r, NULL, 0);
         }
@@ -1178,7 +1178,7 @@ static void parse_str_pair(PArr *out, PStr *k, PV *v) {
     free(base);
     return;
   }
-  PV key;
+  PV key = {0};
   set_pstr(&key, cstr(base));
   free(base);
   PArr *cur = out;
@@ -1198,7 +1198,7 @@ static void parse_str_pair(PArr *out, PStr *k, PV *v) {
     if (rb == p + 1) {
       slot = arr_append(cur);
     } else {
-      PV sk;
+      PV sk = {0};
       set_pstr(&sk, new_str(p + 1, rb - p - 1));
       PV nk2 = norm_key(&sk);
       slot = arr_lookup_w(cur, &nk2);
@@ -1547,7 +1547,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       if (d->tag != PHP_STRING) d = &(PV){0};
       PStr *s = to_str(deref(&args[0]));
       Unser u = {s->s, s->s, s->s + s->len, 0};
-      PV out;
+      PV out = {0};
       set_null(&out);
       if (s->len == 0 || !unser(&u, &out)) {
         if (s->len) noticef("unserialize(): Error at offset %lld of %lld bytes", (long long)(u.p - s->s), (long long)s->len);
@@ -1832,7 +1832,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_SIZEOF:
     case B_JOIN: {
-      PV fn;
+      PV fn = {0};
       set_pstr(&fn, cstr(id == B_SIZEOF ? "count" : "implode"));
       PCall c;
       phprt_resolve_callable(&c, &fn);
@@ -1978,13 +1978,13 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         const char *eq = memchr(p, '=', (size_t)(pe - p));
         if (pe > p) {
           PStr *k = url_decode(new_str(p, (eq ? eq : pe) - p), 0);
-          PV v;
+          PV v = {0};
           set_pstr(&v, eq ? url_decode(new_str(eq + 1, pe - eq - 1), 0) : cstr(""));
           parse_str_pair(out, k, &v);
         }
         p = amp ? amp + 1 : end;
       }
-      PV res;
+      PV res = {0};
       set_parr(&res, out);
       phprt_assign(&args[1], &res);
       set_null(r);
@@ -2253,7 +2253,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       while (z > a && isspace((unsigned char)s->s[z - 1])) z--;
       PStr *t = new_str(s->s + a, z - a);
       int ok = 0;
-      PV out;
+      PV out = {0};
       switch (filter) {
         case 257: { /* FILTER_VALIDATE_INT */
           const char *p = t->s;

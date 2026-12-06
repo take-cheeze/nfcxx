@@ -406,7 +406,7 @@ void phprt_include(PV *dst, const PV *pathv, int kind, PV *symtab, PObj *self, P
   } else if (!cur_symtab) {
     cur_symtab = globals_table();
   }
-  PV r;
+  PV r = {0};
   memset(&r, 0, sizeof r);
   fn(&r, NULL, 0, self, scope);
   cur_symtab = save_tab;
@@ -424,7 +424,7 @@ void phprt_init_globals(int argc, char **argv, const char *script) {
     /* PHP_BINARY: the program itself, which stands in for the php that would run it */
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    PV b;
+    PV b = {0};
     set_pstr(&b, n > 0 ? new_str(exe, n) : cstr(""));
     phprt_define("PHP_BINARY", &b);
   }
@@ -435,7 +435,7 @@ void phprt_init_globals(int argc, char **argv, const char *script) {
   for (char **e = environ; e && *e; e++) {
     const char *eq = strchr(*e, '=');
     if (!eq) continue;
-    PV k;
+    PV k = {0};
     set_pstr(&k, new_str(*e, eq - *e));
     set_pstr(arr_lookup_w(env, &k), cstr(eq + 1));
     set_pstr(arr_lookup_w(server, &k), cstr(eq + 1));
@@ -462,7 +462,7 @@ void phprt_init_globals(int argc, char **argv, const char *script) {
 
 /* The program: runs the entry file with the global variables. */
 void phprt_run_main(const char *path) {
-  PV p, r;
+  PV p = {0}, r = {0};
   set_pstr(&p, cstr(path));
   memset(&r, 0, sizeof r);
   cur_symtab = globals_table();
@@ -475,7 +475,7 @@ void phprt_run_prelude(PFn fn) {
   const char *save_file = phprt_file;
   int save_line = phprt_line, save_strict = phprt_strict;
   cur_symtab = new_arr(4);
-  PV r;
+  PV r = {0};
   memset(&r, 0, sizeof r);
   fn(&r, NULL, 0, NULL, NULL);
   cur_symtab = save_tab;
@@ -494,7 +494,7 @@ static uint64_t get_u64(const unsigned char **p) {
 }
 
 static PV decode_const(const unsigned char **p) {
-  PV v;
+  PV v = {0};
   memset(&v, 0, sizeof v);
   switch (*(*p)++) {
     case 'N': set_null(&v); break;
@@ -517,10 +517,10 @@ static PV decode_const(const unsigned char **p) {
     case 'A': {
       int64_t n = (int64_t)get_u64(p);
       PArr *a = new_arr(n + 1);
-      PV t;
+      PV t = {0};
       set_parr(&t, a);
       for (int64_t i = 0; i < n; i++) {
-        PV key;
+        PV key = {0};
         int has_key = **p != 'n';
         if (has_key) key = decode_const(p);
         else (*p)++;
@@ -593,7 +593,7 @@ static PClass *lookup_class(const char *name, int64_t len) {
     name++;
     len--;
   }
-  PV k;
+  PV k = {0};
   set_pstr(&k, lower_str(name, len));
   int64_t e = arr_find(classes, &k);
   free(str(&k));
@@ -645,7 +645,7 @@ PClass *load_class(const char *name, int64_t len) {
   static int nloading;
   for (int i = 0; i < nloading; i++)
     if ((int64_t)strlen(loading[i]) == len && strncasecmp(loading[i], name, (size_t)len) == 0) return NULL;
-  PV arg;
+  PV arg = {0};
   set_pstr(&arg, new_str(name, len));
   if (nloading < 64) loading[nloading++] = str(&arg)->s;
   /* the loaders run other files: the code that named the class is still where it was */
@@ -743,7 +743,7 @@ PClass *phprt_class_begin(const char *name, const char *parent, int flags) {
     }
     c->native = c->parent->native;
   }
-  PV k;
+  PV k = {0};
   set_pstr(&k, c->lname);
   set_ptr(arr_lookup_w(classes, &k), c);
   return c;
@@ -754,7 +754,7 @@ void phprt_class_alias(PClass *c, const char *alias) {
   size_t n = strlen(alias);
   char *l = xalloc(n + 1);
   for (size_t i = 0; i <= n; i++) l[i] = (char)tolower((unsigned char)alias[i]);
-  PV k;
+  PV k = {0};
   set_pstr(&k, new_str(l, (int64_t)n));
   free(l);
   set_ptr(arr_lookup_w(classes, &k), c);
@@ -911,7 +911,7 @@ void phprt_class_ensure(PClass *c) {
     if (c->init) {
       const char *file = phprt_file;
       int line = phprt_line, strict = phprt_strict;
-      PV r;
+      PV r = {0};
       memset(&r, 0, sizeof r);
       c->init(&r, NULL, 0, NULL, c);
       phprt_file = file;
@@ -1247,6 +1247,7 @@ static int64_t ndtor_objs, capdtor_objs;
 
 PObj *new_obj(PClass *cls) {
   PObj *o = xalloc(sizeof *o);
+  memset(o, 0, sizeof *o);  /* every flag starts clear (destructed, ...) */
   o->cls = cls;
   o->id = ++next_obj_id;
   o->native = NULL;
@@ -1303,7 +1304,7 @@ PArr *obj_props_array(PObj *o, PClass *scope, int mangle) {
       while (p < bar) {
         const char *e = p;
         while (e < bar && *e != ' ') e++;
-        PV key;
+        PV key = {0};
         set_pstr(&key, new_str(p, e - p));
         if (i < k->uses->n) {
           const PV *u = &k->uses->vals[i];
@@ -1326,7 +1327,7 @@ PArr *obj_props_array(PObj *o, PClass *scope, int mangle) {
         while (*e && *e != ' ') e++;
         int opt = e > p && e[-1] == '?';
         const char *q = strncmp(p, "...", 3) == 0 ? p + 3 : p;
-        PV key;
+        PV key = {0};
         set_pstr(&key, new_str(q, (e - q) - opt));
         set_pstr(arr_lookup_w(pa, &key), cstr(opt ? "<optional>" : "<required>"));
         p = *e ? e + 1 : e;
@@ -1376,7 +1377,7 @@ int compare_objects(PObj *a, PObj *b) {
 }
 
 static void call_method(PMethod *m, PObj *self, PClass *called, PV *ret, PV *args, int nargs) {
-  PV r;
+  PV r = {0};
   memset(&r, 0, sizeof r);
   m->fn(&r, args, nargs, (m->flags & PHPM_STATIC) ? NULL : self, called);
   *ret = r;
@@ -1399,7 +1400,7 @@ int array_access(PObj *o, const char *method, PV *ret, const PV *args, int n) {
 
 PStr *obj_to_str(PObj *o) {
   if (!o->cls->tostring) fatalf("Error", "Object of class %s could not be converted to string", o->cls->name->s);
-  PV r;
+  PV r = {0};
   call_method(o->cls->tostring, o, o->cls, &r, NULL, 0);
   if (deref(&r)->tag != PHP_STRING)
     fatalf("TypeError", "%s::__toString(): Return value must be of type string, %s returned", o->cls->name->s,
@@ -1451,13 +1452,13 @@ void phprt_prop_r(PV *dst, const PV *ov, const char *name, PClass *scope, int qu
   }
   /* ?? and the like ask __isset first when there is one, else read through __get as a plain read does */
   if (o->cls->get && (!quiet || !o->cls->isset)) {
-    PV r;
+    PV r = {0};
     magic_call1(o->cls->get, o, &r, name, NULL);
     *W(dst) = r;
     return;
   }
   if (o->cls->isset && quiet && o->cls->get) {
-    PV r;
+    PV r = {0};
     magic_call1(o->cls->isset, o, &r, name, NULL);
     if (phprt_truthy(&r)) {
       magic_call1(o->cls->get, o, &r, name, NULL);
@@ -1530,7 +1531,7 @@ void phprt_prop_assign(PV *dst, PV *ov, const char *name, const PV *v, PClass *s
   if (o->cls->set) {
     int64_t e = prop_entry(o, name, scope, 0);
     if (e < 0) {
-      PV r;
+      PV r = {0};
       magic_call1(o->cls->set, o, &r, name, &val);
       if (dst) *dst = val;
       return;
@@ -1557,7 +1558,7 @@ int phprt_isset_prop(const PV *ov, const char *name, PClass *scope) {
   int64_t e = prop_entry(o, name, scope, 0);
   if (e >= 0) return phprt_isset(&o->props->vals[e]);
   if (o->cls->isset) {
-    PV r;
+    PV r = {0};
     magic_call1(o->cls->isset, o, &r, name, NULL);
     return phprt_truthy(&r);
   }
@@ -1571,7 +1572,7 @@ void phprt_unset_prop(PV *ov, const char *name, PClass *scope) {
   int64_t e = prop_entry(o, name, scope, 1);
   if (e < 0) {
     if (o->cls->unset) {
-      PV r;
+      PV r = {0};
       magic_call1(o->cls->unset, o, &r, name, NULL);
     }
     return;
@@ -1675,7 +1676,7 @@ void phprt_clone(PV *dst, const PV *v, PClass *scope) {
       fatalf("Error", "Call to %s %s::__clone() from %s", vis_word(m->flags), o->cls->name->s,
              scope_text(scope, buf, sizeof buf));
     }
-    PV r;
+    PV r = {0};
     call_method(m, c, c->cls, &r, NULL, 0);
   }
 }
@@ -1791,7 +1792,7 @@ void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int
 
 /* NAME(): the function NAME, else FALLBACK (an unqualified call in a namespace falls back to the global function). */
 void phprt_resolve_fn(PCall *c, const char *name, const char *fallback) {
-  PV v;
+  PV v = {0};
   set_pstr(&v, cstr(name));
   if (fallback && resolve_callable_quiet(c, &v, NULL)) return;
   if (fallback) set_pstr(&v, cstr(fallback));
@@ -1930,7 +1931,7 @@ void phprt_resolve_new(PCall *c, PV *dst, PClass *cls, PClass *scope) {
 int phprt_call_byref(const PCall *c, int i) { return i < 64 && ((c->byref >> i) & 1); }
 
 void phprt_call(PCall *c, PV *ret, PV *args, int nargs) {
-  PV r;
+  PV r = {0};
   memset(&r, 0, sizeof r);
   if (c->flags & CALL_NOOP) {
     set_null(ret);
@@ -2087,7 +2088,7 @@ void phprt_call_spread(PCall *c, PV *ret, const PV *list) {
       if (a->vals[e].tag != PHP_UNDEF && a->keys[e].tag == PHP_STRING)
         *arr_lookup_w(m, &a->keys[e]) = pv_copy(deref(&a->vals[e]));
     set_parr(&margs[1], m);
-    PV r;
+    PV r = {0};
     memset(&r, 0, sizeof r);
     c->fn(&r, margs, 2, c->self, c->called);
     *ret = r;
@@ -2202,7 +2203,7 @@ static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
       if (err) phprt_fatal("Error", "Array callback must have exactly two elements");
       return 0;
     }
-    PV k0, k1;
+    PV k0 = {0}, k1 = {0};
     set_long(&k0, 0);
     set_long(&k1, 1);
     int64_t e0 = arr_find(a, &k0), e1 = arr_find(a, &k1);
@@ -2291,7 +2292,7 @@ void phprt_closure_new(PV *dst, PFn fn, int64_t byref, int nuses, int is_static,
 
 void phprt_closure_bind(PV *clo, int i, PV *val, int byref) {
   PClosure *k = obj(clo)->native;
-  PV key;
+  PV key = {0};
   set_long(&key, i);
   PV *slot = arr_lookup_w(k->uses, &key);
   if (byref) phprt_make_ref(slot, val);
@@ -2345,7 +2346,7 @@ static void m_closure_call(PV *ret, PV *args, int nargs, PObj *self, PClass *cal
   if (nargs < 1) phprt_fatal("ArgumentCountError", "Closure::call() expects at least 1 argument, 0 given");
   const PV *t = deref(&args[0]);
   if (t->tag != PHP_OBJECT) fatalf("TypeError", "Closure::call(): Argument #1 ($newThis) must be of type object, %s given", type_name(t));
-  PV b;
+  PV b = {0};
   closure_bound(&b, self, obj(t), obj(t)->cls);
   PCall c;
   phprt_resolve_callable(&c, &b);
@@ -2390,7 +2391,7 @@ static void m_closure_fromcallable(PV *ret, PV *args, int nargs, PObj *self, PCl
 
 static void m_closure_invoke(PV *ret, PV *args, int nargs, PObj *self, PClass *called) {
   (void)called;
-  PV v;
+  PV v = {0};
   set_pobj(&v, self);
   PCall c;
   phprt_resolve_callable(&c, &v);
@@ -2483,7 +2484,7 @@ void phprt_shutdown_functions(void) {
   while (next < nshutdown_fns) {
     ShutdownFn *s = &shutdown_fns[next++];
     PCall c;
-    PV r;
+    PV r = {0};
     phprt_resolve_callable(&c, &s->fn);
     phprt_call(&c, &r, s->args, s->nargs);
   }
@@ -2493,7 +2494,7 @@ void phprt_shutdown_functions(void) {
 static void destruct(PObj *o) {
   if (o->destructed) return;
   o->destructed = 1;
-  PV r;
+  PV r = {0};
   call_method(o->cls->dtor, o, o->cls, &r, NULL, 0);
 }
 
@@ -2557,7 +2558,7 @@ void phprt_throw_new(const char *cls, const char *msg) {
   PClass *c = lookup_class(cls, (int64_t)strlen(cls));
   PObj *o = new_obj(c);
   set_pstr(arr_set_cstr(o->props, "message"), cstr(msg));
-  PV v;
+  PV v = {0};
   set_pobj(&v, o);
   phprt_throw(&v);
   __builtin_unreachable();
@@ -2747,12 +2748,12 @@ static void throwable_class(const char *name, const char *parent) {
   }
   phprt_class_end(c);
   if (errexc) {
-    PV one;
+    PV one = {0};
     set_long(&one, 1);
     phprt_class_prop_default(c, "severity", &one);
   }
   if (!parent) {
-    PV v;
+    PV v = {0};
     set_pstr(&v, cstr(""));
     phprt_class_prop_default(c, "message", &v);
     phprt_class_prop_default(c, "string", &v);
@@ -2831,7 +2832,7 @@ static void init_builtins(void) {
 /* PHP's predefined constants (php_constants.inc), for constant() and defined(). */
 static void init_constants(void) {
   if (!constants) constants = new_arr(1024);
-  PV v;
+  PV v = {0};
 #define L(x) set_long(&v, (x))
 #define D(x) set_double(&v, (x))
 #define S(x) set_pstr(&v, new_str(x, (int64_t)sizeof(x) - 1))

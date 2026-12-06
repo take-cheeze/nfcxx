@@ -9,9 +9,18 @@
 
 #include "phprt.h"
 
+/* A string: LEN bytes at S, followed by a NUL. S is normally right after the header; a string built by `.=` has its
+ * bytes in a growable buffer (BUF) that later `.=` extend in place, each with a new header, while no other value holds
+ * the string (SHARED, set when it is copied): the bytes of an older header stay as they were. */
+typedef struct PBuf {
+  int64_t used, cap;
+  char data[];
+} PBuf;
 typedef struct PStr {
   int64_t len;
-  char s[];
+  char *s;
+  PBuf *buf;
+  int64_t shared;
 } PStr;
 
 typedef struct PArr {
