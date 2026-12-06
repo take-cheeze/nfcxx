@@ -99,13 +99,23 @@ Not mapped: templates (only their instances could be bound), containers but `std
 member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
 and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
 C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
-virtual base, garbage collected types (`asOBJ_GC`), and the generic calling convention (`asCALL_GENERIC`, for targets
-without AngelScript's native calls). An inline namespace is a script namespace like any other (P2996 has no query for
+virtual base, and garbage collected types (`asOBJ_GC`). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
+The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
+native calls do not support), every registration, the wrappers' too, is `asCALL_GENERIC` through `gen<F, K>`
+(`gen_method<T, F>` for a member function), which reads each argument from the `asIScriptGeneric` (in place, by the
+address a reference or handle argument holds, or the object the engine made for one passed by value), calls the same
+function a native registration would, and stores the result (a reference or handle by address, so an auto handle `T@+`
+is counted as for a native call; a value constructed in the return location). `NFCASBIND_FN(cdecl_, (&f))` gives the
+same pair of arguments (function pointer, calling convention) for a registration of one's own
+(`RegisterGlobalFunction("void print(const string &in)", NFCASBIND_FN(cdecl_, (&print)))`).
+
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
-Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds five
-programs with nfcxx on both backends against it and compares their output. `tests/angelscript/game.cpp`
+Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds five programs with nfcxx on both
+backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
+generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
 a static member), an overload set, a renamed method, a non-POD class with a `std::string` member and a nested class
 member, a `&out` parameter, free functions, the script's writes seen by the host, and the skipped class, skipped,
@@ -161,7 +171,11 @@ now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them. `nfcasbind` 
    consteval function, though: there no call is an immediate invocation, the enclosing call is not folded, and the
    pending failure was left for the next elided copy constructor (`Holder(P q) : p(q)` reported "call to consteval
    function `return_type_of` did not produce a valid constant expression" for an unrelated `return_type_of(f)` in a
-   consteval function earlier in the file).
+   consteval function earlier in the file). Nor after the arguments of an outermost call: the pending failure is kept
+   only for an enclosing constructor call that may be elided (`scan_ctor_arguments`), and nothing else consumed it, so
+   `template for (... : std::define_static_array(parameters_of(F)))` in one function template and `new (p) R(f())` in
+   another gave the same error; `scan_call_arguments` (`expr.c`) drops it there
+   (`tests/cases/reflection_pending_consteval_failure.cpp`).
 6. **Open: an unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct
    game::<unnamed>` with no counterpart in the source (at the line of a class with a `std::string` member);
    `has_identifier` filters it. Not reproduced in isolation.
