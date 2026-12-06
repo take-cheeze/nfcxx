@@ -137,7 +137,7 @@ Two real programs are the yardstick, built with `--skip-refused --defer-missing 
 Laravel 13 application (about 11000 files; vendor included) whose `artisan --version`, `list`, `env`, `route:list`,
 `config:show app` and `help migrate` print what php prints, and WordPress, whose `index.php` prints the same
 "Requirements Not Met" page as `php -n index.php` (no mysqli). Each failure on the way pointed at a missing piece: the
-language features (goto, lazy class constants, `instanceof $name`), the preludes (SPL, Reflection, DateTime, DOM), and
+language features (goto, lazy class constants, `instanceof $name`), the preludes (SPL, Reflection, DateTime, DOM, Random), and
 builtins whose optional parameters were missing.
 
 ## Runtime (tools/phpfe/runtime)
@@ -218,6 +218,8 @@ undefined function" error if it is missing then).
 - `strtotime` reads absolute dates (`YYYY-MM-DD`, with a time and a zone or `Z`, `@ts`), `now`, `today`,
   `tomorrow`, `yesterday`, `midnight` and relative parts (`+1 day`, `2 weeks ago`, `next month`); other forms give
   false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
+- `Random\Randomizer` with a seeded engine (`Mt19937`, `PcgOneseq128XslRr64`, `Xoshiro256StarStar`) gives other
+  numbers than php's for the same seed.
 - `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has no drivers.
   `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
   Windows-1252 (as ISO-8859-1) and ASCII.

@@ -13,6 +13,7 @@ extern void php_file_spl(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_reflection(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_date(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_dom(PV *, PV *, int, PObj *, PClass *);
+extern void php_file_random(PV *, PV *, int, PObj *, PClass *);
 
 int main(int argc, char **argv) {
   phprt_init();
@@ -20,6 +21,7 @@ int main(int argc, char **argv) {
   phprt_run_prelude(php_file_reflection);
   phprt_run_prelude(php_file_date);
   phprt_run_prelude(php_file_dom);
+  phprt_run_prelude(php_file_random);
   phprt_files_init();
   phprt_init_globals(argc, argv, argv[0]);
   phprt_run_main(phprt_entry);

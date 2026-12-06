@@ -386,6 +386,38 @@ void phprt_dim_assign(PV *c, const PV *key, const PV *v) {
     args[1] = *v;
     if (array_access(obj(x), "offsetSet", NULL, args, 2)) return;
   }
+  if (x->tag == PHP_STRING) {
+    /* $s[i] = 'c': the byte at I (the string padded with spaces up to it) */
+    if (!key) phprt_fatal("Error", "[] operator not supported for strings");
+    const PV *k = deref(key);
+    int64_t i;
+    if (k->tag == PHP_LONG) i = k->v;
+    else if (k->tag == PHP_STRING && canonical_long(str(k)->s, str(k)->len, &i)) {
+    } else if (k->tag == PHP_DOUBLE) i = (int64_t)dbl(k);
+    else if (k->tag == PHP_TRUE || k->tag == PHP_FALSE) i = k->tag == PHP_TRUE;
+    else {
+      fatalf("TypeError", "Cannot access offset of type %s on string", type_name(k));
+      return;
+    }
+    PStr *s = str(x);
+    if (i < 0) i += s->len;
+    if (i < 0) {
+      warnf("Illegal string offset " "%lld", (long long)(i - s->len));
+      return;
+    }
+    PStr *cv = to_str(deref(v));
+    if (cv->len == 0) phprt_fatal("Error", "Cannot assign an empty string to a string offset");
+    if (cv->len > 1) warnf("Only the first byte will be assigned to the string offset");
+    int64_t len = i >= s->len ? i + 1 : s->len;
+    char *buf = xalloc((size_t)len);
+    memcpy(buf, s->s, (size_t)s->len);
+    if (len > s->len) memset(buf + s->len, ' ', (size_t)(len - s->len));
+    PStr *o = new_str(buf, len);
+    free(buf);
+    o->s[i] = cv->s[0];
+    set_pstr(x, o);
+    return;
+  }
   phprt_assign(phprt_dim_w(c, key), v);
 }
 
