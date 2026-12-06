@@ -168,11 +168,12 @@ a time with `mrbbc_lower --report-all`. The checkout is a shallow fetch of the p
 it, kept in `build/discourse-census/upstream` and reused (no overlay); `DISCOURSE_CHECKOUT` points at another one (such as
 the discovery's `source`). Without a checkout and without the network it skips (exit 0), or fails with
 `--require-checkout`. Each file is compiled alone by the Ruby emitter (bc2cpp/tools/mrbc_rb, in process, as the other
-Discourse tests compile; `MRBC` names a C mrbc instead); a file the compiler does not take counts as "not compiled", not as
-a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
+Discourse tests compile, with `--it-param`: a block's `it` is CRuby 3.4's implicit parameter; `MRBC` names a C mrbc
+instead); a file the compiler does not take counts as "not compiled", not as a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
 file does not define is refused, and the report sorts those by the method's name, first match wins: `mruby core` (a name in
 `tests/mrbbc/runtime/mrbbc_builtin_names.inc`, the pinned mruby's methods: a builtin mrbbc lacks, or lacks in that form),
-`CRuby core` (a name only `ruby --disable-gems` has, and the `it` block parameter, which mruby's parser makes a call),
+`CRuby core` (a name only `ruby --disable-gems` has, and, with `MRBC`, the `it` block parameter, which mruby's parser makes a
+call),
 `Discourse` (a `def`, attr_*, alias, `alias_method`, `define_method` or `delegate` of the name somewhere in `lib/` or
 `app/`) and `external` (Rails, ActiveSupport and the other gems). mrbbc's own refusals are those that name no method
 (opcodes and forms) and the mruby core ones; `--max-own N` fails above N of them, `--max-refusals N` above N in all. A
@@ -225,6 +226,15 @@ refused ("a rescue across the regions of an ensure").
 
 Both together (one census run on the merged tree): 182 files without a refusal; 15291 refusals in 5201 functions: 20 own
 forms, 1126 mruby core, 2580 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146).
+
+Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
+compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
+option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
+block `{ _1 }`; the lowering needed nothing new. The default emitter output, verified against the fork's mrbc, is unchanged.
+`tests/bc2cpp/mrbbc_it_param.rb` compares `it` programs with CRuby (a map, nested blocks, a local or a method named it,
+several yielded values, lambdas). After it: 193 files without a refusal; 15082 refusals in 5082 functions: 20 own forms,
+1126 mruby core, 2371 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146); no refusal is new and none is about
+`it`.
 
 ### Discourse boot discovery
 
