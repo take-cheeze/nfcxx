@@ -82,6 +82,11 @@ Operand FnCtx::operand(const Node &x) {
     if (it == slots.end()) throw BadIR("slot " + x.text + " is not declared");
     std::string t = fresh("rd");
     emit("add.u64 " + t + ", " + sp + ", " + std::to_string(it->second) + ";");
+    if (!spl.empty()) {
+      std::string tl = fresh("rd");
+      emit("add.u64 " + tl + ", " + spl + ", " + std::to_string(it->second) + ";");
+      local_regs[t] = tl;
+    }
     if (g_local_trace) frame_origin[t] = (trace_scope.empty() ? "" : trace_scope + ":") + x.text;
     return {t, Ty{"ptr", -1, false, false}};
   }
@@ -303,6 +308,7 @@ void FnCtx::int_convert(const std::string &dest, const Ty &ty, const std::string
 bool g_f2i_convert = false;
 bool g_int_gpu = false;
 bool g_fmad = false;
+int g_sm_num = 75;
 bool g_fast_math = false;
 bool g_index_fold = true;
 bool g_device_checks = true;

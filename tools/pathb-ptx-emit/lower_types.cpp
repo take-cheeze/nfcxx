@@ -104,6 +104,14 @@ bool literal_int(const Node *x, i128 *out) {
   return true;
 }
 
+long long norm_int(long long v, const Ty &t) {
+  const int bits = t.size * 8;
+  if (bits <= 0 || bits >= 64) return v;
+  unsigned long long u = static_cast<unsigned long long>(v) & ((1ull << bits) - 1);
+  if (t.is_signed && (u >> (bits - 1))) u |= ~((1ull << bits) - 1);
+  return static_cast<long long>(u);
+}
+
 i128 signed64(i128 n) {
   const i128 mask = (static_cast<i128>(1) << 64) - 1;
   n &= mask;

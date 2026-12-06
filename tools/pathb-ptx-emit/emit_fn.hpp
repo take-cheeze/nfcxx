@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "ir.hpp"
@@ -36,6 +37,9 @@ struct AliasFields {
   // The (offset, width) of the integer zero stores (an aggregate initializer's zero fill, eight bytes at a time): they
   // set the fields inside the range to zero, and a field that crosses the range's edge keeps the struct in memory
   std::set<std::pair<long long, long long>> zero_ranges;
+  // The 2-byte integer fields (offset => type): each is a field of its own, or the low or high half of a 4-byte word
+  // register when one covers it (a half2 read whole by a copy and by halves by its operators)
+  std::map<long long, Ty> halves;
 };
 
 class Fn : public FnCtx {
@@ -66,7 +70,11 @@ class Fn : public FnCtx {
 
   // The header: the return type, the parameters and the frame slots. Idempotent.
   void setup();
-  // The body, after the prologue: the registers of the parameters and the statements.
+  // The body, after the prologue: the registers of the parameters and the statements. It changes this function's own
+  // state (its frame grows with the bodies it inlines, its slot maps are swapped while an inlined body compiles), so
+  // the module compiles a copy of each set-up function (emit_module.cpp): what a caller reads of a callee (its
+  // parameters, slots and frame as setup left them) then stays as it was, whichever function compiles first and in
+  // whichever thread.
   void compile();
   // The function's PTX text (the .entry or .func, with its declarations and body).
   std::string text() const;
@@ -103,12 +111,15 @@ bool set_target(const std::string &atom);
 std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  // body => (its size, set targets)
   void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
+  void half2_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   std::string ret_bits(const Ty &t) const;
   void label(const std::string &l);
   std::string named_label(const std::string &name);
 
   Loader load_;
-  std::unique_ptr<Node> form_;
+  // Shared, so that a copy compiles from the form its original set up (emit_module.cpp's workers): the copy's statements
+  // point into it, and the original keeps it for the callers that inline the function.
+  std::shared_ptr<Node> form_;
   size_t index_;
   std::string name_;
   bool setup_done_ = false;
@@ -142,13 +153,32 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void copy_words(long long n, const Node &dst, const Node &src, long long typed);
   bool unroll_loop(const Node &init, const Node &loop);
   bool unroll_next_ = false;  // the statement that follows a __nfcxx_unroll() marker (--unroll=loops)
+  // The straight-line region being compiled (a branch of an if, a loop body, a switch arm, the code after a label), and
+  // the region each IR register's let was compiled in: a set of a register to a struct slot in registers makes the
+  // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
+  int branch_id_ = 0, branch_seq_ = 0;
+  std::map<std::string, int> let_branch_;
+  // Store-to-load forwarding of integer constants through the slots whose address is not taken (FnCtx::slot_consts):
+  // forward_store records or forgets what a store puts in its slot; known_int is an operand's constant (a literal, or a
+  // register known constant that no set changes).
+  void forward_store(const Node &s);
+  bool known_int(const Node &o, long long &k);
+  bool slot_taken(const std::string &slot);
+  std::map<const void *, std::pair<size_t, std::unordered_set<std::string>>> taken_slots_;  // body => (its size, taken slots)
   // --struct-slots: the struct slots of this function whose fields live in registers (sra_slots, sra_fields), and the
   // pointer slots that carry their addresses (carrier_slots).
   void plan_struct_slots();
   // The uses of the aliases (the slots of seed_slots, or the registers of seed_regs, at offset 0) in body: the fields
   // they reach, the pointer slots they are stored in, and ok when every use is one of the forms the pass takes.
+  // facts: the body's registers that a set changes and its slots whose address is taken, when the caller has them (a
+  // scan of each candidate slot of one body); null computes them.
+  struct BodyFacts {
+    std::unordered_set<std::string> set_targets, taken, named;  // named: every slot the body mentions
+  };
+  static BodyFacts body_facts(const std::vector<const Node *> &body);
   void scan_aliases(const std::vector<const Node *> &body, const std::set<std::string> &seed_slots,
-                    const std::set<std::string> &seed_regs, int depth, AliasFields &out) const;
+                    const std::set<std::string> &seed_regs, int depth, AliasFields &out,
+                    const BodyFacts *facts = nullptr) const;
   // The body of a function's form (its statements, without the header), read from f's form or a fresh load into holder.
   std::vector<const Node *> body_forms(const Fn *f, std::unique_ptr<Node> &holder) const;
 };
