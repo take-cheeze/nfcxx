@@ -8,12 +8,15 @@
 // So the forms of the module are never all in memory, and neither is the text of the dead functions. A module that the chunks
 // do not give as parse_forms_chunked gives them is read whole, as before.
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -222,6 +225,8 @@ size_t count_lines(const std::string &t) { return static_cast<size_t>(std::count
 
 // The module text of the emit: one module of the kernels' closure (budget null), or the modules of the kernels partitioned
 // within the budget (see emit_module_groups).
+unsigned g_emit_jobs = 1;
+
 static void emit_impl(const ModuleText &text, const std::string &sm, const std::vector<std::string> &kernels_in,
                       const GroupBudget *budget, const std::function<void(const std::string &)> &sink,
                       const GroupSink &group_sink) {
@@ -358,13 +363,52 @@ static void emit_impl(const ModuleText &text, const std::string &sm, const std::
     fn->aggs = &aggs;
   }
   // Each function is compiled and its text is taken; the text is kept until it is written (in the call order below).
+  // Every function is set up first, in order (a refusal of its header is the first error, as it was when the first
+  // compile that reached it set it up), and stays as setup left it: a copy of it is compiled, by one of g_emit_jobs
+  // threads, so the callers that inline it read the same parameters, slots and frame whatever compiled before. The
+  // forms are kept until the last compile (the callers inline from them).
+  for (const auto &fn : fns) fn->setup();
   std::vector<std::string> texts(fns.size());
+  std::vector<char> dynshared(fns.size(), 0), printf_used(fns.size(), 0);
   std::map<std::string, size_t> text_of;  // the function of a name: the last one, as by_name has it
+  for (size_t k = 0; k < fns.size(); k++) text_of[fns[k]->name()] = k;
+  {
+    // a function's error is kept with it, and the first one in the module's order is raised (the serial compile's error)
+    std::vector<std::exception_ptr> errors(fns.size());
+    std::atomic<size_t> next{0};
+    std::atomic<size_t> first_failed{fns.size()};
+    auto work = [&]() {
+      for (size_t k; (k = next.fetch_add(1)) < fns.size();) {
+        // a function after one that failed is not compiled (one before it still is: its error comes first)
+        if (k > first_failed.load()) continue;
+        try {
+          Fn copy(*fns[k]);
+          copy.compile();
+          texts[k] = copy.text();
+          dynshared[k] = copy.uses_dynshared;
+          printf_used[k] = copy.uses_printf;
+        } catch (...) {
+          errors[k] = std::current_exception();
+          for (size_t f = first_failed.load(); k < f && !first_failed.compare_exchange_weak(f, k);) {
+          }
+        }
+      }
+    };
+    const size_t jobs = std::max<size_t>(1, std::min<size_t>(g_emit_jobs, fns.size()));
+    if (jobs == 1) {
+      work();
+    } else {
+      std::vector<std::thread> threads;
+      for (size_t t = 0; t < jobs; t++) threads.emplace_back(work);
+      for (std::thread &t : threads) t.join();
+    }
+    for (const std::exception_ptr &e : errors)
+      if (e) std::rethrow_exception(e);
+  }
   for (size_t k = 0; k < fns.size(); k++) {
-    fns[k]->compile();
-    texts[k] = fns[k]->text();
+    fns[k]->uses_dynshared = dynshared[k] != 0;
+    fns[k]->uses_printf = printf_used[k] != 0;
     fns[k]->release();
-    text_of[fns[k]->name()] = k;
   }
 
   // The callees each function's PTX still names: a call the emitter inlined (--inline=device) is not in the text, so a

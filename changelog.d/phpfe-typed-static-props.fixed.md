@@ -1,0 +1,1 @@
+- phpfe: an uninitialized typed static property can be assigned, and isset, ?? and empty read it (and an undeclared one) quietly; a PDO class without drivers (its constants; connecting fails as php's does without a driver).

@@ -1,0 +1,1 @@
+- phpfe: class constants and property defaults that are not literals are evaluated on the class's first use, as php's, so they may name classes declared later.

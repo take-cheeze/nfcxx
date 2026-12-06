@@ -199,6 +199,8 @@ else
 fi
 # half <-> float in device code (cast, initialization, return, generic cast, half arithmetic, half2 lanes): values, not bits.
 pass half_convert.cu "half convert: no error, 0 mismatches"
+# half2 operations on the packed 32-bit word (f16x2 instructions), the lane order, and a lane write into a packed value.
+pass half2_packed.cu "half2 packed: no error, 0 mismatches"
 # A dependent launch whose instance address is taken too (both host addresses find the device entry), and a launch
 # of a function with no device code (cudaGetLastError reports it once).
 pass stub_addr.cu "stub addr: no error, invalid device function, no error, 0 mismatches"

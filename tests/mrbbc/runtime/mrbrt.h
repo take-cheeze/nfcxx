@@ -216,6 +216,7 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
@@ -257,6 +258,7 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val);
 void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
 void mrbbc_regexp_compile_check(const MV *cls);
@@ -433,6 +435,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
 void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
 /* then and yield_self (lower_send's then): give the block's value for the receiver. */
 void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
@@ -533,6 +536,10 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+/* The methods only Ruby 4.0's core Set has (add, add?, delete?, subset?, superset?, disjoint?, union, ...), to_set, eql?,
+ * Array#union/difference/intersection, and Mutex's and Monitor's (synchronize, lock, unlock, mon_initialize, ...), by name:
+ * argv[0] is the receiver and argv[1..argc] the arguments, blk the block (nil for none). dst may alias argv[0]. */
+void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
@@ -710,9 +717,10 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 /* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
-/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class), or
- * Fiber.new { block }: a new fiber whose body is blk (the receiver the builtin Fiber class). */
+/* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
  * argv[1..argc] the arguments; dst = recv.alive? (Fiber.current is the zero-argument send MRBBC_M_CURRENT) */
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
@@ -825,6 +833,7 @@ void mrbbc_dm_zsuper(void) __attribute__((noreturn));
  * (mrbbc_def_in_block, with the block's visibility slot mode). */
 /* obj.singleton_class.alias_method(name, old) of run-time names: an alias among obj's singleton methods (shadow: the names
  * the lowering calls as builtins, refused); dst is the new name's Symbol */
+void mrbbc_remove_singleton(MV *dst, MV *argv, long argc);
 void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow);
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk);
 void mrbbc_class_exec(const MV *cls, const MV *blk);
@@ -833,6 +842,7 @@ void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long
  * literal block: argv is the receiver then the argc arguments, kind 0 class_eval/module_eval, 1 class_exec/module_exec; dst
  * is the block's value. */
 void mrbbc_eval_blk(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name);
+void mrbbc_eval_blk_val(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name);
 /* Data.define(:a, ...): the class (mrbbc_data_define, recv the builtin Data), then each member's reader (mrbbc_data_member);
  * members of a Data or Struct class or instance, Data#with(**kw) (argv: the receiver, then argc arguments and the keyword
  * hash when kw is 1), and the value of a SUPER whose lookup found no program method (nil, or a Data's or Struct's builtin) */

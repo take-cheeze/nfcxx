@@ -10,6 +10,10 @@
 
 #include "ir.hpp"
 
+// --jobs=N: the functions are compiled by N threads (1, the default: in this thread). Each compiles a copy of a set-up
+// function (Fn::compile), and the texts are put together in the module's order, so the output does not depend on N.
+extern unsigned g_emit_jobs;
+
 void emit_module(const ModuleText &text, const std::string &sm, const std::vector<std::string> &kernels,
                  const std::function<void(const std::string &)> &sink);
 
