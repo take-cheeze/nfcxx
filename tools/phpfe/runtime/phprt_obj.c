@@ -895,6 +895,26 @@ void phprt_class_prop_default(PClass *c, const char *name, const PV *v) {
     }
 }
 
+void phprt_class_init(PClass *c, PFn init) { c->init = init; }
+
+void phprt_class_ensure(PClass *c) {
+  for (; c; c = c->parent) {
+    if (c->init_state) continue;
+    c->init_state = 1;
+    for (int i = 0; i < c->nifaces; i++) phprt_class_ensure(c->ifaces[i]);
+    if (c->init) {
+      const char *file = phprt_file;
+      int line = phprt_line, strict = phprt_strict;
+      PV r;
+      memset(&r, 0, sizeof r);
+      c->init(&r, NULL, 0, NULL, c);
+      phprt_file = file;
+      phprt_line = line;
+      phprt_strict = strict;
+    }
+  }
+}
+
 void phprt_class_const(PClass *c, const char *name, int flags) {
   PV *slot = arr_set_cstr(c->consts, name);
   memset(slot, 0, sizeof *slot);
@@ -1224,6 +1244,7 @@ PObj *new_obj(PClass *cls) {
   o->cls = cls;
   o->id = ++next_obj_id;
   o->native = NULL;
+  if (!cls->init_state) phprt_class_ensure(cls);
   o->props = new_arr(cls->nprops + 2);
   PProp **pl = (PProp **)cls->props;
   for (int i = 0; i < cls->nprops; i++) {
@@ -1560,6 +1581,7 @@ void phprt_unset_prop(PV *ov, const char *name, PClass *scope) {
 }
 
 PV *phprt_sprop(PClass *cls, const char *name, PClass *scope) {
+  if (!cls->init_state) phprt_class_ensure(cls);
   int64_t e = arr_find_cstr(cls->sprops, name);
   if (e < 0) fatalf("Error", "Access to undeclared static property %s::$%s", cls->name->s, name);
   PProp *pi = ptr_of(&cls->sprop_flags->vals[arr_find_cstr(cls->sprop_flags, name)]);
@@ -1583,6 +1605,7 @@ void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope) {
   if (!can_access(flags ? flags : PHPM_PUBLIC, cls, scope) && !(flags & PHPM_PROTECTED && scope))
     fatalf("Error", "Cannot access %s constant %s::%s", vis_word(flags), cls->name->s, name);
   const PV *v = &cls->consts->vals[e];
+  if (ref_of(v)->val.tag == PHP_UNDEF) phprt_class_ensure(cls);
   if (ref_of(v)->val.tag == PHP_UNDEF) fatalf("Error", "Cannot use %s::%s before it is evaluated", cls->name->s, name);
   phprt_copy(dst, v);
 }

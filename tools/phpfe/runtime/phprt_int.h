@@ -69,7 +69,11 @@ struct PClass {
   int native;           /* a builtin class: 1 Closure, 2 Throwable kin */
   struct PTraitUse *uses; /* `use T` until the class is linked */
   const char *refl;     /* its Reflection array (phprt_class_reflect), or NULL: a builtin class */
+  PFn init;             /* evaluates its constants and defaults (phprt_class_init), run once on first use */
+  int init_state;       /* 0 not run, 1 running or done */
 };
+/* Runs the constant-expression initializers of C and of the classes it inherits from (phprt_class_init). */
+void phprt_class_ensure(PClass *c);
 
 /* A class's `use T { ... }`: the traits, and the insteadof / as adaptations (applied by phprt_class_end). */
 typedef struct PTraitUse {

@@ -77,7 +77,10 @@ module. The file's top-level code is `php_file_ID`, the one exported name, run w
   parent, interfaces and traits are the runtime's or other such classes of the file (PHP's early binding), parents
   first: `phprt_class_begin`, the traits and interfaces, constants, properties (promoted constructor parameters
   included) and methods, `phprt_class_end` (which copies the traits' members, with `insteadof` and `as`, links the
-  inherited members and checks abstract methods, final and visibility rules), then the constant expressions. The other
+  inherited members and checks abstract methods, final and visibility rules), then the constant expressions: at once
+  when they are all literals, else in an initializer of the class (`phprt_class_init`) that runs on its first use (a
+  constant, a static property, `new`, Reflection), parents and interfaces first, as php evaluates them lazily (a
+  constant may name a class declared later; an enum's case values are set at once). The other
   functions and classes (in blocks, in functions, or extending a class of another file) are declared when their
   statement runs, as in PHP. A trait's methods are compiled once; their code finds the class it runs as with
   `phprt_method_scope`.

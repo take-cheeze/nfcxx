@@ -26,6 +26,7 @@
 #include <functional>
 #include <stdexcept>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 
@@ -241,6 +242,7 @@ struct ClassDecl {
   bool backed = false;
   bool hoist = false;                 // declared when the file starts (else when its statement runs)
   bool anonymous = false;             // new class {...}: declared the first time the new runs
+  std::string init_ir;                // the IR function of its constant expressions, run on first use (empty: none)
   std::vector<const Node *> members;  // METHOD, PROP_GROUP, CLASS_CONST_GROUP, ENUM_CASE
   std::vector<FnDecl *> methods;
   const NsCtx *ns = nullptr;
@@ -839,7 +841,9 @@ class Fn {
   Fn(Module &mod, const FnDecl *d) : mod_(mod), d_(d), cur_ns_(d->ns) { current_ns = cur_ns_; }
 
   // MAIN_PROLOGUE: the start-up of the top-level code (class and function declarations), written by lower_module.
-  std::string lower(const std::vector<const Value *> &body, const std::function<void(Fn &)> &main_prologue = {}) {
+  // BODY_FN: code of the body before BODY's statements (a class's initializer).
+  std::string lower(const std::vector<const Value *> &body, const std::function<void(Fn &)> &main_prologue = {},
+                    const std::function<void(Fn &)> &body_fn = {}) {
     has_this_ = (d_->kind == FnDecl::Method || d_->kind == FnDecl::Closure) && !d_->is_static && d_->cls;
     if (d_->kind == FnDecl::Closure && !d_->is_static) has_this_ = true;
     // The variables: $this, the parameters, a closure's bound variables, then every $name of the body, in order.
@@ -871,6 +875,7 @@ class Fn {
       put_label(lbody);
       ret_ = TypeDecl();
     }
+    if (body_fn) body_fn(*this);
     for (const Value *s : body) stmt(*s);
     // Falling off the end returns null (a void function, or the top-level code).
     if (d_->kind != FnDecl::Main && ret_.type != 0 && ret_.type != PHPTYPE_VOID && !ret_.nullable &&
@@ -981,11 +986,23 @@ class Fn {
     call("phprt_class_reflect", {r, cstr_ptr(reflect_class(c, mod_.file))});
     if (c.flags & PHPCLASS_ENUM) call("phprt_enum_methods", {r, c_int(c.backed)});
     call("phprt_class_end", {r});
-    // the constant expressions, in the class's scope
+    // the constant expressions: run when the class is first used (as php's), or now when they are all literals
+    if (!c.init_ir.empty()) {
+      call("phprt_class_init", {r, "&\"" + c.init_ir + "\""});
+      class_member_exprs(c, r, 1);  // an enum's case values: now (the case objects are reached without the class)
+    } else {
+      class_member_exprs(c, r, 0);
+    }
+  }
+
+  // The constant expressions of class C (constants, property defaults, backed enum cases), in the class's scope, set on
+  // the class R. MODE 0: all of them, 1: only enum cases, 2: all but enum cases.
+  void class_member_exprs(const ClassDecl &c, const std::string &r, int mode) {
     const ClassDecl *save_cls = cls_override_;
     cls_override_ = &c;
     for (const Node *m : c.members) {
       int save = ntmp_cur_;
+      if (m->is("ENUM_CASE") ? mode == 2 : mode == 1) continue;
       if (m->is("CLASS_CONST_GROUP")) {
         for (const Value *e : N(m->get("const"))->list()) {
           int v = expr(N(*e)->get("value"));
@@ -1339,7 +1356,8 @@ class Fn {
       ~SymtabAtEnd() { f.bind_symtab(); }
     } at_end{*this};
     ret_ = parse_type(d_->ret_type, d_->line, true, d_->cls);
-    std::vector<const Value *> params = d_->params->list();
+    std::vector<const Value *> params;
+    if (d_->params) params = d_->params->list();
     int required = 0;
     bool variadic = false;
     for (std::size_t i = 0; i < params.size(); ++i) {
@@ -3441,7 +3459,40 @@ std::string lower_module(const Node &file, const std::string &source_name, const
   }
   mod.hoisted_classes = order;
 
+  // A class whose constants or defaults are not all literals evaluates them on first use, in an initializer of its own
+  // (not a trait's: its members are copied into the classes using it when they are declared).
+  std::vector<std::unique_ptr<FnDecl>> inits;
+  for (ClassDecl &c : mod.classes) {
+    if (c.flags & PHPCLASS_TRAIT) continue;
+    bool literal = true;
+    std::string scratch;
+    for (const Node *m : c.members) {
+      if (m->is("CLASS_CONST_GROUP"))
+        for (const Value *e : N(m->get("const"))->list()) literal = literal && ser_literal(N(*e)->get("value"), scratch);
+      if (m->is("PROP_GROUP"))
+        for (const Value *e : N(m->get("props"))->list()) {
+          const Value &dv = N(*e)->get("default");
+          literal = literal && (dv.is_null() || ser_literal(dv, scratch));
+        }
+    }
+    if (literal) continue;
+    c.init_ir = "php_cinit_" + id + "_" + std::to_string(c.idx);
+    auto f = std::make_unique<FnDecl>();
+    f->kind = FnDecl::Method;
+    f->name = c.name + "::{init}";
+    f->fname = "{init}";
+    f->ir = c.init_ir;
+    f->cls = &c;
+    f->is_static = true;
+    f->ns = c.ns;
+    inits.push_back(std::move(f));
+  }
   std::ostringstream fns;
+  for (auto &f : inits) {
+    Fn g(mod, f.get());
+    const ClassDecl *c = f->cls;
+    fns << "\n" << g.lower({}, {}, [c](Fn &fn) { fn.class_member_exprs(*c, "%4", 2); });
+  }
   for (FnDecl &f : mod.decls) {
     Fn g(mod, &f);
     std::vector<const Value *> body;

@@ -55,7 +55,7 @@ for f in "$dir"/run/*.php; do
   (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
   if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws)"
-    diff "$work/$base.want" "$work/$base.got" | head -10
+    diff -a "$work/$base.want" "$work/$base.got" | head -10
     fail=1
   fi
 done
@@ -73,7 +73,7 @@ for d in "$dir"/progs/*/; do
   (cd "$d" && ref main.php > "$work/$base.want" 2> /dev/null); ws=$?
   if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws)"
-    diff "$work/$base.want" "$work/$base.got" | head -10
+    diff -a "$work/$base.want" "$work/$base.got" | head -10
     fail=1
   fi
 done

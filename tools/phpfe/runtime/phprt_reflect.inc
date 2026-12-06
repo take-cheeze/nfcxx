@@ -54,6 +54,7 @@ static PArr *prop_info(const PProp *p, int is_static, const PV *value) {
 }
 
 static void class_info(PV *r, PClass *c) {
+  phprt_class_ensure(c);
   PArr *a = new_arr(16);
   set_pstr(arr_set_cstr(a, "name"), c->name);
   if (c->parent) set_pstr(arr_set_cstr(a, "parent"), c->parent->name);

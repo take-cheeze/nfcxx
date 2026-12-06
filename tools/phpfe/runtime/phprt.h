@@ -256,6 +256,9 @@ void phprt_class_const_set(PClass *cls, const char *name, const PV *v);
 void phprt_class_case(PClass *cls, const char *name);
 void phprt_class_case_set(PClass *cls, const char *name, const PV *v);
 void phprt_class_end(PClass *cls);
+/* The class's constant expressions (constants, property defaults) evaluated by INIT on its first use, as php's are:
+ * a constant, a static property, new, or Reflection. INIT is called with the class as CALLED. */
+void phprt_class_init(PClass *cls, PFn init);
 /* use T; T::m insteadof U; m as [visibility] [alias]; (a trait's members are the class's own, copied at class_end) */
 void phprt_class_use(PClass *cls, const char *trait);
 void phprt_class_trait_exclude(PClass *cls, const char *trait, const char *method);
