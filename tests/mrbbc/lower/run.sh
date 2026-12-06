@@ -56,6 +56,10 @@
 # visibility of a singleton method).
 # class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 # return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+# rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
+# error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
+# nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
+# pinned mruby has no Module#name (CRuby names a class of a singleton class "#<Class:0x...>::Name"; the test normalizes the address).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

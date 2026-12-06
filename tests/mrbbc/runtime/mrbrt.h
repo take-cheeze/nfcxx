@@ -678,6 +678,8 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target);
 void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name);
 void mrbbc_setconst(const MV *target, const char *name, const MV *val);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
+/* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
+void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
