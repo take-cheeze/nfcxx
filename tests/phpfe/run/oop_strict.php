@@ -13,7 +13,7 @@ final class Money {
 }
 echo Money::of(150)->add(Money::of(275)), "\n";
 try { Money::of(1)->add(Money::of(1, 'EUR')); } catch (InvalidArgumentException $e) { echo $e->getMessage(), "\n"; }
-try { Money::of("5"); } catch (TypeError $e) { echo $e->getMessage(), "\n"; }
+try { Money::of("5"); } catch (TypeError $e) { echo $e->getMessage(), "\n"; } // @phpstan-ignore-line
 try { new Money(1, 'x'); } catch (Error $e) { echo $e->getMessage(), "\n"; }
 
 class Registry implements ArrayAccess {

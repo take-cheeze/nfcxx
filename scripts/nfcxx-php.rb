@@ -4,13 +4,14 @@
 #   -o FILE                    the executable (default a.out)
 #   --emit-ir                  print the Path B IR on stdout (or into -o FILE) and stop
 #   --keep-intermediates       keep the IR, QBE IL and assembly in a directory named on stderr (NFCXX_KEEP_INTERMEDIATES=1 too)
+#   --php-strict-types         check the program's types first (tools/phpfe/php_check.cpp); a type error fails the build (status 4)
 #   -O0 -O1 -O2 -O3 -Os -g -w  taken and ignored, so build systems that pass them work
 # A .php input with another input, or with -c, -S, -E or -shared, is refused (status 2): the program is linked with the PHP
 # runtime as a whole, and there is no separate object or library form yet.
 require "tmpdir"
 
 module NfcxxPhp
-  Plan = Struct.new(:input, :output, :emit_ir, :keep)
+  Plan = Struct.new(:input, :output, :emit_ir, :keep, :strict_types)
 
   IGNORED = %w[-O0 -O1 -O2 -O3 -Os -g -w].freeze
 
@@ -37,6 +38,7 @@ module NfcxxPhp
       when /\A-o(.+)/ then p.output = Regexp.last_match(1)
       when "--emit-ir" then p.emit_ir = true
       when "--keep-intermediates" then p.keep = true
+      when "--php-strict-types" then p.strict_types = true
       when *IGNORED then nil
       when /\A-/ then return [:refuse, "nfcxx: #{a} is not taken with a .php input (docs/notes/php-pathb.md)"]
       else inputs << a
@@ -64,12 +66,13 @@ module NfcxxPhp
     end
     if plan.emit_ir
       out = plan.output ? File.open(plan.output, "w") : $stdout
-      pid = Process.spawn(build, "--emit-ir", plan.input, out: out)
+      pid = Process.spawn(build, "--emit-ir", *(plan.strict_types ? ["--php-strict-types"] : []), plan.input, out: out)
       Process.wait(pid)
       out.close if plan.output
       return $?.exitstatus || 128 + $?.termsig
     end
     cmd = [build, plan.input, "-o", plan.output]
+    cmd << "--php-strict-types" if plan.strict_types
     if plan.keep
       dir = Dir.mktmpdir("nfcxx-php.")
       $stderr.puts("nfcxx: intermediates kept in #{dir}")

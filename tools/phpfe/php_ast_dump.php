@@ -5,6 +5,11 @@
 //
 //   php tools/phpfe/php_ast_dump.php FILE           the tree in the format php_tree.cpp reads
 //   php tools/phpfe/php_ast_dump.php --pretty FILE  the same, indented, for people
+//   php tools/phpfe/php_ast_dump.php --check FILE...  for php_check: for each file three values, each on a line: the
+//       file's name (a string), its tree (~ when PHP does not parse it: the message is on stderr) and its doc comments,
+//       `(DOCS - 0 (DOC - LINE text STRING) ...)` with the line each ends on (inline `/** @var */` is not in the tree), and
+//       the comments with @phpstan-ignore, `(IGNORE - LINE text STRING own #0|1)` with the line each starts on and whether
+//       it is alone on it
 //
 // Format: a value is a node `(KIND FLAGS LINE KEY VALUE ...)`, `~` (null), `#INT`, `%HEX` (the 16 hex digits of a
 // double's bits, big-endian), or `'LEN:BYTES` (a string, LEN bytes). KIND is the node kind without its AST_ prefix
@@ -29,8 +34,9 @@ if ($args && $args[0] === '--pretty') {
     $pretty = true;
     array_shift($args);
 }
-if (count($args) !== 1) {
-    fwrite(STDERR, "usage: php php_ast_dump.php [--pretty] FILE\n");
+$check = $args && $args[0] === '--check';
+if (!$check && count($args) !== 1) {
+    fwrite(STDERR, "usage: php php_ast_dump.php [--pretty] FILE | --check FILE...\n");
     exit(2);
 }
 
@@ -98,6 +104,38 @@ function emit($v, array $flag_names, bool $pretty, int $depth): string {
     throw new LogicException('unexpected value in the tree: ' . get_debug_type($v));
 }
 
+if ($check) {
+    $st = 0;
+    foreach (array_slice($args, 1) as $file) {
+        echo emit($file, $flag_names, false, 0), "\n";
+        $src = @file_get_contents($file);
+        try {
+            if ($src === false) throw new RuntimeException('cannot read ' . $file);
+            echo emit(ast\parse_code($src, AST_VERSION), $flag_names, false, 0), "\n";
+        } catch (Throwable $e) {
+            fwrite(STDERR, $file . ': ' . ($e instanceof ParseError ? 'syntax error: ' : '') . $e->getMessage() . ' (line ' . $e->getLine() . ")\n");
+            echo "~\n~\n";
+            $st = 1;
+            continue;
+        }
+        $docs = [];
+        $toks = token_get_all($src);
+        foreach ($toks as $ti => $t) {
+            if (is_array($t) && $t[0] === T_DOC_COMMENT) {
+                $docs[] = '(DOC - ' . ($t[2] + substr_count($t[1], "\n")) . ' text ' . emit($t[1], $flag_names, false, 0) . ')';
+            }
+            // PHPStan's @phpstan-ignore-line, @phpstan-ignore-next-line, @phpstan-ignore: on the line the comment starts
+            if (is_array($t) && ($t[0] === T_COMMENT || $t[0] === T_DOC_COMMENT) && str_contains($t[1], '@phpstan-ignore')) {
+                // own: the comment is alone on its line (it applies to the next line)
+                $prev = $toks[$ti - 1] ?? null;
+                $own = $ti === 0 || (is_array($prev) && ($prev[0] === T_WHITESPACE || $prev[0] === T_OPEN_TAG) && str_contains($prev[1], "\n"));
+                $docs[] = '(IGNORE - ' . $t[2] . ' text ' . emit($t[1], $flag_names, false, 0) . ' own #' . (int)$own . ')';
+            }
+        }
+        echo '(DOCS - 0', $docs ? ' ' : '', implode(' ', array_map(fn($i, $d) => "$i $d", array_keys($docs), $docs)), ")\n";
+    }
+    exit($st);
+}
 try {
     $tree = ast\parse_file($args[0], AST_VERSION);
 } catch (ParseError $e) {

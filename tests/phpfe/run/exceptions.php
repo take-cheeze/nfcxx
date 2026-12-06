@@ -72,7 +72,7 @@ try {
     echo "caught: ", $e->getMessage(), "\n";
 }
 try {
-    strlen();
+    strlen(); // @phpstan-ignore-line (the ArgumentCountError is the test)
 } catch (ArgumentCountError $e) {
     echo get_class($e), "\n";
 }

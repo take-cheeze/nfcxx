@@ -24,8 +24,8 @@ echo call_user_func_array('f', ['b' => 'B', 'a' => 'A']), "\n";
 $cl = function (int $n, string $sep = '-') { return str_repeat('x', $n) . $sep; };
 echo $cl(sep: '+', n: 3), "\n";
 echo implode(separator: ',', array: [1, 2]), "\n";
-try { f(b: 1); } catch (ArgumentCountError $e) { echo $e->getMessage(), "\n"; }
-try { f(1, d: 1); } catch (Error $e) { echo $e->getMessage(), "\n"; }
+try { f(b: 1); } catch (ArgumentCountError $e) { echo $e->getMessage(), "\n"; } // @phpstan-ignore-line
+try { f(1, d: 1); } catch (Error $e) { echo $e->getMessage(), "\n"; } // @phpstan-ignore-line
 try { f(1, a: 1); } catch (Error $e) { echo $e->getMessage(), "\n"; }
 print_r(function ($a, ...$more) {});
 function json($a) { $o = []; foreach ($a as $k => $v) $o[] = "$k=$v"; return '[' . implode(',', $o) . ']'; }
