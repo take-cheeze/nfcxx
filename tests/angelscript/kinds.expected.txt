@@ -1,0 +1,23 @@
+registration failures: 0
+Buffer is scoped: yes, Clock has no handles: yes
+Buffer self() registered: no, advance(Clock &) registered: no
+script: a:1 b:2 empty:0 live 3
+script: grown a:11
+script: sum a+b=:13 live 4
+script: after scope live 3
+script: weight 112 live 3
+script: join a-b=:13
+script: assigned empty==:99
+script: list list:6
+script: holder held:7 live 6
+host: buffers live 0
+script: weak target t true true live 1
+script: own 42
+script: target gone true true live 0
+script: own gone true
+script: cell alive true live 2
+script: cell gone true live 0
+script: clock 3 3
+host: clock 3
+host: after shutdown: buffers=0 targets=0 cells=0 owns=0
+OK

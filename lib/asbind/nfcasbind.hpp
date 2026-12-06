@@ -16,6 +16,12 @@
 //                                  (asOBJ_GC), for cycles of handles: its ref_count(), set_gc_flag() and gc_flag() (or
 //                                  derive from nfcasbind::gc_counted for all five), and the references it holds found by
 //                                  reflection (fields that are pointers to counted types, or vectors of them)
+//   [[=nfcasbind::scoped]]         (a class) a scoped reference type (asOBJ_SCOPED): its constructors are factories, the
+//                                  script owns each object and deletes it at the end of its scope (asBEHAVE_RELEASE);
+//                                  no handles: a T parameter by value is `const T &in` (copied), a T result a new `T@`,
+//                                  const T & `const T &in`, T & `T &out`, and a pointer to it is left out
+//   [[=nfcasbind::nohandle]]       (a class) a reference type without handles (asOBJ_NOHANDLE): host objects the script
+//                                  reaches as global properties (namespace variables) or T & results, no parameters
 //   [[=nfcasbind::script_interface]] (an abstract class with a virtual destructor) a script interface (RegisterInterface)
 //                                  whose methods are the class's pure virtual functions, for script classes to implement.
 //                                  With a proxy (a class of the same namespace deriving from nfcasbind::script_proxy<T>,
@@ -24,6 +30,9 @@
 //                                  std::shared_ptr<T> or std::unique_ptr<T> one a proxy the host may keep (it holds the
 //                                  script object counted); a script exception in a method is passed on to the running
 //                                  script, or thrown as nfcasbind::script_error when none runs
+// A counted type with a weakref_flag() (or GetWeakRefFlag()) member returning the asILockableSharedBool * it owns takes
+// weak references (asBEHAVE_GET_WEAKREF_FLAG: the weakref add-on's weakref<T>, const_weakref<T>); nfcasbind::weakref_counted
+// is a base with add_ref(), release() and the flag, set when the count drops to zero, and gc_counted has it too.
 // Other classes are value types (asOBJ_VALUE). Calls are native, or all generic (asCALL_GENERIC) with NFCASBIND_GENERIC or
 // AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
 // asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
@@ -79,6 +88,10 @@ struct nocount_t {};
 inline constexpr nocount_t nocount{};
 struct gc_t {};
 inline constexpr gc_t gc{};
+struct scoped_t {};
+inline constexpr scoped_t scoped{};
+struct nohandle_t {};
+inline constexpr nohandle_t nohandle{};
 struct script_interface_t {};
 inline constexpr script_interface_t script_interface{};
 
@@ -91,30 +104,74 @@ struct script_error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// the counting of a reference type ([[=nfcasbind::ref]]) that scripts can hold weak references to (the weakref add-on's
+// weakref<T> and const_weakref<T>): the count, and the flag the engine's weak references share (asBEHAVE_GET_WEAKREF_FLAG),
+// made on the first weakref_flag() and set when the count drops to zero, before the object is deleted (through the
+// virtual destructor). The object starts counted once (by its factory).
+class weakref_counted {
+public:
+  void add_ref() { ++refs; }
+  void release()
+  {
+    // the weak references see the object gone before it goes (Set locks the flag, as weakref<T>::get() does to count it)
+    if (refs == 1 && weak) weak->Set(true);
+    if (--refs == 0) delete this;
+  }
+  asILockableSharedBool *weakref_flag()
+  {
+    if (!weak) weak = asCreateLockableSharedBool();
+    return weak;
+  }
+
+protected:
+  weakref_counted() = default;
+  weakref_counted(const weakref_counted &) {}
+  weakref_counted &operator=(const weakref_counted &) { return *this; }
+  virtual ~weakref_counted()
+  {
+    if (weak) weak->Release();
+  }
+
+private:
+  int refs = 1;
+  asILockableSharedBool *weak = nullptr;
+};
+
 // the counting of a garbage collected reference type ([[=nfcasbind::gc]]): the count, and the flag the collector sets
 // when it looks for cycles, which any add_ref or release clears. The object starts counted once (by its factory) and is
-// deleted (through the virtual destructor) when the count drops to zero.
+// deleted (through the virtual destructor) when the count drops to zero. Weak references to it work as for
+// weakref_counted.
 class gc_counted {
 public:
   void add_ref() { flag = false; ++refs; }
   void release()
   {
     flag = false;
+    if (refs == 1 && weak) weak->Set(true);
     if (--refs == 0) delete this;
   }
   int ref_count() const { return refs; }
   void set_gc_flag() { flag = true; }
   bool gc_flag() const { return flag; }
+  asILockableSharedBool *weakref_flag()
+  {
+    if (!weak) weak = asCreateLockableSharedBool();
+    return weak;
+  }
 
 protected:
   gc_counted() = default;
   gc_counted(const gc_counted &) {}
   gc_counted &operator=(const gc_counted &) { return *this; }
-  virtual ~gc_counted() = default;
+  virtual ~gc_counted()
+  {
+    if (weak) weak->Release();
+  }
 
 private:
   int refs = 1;
   bool flag = false;
+  asILockableSharedBool *weak = nullptr;
 };
 
 namespace detail {
@@ -124,12 +181,16 @@ consteval access_context all() { return access_context::unchecked(); }
 
 consteval bool skipped(info r) { return !annotations_of_with_type(r, ^^skip_t).empty(); }
 
-// 0 a value type (or no class), 1 a counted reference type, 2 a reference type the host owns
+// 0 a value type (or no class), 1 a counted reference type, 2 a reference type the host owns, 3 a scoped reference type
+// (no handles: the script owns each object it makes, deleted at the end of its scope), 4 a reference type without
+// handles whose objects the host owns (global properties)
 consteval int type_kind(info t)
 {
   t = dealias(remove_cv(t));
   if (!is_class_type(t)) return 0;
   if (!annotations_of_with_type(t, ^^nocount_t).empty()) return 2;
+  if (!annotations_of_with_type(t, ^^scoped_t).empty()) return 3;
+  if (!annotations_of_with_type(t, ^^nohandle_t).empty()) return 4;
   if (!annotations_of_with_type(t, ^^ref_t).empty() || !annotations_of_with_type(t, ^^gc_t).empty()) return 1;
   return 0;
 }
@@ -305,13 +366,21 @@ consteval std::string base_type(info t)
   return "";
 }
 
-// a pointer to a reference type: its handle (`T@+`, or `T@` for one the host owns; `const T@+` for a pointer to const)
+// a reference type that has handles (not a scoped or a nohandle one)
+consteval bool has_handles(info t)
+{
+  int k = type_kind(t);
+  return k == 1 || k == 2;
+}
+
+// a pointer to a reference type: its handle (`T@+`, or `T@` for one the host owns; `const T@+` for a pointer to const);
+// none for a scoped or nohandle type
 consteval std::string handle_type(info t)
 {
   info u = remove_pointer(t);
   int k = type_kind(u);
   std::string b = base_type(u);
-  if (k == 0 || b.empty()) return "";
+  if (!has_handles(u) || b.empty()) return "";
   std::string h = b + (k == 1 ? "@+" : "@");
   if (is_const_type(u)) return "const " + h;
   return h;
@@ -346,7 +415,7 @@ consteval std::string array_type(info t)
   el = dealias(el);
   if (is_pointer_type(el)) {
     info u = remove_pointer(el);
-    if (type_kind(u) == 0 || is_const_type(u) || is_volatile_type(u)) return "";
+    if (!has_handles(u) || is_const_type(u) || is_volatile_type(u)) return "";
     std::string b = base_type(u);
     if (b.empty()) return "";
     return "array<" + b + "@>";
@@ -407,7 +476,7 @@ consteval std::string type_word(info ty)
 consteval std::string funcdef(info t, bool name)
 {
   info rt = callback_ret(t);
-  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{}) return "";
+  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{} || type_kind(rt) == 3) return "";
   std::string r = return_type(rt), n = "fn_", ps;
   if (r.empty()) return "";
   // a part of the name for each type (type_word), with _in or _out for a reference (int, const int &in and int &out are
@@ -422,7 +491,8 @@ consteval std::string funcdef(info t, bool name)
   n += word(rt, r, is_lvalue_reference_type(rt) || is_rvalue_reference_type(rt) ? (is_mutable_ref(rt) ? "_out" : "_in") : "");
   bool first = true;
   for (info a : callback_params(t)) {
-    std::string pt = is_callback(a) || iface_of(a) != info{} ? "" : param_type(a); // (no proxy the other way)
+    // (no proxy the other way, no scoped object by value)
+    std::string pt = is_callback(a) || iface_of(a) != info{} || type_kind(a) == 3 ? "" : param_type(a);
     if (pt.empty()) return "";
     std::string_view sv = pt;
     n += "_" + word(a, pt, sv.ends_with("&in") ? "_in" : sv.ends_with("&out") || sv.ends_with("&inout") ? "_out" : "");
@@ -435,10 +505,11 @@ consteval std::string funcdef(info t, bool name)
 }
 
 // a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector, std::function,
-// a script interface (the script object to a proxy)
+// a script interface (the script object to a proxy), a scoped reference type by value
 consteval bool converted(info t)
 {
-  return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t) || iface_of(t) != info{};
+  return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t) || iface_of(t) != info{} ||
+         type_kind(t) == 3;
 }
 
 consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
@@ -474,6 +545,14 @@ consteval std::string param_type(info t)
     info u = remove_reference(t);
     std::string b = base_type(u);
     if (b.empty()) return "";
+    if (type_kind(u) == 3) {
+      // no handles, so no &inout: a scoped object as a value type's (const &in, or &out for a non-const reference: an
+      // object the engine makes, assigns back after the call)
+      if (is_rvalue_reference_type(t)) return "";
+      if (is_const_type(u)) return "const " + b + " &in";
+      return b + " &out";
+    }
+    if (type_kind(u) == 4) return ""; // (no &inout without handles; &in and &out need objects the engine can make and free)
     if (type_kind(u) != 0) {
       if (is_const_type(u)) return "const " + b + " &inout";
       return b + " &inout";
@@ -482,6 +561,8 @@ consteval std::string param_type(info t)
     return b + " &out";
   }
   if (is_pointer_type(t)) return handle_type(t);
+  // a scoped type by value: the script's object by reference, the function getting a copy (arg_conv)
+  if (type_kind(t) == 3 && !base_type(t).empty()) return "const " + base_type(t) + " &in";
   if (type_kind(t) != 0) return ""; // a reference type is not passed by value
   return base_type(t);
 }
@@ -510,6 +591,8 @@ consteval std::string return_type(info t)
     return b + " &";
   }
   if (is_pointer_type(t)) return handle_type(t);
+  // a scoped type by value: a new object the script owns (ret_conv), the one handle a scoped type has
+  if (type_kind(t) == 3 && !is_const_type(t) && !base_type(t).empty()) return base_type(t) + "@";
   if (is_rvalue_reference_type(t) || type_kind(t) != 0) return "";
   return base_type(t);
 }
@@ -620,6 +703,8 @@ template <class T> consteval asQWORD type_flags()
   if constexpr (k == 1 && is_gc(self<T>())) return asOBJ_REF | asOBJ_GC;
   else if constexpr (k == 1) return asOBJ_REF;
   else if constexpr (k == 2) return asOBJ_REF | asOBJ_NOCOUNT;
+  else if constexpr (k == 3) return asOBJ_REF | asOBJ_SCOPED;
+  else if constexpr (k == 4) return asOBJ_REF | asOBJ_NOHANDLE;
   else {
     asQWORD f = asOBJ_VALUE | class_traits<T>();
     if constexpr (std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>) f |= asOBJ_POD;
@@ -706,7 +791,9 @@ consteval info method_named(info t, std::string_view a, std::string_view b)
 consteval bool behaviour_method(info t, info m)
 {
   if (type_kind(t) != 1) return false;
-  if (m == method_named(t, "add_ref", "AddRef") || m == method_named(t, "release", "Release")) return true;
+  if (m == method_named(t, "add_ref", "AddRef") || m == method_named(t, "release", "Release") ||
+      m == method_named(t, "weakref_flag", "GetWeakRefFlag"))
+    return true;
   if (!is_gc(t)) return false;
   return m == method_named(t, "ref_count", "GetRefCount") || m == method_named(t, "set_gc_flag", "SetGCFlag") ||
          m == method_named(t, "gc_flag", "GetGCFlag") || m == method_named(t, "enum_refs", "EnumReferences") ||
@@ -773,7 +860,7 @@ consteval std::string list_element_type(info e)
 {
   if (is_pointer_type(e)) {
     info u = remove_pointer(e);
-    if (type_kind(u) == 0 || is_const_type(u) || base_type(u).empty()) return "";
+    if (!has_handles(u) || is_const_type(u) || base_type(u).empty()) return "";
     return base_type(u) + "@";
   }
   if (type_kind(e) != 0) return "";
@@ -833,6 +920,18 @@ template <> struct ret_conv<std::string_view> {
   static std::string to(std::string_view s) { return std::string(s); }
 };
 template <> struct ret_conv<const std::string_view &> : ret_conv<std::string_view> {};
+
+// a scoped reference type by value: a parameter is the script's object (`const T &in`), copied into the parameter; a
+// result a new object (`T@`) the script owns (it deletes it at the end of its scope)
+template <class T> concept scoped_class = type_kind(dealias(^^T)) == 3;
+template <class T> requires scoped_class<T> struct arg_conv<T> {
+  using script = const T &;
+  static const T &from(const T &a) { return a; }
+};
+template <class T> requires scoped_class<T> struct ret_conv<T> {
+  using script = T *;
+  static T *to(T &&r) { return new T(std::move(r)); }
+};
 
 // std::vector<E>: its E
 template <class T> struct vector_of : std::false_type {};
@@ -1475,6 +1574,8 @@ template <class T> void gc_release(T *s, asIScriptEngine *e)
 }
 template <class T> void copy_construct(void *mem, const T &o) { new (mem) T(o); }
 template <class T> void destruct(void *mem) { static_cast<T *>(mem)->~T(); }
+// a scoped type's release behaviour: the script's object goes
+template <class T> void destroy(T *p) { delete p; }
 
 // the member function pointer P of a base, as one of D: AngelScript calls it on a D *, so a base at a non-zero offset needs
 // the adjustment the conversion adds
@@ -1951,6 +2052,16 @@ template <class T> int detail::bind_class_name(asIScriptEngine *e)
     } else {
       c(-1); // a counted reference type needs add_ref() and release()
     }
+    // weak references (weakref<T>): the flag the object's weakref_flag() gives (weakref_counted, gc_counted)
+    constexpr info wf = method_named(self<T>(), "weakref_flag", "GetWeakRefFlag");
+    if constexpr (wf != info{}) {
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_GET_WEAKREF_FLAG, "int &f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, wf, std::index_sequence<>>::call))));
+    }
+  }
+  // a scoped type: the script's object deleted at the end of its scope (no AddRef)
+  if constexpr (type_kind(self<T>()) == 3) {
+    c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", NFCASBIND_FN(objfirst, (&destroy<T>))));
   }
   [:expand(members_of(self<T>(), all())):] >> [&]<info m> {
     if constexpr (nested_type(self<T>(), m)) {
@@ -1981,6 +2092,11 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
       static constexpr const char *d = cstr(std::string(tname) + " &opAssign(const " + tname + " &in)");
       c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&assign<T>))));
     }
+  }
+  // a scoped type's value assignment (`a = b;`), as the script has no handles to assign
+  if constexpr (kind == 3 && std::is_copy_assignable_v<T>) {
+    static constexpr const char *d = cstr(std::string(tname) + " &opAssign(const " + tname + " &in)");
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&assign<T>))));
   }
   if constexpr (kind == 0 && std::three_way_comparable<T>) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
@@ -2030,7 +2146,7 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
     if constexpr (is_function(m) && is_public(m) && !skipped(m) && !is_deleted(m) && !is_template(m) &&
                   !behaviour_method(self<T>(), m)) {
       if constexpr (is_constructor(m)) {
-        if constexpr (kind != 2 && !is_copy_constructor(m) && !is_move_constructor(m)) {
+        if constexpr (kind != 2 && kind != 4 && !is_copy_constructor(m) && !is_move_constructor(m)) {
           static constexpr const char *d = cstr(declaration(m, "", true, 0));
           if constexpr (d[0] != '\0') bind_funcdefs<m>(e, c);
           if constexpr (d[0] != '\0' && kind == 0) {
@@ -2105,7 +2221,7 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
 
   // list initialization from a constructor taking a std::initializer_list, std::span or std::vector (list_ctor): a value
   // type's list constructor (`Poly p = {1, 2, 3};`), a counted reference type's list factory (`Bag@ b = {1, 2};`)
-  if constexpr (kind != 2 && list_ctor(self<T>()) != info{}) {
+  if constexpr (kind != 2 && kind != 4 && list_ctor(self<T>()) != info{}) {
     constexpr info lp = type_of(parameters_of(list_ctor(self<T>()))[0]);
     static constexpr const char *pat = cstr(" {repeat " + list_element_type(list_element(lp)) + "}");
     if constexpr (kind == 0) {
@@ -2121,7 +2237,7 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
 
   // a reference type's handle converts to the handle of a public base (virtual too) that is a reference type of the same
   // kind (`Entity@ e = monster;`), and back with cast<Monster>(e) when the base is polymorphic
-  if constexpr (kind != 0) {
+  if constexpr (kind == 1 || kind == 2) {
     [:expand(bases_of(self<T>(), all())):] >> [&]<info b> {
       constexpr info bt = type_of(b);
       if constexpr (is_public(b) && type_kind(bt) == kind && !base_type(bt).empty()) {
