@@ -44,10 +44,13 @@ typedef struct Clo {
   LO caps[];
 } Clo;
 
-/* Strings: header, length, then NUL-terminated chars. Immutable: shared via inc, freed at zero. */
+/* Strings: header, length, capacity (bytes for chars, the NUL included), then NUL-terminated chars. Shared via inc,
+ * freed at zero; String.push and String.append update an exclusive string in place (the lowering hands them their
+ * arguments, like the Array helpers), so building a string a character at a time is linear. */
 typedef struct Str {
   Hdr h;
   int64_t len;
+  int64_t cap;
   char chars[];
 } Str;
 
@@ -85,50 +88,112 @@ static const char *str_chars(LO w) { return ((Str *)(uintptr_t)w)->chars; }
 
 static int64_t str_len(LO w) { return ((Str *)(uintptr_t)w)->len; }
 
-/* Cell pools: constructor and closure cells with up to CELL_MAX_SLOTS LO slots come from per-size free
- * lists instead of malloc/free. The module runs on one thread (driver.c), so the lists need no locking.
- * Freed cells keep their memory for reuse. */
+/* Cell pools: constructor and closure cells with up to CELL_MAX_SLOTS LO slots come from per-size free lists
+ * instead of malloc/free. The module runs on one thread (driver.c), so the lists need no locking. Freed cells keep
+ * their memory for reuse.
+ *
+ * The cells of one size class live in pages of CELL_PAGE_BYTES (aligned, so a cell finds its page by masking its
+ * address), and each page keeps its own free list, as Lean's small-object allocator does. The class's current page
+ * lends its list to the exported head (leanrt_pool_ctor[n], which the lowered code pops inline): a cell freed into
+ * the current page goes back on that head, one freed into another page goes on that page's list, and the page joins
+ * the class's queue of pages with free cells once a quarter of its cells are free (a page with only a cell or two
+ * free would make the inline pop miss again at once). When the head runs dry, allocation takes the next queued page,
+ * or a fresh one. Reuse therefore stays within a page at a time. Up to CELL_HOT_FREES cells of other pages still go
+ * on the head between two refills, so a cell freed and allocated again at once (a path copied by a persistent
+ * update) comes back while it is in the cache, as with one list. One global list per size (the earlier scheme) handed out
+ * the cells of a large structure freed in one sweep in that sweep's order, scattered over the whole heap, and every
+ * later pass over new data missed the cache: the self-hosted nfcxx_ir checked six large IR files in 1.6x the time
+ * the six took one by one. */
 #define CELL_MAX_SLOTS 4
+#define CELL_PAGE_BYTES ((size_t)8192)
+#define CELL_CHUNK_PAGES 128
 typedef struct FreeCell {
   struct FreeCell *next;
 } FreeCell;
 FreeCell *leanrt_pool_ctor[CELL_MAX_SLOTS + 1];  /* exported: the lowered code pops cells from it inline */
 static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
 
-typedef struct CellSlab {
-  struct CellSlab *next;
-} CellSlab;
-static CellSlab *g_cell_slabs = NULL;
-static char *g_cell_slab = NULL;
-static size_t g_cell_rem = 0;
-#define CELL_SLAB_BYTES ((size_t)1 << 20)
+typedef struct CellPage {
+  FreeCell *free;              /* this page's free cells (not used while the page is its class's current page) */
+  struct CellPage *next_avail; /* the class's queue of pages with free cells */
+  int32_t queued;              /* on that queue */
+  int32_t nfree;               /* cells on `free` */
+  int32_t reuse_at;            /* queued once this many cells are free: a quarter of the page */
+  int32_t pad;
+} CellPage;
+typedef struct CellClass {
+  CellPage *cur;               /* the page whose free list is the exported head */
+  CellPage *avail;             /* pages with free cells, other than cur */
+  int64_t head_frees;          /* cells of other pages pushed on the head since it was last empty */
+} CellClass;
+#ifndef CELL_HOT_FREES
+#define CELL_HOT_FREES 1024
+#endif
+static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1];
+
+typedef struct CellChunk {     /* keeps every chunk reachable (valgrind counts the pages as still reachable) */
+  struct CellChunk *next;
+  char *mem;
+} CellChunk;
+static CellChunk *g_cell_chunks = NULL;
+static char *g_page_next = NULL;
+static size_t g_pages_left = 0;
+
+static CellPage *page_of(const void *p) { return (CellPage *)((uintptr_t)p & ~(uintptr_t)(CELL_PAGE_BYTES - 1)); }
+
+static CellPage *fresh_page(size_t bytes) {
+  if (g_pages_left == 0) {
+    void *mem = NULL;
+    CellChunk *ch = malloc(sizeof *ch);
+    if (!ch || posix_memalign(&mem, CELL_PAGE_BYTES, CELL_PAGE_BYTES * CELL_CHUNK_PAGES) != 0) leanrt_panic("out of memory");
+    ch->mem = mem;
+    ch->next = g_cell_chunks;
+    g_cell_chunks = ch;
+    g_page_next = mem;
+    g_pages_left = CELL_CHUNK_PAGES;
+  }
+  CellPage *pg = (CellPage *)g_page_next;
+  g_page_next += CELL_PAGE_BYTES;
+  g_pages_left--;
+  pg->next_avail = NULL;
+  pg->queued = 0;
+  /* Link the cells in address order. */
+  char *first = (char *)pg + sizeof(CellPage), *end = (char *)pg + CELL_PAGE_BYTES;
+  FreeCell *head = NULL, **link = &head;
+  int32_t n = 0;
+  for (char *c = first; c + bytes <= end; c += bytes) {
+    *link = (FreeCell *)c;
+    link = &((FreeCell *)c)->next;
+    n++;
+  }
+  *link = NULL;
+  pg->free = head;
+  pg->nfree = 0;  /* its cells go to the head at once */
+  pg->reuse_at = n / 4 > 0 ? n / 4 : 1;
+  return pg;
+}
 
 static void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
-  if (slots <= CELL_MAX_SLOTS) {
-    if (lists[slots]) {
-      FreeCell *c = lists[slots];
-      lists[slots] = c->next;
-      return c;
+  if (slots > CELL_MAX_SLOTS) return malloc(bytes);
+  FreeCell *c = lists[slots];
+  if (!c) {
+    CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots];
+    if (k->cur) k->cur->free = NULL;  /* drained */
+    CellPage *pg = k->avail;
+    if (pg) {
+      k->avail = pg->next_avail;
+      pg->queued = 0;
+      pg->nfree = 0;
+    } else {
+      pg = fresh_page((bytes + 7u) & ~(size_t)7u);
     }
-    size_t aligned = (bytes + 7u) & ~(size_t)7u;
-    if (aligned <= g_cell_rem) {
-      void *p = g_cell_slab;
-      g_cell_slab += aligned;
-      g_cell_rem -= aligned;
-      return p;
-    }
-    char *slab = malloc(CELL_SLAB_BYTES);
-    if (slab) {
-      CellSlab *hdr = (CellSlab *)slab;
-      hdr->next = g_cell_slabs;
-      g_cell_slabs = hdr;
-      size_t hdr_sz = (sizeof(CellSlab) + 7u) & ~(size_t)7u;
-      g_cell_slab = slab + hdr_sz + aligned;
-      g_cell_rem = CELL_SLAB_BYTES - hdr_sz - aligned;
-      return slab + hdr_sz;
-    }
+    k->cur = pg;
+    k->head_frees = 0;
+    c = pg->free;
+    pg->free = NULL;
   }
-  return malloc(bytes);
+  lists[slots] = c->next;
+  return c;
 }
 
 static void cell_free(FreeCell **lists, void *p, size_t slots) {
@@ -137,8 +202,28 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
     return;
   }
   FreeCell *c = p;
-  c->next = lists[slots];
-  lists[slots] = c;
+  CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots];
+  CellPage *pg = page_of(p);
+  if (pg == k->cur || k->head_frees < CELL_HOT_FREES) {
+    if (pg != k->cur) k->head_frees++;
+    c->next = lists[slots];
+    lists[slots] = c;
+    return;
+  }
+  c->next = pg->free;
+  pg->free = c;
+  if (!pg->queued && ++pg->nfree >= pg->reuse_at) {
+    pg->queued = 1;
+    pg->next_avail = k->avail;
+    k->avail = pg;
+  }
+}
+
+/* A constructor cell with room for n fields, from the pool free_obj gives it back to (every constructor cell must
+ * come from here or the inline pop: the pool finds a cell's page by its address). */
+static Ctor *ctor_cell(long n) {
+  size_t slots = n > 0 ? (size_t)n : 1;
+  return cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
 }
 
 /* RC. inc shares; dec releases and frees at zero, clearing the slot it released. The lowering tests for a
@@ -234,6 +319,7 @@ static LO new_str(const char *a, long la, const char *b, long lb) {
   s->h.rc = 1;
   s->h.kind = LEANRT_STRING;
   s->len = la + lb;
+  s->cap = la + lb + 1;
   if (la) memcpy(s->chars, a, (size_t)la);
   if (lb) memcpy(s->chars + la, b, (size_t)lb);
   s->chars[la + lb] = 0;
@@ -247,6 +333,29 @@ void leanrt_string_lit(LO *dst, const char *bytes, long len) {
 
 /* String.push s c: append the UTF-8 encoding of the codepoint c (a scalar holding a Char's UInt32 value).
  * Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a Char and panic. */
+/* An owned string with n more bytes at its end: in place when it is exclusive (growing the capacity by doubling),
+ * else a copy, and the caller's reference to the shared original is given up. */
+static LO str_append_owned(LO a, const char *b, long n) {
+  Str *s = (Str *)(uintptr_t)a;
+  if (s->h.rc != 1) {
+    LO r = new_str(s->chars, s->len, b, n);
+    s->h.rc--;  /* shared, so the count stays positive */
+    return r;
+  }
+  long need = s->len + n + 1;
+  if (need > s->cap) {
+    long cap = need > 2 * s->cap ? need : 2 * s->cap;
+    s = realloc(s, sizeof(Str) + (size_t)cap);
+    if (!s) leanrt_panic("out of memory");
+    s->cap = cap;
+  }
+  if (n) memcpy(s->chars + s->len, b, (size_t)n);
+  s->len += n;
+  s->chars[s->len] = 0;
+  return (LO)(uintptr_t)s;
+}
+
+/* String.push s c: owns s (in place when exclusive); c is a Char (a scalar). */
 void leanrt_string_push(LO *dst, LO *argv) {
   LO a = argv[0], c = argv[1];
   if (!is_kind(a, LEANRT_STRING)) leanrt_panic("push onto a non-String value");
@@ -265,7 +374,15 @@ void leanrt_string_push(LO *dst, LO *argv) {
     enc[0] = (char)(0xF0 | (cp >> 18)); enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
     enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); enc[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
   }
-  *dst = new_str(str_chars(a), str_len(a), enc, n);
+  *dst = str_append_owned(a, enc, n);
+}
+
+/* Char.ofNat n: n when it is a valid code point (below 0xD800, or above 0xDFFF and below 0x110000), else '\0'. */
+void leanrt_char_of_nat(LO *dst, LO *argv) {
+  LO a = argv[0];
+  long v = LEANRT_IS_SCALAR(a) ? (long)LEANRT_UNBOX(a) : -1;
+  int ok = v >= 0 && (v < 0xD800 || (v > 0xDFFF && v < 0x110000));
+  *dst = LEANRT_BOX(ok ? v : 0);
 }
 
 /* USize.repr n (what `toString` on a Nat reaches): the decimal digits of the word, as a String. */
@@ -419,8 +536,7 @@ void leanrt_string_startswith(LO *dst, LO *argv) {
 void leanrt_char_tostring(LO *dst, LO *argv) {
   LO empty = new_str("", 0, "", 0);
   LO args[2] = { empty, argv[0] };
-  leanrt_string_push(dst, args);
-  leanrt_dec(&empty);
+  leanrt_string_push(dst, args);  /* takes empty */
 }
 
 void leanrt_string_drop(LO *dst, LO *argv) {
@@ -456,10 +572,18 @@ void leanrt_list_reverse(LO *dst, LO *argv) {
   *dst = cur;
 }
 
+/* String.append a b: owns both (a is extended in place when exclusive; b is released). */
 void leanrt_string_append(LO *dst, LO *argv) {
   LO a = argv[0], b = argv[1];
   if (!is_kind(a, LEANRT_STRING) || !is_kind(b, LEANRT_STRING)) leanrt_panic("append of a non-String value");
-  *dst = new_str(str_chars(a), str_len(a), str_chars(b), str_len(b));
+  if (a == b) {  /* the same string twice: at least two counts, so this copies; both are given up */
+    *dst = new_str(str_chars(a), str_len(a), str_chars(a), str_len(a));
+    leanrt_dec(&argv[0]);
+    leanrt_dec(&argv[1]);
+    return;
+  }
+  *dst = str_append_owned(a, str_chars(b), str_len(b));
+  leanrt_dec(&argv[1]);
 }
 
 /* String.decEq / String.decLt (borrowed args, a Decidable result: 0/1 scalar). Equality is bytewise. The order is
@@ -698,7 +822,7 @@ void leanrt_list_append(LO *dst, LO *argv) {
 
 /* Build `EStateM.Result.ok (val, world)` (cidx 0, fields [value, world]). */
 static void make_ok(LO *dst, LO *val, LO *world) {
-  Ctor *c = malloc(sizeof(Ctor) + 2 * sizeof(LO));
+  Ctor *c = ctor_cell(2);
   if (!c) leanrt_panic("out of memory");
   c->h.rc = 1;
   c->h.kind = LEANRT_CTOR;
@@ -810,13 +934,44 @@ void leanrt_set_cli_args(int argc, char **argv) {
   g_cli_argv = argv;
 }
 
+/* The end of a command-line main (List String -> IO UInt32 or IO Unit): exit with its status, as a Lean executable
+ * does. EStateM.Result.ok carries the UInt32 (a scalar; Unit is 0); an error is printed as an uncaught exception. */
+void leanrt_io_main_exit(LO *dst, LO *argv) {
+  LO r = argv[0];
+  int code = 0;
+  if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->tag == 0) {
+    LO v = ((Ctor *)(uintptr_t)r)->fields[0];
+    code = LEANRT_IS_SCALAR(v) ? (int)(uint32_t)LEANRT_UNBOX(v) : 0;
+  } else if (is_kind(r, LEANRT_CTOR) && ((Ctor *)(uintptr_t)r)->tag == 1) {
+    LO e = ((Ctor *)(uintptr_t)r)->fields[0];
+    fflush(stdout);
+    fputs("uncaught exception: ", stderr);
+    /* IO.Error.userError msg (the runtime's own errors, make_io_error) prints as its message. */
+    if (is_kind(e, LEANRT_CTOR) && ((Ctor *)(uintptr_t)e)->tag == 18 && ((Ctor *)(uintptr_t)e)->nfields == 1)
+      e = ((Ctor *)(uintptr_t)e)->fields[0];
+    if (is_kind(e, LEANRT_STRING)) {
+      fwrite(str_chars(e), 1, (size_t)str_len(e), stderr);
+    } else {
+      fflush(stderr);
+      leanrt_print_value(e);
+      fflush(stdout);
+    }
+    fputc('\n', stderr);
+    code = 1;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  *dst = LEANRT_BOX(0);
+  exit(code);
+}
+
 void leanrt_cli_args(LO *dst, LO *argv) {
   (void)argv;
   LO head = LEANRT_BOX(0); /* List.nil */
   for (int i = g_cli_argc - 1; i >= 1; i--) {
     const char *s = g_cli_argv[i] ? g_cli_argv[i] : "";
     LO str = new_str(s, (long)strlen(s), "", 0);
-    Ctor *node = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
+    Ctor *node = ctor_cell(2);
     if (!node) leanrt_panic("out of memory");
     node->h.rc = 1;
     node->h.kind = LEANRT_CTOR;
@@ -829,11 +984,42 @@ void leanrt_cli_args(LO *dst, LO *argv) {
   *dst = head;
 }
 
-static void make_io_error(LO *dst, LO world) {
-  const char *msg = strerror(errno);
-  LO emsg = new_str(msg, (long)strlen(msg), "", 0);
-  Ctor *err = (Ctor *)malloc(sizeof(Ctor) + sizeof(LO));
-  Ctor *res = (Ctor *)malloc(sizeof(Ctor) + 2 * sizeof(LO));
+/* A failed file operation: EStateM.Result.error with an IO.Error. The error is a userError (tag 18) whose message is
+ * the text IO.Error.toString gives for the error Lean's runtime decodes from errno (lean_decode_io_error), so
+ * printing it, or an uncaught exception, reads the same as a Lean executable. */
+static void make_io_error(LO *dst, LO world, const char *path) {
+  const int e = errno;
+  char details[256];
+  snprintf(details, sizeof details, "%s", strerror(e));
+  if (details[0] >= 'A' && details[0] <= 'Z') details[0] = (char)(details[0] - 'A' + 'a');  /* downCaseFirst */
+  char text[4352];
+  const char *fn = path ? path : "";
+  switch (e) {
+    case ENOENT:
+      snprintf(text, sizeof text, "no such file or directory (error code: %d)\n  file: %s", e, fn);
+      break;
+    case EACCES: case EPERM: case EROFS:
+      snprintf(text, sizeof text, "%s (error code: %d)\n  file: %s", details, e, fn);
+      break;
+    case EISDIR: case ENOTDIR: case ELOOP:
+      snprintf(text, sizeof text, "inappropriate type (error code: %d, %s)\n  file: %s", e, details, fn);
+      break;
+    case EEXIST:
+      snprintf(text, sizeof text, "already exists (error code: %d, %s)\n  file: %s", e, details, fn);
+      break;
+    case EINVAL:
+      snprintf(text, sizeof text, "invalid argument (error code: %d, %s)\n  file: %s", e, details, fn);
+      break;
+    case EMFILE: case ENFILE: case ENOSPC: case ENOMEM:
+      snprintf(text, sizeof text, "resource exhausted (error code: %d, %s)\n  file: %s", e, details, fn);
+      break;
+    default:
+      snprintf(text, sizeof text, "%s (error code: %d)", details, e);
+      break;
+  }
+  LO emsg = new_str(text, (long)strlen(text), "", 0);
+  Ctor *err = ctor_cell(1);
+  Ctor *res = ctor_cell(2);
   if (!err || !res) leanrt_panic("out of memory");
   err->h.rc = 1; err->h.kind = LEANRT_CTOR; err->tag = 18; err->nfields = 1; err->fields[0] = emsg;
   res->h.rc = 1; res->h.kind = LEANRT_CTOR; res->tag = 1; res->nfields = 2;
@@ -857,7 +1043,7 @@ void leanrt_io_read_file(LO *dst, LO *argv) {
   const char *path = path_str_of(path_obj, "IO.FS.readFile on a non-String path");
   FILE *fp = fopen(path, "rb");
   if (!fp) {
-    make_io_error(dst, world);
+    make_io_error(dst, world, path);
     return;
   }
   if (fseek(fp, 0, SEEK_END) != 0) leanrt_panic("IO.FS.readFile fseek failed");
@@ -869,6 +1055,7 @@ void leanrt_io_read_file(LO *dst, LO *argv) {
   s->h.rc = 1;
   s->h.kind = LEANRT_STRING;
   s->len = sz;
+  s->cap = sz + 1;
   size_t got = sz > 0 ? fread(s->chars, 1, (size_t)sz, fp) : 0;
   s->chars[got] = '\0';
   s->len = (long)got;
@@ -884,7 +1071,7 @@ void leanrt_io_write_file(LO *dst, LO *argv) {
   if (!is_kind(content, LEANRT_STRING)) leanrt_panic("IO.FS.writeFile with non-String content");
   FILE *fp = fopen(path, "wb");
   if (!fp) {
-    make_io_error(dst, world);
+    make_io_error(dst, world, path);
     return;
   }
   long len = str_len(content);
@@ -1084,7 +1271,7 @@ void leanrt_string_intercalate(LO *dst, LO *argv) {
   }
   Str *s = (Str *)malloc(sizeof(Str) + total + 1);
   if (!s) leanrt_panic("out of memory");
-  s->h.rc = 1; s->h.kind = LEANRT_STRING; s->len = (long)total;
+  s->h.rc = 1; s->h.kind = LEANRT_STRING; s->len = (long)total; s->cap = (long)total + 1;
   size_t pos = 0, idx = 0;
   cur = xs;
   while (LEANRT_IS_HEAP(cur)) {
@@ -1232,7 +1419,7 @@ void leanrt_io_getenv(LO *dst, LO *argv) {
   } else {
     LO lit;
     leanrt_string_lit(&lit, v, (long)strlen(v));
-    Ctor *c = malloc(sizeof(Ctor) + sizeof(LO));
+    Ctor *c = ctor_cell(1);
     if (!c) leanrt_panic("out of memory");
     c->h.rc = 1;
     c->h.kind = LEANRT_CTOR;
@@ -1310,42 +1497,66 @@ LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
 
-/* Apply a closure to nargs arguments (borrowed, like the captures). Fewer than it still needs: a new closure with
- * the captures and arguments (the new closure takes its own references). Exactly what it needs: call it. More: call
- * it with what it needs, then apply the result to the rest (the result is released after that). */
-void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
-  if (!is_kind(*fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
-  Clo *c = (Clo *)(uintptr_t)*fn;
-  long need = c->arity - c->ncaps;
+/* Apply a closure to nargs arguments, taking ownership of the closure and of the arguments (Lean's lean_apply_n
+ * convention; the lowered IR moves a value that dies at the apply and incs any other). The captures move out of an
+ * exclusive closure, whose cell is then freed without touching them; a shared closure gives up the caller's count and
+ * the captures are inc'd. leanf_apply takes ownership of every argument it is given (its arms release what a callee
+ * only borrows). Fewer arguments than the closure still needs: a new closure holding the captures and the arguments.
+ * More: call it with what it needs, then apply the result to the rest. */
+void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
+  if (!is_kind(fn, LEANRT_CLOSURE)) leanrt_panic("apply of a non-closure value");
+  Clo *c = (Clo *)(uintptr_t)fn;
+  const long ncaps = c->ncaps, arity = c->arity, fid = c->fn;
+  const long need = arity - ncaps;
+  const int excl = c->h.rc == 1;
   if (nargs < need) {
     LO nc = 0;
-    leanrt_closure(&nc, c->fn, c->arity, c->ncaps + nargs);
+    leanrt_closure(&nc, fid, arity, ncaps + nargs);
     Clo *d = (Clo *)(uintptr_t)nc;
-    for (long i = 0; i < c->ncaps; i++) {
+    for (long i = 0; i < ncaps; i++) {
       d->caps[i] = c->caps[i];
-      leanrt_inc(&d->caps[i]);
+      if (!excl) leanrt_inc(&d->caps[i]);
     }
-    for (long i = 0; i < nargs; i++) {
-      d->caps[c->ncaps + i] = args[i];
-      leanrt_inc(&d->caps[c->ncaps + i]);
-    }
+    for (long i = 0; i < nargs; i++) d->caps[ncaps + i] = args[i];
+    if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
+    else c->h.rc--;  /* shared: the count stays positive */
     *dst = nc;
     return;
   }
   LO buf[16];
-  LO *full = c->arity <= 16 ? buf : malloc((size_t)c->arity * sizeof(LO));
-  if (!full && c->arity > 0) leanrt_panic("out of memory");
-  for (long i = 0; i < c->ncaps; i++) full[i] = c->caps[i];
-  for (long i = 0; i < need; i++) full[c->ncaps + i] = args[i];
+  LO *full = arity <= 16 ? buf : malloc((size_t)arity * sizeof(LO));
+  if (!full && arity > 0) leanrt_panic("out of memory");
+  for (long i = 0; i < ncaps; i++) {
+    full[i] = c->caps[i];
+    if (!excl) leanrt_inc(&full[i]);
+  }
+  if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
+  else c->h.rc--;
+  for (long i = 0; i < need; i++) full[ncaps + i] = args[i];
   LO r = 0;
-  leanf_apply(c->fn, &r, full);
-  if (c->arity > 16) free(full);
+  leanf_apply(fid, &r, full);
+  if (arity > 16) free(full);
   if (nargs == need) {
     *dst = r;
     return;
   }
-  leanrt_apply(dst, &r, nargs - need, args + need);
-  leanrt_dec(&r);
+  leanrt_apply_own(dst, r, nargs - need, args + need);
+}
+
+/* The borrowing form, for the runtime's own helpers (folds, predicates): the closure and the arguments stay the
+ * caller's, so each gets a count of its own before the owning apply consumes it. */
+void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args) {
+  LO buf[16];
+  LO *own = nargs <= 16 ? buf : malloc((size_t)nargs * sizeof(LO));
+  if (!own && nargs > 0) leanrt_panic("out of memory");
+  for (long i = 0; i < nargs; i++) {
+    own[i] = args[i];
+    leanrt_inc(&own[i]);
+  }
+  LO f = *fn;
+  leanrt_inc(&f);
+  leanrt_apply_own(dst, f, nargs, own);
+  if (nargs > 16) free(own);
 }
 
 /* World token: unique per call (a counter). The IR boxes it as a scalar. */
@@ -2185,9 +2396,7 @@ void leanrt_int_tostring(LO *dst, LO *argv) {
   leanrt_dec(&pos);
   LO minus = new_str("-", 1, "", 0);
   LO args[2] = { minus, s };
-  leanrt_string_append(dst, args);
-  leanrt_dec(&minus);
-  leanrt_dec(&s);
+  leanrt_string_append(dst, args);  /* takes both */
 }
 
 void leanrt_panic(const char *msg) {
@@ -2489,20 +2698,23 @@ static int tier_emit_ops(TierCtx *c, TierTok *toks, int ntok, int pos) {
         args[nargs++] = v;
       }
       if (tier_expect(toks, ntok, &pos, 1) < 0) return -1;
-      /* argv borrows from s[] (valid for the call); callee owns via entry incs. */
-      TEMIT(c, "{extern void leanf_%ld(LO*,LO*);LO av[%d],_cr=0;\n", f, nargs > 0 ? nargs : 1);
+      /* The slots keep their values: each argument gets a count of its own, and the generic call goes through
+       * leanf_apply, which takes every argument it is given and releases the ones the callee only borrows (the
+       * lowered functions own some parameters and borrow others). The tier versions only run on small arguments,
+       * which need no counting. */
+      TEMIT(c, "{extern void leanf_apply(long,LO*,LO*);LO av[%d],_cr=0;\n", nargs > 0 ? nargs : 1);
       for (int i = 0; i < nargs; i++) {
         if (args[i] < 0) {
           TEMIT(c, "av[%d]=1;\n", i);
         } else {
           if (!tier_slot_ok(c, args[i])) return -1;
-          TEMIT(c, "av[%d]=s%ld;\n", i, args[i]);
+          TEMIT(c, "av[%d]=s%ld;if(!(av[%d]&1)&&av[%d])leanrt_inc(&av[%d]);\n", i, args[i], i, i, i);
         }
       }
       if (f == c->fn_id) {
-        TEMIT(c, "if(!leanf_%ld_tier(&_cr,av))leanf_%ld(&_cr,av);\n", f, f);
+        TEMIT(c, "if(!leanf_%ld_tier(&_cr,av))leanf_apply(%ld,&_cr,av);\n", f, f);
       } else {
-        TEMIT(c, "if(!leanrt_call_try(%ld,&_cr,av))leanf_%ld(&_cr,av);\n", f, f);
+        TEMIT(c, "if(!leanrt_call_try(%ld,&_cr,av))leanf_apply(%ld,&_cr,av);\n", f, f);
       }
       tier_dec(c, d);
       TEMIT(c, "s%ld=_cr;}\n", d);

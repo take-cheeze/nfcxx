@@ -1017,9 +1017,13 @@ static void emit_tier_dispatch(std::ostream &b, const std::string &pad, long k, 
 // the LO result on success and falling back to the boxed call otherwise.
 // Liveness over the structured body (boxed path). A slot is live when a later op reads it before it is
 // written. Ops are walked backwards; an If/Switch takes the union of its arms (each ends in a terminator,
-// so nothing follows it in its block). Loop/goto/label/break/continue/inc/dec are not analysed: a fun
-// with any of them keeps the plain release-at-return scheme.
+// so nothing follows it in its block but a label). Join points are forward jumps: a (goto L) inside an op of a
+// block whose later top-level op is (label L), the shape the exporter writes (continuation first, then the label
+// and the join point's body). The backward walk meets the label before any goto to it, so a goto's live set is the
+// one recorded at its label (g_label_live). Loop/break/continue/inc/dec are not analysed: a fun with any of them
+// keeps the plain release-at-return scheme.
 using SlotSet = std::set<long>;
+static std::map<long, SlotSet> g_label_live;
 
 static void op_uses(const Op &o, SlotSet &u) {
   auto add = [&](long s) {
@@ -1074,6 +1078,7 @@ static SlotSet live_block(const std::vector<Op> &ops, const SlotSet &out) {
   return s;
 }
 
+
 static SlotSet live_op(const Op &o, const SlotSet &out) {
   SlotSet in;
   if (o.kind == Op::Kind::Return) {
@@ -1081,6 +1086,15 @@ static SlotSet live_op(const Op &o, const SlotSet &out) {
     return in;
   }
   if (o.kind == Op::Kind::Unreachable) return in;
+  if (o.kind == Op::Kind::Goto) {
+    auto it = g_label_live.find(o.a);
+    if (it != g_label_live.end()) in = it->second;
+    return in;
+  }
+  if (o.kind == Op::Kind::Label) {
+    g_label_live[o.a] = out;  // what the join point's body needs, for the gotos before it
+    return out;
+  }
   if (o.kind == Op::Kind::If) {
     op_uses(o, in);
     for (long s : live_block(o.then_ops, out)) in.insert(s);
@@ -1102,24 +1116,35 @@ static SlotSet live_op(const Op &o, const SlotSet &out) {
   return in;
 }
 
-// Every op kind the liveness pass covers, arms that end in a terminator, and If/Switch last in their block.
-static bool rc_structured(const std::vector<Op> &ops) {
+// Every op kind the liveness pass covers, arms that end in a terminator, an If/Switch last in its block or
+// followed by a label, and every goto a forward jump to a label at the top level of an enclosing block, after the op
+// that holds the goto (`targets`: the labels a goto here may name).
+static bool rc_structured_in(const std::vector<Op> &ops, const std::set<long> &targets) {
+  std::vector<std::set<long>> later(ops.size() + 1, targets);  // targets plus the labels after position i
+  for (std::size_t i = ops.size(); i-- > 0;) {
+    later[i] = later[i + 1];
+    if (ops[i].kind == Op::Kind::Label) later[i].insert(ops[i].a);
+  }
   for (std::size_t i = 0; i < ops.size(); ++i) {
     const Op &o = ops[i];
+    const std::set<long> &here = later[i + 1];
+    const bool last_or_join = i + 1 == ops.size() || ops[i + 1].kind == Op::Kind::Label;
     switch (o.kind) {
-      case Op::Kind::Goto: case Op::Kind::Label: case Op::Kind::Loop: case Op::Kind::Break:
-      case Op::Kind::Continue: case Op::Kind::Inc: case Op::Kind::Dec:
+      case Op::Kind::Loop: case Op::Kind::Break: case Op::Kind::Continue: case Op::Kind::Inc: case Op::Kind::Dec:
         return false;
+      case Op::Kind::Goto:
+        if (!here.count(o.a) || !last_or_join) return false;
+        break;
       case Op::Kind::If:
-        if (i + 1 != ops.size() || !terminal_block(o.then_ops) || !terminal_block(o.else_ops)) return false;
-        if (!rc_structured(o.then_ops) || !rc_structured(o.else_ops)) return false;
+        if (!last_or_join || !terminal_block(o.then_ops) || !terminal_block(o.else_ops)) return false;
+        if (!rc_structured_in(o.then_ops, here) || !rc_structured_in(o.else_ops, here)) return false;
         break;
       case Op::Kind::Switch:
-        if (i + 1 != ops.size() || o.default_ops.empty() || !terminal_block(o.default_ops)) return false;
+        if (!last_or_join || o.default_ops.empty() || !terminal_block(o.default_ops)) return false;
         for (const auto &c : o.cases) {
-          if (!terminal_block(c.second) || !rc_structured(c.second)) return false;
+          if (!terminal_block(c.second) || !rc_structured_in(c.second, here)) return false;
         }
-        if (!rc_structured(o.default_ops)) return false;
+        if (!rc_structured_in(o.default_ops, here)) return false;
         break;
       default:
         break;
@@ -1128,10 +1153,12 @@ static bool rc_structured(const std::vector<Op> &ops) {
   return true;
 }
 
+static bool rc_structured(const std::vector<Op> &ops) { return rc_structured_in(ops, {}); }
+
 static bool terminal_block(const std::vector<Op> &ops) {
   if (ops.empty()) return false;
   const Op &o = ops.back();
-  if (o.kind == Op::Kind::Return || o.kind == Op::Kind::Unreachable) return true;
+  if (o.kind == Op::Kind::Return || o.kind == Op::Kind::Unreachable || o.kind == Op::Kind::Goto) return true;
   if (o.kind == Op::Kind::If) return terminal_block(o.then_ops) && terminal_block(o.else_ops);
   if (o.kind == Op::Kind::Switch) {
     if (o.default_ops.empty() || !terminal_block(o.default_ops)) return false;
@@ -1282,6 +1309,7 @@ static void remap_slots(std::vector<Op> &ops, const std::vector<long> &color) {
 
 // The fun with its slots colored, or the fun itself when the liveness scheme does not apply to it.
 static Fun color_fun(const Fun &f) {
+  g_label_live.clear();
   if (!rc_structured(f.ops) || !terminal_block(f.ops)) return f;
   long P = (long)f.params.size();
   long n = std::max<long>(f.nlocals, P);
@@ -1308,6 +1336,81 @@ static Fun color_fun(const Fun &f) {
   if (std::getenv("LEAN_PATHB_SLOT_STATS"))
     std::cerr << "slots " << f.name << ": " << f.nlocals << " -> " << ncolors << "\n";
   return out;
+}
+
+// Runtime helpers that take ownership of their arguments (they update an exclusive value in place): the Array
+// helpers, String.push and String.append. The others borrow.
+static bool extern_owns_args(const std::string &name) {
+  return name.rfind("leanrt_array_", 0) == 0 || name == "leanrt_string_push" || name == "leanrt_string_append";
+}
+
+// Parameter ownership (Lean's borrow inference, on the lowered funs). A borrowed parameter stays the caller's for
+// the whole call: the callee reads it in place and never releases it. An owned one is handed over: the caller moves a
+// value that dies at the call (its slot is cleared) and incs any other, and the callee releases it where it dies, so
+// an exclusive value stays exclusive down a call chain and Array/String updates on it happen in place. A parameter is
+// owned when the body writes it (a self tail call with another argument included), or passes it on to a position
+// that takes ownership: an owned parameter of a callee, the closure or an argument of an apply, or a runtime helper
+// that owns its arguments (extern_owns_args). The second rule feeds on the callees' masks, so the masks are iterated
+// to a fixpoint (a parameter only ever goes from borrowed to owned).
+static std::vector<std::vector<char>> g_param_borrowed;
+
+static bool param_is_borrowed(long fn, std::size_t i) {
+  if (fn < 0 || (std::size_t)fn >= g_param_borrowed.size()) return false;
+  const auto &m = g_param_borrowed[(std::size_t)fn];
+  return i < m.size() && m[i] != 0;
+}
+
+static std::vector<std::vector<char>> infer_param_borrowed(const std::vector<Fun> &fns) {
+  std::vector<std::vector<char>> m(fns.size());
+  for (std::size_t k = 0; k < fns.size(); ++k) m[k].assign(fns[k].params.size(), 1);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (std::size_t k = 0; k < fns.size(); ++k) {
+      const Fun &f = fns[k];
+      auto &mk = m[k];
+      const long np = (long)f.params.size();
+      auto own = [&](long sl) {
+        if (sl >= 0 && sl < np && mk[(std::size_t)sl]) {
+          mk[(std::size_t)sl] = 0;
+          changed = true;
+        }
+      };
+      std::function<void(const std::vector<Op> &)> walk = [&](const std::vector<Op> &ops) {
+        for (std::size_t idx = 0; idx < ops.size(); ++idx) {
+          const Op &o = ops[idx];
+          SlotSet d;
+          op_defs(o, d);
+          for (long sl : d) own(sl);
+          if (o.kind == Op::Kind::Call) {
+            const bool self_tail = o.a == (long)k && o.args.size() == f.params.size() && idx + 1 < ops.size() &&
+                                   ops[idx + 1].kind == Op::Kind::Return && ops[idx + 1].dst == o.dst;
+            for (std::size_t i = 0; i < o.args.size(); ++i) {
+              if (self_tail) {
+                if (o.args[i] != (long)i) own((long)i);
+              } else if (o.a >= 0 && (std::size_t)o.a < m.size() && i < m[(std::size_t)o.a].size() &&
+                         !m[(std::size_t)o.a][i]) {
+                own(o.args[i]);
+              }
+            }
+          } else if (o.kind == Op::Kind::Apply) {
+            own(o.a);
+            for (long a : o.args) own(a);
+          } else if (o.kind == Op::Kind::Extern && extern_owns_args(o.ext)) {
+            for (long a : o.args) own(a);
+          }
+          walk(o.then_ops);
+          walk(o.else_ops);
+          walk(o.default_ops);
+          walk(o.body_ops);
+          walk(o.step_ops);
+          for (const auto &c : o.cases) walk(c.second);
+        }
+      };
+      walk(f.ops);
+    }
+  }
+  return m;
 }
 
 static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, bool is_entry,
@@ -1384,28 +1487,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     out << "  (let " << zp << " (ptr long) $\"s" << i << "\")\n";
     out << "  (store long " << zp << " (const long 0))\n";
   }
+  // Borrowed or owned, per parameter: the module-wide masks (infer_param_borrowed), which every caller sees too.
   std::vector<char> param_borrowed(f.params.size(), 1);
-  std::function<void(const std::vector<Op> &)> check_param_borrow = [&](const std::vector<Op> &ops) {
-    for (std::size_t idx = 0; idx < ops.size(); ++idx) {
-      const Op &o = ops[idx];
-      SlotSet d;
-      op_defs(o, d);
-      for (long sl : d)
-        if (sl >= 0 && sl < (long)f.params.size()) param_borrowed[(std::size_t)sl] = 0;
-      if (o.kind == Op::Kind::Call && o.a == k && o.args.size() == f.params.size() && idx + 1 < ops.size() &&
-          ops[idx + 1].kind == Op::Kind::Return && ops[idx + 1].dst == o.dst) {
-        for (std::size_t i = 0; i < o.args.size(); ++i)
-          if (o.args[i] != (long)i) param_borrowed[i] = 0;
-      }
-      check_param_borrow(o.then_ops);
-      check_param_borrow(o.else_ops);
-      check_param_borrow(o.default_ops);
-      check_param_borrow(o.body_ops);
-      check_param_borrow(o.step_ops);
-      for (const auto &c : o.cases) check_param_borrow(c.second);
-    }
-  };
-  check_param_borrow(f.ops);
+  for (std::size_t i = 0; i < f.params.size(); ++i) param_borrowed[i] = param_is_borrowed(k, i) ? 1 : 0;
   auto is_borrowed = [&](long sl) { return sl >= 0 && sl < (long)f.params.size() && param_borrowed[(std::size_t)sl] != 0; };
   // A slot's address. A borrowed parameter lives in args (the caller keeps it for the whole call), every other
   // slot in the frame. Parameter slots are never written when they are borrowed (writes_param), so this is the
@@ -1426,18 +1510,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // Large functions use out-of-line RC calls so deep match trees don't blow up QBE's CFG.
   g_outline_rc = (nloc > 48);
   std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
-  // Borrowed parameters: the caller keeps each argument alive until the call returns (its argv copy is
-  // released only after the call), so a parameter that no self tail call overwrites needs no entry inc and
-  // no release here. A body with a self tail call writes its parameters, so there every parameter is owned.
-  // Copy params from args[0..P), taking ownership (inc each) unless borrowed: the frame owns its slots
-  // (argv borrows from the caller, valid for the whole call), so the exit decs below balance these.
+  // Borrowed parameters: the caller keeps each argument alive until the call returns, so they are read in place
+  // from args and never released here. Owned parameters were handed over by the caller (moved or inc'd there):
+  // their values move into frame slots, and the frame releases them where they die.
   for (std::size_t i = 0; i < f.params.size(); ++i) {
     std::string dst = reg(), src = reg();
     if (is_borrowed((long)i)) continue;  // read in place from args (slot_ptr)
     out << "  (let " << dst << " (ptr (struct \"LO\")) $\"s" << i << "\")\n";
     out << "  (let " << src << " (ptr (struct \"LO\")) (offset %1 " << i * kLoBytes << "))\n";
     out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
-    emit_rc(out, dst, true, reg, true);
   }
   // Release a slot's old reference before overwriting it (UNBOUND/small are
   // no-ops). Skipped when dst aliases a source (e.g. call args): the old value
@@ -1470,6 +1551,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     std::size_t idx = (std::size_t)(&o - ops.data());
     return idx + 1 < ops.size() && ops[idx + 1].kind == Op::Kind::Return && ops[idx + 1].dst == o.dst;
   };
+  g_label_live.clear();
   const bool rc_live = rc_structured(f.ops) && terminal_block(f.ops);
   const SlotSet body_in = rc_live ? live_block(f.ops, SlotSet{}) : SlotSet{};
   // Arguments in consecutive caller slots (none erased): the callee can read them in place, so no argv copy.
@@ -1516,11 +1598,35 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   lin[ops.size()] = after_block;
   if (rc_live)
     for (std::size_t i = ops.size(); i-- > 0;) lin[i] = live_op(ops[i], lin[i + 1]);
+  // An argument handed over to an owned position (an owned parameter of a callee, an apply): the value at di (a
+  // copy of slot sl) gets a count of its own, or, when the slot dies at this op and the op names it once, the slot
+  // gives its count up instead (it is cleared, so no later release drops it).
+  auto hand_over = [&](std::ostream &b, std::size_t at, const Op &op, long sl, const std::string &di,
+                       const std::string &sp) {
+    if (sl < 0 || sl >= nloc) return;
+    std::size_t uses = 0;
+    for (long a : op.args) uses += a == sl;
+    if (op.kind == Op::Kind::Apply && op.a == sl) ++uses;
+    const bool dies = rc_live && !is_borrowed(sl) && at + 1 < lin.size() && !lin[at + 1].count(sl);
+    if (dies && uses == 1) {
+      std::string t = reg();
+      b << "  (let " << t << " (ptr long) (offset " << sp << " 0))\n";
+      b << "  (store long " << t << " (const long 0))\n";
+      return;
+    }
+    if (small[(std::size_t)sl]) return;
+    std::ostringstream tmp;
+    emit_rc(tmp, di, true, reg);
+    b << tmp.str();
+  };
   for (std::size_t idx = 0; idx < ops.size(); ++idx) {
   const Op &o = ops[idx];
   // The previous op's dying slots are released before this op (a block ends in a terminator, so the
-  // last op never needs this). A self tail call releases its own dying slots before its jump.
-  if (rc_live && idx > 0 && !self_tail_call(ops[idx - 1], ops)) release_dying(ops[idx - 1], lin[idx]);
+  // last op never needs this). A self tail call releases its own dying slots before its jump. A label is only
+  // reached by its gotos (the op before it is a terminator), so nothing is released in front of it.
+  if (rc_live && idx > 0 && o.kind != Op::Kind::Label && !self_tail_call(ops[idx - 1], ops)) {
+    release_dying(ops[idx - 1], lin[idx]);
+  }
     if (o.kind == Op::Kind::Const) {
       dec_before_write(o.dst, {});
       std::string p = reg();
@@ -1768,7 +1874,16 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             // Zero-arg callee: pass the frame base (unused), like the direct path.
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"s0\")";
           } else if (consecutive_args(o)) {
-            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) " << slot_ptr(o.args[0]) << ")";
+            // The caller's own borrowed parameters, read in place: an owned position gets an inc (no move).
+            b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) " << slot_ptr(o.args[0]) << ")\n";
+            for (std::size_t i = 0; i < o.args.size(); ++i) {
+              if (param_is_borrowed(o.a, i)) continue;
+              std::string di = reg();
+              b << "  (let " << di << " (ptr (struct \"LO\")) " << slot_ptr(o.args[i]) << ")\n";
+              std::ostringstream tmp;
+              emit_rc(tmp, di, true, reg);
+              b << tmp.str();
+            }
           } else {
             b << pad << "(let " << argp2 << " (ptr (struct \"LO\")) $\"argv\")";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1783,7 +1898,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             }
             // locp writes with two-space indent; rebuild inline for nesting.
             b << pad << "(let " << si << " (ptr (struct \"LO\")) " << slot_ptr(o.args[i]) << ")";
-            b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")";
+            b << pad << "(copy " << kLoBytes << " " << di << " " << si << ")\n";
+            if (!param_is_borrowed(o.a, i)) hand_over(b, idx, o, o.args[i], di, si);
           }
           }  // end else (non-empty args; empty uses the frame base above)
           std::ostringstream d;
@@ -1831,7 +1947,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           // Zero-arg callee: pass the frame base (unused).
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
         } else if (consecutive_args(o)) {
+          // The caller's own borrowed parameters, read in place: an owned position gets an inc (no move).
           out << "  (let " << argp << " (ptr (struct \"LO\")) " << slot_ptr(o.args[0]) << ")\n";
+          for (std::size_t i = 0; i < o.args.size(); ++i) {
+            if (param_is_borrowed(o.a, i)) continue;
+            std::string di = reg();
+            locp(o.args[i], di);
+            emit_rc(out, di, true, reg);
+          }
         } else {
           out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
           for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -1846,6 +1969,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             }
             locp(o.args[i], si);
             out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+            if (!param_is_borrowed(o.a, i)) hand_over(out, idx, o, o.args[i], di, si);
           }
         }
         // Tier dispatch (mirrors nfcast tier_dispatch): count, try the C-tier version,
@@ -1920,37 +2044,44 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Apply) {
-      // Unknown-function application through the per-module apply switch.
-      // Erased positions (-1) get a small-0 dummy (entry incs/exit decs touch
-      // every slot, so garbage is unsound). argv borrows from caller slots.
+      // Unknown-function application through leanrt_apply_own, which takes the closure and the arguments (Lean's
+      // lean_apply_n): each is moved when its slot dies here, else inc'd. Erased positions (-1) get a small-0 dummy.
       dec_before_write(o.dst, o.args);
-      std::string dst = reg(), fnp = reg(), argp = reg();
+      std::string dst = reg(), fnp = reg(), fnw = reg(), argp = reg();
       locp(o.dst, dst);
       locp(o.a, fnp);
+      out << "  (let " << fnw << " long (load long " << fnp << "))\n";
+      {
+        // The closure word itself is handed over (the slot is cleared, or the count raised).
+        const long sl = o.a;
+        std::size_t uses = 1;
+        for (long x : o.args) uses += x == sl;
+        const bool dies = rc_live && !is_borrowed(sl) && idx + 1 < lin.size() && !lin[idx + 1].count(sl);
+        if (dies && uses == 1) {
+          std::string t = reg();
+          out << "  (let " << t << " (ptr long) (offset " << fnp << " 0))\n";
+          out << "  (store long " << t << " (const long 0))\n";
+        } else {
+          emit_rc_val(out, fnw, true, reg);
+        }
+      }
       if (o.args.empty()) {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
         for (std::size_t i = 0; i < o.args.size(); ++i) {
-          if (o.args[i] < 0) {
-            // An erased argument is a scalar (box 0): the callee reads and releases the slot, so it must be set.
-            std::string di = reg();
-            out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
-            out << "  (store long " << di << " (const long 1))\n";
-            continue;
-          }
           std::string di = reg(), si = reg();
           out << "  (let " << di << " (ptr (struct \"LO\")) (offset " << argp << " " << i * kLoBytes << "))\n";
           if (o.args[i] < 0) {
-            std::string t = reg(), a = reg(), b = reg();
             out << "  (store long " << di << " (const long 1))\n";
             continue;
           }
           locp(o.args[i], si);
           out << "  (copy " << kLoBytes << " " << di << " " << si << ")\n";
+          hand_over(out, idx, o, o.args[i], di, si);
         }
       }
-      out << "  (eval (call void &\"leanrt_apply\" " << dst << " " << fnp << " (const long " << o.args.size() << ") "
+      out << "  (eval (call void &\"leanrt_apply_own\" " << dst << " " << fnw << " (const long " << o.args.size() << ") "
           << argp << "))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Extern) {
@@ -1964,9 +2095,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"argv\")\n";
-        // leanrt_array_* helpers own their arguments: an argument that dies at this op is moved (its slot is
-        // cleared, so no later release drops it); any other is inc'd, so the helper's reference is its own.
-        const bool owned = o.ext.rfind("leanrt_array_", 0) == 0;
+        // Helpers that own their arguments (extern_owns_args): an argument that dies at this op is moved (its slot
+        // is cleared, so no later release drops it); any other is inc'd, so the helper's reference is its own.
+        const bool owned = extern_owns_args(o.ext);
         for (std::size_t i = 0; i < o.args.size(); ++i) {
           if (o.args[i] < 0) {
             // An erased argument is a scalar (box 0): the callee reads and releases the slot, so it must be set.
@@ -2201,10 +2332,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // Flush: nested arms share slots, so drop unboxed knowledge across branches
       // (a slot set small in one arm is not small after the join). Simplest sound
       // rule: invalidate all. (A join-aware lattice is a follow-up.)
+      // Each arm starts from what is known before the branch: one arm's writes (a slot the coloring reuses there)
+      // say nothing about the other's.
+      const std::vector<char> small_in = small;
       out << "  (if " << cb << " (then";
       if (rc_live) arm_releases(lin[idx], o.then_ops, lin[idx + 1]);
       emit_ops(o.then_ops, lin[idx + 1]);
       out << ") (else";
+      small = small_in;
       if (rc_live) arm_releases(lin[idx], o.else_ops, lin[idx + 1]);
       emit_ops(o.else_ops, lin[idx + 1]);
       out << "))\n";
@@ -2218,14 +2353,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (if " << sc << " (then) (else (unreachable)))\n";
       std::string av = emit_unbox(out, reg, wv);
       out << "  (switch " << av << " (body";
+      const std::vector<char> small_in = small;  // each arm starts from what is known before the branch
       for (const auto &c : o.cases) {
         out << " (case (const long " << c.first << "))";
+        small = small_in;
         if (rc_live) arm_releases(lin[idx], c.second, lin[idx + 1]);
         emit_ops(c.second, lin[idx + 1]);
         // C fallthrough: no break emitted, matching the dump's C semantics.
       }
       if (!o.default_ops.empty()) {
         out << " (default)";
+        small = small_in;
         if (rc_live) arm_releases(lin[idx], o.default_ops, lin[idx + 1]);
         emit_ops(o.default_ops, lin[idx + 1]);
       }
@@ -2499,8 +2637,12 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
         << ir_escape(strings[k]) << "\\000\"))\n";
   }
   bool noinline = std::getenv("LEAN_PATHB_NOINLINE") != nullptr;
+  std::vector<Fun> colored_fns;
+  colored_fns.reserve(mod.fns.size());
+  for (const Fun &f : mod.fns) colored_fns.push_back(color_fun(f));
+  g_param_borrowed = infer_param_borrowed(colored_fns);
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
-    const Fun colored = color_fun(mod.fns[k]);
+    const Fun &colored = colored_fns[k];
     out << "\n" << lower_fun(colored, (int)k, mod.fns, k == 0, str_index, noinline) << "\n";
     if (colored.unboxed) out << "\n" << lower_fun_ub(colored, (int)k, mod.fns, noinline) << "\n";
   }
@@ -2514,7 +2656,13 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
     for (std::size_t k = 0; k < mod.fns.size(); ++k) {
       // Each arm ends with (break): unlike user switches (C fallthrough), the
       // dispatcher must not fall through to the next callee.
-      apply << " (case (const long " << k << ")) (eval (call void &\"leanf_" << k << "\" %1 %2)) (break)";
+      // The arm owns every argument (leanrt_apply_own hands them over): what the callee only borrows is released
+      // after the call.
+      apply << " (case (const long " << k << ")) (eval (call void &\"leanf_" << k << "\" %1 %2))";
+      for (std::size_t i = 0; i < mod.fns[k].params.size(); ++i)
+        if (param_is_borrowed((long)k, i))
+          apply << " (eval (call void &\"leanrt_dec\" (offset %2 " << i * kLoBytes << ")))";
+      apply << " (break)";
     }
     // Closes: default, body, switch; then the function itself.
     apply << " (default (unreachable))))\n)\n";

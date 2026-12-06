@@ -59,12 +59,15 @@ LO leanrt_pap1_v(long fn_id, long arity, LO a);
 LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b);
 LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d);
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args);
+void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args);
 
 /* World token + monotonic clock for IO actions. The token is a scalar, unique per call. */
 long leanrt_world_token(void);
 void leanrt_io_monomsnow(LO *dst, LO *world);
 void leanrt_set_cli_args(int argc, char **argv);
 void leanrt_cli_args(LO *dst, LO *argv);
+void leanrt_io_main_exit(LO *dst, LO *argv);
+void leanrt_char_of_nat(LO *dst, LO *argv);
 
 /* Heap constructors. cstore/capture take ownership (inc + dec of any previous value); freeing cascades
  * to fields. cfield copies a field and incs it. */

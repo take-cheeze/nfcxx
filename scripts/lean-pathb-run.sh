@@ -2,14 +2,22 @@
 # Typecheck a Lean 4 file (verifying all proofs), export ENTRY_DECL via LeanPathB,
 # lower through lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and run it.
 #
-# Usage: scripts/lean-pathb-run.sh FILE.lean ENTRY_DECL
+# Usage: scripts/lean-pathb-run.sh [-o OUT] FILE.lean ENTRY_DECL [ARGS...]
+#   -o OUT  keep the program as OUT instead of running it (ARGS are then not allowed)
+#   ARGS    the command line of the program (a `main : List String -> IO _` entry reads them)
 set -euo pipefail
-if [ "$#" -ne 2 ]; then
-  echo "usage: $0 FILE.lean ENTRY_DECL" >&2
+out_bin=
+if [ "${1:-}" = -o ]; then
+  out_bin=${2:?-o needs a path}
+  shift 2
+fi
+if [ "$#" -lt 2 ] || { [ -n "$out_bin" ] && [ "$#" -ne 2 ]; }; then
+  echo "usage: $0 [-o OUT] FILE.lean ENTRY_DECL [ARGS...]" >&2
   exit 2
 fi
 src_file=$1
 entry=$2
+shift 2
 root="$(cd "$(dirname "$0")/.." && pwd)"
 qbe=${QBE:-}
 [ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
@@ -85,4 +93,8 @@ ruby_yjit=""
 "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
 cc -rdynamic -o "$work/out.bin" "$work/out.s" "$leanrt_obj" "$driver_obj" $gmp_ld -ldl -pthread -lm
-exec "$work/out.bin"
+if [ -n "$out_bin" ]; then
+  mv -f "$work/out.bin" "$out_bin"
+  exit 0
+fi
+"$work/out.bin" "$@"
