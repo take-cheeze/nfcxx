@@ -12,13 +12,19 @@
 //   [[=nfcasbind::ref]]            (a class) a reference type, counted by its add_ref()/release() (or AddRef()/Release())
 //                                  members; its public constructors are factories (`Entity@ e = Entity("orc")`)
 //   [[=nfcasbind::nocount]]        (a class) a reference type the host owns: no factories, no counting
+//   [[=nfcasbind::gc]]             (a class) a counted reference type the engine's garbage collector also tracks
+//                                  (asOBJ_GC), for cycles of handles: its ref_count(), set_gc_flag() and gc_flag() (or
+//                                  derive from nfcasbind::gc_counted for all five), and the references it holds found by
+//                                  reflection (fields that are pointers to counted types, or vectors of them)
 // Other classes are value types (asOBJ_VALUE). Calls are native, or all generic (asCALL_GENERIC) with NFCASBIND_GENERIC or
 // AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
 // asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
 // script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
-// gives an overload without it. Namespaces in the bound one are script namespaces of their names; a virtual base's members go
+// gives an overload without it. A constructor taking a std::initializer_list<E>, std::span<const E> or std::vector<E> is
+// the type's list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an
+// initializer_list). Namespaces in the bound one are script namespaces of their names; a virtual base's members go
 // through wrappers (its fields as property accessors). Members whose types have no script spelling (other pointers, char,
 // other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the
 // code below works around.
@@ -28,10 +34,13 @@
 
 #include <compare>
 #include <concepts>
+#include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <meta>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -56,6 +65,34 @@ struct ref_t {};
 inline constexpr ref_t ref{};
 struct nocount_t {};
 inline constexpr nocount_t nocount{};
+struct gc_t {};
+inline constexpr gc_t gc{};
+
+// the counting of a garbage collected reference type ([[=nfcasbind::gc]]): the count, and the flag the collector sets
+// when it looks for cycles, which any add_ref or release clears. The object starts counted once (by its factory) and is
+// deleted (through the virtual destructor) when the count drops to zero.
+class gc_counted {
+public:
+  void add_ref() { flag = false; ++refs; }
+  void release()
+  {
+    flag = false;
+    if (--refs == 0) delete this;
+  }
+  int ref_count() const { return refs; }
+  void set_gc_flag() { flag = true; }
+  bool gc_flag() const { return flag; }
+
+protected:
+  gc_counted() = default;
+  gc_counted(const gc_counted &) {}
+  gc_counted &operator=(const gc_counted &) { return *this; }
+  virtual ~gc_counted() = default;
+
+private:
+  int refs = 1;
+  bool flag = false;
+};
 
 namespace detail {
 using namespace std::meta;
@@ -70,8 +107,13 @@ consteval int type_kind(info t)
   t = dealias(remove_cv(t));
   if (!is_class_type(t)) return 0;
   if (!annotations_of_with_type(t, ^^nocount_t).empty()) return 2;
-  if (!annotations_of_with_type(t, ^^ref_t).empty()) return 1;
+  if (!annotations_of_with_type(t, ^^ref_t).empty() || !annotations_of_with_type(t, ^^gc_t).empty()) return 1;
   return 0;
+}
+consteval bool is_gc(info t)
+{
+  t = dealias(remove_cv(t));
+  return is_class_type(t) && !annotations_of_with_type(t, ^^gc_t).empty();
 }
 
 consteval std::string operator_name(info r)
@@ -439,7 +481,8 @@ template <class T> consteval asQWORD class_traits()
 template <class T> consteval asQWORD type_flags()
 {
   constexpr int k = type_kind(self<T>());
-  if constexpr (k == 1) return asOBJ_REF;
+  if constexpr (k == 1 && is_gc(self<T>())) return asOBJ_REF | asOBJ_GC;
+  else if constexpr (k == 1) return asOBJ_REF;
   else if constexpr (k == 2) return asOBJ_REF | asOBJ_NOCOUNT;
   else {
     asQWORD f = asOBJ_VALUE | class_traits<T>();
@@ -523,6 +566,17 @@ consteval info method_named(info t, std::string_view a, std::string_view b)
   return info{};
 }
 
+// a member function that is one of a counted type's behaviours (AddRef, Release, and the garbage collector's), not a method
+consteval bool behaviour_method(info t, info m)
+{
+  if (type_kind(t) != 1) return false;
+  if (m == method_named(t, "add_ref", "AddRef") || m == method_named(t, "release", "Release")) return true;
+  if (!is_gc(t)) return false;
+  return m == method_named(t, "ref_count", "GetRefCount") || m == method_named(t, "set_gc_flag", "SetGCFlag") ||
+         m == method_named(t, "gc_flag", "GetGCFlag") || m == method_named(t, "enum_refs", "EnumReferences") ||
+         m == method_named(t, "release_refs", "ReleaseAllReferences");
+}
+
 // the parameter types of f, as a list of reflections, after `first`
 consteval std::vector<info> params_after(info first, info f)
 {
@@ -558,6 +612,59 @@ consteval bool needs_conversion(info f)
   for (info p : parameters_of(f))
     if (converted(type_of(p))) return true;
   return false;
+}
+
+// List initialization (`Poly p = {1, 2, 3};`): a constructor whose first parameter (the others defaulted) is one of these
+// is the type's list constructor (a value type) or list factory (a reference type), `{repeat E}`:
+// 1 std::initializer_list<E>, 2 std::span<const E> (or std::span<E>) of dynamic extent, 3 std::vector<E> by value, const
+// reference or rvalue reference; 0 otherwise
+consteval int list_form(info p)
+{
+  if (is_mutable_ref(p)) return 0;
+  info t = dealias(remove_cv(remove_reference(p)));
+  if (!is_class_type(t) || !has_template_arguments(t)) return 0;
+  info tm = template_of(t);
+  if (tm == ^^std::initializer_list) return 1;
+  if (tm == ^^std::span) return extract<std::size_t>(template_arguments_of(t)[1]) == std::dynamic_extent ? 2 : 0;
+  if (tm == ^^std::vector) return 3;
+  return 0;
+}
+consteval info list_element(info p) { return dealias(remove_cv(template_arguments_of(dealias(remove_cv(remove_reference(p))))[0])); }
+
+// the script type of a list's elements: a value type's name (a primitive, an enum, string, a bound value class), or the
+// handle of a reference type (`Bag@`, the pointer the C++ side gets, not counted for it); "" when there is none
+consteval std::string list_element_type(info e)
+{
+  if (is_pointer_type(e)) {
+    info u = remove_pointer(e);
+    if (type_kind(u) == 0 || is_const_type(u) || base_type(u).empty()) return "";
+    return base_type(u) + "@";
+  }
+  if (type_kind(e) != 0) return "";
+  return base_type(e);
+}
+
+// the constructor of t that makes its list initialization (public, not skipped), or a null reflection: an
+// std::initializer_list one before a std::span one before a std::vector one (the engine takes one per type)
+consteval info list_ctor(info t)
+{
+  info best{};
+  int form = 0;
+  for (info m : members_of(t, all())) {
+    if (is_template(m) || !is_constructor(m) || !is_public(m) || skipped(m) || is_deleted(m)) continue;
+    auto ps = parameters_of(m);
+    if (ps.empty()) continue;
+    bool rest = true;
+    for (std::size_t i = 1; i < ps.size(); i++)
+      if (!has_default_argument(ps[i])) rest = false;
+    int f = list_form(type_of(ps[0]));
+    if (!rest || f == 0 || list_element_type(list_element(type_of(ps[0]))).empty()) continue;
+    if (form == 0 || f < form) {
+      best = m;
+      form = f;
+    }
+  }
+  return best;
 }
 
 // a C++ parameter type A as the native side of its script type gets it (script), and back (from); identity but for the
@@ -782,7 +889,205 @@ template <class T, class... A> void construct(void *mem, script_arg<A>... a)
 {
   new (mem) T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
 }
-template <class T, class... A> T *make(script_arg<A>... a) { return new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...); }
+// the type info of a garbage collected T in each engine it is registered with (the last one for an engine at the same
+// address), for the factories to tell the engine's collector of a new object
+template <class T> struct gc_types {
+  inline static std::vector<std::pair<asIScriptEngine *, asITypeInfo *>> types;
+  static void set(asIScriptEngine *e, asITypeInfo *t)
+  {
+    for (auto &p : types)
+      if (p.first == e) {
+        p.second = t;
+        return;
+      }
+    types.push_back({e, t});
+  }
+  // the engine of the script calling the factory, or the engine registered last when no script is running
+  static asITypeInfo *get(asIScriptEngine *e)
+  {
+    for (auto &p : types)
+      if (p.first == e) return p.second;
+    return types.empty() || e ? nullptr : types.back().second;
+  }
+};
+template <class T> T *notify_gc(T *p)
+{
+  asIScriptContext *ctx = asGetActiveContext();
+  if (asITypeInfo *t = gc_types<T>::get(ctx ? ctx->GetEngine() : nullptr)) t->GetEngine()->NotifyGarbageCollectorOfNewObject(p, t);
+  return p;
+}
+
+template <class T, class... A> T *make(script_arg<A>... a)
+{
+  T *p = new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+
+// The list buffer the engine passes a list constructor or factory (as_compiler.cpp, CompileInitListElement): an asUINT
+// count, then the elements, each at a multiple of 4 bytes when it is 4 bytes or more (no more alignment than that: a
+// double, an int64, a handle or a std::string at 8 bytes' alignment sits 4 bytes off it) and packed when smaller (int8,
+// int16, bool), its size the script type's (4 for an enum, a pointer's for a handle, sizeof for a primitive or a
+// registered value type). A value type's elements are objects the engine constructed (default constructor, then
+// opAssign) and destroys after the call; a handle's references the engine releases after the call. Each element is
+// copied out: a trivially copyable one with memcpy (unaligned), another (std::string, a non-trivial class) by its copy
+// constructor from where it is.
+template <class E> struct list_buffer {
+  static constexpr std::size_t size = std::is_enum_v<E> ? 4 : sizeof(E);
+  static constexpr std::size_t stride = size >= 4 ? (size + 3) / 4 * 4 : size;
+  static asUINT count(const void *b)
+  {
+    asUINT n;
+    std::memcpy(&n, b, sizeof n);
+    return n;
+  }
+  static E at(const void *b, asUINT i)
+  {
+    const unsigned char *p = static_cast<const unsigned char *>(b) + sizeof(asUINT) + i * stride;
+    if constexpr (std::is_enum_v<E>) {
+      int v;
+      std::memcpy(&v, p, sizeof v);
+      return static_cast<E>(v);
+    } else if constexpr (std::is_trivially_copyable_v<E>) {
+      alignas(E) unsigned char raw[sizeof(E)];
+      std::memcpy(raw, p, sizeof(E));
+      return *std::launder(reinterpret_cast<E *>(raw));
+    } else {
+      return *reinterpret_cast<const E *>(p);
+    }
+  }
+};
+
+// a std::initializer_list cannot be made with a length known at run time: one is made for each length up to
+// NFCASBIND_LIST_MAX (std::initializer_list<E>{at(0), ..., at(n - 1)}), and a longer list is refused (a script exception)
+#ifndef NFCASBIND_LIST_MAX
+#define NFCASBIND_LIST_MAX 16
+#endif
+#define NFCASBIND_STR2(x) #x
+#define NFCASBIND_STR(x) NFCASBIND_STR2(x)
+template <class E, class F, std::size_t... I> void ilist_call(const void *b, F &f, std::index_sequence<I...>)
+{
+  f(std::initializer_list<E>{list_buffer<std::remove_cv_t<E>>::at(b, (asUINT)I)...});
+}
+template <class E, class F, std::size_t... N> bool ilist_dispatch(const void *b, asUINT n, F &f, std::index_sequence<N...>)
+{
+  return ((n == N && (ilist_call<E>(b, f, std::make_index_sequence<N>{}), true)) || ...);
+}
+
+// the C++ argument of a list constructor's parameter type P (cv and reference removed) from the buffer, given to f; false
+// when it cannot be made (too long for a std::initializer_list)
+template <class P> struct list_param;
+template <class E> struct list_param<std::initializer_list<E>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    return ilist_dispatch<E>(b, list_buffer<std::remove_cv_t<E>>::count(b), f, std::make_index_sequence<NFCASBIND_LIST_MAX + 1>{});
+  }
+};
+template <class E> struct list_param<std::span<E>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    using U = std::remove_cv_t<E>;
+    asUINT n = list_buffer<U>::count(b);
+    if constexpr (std::is_same_v<U, bool>) { // (std::vector<bool> has no data())
+      std::unique_ptr<bool[]> v(new bool[n ? n : 1]);
+      for (asUINT i = 0; i < n; i++) v[i] = list_buffer<bool>::at(b, i);
+      f(std::span<E>(v.get(), n));
+    } else {
+      std::vector<U> v;
+      v.reserve(n);
+      for (asUINT i = 0; i < n; i++) v.push_back(list_buffer<U>::at(b, i));
+      f(std::span<E>(v));
+    }
+    return true;
+  }
+};
+template <class E, class A> struct list_param<std::vector<E, A>> {
+  template <class F> static bool with(const void *b, F &&f)
+  {
+    asUINT n = list_buffer<E>::count(b);
+    std::vector<E, A> v;
+    v.reserve(n);
+    for (asUINT i = 0; i < n; i++) v.push_back(list_buffer<E>::at(b, i));
+    f(std::move(v));
+    return true;
+  }
+};
+inline void list_too_long()
+{
+  if (asIScriptContext *c = asGetActiveContext())
+    c->SetException("more than " NFCASBIND_STR(NFCASBIND_LIST_MAX) " values in a list for a std::initializer_list constructor");
+}
+
+// asBEHAVE_LIST_CONSTRUCT (`void f(int &in) {repeat E}`, called with the object first): T constructed in place from the
+// list (not at all when it is too long: the engine frees the memory without destroying it)
+template <class T, class P> void list_construct(void *mem, void *buf)
+{
+  if (!list_param<std::remove_cvref_t<P>>::with(buf, [&](auto &&l) { new (mem) T(std::forward<decltype(l)>(l)); })) list_too_long();
+}
+// asBEHAVE_LIST_FACTORY (`T@ f(int &in) {repeat E}`): a new T, counted once by its constructor, the collector told of a
+// garbage collected one as by make; null (and a script exception) when the list is too long
+template <class T, class P> T *list_make(void *buf)
+{
+  T *p = nullptr;
+  if (!list_param<std::remove_cvref_t<P>>::with(buf, [&](auto &&l) { p = new T(std::forward<decltype(l)>(l)); })) {
+    list_too_long();
+    return nullptr;
+  }
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+
+// the fields of t (and its bases) that hold references the garbage collector follows: pointers to counted reference types,
+// and std::vectors of them
+consteval bool gc_reference(info f)
+{
+  info t = dealias(remove_cv(f));
+  if (is_pointer_type(t)) return type_kind(remove_pointer(t)) == 1;
+  if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) {
+    info el = dealias(remove_cv(template_arguments_of(t)[0]));
+    return is_pointer_type(el) && type_kind(remove_pointer(el)) == 1;
+  }
+  return false;
+}
+consteval std::vector<info> gc_fields(info t)
+{
+  std::vector<info> v;
+  for (info m : all_fields(t))
+    if (!is_bit_field(m) && gc_reference(type_of(m))) v.push_back(m);
+  return v;
+}
+// ENUMREFS: each reference to the collector (GCEnumCallback), then the class's own enum_refs(engine) if it has one
+template <class T> void gc_enum(T *s, asIScriptEngine *e)
+{
+  template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
+    if constexpr (is_pointer_type(type_of(m))) {
+      if (s->[:m:]) e->GCEnumCallback(s->[:m:]);
+    } else {
+      for (auto *p : s->[:m:])
+        if (p) e->GCEnumCallback(p);
+    }
+  }
+  if constexpr (requires { s->enum_refs(e); }) s->enum_refs(e);
+}
+// RELEASEREFS (the object is in a cycle of garbage): each reference released and cleared, then the class's own
+// release_refs(engine)
+template <class T> void gc_release(T *s, asIScriptEngine *e)
+{
+  template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
+    if constexpr (is_pointer_type(type_of(m))) {
+      if (auto *p = s->[:m:]) {
+        s->[:m:] = nullptr;
+        p->release();
+      }
+    } else {
+      auto v = std::move(s->[:m:]);
+      s->[:m:].clear();
+      for (auto *p : v)
+        if (p) p->release();
+    }
+  }
+  if constexpr (requires { s->release_refs(e); }) s->release_refs(e);
+}
 template <class T> void copy_construct(void *mem, const T &o) { new (mem) T(o); }
 template <class T> void destruct(void *mem) { static_cast<T *>(mem)->~T(); }
 
@@ -1092,7 +1397,28 @@ template <class T> int bind_type_name(asIScriptEngine *e)
   using namespace detail;
   counter c;
   static constexpr const char *n = cstr(script_name(self<T>()));
-  c(e->RegisterObjectType(n, type_kind(self<T>()) == 0 ? (int)sizeof(T) : 0, type_flags<T>()));
+  int id = e->RegisterObjectType(n, type_kind(self<T>()) == 0 ? (int)sizeof(T) : 0, type_flags<T>());
+  c(id);
+  if constexpr (is_gc(self<T>())) {
+    // the collector's behaviours: the count and flag through the class's functions (called with the object first, as a
+    // base's may be in a virtual base), the references it holds from its fields
+    if (id >= 0) gc_types<T>::set(e, e->GetTypeInfoById(id));
+    constexpr info cnt = method_named(self<T>(), "ref_count", "GetRefCount");
+    constexpr info sf = method_named(self<T>(), "set_gc_flag", "SetGCFlag");
+    constexpr info gf = method_named(self<T>(), "gc_flag", "GetGCFlag");
+    if constexpr (cnt != info{} && sf != info{} && gf != info{}) {
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_GETREFCOUNT, "int f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, cnt, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_SETGCFLAG, "void f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, sf, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_GETGCFLAG, "bool f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, gf, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ENUMREFS, "void f(int &in)", NFCASBIND_FN(objfirst, (&gc_enum<T>))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASEREFS, "void f(int &in)", NFCASBIND_FN(objfirst, (&gc_release<T>))));
+    } else {
+      c(-1); // a garbage collected type needs ref_count(), set_gc_flag() and gc_flag()
+    }
+  }
   // a counted type's counting, here rather than with the members: a declaration with `T &inout` needs it registered
   if constexpr (type_kind(self<T>()) == 1) {
     constexpr info add = method_named(self<T>(), "add_ref", "AddRef");
@@ -1176,8 +1502,7 @@ template <class T> int bind_members(asIScriptEngine *e)
   [:expand(all_members(self<T>())):] >> [&]<info m> {
     // (the counting functions of a reference type are its behaviours, not script methods)
     if constexpr (is_function(m) && is_public(m) && !skipped(m) && !is_deleted(m) && !is_template(m) &&
-                  !(kind == 1 && (m == method_named(self<T>(), "add_ref", "AddRef") ||
-                                  m == method_named(self<T>(), "release", "Release")))) {
+                  !behaviour_method(self<T>(), m)) {
       if constexpr (is_constructor(m)) {
         if constexpr (kind != 2 && !is_copy_constructor(m) && !is_move_constructor(m)) {
           static constexpr const char *d = cstr(declaration(m, "", true, 0));
@@ -1251,6 +1576,22 @@ template <class T> int bind_members(asIScriptEngine *e)
       }
     }
   };
+
+  // list initialization from a constructor taking a std::initializer_list, std::span or std::vector (list_ctor): a value
+  // type's list constructor (`Poly p = {1, 2, 3};`), a counted reference type's list factory (`Bag@ b = {1, 2};`)
+  if constexpr (kind != 2 && list_ctor(self<T>()) != info{}) {
+    constexpr info lp = type_of(parameters_of(list_ctor(self<T>()))[0]);
+    static constexpr const char *pat = cstr(" {repeat " + list_element_type(list_element(lp)) + "}");
+    if constexpr (kind == 0) {
+      static constexpr const char *d = cstr("void f(int &in)" + std::string(pat));
+      constexpr auto w = [:substitute(^^detail::list_construct, {self<T>(), lp}):];
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_LIST_CONSTRUCT, qualify(d), NFCASBIND_FN(objfirst, (w))));
+    } else {
+      static constexpr const char *d = cstr(std::string(tname) + "@ f(int &in)" + pat);
+      constexpr auto w = [:substitute(^^detail::list_make, {self<T>(), lp}):];
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_LIST_FACTORY, qualify(d), NFCASBIND_FN(cdecl_, (w))));
+    }
+  }
 
   // a reference type's handle converts to the handle of a public base (virtual too) that is a reference type of the same
   // kind (`Entity@ e = monster;`), and back with cast<Monster>(e) when the base is polymorphic

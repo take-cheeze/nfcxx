@@ -825,6 +825,20 @@ void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const 
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk);
 void mrbbc_class_exec(const MV *cls, const MV *blk);
 void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long max, int flags, const MV *mode);
+/* (Module.new { } too: an anonymous module.) recv.class_eval { }, module_eval, class_exec(args) { } and module_exec with a
+ * literal block: argv is the receiver then the argc arguments, kind 0 class_eval/module_eval, 1 class_exec/module_exec; dst
+ * is the block's value. */
+void mrbbc_eval_blk(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name);
+/* Data.define(:a, ...): the class (mrbbc_data_define, recv the builtin Data), then each member's reader (mrbbc_data_member);
+ * members of a Data or Struct class or instance, Data#with(**kw) (argv: the receiver, then argc arguments and the keyword
+ * hash when kw is 1), and the value of a SUPER whose lookup found no program method (nil, or a Data's or Struct's builtin) */
+void mrbbc_data_define(MV *dst, const MV *recv);
+void mrbbc_data_member(const MV *cls, const char *name, long get_id);
+void mrbbc_data_members(MV *dst, const MV *recv);
+void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw);
+void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw);
+/* recv.eql?(other) of a receiver with no program eql?: the equality of Hash keys */
+void mrbbc_eql(MV *dst, const MV *recv, const MV *other);
 /* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written
  * to *name), then the keyword hash kw. The count is the array's length less one. */
 MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw);
