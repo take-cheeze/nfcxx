@@ -1,0 +1,4 @@
+mrb_irep_0: refused: SEND of method 'f' is not lowered yet (pc 18)
+mrb_k0: refused: SSENDB of method 'define_method' is not defined by the program (only the program's methods are lowered) (pc 6)
+mrb_b1: refused: SSENDB of method 'define_method' is not defined by the program (only the program's methods are lowered) (pc 10)
+mrb_b3: refused: a return from a block in the body of define_method in a class body is not lowered yet (pc 6)

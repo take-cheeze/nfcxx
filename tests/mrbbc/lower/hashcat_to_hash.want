@@ -1,0 +1,1 @@
+[[[:b, 2], [:a, 1]], [[:k, 3]], [[1], [[:a, 1], [:c, 3]]], [[], []], [TypeError, "can't convert D to Hash (D#to_hash gives Integer)"], TypeError, [[:z, 0]]]
