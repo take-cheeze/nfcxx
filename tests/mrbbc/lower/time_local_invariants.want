@@ -1,0 +1,1 @@
+[[true, true, 2024, 1, 15, 12, 34, 56, false, 1, 15], [true, true, true, true, "2024-01-15T12:34:56", true, true, true, true], [true, 12, false, true, true, true, 12, 1, 1], [false, true, 946684800, 946684800, 0, 0, true], [Time, true, true, false, true, 32400, Time, -7200, true, true], [Integer, true, Float, true, Integer, Float]]

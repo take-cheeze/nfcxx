@@ -2,6 +2,7 @@
 #include "nfcuop_cgen.hpp"
 
 #include <dlfcn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -126,10 +127,11 @@ std::string numel_expr(const std::vector<Dim>& d) {
 struct KGen {
   std::vector<std::string> stmts;
   int tmp = 0;
+  const char* type = "int64_t";   // the index type (int32_t in Hexagon programs)
   std::string bind(const std::string& e) {
     if (atomic(e)) return e;
     std::string n = "t" + std::to_string(tmp++);
-    stmts.push_back("const int64_t " + n + " = " + e + ";");
+    stmts.push_back(std::string("const ") + type + " " + n + " = " + e + ";");
     return n;
   }
 };
@@ -283,9 +285,22 @@ std::vector<CProgram::Check> run_checks(const std::vector<const UOp*>& order, co
 // integer loops.
 struct Fallback {};
 
+// Thrown while a Hexagon loop nest is tried in vectors and something in it has no vector form; the loop nest is then scalar.
+struct NoVector {};
+
+// The lanes of one HVX vector of int32 (128 bytes).
+const int64_t kLanes = 32;
+
+// A vector expression of a Hexagon loop nest: 32 lanes of int32, or of a Bool held as a mask (-1 true, 0 false).
+struct VExpr {
+  std::string e;
+  bool mask = false;
+};
+
 class Renderer {
  public:
-  explicit Renderer(bool dynamic_allowed, bool profile = false) : dyn_requested_(dynamic_allowed), profile_(profile) {}
+  explicit Renderer(bool dynamic_allowed, bool profile = false, bool hexagon = false)
+      : dyn_requested_(dynamic_allowed), profile_(profile), hex_(hexagon), ix_(hexagon ? "int32_t" : "int64_t") {}
   CProgram run(const std::vector<const UOp*>& roots);
 
  private:
@@ -299,6 +314,8 @@ class Renderer {
   CProgram prog_;
   bool dyn_requested_;
   bool profile_;
+  bool hex_;                                          // a Hexagon program (render_hexagon)
+  const char* ix_;                                    // the type of loop and index variables
   bool dyn_ = false;                                  // the loops are written in the run-time sizes
   std::map<std::string, int> sym_index_;              // symbol -> its index in `sizes` (dynamic programs)
   // The kernels (loop nests) are numbered in the order they are generated: def_ is the kernel that writes a realized node,
@@ -319,8 +336,15 @@ class Renderer {
   std::string elem(const UOp* n, const Idx& idx, KGen& g);
   std::string elem_op(const UOp* n, const Idx& idx, KGen& g);
   std::string movement(const UOp* n, const Idx& idx, KGen& g);
+  Idx src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_cond);
   std::string cast(const UOp* n, const std::string& a);
   void kernel(const UOp* n, const std::string& out, const char* ctype_name);
+  void point(const UOp* n, const std::string& out, const Idx& idx, const std::vector<Dim>& dn, int depth);
+  KGen kgen() const { KGen g; g.type = ix_; return g; }
+  // Hexagon vectors: `coef` says, for each dimension of n, whether its index advances with the lane (1) or not (0).
+  VExpr vexpr(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
+  VExpr vexpr_op(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g);
+  std::vector<int> src_coef(const UOp* n, const std::vector<int>& coef) const;
 };
 
 Dim Renderer::dim(const UOp* n, size_t k) const {
@@ -391,7 +415,9 @@ std::string Renderer::elem(const UOp* n, const Idx& idx, KGen& g) {
   return elem_op(n, idx, g);
 }
 
-std::string Renderer::movement(const UOp* n, const Idx& idx, KGen& g) {
+// The index of n's source at index `idx` of n (a movement op). For Pad, *pad_cond is the C condition that the index is inside the
+// source ("" for another op).
+Idx Renderer::src_index(const UOp* n, const Idx& idx, KGen& g, std::string* pad_cond) {
   const UOp* src = n->src[0];
   const size_t r = src->shape.size();
   Idx s(r, "0");
@@ -448,11 +474,19 @@ std::string Renderer::movement(const UOp* n, const Idx& idx, KGen& g) {
         cond += (cond.empty() ? "" : " && ") + c;
         s[k] = before == 0 ? idx[k] : g.bind("(" + idx[k] + " - " + std::to_string(before) + ")");
       }
-      return "((" + cond + ") ? " + elem(src, s, g) + " : " + lit(Scalar::from_int(n->dtype, 0)) + ")";
+      *pad_cond = cond;
+      break;
     }
     default: break;
   }
-  return elem(src, s, g);
+  return s;
+}
+
+std::string Renderer::movement(const UOp* n, const Idx& idx, KGen& g) {
+  std::string cond;
+  const Idx s = src_index(n, idx, g, &cond);
+  if (n->op == Op::Pad) return "((" + cond + ") ? " + elem(n->src[0], s, g) + " : " + lit(Scalar::from_int(n->dtype, 0)) + ")";
+  return elem(n->src[0], s, g);
 }
 
 std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
@@ -470,6 +504,8 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
     case Op::Sqrt: case Op::Exp2: case Op::Log2: case Op::Sin:
     case Op::Acos: case Op::Acosh: case Op::Asin: case Op::Asinh: case Op::Atan: case Op::Atanh: case Op::Cosh: case Op::Sinh:
     case Op::Tan: case Op::Expm1: case Op::Log1p: case Op::Log10: case Op::Round: {
+      if (hex_ && n->op == Op::Sqrt) return "((" + T + ")nfc_sqrt((double)(" + S(0) + ")))";   // the Hexagon helper, correctly rounded
+      if (hex_) throw Error(std::string("render_hexagon: ") + name(n->op) + " needs libm, which a freestanding Hexagon program does not have");
       const char* f = libm_name(n->op);
       return "((" + T + ")" + f + "((double)(" + S(0) + ")))";  // in double, rounded, like the interpreter
     }
@@ -477,8 +513,199 @@ std::string Renderer::elem_op(const UOp* n, const Idx& idx, KGen& g) {
     case Op::CmpNe: { std::string a = S(0), b = S(1); return "((uint8_t)((" + a + ") != (" + b + ")))"; }
     case Op::Where: { std::string c = S(0), a = S(1), b = S(2); return "((" + c + ") ? (" + a + ") : (" + b + "))"; }
     case Op::Cast: return cast(n, S(0));
-    default: { std::string a = S(0), b = S(1); return alu2(n->op, n->src[0]->dtype, a, b); }
+    default: {
+      if (hex_ && n->op == Op::Atan2) throw Error("render_hexagon: Atan2 needs libm, which a freestanding Hexagon program does not have");
+      std::string a = S(0), b = S(1);
+      return alu2(n->op, n->src[0]->dtype, a, b);
+    }
   }
+}
+
+// The index of a reduction's source at index `idx` of the reduction: each reduced axis is its loop variable `r<axis>` (or 0 when the
+// source has size 1 there). `loops` gets the reduced axes that have a loop, in order.
+static Idx reduce_index(const UOp* n, const Idx& idx, const std::vector<Dim>& ds, std::vector<size_t>* loops) {
+  Idx sidx = idx;
+  for (int64_t ax : n->arg) {
+    const size_t a = static_cast<size_t>(ax);
+    const bool one = ds[a].lit && ds[a].val <= 1;
+    sidx[a] = one ? "0" : "r" + std::to_string(ax);
+    if (!one) loops->push_back(a);
+  }
+  return sidx;
+}
+
+// ---- Hexagon vectors ----
+//
+// A loop nest is tried in vectors along its innermost output dimension L: the lane l of a vector at loop position j computes the
+// element at j + l. Every index expression is written at the vector's first lane (j), and `coef` follows, for each dimension of the
+// node being rendered, whether its index advances with the lane. A load whose flat offset advances by one element per lane is a
+// vector load at the first lane's offset; one that does not advance is a splat. Anything else (a stride other than 0 or 1, a lane
+// that crosses a reshaped dimension, a flip or a pad along the lanes, an operation or dtype without a vector form) throws
+// NoVector, and the loop nest stays scalar.
+
+std::vector<int> Renderer::src_coef(const UOp* n, const std::vector<int>& coef) const {
+  const UOp* src = n->src[0];
+  const size_t r = src->shape.size();
+  std::vector<int> c(r, 0);
+  bool any = false;
+  for (int x : coef) any = any || x != 0;
+  if (!any) return c;
+  switch (n->op) {
+    case Op::Reshape: {
+      std::vector<std::pair<size_t, int64_t>> a, b;   // as src_index: the dimensions above 1
+      for (size_t k = 0; k < n->shape.size(); k++) if (n->shape[k] > 1) a.push_back({k, n->shape[k]});
+      for (size_t k = 0; k < r; k++) if (src->shape[k] > 1) b.push_back({k, src->shape[k]});
+      bool same = a.size() == b.size();
+      for (size_t k = 0; same && k < a.size(); k++) same = a[k].second == b[k].second;
+      if (same) {
+        for (size_t k = 0; k < a.size(); k++) c[b[k].first] = coef[a[k].first];
+        return c;
+      }
+      // The flat index is F * N + j with N the size of the last dimension. When the source's last dimension also has N elements,
+      // its index is j and every other index of the source is a function of F alone, so a run of lanes within one row stays in it.
+      const size_t last = n->shape.size() - 1;
+      for (size_t k = 0; k < last; k++) if (coef[k]) throw NoVector{};
+      if (r == 0 || src->shape[r - 1] != n->shape[last]) throw NoVector{};
+      c[r - 1] = 1;
+      return c;
+    }
+    case Op::Permute:
+      for (size_t k = 0; k < r; k++) c[static_cast<size_t>(n->arg[k])] = coef[k];
+      return c;
+    case Op::Expand:
+      for (size_t k = 0; k < r; k++) c[k] = src->shape[k] == 1 ? 0 : coef[k];
+      return c;
+    case Op::Shrink:
+      return coef;
+    case Op::Flip:
+      for (int64_t ax : n->arg)
+        if (coef[static_cast<size_t>(ax)] && src->shape[static_cast<size_t>(ax)] > 1) throw NoVector{};
+      return coef;
+    case Op::Pad:
+      for (size_t k = 0; k < r; k++)
+        if ((n->arg[k] != 0 || n->arg[r + k] != 0) && coef[k]) throw NoVector{};
+      return coef;
+    default: break;
+  }
+  throw NoVector{};
+}
+
+VExpr Renderer::vexpr(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g) {
+  if (!real_.count(n)) return vexpr_op(n, idx, coef, g);
+  if (n->dtype != DType::Int32) throw NoVector{};
+  const std::vector<Dim> d = dims(n);
+  const std::vector<Dim> st = strides_of(d);
+  int64_t step = 0;
+  for (size_t k = 0; k < d.size(); k++) if (coef[k] && !d[k].one()) step += st[k].val;
+  if (step != 0 && step != 1) throw NoVector{};
+  last_read_[n] = cur_kernel_;
+  const std::string at = buf_.at(n) + "[" + flat(idx, d) + "]";
+  return VExpr{step ? "nfc_vld(&" + at + ")" : "nfc_vsplat(" + at + ")", false};
+}
+
+VExpr Renderer::vexpr_op(const UOp* n, const Idx& idx, const std::vector<int>& coef, KGen& g) {
+  const DType dt = n->dtype;
+  if (n->op == Op::Const) {
+    if (dt == DType::Int32) return VExpr{"nfc_vsplat(" + lit(n->value) + ")", false};
+    if (dt == DType::Bool) return VExpr{n->value.i ? "nfc_vsplat(-1)" : "nfc_vsplat(0)", true};
+    throw NoVector{};
+  }
+  if (n->op == Op::Var) {
+    if (dt != DType::Int32) throw NoVector{};
+    const std::vector<Dim> d = dims(n);
+    const std::vector<Dim> st = strides_of(d);
+    int64_t step = 0;
+    for (size_t k = 0; k < d.size(); k++) if (coef[k] && !d[k].one()) step += st[k].val;
+    if (step != 0 && step != 1) throw NoVector{};
+    const std::string at = "in_" + std::to_string(in_index_.at(n->name)) + "[" + flat(idx, d) + "]";
+    return VExpr{step ? "nfc_vld(&" + at + ")" : "nfc_vsplat(" + at + ")", false};
+  }
+  if (is_movement(n->op)) {
+    const std::vector<int> sc = src_coef(n, coef);
+    std::string cond;
+    const Idx s = src_index(n, idx, g, &cond);
+    VExpr v = vexpr(n->src[0], s, sc, g);
+    if (n->op == Op::Pad) v.e = "((" + cond + ") ? " + v.e + " : nfc_vsplat(0))";   // the condition does not change along the lanes
+    return v;
+  }
+  if (is_reduce(n->op)) throw NoVector{};
+  auto V = [&](size_t k) { return vexpr(n->src[k], idx, coef, g); };
+  auto ints = [&](size_t k) {   // an Int32 operand
+    if (n->src[k]->dtype != DType::Int32) throw NoVector{};
+    VExpr v = V(k);
+    if (v.mask) throw NoVector{};
+    return v.e;
+  };
+  auto mask = [&](size_t k) {   // a Bool operand, as a mask
+    if (n->src[k]->dtype != DType::Bool) throw NoVector{};
+    VExpr v = V(k);
+    if (!v.mask) throw NoVector{};
+    return v.e;
+  };
+  auto call2 = [](const char* f, const std::string& a, const std::string& b) { return std::string(f) + "(" + a + ", " + b + ")"; };
+  if (dt == DType::Int32) {
+    switch (n->op) {
+      case Op::Neg: return VExpr{"nfc_vneg(" + ints(0) + ")", false};
+      case Op::Add: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vadd", a, b), false}; }
+      case Op::Sub: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vsub", a, b), false}; }
+      case Op::Mul: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vmul", a, b), false}; }
+      case Op::Max: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vmax", a, b), false}; }
+      case Op::And: { std::string a = ints(0), b = ints(1); return VExpr{"(" + a + " & " + b + ")", false}; }
+      case Op::Or: { std::string a = ints(0), b = ints(1); return VExpr{"(" + a + " | " + b + ")", false}; }
+      case Op::Xor: { std::string a = ints(0), b = ints(1); return VExpr{"(" + a + " ^ " + b + ")", false}; }
+      case Op::Where: { std::string c = mask(0), a = ints(1), b = ints(2); return VExpr{"nfc_vsel(" + c + ", " + a + ", " + b + ")", false}; }
+      case Op::Cast:
+        if (n->src[0]->dtype == DType::Int32) return VExpr{ints(0), false};
+        if (n->src[0]->dtype == DType::Bool) return VExpr{"nfc_vneg(" + mask(0) + ")", false};   // -1/0 -> 1/0
+        throw NoVector{};
+      default: throw NoVector{};
+    }
+  }
+  if (dt == DType::Bool) {
+    switch (n->op) {
+      case Op::CmpLt: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vlt", a, b), true}; }
+      case Op::CmpNe: { std::string a = ints(0), b = ints(1); return VExpr{call2("nfc_vne", a, b), true}; }
+      case Op::And: { std::string a = mask(0), b = mask(1); return VExpr{"(" + a + " & " + b + ")", true}; }
+      case Op::Or: { std::string a = mask(0), b = mask(1); return VExpr{"(" + a + " | " + b + ")", true}; }
+      case Op::Xor: { std::string a = mask(0), b = mask(1); return VExpr{"(" + a + " ^ " + b + ")", true}; }
+      case Op::Where: { std::string c = mask(0), a = mask(1), b = mask(2); return VExpr{"nfc_vsel(" + c + ", " + a + ", " + b + ")", true}; }
+      case Op::Cast:
+        if (n->src[0]->dtype == DType::Int32) return VExpr{call2("nfc_vne", ints(0), "nfc_vsplat(0)"), true};
+        throw NoVector{};
+      default: throw NoVector{};
+    }
+  }
+  throw NoVector{};
+}
+
+// The code of one element of n at index `idx` (inside the loops of its kernel).
+void Renderer::point(const UOp* n, const std::string& out, const Idx& idx, const std::vector<Dim>& dn, int depth) {
+  std::ostringstream& o = body_;
+  auto pad = [&](int d) { return std::string(static_cast<size_t>(d) * 2, ' '); };
+  const std::string store = out + "[" + flat(idx, dn) + "]";
+  if (!is_reduce(n->op)) {
+    KGen g = kgen();
+    std::string v = elem_op(n, idx, g);
+    for (const std::string& s : g.stmts) o << pad(depth) << s << "\n";
+    o << pad(depth) << store << " = " << v << ";\n";
+    return;
+  }
+  const UOp* src = n->src[0];
+  const std::vector<Dim> ds = dims(src);
+  const std::string T = ctype(n->dtype);
+  std::vector<size_t> loops;
+  const Idx sidx = reduce_index(n, idx, ds, &loops);
+  KGen g = kgen();
+  std::string v = elem(src, sidx, g);
+  o << pad(depth) << "{ " << T << " acc = 0; int first = 1;\n";
+  int d2 = depth + 1;
+  for (size_t ax : loops) o << pad(d2++) << "for (" << ix_ << " r" << ax << " = 0; r" << ax << " < " << ds[ax].expr << "; r" << ax << "++) {\n";
+  for (const std::string& s : g.stmts) o << pad(d2) << s << "\n";
+  o << pad(d2) << T << " v = " << v << ";\n";
+  o << pad(d2) << "if (first) { acc = v; first = 0; } else acc = "
+    << alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, "acc", "v") << ";\n";
+  for (size_t k = 0; k < loops.size(); k++) o << pad(--d2) << "}\n";
+  o << pad(depth) << store << " = acc; }\n";
 }
 
 void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
@@ -487,48 +714,69 @@ void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
   std::ostringstream& o = body_;
   cur_kernel_ = prog_.kernels;
   def_[n] = cur_kernel_;
-  const std::string kname = std::string(name(n->op)) + " " + name(n->dtype) + to_string(shape);
+  std::string kname = std::string(name(n->op)) + " " + name(n->dtype) + to_string(shape);
+  const size_t R = shape.size();
+  Idx idx(R, "0");
+  for (size_t k = 0; k < R; k++) if (!dn[k].one()) idx[k] = "i" + std::to_string(k);
+  // Hexagon: the innermost dimension in vectors, when every part of the loop nest has a vector form
+  const size_t L = R ? R - 1 : 0;
+  bool vec = false;
+  KGen vg = kgen();
+  std::string vval;
+  std::vector<size_t> vloops;   // the loops of a vector reduction
+  Idx vidx = idx;
+  if (hex_ && R > 0 && n->dtype == DType::Int32 && dn[L].lit && dn[L].val >= kLanes &&
+      !(is_reduce(n->op) && std::find(n->arg.begin(), n->arg.end(), static_cast<int64_t>(L)) != n->arg.end())) {
+    vidx[L] = "j";
+    std::vector<int> coef(R, 0);
+    coef[L] = 1;
+    try {
+      VExpr v = is_reduce(n->op) ? vexpr(n->src[0], reduce_index(n, vidx, dims(n->src[0]), &vloops), coef, vg) : vexpr_op(n, vidx, coef, vg);
+      if (v.mask) throw NoVector{};
+      vval = v.e;
+      vec = true;
+    } catch (const NoVector&) {
+    }
+  }
+  if (vec) kname += " [hvx]";
   prog_.kernel_names.push_back(kname);
   if (profile_) o << "  nfc_prof_b[" << cur_kernel_ << "] = nfc_now_us();\n";
   o << "  { /* " << kname << " */\n";
-  Idx idx(shape.size(), "0");
   int depth = 2;
   auto pad = [&](int d) { return std::string(static_cast<size_t>(d) * 2, ' '); };
-  for (size_t k = 0; k < shape.size(); k++) {
-    if (dn[k].one()) continue;
-    idx[k] = "i" + std::to_string(k);
-    o << pad(depth++) << "for (int64_t " << idx[k] << " = 0; " << idx[k] << " < " << dn[k].expr << "; " << idx[k] << "++) {\n";
+  for (size_t k = 0; k < R; k++) {
+    if (dn[k].one() || (vec && k == L)) continue;
+    o << pad(depth++) << "for (" << ix_ << " " << idx[k] << " = 0; " << idx[k] << " < " << dn[k].expr << "; " << idx[k] << "++) {\n";
   }
-  const std::string store = out + "[" + flat(idx, dn) + "]";
-  if (!is_reduce(n->op)) {
-    KGen g;
-    std::string v = elem_op(n, idx, g);
-    for (const std::string& s : g.stmts) o << pad(depth) << s << "\n";
-    o << pad(depth) << store << " = " << v << ";\n";
-  } else {
-    const UOp* src = n->src[0];
-    const std::vector<Dim> ds = dims(src);
-    const std::string T = ctype(n->dtype);
-    Idx sidx = idx;
-    std::vector<size_t> loops;
-    for (int64_t ax : n->arg) {
-      const size_t a = static_cast<size_t>(ax);
-      sidx[a] = ds[a].lit && ds[a].val <= 1 ? "0" : "r" + std::to_string(ax);
-      if (!(ds[a].lit && ds[a].val <= 1)) loops.push_back(a);
+  if (vec) {
+    prog_.vector_kernels++;
+    const std::string N = dn[L].expr;
+    const std::string vstore = "&" + out + "[" + flat(vidx, dn) + "]";
+    o << pad(depth) << ix_ << " j = 0;\n";
+    o << pad(depth) << "for (; j + " << kLanes << " <= " << N << "; j += " << kLanes << ") {\n";
+    if (!is_reduce(n->op)) {
+      for (const std::string& s : vg.stmts) o << pad(depth + 1) << s << "\n";
+      o << pad(depth + 1) << "nfc_vst(" << vstore << ", " << vval << ");\n";
+    } else {
+      // Int32 sums wrap and maxima do not depend on the order, so starting from 0 (or INT32_MIN) and adding lane-wise is the
+      // interpreter's value bit for bit.
+      const std::vector<Dim> ds = dims(n->src[0]);
+      o << pad(depth + 1) << "nfc_vi32 vacc = nfc_vsplat(" << (n->op == Op::ReduceSum ? "0" : "INT32_MIN") << ");\n";
+      int d2 = depth + 1;
+      for (size_t ax : vloops) o << pad(d2++) << "for (" << ix_ << " r" << ax << " = 0; r" << ax << " < " << ds[ax].expr << "; r" << ax << "++) {\n";
+      for (const std::string& s : vg.stmts) o << pad(d2) << s << "\n";
+      o << pad(d2) << "vacc = " << (n->op == Op::ReduceSum ? "nfc_vadd" : "nfc_vmax") << "(vacc, " << vval << ");\n";
+      for (size_t k = 0; k < vloops.size(); k++) o << pad(--d2) << "}\n";
+      o << pad(depth + 1) << "nfc_vst(" << vstore << ", vacc);\n";
     }
-    KGen g;
-    std::string v = elem(src, sidx, g);
-    o << pad(depth) << "{ " << T << " acc = 0; int first = 1;\n";
-    int d2 = depth + 1;
-    for (size_t ax : loops) o << pad(d2++) << "for (int64_t r" << ax << " = 0; r" << ax << " < " << ds[ax].expr << "; r" << ax << "++) {\n";
-    for (const std::string& s : g.stmts) o << pad(d2) << s << "\n";
-    o << pad(d2) << T << " v = " << v << ";\n";
-    o << pad(d2) << "if (first) { acc = v; first = 0; } else acc = "
-      << alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, "acc", "v") << ";\n";
-    for (size_t k = 0; k < loops.size(); k++) o << pad(--d2) << "}\n";
-    o << pad(depth) << store << " = acc; }\n";
+    o << pad(depth) << "}\n";
+    o << pad(depth) << "for (; j < " << N << "; j++) {\n";   // the scalar tail
+    point(n, out, vidx, dn, depth + 1);
+    o << pad(depth) << "}\n";
+  } else {
+    point(n, out, idx, dn, depth);
   }
-  for (size_t k = 0; k < shape.size(); k++) if (!dn[k].one()) o << pad(--depth) << "}\n";
+  for (size_t k = 0; k < R; k++) if (!dn[k].one() && !(vec && k == L)) o << pad(--depth) << "}\n";
   o << "  }\n";
   if (profile_) o << "  nfc_prof_e[" << cur_kernel_ << "] = nfc_now_us();\n";
   prog_.kernels++;
@@ -542,6 +790,9 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
     for (const UOp* u : toposort(r))
       if (seen.insert(u).second) order_.push_back(u);
   for (const UOp* u : order_) for (const UOp* s : u->src) uses_[s]++;
+  if (hex_)   // the indices are int32_t
+    for (const UOp* u : order_)
+      if (numel(u->shape) > INT32_MAX) throw Error("render_hexagon: " + to_string(u->shape) + " has more than 2^31 - 1 elements");
   std::unordered_set<const UOp*> is_root(roots.begin(), roots.end());
   for (const UOp* r : roots) uses_[r]++;
   // inputs
@@ -659,7 +910,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   }
   for (const auto& d : dup) {  // an output given twice
     const std::string from = buf_.at(d.first), to = "o" + std::to_string(d.second);
-    body_ << "  memcpy(" << to << ", " << from << ", sizeof(" << ctype(d.first->dtype) << ") * " << numel_expr(dims(d.first)) << ");\n";
+    body_ << (hex_ ? "  __builtin_memcpy(" : "  memcpy(") << to << ", " << from << ", sizeof(" << ctype(d.first->dtype) << ") * " << numel_expr(dims(d.first)) << ");\n";
   }
   // Placement. An intermediate is planned when its largest size is known. It is live from the kernel that writes it to the
   // last kernel that loads it, and the planner gives it a slot in one arena so that live-at-the-same-time intermediates do not
@@ -669,8 +920,8 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   std::vector<ArenaTensor> tensors;
   for (size_t t = 0; t < temps.size(); t++) {
     const UOp* u = temps[t];
-    int64_t bytes = 0;
-    if (!max_bytes(u, bound, !dyn_, &bytes)) {
+    int64_t bytes = numel(u->shape) * dtype_bytes(u->dtype);   // a Hexagon program has the integer loops of the graph
+    if (!hex_ && !max_bytes(u, bound, !dyn_, &bytes)) {
       prog_.unplanned++;
       continue;
     }
@@ -699,7 +950,10 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   }
   // The declarations: one arena (if any), the mallocs of the unplanned intermediates, then the typed pointers into the arena.
   std::ostringstream decl, release;
-  if (prog_.arena_bytes > 0) {
+  if (hex_ && prog_.unplanned > 0) throw Error("render_hexagon: an intermediate has no static size");
+  if (hex_ && prog_.arena_bytes > 0) {
+    decl << "  uint8_t* arena = nfc_arena;\n";
+  } else if (prog_.arena_bytes > 0) {
     decl << "  uint8_t* arena = (uint8_t*)malloc(" << prog_.arena_bytes << ");\n  if (!arena) rc = 1;\n";
     release << "  free(arena);\n";
   }
@@ -718,9 +972,42 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   }
   std::ostringstream src;
   if (profile_) src << "#define _POSIX_C_SOURCE 200809L\n";   // clock_gettime under -std=c99
+  if (hex_) {
+    src << "/* generated by nfcuop (render_hexagon): " << prog_.kernels << " loop nest(s), " << prog_.vector_kernels << " in HVX vectors, "
+        << temps.size() << " intermediate buffer(s) (" << prog_.arena_bytes << " static arena byte(s)) */\n"
+        << "#include <stdint.h>\n"
+        << "#define NAN __builtin_nan(\"\")\n#define INFINITY __builtin_inf()\n"
+        << "#if defined(__hexagon__)\n"
+        << "double __hexagon_sqrt(double);   /* build/hexagon/rt.s (compiler-rt) */\n"
+        << "#define nfc_sqrt __hexagon_sqrt\n"
+        << "#else\n#define nfc_sqrt __builtin_sqrt\n#endif\n"
+        // One HVX vector: 32 lanes of int32 (GCC vector extensions, so the program also builds for the host). Unsigned lanes make
+        // + - * wrap; a comparison gives -1 or 0 per lane.
+        << "typedef int32_t nfc_vi32 __attribute__((vector_size(128)));\n"
+        << "typedef uint32_t nfc_vu32 __attribute__((vector_size(128)));\n"
+        << "static inline nfc_vi32 nfc_vld(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, p, sizeof v); return v; }\n"
+        << "static inline void nfc_vst(int32_t* p, nfc_vi32 v) { __builtin_memcpy(p, &v, sizeof v); }\n"
+        << "static inline nfc_vi32 nfc_vsplat(int32_t x) { nfc_vi32 v = {0}; return v + x; }\n"
+        << "static inline nfc_vi32 nfc_vadd(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a + (nfc_vu32)b); }\n"
+        << "static inline nfc_vi32 nfc_vsub(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a - (nfc_vu32)b); }\n"
+        << "static inline nfc_vi32 nfc_vmul(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a * (nfc_vu32)b); }\n"
+        << "static inline nfc_vi32 nfc_vneg(nfc_vi32 a) { return (nfc_vi32)(-(nfc_vu32)a); }\n"
+        << "static inline nfc_vi32 nfc_vsel(nfc_vi32 m, nfc_vi32 a, nfc_vi32 b) { return (a & m) | (b & ~m); }\n"
+        << "static inline nfc_vi32 nfc_vlt(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a < b); }\n"
+        << "static inline nfc_vi32 nfc_vne(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a != b); }\n"
+        << "#if defined(__HVX__) && __HVX_LENGTH__ == 128\n"
+        << "static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vmaxw_128B(a, b); }\n"
+        << "#else\n"
+        << "static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return nfc_vsel(nfc_vlt(b, a), a, b); }\n"
+        << "#endif\n";
+    if (prog_.arena_bytes > 0) src << "static uint8_t nfc_arena[" << prog_.arena_bytes << "] __attribute__((aligned(128)));\n";
+    src << "\n";
+  } else {
   src << "/* generated by nfcuop (render_c): " << prog_.kernels << " loop nest(s), " << temps.size() << " intermediate buffer(s) ("
       << prog_.arena_bytes << " arena byte(s), " << prog_.unplanned << " malloc'd) */\n"
-      << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n"
+      << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n";
+  }
+  src
       << "static inline int32_t nfc_max_i32(int32_t a, int32_t b) { return a > b ? a : b; }\n"
       << "static inline int64_t nfc_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }\n"
       << "static inline float nfc_max_f32(float a, float b) { return a != a ? b : b != b ? a : a > b ? a : b; }\n"
@@ -760,6 +1047,7 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
   src << decl.str() << body_.str() << "done:\n" << release.str() << "  return rc;\n}\n";
   prog_.source = src.str();
   prog_.inputs = inputs_;
+  if (hex_) prog_.target = "hexagon";
   return prog_;
 }
 
@@ -774,6 +1062,11 @@ CProgram render_c(const std::vector<const UOp*>& roots, bool profile) {
     Renderer r(false, profile);
     return r.run(roots);
   }
+}
+
+CProgram render_hexagon(const std::vector<const UOp*>& roots) {
+  Renderer r(false, false, true);
+  return r.run(roots);
 }
 
 void CModule::kernel_times(std::vector<double>& begin, std::vector<double>& end) const {
@@ -972,6 +1265,251 @@ std::vector<Array> CModule::run(const std::map<std::string, Array>& feeds) const
   std::vector<Array> out;
   for (size_t k = 0; k < prog_.outputs.size(); k++) out.push_back(from_raw(prog_.outputs[k].dtype, out_shape[k], out_raw[k].data()));
   return out;
+}
+
+// ---- Hexagon ----
+
+namespace {
+
+std::string shell_quote(const std::string& s) {
+  std::string out = "'";
+  for (char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+  return out + "'";
+}
+
+std::string env_or(const char* name, const std::string& fallback) {
+  const char* v = std::getenv(name);
+  return v && *v ? std::string(v) : fallback;
+}
+
+int64_t elem_bytes(DType d) { return d == DType::Bool ? 1 : (d == DType::Int32 || d == DType::Float32) ? 4 : 8; }
+
+// The freestanding entry of a Hexagon program (Linux user mode, no libc): the inputs are read from stdin in the order of
+// CProgram::inputs, the outputs written to stdout in order, and the exit status is nfcuop_run's (101: stdin ended early,
+// 102: stdout failed). memcpy and memset are what clang calls for copies it does not inline.
+std::string hexagon_harness(const CProgram& p) {
+  std::ostringstream h;
+  h << "\n/* ---- harness (HexagonModule) ---- */\n"
+    << "static long nfc_sys3(long n, long a, long b, long c) {\n"
+    << "  register long r6 __asm__(\"r6\") = n;\n  register long r0 __asm__(\"r0\") = a;\n"
+    << "  register long r1 __asm__(\"r1\") = b;\n  register long r2 __asm__(\"r2\") = c;\n"
+    << "  __asm__ volatile(\"trap0(#0)\" : \"+r\"(r0) : \"r\"(r6), \"r\"(r1), \"r\"(r2) : \"memory\");\n  return r0;\n}\n"
+    << "void* memcpy(void* d, const void* s, __SIZE_TYPE__ n) { char* p = d; const char* q = s; while (n--) *p++ = *q++; return d; }\n"
+    << "void* memset(void* d, int c, __SIZE_TYPE__ n) { char* p = d; while (n--) *p++ = (char)c; return d; }\n"
+    << "static int nfc_io(long sys, int fd, uint8_t* p, long n) {\n"
+    << "  while (n > 0) { long r = nfc_sys3(sys, fd, (long)p, n); if (r <= 0) return 1; p += r; n -= r; }\n  return 0;\n}\n";
+  for (size_t k = 0; k < p.inputs.size(); k++)
+    h << "static uint8_t nfc_in" << k << "[" << numel(p.inputs[k].shape) * elem_bytes(p.inputs[k].dtype) << "] __attribute__((aligned(128)));\n";
+  for (size_t k = 0; k < p.outputs.size(); k++)
+    h << "static uint8_t nfc_out" << k << "[" << numel(p.outputs[k].shape) * elem_bytes(p.outputs[k].dtype) << "] __attribute__((aligned(128)));\n";
+  h << "int main(void) {\n";
+  h << "  const void* in[" << std::max<size_t>(1, p.inputs.size()) << "] = {0};\n";
+  h << "  void* out[" << std::max<size_t>(1, p.outputs.size()) << "] = {0};\n";
+  for (size_t k = 0; k < p.inputs.size(); k++)
+    h << "  if (nfc_io(63, 0, nfc_in" << k << ", sizeof nfc_in" << k << ")) return 101;\n  in[" << k << "] = nfc_in" << k << ";\n";
+  for (size_t k = 0; k < p.outputs.size(); k++) h << "  out[" << k << "] = nfc_out" << k << ";\n";
+  h << "  int rc = nfcuop_run(in, out);\n  if (rc) return rc;\n";
+  for (size_t k = 0; k < p.outputs.size(); k++) h << "  if (nfc_io(64, 1, nfc_out" << k << ", sizeof nfc_out" << k << ")) return 102;\n";
+  h << "  return 0;\n}\n"
+    << "void _start(void) { nfc_sys3(94, main(), 0, 0); for (;;) {} }\n";
+  return h.str();
+}
+
+}  // namespace
+
+// ---- kernel generators as scripts ----
+
+namespace {
+
+std::string json_string(const std::string& s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+    else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); out += b; }
+    else out += static_cast<char>(c);
+  }
+  return out + "\"";
+}
+
+std::string json_ints(const Shape& v) {
+  std::string out = "[";
+  for (size_t k = 0; k < v.size(); k++) out += (k ? ", " : "") + std::to_string(v[k]);
+  return out + "]";
+}
+
+// a Const's value, exactly: the integer, or the float as %a ("inf", "-inf", "nan")
+std::string json_value(const Scalar& s) {
+  if (!is_float(s.dtype)) return std::to_string(s.i);
+  if (std::isnan(s.f)) return "nan";
+  if (std::isinf(s.f)) return s.f < 0 ? "-inf" : "inf";
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%a", s.f);
+  return buf;
+}
+
+}  // namespace
+
+std::string graph_json(const std::vector<const UOp*>& roots) {
+  std::vector<const UOp*> order;
+  std::unordered_map<const UOp*, size_t> index;
+  for (const UOp* r : roots)
+    for (const UOp* u : toposort(r))
+      if (index.insert({u, order.size()}).second) order.push_back(u);
+  std::map<std::string, const UOp*> vars;
+  std::ostringstream o;
+  o << "{\"version\": 1, \"nodes\": [\n";
+  for (size_t k = 0; k < order.size(); k++) {
+    const UOp* u = order[k];
+    o << "  {\"op\": \"" << name(u->op) << "\", \"dtype\": \"" << name(u->dtype) << "\", \"shape\": " << json_ints(u->shape)
+      << ", \"arg\": " << json_ints(u->arg) << ", \"src\": [";
+    for (size_t j = 0; j < u->src.size(); j++) o << (j ? ", " : "") << index.at(u->src[j]);
+    o << "]";
+    if (u->op == Op::Var) {
+      o << ", \"name\": " << json_string(u->name);
+      auto it = vars.find(u->name);
+      if (it != vars.end() && it->second != u) throw Error("graph_json: two variables named " + u->name + " differ in dtype or shape");
+      vars[u->name] = u;
+    }
+    if (u->op == Op::Const) o << ", \"value\": \"" << json_value(u->value) << "\"";
+    o << "}" << (k + 1 < order.size() ? "," : "") << "\n";
+  }
+  o << "], \"roots\": [";
+  for (size_t k = 0; k < roots.size(); k++) o << (k ? ", " : "") << index.at(roots[k]);
+  o << "], \"inputs\": [";
+  size_t k = 0;
+  for (const auto& kv : vars) o << (k++ ? ", " : "") << json_string(kv.first);
+  o << "]}\n";
+  return o.str();
+}
+
+CProgram render_script(const std::vector<const UOp*>& roots, const std::string& script, const ScriptOptions& opt) {
+  if (roots.empty()) throw Error("render_script: no outputs");
+  if (opt.target != "host" && opt.target != "hexagon") throw Error("render_script: unknown target " + opt.target);
+  const char* tmpdir = std::getenv("TMPDIR");
+  std::string tmpl = std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/nfcuop-gen-XXXXXX";
+  std::vector<char> dir(tmpl.begin(), tmpl.end());
+  dir.push_back(0);
+  if (!mkdtemp(dir.data())) throw Error("render_script: cannot create a temporary directory");
+  const std::string d = dir.data(), in = d + "/graph.json", out = d + "/prog.txt", err = d + "/err.txt";
+  { std::ofstream f(in); f << graph_json(roots); }
+  // the interpreter by the script's extension: .rb ruby ($NFCUOP_RUBY), .py python3 ($NFCUOP_PYTHON), else the script runs itself
+  auto ends = [&](const char* ext) { const size_t n = std::strlen(ext); return script.size() > n && script.compare(script.size() - n, n, ext) == 0; };
+  const std::string interp = ends(".rb") ? env_or("NFCUOP_RUBY", "ruby") + " " : ends(".py") ? env_or("NFCUOP_PYTHON", "python3") + " " : "";
+  std::string cmd = interp + shell_quote(script) + " --target=" + opt.target;
+  for (const std::string& a : opt.args) cmd += " " + shell_quote(a);
+  cmd += " < " + shell_quote(in) + " > " + shell_quote(out) + " 2> " + shell_quote(err);
+  const int st = std::system(cmd.c_str());
+  const std::string text = read_file(out), errors = read_file(err);
+  for (const char* f : {"graph.json", "prog.txt", "err.txt"}) unlink((d + "/" + f).c_str());
+  rmdir(d.c_str());
+  if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) throw Error("render_script: " + script + " failed:\n" + errors);
+  // the header lines, then `source` and the C source
+  CProgram p;
+  p.target = opt.target;
+  size_t pos = 0;
+  bool source = false;
+  while (pos < text.size()) {
+    size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) nl = text.size();
+    const std::string line = text.substr(pos, nl - pos);
+    pos = nl + 1;
+    if (line == "source") { source = true; break; }
+    const size_t sp = line.find(' ');
+    const std::string key = line.substr(0, sp), val = sp == std::string::npos ? "" : line.substr(sp + 1);
+    if (key == "kernels") p.kernels = std::atoi(val.c_str());
+    else if (key == "vector_kernels") p.vector_kernels = std::atoi(val.c_str());
+    else if (key == "temporaries") p.temporaries = std::atoi(val.c_str());
+    else if (key == "arena_bytes") p.arena_bytes = std::atoll(val.c_str());
+    else if (key == "kernel") p.kernel_names.push_back(val);
+    else if (!key.empty()) throw Error("render_script: " + script + " wrote an unknown header line: " + line);
+  }
+  if (!source) throw Error("render_script: " + script + " wrote no `source` line");
+  p.source = pos < text.size() ? text.substr(pos) : std::string();
+  // the ABI is the graph's: the Vars sorted by name, then the roots in order
+  std::map<std::string, const UOp*> vars;
+  for (const UOp* r : roots) for (const UOp* u : toposort(r)) if (u->op == Op::Var) vars[u->name] = u;
+  for (const auto& kv : vars) p.inputs.push_back(CInput{kv.first, kv.second->dtype, kv.second->shape, {}, {}});
+  for (const UOp* r : roots) p.outputs.push_back(COutput{r->dtype, r->shape, {}, {}});
+  return p;
+}
+
+HexagonToolchain HexagonToolchain::from_env() {
+  const std::string root = env_or("NFCXX_ROOT", ".");
+  HexagonToolchain t;
+  t.clang = env_or("NFCUOP_HEXAGON_CC", "clang");
+  t.rt = env_or("NFCUOP_HEXAGON_RT", root + "/build/hexagon/rt.s");
+  t.flatlink = env_or("NFCUOP_HEXAGON_FLATLINK", root + "/tests/hexagon/flatlink.rb");
+  t.ruby = env_or("NFCUOP_RUBY", "ruby");
+  t.qemu = env_or("NFCUOP_HEXAGON_QEMU", "");
+  return t;
+}
+
+std::shared_ptr<HexagonModule> HexagonModule::build(const CProgram& p, const HexagonToolchain& tc) {
+  if (p.target != "hexagon") throw Error("HexagonModule: the program was not rendered by render_hexagon");
+  if (p.dynamic) throw Error("HexagonModule: a dynamic program");
+  { std::ifstream rt(tc.rt); if (!rt) throw Error("HexagonModule: no " + tc.rt + " (scripts/setup-hexagon-rt.sh builds it)"); }
+  const char* tmpdir = std::getenv("TMPDIR");
+  std::string tmpl = std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/nfcuop-hex-XXXXXX";
+  std::vector<char> dir(tmpl.begin(), tmpl.end());
+  dir.push_back(0);
+  if (!mkdtemp(dir.data())) throw Error("HexagonModule: cannot create a temporary directory");
+  if (!env_or("NFCUOP_HEXAGON_KEEP", "").empty()) std::fprintf(stderr, "HexagonModule: building in %s\n", dir.data());
+  std::shared_ptr<HexagonModule> m(new HexagonModule());
+  m->prog_ = p;
+  m->tc_ = tc;
+  m->dir_ = dir.data();
+  const std::string d = m->dir_, c = d + "/prog.c", s = d + "/prog.s", all = d + "/all.s", o = d + "/prog.o", log = d + "/log.txt";
+  m->elf_ = d + "/prog.elf";
+  { std::ofstream f(c); f << p.source << hexagon_harness(p); }
+  const std::string cc = tc.clang + " --target=hexagon-unknown-linux-musl -m" + tc.cpu + " -mhvx -mhvx-length=128b -ffreestanding -fno-pic -G0";
+  auto step = [&](const std::string& what, const std::string& cmd) {
+    if (std::system((cmd + " > " + shell_quote(log) + " 2>&1").c_str()) != 0)
+      throw Error("HexagonModule: " + what + " failed:\n" + cmd + "\n" + read_file(log));
+  };
+  step("compiling the generated C", cc + " -O2 -fwrapv -ffp-contract=off -S " + shell_quote(c) + " -o " + shell_quote(s));
+  m->asm_ = read_file(s);
+  { std::ofstream f(all); f << m->asm_ << "\n" << read_file(tc.rt); }
+  step("assembling", cc + " -c " + shell_quote(all) + " -o " + shell_quote(o));
+  step("linking (flatlink.rb)", tc.ruby + " " + shell_quote(tc.flatlink) + " " + shell_quote(o) + " " + shell_quote(m->elf_) + " _start");
+  step("chmod", "chmod +x " + shell_quote(m->elf_));
+  return m;
+}
+
+HexagonModule::~HexagonModule() {
+  if (dir_.empty() || !env_or("NFCUOP_HEXAGON_KEEP", "").empty()) return;   // NFCUOP_HEXAGON_KEEP=1: keep the files, for debugging
+  for (const char* f : {"prog.c", "prog.s", "all.s", "prog.o", "prog.elf", "log.txt", "in.bin", "out.bin", "err.txt"}) unlink((dir_ + "/" + f).c_str());
+  rmdir(dir_.c_str());
+}
+
+std::vector<Array> HexagonModule::run(const std::map<std::string, Array>& feeds) const {
+  if (tc_.qemu.empty()) throw Error("HexagonModule: no qemu-hexagon to run the program ($NFCUOP_HEXAGON_QEMU)");
+  const std::string in = dir_ + "/in.bin", out = dir_ + "/out.bin", err = dir_ + "/err.txt";
+  {
+    std::ofstream f(in, std::ios::binary);
+    for (const CInput& ci : prog_.inputs) {
+      auto it = feeds.find(ci.name);
+      if (it == feeds.end()) throw Error("HexagonModule: no value for input " + ci.name);
+      if (it->second.dtype != ci.dtype || it->second.shape != ci.shape)
+        throw Error("HexagonModule: input " + ci.name + " is " + name(ci.dtype) + to_string(ci.shape) + ", given " + name(it->second.dtype) +
+                    to_string(it->second.shape));
+      const std::vector<unsigned char> raw = to_raw(it->second);
+      f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(numel(ci.shape) * elem_bytes(ci.dtype)));
+    }
+  }
+  const std::string cmd = tc_.qemu + " " + shell_quote(elf_) + " < " + shell_quote(in) + " > " + shell_quote(out) + " 2> " + shell_quote(err);
+  const int st = std::system(cmd.c_str());
+  const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  if (rc != 0) throw Error("HexagonModule: the program exited with " + std::to_string(rc) + ":\n" + read_file(err));
+  const std::string bytes = read_file(out);
+  std::vector<Array> res;
+  size_t off = 0;
+  for (const COutput& co : prog_.outputs) {
+    const size_t n = static_cast<size_t>(numel(co.shape) * elem_bytes(co.dtype));
+    if (off + n > bytes.size()) throw Error("HexagonModule: the program wrote " + std::to_string(bytes.size()) + " bytes, fewer than its outputs");
+    res.push_back(from_raw(co.dtype, co.shape, reinterpret_cast<const unsigned char*>(bytes.data()) + off));
+    off += n;
+  }
+  return res;
 }
 
 }  // namespace nfcuop

@@ -1,0 +1,1 @@
+- phpfe: the optional parameters php has for count, round, intval, array_keys, array_reverse, array_slice, strpos, strrpos, number_format, sort, is_callable, str_replace, substr_count, strrchr and the file functions; `$x instanceof $name` is false for an undeclared class, without autoloading.

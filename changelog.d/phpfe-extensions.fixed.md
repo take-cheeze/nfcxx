@@ -1,0 +1,1 @@
+- phpfe: extension_loaded() reports hash, reflection, random, iconv and filter, which the runtime provides.

@@ -75,6 +75,8 @@ namespace Export
 /-- Per-function lowering state. -/
 structure FunSt where
   slots : Std.HashMap FVarId Nat := {}
+  /-- FVars bound to a Nat literal, with its value (`Char.ofNat` of a literal folds to a constant). -/
+  natLits : Std.HashMap FVarId Nat := {}
   erased : Std.HashSet FVarId := {}
   /-- jp fvar to (label id, param slots in order). -/
   jps : Std.HashMap FVarId (Nat × Array Nat) := {}
@@ -329,7 +331,7 @@ private def isMappedPrimitive (n : Name) : Bool :=
   n == ``String.intercalate || n == ``Array.filter || n == ``Array.any || n == ``Array.findIdx? ||
   n == ``instHashableString || n == ``instHashableNat || n == ``instHashableInt || n == ``instHashableBool || n == ``instHashableChar || n == ``instHashableName ||
   n == ``Lean.Name.mkSimple || n == ``Lean.Name.str._override || n == ``Lean.Name.num._override || n == ``Lean.Name.beq || n == ``Lean.Name.instBEq || n == ``Lean.Name.getPrefix || n == ``Lean.Name.toString ||
-  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
+  n == ``String.append || n == ``String.push || n == ``String.data || n == ``String.toList || n == ``String.drop || n == ``String.toNat? || n == ``String.toInt? || n == ``String.startsWith || n == ``String.length || n == ``String.utf8ByteSize || n == ``USize.repr || n == ``String.extract || n == ``String.atEnd || n == ``USize.ofNatCore || n == ``UInt8.ofNatCore || n == ``UInt16.ofNatCore || n == ``UInt32.ofNatCore || n == ``String.get || n == ``String.next || n == ``String.prev || n == ``Char.ofNatAux || n == ``Char.ofNat || n == ``Char.toNat || n == ``instHAppendOfAppend || n == ``liftM ||
   n == ``instToStringOption || n == ``instToStringString || n == ``instToStringNat || n == ``instToStringInt || n == ``instToStringChar || n == ``instMonadLiftTOfMonadLift ||
   n == ``Decidable.decide || n == ``instDecidableNot || n == ``String.decEq || n == ``String.decLt || n == ``Char.instDecidableLt ||
   n == ``Array.mkEmpty || n == ``Array.push || n == ``Array.size || n == ``Array.get || n == ``Array.toList ||
@@ -599,6 +601,7 @@ private partial def emitLet (calls : Name → Option (Nat × Nat)) (fvar : FVarI
     if n > (1 : Nat) <<< 62 then
       throwError "refused: integer constant wider than 62 bits not lowered yet (bignum const)"
     let d ← slotOf fvar
+    modify fun t => { t with natLits := t.natLits.insert fvar n }
     return #[s!"(const {d} {n})"]
   | .value (.strVal s) =>
     -- String literal: bytes go through the module string table (`(str ...)`).
@@ -1597,6 +1600,22 @@ private partial def emitConst (calls : Name → Option (Nat × Nat)) (fvar : FVa
       modify fun t => { t with slots := t.slots.insert fvar s }
       return #[]
     | _ => throwError s!"refused: malformed {n} application not lowered yet"
+  -- `Char.ofNat n`: n when it is a valid code point (`Nat.isValidChar`), else '\0'. A literal argument (how a char
+  -- literal such as '\n' reaches the code) folds to its constant; any other goes through the runtime check.
+  else if n == ``Char.ofNat then
+    match fvarArgs with
+    | #[a] => do
+      let t ← get
+      let d ← slotOf fvar
+      match t.natLits[a]? with
+      | some v =>
+        let valid := v < 0xd800 || (0xdfff < v && v < 0x110000)
+        return #[s!"(const {d} {if valid then v else 0})"]
+      | none =>
+        let s ← useSlot a "Char.ofNat argument"
+        notNat
+        return #[s!"(extern {d} \"leanrt_char_of_nat\" {s})"]
+    | _ => throwError "refused: malformed Char.ofNat application not lowered yet"
   else if n == ``inferInstanceAs then
     match fvarArgs with
     | #[a] =>
@@ -2807,7 +2826,9 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
       -- fun 0 (IO entry): run the entry (its index below) on the world token, return its result.
       let target := idx[names[0]!]?.getD 0
       if entryCliIO then
-        forms := forms.push s!"(fun __entry_io (params) (locals 4)\n(world 0)\n(extern 1 \"leanrt_cli_args\")\n(call 2 {target} 1 0)\n(return 2))"
+        -- A command-line main (`List String → IO _`) ends the process like a Lean executable: its UInt32 is the exit
+        -- status (Unit gives 0) and an error is reported as an uncaught exception with status 1.
+        forms := forms.push s!"(fun __entry_io (params) (locals 4)\n(world 0)\n(extern 1 \"leanrt_cli_args\")\n(call 2 {target} 1 0)\n(extern 3 \"leanrt_io_main_exit\" 2)\n(return 3))"
       else
         forms := forms.push s!"(fun __entry_io (params) (locals 3)\n(world 0)\n(call 1 {target} 0)\n(return 1))"
       continue

@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Compile a PHP program to a native executable through the PHP front end and Path B (docs/notes/php-pathb.md):
 #
-#   scripts/php-build.sh prog.php -o prog [--emit-ir] [--keep DIR]
+#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [-j N] -o prog [--emit-ir] [--keep DIR]
 #
-# prog.php --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
+# The first file is the entry; the other files (and every *.php under each --root DIR) are compiled into the program too,
+# for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
+# "Whole programs"). --skip-refused leaves out the files the front end refuses or cannot read (including one fails at run time). -j N
+# compiles N files at a time. --defer-missing: a call of a PHP library function the runtime does not have is resolved
+# when it runs (php's "Call to undefined function" if nothing defines it), not refused, and eval() is an Error when
+# it runs.
+#
+# prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
 #
 # --emit-ir prints the IR and stops. --keep DIR keeps the intermediate files (prog.ir, prog.ssa, prog.s) in DIR. The front
@@ -14,18 +21,23 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/tools/phpfe
 build=$root/build/phpfe
 
-in= out= emit_ir=0 keep=
+in= out= emit_ir=0 keep= skip_refused=0 lower_flags= jobs=$(nproc 2>/dev/null || echo 4)
+extra=() roots=()
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out=$2; shift 2 ;;
     --emit-ir) emit_ir=1; shift ;;
     --keep) keep=$2; shift 2 ;;
+    --root) roots+=("$2"); shift 2 ;;
+    --skip-refused) skip_refused=1; shift ;;
+    --defer-missing) lower_flags=--defer-missing; shift ;;
+    -j) jobs=$2; shift 2 ;;
     -*) echo "php-build: unknown option $1" >&2; exit 2 ;;
-    *) in=$1; shift ;;
+    *) if [ -z "$in" ]; then in=$1; else extra+=("$1"); fi; shift ;;
   esac
 done
 if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
-  echo "usage: scripts/php-build.sh prog.php -o prog [--emit-ir] [--keep DIR]" >&2
+  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
   exit 2
 fi
 
@@ -38,15 +50,20 @@ stale() {
   for f in "$@"; do [ "$f" -nt "$product" ] && return 0; done
   return 1
 }
-fe_srcs=("$src"/php_parse.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp "$src"/php_ast.hpp "$src"/php_lower.hpp \
-  "$src"/php_builtins.inc "$src"/runtime/phprt.h)
+fe_srcs=("$src"/php_tree.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp "$src"/php_tree.hpp "$src"/php_lower.hpp \
+  "$src"/php_builtins.inc "$src"/php_constants.inc "$src"/runtime/phprt.h)
 if stale "$build/php_lower" "${fe_srcs[@]}"; then
-  c++ -std=c++17 -O2 -o "$build/php_lower.tmp.$$" "$src"/php_parse.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp
+  c++ -std=c++17 -O2 -DPHPFE_AST_DUMP="\"$src/php_ast_dump.php\"" -o "$build/php_lower.tmp.$$" "$src"/php_tree.cpp \
+    "$src"/php_lower.cpp "$src"/php_lower_main.cpp
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
 fi
-rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt.h "$src"/php_builtins.inc)
+rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
+  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/runtime/phprt_http.inc "$src"/runtime/phprt_builtins_openssl.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
-  cc -std=c11 -O2 -c -o "$build/phprt.o.tmp.$$" "$src"/runtime/phprt.c
+  cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c
+  cc -std=c11 -O2 -c -o "$build/phprt_obj.o.tmp.$$" "$src"/runtime/phprt_obj.c
+  ld -r -o "$build/phprt.o.tmp.$$" "$build/phprt_core.o.tmp.$$" "$build/phprt_obj.o.tmp.$$"
+  rm -f "$build/phprt_core.o.tmp.$$" "$build/phprt_obj.o.tmp.$$"
   mv "$build/phprt.o.tmp.$$" "$build/phprt.o"
 fi
 if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then
@@ -54,8 +71,23 @@ if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then
   mv "$build/driver.o.tmp.$$" "$build/driver.o"
 fi
 
+# The classes written in PHP (runtime/spl.php, runtime/reflection.php, runtime/date.php), each compiled once to $build/NAME.o: the
+# driver runs them before the program.
+preludes=(spl reflection date dom random)
+for p in "${preludes[@]}"; do
+  if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb; then
+    [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
+    "$build/php_lower" --defer-missing --id "$p" "$src/runtime/$p.php" > "$build/$p.ir.tmp.$$"
+    "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$build/$p.ir.tmp.$$" > "$build/$p.ssa.tmp.$$"
+    "$root/build/qbe/qbe" -o "$build/$p.s.tmp.$$" "$build/$p.ssa.tmp.$$"
+    cc -c -x assembler -o "$build/$p.o.tmp.$$" "$build/$p.s.tmp.$$"
+    rm -f "$build/$p.ir.tmp.$$" "$build/$p.ssa.tmp.$$" "$build/$p.s.tmp.$$"
+    mv "$build/$p.o.tmp.$$" "$build/$p.o"
+  fi
+done
+
 if [ "$emit_ir" -eq 1 ]; then
-  exec "$build/php_lower" "$in"
+  exec "$build/php_lower" $lower_flags --id 0 "$in"
 fi
 
 [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
@@ -67,10 +99,63 @@ else
   work=$(mktemp -d "${TMPDIR:-/tmp}/php-build.XXXXXX")
   trap 'rm -rf "$work"' EXIT
 fi
-base=$(basename "$in" .php)
+# The files: the entry first, then the others (each once, by real path).
+list=$work/files.txt
+{
+  realpath "$in"
+  for f in "${extra[@]+"${extra[@]}"}"; do realpath "$f"; done
+  for d in "${roots[@]+"${roots[@]}"}"; do find "$(realpath "$d")" -name '*.php' -type f | sort; done
+} | awk '!seen[$0]++' > "$list"
+entry=$(head -n 1 "$list")
+
+# One file: php_lower --> IR --> QBE IL --> assembly, in $work/N.*; its status in $work/N.status.
+compile_one() {
+  local n=$1 f=$2 st=0
+  "$build/php_lower" $lower_flags --id "$n" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
+  if [ "$st" -eq 0 ]; then
+    { "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$n.ir" > "$work/$n.ssa" &&
+      "$root/build/qbe/qbe" -o "$work/$n.s" "$work/$n.ssa"; } 2>> "$work/$n.err" || st=1
+  fi
+  echo "$st" > "$work/$n.status"
+}
+export -f compile_one
+export build root work lower_flags
+awk '{ print NR - 1 "\t" $0 }' "$list" | xargs -P "$jobs" -d '\n' -n 1 bash -c 'IFS=$(printf "\t") read -r n f <<< "$1"; compile_one "$n" "$f"' _
+
+# files.c: the compiled files by path (phprt_files_init) and the entry (phprt_entry).
 status=0
-"$build/php_lower" "$in" > "$work/$base.ir" || status=$?
+objs=()
+{
+  echo '#include "phprt.h"'
+  echo 'void phprt_files_init(void) {'
+} > "$work/files.c"
+decls=
+n=0
+while IFS= read -r f; do
+  st=$(cat "$work/$n.status")
+  if [ "$st" -ne 0 ]; then
+    if [ "$skip_refused" -eq 1 ] && [ "$n" -ne 0 ]; then
+      sed 's/^/php-build: skipped: /' "$work/$n.err" >&2
+    else
+      cat "$work/$n.err" >&2
+      [ "$status" -ne 0 ] || status=$st
+    fi
+  else
+    objs+=("$work/$n.s")
+    decls="$decls void php_file_$n(PV *, PV *, int, PObj *, PClass *);"
+    f_esc=$(printf '%s' "$f" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    echo "  phprt_reg_file(\"$f_esc\", php_file_$n);" >> "$work/files.c"
+  fi
+  n=$((n + 1))
+done < "$list"
 [ "$status" -eq 0 ] || exit "$status"
-"$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa"
-"$root/build/qbe/qbe" -o "$work/$base.s" "$work/$base.ssa"
-cc -o "$out" "$work/$base.s" "$build/phprt.o" "$build/driver.o" -lm
+entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
+{
+  echo '}'
+  echo "$decls"
+  echo "const char phprt_entry[] = \"$entry_esc\";"
+} >> "$work/files.c"
+# the declarations before their use
+{ head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
+cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
+cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/driver.o" -lpcre2-8 -lsqlite3 -luv -lhttp_parser -lcrypto -lm

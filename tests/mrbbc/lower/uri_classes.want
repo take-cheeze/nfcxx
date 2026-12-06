@@ -1,0 +1,1 @@
+[true, false, true, true, false, true, true, true, false, false, true, URI::HTTPS, URI::Generic, 80, 443, nil, 443, 80, nil, false, :https, true, URI::Error, URI::Error, URI::Error, "URI", "URI::HTTPS", URI::HTTP]

@@ -1,0 +1,79 @@
+# Measuring nfcuop's Hexagon programs (packets executed under qemu-hexagon)
+
+Measured 2026-12-06, with clang-18 (`-mv68 -mhvx -mhvx-length=128b -O2`) and qemu-hexagon 8.2.2 from Ubuntu 24.04's `qemu-user-static`.
+No Hexagon device was attached.
+
+## What is measured
+
+qemu-hexagon has no timing model, so this counts **packets executed**: every VLIW packet of every translation block that runs.
+
+- **How.** `qemu-hexagon -d in_asm,exec,nochain` logs each block's packets once (`IN:`) and each execution of a block (`Trace`).
+  `scripts/hexagon-qemu-profile.rb` sums them and lists the hottest blocks with their disassembly.
+- **What it means.** One packet issues per cycle on an in-order VLIW core, so this is a cycle count **without stalls**: no cache
+  misses, no HVX latency or resource stalls, no DMA. It measures what nfcuop and clang control (which loop nests are vectors, the
+  instructions chosen, how they are packed), and nothing about memory.
+- **What it is not.** It is not a prediction of time on a Snapdragon. That needs a device (`docs/notes/uop-hexagon.md`, "Not done").
+
+`tests/uop/perf/bench_hexagon.cpp` builds each case in several variants:
+
+- **scalar**: `scripts/uopgen --no-vector`;
+- **hvx**: `render_hexagon`;
+- **tile 2 / tile 4**: `scripts/uopgen --tile=2|4`, where tiling applies.
+
+It runs each variant under qemu, compares the output with the interpreter bit for bit, then runs it again with logging and counts.
+
+    NFCUOP_HEXAGON_QEMU=build/hexagon/qemu/usr/bin/qemu-hexagon-static NFCUOP_HEXAGON_CC=clang-18 bench_hexagon [quick]
+
+(Build it like the tests: `g++ -std=c++17 -I lib/uop tests/uop/perf/bench_hexagon.cpp` plus the `lib/uop` objects, `-ldl`. A full run
+takes about 12 s.)
+
+## Results
+
+All int32. The harness that reads the inputs and writes the outputs costs 19 packets (a one-element program), so it is negligible here.
+
+| Case | Variant | Packets | Per unit | vs scalar |
+|---|---|---:|---:|---:|
+| matmul `[16,128] @ [128,256]` | scalar | 604,547 | 1.153 / MAC | 1.00× |
+| | hvx | 35,550 | 0.068 / MAC | 17.0× |
+| | tile 2 | 35,397 | 0.068 / MAC | 17.1× |
+| | tile 4 | 39,478 | 0.075 / MAC | 15.3× |
+| numpy `relu(x @ w + bias)`, same sizes | scalar | 608,907 | 1.161 / MAC | 1.00× |
+| | hvx | 52,862 | 0.101 / MAC | 11.5× |
+| | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
+| | tile 4 | 38,743 | 0.074 / MAC | 15.7× |
+| `relu(p*q + r)`, `[64,1000]` (31 vectors and a tail of 8 per row) | scalar | 144,233 | 2.254 / element | 1.00× |
+| | hvx | 17,708 | 0.277 / element | 8.1× |
+| column sums `[128,512] -> [512]` | scalar | 56,632 | 0.864 / input element | 1.00× |
+| | hvx | 2,163 | 0.033 / input element | 26.2× |
+
+Every variant equals the interpreter. `test_hexagon` with `NFCUOP_HEXAGON_QEMU` set also passed: all 13 of its programs, the 9 tiled
+ones included, run under qemu and equal to the interpreter (6022 checks).
+
+## What the profile shows
+
+`scripts/hexagon-qemu-profile.rb` on the matmul (`hvx`, the same source as `scripts/uopgen --tile=1`):
+
+- **Two blocks take 86% of the packets.** They form the reduction loop over `k`, which clang unrolled 8×: 12 + 5 = 17 packets per
+  iteration, for 8 vector multiply-adds (8 × 32 int32 products).
+- **The loads are not the cost.** The `B` rows are aligned `vmem` loads (no `valign` pairs here). The `A` elements are scalar `memw`
+  loads splatted with `vsplat`.
+- **The 32-bit multiply is the cost.** HVX has no single-instruction 32×32 multiply: each vector multiply-add is `vmpyieo` then
+  `vmpyie` (accumulating), then a `vadd`. There are 16 multiply instructions in 17 packets, about 0.94 per packet, and each `vmpyie`
+  depends on its `vmpyieo`.
+
+So for an int32 matmul:
+
+- **Vectorization works.** 17× fewer packets than scalar code, about 2.1 packets per 32 products.
+- **Register tiling (`--tile`) does not help the plain matmul.** It removes loads, but loads are not the bottleneck, and at 4 rows the
+  extra accumulators make clang's schedule worse (39.5k packets against 35.6k).
+- **It does help the numpy layer's matmul** (52.9k → 38.0k packets with `--tile=2`). The two programs reduce the same product, but
+  the numpy graph's reduction loop came out less well scheduled untiled. Why was not investigated.
+
+## What follows
+
+- **int8 / int16 first.** Quantized models use `vrmpy`: one instruction computes 32 lanes × 4 byte products, accumulated into int32.
+  That is 128 multiply-adds per instruction, against 32 per two instructions here. That needs 8- and 16-bit dtypes in nfcuop and the
+  quantization operators (`docs/notes/uop-hexagon.md`).
+- **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
+  data no longer fits in cache. Packet counts cannot show it; a device can.
+- **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.

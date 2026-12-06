@@ -14,7 +14,7 @@
 #   R_HEX_B22_PCREL             call/jump (J2 word offset, PC-relative)
 #   R_HEX_32                    absolute 32-bit word (data pointers, vtable entries)
 #   R_HEX_32_6_X                constant extender (immext) carrying the high bits of an address
-#   R_HEX_6_X / R_HEX_16_X / R_HEX_8_X   low 6 bits of the address in the consumer instruction
+#   R_HEX_6_X / R_HEX_8_X / R_HEX_11_X / R_HEX_16_X   low 6 bits of the address in the consumer instruction
 #
 # The consumer forms are the ones clang emits for -fno-pic -G0 (the forms and bit positions were
 # checked against llvm-mc encodings of "##value"); any other form is reported, not guessed.
@@ -46,11 +46,12 @@ R_HEX_32 = 6
 R_HEX_32_6_X = 17
 R_HEX_16_X = 23
 R_HEX_10_X = 26
+R_HEX_11_X = 25
 R_HEX_8_X = 28
 R_HEX_6_X = 30
 R_HEX_GPREL16 = [9, 10, 11]
 RELOC_NAMES = { 1 => 'R_HEX_B22_PCREL', 6 => 'R_HEX_32', 9 => 'R_HEX_GPREL16_0', 10 => 'R_HEX_GPREL16_1',
-                11 => 'R_HEX_GPREL16_2', 17 => 'R_HEX_32_6_X', 23 => 'R_HEX_16_X', 26 => 'R_HEX_10_X',
+                11 => 'R_HEX_GPREL16_2', 17 => 'R_HEX_32_6_X', 23 => 'R_HEX_16_X', 25 => 'R_HEX_11_X', 26 => 'R_HEX_10_X',
                 28 => 'R_HEX_8_X', 30 => 'R_HEX_6_X' }
 
 def die(tag, msg)
@@ -136,12 +137,38 @@ def apply_abs(image, place, typ, v, where)
   elsif typ == R_HEX_16_X && top == 0x48
     # memw(##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_8_X && ((w >> 14) & 3) == 0 && (top & 0x18) == 0 && (3..7).cover?(((w >> 29) << 1) | ((w >> 13) & 1))
+    # Rx = add(Rx,##s32) as the high (ALU) sub-instruction of a duplex (duplex classes 3-7; its sub-opcode, word bits [28:27],
+    # is 00): bits [25:20], as for Rd = #u6 (clang-19 emits it; checked against llvm-mc encodings of each low bit).
+    w = ins(w, 20, 6, v & 0x3f)
   elsif typ == R_HEX_8_X && top == 0x7c
     # Rdd = combine(##u32,#s8): bits [10:5].
     w = ins(w, 5, 6, v & 0x3f)
   elsif typ == R_HEX_8_X && top == 0x3c
     # memw(Rs+#u6) = ##u32: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_8_X && top == 0x73
+    # Rdd = combine(##u32,Rs), Rdd = combine(Rs,##u32): bits [10:5].
+    w = ins(w, 5, 6, v & 0x3f)
+  elsif typ == R_HEX_11_X && top == 0x91
+    # Rd = memb|memub|memh|memuh|memw|memd(Rs+##u32): bits [10:5].
+    w = ins(w, 5, 6, v & 0x3f)
+  elsif typ == R_HEX_11_X && top == 0xa1
+    # memb|memh|memw|memd(Rs+##u32) = Rt: bits [5:0].
+    w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0xab && (w & 0x80) != 0
+    # memb|memh|memw|memd(Re=##u32) = Rt (absolute-set store; clang-19 emits it): bits [5:0].
+    w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0xad
+    # memb|memh|memw(Ru<<#u2+##u32) = Rt: bits [5:0].
+    w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0xdb
+    # Rd = add(Rs,add(Ru,##s32)): [7:5] = v[2:0], [13] = v[3], [22:21] = v[5:4].
+    w = ins(ins(ins(w, 5, 3, v & 7), 13, 1, (v >> 3) & 1), 21, 2, (v >> 4) & 3)
+  elsif typ == R_HEX_8_X && top == 0xde
+    # Rx = add|sub|and|or(##u32,asl|lsr(Rx,#u5)): u8 split as [3] = v[0], [7:5] = v[3:1], [13] = v[4], [21] = v[5]
+    # (checked against llvm-mc encodings of each low bit).
+    w = ins(ins(ins(ins(w, 3, 1, v & 1), 5, 3, (v >> 1) & 7), 13, 1, (v >> 4) & 1), 21, 1, (v >> 5) & 1)
   else
     die('SKIP-data', "#{reloc_name(typ)} at #{where} on word 0x#{format('%08x', w)}: unsupported instruction form")
   end
@@ -317,7 +344,7 @@ def main
         insn &= ~((0x1fff << 1) | (0x1ff << 16))
         insn |= ((w & 0x1fff) << 1) | (((w >> 13) & 0x1ff) << 16)
         image_put32(image, place, insn)
-      elsif [R_HEX_32, R_HEX_32_6_X, R_HEX_16_X, R_HEX_10_X, R_HEX_8_X, R_HEX_6_X].include?(typ)
+      elsif [R_HEX_32, R_HEX_32_6_X, R_HEX_16_X, R_HEX_11_X, R_HEX_10_X, R_HEX_8_X, R_HEX_6_X].include?(typ)
         apply_abs(image, place, typ, (s + addend) & M32, where)
       else
         die('SKIP-data', "relocation #{reloc_name(typ)} at #{where} is not supported")

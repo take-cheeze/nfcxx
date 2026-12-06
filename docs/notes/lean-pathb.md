@@ -170,9 +170,8 @@ complementary: ub for statically-small shapes, the C-tier for dynamically-hot on
   `lower/iosleep` (sleeps ~50 ms for 50). Over-applied consts lower to pap+apply.
 - **Chars and String.push**: a Char is its UInt32 codepoint (small Nat). `Char.ofNatAux n h`
   (char literals) aliases to `n`; `String.push s c` maps to `leanrt_string_push`, which
-  UTF-8 encodes the codepoint (fixtures `strpush`, `strpush_utf8`). Known gap: `Char.ofNat`'s
-  invalid-codepoint branch still builds a heap ctor (refused at runtime by push; valid
-  literals never reach it).
+  UTF-8 encodes the codepoint (fixtures `strpush`, `strpush_utf8`). `Char.ofNat` is a primitive
+  (folded for a literal, `leanrt_char_of_nat` otherwise; see "Self-hosting the IR checker" below).
 - **String and Char comparisons** (fixtures `str_eq`, `str_lt`, `char_cmp`): `String.decEq`
   (and `instDecidableEqString`) map to `leanrt_string_eq` (bytewise); `String.decLt` to
   `leanrt_string_lt` (bytewise = codepoint order on UTF-8, a prefix is smaller). Char `=`
@@ -410,3 +409,133 @@ benchmark: `Tree.insert` takes its tree as a borrowed parameter, so the old path
 constructor boundary. Reuse pays only where the reference is owned in the function that rebuilds the constructor,
 which needs ownership inference for parameters (Lean's borrow inference) and a token that survives the recursive
 call. The free path was also tried with the heap check inlined (0.6%, not kept).
+
+## Self-hosting the IR checker, and ownership (2026-12-06)
+
+`lean/Main.lean`, the `nfcxx_ir` tool (`check`, `ast`, `roundtrip`, `print`, `run`) with all of `lean/NfcxxIR`, now
+builds through this pipeline: `scripts/lean-pathb-run.sh -o OUT lean/Main.lean main` exports it (Lean's kernel checks
+every theorem of the modules on the way, the speculation model's included), lowers it, and links it. A command-line
+`main : List String → IO UInt32` ends the process as a Lean executable does: the UInt32 is the exit status, and an
+error is printed as `uncaught exception: ...` with status 1 (`leanrt_io_main_exit`). The run script also passes
+arguments after the entry to the program.
+
+`tests/lean-pathb/selfhost/run.sh` runs every command on both builds, the one lake makes with Lean's C backend and the
+one nfcxx makes, and requires the same stdout, stderr and exit status: `check`, `ast`, `roundtrip` and `print` over the
+97 goldens of `tests/pathb-ir`, `check` over `lean/tests/bad`, `run` over every function of `lean/tests/sem`, the usage
+errors and a missing file (439 runs). `SELFHOST_TIME=1` also times `check` over all goldens. Like
+`tests/lean-pathb/proofs/run.sh` it needs `lean` and `lake` and skips without them; neither is in the CI matrix. File errors from the
+runtime carry the text `IO.Error.toString` gives for the errno Lean's runtime decodes (`no such file or directory
+(error code: 2)\n  file: F`).
+
+The first self-hosted build worked but was unusable on real inputs: `check` of `vla.ir` (66 KB) took 1.45 s and 1 GB,
+and the 2 MB goldens were killed for lack of memory (`thread_local_init.ir`: 13.6 GB). Each change below, measured on
+the self-hosted checker:
+
+- **Ownership (Lean's borrow inference).** The cause was the calling convention: callees borrowed `argv` and inc'd
+  every parameter they owned, so an Array threaded through a non-tail call (the tokenizer's accumulator, through the
+  `Except` bind closure) always had a count of two, every `push` copied it, and every level of the recursion kept its
+  own copy: quadratic memory. Now each parameter is borrowed or owned (`infer_param_borrowed`, a fixpoint over the
+  module: owned when the body writes it, or passes it to an owned position of a callee, to an `apply`, or to a helper
+  that owns its arguments). For an owned position the caller moves a value that dies at the call (its slot is cleared)
+  and incs any other; the callee takes it without an inc. `apply` is `leanrt_apply_own`, which consumes the closure and
+  the arguments like `lean_apply_n`: the captures move out of an exclusive closure. The `leanf_apply` arms release
+  what a callee only borrows; the tier's generated calls inc their arguments and go through `leanf_apply`; the runtime's
+  own callers keep the borrowing `leanrt_apply`. `vla.ir`: 0.077 s and 23 MB; the 2 MB goldens run.
+- **In-place String.push and String.append.** Strings carry a capacity, and the two helpers own their arguments like the
+  Array helpers, so an exclusive string grows in place (by doubling).
+- **Liveness through join points.** Functions with `goto`/`label` (the exporter's join points, always forward jumps to a
+  label later in an enclosing block) kept the release-at-return scheme, so nothing was moved in them and `lexAtom`'s
+  string was shared at every `push`. The liveness pass now records the live set at each label and gives it to the
+  gotos, so these functions get the move-at-last-use scheme and slot coloring. The arms of an If/Switch now start from
+  the small-slot knowledge before the branch, not from the previous arm's.
+- **`Char.ofNat`.** Char literals reach the code as `Char.ofNat n`, which ran as a function at every comparison (12% of
+  the checker), and its invalid-code-point branch built a heap constructor instead of `'\0'`. It is a primitive now:
+  folded to a constant when the argument is a literal, else `leanrt_char_of_nat`.
+- **Switch dispatch in the emitter.** `scripts/pathb-qbe-emit.rb` compared a switch's cases one by one, so a call
+  through `leanf_apply` (about 600 arms here) walked hundreds of compares. More than six cases are now a binary search on
+  the signed case values at the scrutinee's width (shared with the other Path B producers; checked directly with
+  negative and extreme 32- and 64-bit keys).
+- **Page-local cell pools.** With one LIFO list per size, the cells of a large structure freed in one sweep came back
+  scattered over the heap, and every later pass over new data missed the cache: six 2 MB goldens in one process took
+  1.6x their time one by one, with the instruction count exactly linear. Cells now live in 8 KB pages per size class,
+  each with its own free list; the current page lends its list to the exported head the lowered code pops inline, and
+  a page with a quarter of its cells free is queued for reuse. Up to 1024 frees from other pages still go on the head
+  between two refills, so a cell freed and allocated again at once (a path copied by a persistent update) stays hot.
+  Every constructor cell now comes from the pool (`ctor_cell`), since the pool finds a cell's page by its address.
+
+| `nfcxx_ir check` | before | after | lake (Lean AOT) |
+| --- | --- | --- | --- |
+| `vla.ir` (66 KB) | 1.45 s, 1012 MB | 0.027 s, 14 MB | 0.010 s, 12 MB |
+| `thread_local_init.ir` (2.3 MB) | 13.2 s, 13.6 GB | 0.73 s, 312 MB | 0.24 s, 120 MB |
+| all 97 goldens, one process | killed | 4.2–4.4 s, 319 MB | 1.3–1.4 s, 130 MB |
+
+Instructions on `vla.ir` (callgrind), after the ownership change: 322M; `Char.ofNat` 268M; join-point liveness 238M;
+binary switch 222M. `tests/lean-pathb/bench/run.sh` on this machine, best of 5 against the previous commit: tree
+119 → 111 ms, list 89 → 73 ms, acc 43 → 45 ms (Lean AOT about 85 ms on each). The lowering changes alone took tree to
+97 ms; the page pools give back part of that for the cache behaviour above.
+
+Then, per character of the lexer (`lexAtom`, `lexString`, `tokenize`: almost half of a `check`):
+
+- **Scalar facts through copies and join points.** The lowering knows which slots hold a scalar (constants, comparison
+  results). A `copy` now keeps that knowledge (and its unboxed value), and a label keeps what holds on every goto into
+  it and on the fall-through edge (each label's gotos are counted first, so a label reached by one not yet emitted
+  forgets everything as before). Bool and Unit constants count as scalars too.
+- **Comparisons against a known scalar.** `c == 'x'` was two tag tests, two unboxings and a compare, with a helper
+  call for bignums. When either side is a known scalar it is one word compare (bignums are normalized above the
+  scalar range, so one never equals a scalar), and `<` on two known scalars compares the tagged words. An `if` or
+  `switch` on a known scalar skips its tag test.
+- **Moves into constructors and self tail calls.** A constructor field whose slot dies at the constructor moves into
+  the cell (no inc, then a dec for the slot); the empty-list path takes an uninitialized cell from the runtime
+  (`leanrt_ctor_cell_v`) so both paths share the field stores. A self tail call moves an argument named once out of
+  any owned slot, parameter slots included (the coloring reuses those for locals, which had kept the accumulator of
+  `lexAtom` out of the earlier rule).
+- **Known constructors.** After a projection from a slot succeeds (the helper panics on anything else), later
+  projections from it skip the shape test until the slot is written or control joins.
+- **Runtime.** The cell pool's push and pop are inlined into `free_obj` and the allocating helpers (the page refill
+  stays out of line). A string grows to at least 32 bytes, and a copy of a shared one gets the same room, so building
+  a short atom by pushes reallocates once instead of at every power of two. A string literal is one object per
+  literal, made on first use and kept in a static slot, with a count that never reaches zero: every evaluation of a
+  literal had been a `malloc` and a copy.
+
+`vla.ir`: 238M → 196M instructions. `thread_local_init.ir` best of 5: 693 → 597 ms (lake 215 ms), 319 MB. The bench:
+tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
+
+- **Deferred projection counts (Lean's expanded reset).** Matching a list cell projected its head and tail with an
+  inc each, and dropping the cell then decremented both again inside `free_obj`. Now a projection from an owned,
+  non-pending constructor slot X leaves the field uncounted ("pending") while it is only read (compared, tested,
+  copied, passed to a borrowed position, a non-owning extern). Anything else that would consume the field or change X
+  first emits the deferred inc, as do gotos, labels, returns, loops, self tail calls and branches that fall through.
+  Released with fields still pending, X is split: exclusive, its cell is freed without touching them
+  (`leanrt_ctor_free_keep_v`, which decs only the other fields); shared, they are inc'd and X is dec'd. A pending
+  field released first drops nothing. Each branch arm starts from the pending set before the branch.
+  `thread_local_init.ir`: 6.70G → 5.79G instructions; the tree bench 96 → 83 ms (Lean AOT 83 ms).
+
+- **A 16-byte constructor header.** A constructor carried its tag and field count in two words after the 16-byte
+  `{rc, kind}` header, so a cons cell took 48 bytes (Lean: 24). The kind is now 16 bits, and the field count (16
+  bits) and tag (32 bits) share its word; the fields start at 16. The lowered code writes that word whole when it
+  builds a cell and masks it to test the kind or read the tag. Other kinds keep their layouts (the header is still
+  16 bytes). `thread_local_init.ir`: 600 → 540 ms, 319 → 273 MB; the bench: tree 79, list 68, acc 35 ms (Lean
+  AOT 83–91 ms).
+- **`Except.bind` continuations inlined at tail position.** The checker's parser is a chain of `Except` binds:
+  `call d Except.bind ma f; return d` with `f` a closure built just before. Each such bind recursed through
+  `leanf_apply`, one native frame per token, so the stack peaked at 155 MB and every step paid a closure allocation
+  and an indirect call. `inline_small_calls` now rewrites that shape to `ctag t ma; if t (proj v ma 0; <f's body>)
+  (else return ma)`: the closure is gone and the continuation runs in place (its body is renamed into fresh slots
+  and labels; a body over 80 ops, or with loops or RC ops, becomes a direct call to `f` instead). Up to 64 rounds
+  per function, so nested binds flatten too. `LEAN_PATHB_NOINLINE_BIND=1` turns it off.
+  `thread_local_init.ir`: 600 → 400 ms, 273 → 118 MB peak (Lean: about 220 ms, 120 MB).
+- **Join points copied into their gotos, scalar-only slots, tagged switches.** A label whose tail is small (24
+  ops) and ends its block is copied into each goto (`dup_joins`; `LEAN_PATHB_NODUP_JOIN=1` turns it off), so the
+  facts tracked per path survive it: `lexAtom`'s `isSpace c || c == '(' || c == ')'` joined before the push, and the
+  meet there gave up the deferred counts of the list cell, so every char inc'd the tail and freed the cell through
+  `free_obj`. A slot whose every definition is a constant, a comparison, a constructor tag or a copy of one is
+  scalar everywhere (`compute_always_small`); the facts that reset at joins and loop heads start from those slots,
+  and the slot coloring only merges them with each other. A switch on a known scalar matches the tagged word
+  (case K is 2K+1). `eval_order_calls.ir`: 3.95G → 3.65G instructions (Lean: 1.58G). Tried and dropped: pushing
+  an exclusive cell on the free list inline instead of `leanrt_ctor_free_keep_v` (7% fewer instructions, 6%
+  slower: the runtime's page bookkeeping keeps allocation sequential; with a page check it was neutral), and
+  switching on a comparison's 0/1 directly (more instructions after QBE).
+
+What remains of the gap to Lean AOT on the checker (about 1.7x): freeing (`free_obj`, 15%: the `String.toList` cells,
+one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
+(every slot lives in memory and every value carries its tag tests).

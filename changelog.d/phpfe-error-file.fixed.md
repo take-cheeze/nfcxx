@@ -1,0 +1,1 @@
+- phpfe: an exception made after an autoload, or in a catch or finally block reached from another file's throw, names its own file.
