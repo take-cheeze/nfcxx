@@ -2913,6 +2913,15 @@ std::string lower_module(const Node &file, const std::string &source_name, const
   {
     std::vector<const Value *> main_body;
     for (const Value *sv : file.list()) main_body.push_back(sv);
+    // The CLI skips a #! line at the start of the script (php's tree has it as inline HTML).
+    if (!main_body.empty() && is_kind(*main_body[0], "ECHO")) {
+      const Value &x = N(*main_body[0])->get("expr");
+      if (x.k == Value::Str && x.s.compare(0, 2, "#!") == 0 && N(*main_body[0])->line == 1) {
+        std::size_t nl = x.s.find('\n');
+        // (inline HTML right after the line would be printed too: not done)
+        if (nl == std::string::npos || nl + 1 == x.s.size()) main_body.erase(main_body.begin());
+      }
+    }
     FnDecl main;
     main.kind = FnDecl::Main;
     main.name = "{main}";
