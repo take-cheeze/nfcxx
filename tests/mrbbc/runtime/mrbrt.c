@@ -10731,6 +10731,29 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MClass *c;
+  int id;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  c = cls_of(cls);
+  if (c->is_module) mrbbc_no_method(cls, "new");
+  if (c == builtin_cls(BC_CLASS) || c == builtin_cls(BC_MODULE))
+    mrbbc_raise("NotImplementedError", "new with a block is not lowered for this receiver");
+  if (c == builtin_cls(BC_HASH) || c == builtin_cls(BC_FIBER)) {
+    mrbbc_hash_new_blk(dst, cls, blk);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *blk;
+  mrbbc_alloc(&roots[1], cls);
+  id = mrbbc_find_init(&roots[1], 0, 0);
+  if (id >= 0) mrbbc_user_call(id, &roots[2], &roots[1], &roots[0], 0);
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Integer(string, base) of a String: an optional sign, surrounding ASCII whitespace, a base prefix (0x, 0b, 0o, 0 for octal,
  * or a prefix matching the given base), and digits with single underscores between them. A base of 0 (none given) is
  * decimal unless a prefix says otherwise. Anything else is ArgumentError, as CRuby's message gives it. Values outside int64
