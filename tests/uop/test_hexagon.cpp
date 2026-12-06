@@ -1,0 +1,299 @@
+// nfcuop Hexagon rendering (render_hexagon in nfcuop_cgen.hpp, docs/notes/uop-hexagon.md): which loop nests run in HVX vectors,
+// and that the program computes exactly what the interpreter computes.
+//   - structure: the vector and scalar loop nests of hand-written graphs, and the refusals.
+//   - host: the Hexagon source compiled for the host ($NFCUOP_CC or cc; its vectors are GCC vector extensions) through CModule and
+//     compared with the interpreter bit for bit, on random Int32 graphs whose innermost dimension has a vector part and a tail,
+//     matmuls, and scalar graphs of the other dtypes.
+//   - hexagon: when clang has the Hexagon target and build/hexagon/rt.s exists (scripts/setup-hexagon-rt.sh), the same programs
+//     built by HexagonModule, with HVX instructions in their assembly; run under qemu-hexagon and compared with the interpreter
+//     when $NFCUOP_HEXAGON_QEMU names one. Each part that cannot run here prints SKIP.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "nfcuop_cgen.hpp"
+#include "nfcuop_np.hpp"
+
+using namespace nfcuop;
+
+static int checks = 0, failed = 0;
+#define CHECK(cond)                                                        \
+  do {                                                                     \
+    checks++;                                                              \
+    if (!(cond)) { failed++; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+  } while (0)
+#define CHECK_THROWS(expr)                                                 \
+  do {                                                                     \
+    checks++;                                                              \
+    bool threw_ = false;                                                   \
+    try { (void)(expr); } catch (const Error&) { threw_ = true; }          \
+    if (!threw_) { failed++; std::printf("FAIL %s:%d: no Error from %s\n", __FILE__, __LINE__, #expr); } \
+  } while (0)
+
+static const DType f32 = DType::Float32, f64 = DType::Float64, i32 = DType::Int32, i64 = DType::Int64;
+
+using Env = std::map<std::string, Array>;
+
+static bool same(const Scalar& a, const Scalar& b) {
+  if (is_float(a.dtype) && is_float(b.dtype) && std::isnan(a.f) && std::isnan(b.f)) return a.dtype == b.dtype;
+  return a == b;
+}
+static bool same(const Array& a, const Array& b) {
+  if (a.dtype != b.dtype || a.shape != b.shape || a.data.size() != b.data.size()) return false;
+  for (size_t k = 0; k < a.data.size(); k++) if (!same(a.data[k], b.data[k])) return false;
+  return true;
+}
+
+struct Rng {
+  unsigned long long seed;
+  unsigned operator()(unsigned n) { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return static_cast<unsigned>((seed >> 33) % n); }
+};
+
+// One batch: graphs rendered as one Hexagon program, with the inputs to run it on.
+struct Batch {
+  std::string label;
+  std::vector<const UOp*> roots;
+  std::vector<Env> envs;
+  CProgram prog;
+};
+static std::vector<Batch> batches;
+
+static bool has(const CProgram& p, const std::string& kernel_prefix, bool vector) {
+  for (const std::string& k : p.kernel_names)
+    if (k.compare(0, kernel_prefix.size(), kernel_prefix) == 0 && (k.find("[hvx]") != std::string::npos) == vector) return true;
+  return false;
+}
+
+// a matmul of a [m, k] and b [k, n] as the numpy layer builds it: a product over [m, k, n] summed over k
+static const UOp* matmul(Graph& g, const UOp* a, const UOp* b) {
+  const int64_t m = a->shape[0], k = a->shape[1], n = b->shape[1];
+  const UOp* p = g.mul(g.expand(g.reshape(a, {m, k, 1}), {m, k, n}), g.expand(g.reshape(b, {1, k, n}), {m, k, n}));
+  return g.reshape(g.reduce_sum(p, {1}), {m, n});
+}
+
+static void structure() {
+  Graph g;
+  const UOp* x = g.var("x", i32, {4, 100});
+  const UOp* y = g.var("y", i32, {100});
+  const UOp* yx = g.expand(g.reshape(y, {1, 100}), {4, 100});
+  // an elementwise chain: one loop nest, in vectors, with a scalar tail (100 = 3 * 32 + 4)
+  CProgram p = render_hexagon({g.where(g.cmplt(x, yx), g.add(g.mul(x, yx), g.iconst(i32, 3, {4, 100})), g.max(x, yx))});
+  CHECK(p.target == "hexagon" && p.kernels == 1 && p.vector_kernels == 1 && !p.dynamic);
+  CHECK(p.source.find("nfc_vld(") != std::string::npos && p.source.find("j + 32 <= 100") != std::string::npos);
+  CHECK(p.source.find("malloc(") == std::string::npos && p.source.find("math.h") == std::string::npos);
+  // a transpose reads along the lanes with a stride: scalar
+  const UOp* sq = g.var("sq", i32, {64, 64});
+  p = render_hexagon({g.add(g.permute(sq, {1, 0}), sq)});
+  CHECK(p.kernels == 1 && p.vector_kernels == 0);
+  // the same rows read twice: vectors
+  p = render_hexagon({g.add(g.flip(sq, {0}), g.shrink(g.pad(sq, {1, 0}, {0, 0}), {0, 0}, {64, 64}))});
+  CHECK(p.vector_kernels == 1);
+  // a flip or a pad along the lanes: scalar
+  CHECK(render_hexagon({g.flip(sq, {1})}).vector_kernels == 0);
+  CHECK(render_hexagon({g.shrink(g.pad(sq, {0, 1}, {0, 0}), {0, 0}, {64, 64})}).vector_kernels == 0);
+  // too few lanes, or another dtype: scalar
+  CHECK(render_hexagon({g.add(g.var("short", i32, {8, 31}), g.var("short", i32, {8, 31}))}).vector_kernels == 0);
+  const UOp* f = g.var("f", f32, {4, 100});
+  CHECK(render_hexagon({g.add(f, f)}).vector_kernels == 0);
+  CHECK(render_hexagon({g.cmplt(x, yx)}).vector_kernels == 0);   // a Bool result is stored as bytes
+  // a matmul: the reduction over k keeps a vector accumulator along n
+  p = render_hexagon({matmul(g, g.var("a", i32, {8, 48}), g.var("b", i32, {48, 40}))});
+  CHECK(has(p, "REDUCE_SUM int32", true));
+  CHECK(p.source.find("nfc_vi32 vacc = nfc_vsplat(0)") != std::string::npos);
+  // a reduction along the lanes: scalar
+  CHECK(!has(render_hexagon({g.reduce_sum(x, {1})}), "REDUCE_SUM", true));
+  // a reshape that keeps the last dimension keeps its lanes; one that merges into it does not
+  const UOp* x3 = g.var("x3", i32, {3, 4, 70});
+  CHECK(render_hexagon({g.add(g.reshape(x3, {12, 70}), g.reshape(x3, {12, 70}))}).vector_kernels == 1);
+  CHECK(render_hexagon({g.add(g.reshape(g.permute(x3, {1, 0, 2}), {12, 70}), g.iconst(i32, 1, {12, 70}))}).vector_kernels == 1);
+  CHECK(render_hexagon({g.add(g.reshape(x3, {3, 280}), g.reshape(x3, {3, 280}))}).vector_kernels == 0);
+  // the static arena
+  p = render_hexagon({g.add(g.reduce_max(x, {0}), g.reduce_sum(x, {0}))});
+  CHECK(p.temporaries == 2 && p.source.find("static uint8_t nfc_arena[") != std::string::npos);
+  // libm: only Sqrt (the Hexagon helper); the others are refused
+  CHECK(render_hexagon({g.sqrt(f)}).source.find("nfc_sqrt(") != std::string::npos);
+  CHECK_THROWS(render_hexagon({g.exp2(f)}));
+  CHECK_THROWS(render_hexagon({g.sin(f)}));
+  CHECK_THROWS(render_hexagon({g.atan2(f, f)}));
+}
+
+static Array ints(const Shape& shape, Rng& rnd, bool edges) {
+  Array a;
+  a.dtype = i32;
+  a.shape = shape;
+  const int64_t special[] = {INT32_MIN, INT32_MAX, -1, 0, 1, 65536, -65537};
+  for (int64_t k = 0; k < numel(shape); k++)
+    a.data.push_back(Scalar::from_int(i32, edges && rnd(4) == 0 ? special[rnd(7)] : static_cast<int64_t>(rnd(19)) - 9));
+  return a;
+}
+
+// Random Int32 graphs on a [3, 4, 70] input and a [70] input: most loop nests have a vector part (two vectors of 32) and a tail of
+// 6, some do not (a lane that moves with a stride, a flip or pad along the lanes, a reduction along them).
+static void random_int_graphs() {
+  static Graph g;
+  Rng rnd{2026};
+  const UOp* a = g.var("a", i32, {3, 4, 70});
+  const UOp* b = g.var("b", i32, {70});
+  Batch batch{"random int graphs", {}, {}, {}};
+  for (int t = 0; t < 120; t++) {
+    const UOp* e = a;
+    for (int step = 0; step < 6; step++) {
+      const Shape s = e->shape;
+      const size_t r = s.size();
+      Shape q(r, 1);
+      q.back() = 70;
+      const UOp* bb = s.back() == 70 ? g.expand(g.reshape(b, q), s) : g.iconst(i32, 5, s);   // b along the last dimension
+      switch (rnd(16)) {
+        case 0: e = g.add(e, bb); break;
+        case 1: e = g.sub(bb, e); break;
+        case 2: e = g.mul(e, rnd(2) ? bb : e); break;
+        case 3: e = g.max(e, bb); break;
+        case 4: e = rnd(3) == 0 ? g.bxor(e, bb) : rnd(2) ? g.band(e, bb) : g.bor(e, bb); break;
+        case 5: e = g.neg(e); break;
+        case 6: e = g.where(rnd(2) ? g.cmplt(e, bb) : g.cmpne(e, bb), e, g.neg(e)); break;
+        case 7: e = g.add(e, g.cast(g.cmplt(bb, e), i32)); break;
+        case 8: if (r > 1) { Shape ax{static_cast<int64_t>(rnd(static_cast<unsigned>(r - 1)))}; e = g.expand(rnd(2) ? g.reduce_sum(e, ax) : g.reduce_max(e, ax), s); } break;
+        case 9: { Shape lo(r, 0), hi = s; size_t ax = rnd(static_cast<unsigned>(r)); if (s[ax] > 1) lo[ax] = 1; e = g.shrink(e, lo, hi); break; }
+        case 10: { Shape z(r, 0), p = z; p[rnd(static_cast<unsigned>(r))] = 1; e = g.shrink(g.pad(e, z, p), z, s); break; }
+        case 11: e = g.flip(e, {static_cast<int64_t>(rnd(static_cast<unsigned>(r)))}); break;
+        case 12: if (r == 3) e = g.permute(e, {1, 0, 2}); else if (r == 2 && rnd(4) == 0) e = g.permute(e, {1, 0}); break;
+        case 13: if (r == 3) e = g.reshape(e, {s[0] * s[1], s[2]}); else if (r == 2) e = g.reshape(e, {1, s[0], s[1]}); break;
+        case 14: e = g.reshape(e, {numel(s)}); break;
+        default: { Shape ax{static_cast<int64_t>(r - 1)}; e = g.expand(g.reduce_sum(e, ax), s); break; }   // along the lanes
+      }
+    }
+    batch.roots.push_back(e);
+  }
+  for (int t = 0; t < 6; t++) batch.envs.push_back(Env{{"a", ints({3, 4, 70}, rnd, t >= 3)}, {"b", ints({70}, rnd, t >= 3)}});
+  batch.prog = render_hexagon(batch.roots);
+  std::printf("  random int graphs: %d loop nests, %d in vectors\n", batch.prog.kernels, batch.prog.vector_kernels);
+  CHECK(batch.prog.vector_kernels > batch.prog.kernels / 3 && batch.prog.vector_kernels < batch.prog.kernels);
+  batches.push_back(batch);
+}
+
+static void matmuls() {
+  static Graph g;
+  Rng rnd{99};
+  Batch batch{"matmuls", {}, {}, {}};
+  const UOp* a = g.var("a", i32, {5, 40});
+  const UOp* b = g.var("b", i32, {40, 70});
+  const UOp* c = g.var("c", i32, {70, 33});
+  const UOp* ab = matmul(g, a, b);
+  batch.roots = {ab, matmul(g, ab, c), g.max(matmul(g, a, b), g.iconst(i32, 0, {5, 70}))};   // the second relu(a @ b) shares the matmul
+  for (int t = 0; t < 4; t++) batch.envs.push_back(Env{{"a", ints({5, 40}, rnd, t >= 2)}, {"b", ints({40, 70}, rnd, t >= 2)}, {"c", ints({70, 33}, rnd, t >= 2)}});
+  batch.prog = render_hexagon(batch.roots);
+  CHECK(has(batch.prog, "REDUCE_SUM int32", true));
+  batches.push_back(batch);
+  // the numpy layer's matmul, with a bias and a relu
+  using namespace nfcuop::np;
+  static Session np;
+  Tensor x = np.placeholder("x", {6, 64}, i32);
+  Tensor w = np.placeholder("w", {64, 48}, i32);
+  Tensor bias = np.placeholder("bias", {48}, i32);
+  Tensor y = relu(matmul(x, w) + bias);
+  Batch nb{"numpy matmul", {np.lower(y).uop()}, {}, {}};
+  for (int t = 0; t < 3; t++) nb.envs.push_back(Env{{"x", ints({6, 64}, rnd, t == 2)}, {"w", ints({64, 48}, rnd, t == 2)}, {"bias", ints({48}, rnd, false)}});
+  nb.prog = render_hexagon(nb.roots);
+  CHECK(nb.prog.vector_kernels >= 1);
+  batches.push_back(nb);
+}
+
+// The scalar code of the other dtypes: on Hexagon these need the division and square root helpers of rt.s.
+static void scalar_dtypes() {
+  static Graph g;
+  Rng rnd{5};
+  const UOp* f = g.var("f", f32, {3, 5});
+  const UOp* d = g.var("d", f64, {3, 5});
+  const UOp* l = g.var("l", i64, {3, 5});
+  const UOp* n = g.var("n", i32, {3, 5});
+  Batch batch{"scalar dtypes", {}, {}, {}};
+  batch.roots = {g.fdiv(f, g.add(f, g.fconst(f32, 0.75, {3, 5}))), g.sqrt(g.max(f, g.fconst(f32, 0, {3, 5}))), g.fdiv(d, g.fconst(f64, 3, {3, 5})),
+                 g.sqrt(g.max(d, g.fconst(f64, 0, {3, 5}))), g.idiv(l, g.iconst(i64, -7, {3, 5})), g.mod(l, g.iconst(i64, 5, {3, 5})),
+                 g.idiv(n, g.add(n, g.iconst(i32, 10, {3, 5}))), g.mod(g.mul(n, n), g.iconst(i32, 3, {3, 5})), g.cast(g.mul(f, f), i32),
+                 g.cast(d, i64), g.reduce_sum(f, {1}), g.cast(l, f64)};
+  for (int t = 0; t < 3; t++) {
+    Env env;
+    for (const char* name : {"f", "d"}) {
+      Array arr;
+      arr.dtype = name[0] == 'f' ? f32 : f64;
+      arr.shape = {3, 5};
+      for (int k = 0; k < 15; k++) arr.data.push_back(Scalar::from_double(arr.dtype, (static_cast<double>(rnd(20001)) - 10000) / 37.0));
+      env[name] = arr;
+    }
+    Array la;
+    la.dtype = i64;
+    la.shape = {3, 5};
+    for (int k = 0; k < 15; k++) la.data.push_back(Scalar::from_int(i64, (static_cast<int64_t>(rnd(2000001)) - 1000000) * 9973));
+    env["l"] = la;
+    env["n"] = ints({3, 5}, rnd, false);
+    batch.envs.push_back(env);
+  }
+  batch.prog = render_hexagon(batch.roots);
+  CHECK(batch.prog.vector_kernels == 0);
+  batches.push_back(batch);
+}
+
+static void compare(const Batch& b, const std::vector<Array>& got, const Env& env, const char* where) {
+  for (size_t k = 0; k < b.roots.size(); k++) {
+    const Array want = evaluate_array(b.roots[k], env);
+    checks++;
+    if (!same(want, got[k])) {
+      failed++;
+      std::printf("FAIL %s, %s: output %zu differs from the interpreter\n%s", b.label.c_str(), where, k, dump(b.roots[k]).c_str());
+    }
+  }
+}
+
+static void host_runs() {
+  for (const Batch& b : batches) {
+    std::shared_ptr<CModule> m = CModule::compile(b.prog);
+    for (const Env& env : b.envs) compare(b, m->run(env), env, "host");
+  }
+}
+
+static bool clang_has_hexagon(const std::string& clang) {
+  const std::string cmd = clang + " --target=hexagon-unknown-linux-musl -ffreestanding -fsyntax-only -x c /dev/null > /dev/null 2>&1";
+  return std::system(cmd.c_str()) == 0;
+}
+
+static void hexagon_runs() {
+  const HexagonToolchain tc = HexagonToolchain::from_env();
+  if (!clang_has_hexagon(tc.clang)) { std::printf("SKIP hexagon: %s has no Hexagon target\n", tc.clang.c_str()); return; }
+  if (!std::ifstream(tc.rt)) { std::printf("SKIP hexagon: no %s (scripts/setup-hexagon-rt.sh)\n", tc.rt.c_str()); return; }
+  int ran = 0;
+  for (const Batch& b : batches) {
+    std::shared_ptr<HexagonModule> m = HexagonModule::build(b.prog, tc);
+    // the vector loop nests are HVX code: 128-byte vector loads and int32 lane arithmetic
+    if (b.prog.vector_kernels > 0) {
+      CHECK(m->assembly().find("vmem(") != std::string::npos || m->assembly().find("vmemu(") != std::string::npos);
+      CHECK(m->assembly().find(".w = vadd(") != std::string::npos || m->assembly().find(".w = vmpyie") != std::string::npos ||
+            m->assembly().find(".w = vmax(") != std::string::npos);
+    }
+    if (tc.qemu.empty()) continue;
+    for (const Env& env : b.envs) compare(b, m->run(env), env, "qemu-hexagon");
+    ran++;
+  }
+  if (tc.qemu.empty()) std::printf("SKIP hexagon runs: $NFCUOP_HEXAGON_QEMU is not set (built %zu programs)\n", batches.size());
+  else std::printf("  hexagon: %d programs run under %s\n", ran, tc.qemu.c_str());
+}
+
+int main() {
+  try {
+    structure();
+    random_int_graphs();
+    matmuls();
+    scalar_dtypes();
+    host_runs();
+    hexagon_runs();
+  } catch (const Error& e) {
+    std::printf("FAIL: Error: %s\n", e.what());
+    failed++;
+  }
+  std::printf("test_hexagon: %d checks, %d failed\n", checks, failed);
+  return failed ? 1 : 0;
+}

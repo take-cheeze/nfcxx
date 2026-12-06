@@ -77,6 +77,8 @@ struct CProgram {
     std::string what;
   };
   std::vector<Check> checks;
+  std::string target = "host";  // "host" (render_c) or "hexagon" (render_hexagon)
+  int vector_kernels = 0;       // hexagon: loop nests whose innermost loop runs in 128-byte HVX vectors (32 int32 lanes)
   int kernels = 0;              // loop nests generated
   int temporaries = 0;          // intermediate buffers (each one is in the arena or has a malloc of its own)
   int64_t arena_bytes = 0;      // the size of the one malloc'd arena holding the planned intermediates (0: none)
@@ -90,6 +92,47 @@ struct CProgram {
 // profile: each kernel is bracketed by clock reads (CLOCK_MONOTONIC, microseconds) that CModule::kernel_times reads back. The
 // default source is unchanged, so a program rendered without profiling compiles as before.
 CProgram render_c(const std::vector<const UOp*>& roots, bool profile = false);
+
+// The same program for a Hexagon DSP with HVX (docs/notes/uop-hexagon.md). The source is freestanding C (stdint.h only): the
+// intermediates live in one static arena, the loops use int32_t indices, and the libm operations other than Sqrt are refused
+// (Error), since a DSP program has no libm. Integer, float and double division and Sqrt call the Hexagon helpers of
+// build/hexagon/rt.s (scripts/setup-hexagon-rt.sh). The loops are always the integer loops of the graph (no symbols at run
+// time). An Int32 loop nest whose innermost output dimension has at least 32 elements, and whose loads all either advance
+// one element per output element or stay the same along it, runs that dimension in GCC vector-extension vectors of 32
+// int32 lanes (128 bytes, one HVX vector), with a scalar tail; a reduction over other axes keeps one vector accumulator,
+// which covers matmul. Each lane computes what the scalar code computes (wrapping integers), so the program gives the
+// interpreter's bits. The source also compiles for the host (the vectors are generic), which is how CModule checks it
+// without a Hexagon; HexagonModule builds and runs it for a Hexagon.
+CProgram render_hexagon(const std::vector<const UOp*>& roots);
+
+// Where the Hexagon tools are. from_env: $NFCUOP_HEXAGON_CC (default "clang"), $NFCUOP_HEXAGON_RT (default build/hexagon/rt.s
+// under $NFCXX_ROOT, else the current directory), $NFCUOP_HEXAGON_FLATLINK (default tests/hexagon/flatlink.rb there, run with
+// $NFCUOP_RUBY, default "ruby") and $NFCUOP_HEXAGON_QEMU (qemu-hexagon in Linux user mode; empty: build only).
+struct HexagonToolchain {
+  std::string clang, rt, flatlink, ruby, qemu;
+  std::string cpu = "v68";      // -m<cpu>; HVX is 128-byte vectors
+  static HexagonToolchain from_env();
+};
+
+// The program's source with a freestanding harness (_start reads the inputs from stdin, runs nfcuop_run, writes the outputs to
+// stdout and exits with its status), compiled by clang for Hexagon with HVX, assembled with the helpers and linked by
+// flatlink.rb into a Linux user-mode executable. run() runs it under qemu-hexagon. Only static programs (render_hexagon's).
+class HexagonModule {
+ public:
+  static std::shared_ptr<HexagonModule> build(const CProgram& program, const HexagonToolchain& tc = HexagonToolchain::from_env());
+  std::vector<Array> run(const std::map<std::string, Array>& feeds) const;
+  const std::string& assembly() const { return asm_; }   // clang's assembly of the program (before the helpers)
+  const std::string& executable() const { return elf_; }
+  ~HexagonModule();
+  HexagonModule(const HexagonModule&) = delete;
+  HexagonModule& operator=(const HexagonModule&) = delete;
+
+ private:
+  HexagonModule() {}
+  CProgram prog_;
+  HexagonToolchain tc_;
+  std::string dir_, elf_, asm_;
+};
 
 // A compiled CProgram. The compiler is `cc` (a command line, split on spaces), or the environment variable NFCUOP_CC, or
 // "cc"; the command `nfcxx` is also fine (docs/notes/uop.md). Compilation errors come back as an Error carrying the

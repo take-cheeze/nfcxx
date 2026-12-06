@@ -1,8 +1,8 @@
 name: Hexagon
 
-# Hexagon checks (docs/notes/hexagon.md). Kept out of the main CI job, and run only when a change
+# Hexagon checks (docs/notes/hexagon.md, docs/notes/uop-hexagon.md). Kept out of the main CI job, and run only when a change
 # can affect them: the EDG front end that generates the C, the Hexagon harness (tests/hexagon/flatlink.rb
-# runs on the mruby interpreter, scripts/mrb.rb), the test cases it runs, or the workflow itself.
+# runs on the mruby interpreter, scripts/mrb.rb), the test cases it runs, nfcuop's Hexagon rendering, or the workflow itself.
 # Runs nightly (schedule) and on demand too (workflow_dispatch).
 on:
   schedule:
@@ -25,6 +25,9 @@ on:
       - "tests/hexagon/**"
       - "tests/cases/**"
       - "tests/pathb-hvx/**"
+      - "lib/uop/nfcuop_cgen.*"
+      - "tests/uop/test_hexagon.cpp"
+      - "scripts/setup-hexagon-rt.sh"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -43,6 +46,9 @@ on:
       - "tests/hexagon/**"
       - "tests/cases/**"
       - "tests/pathb-hvx/**"
+      - "lib/uop/nfcuop_cgen.*"
+      - "tests/uop/test_hexagon.cpp"
+      - "scripts/setup-hexagon-rt.sh"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -80,6 +86,23 @@ jobs:
 
       - name: Hexagon checks (open toolchain, clang-19 + qemu-hexagon)
         run: CLANG=clang-19 QEMU_HEXAGON=qemu-hexagon-static tests/hexagon/run.sh
+
+  # nfcuop's Hexagon programs (render_hexagon): built with clang-19 and the compiler-rt helpers, run under qemu-hexagon and
+  # compared with the interpreter bit for bit (tests/uop/test_hexagon.cpp). qemu runs HVX integer code; HVX floating point
+  # (v68 qf32) is not in qemu 8.2, so float loop nests stay scalar until they can be checked on a device.
+  uop-hexagon:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install clang-19, qemu-user and ruby (runs tests/hexagon/flatlink.rb)
+        run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static ruby
+
+      - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
+        run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
+
+      - name: nfcuop Hexagon programs under qemu-hexagon
+        run: UOP_HOST=1 UOP_ONLY=test_hexagon NFCUOP_HEXAGON_CC=clang-19 NFCUOP_HEXAGON_QEMU=qemu-hexagon-static tests/uop/run.sh
 
   hexagon-target:
     runs-on: ubuntu-24.04

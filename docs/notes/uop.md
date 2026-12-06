@@ -231,6 +231,8 @@ name) and returns the outputs as `Array`s. In the numpy API: `np.backend = ut::S
   runs at any size up to the bound (stage 7, step 2, below); otherwise the loops have the concrete sizes.
 - **Not done**: no tiling, vectorization, threads or GPU; the loops are plain nested `for`s that the C compiler optimizes. No dynamic shapes in the loops. No
   in-place reuse of an input by an output (see Memory). An output that is a reshape of a reduction is copied.
+- **Hexagon**: `render_hexagon` is the same renderer for a Hexagon DSP: freestanding C, a static arena, and `Int32` loop nests in HVX
+  vectors (`docs/notes/uop-hexagon.md`).
 - **nfcxx as the C compiler**: `NFCUOP_CC=./nfcxx` (it passes `-shared -o`, not the gcc flags). `tests/uop/run.sh` runs the `quick` part of `test_cgen` that way on both
   nfcxx back ends; that path (cproc with hexadecimal float literals, `INFINITY`, `static inline`) was not run where this was written, so CI is its first run.
 

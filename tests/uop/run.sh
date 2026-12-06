@@ -32,6 +32,11 @@
 #                               backend equal to the interpreter bit for bit; it also writes models (a loss and its gradients) for
 #                               onnx_check.py. Needs onnxsim (build/onnxsim/libnfconnxsim.so from scripts/setup-onnxsim.sh, else python3
 #                               with onnx and onnxsim==0.8.1) and prints SKIP without it
+#   - tests/uop/test_hexagon.cpp  the Hexagon form of the C rendering (render_hexagon, docs/notes/uop-hexagon.md): which loop nests run
+#                               in HVX vectors, the generated code against the interpreter bit for bit on the host, and with clang's
+#                               Hexagon target and build/hexagon/rt.s (scripts/setup-hexagon-rt.sh) the programs built for Hexagon; run
+#                               under qemu-hexagon when $NFCUOP_HEXAGON_QEMU is set (clang: $NFCUOP_HEXAGON_CC). Prints SKIP for each
+#                               part it cannot run
 #   - tests/uop/test_cgen.cpp   C rendering (nfcuop_cgen.hpp): fusion, and generated C equal bit for bit to the interpreter on random
 #                               graphs of every dtype and through the numpy API; the generated C is compiled with $NFCUOP_CC or cc.
 #                               On the nfcxx back ends it is run a second time with `nfcxx` itself as the C compiler (the `quick` set)
@@ -54,7 +59,7 @@ cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled programs are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 lib=(lib/uop/nfcuop.cpp lib/uop/nfcuop_pattern.cpp lib/uop/nfcuop_symbolic.cpp lib/uop/nfcuop_ut.cpp lib/uop/nfcuop_sym_expr.cpp lib/uop/nfcuop_shaping.cpp lib/uop/nfcuop_hir.cpp lib/uop/nfcuop_lower.cpp lib/uop/nfcuop_np.cpp lib/uop/nfcuop_arena.cpp lib/uop/nfcuop_cgen.cpp lib/uop/nfcuop_onnx_import.cpp lib/uop/nfcuop_onnxgrad.cpp lib/uop/nfcuop_ort.cpp lib/uop/nfcuop_tinygrad.cpp lib/uop/nfcuop_layout.cpp lib/uop/nfcuop_layout_avx2.cpp lib/uop/nfcuop_layout_avx512.cpp)
-tests=(test test_ut test_np test_nn test_onnx test_sym test_ort test_tinygrad test_shaping test_grad test_cgen test_layout test_layout_avx2 test_layout_avx512 np_compat)
+tests=(test test_ut test_np test_nn test_onnx test_sym test_ort test_tinygrad test_shaping test_grad test_cgen test_hexagon test_layout test_layout_avx2 test_layout_avx512 np_compat)
 [ -n "${UOP_ONLY:-}" ] && read -ra tests <<<"$UOP_ONLY"
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # The library is compiled once per back end: each lib source becomes an object, and every test program of the back end links
@@ -142,7 +147,7 @@ if [ -n "$UOP_HOST" ]; then
   export ASAN_OPTIONS="malloc_context_size=255${ASAN_OPTIONS:+:$ASAN_OPTIONS}"
   export LSAN_OPTIONS="suppressions=$PWD/tests/uop/lsan.supp${LSAN_OPTIONS:+:$LSAN_OPTIONS}"
   run_all host g++ -std=c++17 -Wall -Wextra -O1 -g -fsanitize=address,undefined
-  tests/uop/run_poly.sh || fail=1
+  [ -n "${UOP_ONLY:-}" ] || tests/uop/run_poly.sh || fail=1
   exit $fail
 fi
 for be in $backends; do
