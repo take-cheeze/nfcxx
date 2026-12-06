@@ -101,6 +101,7 @@ void leanrt_int_eq(LO *dst, LO *argv);
 /* Strings: immutable heap objects {rc, kind, len, chars...}. Literals copy from the module string table;
  * append concatenates. Extern convention: (dst, argv) with argv[0..] the borrowed args. */
 void leanrt_string_lit(LO *dst, const char *bytes, long len);
+void leanrt_string_lit_shared(LO *slot, const char *bytes, long len);
 void leanrt_string_append(LO *dst, LO *argv);
 void leanrt_string_push(LO *dst, LO *argv);
 void leanrt_string_eq(LO *dst, LO *argv);
@@ -147,6 +148,7 @@ LO leanrt_nat_div_v(LO a, LO b);
 LO leanrt_nat_mod_v(LO a, LO b);
 LO leanrt_nat_eq_v(LO a, LO b);
 LO leanrt_nat_lt_v(LO a, LO b);
+LO leanrt_ctor_cell_v(long n);
 LO leanrt_ctor1_v(long tag, LO a);
 LO leanrt_ctor2_v(long tag, LO a, LO b);
 LO leanrt_ctor3_v(long tag, LO a, LO b, LO c);

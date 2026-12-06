@@ -474,5 +474,32 @@ binary switch 222M. `tests/lean-pathb/bench/run.sh` on this machine, best of 5 a
 119 → 111 ms, list 89 → 73 ms, acc 43 → 45 ms (Lean AOT about 85 ms on each). The lowering changes alone took tree to
 97 ms; the page pools give back part of that for the cache behaviour above.
 
-What remains of the gap to Lean AOT on the checker (about 3x): `free_obj` (12%: the `String.toList` cells, one per input
-byte, freed one by one), the boxed call path, and `lexAtom`'s per-character work.
+Then, per character of the lexer (`lexAtom`, `lexString`, `tokenize`: almost half of a `check`):
+
+- **Scalar facts through copies and join points.** The lowering knows which slots hold a scalar (constants, comparison
+  results). A `copy` now keeps that knowledge (and its unboxed value), and a label keeps what holds on every goto into
+  it and on the fall-through edge (each label's gotos are counted first, so a label reached by one not yet emitted
+  forgets everything as before). Bool and Unit constants count as scalars too.
+- **Comparisons against a known scalar.** `c == 'x'` was two tag tests, two unboxings and a compare, with a helper
+  call for bignums. When either side is a known scalar it is one word compare (bignums are normalized above the
+  scalar range, so one never equals a scalar), and `<` on two known scalars compares the tagged words. An `if` or
+  `switch` on a known scalar skips its tag test.
+- **Moves into constructors and self tail calls.** A constructor field whose slot dies at the constructor moves into
+  the cell (no inc, then a dec for the slot); the empty-list path takes an uninitialized cell from the runtime
+  (`leanrt_ctor_cell_v`) so both paths share the field stores. A self tail call moves an argument named once out of
+  any owned slot, parameter slots included (the coloring reuses those for locals, which had kept the accumulator of
+  `lexAtom` out of the earlier rule).
+- **Known constructors.** After a projection from a slot succeeds (the helper panics on anything else), later
+  projections from it skip the shape test until the slot is written or control joins.
+- **Runtime.** The cell pool's push and pop are inlined into `free_obj` and the allocating helpers (the page refill
+  stays out of line). A string grows to at least 32 bytes, and a copy of a shared one gets the same room, so building
+  a short atom by pushes reallocates once instead of at every power of two. A string literal is one object per
+  literal, made on first use and kept in a static slot, with a count that never reaches zero: every evaluation of a
+  literal had been a `malloc` and a copy.
+
+`vla.ir`: 238M → 196M instructions. `thread_local_init.ir` best of 5: 693 → 597 ms (lake 215 ms), 319 MB. The bench:
+tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
+
+What remains of the gap to Lean AOT on the checker (about 2.8x): freeing (`free_obj`, 15%: the `String.toList` cells,
+one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
+(every slot lives in memory and every value carries its tag tests).

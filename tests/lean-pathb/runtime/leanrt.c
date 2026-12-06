@@ -173,10 +173,10 @@ static CellPage *fresh_page(size_t bytes) {
   return pg;
 }
 
-static void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
-  if (slots > CELL_MAX_SLOTS) return malloc(bytes);
-  FreeCell *c = lists[slots];
-  if (!c) {
+/* The class's list ran dry: hand it the next page with free cells, or a fresh one, and take a cell. */
+static __attribute__((noinline)) void *cell_refill(FreeCell **lists, size_t bytes, size_t slots) {
+  FreeCell *c;
+  {
     CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots];
     if (k->cur) k->cur->free = NULL;  /* drained */
     CellPage *pg = k->avail;
@@ -196,18 +196,22 @@ static void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
   return c;
 }
 
-static void cell_free(FreeCell **lists, void *p, size_t slots) {
-  if (slots > CELL_MAX_SLOTS) {
-    free(p);
-    return;
-  }
+static inline __attribute__((always_inline)) void *cell_alloc(FreeCell **lists, size_t bytes, size_t slots) {
+  if (slots > CELL_MAX_SLOTS) return malloc(bytes);
+  FreeCell *c = lists[slots];
+  if (!c) return cell_refill(lists, bytes, slots);
+  lists[slots] = c->next;
+  return c;
+}
+
+/* Give a cell back to its class (head: the class's exported list, k: the class). Inlined into free_obj. */
+static inline __attribute__((always_inline)) void cell_free_in(FreeCell **head, CellClass *k, void *p) {
   FreeCell *c = p;
-  CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots];
   CellPage *pg = page_of(p);
   if (pg == k->cur || k->head_frees < CELL_HOT_FREES) {
-    if (pg != k->cur) k->head_frees++;
-    c->next = lists[slots];
-    lists[slots] = c;
+    k->head_frees += pg != k->cur;
+    c->next = *head;
+    *head = c;
     return;
   }
   c->next = pg->free;
@@ -217,6 +221,14 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
     pg->next_avail = k->avail;
     k->avail = pg;
   }
+}
+
+static void cell_free(FreeCell **lists, void *p, size_t slots) {
+  if (slots > CELL_MAX_SLOTS) {
+    free(p);
+    return;
+  }
+  cell_free_in(&lists[slots], &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots], p);
 }
 
 /* A constructor cell with room for n fields, from the pool free_obj gives it back to (every constructor cell must
@@ -269,7 +281,11 @@ tail_free:;
         tail = f;
       }
     }
-    cell_free(leanrt_pool_ctor, c, nf > 0 ? (size_t)nf : 1);
+    {
+      size_t sl = nf > 0 ? (size_t)nf : 1;
+      if (sl <= CELL_MAX_SLOTS) cell_free_in(&leanrt_pool_ctor[sl], &g_class_ctor[sl], c);
+      else free(c);
+    }
     if (tail) {
       w = tail;
       goto tail_free;
@@ -331,20 +347,41 @@ void leanrt_string_lit(LO *dst, const char *bytes, long len) {
   *dst = new_str(bytes, len, "", 0);
 }
 
+/* A literal's shared object (the lowered code keeps it in a static slot and makes it on first use): its count
+ * starts so high that the references dropped over a run never take it to zero, so it is never freed, and never
+ * exclusive, so String.push and the rest copy it instead of writing to it. */
+void leanrt_string_lit_shared(LO *slot, const char *bytes, long len) {
+  leanrt_string_lit(slot, bytes, len);
+  hdr_of(*slot)->rc = (int64_t)1 << 60;
+}
+
 /* String.push s c: append the UTF-8 encoding of the codepoint c (a scalar holding a Char's UInt32 value).
  * Invalid codepoints (surrogates, > 0x10FFFF) are not reachable from a Char and panic. */
 /* An owned string with n more bytes at its end: in place when it is exclusive (growing the capacity by doubling),
  * else a copy, and the caller's reference to the shared original is given up. */
 static LO str_append_owned(LO a, const char *b, long n) {
   Str *s = (Str *)(uintptr_t)a;
-  if (s->h.rc != 1) {
-    LO r = new_str(s->chars, s->len, b, n);
-    s->h.rc--;  /* shared, so the count stays positive */
-    return r;
-  }
   long need = s->len + n + 1;
+  if (s->h.rc != 1) {
+    /* Shared: a copy with room to grow, since the caller is building a string. */
+    long cap = need < 32 ? 32 : need;
+    Str *r = malloc(sizeof(Str) + (size_t)cap);
+    if (!r) leanrt_panic("out of memory");
+    r->h.rc = 1;
+    r->h.kind = LEANRT_STRING;
+    r->len = s->len + n;
+    r->cap = cap;
+    memcpy(r->chars, s->chars, (size_t)s->len);
+    if (n) memcpy(r->chars + s->len, b, (size_t)n);
+    r->chars[r->len] = 0;
+    s->h.rc--;  /* shared, so the count stays positive */
+    return (LO)(uintptr_t)r;
+  }
   if (need > s->cap) {
+    /* Doubling, and at least 32 bytes: a string built by pushes from a short literal grows a few times, not at
+     * every power of two from 1. */
     long cap = need > 2 * s->cap ? need : 2 * s->cap;
+    if (cap < 32) cap = 32;
     s = realloc(s, sizeof(Str) + (size_t)cap);
     if (!s) leanrt_panic("out of memory");
     s->cap = cap;
@@ -3106,6 +3143,9 @@ void leanrt_nat_div_w(LO *dst, LO *argv) { leanrt_nat_div(dst, &argv[0], &argv[1
 void leanrt_nat_mod_w(LO *dst, LO *argv) { leanrt_nat_mod(dst, &argv[0], &argv[1]); }
 LO leanrt_nat_eq_v(LO a, LO b) { LO d; leanrt_nat_eq(&d, &a, &b); return d; }
 LO leanrt_nat_lt_v(LO a, LO b) { LO d; leanrt_nat_lt(&d, &a, &b); return d; }
+/* An uninitialized constructor cell for n fields (1..4), when the inline pop finds the free list empty: the lowered
+ * code writes the header and the fields itself. */
+LO leanrt_ctor_cell_v(long n) { return (LO)(uintptr_t)ctor_cell(n); }
 LO leanrt_ctor1_v(long tag, LO a) { LO d; leanrt_ctor1(&d, tag, &a); return d; }
 LO leanrt_ctor2_v(long tag, LO a, LO b) { LO d; leanrt_ctor2(&d, tag, &a, &b); return d; }
 LO leanrt_ctor3_v(long tag, LO a, LO b, LO c) { LO d; leanrt_ctor3(&d, tag, &a, &b, &c); return d; }

@@ -6,3 +6,6 @@
   (an Array or String threaded through calls is updated in place: the self-hosted checker went from 13.6 GB to 312 MB on
   a 2 MB input), liveness through join points, in-place `String.push`/`append`, `Char.ofNat` literals folded, page-local
   cell pools, and binary-search switch dispatch in `scripts/pathb-qbe-emit.rb`. `docs/notes/lean-pathb.md`.
+  Then: scalar facts kept through copies and join points, one-word comparisons against a known scalar, moves into
+  constructors and self tail calls, known-constructor projections, inlined cell pools, string capacity, and shared
+  string literals (`thread_local_init.ir`: 693 → 597 ms).
