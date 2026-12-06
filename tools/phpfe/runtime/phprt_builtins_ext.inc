@@ -845,6 +845,7 @@ static int select_keep(PV *v, fd_set *set) {
 
 #include "phprt_builtins_sqlite.inc"
 #include "phprt_builtins_openssl.inc"
+#include "phprt_builtins_password.inc"
 
 int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
@@ -2122,7 +2123,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     default:
-      if (openssl_builtin(id, r, args, nargs)) return 1;
+      if (openssl_builtin(id, r, args, nargs) || password_builtin(id, r, args, nargs)) return 1;
       return phprt_reflect_builtin(id, r, args, nargs);
   }
 }
