@@ -240,6 +240,10 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
+/* argv[0].name(argv[1..argc]) of File, Dir or FileUtils itself (the lowering's host_class_method names): File's path methods
+ * (dirname, basename with a suffix, join, split, expand_path, absolute_path, absolute_path?), and with MRBBC_LIBUV=1 the
+ * file system's (File.size, delete, rename, chmod, readlines, Dir.entries, glob, mkdir, FileUtils.mkdir_p, rm_rf, ...). */
+void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the

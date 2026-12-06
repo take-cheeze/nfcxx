@@ -167,6 +167,63 @@ run) covers it.
 the values yielded by a program method into an Array. Calls to the fallback support up to 14 fixed positional
 arguments and no block or keywords.
 
+### File, Dir and FileUtils
+
+A send on the constant `File`, `Dir` or `FileUtils` itself (a GETCONST of the name, which the program does not define, or
+`::File`'s OCLASS and GETMCNST, right before the call: `host_const_name`) of one of the class methods below is the host's
+call `mrbbc_host_const_send` (`host_class_method` lists the names and argument counts; a splat of arguments too). Before,
+such a send was a run-time refusal (`mrbbc_send_unknown_const`'s NotImplementedError), invisible to the Discourse census,
+and `File.join(a, b)` was even `join`'s arity failure. Their values and errors are CRuby 4.0's:
+
+- no host needed: `File.dirname(path[, level])`, `File.basename(path, suffix)` (`".*"` drops the extension),
+  `File.join(*parts)` (separators merged as CRuby's `rb_file_join`, nested Arrays flattened, a recursive one ArgumentError,
+  no `to_str`/`to_path` conversion), `File.split`, `File.absolute_path?`, and `File.expand_path` / `File.absolute_path` of
+  an absolute path or with an absolute directory (`.`, `..` and repeated separators resolved, a leading `//` kept,
+  `~` and `~/` the `HOME` of expand_path; `~user` raises NotImplementedError);
+- the libuv runtime (`MRBBC_LIBUV=1`; without it NotImplementedError): a relative `expand_path` (the working directory),
+  `File.size`, `size?`, `zero?`, `empty?`, `symlink?`, `delete` and `unlink` (any count; the count), `rename`,
+  `chmod(mode, *paths)`, `readlines(path)`; `Dir.pwd`/`getwd`, `entries`, `children` (the directory's order, as CRuby's: sort
+  them to compare), `empty?`, `mkdir(path[, mode])`, `rmdir`/`delete`/`unlink`, `glob(pattern | patterns)` and
+  `Dir[...]` (a GETIDX too); `FileUtils.mkdir_p`/`makedirs`/`mkpath`, `rm_rf`/`rmtree`, `rm_r`, `rm_f`, `rm`/`remove`,
+  `touch`, `mkdir` (a path or an Array of them; the list is the value), `mv`/`move` and `cp`/`copy` of one source (into a
+  directory destination too; across file systems and of a directory: NotImplementedError), `pwd`.
+  `Dir.glob` is the runtime's own (`glob_walk`, on libuv's scandir and fnmatch(3)): braces expanded first, each component
+  matched against the directory's names sorted byte-wise as CRuby 3's sorted glob, a leading dot only by a dot (`.*`
+  matches `.` but not `..`), `**/` every visible directory under it without following links, a trailing `/` directories
+  only, separators kept as written. No flags or `base:` (keyword arguments stay refused).
+
+An Errno error names CRuby's C function and the path, as CRuby's messages do (`No such file or directory @ rb_file_s_size -
+m (Errno::ENOENT)`, `@ apply2files`, `@ dir_s_mkdir`, `@ dir_initialize`, `@ rb_file_s_rename - (a, b)`, ...). A name
+CRuby's class does not have either is NoMethodError in CRuby's wording (`File.exists?`, removed in Ruby 3.2: "undefined
+method 'exists?' for class File"); one CRuby has and the runtime does not (`File.stat`, `Dir.chdir`, `FileUtils.cp_r`, ...)
+stays a run-time NotImplementedError. `FileUtils` is a host constant (a module) like `Dir`, with libuv only; `require
+"fileutils"` is the closed world's no-op. `File::SEPARATOR`, `ALT_SEPARATOR` (nil) and `PATH_SEPARATOR` need no host;
+`File::RDONLY`, `WRONLY`, `RDWR`, `CREAT`, `EXCL`, `TRUNC`, `APPEND`, `NONBLOCK` and `LOCK_SH`/`EX`/`NB`/`UN` are the
+host's values (libuv runtime).
+
+A File open on its descriptor (`fd_file_open`: a mode other than `"r"`/`"rb"`, open(2) flags, or permission bits) keeps the
+descriptor (ivar `file_fd`, with `file_access` and `file_closed`): `write` (Strings; the byte count), `print`, `puts` go
+straight to the file, `read([length])` reads from the descriptor's position (`"r+"`), `flock(op)` (0, or false when
+`LOCK_NB` finds the lock held), `fsync` (0), `fileno`, `chmod(mode)` (0), `flush`, `close`, `closed?` and `path`. With a
+block, the file is closed when the block returns, breaks or raises (`mrbbc_protect` around the yield; the error is
+re-raised), and the block's value is the call's; without a block the File is the value, open until `close` (there is no
+finalizer: an unclosed File keeps its descriptor). The writing mode used to collect the writes and write the file when the
+block returned; it is opened (created or truncated) before the block now, as CRuby's. `fileno` of a standard stream is its
+descriptor; `flock`, `fsync`, `chmod` and `readline` of one raise NotImplementedError. Not lowered: `reopen` (the six
+`$stdout.reopen`/`$stderr.reopen` of `lib/demon/base.rb` and `lib/temporary_db.rb`: redirecting the process's own streams,
+with `File.new` and `IO#dup`), `File.stat`/`lstat`/`mtime` and `File::Stat` (no Time objects in the runtime: the census's
+`lstat`, `mtime`, `mode`, `ino`, `dev`, `gid`, `nlink`), `IO.popen` (process spawning; its block's `pipe.readline` now
+lowers, as `readline` of any File, and the popen itself stays a run-time refusal), and the sockets' `read_nonblock`,
+`write_nonblock`, `close_write` (`lib/discourse_vips/client.rb`, `lib/socket_server.rb`); `fileno` lowers as the standard
+streams' and a File's, so the four on `lib/discourse_vips/worker_process.rb`'s UNIXServer and IO.pipe ends are no longer
+refused, but those objects are never made (UNIXServer is no host constant, IO.pipe a run-time refusal). The receivers of
+the other census names of the list are not File, Dir or IO: Pathname (`path.exist?`, `path.dirname.mkpath`,
+`dependency.gemfile.dirname.basename`), Tempfile (`tmp.binmode`, `tmpfile&.unlink`, `temporary.chmod`, which now lowers as
+an IO's), zip entries (`entry.directory?`, `zipfile.mkdir`, `is.sysread`), ActiveRecord's `exists?`, `opts.entries`.
+`tests/mrbbc/lower/file_path_methods.rb` and `rterr/file_*` (CRuby's values and errors, without the host) and
+`tests/bc2cpp/mrbbc_uv.rb` (`host_fs`, run in a fresh working directory for CRuby and for each layout, which must be empty
+afterwards, and the `fs_errors`, CRuby's message and class) cover them.
+
 ### Discourse census
 
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--max-refusals N] [--max-own N] [--refusals] [--require-checkout]
@@ -350,6 +407,19 @@ refusals 13 are lowered (left: two with keyword arguments, `lib/service/base/ste
 method_added ... end end` are lowered. Left of these names: `e.singleton_class.prepend(FilteredBacktrace)`
 (`lib/service/base/try_step.rb`), `@content.to_enum(:scan, pattern)` (a builtin's Enumerator) and the `remove_method` of
 `lib/migration/safe_migrate.rb` (in blocks a gem's class_eval runs).
+
+Then File, Dir and FileUtils (see "File, Dir and FileUtils"). Before (one census run): 203 files without a refusal;
+14591 refusals in 4917 of 15755 functions: 0 own forms, 795 mruby core, 2312 CRuby core, 9122 Discourse, 2362 external
+(mrbbc's own: 795). After: 203 files without a refusal; 14579 refusals in 4909 functions: 0 own forms, 783 mruby core,
+2312 CRuby core, 9122 Discourse, 2362 external (mrbbc's own: 783); no refusal is new. Gone: the three `flock` of
+`File.open(path, File::CREAT | ...)` blocks (`lib/discourse.rb`, `lib/plugin_gem.rb`, `lib/precompiled_bundle.rb`), `fsync`
+(`lib/discourse.rb`), the `chmod` of `lib/freedom_patches/copy_file.rb` (a File) and `lib/file_helper.rb` (a Tempfile), the
+two `pipe.readline` of `IO.popen` blocks and the four `fileno` of `lib/discourse_vips/worker_process.rb`. The census counts
+compile-time refusals only: the larger change is in the calls it did not count, the class methods on the constants
+themselves, which lowered to a run-time refusal before (lib/ has `File.join` 148 times, `File.basename` 72, `FileUtils.mkdir_p`
+45, `File.dirname` 42, `File.expand_path` 38, `Dir.glob` 29, `FileUtils.rm_rf` 21, `File.size` 19, `File.delete` 16, ...)
+and are the host's calls now. `File.exists?` (the `exists?` the census lists are ActiveRecord's) is NoMethodError, as
+CRuby 4.0's.
 
 ### Discourse boot discovery
 
@@ -535,7 +605,8 @@ For language-independent boxed argument frames and explicit typed integer export
 The standalone runtime also has an optional hosted build, enabled with `MRBBC_LIBUV=1`. It lowers `ARGV`, `$0`/
 `$PROGRAM_NAME`, `$stdin`/`$stdout`/`$stderr` (and `STDIN`/`STDOUT`/`STDERR`), standard-stream `read` without a length,
 standard-stream `write(string)`, `File.read(path)`, `File.write(path, string)`, `File.exist?`, `File.file?`,
-`File.directory?`, `File.executable?` and `Dir.exist?`. Reads and writes preserve binary bytes. `ARGV` is one shared,
+`File.directory?`, `File.executable?` and `Dir.exist?`, and the File, Dir and FileUtils calls of "File, Dir and
+FileUtils" above. Reads and writes preserve binary bytes. `ARGV` is one shared,
 mutable, rooted array; custom embedding drivers supply the borrowed process arguments with `mrbbc_set_args` before
 `mrbbc_run`. `ARGV` and the program-name globals do not require libuv.
 
@@ -843,8 +914,10 @@ to_h, members and subclassing are lowered since; see "Class.new and Struct.new b
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
-length bytes (a binary String; nil at the end for a positive length). A writing mode without a block raises
-NotImplementedError, and other modes are refused. `close` closes such an IO (a read, a write or a rewind after it is
+length bytes (a binary String; nil at the end for a positive length), and `readline` the next line (EOFError at the end); a
+write to it is IOError "not opened for writing". Any other mode (`"w"`, `"a"`, `"r+"`, `"w+"`, with `b` or `t`), open(2)'s
+flags (`File::CREAT | File::RDWR`) or a third argument (the permission bits of a created file) opens the file on its
+descriptor (`fd_file_open`; see "File, Dir and FileUtils" below). `close` closes a File read whole (a read, a write or a rewind after it is
 IOError; a second close is nil), `closed?` tells, and `rewind` (0) makes a reading IO's whole content readable again (a
 writing one's raises NotImplementedError); a standard stream's `closed?` is false, and its `close` and `rewind` raise
 NotImplementedError. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.

@@ -72,6 +72,10 @@
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
 # pinned mruby has no Module#name (CRuby names a class of a singleton class "#<Class:0x...>::Name"; the test normalizes the address).
+# file_path_methods and rterr/file_join_type, rterr/file_join_recursive, rterr/file_dirname_level and
+# rterr/file_exists_removed are CRuby's value and errors (the pinned mruby has no File; the .want of an error message with a
+# colon holds what follows its last ": ", as the comparison takes it); rterr/dir_glob_unhosted is the closed world's
+# NotImplementedError (Dir needs the libuv runtime; tests/bc2cpp/mrbbc_uv.rb runs it hosted).
 # clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
 # keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
 # select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).

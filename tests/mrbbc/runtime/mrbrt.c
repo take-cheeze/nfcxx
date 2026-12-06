@@ -6447,6 +6447,14 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     mrbbc_yield(dst, recv, argv, 1);
     return;
   }
+  if (tag_of(recv) == MRBBC_CLS && strcmp(cls_of(recv)->name, "Dir") == 0) {
+    /* Dir[pattern]: Dir.glob's (mrbbc_host_const_send) */
+    MV argv[2];
+    argv[0] = *recv;
+    argv[1] = *idx;
+    mrbbc_host_const_send(dst, argv, 1, "[]");
+    return;
+  }
   no_method("[]", recv);
 }
 
@@ -12500,11 +12508,13 @@ static int host_constant(MV *dst, const char *name) {
     *dst = host_args;
     return 1;
   }
-  if (strcmp(name, "File") != 0 && strcmp(name, "IO") != 0 && strcmp(name, "Dir") != 0) return 0;
+  if (strcmp(name, "File") != 0 && strcmp(name, "IO") != 0 && strcmp(name, "Dir") != 0 && strcmp(name, "FileUtils") != 0)
+    return 0;
 #if MRBBC_LIBUV
   /* Class registry names must outlive a call, even when a caller supplies a temporary C string. */
-  name = strcmp(name, "File") == 0 ? "File" : strcmp(name, "Dir") == 0 ? "Dir" : "IO";
+  name = strcmp(name, "File") == 0 ? "File" : strcmp(name, "Dir") == 0 ? "Dir" : strcmp(name, "FileUtils") == 0 ? "FileUtils" : "IO";
   set_obj(dst, MRBBC_CLS, host_class(name));
+  if (name[0] == 'F' && name[4] == 'U') cls_of(dst)->is_module = 1;  /* FileUtils is a module */
 #else
   /* File's path methods (extname, basename) need no host: the class is there, and its I/O raises in mrbbc_host_send */
   if (strcmp(name, "File") == 0) {
@@ -12639,47 +12649,194 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
 }
 
 #if MRBBC_LIBUV
-/* File.open(path, "w" | "wb") { |io| io.write(s) ... }: the block's writes collect in the IO's buffer, and the file is written
- * (created or truncated) when the block returns. The value is the block's value. */
-static void mrbbc_file_open_write(MV *dst, const MV *path_arg, const MV *blk) {
-  MV roots[6];
+/* ---- a File open on its descriptor: File.open with a writing mode ("w", "a", "r+", ... with "b" or "t"), open(2)'s flags
+ * (File::CREAT | File::RDWR) or a third argument (the permission bits of a created file). Its ivars: file_fd (the
+ * descriptor, closed when the block returns, whether it returns, breaks or raises), file_access (1 read, 2 write, 3 both),
+ * file_closed and @path. write, print and puts go straight to the file; read reads from the descriptor's position; flock,
+ * fsync, fileno and chmod act on it (fd_file_send). ---- */
+static const MStr *host_path_arg(const MV *v);
+static int64_t host_int_arg(const MV *v);
+typedef struct FdYield { MV roots[5]; long status; MV *home; } FdYield; /* block, argv (self, file), value, pending exit */
+
+static void fd_yield_body(void *data) {
+  FdYield *y = data;
+  mrbbc_yield(&y->roots[3], &y->roots[0], &y->roots[1], 1);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&y->status, &y->roots[4], &y->home);
+}
+
+static void fd_file_close(const MV *io) {
+  MV v, closed = bool_value(1);
+  mrbbc_getiv(&v, io, "file_closed");
+  if (tag_of(&v) == MRBBC_TRUE) return;
+  mrbbc_setiv(io, "file_closed", &closed);
+  mrbbc_getiv(&v, io, "file_fd");
+  mrbbc_uv_close((int)int_of(&v));
+}
+
+static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
+  MV roots[2];
   MrbbcGCFrame frame;
-  const char *path;
+  const char *path = host_string(&args[0], 1);
+  int flags, perm = 0666, fd;
   MObj *o;
-  Buf bound_path = BUF_INIT;
-  MV closed, data;
-  int fd;
-  path = host_string(path_arg, 1);
-  /* The deferred write must survive mutations of the String exposed by File#path. */
-  buf_str(&bound_path, path);
-  buf_char(&bound_path, '\0');
-  mrbbc_gc_enter(&frame, roots, 6);
-  roots[0] = *path_arg;
-  roots[1] = *blk;
-  roots[2] = new_str_value("", 0);
+  MV v;
+  if (tag_of(&args[1]) == MRBBC_INT) {
+    flags = (int)int_of(&args[1]);
+  } else {
+    const MStr *m = host_path_arg(&args[1]);
+    long i;
+    int plus = 0;
+    flags = m->len > 0 ? mrbbc_uv_mode_flags(m->p[0], 0) : -1;
+    for (i = 1; i < m->len && m->p[i] != ':' && flags >= 0; i++) {
+      if (m->p[i] == '+') plus = 1;
+      else if (m->p[i] != 'b' && m->p[i] != 't') flags = -1;
+    }
+    if (flags < 0) {
+      char msg[200];
+      snprintf(msg, sizeof msg, "invalid access mode %.100s", m->p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    flags = mrbbc_uv_mode_flags(m->p[0], plus);
+  }
+  if (n == 3 && tag_of(&args[2]) != MRBBC_NIL) perm = (int)host_int_arg(&args[2]);
+  fd = mrbbc_uv_open_flags(path, flags, perm);
+  if (fd < 0) host_open_error(fd, path);
+  mrbbc_gc_enter(&frame, roots, 2);
   o = gc_alloc(GC_OBJ, sizeof *o);
   o->cls = host_class("File");
   o->ivars = NULL;
   o->sdefs = NULL;
-  set_obj(&roots[3], MRBBC_OBJ, o);
-  mrbbc_setiv(&roots[3], "file_data", &roots[2]);
-  mrbbc_setiv(&roots[3], "@path", &roots[0]);
-  roots[4] = nil_value();
-  roots[5] = roots[3];
-  mrbbc_yield(dst, &roots[1], &roots[4], 1);
-  closed = bool_value(1);
-  mrbbc_setiv(&roots[3], "file_closed", &closed);
-  mrbbc_getiv(&data, &roots[3], "file_data");
-  roots[2] = data;
-  path = bound_path.p;
-  fd = mrbbc_uv_open(path, 1);
-  if (fd < 0) host_open_error(fd, path);
-  {
-    MV written;
-    host_write(&written, fd, &roots[2], 1);
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  v = int_value(fd);
+  mrbbc_setiv(&roots[0], "file_fd", &v);
+  v = int_value(mrbbc_uv_flags_access(flags));
+  mrbbc_setiv(&roots[0], "file_access", &v);
+  v = bool_value(0);
+  mrbbc_setiv(&roots[0], "file_closed", &v);
+  roots[1] = new_str_enc(str_of(&args[0])->enc, str_of(&args[0])->p, str_of(&args[0])->len);
+  mrbbc_setiv(&roots[0], "@path", &roots[1]);
+  if (tag_of(blk) != MRBBC_BLK) {
+    *dst = roots[0];
+  } else {
+    FdYield y;
+    MrbbcGCFrame yframe;
+    MrbbcCallError error;
+    mrbbc_gc_enter(&yframe, y.roots, 5);
+    mrbbc_error_roots(&yframe, &error, &error);
+    y.roots[0] = *blk;
+    y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
+    y.roots[2] = roots[0];
+    y.status = 0;
+    y.home = NULL;
+    if (mrbbc_protect(fd_yield_body, &y, &error)) {
+      fd_file_close(&roots[0]);
+      if (y.status != 0) mrbbc_unwind_release(y.status, &y.roots[4], &y.home);
+      *dst = y.roots[3];
+    } else {
+      fd_file_close(&roots[0]);
+      mrbbc_reraise(&error);
+    }
+    mrbbc_gc_leave(&yframe);
   }
-  buf_release(&bound_path);
   mrbbc_gc_leave(&frame);
+}
+
+/* A method of a File open on its descriptor (fd_file_open's): argv[0] is the file. */
+static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
+  MV v;
+  int fd, access, r;
+  long i;
+  mrbbc_getiv(&v, &argv[0], "file_closed");
+  if (strcmp(name, "closed?") == 0 && argc == 0) {
+    *dst = v;
+    return;
+  }
+  if (strcmp(name, "close") == 0 && argc == 0) {
+    fd_file_close(&argv[0]);
+    *dst = nil_value();
+    return;
+  }
+  if (tag_of(&v) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+  mrbbc_getiv(&v, &argv[0], "file_fd");
+  fd = (int)int_of(&v);
+  mrbbc_getiv(&v, &argv[0], "file_access");
+  access = (int)int_of(&v);
+  if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0) {
+    long total = 0;
+    if (!(access & 2)) mrbbc_raise("IOError", "not opened for writing");
+    if (name[0] == 'p' && name[1] == 'u') {
+      Buf b = BUF_INIT;
+      MV data;
+      for (i = 1; i <= argc; i++) {
+        if (!puts_value(&b, &argv[i])) {
+          buf_release(&b);
+          mrbbc_raise("NotImplementedError", "puts of this value is not lowered yet");
+        }
+      }
+      if (argc == 0) buf_char(&b, '\n');
+      data = new_str_value(b.p, (long)b.n);
+      buf_release(&b);
+      host_write(&v, fd, &data, 0);
+      *dst = nil_value();
+      return;
+    }
+    for (i = 1; i <= argc; i++) host_string(&argv[i], 0);
+    for (i = 1; i <= argc; i++) {
+      host_write(&v, fd, &argv[i], 0);
+      total += (long)int_of(&v);
+    }
+    *dst = name[0] == 'w' ? int_value(total) : nil_value();
+  } else if (strcmp(name, "read") == 0 && argc <= 1) {
+    if (!(access & 1)) mrbbc_raise("IOError", "not opened for reading");
+    if (argc == 1 && tag_of(&argv[1]) != MRBBC_NIL) {
+      int64_t want = host_int_arg(&argv[1]);
+      Buf b = BUF_INIT;
+      char chunk[16384];
+      if (want < 0) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "negative length %lld given", (long long)want);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      while ((int64_t)b.n < want) {
+        int64_t left = want - (int64_t)b.n;
+        long got = mrbbc_uv_read(fd, chunk, (unsigned int)(left < (int64_t)sizeof chunk ? left : (int64_t)sizeof chunk));
+        if (got < 0) {
+          buf_release(&b);
+          host_error((int)got);
+        }
+        if (got == 0) break;
+        buf_put(&b, chunk, (size_t)got);
+      }
+      if (want > 0 && b.n == 0) *dst = nil_value();
+      else {
+        *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+        str_of(dst)->enc = MRBBC_ENC_BINARY;
+      }
+      buf_release(&b);
+    } else {
+      host_read(dst, fd, 0);
+    }
+  } else if (strcmp(name, "flock") == 0 && argc == 1) {
+    r = mrbbc_uv_flock(fd, (int)host_int_arg(&argv[1]));
+    if (r < 0) host_error(r);
+    *dst = r == 1 ? bool_value(0) : int_value(0);
+  } else if (strcmp(name, "fsync") == 0 && argc == 0) {
+    r = mrbbc_uv_fsync(fd);
+    if (r < 0) host_error(r);
+    *dst = int_value(0);
+  } else if (strcmp(name, "fileno") == 0 && argc == 0) {
+    *dst = int_value(fd);
+  } else if (strcmp(name, "chmod") == 0 && argc == 1) {
+    r = mrbbc_uv_fchmod(fd, (int)host_int_arg(&argv[1]));
+    if (r < 0) host_error(r);
+    *dst = int_value(0);
+  } else if (strcmp(name, "flush") == 0 && argc == 0) {
+    *dst = argv[0];  /* the writes are not buffered */
+  } else {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s of a File open for writing is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
 }
 
 /* File.open(path[, "r" | "rb"]) { |io| ... }: the file is read whole and closed, and the block gets an IO that reads that
@@ -12693,16 +12850,14 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   MV closed;
   int fd;
   if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method("open", recv);
-  if (n < 1 || n > 2) mrbbc_raise("NotImplementedError", "this File.open form is not lowered yet");
-  if (n == 2) {
+  if (n < 1 || n > 3) mrbbc_raise("NotImplementedError", "this File.open form is not lowered yet");
+  if (n >= 2) {
+    /* "r" and "rb" (with no permission bits) read the file whole; any other mode opens it on its descriptor */
     const MStr *m = tag_of(&args[1]) == MRBBC_STR ? str_of(&args[1]) : NULL;
-    if (m != NULL && ((m->len == 1 && m->p[0] == 'w') || (m->len == 2 && m->p[0] == 'w' && m->p[1] == 'b'))) {
-      if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "File.open without a block is not lowered yet");
-      mrbbc_file_open_write(dst, &args[0], blk);
+    if (n == 3 || m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b'))) {
+      fd_file_open(dst, args, n, blk);
       return;
     }
-    if (m == NULL || !((m->len == 1 && m->p[0] == 'r') || (m->len == 2 && m->p[0] == 'r' && m->p[1] == 'b')))
-      mrbbc_raise("NotImplementedError", "File.open with this mode is not lowered yet");
   }
   path = host_string(&args[0], 1);
   fd = mrbbc_uv_open(path, 0);
@@ -12737,30 +12892,33 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
 /* io.read of a File.open's IO: the content not read yet (the rest of it, once), or IOError once the block has returned */
 static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *name, long argc) {
   MV data, empty, closed;
-  if (strcmp(name, "write") == 0 && argc == 1) {
-    /* io.write(s) of a writing File.open: the bytes are appended to the IO's buffer (written when the block returns) */
-    long la, lb;
-    char *buf;
-    host_string(arg, 0);
-    mrbbc_getiv(&closed, io, "file_closed");
-    if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
-    mrbbc_getiv(&data, io, "file_data");
-    la = str_of(&data)->len;
-    lb = str_of(arg)->len;
-    buf = malloc((size_t)(la + lb + 1));
-    if (buf == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    memcpy(buf, str_of(&data)->p, (size_t)la);
-    memcpy(buf + la, str_of(arg)->p, (size_t)lb);
-    empty = new_str_value(buf, la + lb);
-    free(buf);
-    mrbbc_setiv(io, "file_data", &empty);
-    *dst = int_value(lb);
-    return;
-  }
-  if (strcmp(name, "read") != 0 || argc > 1) mrbbc_raise("NotImplementedError", "this IO call form is not lowered yet");
   mrbbc_getiv(&closed, io, "file_closed");
   if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+  /* a File read whole is open for reading only */
+  if ((strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0)) mrbbc_raise("IOError", "not opened for writing");
   mrbbc_getiv(&data, io, "file_data");
+  if (strcmp(name, "readline") == 0 && argc == 0) {
+    /* the next line (with its "\n"), the rest left to read; EOFError at the end */
+    const MStr *s = str_of(&data);
+    const char *nl = memchr(s->p, '\n', (size_t)s->len);
+    long len = nl != NULL ? (long)(nl - s->p) + 1 : s->len;
+    MV line;
+    if (s->len == 0) mrbbc_raise("EOFError", "end of file reached");
+    line = new_str_enc(s->enc, s->p, len);
+    {
+      int mark = gc_protect(&line);
+      empty = new_str_enc(str_of(&data)->enc, str_of(&data)->p + len, str_of(&data)->len - len);
+      gc_unprotect(mark);
+    }
+    mrbbc_setiv(io, "file_data", &empty);
+    *dst = line;
+    return;
+  }
+  if (strcmp(name, "read") != 0 || argc > 1) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s of a File read whole is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
   if (argc == 1 && tag_of(arg) != MRBBC_NIL) {
     /* io.read(length): at most length bytes (a binary String), "" for 0, and nil at the end of the content for a positive
      * length, as CRuby's and mruby-io's; the rest stays to read */
@@ -12796,6 +12954,876 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
 }
 #endif
 
+static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext);
+
+/* ---- File, Dir and FileUtils class methods (mrbbc_host_const_send) ----
+ * The lowering calls mrbbc_host_const_send for a send of one of these names (mrb_lower.cpp, host_class_method) on the
+ * constant File, Dir or FileUtils itself. File's path methods (dirname, basename with a suffix, join, split, absolute_path?,
+ * and expand_path and absolute_path of an absolute path or directory) need no host; the rest (the file system, and the
+ * working directory of a relative expand_path) need the libuv runtime (MRBBC_LIBUV=1) and raise NotImplementedError
+ * without it. CRuby 4.0's results and errors: an Errno error's message names CRuby's C function and the path
+ * ("No such file or directory @ rb_file_s_size - PATH"). */
+
+/* A path argument: the String (no to_str or to_path conversion). */
+static const MStr *host_path_arg(const MV *v) {
+  char msg[160];
+  if (tag_of(v) != MRBBC_STR) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  return str_of(v);
+}
+
+/* An Integer argument (a level, a mode, permission bits). */
+static int64_t host_int_arg(const MV *v) {
+  char msg[160];
+  if (tag_of(v) != MRBBC_INT) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  return int_of(v);
+}
+
+/* File.dirname(path[, level]): the path without its last level components (trailing separators dropped first); "." when
+ * none is left, "/" for the root. */
+static void file_dirname(MV *dst, const MStr *s, int64_t level) {
+  long end = s->len, i;
+  char msg[96];
+  if (level < 0) {
+    snprintf(msg, sizeof msg, "negative level: %lld", (long long)level);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  for (i = 0; i < level; i++) {
+    long e = end;
+    if (e == 0) break;
+    while (e > 1 && s->p[e - 1] == '/') e--;          /* trailing separators */
+    if (e == 1 && s->p[0] == '/') {                   /* the root */
+      end = 1;
+      break;
+    }
+    while (e > 0 && s->p[e - 1] != '/') e--;          /* the last component */
+    if (e == 0) {
+      *dst = new_str_enc(s->enc, ".", 1);
+      return;
+    }
+    while (e > 1 && s->p[e - 1] == '/') e--;          /* the separators before it, but the root's */
+    end = e;
+  }
+  if (end == 0) *dst = new_str_enc(s->enc, ".", 1);
+  else *dst = new_str_enc(s->enc, s->p, end);
+}
+
+/* File.basename(path, suffix): the last component, without suffix when it ends with it (and is longer), or without its
+ * extension for ".*" (a dot at its start is no extension). */
+static void file_basename2(MV *dst, const MStr *s, const MStr *suffix) {
+  long end = s->len, start;
+  while (end > 1 && s->p[end - 1] == '/') end--;
+  start = end;
+  while (start > 0 && s->p[start - 1] != '/') start--;
+  if (start == end && end > 0) start = end - 1;       /* "/" */
+  if (!(end - start == 1 && s->p[start] == '/')) {
+    if (suffix->len == 2 && suffix->p[0] == '.' && suffix->p[1] == '*') {
+      long i;
+      for (i = end - 1; i > start && s->p[i] != '.'; i--) {}
+      if (i > start) end = i;
+    } else if (suffix->len > 0 && end - start > suffix->len &&
+               memcmp(s->p + end - suffix->len, suffix->p, (size_t)suffix->len) == 0) {
+      end -= suffix->len;
+    }
+  }
+  *dst = new_str_enc(s->enc, s->p + start, end - start);
+}
+
+/* File.join's parts: each String, or an Array's elements (nested Arrays too; a recursive one is ArgumentError). Before a part
+ * the separators the result ends with are dropped when the part starts with one, and one is added when neither has one. */
+static void file_join_part(Buf *b, const MV *v, const MAry **seen, int depth, int *first) {
+  if (tag_of(v) == MRBBC_ARY) {
+    long i;
+    int k;
+    const MAry *a = ary_of(v);
+    for (k = 0; k < depth; k++) {
+      if (seen[k] == a) mrbbc_raise("ArgumentError", "recursive array");
+    }
+    if (depth >= 64) mrbbc_raise("NotImplementedError", "File.join of Arrays nested this deep is not lowered yet");
+    seen[depth] = a;
+    for (i = 0; i < a->len; i++) file_join_part(b, &a->items[i], seen, depth + 1, first);
+    return;
+  }
+  {
+    const MStr *s = host_path_arg(v);
+    if (!*first) {
+      size_t tail = b->n;
+      while (tail > 0 && b->p[tail - 1] == '/') tail--;
+      if (s->len > 0 && s->p[0] == '/') b->n = tail;
+      else if (tail == b->n) buf_char(b, '/');
+    }
+    *first = 0;
+    buf_put(b, s->p, (size_t)s->len);
+  }
+}
+
+static void file_join(MV *dst, const MV *args, long argc) {
+  Buf b = BUF_INIT;
+  const MAry *seen[64];
+  int first = 1;
+  long i;
+  for (i = 0; i < argc; i++) file_join_part(&b, &args[i], seen, 0, &first);
+  *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+}
+
+/* The working directory (a relative path's base): the host's, through libuv. */
+static void host_cwd(Buf *b) {
+#if MRBBC_LIBUV
+  char cwd[4096];
+  int r = mrbbc_uv_cwd(cwd, sizeof cwd);
+  if (r < 0) host_error(r);
+  buf_str(b, cwd);
+#else
+  (void)b;
+  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
+}
+
+/* The absolute form of a path's text into out: dir (made absolute the same way) or the working directory before a relative
+ * path, "~" and "~/" the home directory (expand_path; tilde 0 for absolute_path, where ~ is a name), then the "." and ".."
+ * components and repeated separators resolved, and no trailing separator but the root's. A leading "//" stays (POSIX). */
+static void file_absolute(Buf *out, const char *p, long len, const MV *dir, int tilde) {
+  Buf base = BUF_INIT;
+  long i, start, keep;
+  int own_root = 0;   /* the path is absolute itself: its leading "//" stays */
+  if (tilde && len > 0 && p[0] == '~' && (len == 1 || p[1] == '/')) {
+    const char *home = getenv("HOME");
+    if (home == NULL) mrbbc_raise("ArgumentError", "couldn't find login name -- expanding '~'");
+    if (home[0] != '/') mrbbc_raise("ArgumentError", "non-absolute home");
+    buf_str(&base, home);
+    buf_char(&base, '/');
+    p++;
+    len--;
+  } else if (tilde && len > 0 && p[0] == '~') {
+    mrbbc_raise("NotImplementedError", "expand_path of another user's home is not lowered yet");
+  } else if (len == 0 || p[0] != '/') {
+    if (dir != NULL && tag_of(dir) != MRBBC_NIL) {
+      const MStr *d = host_path_arg(dir);
+      file_absolute(&base, d->p, d->len, NULL, tilde);
+    } else {
+      host_cwd(&base);
+    }
+    buf_char(&base, '/');
+  } else {
+    own_root = 1;
+  }
+  buf_put(&base, p, (size_t)len);
+  /* the components of base (an absolute path's text) onto out */
+  out->n = 0;
+  i = 0;
+  if (own_root && base.n >= 2 && base.p[0] == '/' && base.p[1] == '/' && (base.n == 2 || base.p[2] != '/')) {
+    buf_str(out, "//");
+    i = 2;
+  } else {
+    buf_char(out, '/');
+  }
+  keep = (long)out->n;
+  while (i < (long)base.n) {
+    while (i < (long)base.n && base.p[i] == '/') i++;
+    start = i;
+    while (i < (long)base.n && base.p[i] != '/') i++;
+    if (i == start || (i - start == 1 && base.p[start] == '.')) continue;
+    if (i - start == 2 && base.p[start] == '.' && base.p[start + 1] == '.') {
+      long n = (long)out->n;
+      if (n > keep) {
+        while (n > keep && out->p[n - 1] != '/') n--;
+        if (n > keep) n--;                  /* the separator before the dropped component */
+        out->n = (size_t)n;
+      }
+      continue;
+    }
+    if ((long)out->n > keep) buf_char(out, '/');
+    buf_put(out, base.p + start, (size_t)(i - start));
+  }
+  buf_release(&base);
+}
+
+static void file_expand(MV *dst, const MV *args, long argc, int tilde) {
+  const MStr *s = host_path_arg(&args[0]);
+  Buf out = BUF_INIT;
+  unsigned char enc = s->enc;
+  file_absolute(&out, s->p, s->len, argc > 1 ? &args[1] : NULL, tilde);
+  *dst = new_str_enc(enc, out.p, (long)out.n);
+  buf_release(&out);
+}
+
+#if MRBBC_LIBUV
+/* A failed call on a path: CRuby's message names its C function ("No such file or directory @ apply2files - PATH"). */
+static void host_error_at(int code, const char *func, const char *path) {
+  char cls[96], message[4200];
+  snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
+  snprintf(message, sizeof message, "%s @ %s - %s", host_errno_text(code), func, path);
+  host_class(cls);
+  mrbbc_raise(cls, message);
+}
+
+/* The paths of a FileUtils call: a String, or an Array of Strings (the call's value is that list). */
+static long host_path_list(const MV *v, const MV **items) {
+  if (tag_of(v) == MRBBC_ARY) {
+    long i;
+    for (i = 0; i < ary_of(v)->len; i++) host_string(&ary_of(v)->items[i], 1);
+    *items = ary_of(v)->items;
+    return ary_of(v)->len;
+  }
+  host_string(v, 1);
+  *items = v;
+  return 1;
+}
+
+/* The list a FileUtils call returns: a String argument as a one-element Array, an Array as it is. */
+static void host_list_value(MV *dst, const MV *v) {
+  if (tag_of(v) == MRBBC_ARY) {
+    *dst = *v;
+    return;
+  }
+  {
+    MV list = new_ary_value(1);
+    int mark = gc_protect(&list);
+    mrbbc_ary_push(&list, v);
+    gc_unprotect(mark);
+    *dst = list;
+  }
+}
+
+/* The names of a directory (Dir.entries, children, glob): count, the NUL-separated names and their kinds, sorted byte-wise
+ * when sort is set; a negative error code. */
+typedef struct HostDir { long n; char *names; int *kinds; const char **sorted; int *sorted_kinds; } HostDir;
+static int host_dir_cmp(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static long host_dir_read(HostDir *d, const char *path, int sort, int dot) {
+  long i;
+  char *p;
+  d->sorted = NULL;
+  d->sorted_kinds = NULL;
+  d->n = mrbbc_uv_scandir(path, &d->names, &d->kinds);
+  if (d->n < 0) return d->n;
+  if (dot) {
+    /* "." too (a glob component that starts with a dot matches it, CRuby 3.1's ".*"; ".." it does not) */
+    size_t used = 0;
+    char *grown;
+    int *kinds;
+    for (i = 0, p = d->names; i < d->n; i++, p += strlen(p) + 1) {}
+    used = (size_t)(p - d->names);
+    grown = realloc(d->names, used + 2);
+    kinds = grown != NULL ? realloc(d->kinds, (size_t)(d->n + 1) * sizeof *kinds) : NULL;
+    if (grown == NULL || kinds == NULL) {
+      free(grown != NULL ? grown : d->names);
+      free(d->kinds);
+      mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    }
+    d->names = grown;
+    d->kinds = kinds;
+    memcpy(d->names + used, ".", 2);
+    d->kinds[d->n++] = MRBBC_UV_DIR;
+  }
+  d->sorted = malloc((size_t)(d->n + 1) * sizeof *d->sorted);
+  d->sorted_kinds = malloc((size_t)(d->n + 1) * sizeof *d->sorted_kinds);
+  if (d->sorted == NULL || d->sorted_kinds == NULL) {
+    free(d->names);
+    free(d->kinds);
+    free(d->sorted);
+    free(d->sorted_kinds);
+    mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
+  for (i = 0, p = d->names; i < d->n; i++, p += strlen(p) + 1) d->sorted[i] = p;
+  if (sort) {
+    /* the kinds go with the names: sort pointers, then find each one's kind by its offset */
+    const char **order = d->sorted;
+    qsort(order, (size_t)d->n, sizeof *order, host_dir_cmp);
+    for (i = 0; i < d->n; i++) {
+      long k = 0;
+      char *q = d->names;
+      while (q != order[i]) {
+        q += strlen(q) + 1;
+        k++;
+      }
+      d->sorted_kinds[i] = d->kinds[k];
+    }
+  } else {
+    for (i = 0; i < d->n; i++) d->sorted_kinds[i] = d->kinds[i];
+  }
+  return d->n;
+}
+static void host_dir_free(HostDir *d) {
+  free(d->names);
+  free(d->kinds);
+  free(d->sorted);
+  free(d->sorted_kinds);
+}
+
+/* Whether path (its kind from the directory listing, or unknown) is a directory: following a link (follow) or not. */
+static int host_is_dir(const char *path, int kind, int follow) {
+  long long size;
+  int k;
+  if (kind == MRBBC_UV_DIR) return 1;
+  if (kind == MRBBC_UV_FILE || kind == MRBBC_UV_OTHER || (kind == MRBBC_UV_LINK && !follow)) return 0;
+  if (mrbbc_uv_stat(path, follow, &size, &k) != 0) return 0;
+  return k == MRBBC_UV_DIR;
+}
+
+/* ---- Dir.glob: the components of a pattern (braces expanded first, each alternative's matches in order) ----
+ * A component with *, ? or [ matches the names of the directory so far (fnmatch, a leading dot only by a dot), sorted;
+ * "**" (not the last component) is the directory and every directory under it, not following links or entering hidden ones,
+ * each directory's names matched with the rest in turn as CRuby 3's sorted glob gives them; a last "**" is "*" (or, with a
+ * trailing separator, every directory under the one so far). A literal component is the name itself (the last one must
+ * exist). A trailing separator matches directories only, and stays in the result. Separators are kept as written. */
+typedef struct GlobSeg { const char *p; long len; const char *sep; long sep_len; } GlobSeg;
+typedef struct Glob { MV *out; GlobSeg *segs; long nsegs; int trailing; } Glob;
+
+static int glob_magic(const GlobSeg *s) {
+  long i;
+  for (i = 0; i < s->len; i++) {
+    if (s->p[i] == '*' || s->p[i] == '?' || s->p[i] == '[' || s->p[i] == '\\') return 1;
+  }
+  return 0;
+}
+
+static int glob_starstar(const GlobSeg *s) { return s->len == 2 && s->p[0] == '*' && s->p[1] == '*'; }
+
+static void glob_emit(Glob *g, const Buf *prefix, const char *name, size_t len, int sep_after) {
+  Buf b = BUF_INIT;
+  MV s;
+  buf_put(&b, prefix->p ? prefix->p : "", prefix->n);
+  buf_put(&b, name, len);
+  if (sep_after) buf_put(&b, g->segs[g->nsegs - 1].sep, (size_t)g->segs[g->nsegs - 1].sep_len);
+  s = new_str_value(b.p, (long)b.n);
+  buf_release(&b);
+  mrbbc_ary_push(g->out, &s);
+}
+
+static void glob_walk(Glob *g, Buf *prefix, long i);
+
+/* whether a name of a directory matches a component: fnmatch for one with magic ("**" is "*" there), else the same name */
+static int glob_seg_matches(const GlobSeg *s, const char *name) {
+  char pat[1024];
+  if (glob_starstar(s)) return mrbbc_uv_fnmatch("*", name);
+  if (!glob_magic(s)) return (long)strlen(name) == s->len && memcmp(name, s->p, (size_t)s->len) == 0;
+  if (s->len >= (long)sizeof pat) mrbbc_raise("NotImplementedError", "a glob component this long is not lowered yet");
+  memcpy(pat, s->p, (size_t)s->len);
+  pat[s->len] = '\0';
+  return mrbbc_uv_fnmatch(pat, name);
+}
+
+/* the name (its kind from the listing) at prefix matched component i: the result when i is the last, else the rest under it */
+static void glob_matched(Glob *g, Buf *prefix, const char *name, int kind, long i) {
+  size_t mark = prefix->n;
+  int last = i == g->nsegs - 1;
+  buf_str(prefix, name);
+  buf_char(prefix, '\0');
+  if (last) {
+    if (!g->trailing || host_is_dir(prefix->p, kind, 1)) {
+      prefix->n = mark;
+      glob_emit(g, prefix, name, strlen(name), g->trailing);
+    }
+  } else if (host_is_dir(prefix->p, kind, 1)) {
+    prefix->n--;
+    buf_put(prefix, g->segs[i].sep, (size_t)g->segs[i].sep_len);
+    glob_walk(g, prefix, i + 1);
+  }
+  prefix->n = mark;
+}
+
+static void glob_walk(Glob *g, Buf *prefix, long i) {
+  const GlobSeg *s = &g->segs[i];
+  int last = i == g->nsegs - 1;
+  HostDir d;
+  long k;
+  size_t mark = prefix->n;
+  char *seg;
+  if (!glob_magic(s)) {
+    seg = malloc((size_t)s->len + 1);
+    if (seg == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(seg, s->p, (size_t)s->len);
+    seg[s->len] = '\0';
+    if (last) {
+      long long size;
+      int kind;
+      buf_put(prefix, s->p, (size_t)s->len);
+      buf_char(prefix, '\0');
+      if (mrbbc_uv_stat(prefix->p, 0, &size, &kind) == 0 && (!g->trailing || host_is_dir(prefix->p, kind, 1))) {
+        prefix->n = mark;
+        glob_emit(g, prefix, seg, (size_t)s->len, g->trailing);
+      }
+    } else {
+      buf_put(prefix, s->p, (size_t)s->len);
+      buf_put(prefix, s->sep, (size_t)s->sep_len);
+      glob_walk(g, prefix, i + 1);
+    }
+    prefix->n = mark;
+    free(seg);
+    return;
+  }
+  buf_char(prefix, '\0');
+  k = host_dir_read(&d, mark == 0 ? "." : prefix->p, 1, s->len > 0 && s->p[0] == '.' && !glob_starstar(s));
+  prefix->n = mark;
+  if (k < 0) return;
+  seg = malloc((size_t)s->len + 1);
+  if (seg == NULL) {
+    host_dir_free(&d);
+    mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
+  memcpy(seg, s->p, (size_t)s->len);
+  seg[s->len] = '\0';
+  for (k = 0; k < d.n; k++) {
+    const char *name = d.sorted[k];
+    int kind = d.sorted_kinds[k];
+    if (glob_starstar(s) && (!last || g->trailing)) {
+      /* the rest matched in this directory, then every visible directory under it (no links) */
+      int dir;
+      if (!last && glob_seg_matches(&g->segs[i + 1], name)) glob_matched(g, prefix, name, kind, i + 1);
+      buf_str(prefix, name);
+      buf_char(prefix, '\0');
+      dir = name[0] != '.' && host_is_dir(prefix->p, kind, 0);
+      prefix->n--;
+      if (dir) {
+        if (last) {
+          prefix->n = mark;
+          glob_emit(g, prefix, name, strlen(name), 1);
+          buf_str(prefix, name);
+        }
+        buf_put(prefix, s->sep, (size_t)s->sep_len);
+        glob_walk(g, prefix, i);
+      }
+      prefix->n = mark;
+    } else if (mrbbc_uv_fnmatch(glob_starstar(s) ? "*" : seg, name)) {
+      glob_matched(g, prefix, name, kind, i);
+    }
+  }
+  free(seg);
+  host_dir_free(&d);
+}
+
+/* one pattern without braces */
+static void glob_one(MV *out, const char *pat, size_t len) {
+  GlobSeg segs[128];
+  Glob g;
+  Buf prefix = BUF_INIT;
+  size_t i = 0;
+  long n = 0;
+  g.out = out;
+  g.segs = segs;
+  g.trailing = 0;
+  while (i < len && pat[i] == '/') buf_char(&prefix, pat[i++]);   /* an absolute pattern's root */
+  while (i < len) {
+    size_t start = i;
+    if (n == 128) mrbbc_raise("NotImplementedError", "a glob pattern of this many components is not lowered yet");
+    while (i < len && pat[i] != '/') i++;
+    segs[n].p = pat + start;
+    segs[n].len = (long)(i - start);
+    start = i;
+    while (i < len && pat[i] == '/') i++;
+    segs[n].sep = pat + start;
+    segs[n].sep_len = (long)(i - start);
+    n++;
+  }
+  if (n == 0) {
+    /* "" matches nothing; "/" is the root */
+    if (prefix.n > 0) {
+      MV s = new_str_value(prefix.p, (long)prefix.n);
+      mrbbc_ary_push(out, &s);
+    }
+    buf_release(&prefix);
+    return;
+  }
+  g.trailing = segs[n - 1].sep_len > 0;
+  g.nsegs = n;
+  glob_walk(&g, &prefix, 0);
+  buf_release(&prefix);
+}
+
+/* braces: each alternative of the first {a,b} (nested braces kept whole) in turn, expanded again */
+static void glob_braces(MV *out, const char *pat, size_t len) {
+  size_t i, open = 0, close = 0;
+  int depth = 0, found = 0;
+  for (i = 0; i < len; i++) {
+    if (pat[i] == '\\' && i + 1 < len) {
+      i++;
+    } else if (pat[i] == '{') {
+      if (depth++ == 0) open = i;
+    } else if (pat[i] == '}' && depth > 0) {
+      if (--depth == 0) {
+        close = i;
+        found = 1;
+        break;
+      }
+    }
+  }
+  if (!found) {
+    glob_one(out, pat, len);
+    return;
+  }
+  {
+    size_t start = open + 1;
+    depth = 0;
+    for (i = open + 1; i <= close; i++) {
+      if (pat[i] == '\\' && i + 1 < close) {
+        i++;
+        continue;
+      }
+      if (pat[i] == '{') depth++;
+      else if (pat[i] == '}' && i < close) depth--;
+      if ((pat[i] == ',' && depth == 0) || i == close) {
+        Buf b = BUF_INIT;
+        buf_put(&b, pat, open);
+        buf_put(&b, pat + start, i - start);
+        buf_put(&b, pat + close + 1, len - close - 1);
+        glob_braces(out, b.p ? b.p : "", b.n);
+        buf_release(&b);
+        start = i + 1;
+      }
+    }
+  }
+}
+
+static void dir_glob(MV *out, const MV *pattern) {
+  if (tag_of(pattern) == MRBBC_ARY) {
+    long i;
+    for (i = 0; i < ary_of(pattern)->len; i++) dir_glob(out, &ary_of(pattern)->items[i]);
+    return;
+  }
+  {
+    const MStr *s = host_path_arg(pattern);
+    if (memchr(s->p, '\0', (size_t)s->len) != NULL) mrbbc_raise("ArgumentError", "nul-separated glob pattern is deprecated");
+    glob_braces(out, s->p, (size_t)s->len);
+  }
+}
+
+/* rm_r and rm_rf: a directory's entries first (not following a link), then the directory; force ignores every error */
+static void host_remove_tree(const char *path, int force) {
+  long long size;
+  int kind, r = mrbbc_uv_stat(path, 0, &size, &kind);
+  if (r < 0) {
+    if (force) return;
+    host_error_at(r, "rb_file_s_lstat", path);
+  }
+  if (kind == MRBBC_UV_DIR) {
+    HostDir d;
+    long k;
+    if (host_dir_read(&d, path, 0, 0) >= 0) {
+      for (k = 0; k < d.n; k++) {
+        Buf child = BUF_INIT;
+        buf_str(&child, path);
+        if (child.n == 0 || child.p[child.n - 1] != '/') buf_char(&child, '/');
+        buf_str(&child, d.sorted[k]);
+        buf_char(&child, '\0');
+        host_remove_tree(child.p, force);
+        buf_release(&child);
+      }
+      host_dir_free(&d);
+    }
+    r = mrbbc_uv_rmdir(path);
+    if (r < 0 && !force) host_error_at(r, "dir_s_rmdir", path);
+  } else {
+    r = mrbbc_uv_unlink(path);
+    if (r < 0 && !force) host_error_at(r, "apply2files", path);
+  }
+}
+
+/* FileUtils.mkdir_p of one path (its trailing separators dropped): the missing directories from the top down; an existing
+ * one is fine, anything else in the way is the mkdir's error (EEXIST for a file) */
+static void host_mkdir_p(const char *path) {
+  Buf p = BUF_INIT;
+  long long size;
+  int kind, r;
+  size_t n, ends[256];
+  int depth = 0;
+  buf_str(&p, path);
+  while (p.n > 1 && p.p[p.n - 1] == '/') p.n--;
+  buf_char(&p, '\0');
+  n = p.n - 1;
+  /* the ancestors that are not directories yet, from the path up */
+  for (;;) {
+    size_t e = n;
+    if (mrbbc_uv_stat(p.p, 1, &size, &kind) == 0 && kind == MRBBC_UV_DIR) break;
+    if (depth == 256) mrbbc_raise("NotImplementedError", "mkdir_p of a path this deep is not lowered yet");
+    ends[depth++] = n;
+    while (e > 0 && p.p[e - 1] != '/') e--;
+    while (e > 1 && p.p[e - 1] == '/') e--;
+    if (e == 0 || (e == 1 && p.p[0] == '/')) break;
+    n = e;
+    p.p[n] = '\0';
+  }
+  while (depth > 0) {
+    size_t end = ends[--depth];
+    size_t i;
+    /* put the path back up to this ancestor */
+    for (i = 0; i < end; i++) {
+      if (p.p[i] == '\0') p.p[i] = '/';
+    }
+    p.p[end] = '\0';
+    r = mrbbc_uv_mkdir(p.p, 0777);
+    if (r < 0 && !(mrbbc_uv_stat(p.p, 1, &size, &kind) == 0 && kind == MRBBC_UV_DIR)) host_error_at(r, "dir_s_mkdir", p.p);
+  }
+  buf_release(&p);
+}
+
+/* a destination that is a directory takes the source's base name (FileUtils.mv and cp) */
+static void host_dest(Buf *out, const char *src, const char *dst) {
+  long long size;
+  int kind;
+  buf_str(out, dst);
+  if (mrbbc_uv_stat(dst, 1, &size, &kind) == 0 && kind == MRBBC_UV_DIR) {
+    const char *base = strrchr(src, '/');
+    if (out->n == 0 || out->p[out->n - 1] != '/') buf_char(out, '/');
+    buf_str(out, base != NULL ? base + 1 : src);
+  }
+  buf_char(out, '\0');
+}
+
+/* the lines of a String (each with its "\n"; the last without one when the content does not end with it) */
+static void host_lines(MV *dst, const MV *content) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i, start = 0, len;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *content;
+  *dst = new_ary_value(0);
+  roots[1] = *dst;
+  len = str_of(&roots[0])->len;
+  for (i = 0; i < len; i++) {
+    if (str_of(&roots[0])->p[i] == '\n' || i == len - 1) {
+      MV line = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + start, i + 1 - start);
+      mrbbc_ary_push(&roots[1], &line);
+      start = i + 1;
+    }
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
+/* The class methods of File, Dir and FileUtils that the lowering sends here (mrb_lower.cpp, host_class_method): argv[0] is
+ * the receiver, argv[1..argc] the arguments. The receiver is the constant itself (the lowering saw it), unless the
+ * constant has been reassigned: any other receiver is NoMethodError. */
+void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
+  const MV *recv = &argv[0], *args = &argv[1];
+  const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
+  MV roots[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  if (strcmp(cls, "File") == 0) {
+    if (strcmp(name, "dirname") == 0) {
+      file_dirname(dst, host_path_arg(&args[0]), argc > 1 ? host_int_arg(&args[1]) : 1);
+    } else if (strcmp(name, "basename") == 0) {
+      const MStr *s = host_path_arg(&args[0]);
+      file_basename2(dst, s, host_path_arg(&args[1]));
+    } else if (strcmp(name, "join") == 0) {
+      file_join(dst, args, argc);
+    } else if (strcmp(name, "split") == 0) {
+      const MStr *s = host_path_arg(&args[0]);
+      roots[1] = new_ary_value(2);
+      file_dirname(&roots[2], s, 1);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+      file_path_fn(&roots[2], recv, &args[0], 0);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+      *dst = roots[1];
+    } else if (strcmp(name, "expand_path") == 0 || strcmp(name, "absolute_path") == 0) {
+      file_expand(dst, args, argc, name[0] == 'e');
+    } else if (strcmp(name, "absolute_path?") == 0) {
+      const MStr *s = host_path_arg(&args[0]);
+      *dst = bool_value(s->len > 0 && s->p[0] == '/');
+    } else {
+#if MRBBC_LIBUV
+      long long size = 0;
+      int kind = 0, r;
+      long i;
+      if (strcmp(name, "size") == 0 || strcmp(name, "size?") == 0 || strcmp(name, "zero?") == 0 ||
+          strcmp(name, "empty?") == 0 || strcmp(name, "symlink?") == 0) {
+        const char *path = host_string(&args[0], 1);
+        r = mrbbc_uv_stat(path, name[1] != 'y', &size, &kind);
+        if (name[0] == 's' && name[1] == 'i' && name[4] == '\0') {
+          if (r < 0) host_error_at(r, "rb_file_s_size", path);
+          *dst = int_value(size);
+        } else if (name[1] == 'i') {
+          *dst = r < 0 || size == 0 ? nil_value() : int_value(size);     /* size? */
+        } else if (name[1] == 'y') {
+          *dst = bool_value(r == 0 && kind == MRBBC_UV_LINK);              /* symlink? */
+        } else {
+          *dst = bool_value(r == 0 && size == 0);                          /* zero?, empty? */
+        }
+      } else if (strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) {
+        for (i = 0; i < argc; i++) host_string(&args[i], 1);
+        for (i = 0; i < argc; i++) {
+          r = mrbbc_uv_unlink(str_of(&args[i])->p);
+          if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
+        }
+        *dst = int_value(argc);
+      } else if (strcmp(name, "rename") == 0) {
+        const char *from = host_string(&args[0], 1), *to = host_string(&args[1], 1);
+        r = mrbbc_uv_rename(from, to);
+        if (r < 0) {
+          Buf b = BUF_INIT;
+          buf_char(&b, '(');
+          buf_str(&b, from);
+          buf_str(&b, ", ");
+          buf_str(&b, to);
+          buf_char(&b, ')');
+          buf_char(&b, '\0');
+          host_error_at(r, "rb_file_s_rename", b.p);
+        }
+        *dst = int_value(0);
+      } else if (strcmp(name, "chmod") == 0) {
+        int64_t mode = host_int_arg(&args[0]);
+        for (i = 1; i < argc; i++) host_string(&args[i], 1);
+        for (i = 1; i < argc; i++) {
+          r = mrbbc_uv_chmod(str_of(&args[i])->p, (int)mode);
+          if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
+        }
+        *dst = int_value(argc - 1);
+      } else if (strcmp(name, "readlines") == 0) {
+        const char *path = host_string(&args[0], 1);
+        int fd = mrbbc_uv_open(path, 0);
+        if (fd < 0) host_open_error(fd, path);
+        host_read(&roots[1], fd, 1);
+        host_lines(dst, &roots[1]);
+      } else {
+        no_method(name, recv);
+      }
+#else
+      mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
+    }
+#if MRBBC_LIBUV
+  } else if (strcmp(cls, "Dir") == 0) {
+    int r;
+    if (strcmp(name, "pwd") == 0 || strcmp(name, "getwd") == 0) {
+      Buf b = BUF_INIT;
+      host_cwd(&b);
+      *dst = new_str_value(b.p, (long)b.n);
+      buf_release(&b);
+    } else if (strcmp(name, "entries") == 0 || strcmp(name, "children") == 0 || strcmp(name, "empty?") == 0) {
+      const char *path = host_string(&args[0], 1);
+      HostDir d;
+      long k;
+      long long size;
+      int kind;
+      if (name[0] == 'e' && name[1] == 'm' && mrbbc_uv_stat(path, 1, &size, &kind) == 0 && kind != MRBBC_UV_DIR) {
+        *dst = bool_value(0);    /* Dir.empty? of a file */
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (host_dir_read(&d, path, 0, 0) < 0) host_error_at((int)d.n, name[1] == 'm' ? "rb_dir_s_empty_p" : "dir_initialize", path);
+      if (name[1] == 'm') {
+        *dst = bool_value(d.n == 0);
+      } else {
+        roots[1] = new_ary_value(d.n + 2);
+        if (name[0] == 'e') {
+          roots[2] = new_str_value(".", 1);
+          mrbbc_ary_push(&roots[1], &roots[2]);
+          roots[2] = new_str_value("..", 2);
+          mrbbc_ary_push(&roots[1], &roots[2]);
+        }
+        for (k = 0; k < d.n; k++) {
+          roots[2] = new_str_value(d.sorted[k], (long)strlen(d.sorted[k]));
+          mrbbc_ary_push(&roots[1], &roots[2]);
+        }
+        *dst = roots[1];
+      }
+      host_dir_free(&d);
+    } else if (strcmp(name, "mkdir") == 0) {
+      const char *path = host_string(&args[0], 1);
+      int64_t mode = argc > 1 ? host_int_arg(&args[1]) : 0777;
+      r = mrbbc_uv_mkdir(path, (int)mode);
+      if (r < 0) host_error_at(r, "dir_s_mkdir", path);
+      *dst = int_value(0);
+    } else if (strcmp(name, "rmdir") == 0 || strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) {
+      const char *path = host_string(&args[0], 1);
+      r = mrbbc_uv_rmdir(path);
+      if (r < 0) host_error_at(r, "dir_s_rmdir", path);
+      *dst = int_value(0);
+    } else if (strcmp(name, "glob") == 0 || strcmp(name, "[]") == 0) {
+      long i;
+      roots[1] = new_ary_value(0);
+      for (i = 0; i < argc; i++) dir_glob(&roots[1], &args[i]);
+      *dst = roots[1];
+    } else {
+      no_method(name, recv);
+    }
+  } else if (strcmp(cls, "FileUtils") == 0) {
+    const MV *items;
+    long n, i;
+    int r;
+    if (strcmp(name, "pwd") == 0 || strcmp(name, "getwd") == 0) {
+      Buf b = BUF_INIT;
+      host_cwd(&b);
+      *dst = new_str_value(b.p, (long)b.n);
+      buf_release(&b);
+    } else if (strcmp(name, "mv") == 0 || strcmp(name, "move") == 0 || strcmp(name, "cp") == 0 || strcmp(name, "copy") == 0) {
+      Buf to = BUF_INIT;
+      const char *from;
+      if (tag_of(&args[0]) == MRBBC_ARY) mrbbc_raise("NotImplementedError", "FileUtils.mv and cp of a list are not lowered yet");
+      from = host_string(&args[0], 1);
+      host_dest(&to, from, host_string(&args[1], 1));
+      if (name[0] == 'm') {
+        r = mrbbc_uv_rename(from, to.p);
+        if (r < 0) {
+          Buf b = BUF_INIT;
+          if (strcmp(mrbbc_uv_error_name(r), "EXDEV") == 0)
+            mrbbc_raise("NotImplementedError", "FileUtils.mv across file systems is not lowered yet");
+          buf_char(&b, '(');
+          buf_str(&b, from);
+          buf_str(&b, ", ");
+          buf_str(&b, to.p);
+          buf_char(&b, ')');
+          buf_char(&b, '\0');
+          host_error_at(r, "rb_file_s_rename", b.p);
+        }
+        *dst = int_value(0);
+      } else {
+        long long size;
+        int kind;
+        r = mrbbc_uv_stat(from, 1, &size, &kind);
+        if (r == 0 && kind == MRBBC_UV_DIR) mrbbc_raise("NotImplementedError", "FileUtils.cp of a directory is not lowered yet");
+        if (r < 0) host_error_at(r, "rb_sysopen", from);
+        r = mrbbc_uv_copyfile(from, to.p);
+        if (r < 0) host_error_at(r, "rb_sysopen", to.p);
+        *dst = nil_value();
+      }
+      buf_release(&to);
+    } else {
+      n = host_path_list(&args[0], &items);
+      for (i = 0; i < n; i++) {
+        const char *path = str_of(&items[i])->p;
+        if (strcmp(name, "mkdir_p") == 0 || strcmp(name, "makedirs") == 0 || strcmp(name, "mkpath") == 0) {
+          host_mkdir_p(path);
+        } else if (strcmp(name, "rm_rf") == 0 || strcmp(name, "rmtree") == 0 || strcmp(name, "rm_r") == 0) {
+          host_remove_tree(path, strcmp(name, "rm_r") != 0);
+        } else if (strcmp(name, "rm_f") == 0 || strcmp(name, "rm") == 0 || strcmp(name, "remove") == 0) {
+          r = mrbbc_uv_unlink(path);
+          if (r < 0 && strcmp(name, "rm_f") != 0) host_error_at(r, "apply2files", path);
+        } else if (strcmp(name, "mkdir") == 0) {
+          r = mrbbc_uv_mkdir(path, 0777);
+          if (r < 0) host_error_at(r, "dir_s_mkdir", path);
+        } else if (strcmp(name, "touch") == 0) {
+          int fd = mrbbc_uv_open_flags(path, mrbbc_uv_mode_flags('a', 0), 0666);
+          if (fd < 0) host_error_at(fd, "rb_sysopen", path);
+          mrbbc_uv_close(fd);
+          r = mrbbc_uv_touch_now(path);
+          if (r < 0) host_error_at(r, "rb_file_s_utime", path);
+        } else {
+          no_method(name, recv);
+        }
+      }
+      host_list_value(dst, &args[0]);
+    }
+#else
+  } else if (strcmp(cls, "Dir") == 0 || strcmp(cls, "FileUtils") == 0) {
+    mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
+  } else {
+    no_method(name, recv);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 /* Bytes to the standard stream fd (1 or 2). Kernel#puts and print write through stdio (stdout, buffered); a write of
  * $stdout goes after what they left in the buffer, so the output keeps the order of the calls. With libuv the bytes go
  * through it (host_put_bytes); without, through stdio. */
@@ -12821,6 +13849,13 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
   if (strcmp(name, "flush") == 0 && argc == 0) {
     if (fd == 1) fflush(stdout);
     *dst = argv[0];
+  } else if (strcmp(name, "fileno") == 0 && argc == 0) {
+    *dst = int_value(fd);
+  } else if (strcmp(name, "flock") == 0 || strcmp(name, "fsync") == 0 || strcmp(name, "chmod") == 0 ||
+             strcmp(name, "readline") == 0) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "%s of a standard stream is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
   } else if (strcmp(name, "puts") == 0) {
     Buf b = BUF_INIT;
     for (i = 1; i <= argc; i++) {
@@ -12902,6 +13937,12 @@ static void host_close(MV *dst, const MV *io, const char *name) {
 
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   int fd = host_stream_fd(&argv[0]);
+#if MRBBC_LIBUV
+  if (tag_of(&argv[0]) == MRBBC_OBJ && ivar_defined(&argv[0], "file_fd")) {
+    fd_file_send(dst, argv, argc, name);
+    return;
+  }
+#endif
   if (argc == 0 && (strcmp(name, "close") == 0 || strcmp(name, "closed?") == 0 || strcmp(name, "rewind") == 0)) {
     host_close(dst, &argv[0], name);
     return;
@@ -16988,6 +18029,23 @@ static int sys_const(MV *dst, const MClass *c, const char *name) {
     if (strcmp(name, "DomainError") == 0) { set_obj(dst, MRBBC_CLS, builtin_cls(BC_MATH_DOMAIN_ERROR)); return 1; }
     return 0;
   }
+  if (strcmp(c->name, "File") == 0 && find_class("File") == c) {
+    /* File::SEPARATOR and PATH_SEPARATOR, ALT_SEPARATOR (nil on a POSIX host), and with libuv the host's open(2) and
+     * flock(2) constants (File::CREAT, File::LOCK_EX, ...) */
+    if (strcmp(name, "SEPARATOR") == 0 || strcmp(name, "Separator") == 0) { *dst = new_str_value("/", 1); return 1; }
+    if (strcmp(name, "PATH_SEPARATOR") == 0) { *dst = new_str_value(":", 1); return 1; }
+    if (strcmp(name, "ALT_SEPARATOR") == 0) { *dst = nil_value(); return 1; }
+#if MRBBC_LIBUV
+    {
+      long value;
+      if (mrbbc_uv_file_const(name, &value)) {
+        *dst = int_value(value);
+        return 1;
+      }
+    }
+#endif
+    return 0;
+  }
   if (strcmp(c->name, "Process") != 0 || find_class("Process") != c) return 0;
   for (i = 0; i < sizeof clocks / sizeof clocks[0]; i++) {
     if (strcmp(clocks[i].name, name) == 0) {
@@ -17187,9 +18245,40 @@ void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
 
 /* A send whose receiver is a constant the program never defines: its GETCONST raised NameError before it in a closed world,
  * unless the runtime has the constant (a core or host class), whose method of the name the lowering did not lower. */
+/* The singleton methods of CRuby 4.0's File, Dir, IO and FileUtils (and Object's, which a class answers), space-separated
+ * with a space at each end: a name a host class does not have is NoMethodError, as CRuby's (File.exists?, removed in 3.2). */
+static const char host_file_methods[] =
+    " absolute_path absolute_path? atime basename binread binwrite birthtime blockdev? chardev? chmod chown copy_stream ctime"
+    " delete directory? dirname empty? executable? executable_real? exist? expand_path extname file? fnmatch fnmatch? for_fd"
+    " foreach ftype grpowned? identical? join lchmod lchown link lstat lutime mkfifo mtime new open owned? path pipe pipe?"
+    " popen read readable? readable_real? readlines readlink realdirpath realpath rename select setgid? setuid? size size?"
+    " socket? split stat sticky? symlink symlink? sysopen truncate try_convert umask unlink utime world_readable?"
+    " world_writable? writable? writable_real? write zero? ";
+static const char host_dir_methods[] =
+    " [] chdir children chroot delete each_child empty? entries exist? fchdir for_fd foreach getwd glob home mkdir new open"
+    " pwd rmdir unlink mktmpdir tmpdir ";
+static const char host_io_methods[] =
+    " binread binwrite copy_stream for_fd foreach new open pipe popen read readlines select sysopen try_convert write console ";
+static const char host_fileutils_methods[] =
+    " cd chdir chmod chmod_R chown chown_R cmp collect_method commands compare_file compare_stream copy copy_entry copy_file"
+    " copy_stream cp cp_lr cp_r getwd have_option? identical? install link link_entry ln ln_s ln_sf ln_sr makedirs mkdir"
+    " mkdir_p mkpath move mv options options_of private_module_function pwd remove remove_dir remove_entry"
+    " remove_entry_secure remove_file rm rm_f rm_r rm_rf rmdir rmtree safe_unlink symlink touch uptodate? ";
+
 void mrbbc_send_unknown_const(const MV *recv, const char *name) {
   char msg[200];
-  (void)recv;
+  if (tag_of(recv) == MRBBC_CLS && strlen(name) < 64) {
+    const char *cls = cls_of(recv)->name, *list = strcmp(cls, "File") == 0 ? host_file_methods :
+                      strcmp(cls, "Dir") == 0 ? host_dir_methods : strcmp(cls, "IO") == 0 ? host_io_methods :
+                      strcmp(cls, "FileUtils") == 0 ? host_fileutils_methods : NULL;
+    char key[68];
+    snprintf(key, sizeof key, " %s ", name);
+    if (list != NULL && strstr(list, key) == NULL && user_method(recv, name, 0) < 0) {
+      /* CRuby's wording (the pinned mruby has no File, Dir, IO or FileUtils to give its own) */
+      snprintf(msg, sizeof msg, "undefined method '%s' for %s %s", name, cls_of(recv)->is_module ? "module" : "class", cls);
+      mrbbc_raise("NoMethodError", msg);
+    }
+  }
   snprintf(msg, sizeof msg, "%s of a core constant is not lowered yet", name);
   mrbbc_raise("NotImplementedError", msg);
 }
