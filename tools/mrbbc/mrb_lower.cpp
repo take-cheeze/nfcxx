@@ -1137,6 +1137,37 @@ bool binary_method(const std::string &name, int &op) {
   return true;
 }
 
+// Time's methods that the runtime answers by name (mrbbc_time_send), with n arguments and k keyword pairs: the class methods
+// now, at, utc/gm and local/mktime, the instance methods (accessors, zone conversions, iso8601/xmlschema, strftime, floor and
+// ceil with digits), and Process.clock_gettime(id, unit). Only now and at take keywords (in:). eql? is here too, for a Time and
+// the builtin values (key_eql's comparison). The names other builtins
+// lower already (to_s, inspect, to_i, to_f, hash, to_a, min, round, floor, ceil, Array#at's at(x), the operators) answer a
+// Time in the runtime through those builtins.
+bool time_method(const std::string &name, unsigned n, unsigned k) {
+  if (n == 15) return false;
+  if (name == "now") return n == 0 && k <= 1;
+  if (name == "at") return n >= 1 && n <= 3 && k <= 1;
+  if (k != 0) return false;
+  if (name == "utc" || name == "gm" || name == "local" || name == "mktime") return n <= 8 || n == 10;
+  if (name == "clock_gettime") return n == 2;
+  if (n == 0) {
+    static const char *const names[] = {
+        "year", "month", "mon", "day", "mday", "hour", "sec", "usec", "tv_usec", "nsec", "tv_nsec", "tv_sec", "subsec", "wday",
+        "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "gmtime", "getutc", "getgm", "localtime",
+        "getlocal", "iso8601", "xmlschema", "to_r", "sunday?", "monday?", "tuesday?", "wednesday?", "thursday?", "friday?",
+        "saturday?", "dst?", "isdst", "ctime", "asctime"};
+    for (const char *t : names) {
+      if (name == t) return true;
+    }
+    return false;
+  }
+  if (n == 1) {
+    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime" ||
+           name == "floor" || name == "ceil";
+  }
+  return false;
+}
+
 // The arities of the builtins that exist on one builtin class only (mrbbc_arity_fail in the runtime): whether a count is outside
 // the arity of the name.
 bool builtin_arity_out(const std::string &name, long n) {
@@ -3106,6 +3137,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
+  // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
+  const bool time_send = !has_blk && time_method(name, n, k);
   // eql? of one argument (mrbbc_eql: a Hash key's equality, which a Data's or Struct's members take eql? too); also the
   // fallback of a program's eql? for a receiver of no program eql?
   const bool eql_one = !has_blk && n == 1 && k == 0 && name == "eql?";
@@ -3147,7 +3180,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !set_send)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !set_send)
   {
     if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -3163,7 +3196,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && !time_send) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call)
@@ -3558,6 +3591,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // the digits are R[a+1] when given; a call with none passes R[a] (not read)
     c.line("(eval (call void &\"mrbbc_round\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + "))");
+  } else if (time_send) {
+    // Time's method of the name (mrbbc_time_send), the keyword hash after the arguments
+    const CallArgs ca = emit_call_args(c, "timeargv" + pc, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_time_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
+           symbol_data(sh, name) + "\"))");
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   } else {
