@@ -1,0 +1,7 @@
+registration failures: 0
+Node is garbage collected: yes
+script: made: 10 nodes, b follows a, parent has 3, pair holds 1
+script: dropped: 10 nodes still alive
+host: after a full cycle: nodes=2 pairs=0
+host: after shutdown: nodes=0 pairs=0
+OK

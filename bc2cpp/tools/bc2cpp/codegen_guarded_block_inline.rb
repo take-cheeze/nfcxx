@@ -151,11 +151,14 @@ class CodeGen
     return nil unless after
 
     (@guarded_inline_done ||= Set.new) << [irep.label, region[:sendb_addr]]
-    label = "Lbc2cpp_guarded_end_#{region[:sendb_addr]}"
+    label = guarded_inline_end_label(region)
     after_at[after.addr] = "  #{label}:;\n"
     test = format(GUARDED_INLINE_TESTS.fetch(klass), r: recv)
     "  // GUARDED_BLOCK_INLINE :#{BytecodeIR.for(irep).source_at(send_idx).sym} -- exact #{klass} receiver runs " \
       "the block body inline; any other receiver takes the send below\n" \
       "  if (M->c == M->root_c && #{test}) {\n#{inlined}    goto #{label};\n  }\n"
   end
+
+  # RegisterFlow::SEND_SKIP_LABEL reads the send's address back from this name.
+  def guarded_inline_end_label(region) = "Lbc2cpp_guarded_end_#{region[:sendb_addr]}"
 end
