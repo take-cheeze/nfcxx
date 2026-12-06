@@ -1,0 +1,1 @@
+- phpfe: a minimal Fiber (never suspended; Fiber::getCurrent() works), the session handler interfaces and stream_set_chunk_size and kin; defined()/constant() see class constants and enum cases; method_exists, property_exists, is_a and get_parent_class autoload a class named by a string.

@@ -2697,6 +2697,27 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
 // reflection_method, mod_query_method, str1_method, str_chomp_method, str_idx_method, acc_method in their ranges, <<,
 // round, join with a separator, and new): the candidates of a dynamic name that are not program methods.
+// The methods of mrbbc_set_send (by name, at run time): Ruby 4.0's core Set (add, add?, delete?, subset?, superset?, ...),
+// to_set, eql?, Array#union/difference/intersection, and Mutex's and Monitor's (synchronize with a block, lock, unlock, ...)
+// of a program on one thread; whether the call's shape is one of theirs.
+bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (k != 0 || n == 15) return false;
+  if (name == "synchronize" || name == "mon_synchronize") return n == 0 && has_blk;
+  if (has_blk) return name == "to_set" && n == 0;
+  if (name == "to_set" || name == "lock" || name == "unlock" || name == "try_lock" || name == "locked?" ||
+      name == "owned?" || name == "mon_enter" || name == "mon_exit" || name == "mon_try_enter" || name == "mon_locked?" ||
+      name == "mon_owned?" || name == "mon_initialize")
+    return n == 0;
+  if (name == "add" || name == "add?" || name == "delete?" || name == "subset?" || name == "superset?" ||
+      name == "proper_subset?" || name == "proper_superset?" || name == "disjoint?" || name == "subtract" ||
+      name == "eql?")
+    return n == 1;
+  if (name == "union" || name == "difference" || name == "intersection") return n <= 14;
+  // merge of one argument is a Hash's or a Set's (mrbbc_hash_merge); of more, a Set's
+  if (name == "merge") return n >= 2 && n <= 14;
+  return false;
+}
+
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
@@ -3015,9 +3036,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
-  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
-  // Fiber.new { } is the same call (the runtime makes a fiber for the receiver Fiber).
-  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
+  // Zero-argument new with a block dispatches by class at runtime.
+  const bool zero_new_blk = has_blk && n == 0 && k == 0 && name == "new";
   // Fiber#resume(args), Fiber#transfer(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_transfer,
   // mrbbc_fiber_yield, mrbbc_fiber_alive): the runtime raises NoMethodError for another receiver. Fiber is a builtin
   // constant, so Fiber.yield is not a send on an unknown constant (unknown_const_recv). Fiber.current is the zero-argument
@@ -3125,6 +3145,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          has_blk && n == 0 && name == "select!" ? kCmSelectBang : has_blk && n == 0 && name == "keep_if" ? kCmKeepIf :
          has_blk && n == 0 && name == "filter!" ? kCmFilterBang : -1)
       : -1;
+  // the methods of Set, Mutex and Monitor, to_set and eql? (mrbbc_set_send, by name)
+  const bool set_send = set_send_method(name, n, k, has_blk);
   // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
   const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && name == "merge!";
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
@@ -3197,9 +3219,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !set_send)
   {
     if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -3477,6 +3499,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     // exception(message) clones the receiver, which runs the program's initialize_copy when it defines one
     else if (core_more == kCmException) emit_unwind_check(c);
+  } else if (set_send) {
+    // the receiver and the arguments in a vector, the block (or nil), and the name (mrbbc_set_send)
+    const CallArgs ca = emit_call_args(c, "setargv" + pc, c.reg(a), a, n, 0);
+    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "setnil" + pc);
+    c.line("(eval (call void &\"mrbbc_set_send\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n) + ") " + blk +
+           " @\"" + symbol_data(sh, name) + "\"))");
+    // a program's eql? and hash may run (Set membership), and synchronize yields
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   } else if (blk_misc >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read)
     c.line("(eval (call void &\"mrbbc_blk_misc\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
@@ -3555,8 +3586,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : sort_by_blk ? "mrbbc_ary_sort_by_blk" : "mrbbc_ary_index_blk") + "\" " +
            c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
     emit_unwind_check(c);
-  } else if (hash_new_blk) {
-    c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (zero_new_blk) {
+    c.line("(eval (call void &\"mrbbc_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (fiber_resume || fiber_transfer || fiber_yield) {
     // the switch runs the program on another stack and comes back here: no pending return or break crosses it
     const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
@@ -3866,6 +3898,11 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "tap") return n == 0;
   // dup, clone, freeze and frozen? of self: the SEND0 builtins (a program object's copy runs its initialize_copy)
   if (name == "dup" || name == "clone" || name == "freeze" || name == "frozen?") return n == 0;
+  // MonitorMixin's methods of self (an object of a class that includes it): mon_initialize, synchronize, mon_enter, ...
+  if (name == "mon_initialize" || name == "mon_enter" || name == "mon_exit" || name == "mon_locked?" ||
+      name == "mon_owned?" || name == "mon_try_enter")
+    return n == 0;
+  if (name == "synchronize" || name == "mon_synchronize") return n == 0;
   return (name == "start_with?" || name == "end_with?");
 }
 

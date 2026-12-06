@@ -2,8 +2,9 @@
  * An LO is one 64-bit word, Lean-style:
  *   0          UNBOUND (zeroed memory is an unbound slot)
  *   odd        a scalar: (n << 1) | 1 holds a 63-bit Nat n. Bool and Unit are scalars too (0/1, 0).
- *   even, !=0  a pointer to a heap object whose first two words are {int64 rc, int64 kind}; kind is one of
- *              LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM, LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
+ *   even, !=0  a pointer to a heap object whose header is {int64 rc, uint16 kind, uint16 nfields, uint32 tag} (the
+ *              last two are a constructor's); kind is one of LEANRT_CTOR, LEANRT_CLOSURE, LEANRT_BIGNUM,
+ *              LEANRT_STRING, LEANRT_ARRAY (layouts in leanrt.c).
  * The lowering reads and writes slots as plain words: LEANRT_BOX/LEANRT_UNBOX are the only conversions.
  *
  * Int: a non-negative Int is the same word as the Nat with that value (a scalar up to 2^63-1, else a BIGNUM).
@@ -21,7 +22,7 @@ typedef uint64_t LO;
 #define LEANRT_IS_SCALAR(w) (((LO)(w)) & 1)
 #define LEANRT_IS_HEAP(w) ((((LO)(w)) & 1) == 0 && ((LO)(w)) != 0)
 
-/* Heap object kinds (stored in the header's kind word). */
+/* Heap object kinds (the header's 16-bit kind, at byte 8). */
 enum {
   LEANRT_CTOR = 4,
   LEANRT_CLOSURE = 5,
@@ -59,12 +60,15 @@ LO leanrt_pap1_v(long fn_id, long arity, LO a);
 LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b);
 LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d);
 void leanrt_apply(LO *dst, LO *fn, long nargs, LO *args);
+void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args);
 
 /* World token + monotonic clock for IO actions. The token is a scalar, unique per call. */
 long leanrt_world_token(void);
 void leanrt_io_monomsnow(LO *dst, LO *world);
 void leanrt_set_cli_args(int argc, char **argv);
 void leanrt_cli_args(LO *dst, LO *argv);
+void leanrt_io_main_exit(LO *dst, LO *argv);
+void leanrt_char_of_nat(LO *dst, LO *argv);
 
 /* Heap constructors. cstore/capture take ownership (inc + dec of any previous value); freeing cascades
  * to fields. cfield copies a field and incs it. */
@@ -98,6 +102,7 @@ void leanrt_int_eq(LO *dst, LO *argv);
 /* Strings: immutable heap objects {rc, kind, len, chars...}. Literals copy from the module string table;
  * append concatenates. Extern convention: (dst, argv) with argv[0..] the borrowed args. */
 void leanrt_string_lit(LO *dst, const char *bytes, long len);
+void leanrt_string_lit_shared(LO *slot, const char *bytes, long len);
 void leanrt_string_append(LO *dst, LO *argv);
 void leanrt_string_push(LO *dst, LO *argv);
 void leanrt_string_eq(LO *dst, LO *argv);
@@ -144,6 +149,7 @@ LO leanrt_nat_div_v(LO a, LO b);
 LO leanrt_nat_mod_v(LO a, LO b);
 LO leanrt_nat_eq_v(LO a, LO b);
 LO leanrt_nat_lt_v(LO a, LO b);
+LO leanrt_ctor_cell_v(long n);
 LO leanrt_ctor1_v(long tag, LO a);
 LO leanrt_ctor2_v(long tag, LO a, LO b);
 LO leanrt_ctor3_v(long tag, LO a, LO b, LO c);
@@ -151,5 +157,6 @@ LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e);
 LO leanrt_cfield_v(LO src, long i);
 LO leanrt_ctag_v(LO src);
 void leanrt_free_heap_v(LO v);
+void leanrt_ctor_free_keep_v(LO v, long keep);
 
 #endif /* NFCXX_LEAN_LEANRT_H */

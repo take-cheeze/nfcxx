@@ -1,0 +1,1 @@
+- phpfe: proc_open (pipes, files, a command array or a shell string, cwd and environment), proc_get_status, proc_close, proc_terminate, stream_select, and phpinfo's general part.

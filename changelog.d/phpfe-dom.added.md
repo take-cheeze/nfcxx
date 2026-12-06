@@ -1,0 +1,1 @@
+- phpfe: the DOM extension's core as a prelude (DOMDocument::loadHTML with libxml2's treatment of blank text, the node tree, getElementsByTagName, attributes, saveHTML) and the libxml, dom and iconv constants.
