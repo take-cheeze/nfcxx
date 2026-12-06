@@ -72,6 +72,7 @@ What it registers, from reflection alone:
 | `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
 | `asOBJ_GC` and the collector's behaviours | a class annotated `[[=nfcasbind::gc]]` (a counted reference type): `asBEHAVE_GETREFCOUNT`, `_SETGCFLAG`, `_GETGCFLAG` from its `ref_count()`, `set_gc_flag()` and `gc_flag()` (`nfcasbind::gc_counted` is a base with them and `add_ref`/`release`; any `add_ref`/`release` clears the flag); `asBEHAVE_ENUMREFS` and `_RELEASEREFS` generated from its fields (private too, a base's too) that are pointers to counted types or `std::vector`s of them, each given to `GCEnumCallback` or released and cleared, then the class's own `enum_refs(asIScriptEngine *)` / `release_refs(asIScriptEngine *)` for references held otherwise. Its factories tell the collector of each new object (`NotifyGarbageCollectorOfNewObject`, with the type info of the calling script's engine); an object the host makes is not tracked unless the host does that |
 | `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
+| `asBEHAVE_LIST_CONSTRUCT`, `asBEHAVE_LIST_FACTORY` | list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1.5, 2.5};`, `{repeat E}`) from a public constructor whose first parameter (the others defaulted) is a `std::initializer_list<E>`, a `std::span<const E>` (dynamic extent) or a `std::vector<E>` (by value, `const &` or `&&`; also the `array<E>` constructor it is anyway), in that order of preference when a class has several (the engine takes one): a value type's list constructor (`list_construct`, with the object first), a counted reference type's list factory (`list_make`, which tells the collector of a garbage collected one, as `make` does). `E` is a script value type (a primitive, an enum, `string`, a bound value class, which the engine default-constructs and assigns in its buffer, so it needs a default constructor unless POD) or a pointer to a reference type (`Bag@`, not counted for the C++ side). The wrapper copies the elements out of the engine's buffer (an `asUINT` count, then the elements at multiples of 4 bytes when they are 4 bytes or more and packed when smaller, so an 8-byte one is 4 bytes off its alignment: read with `memcpy`, or copy-constructed in place for a non-trivial class) into the parameter. A `std::initializer_list` cannot be made with a length known at run time: one is made for each length up to `NFCASBIND_LIST_MAX` (16 unless defined before the include; `std::initializer_list<E>{at(0), ..., at(n - 1)}`), and a longer list raises a script exception without constructing (null from a factory); `std::span` and `std::vector` take any length. A list of lists is the inner type's own list constructor (`Shape s = {{1, 2}, {3}};`) |
 | copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
 | `opImplCast`, `opCast` | between a reference type and a public base (virtual too) of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
@@ -98,7 +99,7 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 its message callback says why.
 
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
-member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type,
+member: it is reached through methods; `std::initializer_list` and `std::span` only as a list constructor's parameter), a vector of reference types, list patterns other than `{repeat E}` (a fixed tuple such as `{repeat {string, int}}`, or `?` elements), a `std::initializer_list` constructor given more than `NFCASBIND_LIST_MAX` values, pointer parameters to anything but a reference type,
 a script interface and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
 C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
 virtual base, and references the collector would have to find in other containers or in a `std::function` (a
@@ -122,7 +123,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds seven programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds eight programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -146,7 +147,11 @@ free operator, a funcdef and a base class, an unnamed namespace; a diamond of vi
 as accessors, its methods and counting through wrappers, and handle casts to and from it.
 `tests/angelscript/cycles.cpp` (`cycles.expected.txt`): garbage collected types (`gc_counted`, a derived one, one with its
 own counting and `enum_refs`) in cycles the script drops (two nodes, a node and itself, a parent and its children through a
-private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps.
+private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps. `tests/angelscript/lists.cpp` (`lists.expected.txt`):
+list initialization of value types and reference types (a counted one, a garbage collected one from a list of its own
+handles in a cycle) from `std::initializer_list`, `std::span` and `std::vector` constructors, of `int`, `int8`, `double`,
+an enum, `string` and a registered value class, empty lists, a list of lists, a global initialized from a list, sixteen
+values and seventeen (a script exception).
 `tests/angelscript/behaviors.cpp` (`behaviors.expected.txt`): a script interface of four methods (`int`, `std::string`
 from a `const` one, a value class in and out, `void`) implemented by three script classes, passed to host functions as
 `Behavior *` (and null), `const Behavior &`, `Behavior &`, `std::unique_ptr<Behavior>` and `std::shared_ptr<Behavior>`, three

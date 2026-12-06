@@ -155,10 +155,9 @@ At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 48
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
 and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
 
-`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
-Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
-Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
-lowered). A builtin method's name raises NotImplementedError.
+`to_enum` and `enum_for` construct the linked Ruby Enumerator when available. Without it, they eagerly collect
+the values yielded by a program method into an Array. Calls to the fallback support up to 14 fixed positional
+arguments and no block or keywords.
 
 ### Discourse census
 
@@ -272,6 +271,13 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+
+`Proc#parameters`, `Proc#lambda?` and the other parameter queries (see "Blocks"; one census run before and after): 15156
+refusals in 5153 functions before, 15150 in 5152 after (mruby core 1024 to 1018: the five `parameters` calls of
+`lib/service/` and `lib/route_matcher.rb`, whose `ordinary_params_allowed?` now lowers whole, and `lambda?` in
+`lib/validators/stripped_length_validator.rb`; route_matcher's is `request.parameters`, a Rails request's, which the closed
+world answers with NoMethodError as for any other builtin name on a value it does not have); 183 files without a refusal either way. The census had no `proc` or `arity` refusal
+left. The `each_with_index` Enumerator fix changes no refusal (it was a wrong result, not a refusal).
 
 Then the last two own forms and the one file the emitter did not compile: a rescue around a `begin ... ensure`
 (`lib/backup_restore/creator.rb`'s add_path_to_archive; the ensure's host, see "Ensure with rescues"), a class opened in a
@@ -683,11 +689,10 @@ and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks cla
 and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
 against the pinned interpreter.
 
-Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. A method's single `rescue` or `ensure` clause is lowered as a protected region (see the rescue paragraph below); a
-`ensure` clause runs on the body's normal exit and on a return out of it, and re-raises the body's error. Catch tables
-with several handlers, and blocks or class bodies, remain refused, as do exception instances and the wider exception
-API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+Exceptions with the default initializer can be constructed with no message, a
+String, or nil. Specialized NameError and SystemCallError initializers and
+non-String message conversions remain unsupported. Class raises still refuse
+custom construction and formatting hooks.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -1508,6 +1513,20 @@ lowered; `==` and Hash keys compare the receiver (identity) and the body, so opt
 Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was equal to any Proc). Tests:
 `method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
 
+`Proc#arity`, `Proc#parameters`, `Proc#lambda?`, `Method#arity` and `Method#parameters` (`mrbbc_proc_query`) read the
+parameter lists of the program's blocks and methods, which the lowering writes as two data items when the program makes
+one of these calls (`param_shapes_data`: `mrbbc_blk_shapes`, a line per block number, `mrbbc_meth_shapes`, a line per
+method number; each line `L` for a lambda's or a method's, `P` for a proc's, then the kind and name of each parameter
+from the ENTER's aspec and the local names, the keywords from the body's KARG and KEY_P). The arity is CRuby's: min is
+the required parameters plus one for any required keyword, max the required and optional ones plus one for any keyword,
+unlimited with a rest; a lambda or a method gives min when min == max, a proc min when max is limited, else -min-1
+(`proc { |x = 1| }` is 0, `lambda { |x = 1| }` -1). A proc lists its required parameters as `:opt`; an anonymous `*`,
+`**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
+strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
+`[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
+`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+output, `.want`).
+
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
 - `SSENDB a b c` is a self call with the block R[a+n+1] (see "Methods"; `blk` is that register, or nil for SSEND).
@@ -2046,6 +2065,20 @@ CRuby's where the pinned mruby differs or has no such method):
   `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
   before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+- The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
+  `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
+  index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,
+  `find_index`, `count`, `all?`, `any?`, `none?`, `one?`, `take_while` and `uniq` yield them as several values (a `|x|`
+  block gets the element, `|*x|` both, a lambda of one parameter raises ArgumentError), where `select`, `reject`, `find`,
+  `sort_by`, `group_by`, `each_with_object`, `inject`, ... pack them into the pair (as an Array's yield does). The Array
+  is marked (`GCHdr.multi`: an each_with_index's pairs, or to_enum's values when every yield gave two or more), and the
+  first group's iterators on a marked Array (`mrbbc_iter`'s map, each, flat_map, filter_map, any?, all? and take_while,
+  `mrbbc_blk_misc`'s count, none? and uniq, `mrbbc_find_index_blk`) wrap the block in a spreading closure
+  (`enum_multi_block`; `Clo.spread`), whose yield hands the pair's items to the block as its arguments. `each` gives the
+  elements (each_with_index's receiver, an equal Array); `to_a` gives an unmarked copy. Before, `%w[x y].each_with_index.map
+  { |x| x }` gave the pairs (CRuby: `["x", "y"]`). `enum_multi_values.rb`, `rterr/enum_multi_lambda.rb` (CRuby's output,
+  `.want`). The other blockless forms (`each_slice`, `each_char`, the fused `with_index`) yield one value or yield the two
+  already.
 
 The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
 
