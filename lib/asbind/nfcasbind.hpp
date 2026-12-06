@@ -17,9 +17,10 @@
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
 // script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
-// gives an overload without it. Members whose types have no script spelling (other pointers, char, other containers) are left
-// out. See docs/notes/reflection.md for what is mapped and what is not, and for the
-// EDG gaps the code below works around.
+// gives an overload without it. Namespaces in the bound one are script namespaces of their names; a virtual base's members go
+// through wrappers (its fields as property accessors). Members whose types have no script spelling (other pointers, char,
+// other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the
+// code below works around.
 #pragma once
 
 #include <angelscript.h>
@@ -120,8 +121,24 @@ consteval std::string script_name(info r)
   return std::string(identifier_of(r));
 }
 
+// a namespace's path from the global one ("game::geo"): an unnamed namespace adds nothing (its members are bound
+// with those of the namespace around it)
+consteval std::string namespace_path(info ns)
+{
+  std::string p;
+  for (; ns != ^^:: && has_parent(ns); ns = parent_of(ns)) {
+    if (!has_identifier(ns)) continue;
+    p = p.empty() ? std::string(identifier_of(ns)) : std::string(identifier_of(ns)) + "::" + p;
+  }
+  return p;
+}
+
 // the script name of a class or enum as a declaration refers to it: one declared in a class is Class::Name (registered in
 // the namespace named after the class). A private or protected one is not registered (""); neither is an unnamed one.
+// A class or enum of a namespace is "\x01<its namespace path>\x02Name": the registration (qualify) makes that the script
+// namespace the type is in when the namespace is under the one bind_namespace binds (bind_namespace<^^game> binds game::geo
+// into the script namespace geo), or the plain name otherwise (as the engine finds it in the default namespace or one around
+// it).
 consteval std::string type_name(info t)
 {
   if (!has_identifier(t)) return "";
@@ -131,7 +148,19 @@ consteval std::string type_name(info t)
     if (p.empty()) return "";
     return p + "::" + script_name(t);
   }
+  if (has_parent(t) && is_namespace(parent_of(t))) return "\x01" + namespace_path(parent_of(t)) + "\x02" + script_name(t);
   return script_name(t);
+}
+
+// s without the namespace paths of type_name
+consteval std::string unqualified(std::string s)
+{
+  std::string o;
+  for (std::size_t i = 0; i < s.size(); i++) {
+    if (s[i] == '\x01') i = s.find('\x02', i);
+    else o += s[i];
+  }
+  return o;
 }
 
 // a declaration of the standard library (std, or an inline namespace of it): no script type but the mapped ones
@@ -244,7 +273,7 @@ consteval std::string funcdef(info t, bool name)
   // a part of the name for each type: its base type, with _in or _out for a reference (int, const int &in and int &out are
   // different signatures to the script); a namespace or class qualifier's :: becomes _
   auto word = [](info ty, std::string spelled) {
-    std::string b = base_type(dealias(remove_cv(remove_reference(ty)))), o;
+    std::string b = unqualified(base_type(dealias(remove_cv(remove_reference(ty))))), o;
     if (b.empty()) b = spelled;
     for (char ch : b) o += (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ? ch : '_';
     if (is_lvalue_reference_type(ty) || is_rvalue_reference_type(ty)) o += is_mutable_ref(ty) ? "_out" : "_in";
@@ -437,20 +466,35 @@ consteval std::vector<info> all_members(info t)
   for (info m : members_of(t, all())) v.push_back(m);
   std::size_t own = v.size();
   for (info b : bases_of(t, all())) {
-    if (!is_public(b) || is_virtual(b)) continue;
+    if (!is_public(b)) continue;
     for (info m : all_members(type_of(b))) {
       if (is_special_member_function(m) || is_constructor(m) || is_type(m)) continue;
       bool hidden = false;
       if (is_function(m))
         for (std::size_t i = 0; i < own; i++)
           if (is_function(v[i]) && same_name(v[i], m)) hidden = true;
+      // a virtual base's members come once however many bases share it (a diamond)
+      for (std::size_t i = own; i < v.size(); i++)
+        if (v[i] == m) hidden = true;
       if (!hidden) v.push_back(m);
     }
   }
   return v;
 }
 
-// the offset of the data member m (of t or of a public non-virtual base of it) in t, or -1
+// whether a member of owner is reached from t through public non-virtual bases only: then its offset is fixed and a
+// member function pointer of owner converts to one of t. Through a virtual base it is not (a field is a pair of property
+// accessors, a method goes through a wrapper called with the object first).
+consteval bool nonvirtual_path(info t, info owner)
+{
+  if (dealias(t) == dealias(owner)) return true;
+  for (info b : bases_of(t, all()))
+    if (is_public(b) && !is_virtual(b) && nonvirtual_path(type_of(b), owner)) return true;
+  return false;
+}
+consteval bool via_virtual(info t, info m) { return !nonvirtual_path(t, parent_of(m)); }
+
+// the offset of the data member m (of t or of a public non-virtual base of it) in t, or -1 (through a virtual base)
 consteval long field_offset(info t, info m)
 {
   if (parent_of(m) == t) return (long)offset_of(m).bytes;
@@ -720,6 +764,13 @@ template <class T, info F, std::size_t... I> struct prefix_method<T, F, std::ind
   }
 };
 
+// the field M of a virtual base of T, as property accessors called with the object first (get_x, set_x)
+template <class T, info M> struct field_access {
+  using F = typename[:remove_cv(type_of(M)):];
+  static F get(T *s) { return s->[:M:]; }
+  static void set(T *s, F v) { s->[:M:] = v; }
+};
+
 // a postfix ++ or -- (whose int parameter the script form has not), called with the object first
 template <auto F, class P = std::remove_const_t<decltype(F)>> struct postfix;
 template <auto F, class C, class R> struct postfix<F, R (C::*)(int)> {
@@ -774,6 +825,48 @@ struct counter {
   void operator()(int r) { if (r < 0) failed++; }
 };
 
+// the namespace bind_namespace binds (its path) and the script namespace it binds it into, while it does (path is null
+// otherwise)
+struct bound_root {
+  const char *path = nullptr;
+  std::string script;
+};
+inline thread_local bound_root root;
+
+// a declaration or type name of type_name's with each type of a namespace under the bound one qualified by its script
+// namespace in full ("geo::Point", "app::geo::Point" when bound into app: the engine resolves a qualified name from the global
+// namespace, not from the default one), and other types by their plain name. In a template argument (array<Point>) the
+// name stays plain: the engine's declarations take no qualified subtype there.
+struct qualify {
+  std::string s;
+  qualify(const char *d)
+  {
+    int depth = 0;
+    for (const char *p = d; *p; p++) {
+      if (*p == '<') depth++;
+      if (*p == '>') depth--;
+      if (*p != '\x01') {
+        s += *p;
+        continue;
+      }
+      const char *end = p + 1;
+      while (*end != '\x02') end++;
+      std::string_view path(p + 1, end - p - 1), r = root.path ? std::string_view(root.path) : std::string_view();
+      p = end;
+      if (depth > 0 || !root.path) continue;
+      std::string_view rel;
+      if (path == r) rel = "";
+      else if (r.empty()) rel = path;
+      else if (path.size() > r.size() && path.starts_with(r) && path.substr(r.size(), 2) == "::") rel = path.substr(r.size() + 2);
+      else continue;
+      std::string q = root.script;
+      if (!rel.empty()) q += (q.empty() ? "" : "::") + std::string(rel);
+      if (!q.empty()) s += q + "::";
+    }
+  }
+  operator const char *() const { return s.c_str(); }
+};
+
 // the default namespace with `sub` appended, for the duration of a registration
 struct in_namespace {
   asIScriptEngine *e;
@@ -803,7 +896,7 @@ template <info F> void bind_funcdefs(asIScriptEngine *e, counter &c)
     if constexpr (is_callback(type_of(p)) && !funcdef(type_of(p), true).empty()) {
       static constexpr const char *n = cstr(funcdef(type_of(p), true));
       static constexpr const char *d = cstr(funcdef(type_of(p), false));
-      if (!has_funcdef(e, n)) c(e->RegisterFuncdef(d));
+      if (!has_funcdef(e, n)) c(e->RegisterFuncdef(qualify(d)));
     }
   }
 }
@@ -812,13 +905,13 @@ template <info F> void bind_function(asIScriptEngine *e, counter &c)
 {
   bind_funcdefs<F>(e, c);
   constexpr const char *d = cstr(declaration(F, script_name(F), false, 0));
-  if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:F:]>::call), asCALL_CDECL));
-  else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(d, asFUNCTION(&[:F:]), asCALL_CDECL));
+  if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&conv_call<&[:F:]>::call), asCALL_CDECL));
+  else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&[:F:]), asCALL_CDECL));
   if constexpr (d[0] != '\0') {
     // f(a, b = 1): also f(a)
     template for (constexpr int k : std::define_static_array(default_counts(F))) {
       static constexpr const char *dk = cstr(declaration(F, script_name(F), false, 0, k));
-      c(e->RegisterGlobalFunction(dk, asFUNCTION((&prefix_call<F, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+      c(e->RegisterGlobalFunction(qualify(dk), asFUNCTION((&prefix_call<F, std::make_index_sequence<k>>::call)), asCALL_CDECL));
     }
   }
 }
@@ -842,11 +935,11 @@ template <info F> void bind_operator(asIScriptEngine *e, counter &c)
     if constexpr (first != info{}) {
       static constexpr const char *t = cstr(base_type(first));
       static constexpr const char *d = cstr(declaration(F, std::string(base), false, 1));
-      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(t, d, asFUNCTION(&obj_first<&[:F:]>::call), asCALL_CDECL_OBJFIRST));
+      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), asFUNCTION(&obj_first<&[:F:]>::call), asCALL_CDECL_OBJFIRST));
     } else if constexpr (n == 2 && operand_class(parameters_of(F)[1]) != info{}) {
       static constexpr const char *t = cstr(base_type(operand_class(parameters_of(F)[1])));
       static constexpr const char *d = cstr(declaration(F, std::string(base) + "_r", false, 2));
-      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(t, d, asFUNCTION(&obj_last<&[:F:]>::call), asCALL_CDECL_OBJLAST));
+      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), asFUNCTION(&obj_last<&[:F:]>::call), asCALL_CDECL_OBJLAST));
     }
   }
 }
@@ -860,7 +953,7 @@ template <info V> void bind_variable(asIScriptEngine *e, counter &c)
     static constexpr const char *d =
         cstr((is_const_type(t) ? std::string("const ") : std::string()) + (property_type(t).empty() ? base_type(t) : property_type(t)) +
              " " + script_name(V));
-    c(e->RegisterGlobalProperty(d, const_cast<void *>(static_cast<const void *>(&[:V:]))));
+    c(e->RegisterGlobalProperty(qualify(d), const_cast<void *>(static_cast<const void *>(&[:V:]))));
   }
 }
 // a public enum or class declared in the class T (not T's injected name): registered in the namespace named after T
@@ -902,11 +995,17 @@ template <class T> int bind_type_name(asIScriptEngine *e)
   if constexpr (type_kind(self<T>()) == 1) {
     constexpr info add = method_named(self<T>(), "add_ref", "AddRef");
     constexpr info rel = method_named(self<T>(), "release", "Release");
-    if constexpr (add != info{} && rel != info{}) {
+    if constexpr (add != info{} && rel != info{} && (via_virtual(self<T>(), add) || via_virtual(self<T>(), rel))) {
+      // in a virtual base
+      constexpr auto a = &prefix_method<T, add, std::index_sequence<>>::call;
+      constexpr auto r = &prefix_method<T, rel, std::index_sequence<>>::call;
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", asFUNCTION(a), asCALL_CDECL_OBJFIRST));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", asFUNCTION(r), asCALL_CDECL_OBJFIRST));
+    } else if constexpr (add != info{} && rel != info{}) {
       constexpr typename rebind<T, std::remove_const_t<decltype(&[:add:])>>::type a = &[:add:];
       constexpr typename rebind<T, std::remove_const_t<decltype(&[:rel:])>>::type r = &[:rel:];
-      c(e->RegisterObjectBehaviour(n, asBEHAVE_ADDREF, "void f()", asSMethodPtr<sizeof(a)>::Convert(a), asCALL_THISCALL));
-      c(e->RegisterObjectBehaviour(n, asBEHAVE_RELEASE, "void f()", asSMethodPtr<sizeof(r)>::Convert(r), asCALL_THISCALL));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", asSMethodPtr<sizeof(a)>::Convert(a), asCALL_THISCALL));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", asSMethodPtr<sizeof(r)>::Convert(r), asCALL_THISCALL));
     } else {
       c(-1); // a counted reference type needs add_ref() and release()
     }
@@ -933,20 +1032,20 @@ template <class T> int bind_members(asIScriptEngine *e)
   if constexpr (kind == 0 && !pod) {
     if constexpr (std::is_copy_constructible_v<T>) {
       static constexpr const char *d = cstr("void f(const " + std::string(tname) + " &in)");
-      c(e->RegisterObjectBehaviour(tname, asBEHAVE_CONSTRUCT, d, asFUNCTION(&copy_construct<T>), asCALL_CDECL_OBJFIRST));
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), asFUNCTION(&copy_construct<T>), asCALL_CDECL_OBJFIRST));
     }
-    c(e->RegisterObjectBehaviour(tname, asBEHAVE_DESTRUCT, "void f()", asFUNCTION(&destruct<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_DESTRUCT, "void f()", asFUNCTION(&destruct<T>), asCALL_CDECL_OBJFIRST));
     if constexpr (std::is_copy_assignable_v<T>) {
       static constexpr const char *d = cstr(std::string(tname) + " &opAssign(const " + tname + " &in)");
-      c(e->RegisterObjectMethod(tname, d, asMETHODPR(T, operator=, (const T &), T &), asCALL_THISCALL));
+      c(e->RegisterObjectMethod(qualify(tname), qualify(d), asMETHODPR(T, operator=, (const T &), T &), asCALL_THISCALL));
     }
   }
   if constexpr (kind == 0 && std::three_way_comparable<T>) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
-    c(e->RegisterObjectMethod(tname, d, asFUNCTION(&compare<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&compare<T>), asCALL_CDECL_OBJFIRST));
   } else if constexpr (kind == 0 && requires(const T &a) { { a < a } -> std::convertible_to<bool>; }) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
-    c(e->RegisterObjectMethod(tname, d, asFUNCTION(&compare_less<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&compare_less<T>), asCALL_CDECL_OBJFIRST));
   }
 
   // the classes declared in T: their members, in T's namespace
@@ -959,8 +1058,18 @@ template <class T> int bind_members(asIScriptEngine *e)
 
   [:expand(all_fields(self<T>())):] >> [&]<info m> {
     if constexpr (is_public(m) && !skipped(m) && !is_bit_field(m) && !property_type(type_of(m)).empty()) {
-      static constexpr const char *d = cstr(property_type(type_of(m)) + " " + script_name(m));
-      c(e->RegisterObjectProperty(tname, d, (int)field_offset(self<T>(), m)));
+      if constexpr (field_offset(self<T>(), m) >= 0) {
+        static constexpr const char *d = cstr(property_type(type_of(m)) + " " + script_name(m));
+        c(e->RegisterObjectProperty(qualify(tname), qualify(d), (int)field_offset(self<T>(), m)));
+      } else if constexpr (std::is_copy_constructible_v<typename[:remove_cv(type_of(m)):]>) {
+        // in a virtual base: no fixed offset, so accessors (by value; none to set a const one)
+        static constexpr const char *g = cstr(property_type(remove_cv(type_of(m))) + " get_" + script_name(m) + "() const property");
+        c(e->RegisterObjectMethod(qualify(tname), qualify(g), asFUNCTION((&field_access<T, m>::get)), asCALL_CDECL_OBJFIRST));
+        if constexpr (!is_const_type(type_of(m)) && std::is_copy_assignable_v<typename[:type_of(m):]>) {
+          static constexpr const char *st = cstr("void set_" + script_name(m) + "(" + property_type(type_of(m)) + ") property");
+          c(e->RegisterObjectMethod(qualify(tname), qualify(st), asFUNCTION((&field_access<T, m>::set)), asCALL_CDECL_OBJFIRST));
+        }
+      }
     }
   };
 
@@ -975,21 +1084,21 @@ template <class T> int bind_members(asIScriptEngine *e)
           if constexpr (d[0] != '\0') bind_funcdefs<m>(e, c);
           if constexpr (d[0] != '\0' && kind == 0) {
             constexpr auto wrap = [:substitute(^^detail::construct, params_after(self<T>(), m)):];
-            c(e->RegisterObjectBehaviour(tname, asBEHAVE_CONSTRUCT, d, asFUNCTION(wrap), asCALL_CDECL_OBJFIRST));
+            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), asFUNCTION(wrap), asCALL_CDECL_OBJFIRST));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, "", true, 0, k));
               constexpr auto wk = [:substitute(^^detail::construct, params_after(self<T>(), m, k)):];
-              c(e->RegisterObjectBehaviour(tname, asBEHAVE_CONSTRUCT, dk, asFUNCTION(wk), asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(dk), asFUNCTION(wk), asCALL_CDECL_OBJFIRST));
             }
           } else if constexpr (d[0] != '\0') {
             // a factory: the same parameters, returning the new object (counted once by its constructor)
             static constexpr const char *fd = cstr(std::string(tname) + "@ f" + std::string(d).substr(6));
             constexpr auto wrap = [:substitute(^^detail::make, params_after(self<T>(), m)):];
-            c(e->RegisterObjectBehaviour(tname, asBEHAVE_FACTORY, fd, asFUNCTION(wrap), asCALL_CDECL));
+            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fd), asFUNCTION(wrap), asCALL_CDECL));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *fk = cstr(std::string(tname) + "@ f" + declaration(m, "", true, 0, k).substr(6));
               constexpr auto wk = [:substitute(^^detail::make, params_after(self<T>(), m, k)):];
-              c(e->RegisterObjectBehaviour(tname, asBEHAVE_FACTORY, fk, asFUNCTION(wk), asCALL_CDECL));
+              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fk), asFUNCTION(wk), asCALL_CDECL));
             }
           }
         }
@@ -998,9 +1107,9 @@ template <class T> int bind_members(asIScriptEngine *e)
         // postfix: T opPostInc(), through a wrapper passing the int
         static constexpr const char *d =
             cstr(return_type(return_type_of(m)) + (operator_of(m) == op_plus_plus ? " opPostInc()" : " opPostDec()"));
-        if constexpr (!return_type(return_type_of(m)).empty()) {
+        if constexpr (!return_type(return_type_of(m)).empty() && !via_virtual(self<T>(), m)) {
           constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
-          c(e->RegisterObjectMethod(tname, d, asFUNCTION(&postfix<fp>::call), asCALL_CDECL_OBJFIRST));
+          c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&postfix<fp>::call), asCALL_CDECL_OBJFIRST));
         }
       } else if constexpr (!is_special_member_function(m)) {
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
@@ -1010,22 +1119,33 @@ template <class T> int bind_members(asIScriptEngine *e)
             // engine's current default namespace
             in_namespace ns(e, tname);
             bind_funcdefs<m>(e, c);
-            if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:m:]>::call), asCALL_CDECL));
-            else c(e->RegisterGlobalFunction(d, asFUNCTION(&[:m:]), asCALL_CDECL));
+            if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&conv_call<&[:m:]>::call), asCALL_CDECL));
+            else c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&[:m:]), asCALL_CDECL));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
-              c(e->RegisterGlobalFunction(dk, asFUNCTION((&prefix_call<m, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+              c(e->RegisterGlobalFunction(qualify(dk), asFUNCTION((&prefix_call<m, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+            }
+          } else if constexpr (via_virtual(self<T>(), m)) {
+            // a method of a virtual base: called on T through a wrapper (with T * first), with its default-argument
+            // overloads the same way
+            bind_funcdefs<m>(e, c);
+            constexpr auto w = &prefix_method<T, m, std::make_index_sequence<parameters_of(m).size()>>::call;
+            c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(w), asCALL_CDECL_OBJFIRST));
+            template for (constexpr int k : std::define_static_array(default_counts(m))) {
+              static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
+                                        asCALL_CDECL_OBJFIRST));
             }
           } else {
             bind_funcdefs<m>(e, c);
             constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
             if constexpr (needs_conversion(m))
-              c(e->RegisterObjectMethod(tname, d, asFUNCTION(&conv_call<fp>::call), asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&conv_call<fp>::call), asCALL_CDECL_OBJFIRST));
             else
-              c(e->RegisterObjectMethod(tname, d, asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(d), asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
-              c(e->RegisterObjectMethod(tname, dk, asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
+              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
                                         asCALL_CDECL_OBJFIRST));
             }
           }
@@ -1034,19 +1154,19 @@ template <class T> int bind_members(asIScriptEngine *e)
     }
   };
 
-  // a reference type's handle converts to the handle of a public base that is a reference type of the same kind
-  // (`Entity@ e = monster;`), and back with cast<Monster>(e) when the base is polymorphic
+  // a reference type's handle converts to the handle of a public base (virtual too) that is a reference type of the same
+  // kind (`Entity@ e = monster;`), and back with cast<Monster>(e) when the base is polymorphic
   if constexpr (kind != 0) {
     [:expand(bases_of(self<T>(), all())):] >> [&]<info b> {
       constexpr info bt = type_of(b);
-      if constexpr (is_public(b) && !is_virtual(b) && type_kind(bt) == kind && !base_type(bt).empty()) {
+      if constexpr (is_public(b) && type_kind(bt) == kind && !base_type(bt).empty()) {
         using B = typename[:bt:];
         static constexpr const char *bn = cstr(base_type(bt));
         static constexpr const char *up = cstr(std::string(bn) + (kind == 1 ? "@+" : "@") + " opImplCast()");
-        c(e->RegisterObjectMethod(tname, up, asFUNCTION((&upcast<T, B>)), asCALL_CDECL_OBJFIRST));
+        c(e->RegisterObjectMethod(qualify(tname), qualify(up), asFUNCTION((&upcast<T, B>)), asCALL_CDECL_OBJFIRST));
         if constexpr (std::is_polymorphic_v<B>) {
           static constexpr const char *down = cstr(std::string(tname) + (kind == 1 ? "@+" : "@") + " opCast()");
-          c(e->RegisterObjectMethod(bn, down, asFUNCTION((&downcast<B, T>)), asCALL_CDECL_OBJFIRST));
+          c(e->RegisterObjectMethod(qualify(bn), qualify(down), asFUNCTION((&downcast<B, T>)), asCALL_CDECL_OBJFIRST));
         }
       }
     };
@@ -1056,20 +1176,31 @@ template <class T> int bind_members(asIScriptEngine *e)
 
 template <class T> int bind_type(asIScriptEngine *e) { return bind_type_name<T>(e) + bind_members<T>(e); }
 
-// every enum, class (with a name, not skipped), free function, free operator and variable of the namespace NS, into the
-// engine's current default namespace (SetDefaultNamespace)
-template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
+namespace detail {
+// a namespace declared in a namespace being bound (not an alias, not skipped): bound with it, into the script namespace of
+// its name (an unnamed one into the same one)
+consteval bool child_namespace(info m) { return is_namespace(m) && !is_namespace_alias(m) && !skipped(m); }
+
+// a namespace's names (enums, classes and theirs), in its namespaces too
+template <info NS> void bind_namespace_names(asIScriptEngine *e, counter &c)
 {
-  using namespace std::meta;
-  using namespace detail;
-  counter c;
-  // names first, so that members can use any class of the namespace
   [:expand(members_of(NS, all())):] >> [&]<info m> {
     if constexpr (is_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m)) {
       if constexpr (is_enum_type(m)) c.failed += bind_enum<typename[:m:]>(e);
       else if constexpr (is_class_type(m) && is_complete_type(m)) c.failed += bind_type_name<typename[:m:]>(e);
+    } else if constexpr (child_namespace(m) && has_identifier(m)) {
+      static constexpr const char *n = cstr(std::string(identifier_of(m)));
+      in_namespace ns(e, n);
+      bind_namespace_names<m>(e, c);
+    } else if constexpr (child_namespace(m)) {
+      bind_namespace_names<m>(e, c);
     }
   };
+}
+
+// then the members of its classes, its functions, operators and variables
+template <info NS> void bind_namespace_members(asIScriptEngine *e, counter &c)
+{
   [:expand(members_of(NS, all())):] >> [&]<info m> {
     if constexpr (is_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m) && is_class_type(m) && is_complete_type(m))
       c.failed += bind_members<typename[:m:]>(e);
@@ -1078,7 +1209,32 @@ template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
       else bind_function<m>(e, c);
     } else if constexpr (is_variable(m) && !skipped(m) && !is_template(m) && has_identifier(m))
       bind_variable<m>(e, c);
+    else if constexpr (child_namespace(m) && has_identifier(m)) {
+      static constexpr const char *n = cstr(std::string(identifier_of(m)));
+      in_namespace ns(e, n);
+      bind_namespace_members<m>(e, c);
+    } else if constexpr (child_namespace(m)) {
+      bind_namespace_members<m>(e, c);
+    }
   };
+}
+} // namespace detail
+
+// every enum, class (with a name, not skipped), free function, free operator and variable of the namespace NS, into the
+// engine's current default namespace (SetDefaultNamespace), and those of the namespaces in NS into the script namespaces of
+// their names under it (NS::geo::Point is geo::Point)
+template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
+{
+  using namespace std::meta;
+  using namespace detail;
+  counter c;
+  static constexpr const char *path = cstr(namespace_path(NS));
+  bound_root prev = root;
+  root = {path, e->GetDefaultNamespace()};
+  // names first, so that members can use any class of the namespaces
+  bind_namespace_names<NS>(e, c);
+  bind_namespace_members<NS>(e, c);
+  root = prev;
   return c.failed;
 }
 

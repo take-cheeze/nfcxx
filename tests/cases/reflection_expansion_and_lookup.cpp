@@ -6,7 +6,8 @@
 // type template argument written as a splice, has_parent of a namespace, a consteval call as the argument of another
 // consteval call in a lambda (which must not make the lambda an immediate function), template_of of an instance of a
 // partial specialization (the primary template), and a ?: of class prvalues initializing a variable in a constant
-// evaluation (a constructor's pointer into the object must not expire with the full-expression).
+// evaluation (a constructor's pointer into the object must not expire with the full-expression), and a consteval call as
+// the argument of another in a consteval function (not an error left over for the next elided copy constructor).
 #include <meta>
 #include <array>
 #include <functional>
@@ -56,6 +57,17 @@ static_assert(template_of(^^Box<int *>) == ^^Box && template_arguments_of(^^Box<
 std::function<int(int)> callback;
 static_assert(template_of(dealias(^^std::function<int(int)>)) == ^^std::function);
 
+// a consteval function whose consteval call has a consteval call (on its parameter) for an argument, then a class whose
+// constructor copies a class parameter into a member
+consteval bool a_class(info t) { return is_class_type(t); }
+consteval bool returns_class(info f) { return !is_constructor(f) && a_class(return_type_of(f)); }
+struct Holder {
+  inline static int made = 0;
+  P p;
+  Holder(P q) : p(q) { made++; }
+};
+static_assert(!returns_class(^^grown));
+
 consteval int length(std::string_view s) { return (int)s.size(); }
 consteval std::string spelled(info e) { return std::string(identifier_of(e)); }
 enum Color { red, green, blue };
@@ -96,6 +108,8 @@ int main() {
   int letters = 0, *p = &letters;
   [:expand(enumerators_of(^^Color)):] >> [&]<info e> { *p += length(spelled(e)); };
   if (letters != 12) return 4;                // red green blue
+
+  if (Holder(P{}).p.c != 3 || Holder::made != 1) return 5;
 
   return r + 2;                               // 42
 }
