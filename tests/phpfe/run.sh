@@ -28,9 +28,9 @@ mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 # The reference runs without a php.ini, so its settings are the defaults the runtime follows (display_errors off,
 # precision 14, serialize_precision -1).
-# mbstring and ctype are shared modules on most installs: -n drops them, so they are loaded by name when php has them.
+# mbstring, ctype and iconv are shared modules on most installs: -n drops them, so they are loaded by name when php has them.
 exts=
-for e in mbstring ctype; do
+for e in mbstring ctype iconv; do
   if ! "$php" -n -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null &&
     "$php" -n -d extension=$e -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null; then
     exts="$exts -d extension=$e"

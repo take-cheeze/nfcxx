@@ -58,7 +58,7 @@ if stale "$build/php_lower" "${fe_srcs[@]}"; then
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
 fi
 rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
-  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
+  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
   cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c
   cc -std=c11 -O2 -c -o "$build/phprt_obj.o.tmp.$$" "$src"/runtime/phprt_obj.c

@@ -1871,6 +1871,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_more.inc"
 #include "phprt_builtins_lib.inc"
 #include "phprt_builtins_web.inc"
+#include "phprt_builtins_ext.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r;

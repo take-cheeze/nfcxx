@@ -1,0 +1,1 @@
+- phpfe: about 80 more library functions for whole programs (Laravel, WordPress): error_get_last, iconv, pack/unpack, stat, exec/popen, CSV, the UTF-8 mb_* functions and the declared classes and functions.

@@ -1,0 +1,1353 @@
+/* More of PHP's library, for whole programs (Laravel, WordPress): errors (error_get_last), processes (exec, popen),
+ * file metadata (stat), streams' metadata and contexts, pack/unpack, iconv and the UTF-8 mb_* functions php's
+ * mbstring has, CSV, the declared classes and functions, and smaller string and math functions. Included at the end of
+ * phprt.c; web_builtin's default comes here. */
+
+#include <fnmatch.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
+#include <arpa/inet.h>
+
+PArr *phprt_all_functions(void);
+PArr *phprt_all_constants(void);
+
+/* ---- the last error (error_get_last): set by phprt_user_error when php's own handling reports it */
+static int last_err_type;
+static PStr *last_err_msg;
+static const char *last_err_file;
+static int last_err_line;
+
+void phprt_note_error(int level, const char *msg) {
+  last_err_type = level;
+  last_err_msg = cstr(msg);
+  last_err_file = phprt_file;
+  last_err_line = phprt_line;
+}
+
+static void stat_array(PV *r, const struct stat *st) {
+  PArr *a = new_arr(26);
+  int64_t v[13] = {(int64_t)st->st_dev, (int64_t)st->st_ino, (int64_t)st->st_mode, (int64_t)st->st_nlink,
+                   (int64_t)st->st_uid, (int64_t)st->st_gid, (int64_t)st->st_rdev, (int64_t)st->st_size,
+                   (int64_t)st->st_atime, (int64_t)st->st_mtime, (int64_t)st->st_ctime, (int64_t)st->st_blksize,
+                   (int64_t)st->st_blocks};
+  static const char *names[13] = {"dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
+                                  "ctime", "blksize", "blocks"};
+  for (int i = 0; i < 13; i++) set_long(arr_append(a), v[i]);
+  for (int i = 0; i < 13; i++) set_long(arr_set_cstr(a, names[i]), v[i]);
+  set_parr(r, a);
+}
+
+/* the shell's output of CMD, or NULL when it cannot run; *STATUS its exit status */
+static PStr *run_shell(const char *cmd, int *status, int echo) {
+  fflush(stdout);
+  FILE *f = popen(cmd, "r");
+  if (!f) return NULL;
+  Buf b = {0};
+  char chunk[4096];
+  size_t n;
+  while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) {
+    if (echo) phprt_out(chunk, (int64_t)n);
+    buf_put(&b, chunk, (int64_t)n);
+  }
+  int st = pclose(f);
+  *status = WIFEXITED(st) ? WEXITSTATUS(st) : 255;
+  return buf_str(&b);
+}
+
+/* ---- pack / unpack */
+static int64_t pack_count(const char *f, size_t *i, size_t n, int *star) {
+  *star = 0;
+  if (*i < n && f[*i] == '*') {
+    (*i)++;
+    *star = 1;
+    return -1;
+  }
+  if (*i < n && isdigit((unsigned char)f[*i])) {
+    int64_t c = 0;
+    while (*i < n && isdigit((unsigned char)f[*i])) c = c * 10 + (f[(*i)++] - '0');
+    return c;
+  }
+  return 1;
+}
+
+static void put_int(Buf *b, uint64_t v, int size, int big) {
+  unsigned char t[8];
+  for (int k = 0; k < size; k++) t[big ? size - 1 - k : k] = (unsigned char)(v >> (8 * k));
+  buf_put(b, (const char *)t, size);
+}
+
+static int int_size(char c, int *big) {
+  *big = 0;
+  switch (c) {
+    case 'c': case 'C': return 1;
+    case 's': case 'S': case 'v': return 2;
+    case 'n': *big = 1; return 2;
+    case 'i': case 'I': case 'l': case 'L': case 'V': return 4;
+    case 'N': *big = 1; return 4;
+    case 'q': case 'Q': case 'P': return 8;
+    case 'J': *big = 1; return 8;
+    default: return 0;
+  }
+}
+
+static void do_pack(PV *r, PV *args, int nargs) {
+  PStr *fs = to_str(deref(&args[0]));
+  const char *f = fs->s;
+  size_t n = (size_t)fs->len, i = 0;
+  int ai = 1;
+  Buf b = {0};
+  while (i < n) {
+    char c = f[i++];
+    int star;
+    int64_t cnt = pack_count(f, &i, n, &star);
+    int big;
+    int size = int_size(c, &big);
+    if (c == 'a' || c == 'A' || c == 'Z' || c == 'h' || c == 'H') {
+      if (ai >= nargs) fatalf("ValueError", "Type %c: not enough arguments", c);
+      PStr *s = to_str(deref(&args[ai++]));
+      if (c == 'h' || c == 'H') {
+        int64_t digits = star ? s->len : cnt;
+        if (digits > s->len) digits = s->len;
+        for (int64_t k = 0; k < digits; k += 2) {
+          int hi = 0, lo = 0;
+          for (int half = 0; half < 2; half++) {
+            char ch = k + half < digits ? s->s[k + half] : '0';
+            int v = isdigit((unsigned char)ch) ? ch - '0' : (tolower((unsigned char)ch) - 'a' + 10) & 15;
+            if (half == 0) hi = v; else lo = v;
+          }
+          unsigned char byte = c == 'H' ? (unsigned char)(hi << 4 | lo) : (unsigned char)(lo << 4 | hi);
+          buf_put(&b, (const char *)&byte, 1);
+        }
+        continue;
+      }
+      int64_t len = star ? s->len + (c == 'Z') : cnt;
+      for (int64_t k = 0; k < len; k++) {
+        char ch = k < s->len ? s->s[k] : (c == 'A' ? ' ' : '\0');
+        if (c == 'Z' && k == len - 1) ch = '\0';
+        buf_put(&b, &ch, 1);
+      }
+      continue;
+    }
+    if (c == 'x') {
+      for (int64_t k = 0; k < (star ? 0 : cnt); k++) buf_put(&b, "", 1);
+      continue;
+    }
+    if (c == 'X') {
+      int64_t back = star ? 0 : cnt;
+      b.n = back > b.n ? 0 : b.n - back;
+      continue;
+    }
+    if (c == '@') {
+      int64_t to = star ? b.n : cnt;
+      while (b.n < to) buf_put(&b, "", 1);
+      b.n = to;
+      continue;
+    }
+    if (size || c == 'f' || c == 'g' || c == 'G' || c == 'd' || c == 'e' || c == 'E') {
+      int64_t times = star ? nargs - ai : cnt;
+      for (int64_t k = 0; k < times; k++) {
+        if (ai >= nargs) fatalf("ValueError", "Type %c: too few arguments", c);
+        const PV *v = deref(&args[ai++]);
+        if (size) {
+          put_int(&b, (uint64_t)get_long(v), size, big);
+        } else if (c == 'f' || c == 'g' || c == 'G') {
+          float x = (float)get_double(v);
+          uint32_t u;
+          memcpy(&u, &x, 4);
+          put_int(&b, u, 4, c == 'G');
+        } else {
+          double x = get_double(v);
+          uint64_t u;
+          memcpy(&u, &x, 8);
+          put_int(&b, u, 8, c == 'E');
+        }
+      }
+      continue;
+    }
+    fatalf("ValueError", "pack(): Type %c: unknown format code", c);
+  }
+  if (ai < nargs) warnf("pack(): %d arguments unused", nargs - ai);
+  set_pstr(r, buf_str(&b));
+}
+
+static void do_unpack(PV *r, PV *args, int nargs) {
+  PStr *fs = to_str(deref(&args[0])), *data = to_str(deref(&args[1]));
+  int64_t pos = nargs > 2 ? get_long(deref(&args[2])) : 0;
+  const char *f = fs->s;
+  size_t n = (size_t)fs->len, i = 0;
+  PArr *a = new_arr(4);
+  while (i < n) {
+    char c = f[i++];
+    int star;
+    int64_t cnt = pack_count(f, &i, n, &star);
+    /* the name, up to '/' */
+    size_t ns = i;
+    while (i < n && f[i] != '/') i++;
+    char name[128];
+    snprintf(name, sizeof name, "%.*s", (int)(i - ns), f + ns);
+    if (i < n) i++;
+    int big;
+    int size = int_size(c, &big);
+    if (c == 'a' || c == 'A' || c == 'Z' || c == 'h' || c == 'H') {
+      int64_t len = star ? data->len - pos : cnt;
+      if (c == 'h' || c == 'H') len = star ? (data->len - pos) * 2 : cnt;
+      int64_t bytes = (c == 'h' || c == 'H') ? (len + 1) / 2 : len;
+      if (pos + bytes > data->len) {
+        warnf("unpack(): Type %c: not enough input, need %lld, have %lld", c, (long long)bytes, (long long)(data->len - pos));
+        set_bool(r, 0);
+        return;
+      }
+      Buf b = {0};
+      if (c == 'h' || c == 'H') {
+        static const char hx[] = "0123456789abcdef";
+        for (int64_t k = 0; k < len; k++) {
+          unsigned char byte = (unsigned char)data->s[pos + k / 2];
+          int nib = (k % 2 == 0) == (c == 'H') ? byte >> 4 : byte & 15;
+          buf_put(&b, &hx[nib], 1);
+        }
+      } else {
+        int64_t l = len;
+        const char *s = data->s + pos;
+        if (c == 'Z') {
+          int64_t z = 0;
+          while (z < l && s[z]) z++;
+          l = z;
+        } else if (c == 'A') {
+          while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\0' || s[l - 1] == '\t' || s[l - 1] == '\r' || s[l - 1] == '\n')) l--;
+        }
+        buf_put(&b, s, l);
+      }
+      set_pstr(arr_set_cstr(a, name[0] ? name : "1"), buf_str(&b));
+      pos += bytes;
+      continue;
+    }
+    if (c == 'x') { pos += star ? 0 : cnt; continue; }
+    if (c == 'X') { pos -= star ? 0 : cnt; if (pos < 0) pos = 0; continue; }
+    if (c == '@') { pos = (nargs > 2 ? get_long(deref(&args[2])) : 0) + cnt; continue; }
+    int fsize = size ? size : (c == 'f' || c == 'g' || c == 'G') ? 4 : (c == 'd' || c == 'e' || c == 'E') ? 8 : 0;
+    if (!fsize) fatalf("ValueError", "unpack(): Type %c: unknown format code", c);
+    int64_t times = star ? (data->len - pos) / fsize : cnt;
+    for (int64_t k = 0; k < times; k++) {
+      if (pos + fsize > data->len) {
+        warnf("unpack(): Type %c: not enough input, need %d, have %lld", c, fsize, (long long)(data->len - pos));
+        set_bool(r, 0);
+        return;
+      }
+      const unsigned char *p = (const unsigned char *)data->s + pos;
+      int fbig = size ? big : (c == 'G' || c == 'E');
+      uint64_t u = 0;
+      for (int q = 0; q < fsize; q++) u |= (uint64_t)p[fbig ? fsize - 1 - q : q] << (8 * q);
+      PV v;
+      if (size) {
+        int64_t x = (int64_t)u;
+        if (c == 'c') x = (int8_t)u;
+        else if (c == 's') x = (int16_t)u;
+        else if (c == 'i' || c == 'l') x = (int32_t)u;
+        set_long(&v, x);
+      } else if (fsize == 4) {
+        uint32_t w = (uint32_t)u;
+        float x;
+        memcpy(&x, &w, 4);
+        set_double(&v, x);
+      } else {
+        double x;
+        memcpy(&x, &u, 8);
+        set_double(&v, x);
+      }
+      char key[160];
+      if (times > 1 || star || cnt > 1) snprintf(key, sizeof key, "%s%lld", name, (long long)(k + 1));
+      else snprintf(key, sizeof key, "%s", name[0] ? name : "1");
+      PV kv;
+      set_pstr(&kv, cstr(key));
+      PV nk = norm_key(&kv);
+      *arr_lookup_w(a, &nk) = v;
+      pos += fsize;
+    }
+  }
+  set_parr(r, a);
+}
+
+/* ---- UTF-8 helpers for the mb_* functions */
+/* the display width of code point CP (east asian wide and fullwidth forms count 2), as mb_strwidth */
+static int cp_width(long cp) {
+  if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF && cp != 0x303F) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFE30 && cp <= 0xFE4F) || (cp >= 0xFF00 && cp <= 0xFF60) ||
+      (cp >= 0xFFE0 && cp <= 0xFFE6) || (cp >= 0x1F300 && cp <= 0x1F64F) || (cp >= 0x1F900 && cp <= 0x1F9FF) ||
+      (cp >= 0x20000 && cp <= 0x3FFFD))
+    return 2;
+  return 1;
+}
+
+/* the code points of S (an invalid byte is U+003F, as mbstring's) */
+static long *utf8_points(PStr *s, int64_t *count) {
+  long *cps = xalloc(sizeof(long) * (size_t)(s->len + 1));
+  int64_t n = 0;
+  for (int64_t i = 0; i < s->len;) {
+    int k;
+    long cp = get_utf8((const unsigned char *)s->s + i, s->len - i, &k);
+    if (cp < 0) { cp = '?'; k = 1; }
+    cps[n++] = cp;
+    i += k;
+  }
+  *count = n;
+  return cps;
+}
+
+static PStr *utf8_of_points(const long *cps, int64_t n) {
+  Buf b = {0};
+  char t[4];
+  for (int64_t i = 0; i < n; i++) buf_put(&b, t, put_utf8(t, (unsigned)cps[i]));
+  return buf_str(&b);
+}
+
+/* an encoding iconv and mb_convert_encoding know: 0 UTF-8, 1 ISO-8859-1, 2 ASCII, 3 Windows-1252, -1 none */
+static int enc_of(const char *name, int *ignore, int *translit) {
+  char n[64];
+  size_t k = 0;
+  *ignore = *translit = 0;
+  for (const char *p = name; *p && k < sizeof n - 1; p++) {
+    if (*p == '/') {
+      if (strcasestr(p, "//IGNORE")) *ignore = 1;
+      if (strcasestr(p, "//TRANSLIT")) *translit = 1;
+      break;
+    }
+    if (*p != '-' && *p != '_') n[k++] = (char)toupper((unsigned char)*p);
+  }
+  n[k] = 0;
+  if (!strcmp(n, "UTF8")) return 0;
+  if (!strcmp(n, "ISO88591") || !strcmp(n, "LATIN1") || !strcmp(n, "L1")) return 1;
+  if (!strcmp(n, "ASCII") || !strcmp(n, "USASCII") || !strcmp(n, "US")) return 2;
+  if (!strcmp(n, "WINDOWS1252") || !strcmp(n, "CP1252")) return 3;
+  return -1;
+}
+
+/* S from encoding FROM to TO; NULL when a character cannot be written (unless IGNORE or TRANSLIT, '?') */
+static PStr *convert_enc(PStr *s, int from, int to, int ignore, int translit, int subst) {
+  Buf b = {0};
+  char t[4];
+  for (int64_t i = 0; i < s->len;) {
+    long cp;
+    int k = 1;
+    if (from == 0) {
+      cp = get_utf8((const unsigned char *)s->s + i, s->len - i, &k);
+      if (cp < 0) {
+        if (!ignore && !subst) { free(b.p); return NULL; }
+        k = 1;
+        cp = subst ? '?' : -1;
+      }
+    } else {
+      cp = (unsigned char)s->s[i];
+      if (from == 2 && cp > 0x7F) cp = subst ? '?' : -1;
+    }
+    i += k;
+    if (cp < 0) continue;
+    if (to == 0) {
+      buf_put(&b, t, put_utf8(t, (unsigned)cp));
+    } else {
+      long lim = to == 2 ? 0x7F : 0xFF;
+      if (cp > lim) {
+        if (translit || subst) buf_put(&b, "?", 1);
+        else if (!ignore) { free(b.p); return NULL; }
+        continue;
+      }
+      char ch = (char)cp;
+      buf_put(&b, &ch, 1);
+    }
+  }
+  return buf_str(&b);
+}
+
+
+static void csv_row(Buf *b, PArr *fields, char sep, char enc, const char *esc, const char *eol) {
+  int first = 1;
+  for (int64_t e = 0; e < fields->n; e++) {
+    if (fields->vals[e].tag == PHP_UNDEF) continue;
+    if (!first) buf_put(b, &sep, 1);
+    first = 0;
+    PStr *f = to_str(deref(&fields->vals[e]));
+    int quote = 0;
+    for (int64_t k = 0; k < f->len; k++) {
+      char c = f->s[k];
+      if (c == sep || c == enc || c == '\n' || c == '\r' || c == '\t' || c == ' ' || (*esc && c == *esc)) quote = 1;
+    }
+    if (!quote) { buf_put(b, f->s, f->len); continue; }
+    buf_put(b, &enc, 1);
+    int escaped = 0;
+    for (int64_t k = 0; k < f->len; k++) {
+      char c = f->s[k];
+      if (*esc && c == *esc) escaped = 1;
+      else if (!escaped && c == enc) buf_put(b, &enc, 1);
+      else escaped = 0;
+      buf_put(b, &c, 1);
+    }
+    buf_put(b, &enc, 1);
+  }
+  buf_puts(b, eol);
+}
+
+/* one CSV record of S from *POS (fgetcsv, str_getcsv) */
+static PArr *csv_parse(const char *s, int64_t len, int64_t *pos, char sep, char enc, char esc) {
+  PArr *a = new_arr(4);
+  int64_t i = *pos;
+  for (;;) {
+    Buf f = {0};
+    while (i < len && (s[i] == ' ' || s[i] == '\t') && s[i] != sep) i++;
+    if (i < len && s[i] == enc) {
+      i++;
+      for (;;) {
+        if (i >= len) break;
+        char c = s[i];
+        if (esc && c == esc && i + 1 < len && esc != enc) {
+          buf_put(&f, &s[i], 2);
+          i += 2;
+          continue;
+        }
+        if (c == enc) {
+          if (i + 1 < len && s[i + 1] == enc) {
+            buf_put(&f, &enc, 1);
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        buf_put(&f, &c, 1);
+        i++;
+      }
+      while (i < len && s[i] != sep && s[i] != '\n' && s[i] != '\r') buf_put(&f, &s[i++], 1);
+    } else {
+      while (i < len && s[i] != sep && s[i] != '\n' && s[i] != '\r') buf_put(&f, &s[i++], 1);
+    }
+    set_pstr(arr_append(a), buf_str(&f));
+    if (i < len && s[i] == sep) {
+      i++;
+      continue;
+    }
+    if (i < len && s[i] == '\r') i++;
+    if (i < len && s[i] == '\n') i++;
+    break;
+  }
+  *pos = i;
+  return a;
+}
+
+static char opt_char(PV *args, int nargs, int i, char dflt) {
+  if (nargs <= i) return dflt;
+  PStr *s = to_str(deref(&args[i]));
+  return s->len ? s->s[0] : 0;
+}
+
+static void class_names(PV *r, int want) {
+  PArr *all = phprt_all_classes(), *a = new_arr(64);
+  for (int64_t e = 0; all && e < all->n; e++) {
+    if (all->vals[e].tag != PHP_PTR) continue;
+    PClass *c = ptr_of(&all->vals[e]);
+    int kind = c->flags & PHPCLASS_INTERFACE ? 1 : c->flags & PHPCLASS_TRAIT ? 2 : 0;
+    if (kind != want) continue;
+    if (strstr(c->name->s, "__Phprt")) continue; /* the runtime's own helpers */
+    set_pstr(arr_append(a), c->name);
+  }
+  set_parr(r, a);
+}
+
+int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
+  switch (id) {
+    case B_ERROR_GET_LAST: {
+      if (!last_err_msg) {
+        set_null(r);
+        return 1;
+      }
+      PArr *a = new_arr(4);
+      set_long(arr_set_cstr(a, "type"), last_err_type);
+      set_pstr(arr_set_cstr(a, "message"), last_err_msg);
+      set_pstr(arr_set_cstr(a, "file"), cstr(last_err_file ? last_err_file : ""));
+      set_long(arr_set_cstr(a, "line"), last_err_line);
+      set_parr(r, a);
+      return 1;
+    }
+    case B_ERROR_CLEAR_LAST: last_err_msg = NULL; set_null(r); return 1;
+    case B_ICONV: {
+      PStr *from = to_str(deref(&args[0])), *to = to_str(deref(&args[1])), *s = to_str(deref(&args[2]));
+      int ig1, tr1, ig, tr;
+      int f = enc_of(from->s, &ig1, &tr1), t = enc_of(to->s, &ig, &tr);
+      if (f < 0 || t < 0) {
+        warnf("iconv(): Wrong encoding, conversion from \"%s\" to \"%s\" is not allowed", from->s, to->s);
+        set_bool(r, 0);
+        return 1;
+      }
+      PStr *out = convert_enc(s, f == 3 ? 1 : f, t == 3 ? 1 : t, ig, tr, 0);
+      if (!out) {
+        noticef("iconv(): Detected an illegal character in input string");
+        set_bool(r, 0);
+      } else {
+        set_pstr(r, out);
+      }
+      return 1;
+    }
+    case B_SLEEP: {
+      int64_t s = get_long(deref(&args[0]));
+      if (s < 0) fatalf("ValueError", "sleep(): Argument #1 ($seconds) must be greater than or equal to 0");
+      sleep((unsigned)s);
+      set_long(r, 0);
+      return 1;
+    }
+    case B_ESCAPESHELLARG: {
+      PStr *s = to_str(deref(&args[0]));
+      Buf b = {0};
+      buf_put(&b, "'", 1);
+      for (int64_t i = 0; i < s->len; i++) {
+        if (s->s[i] == '\'') buf_puts(&b, "'\\''");
+        else buf_put(&b, &s->s[i], 1);
+      }
+      buf_put(&b, "'", 1);
+      set_pstr(r, buf_str(&b));
+      return 1;
+    }
+    case B_ESCAPESHELLCMD: {
+      PStr *s = to_str(deref(&args[0]));
+      Buf b = {0};
+      for (int64_t i = 0; i < s->len; i++) {
+        char c = s->s[i];
+        if (strchr("#&;`|*?~<>^()[]{}$\\,\x0A\xFF'\"", c) && c) buf_put(&b, "\\", 1);
+        buf_put(&b, &c, 1);
+      }
+      set_pstr(r, buf_str(&b));
+      return 1;
+    }
+    case B_CLEARSTATCACHE: set_null(r); return 1;
+    case B_SETLOCALE: {
+      /* only the C locale: "0" asks, "", "C" and "POSIX" set it */
+      int ok = 0;
+      for (int i = 1; i < nargs && !ok; i++) {
+        const PV *v = deref(&args[i]);
+        PArr *list = v->tag == PHP_ARRAY ? arr(v) : NULL;
+        int64_t cnt = list ? list->n : 1;
+        for (int64_t e = 0; e < cnt && !ok; e++) {
+          PStr *s = to_str(list ? deref(&list->vals[e]) : v);
+          if (!strcmp(s->s, "0") || !strcmp(s->s, "") || !strcmp(s->s, "C") || !strcmp(s->s, "POSIX")) ok = 1;
+        }
+      }
+      if (ok) set_pstr(r, cstr("C"));
+      else set_bool(r, 0);
+      return 1;
+    }
+    case B_UMASK: {
+      mode_t old = umask(0);
+      umask(nargs > 0 && deref(&args[0])->tag != PHP_NULL ? (mode_t)get_long(deref(&args[0])) : old);
+      set_long(r, old);
+      return 1;
+    }
+    case B_CHDIR: {
+      PStr *d = to_str(deref(&args[0]));
+      if (chdir(d->s) != 0) {
+        warnf("chdir(): %s (errno %d)", strerror(errno), errno);
+        set_bool(r, 0);
+      } else {
+        set_bool(r, 1);
+      }
+      return 1;
+    }
+    case B_SYMLINK:
+    case B_LINK: {
+      PStr *t = to_str(deref(&args[0])), *l = to_str(deref(&args[1]));
+      int rc = id == B_SYMLINK ? symlink(t->s, l->s) : link(t->s, l->s);
+      if (rc != 0) warnf("%s(): %s", id == B_SYMLINK ? "symlink" : "link", strerror(errno));
+      set_bool(r, rc == 0);
+      return 1;
+    }
+    case B_READLINK: {
+      PStr *p = to_str(deref(&args[0]));
+      char buf[4096];
+      ssize_t n = readlink(p->s, buf, sizeof buf);
+      if (n < 0) {
+        warnf("readlink(): %s", strerror(errno));
+        set_bool(r, 0);
+      } else {
+        set_pstr(r, new_str(buf, n));
+      }
+      return 1;
+    }
+    case B_STAT:
+    case B_LSTAT: {
+      PStr *p = to_str(deref(&args[0]));
+      struct stat st;
+      if ((id == B_STAT ? stat(p->s, &st) : lstat(p->s, &st)) != 0) {
+        warnf("%s(): %s failed for %s", id == B_STAT ? "stat" : "lstat", id == B_STAT ? "stat" : "Lstat", p->s);
+        set_bool(r, 0);
+      } else {
+        stat_array(r, &st);
+      }
+      return 1;
+    }
+    case B_FSTAT: {
+      PRes *s = stream_arg(&args[0], "fstat");
+      struct stat st;
+      fflush(s->fp);
+      if (fstat(fileno(s->fp), &st) != 0) set_bool(r, 0);
+      else stat_array(r, &st);
+      return 1;
+    }
+    case B_TMPFILE: {
+      FILE *f = tmpfile();
+      if (!f) set_bool(r, 0);
+      else phprt_new_res(r, f, NULL);
+      return 1;
+    }
+    case B_HRTIME: {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      if (nargs > 0 && phprt_truthy(&args[0])) {
+        set_long(r, (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
+      } else {
+        PArr *a = new_arr(2);
+        set_long(arr_append(a), ts.tv_sec);
+        set_long(arr_append(a), ts.tv_nsec);
+        set_parr(r, a);
+      }
+      return 1;
+    }
+    case B_GC_ENABLE:
+    case B_GC_DISABLE: set_null(r); return 1;
+    case B_GC_ENABLED: set_bool(r, 1); return 1;
+    case B_LEVENSHTEIN: {
+      PStr *a = to_str(deref(&args[0])), *b = to_str(deref(&args[1]));
+      int64_t ins = nargs > 2 ? get_long(deref(&args[2])) : 1, rep = nargs > 3 ? get_long(deref(&args[3])) : 1,
+              del = nargs > 4 ? get_long(deref(&args[4])) : 1;
+      int64_t *row = xalloc(sizeof(int64_t) * (size_t)(b->len + 1));
+      for (int64_t j = 0; j <= b->len; j++) row[j] = j * ins;
+      for (int64_t i = 0; i < a->len; i++) {
+        int64_t prev = row[0];
+        row[0] = (i + 1) * del;
+        for (int64_t j = 0; j < b->len; j++) {
+          int64_t c0 = prev + (a->s[i] == b->s[j] ? 0 : rep);
+          int64_t c1 = row[j + 1] + del, c2 = row[j] + ins;
+          prev = row[j + 1];
+          row[j + 1] = c0 < c1 ? (c0 < c2 ? c0 : c2) : (c1 < c2 ? c1 : c2);
+        }
+      }
+      set_long(r, row[b->len]);
+      free(row);
+      return 1;
+    }
+    case B_ITERATOR_COUNT: {
+      const PV *x = deref(&args[0]);
+      if (x->tag == PHP_ARRAY) {
+        int64_t c = 0;
+        for (int64_t e = 0; e < arr(x)->n; e++) c += arr(x)->vals[e].tag != PHP_UNDEF;
+        set_long(r, c);
+      }
+      else set_long(r, iter_entries(&args[0], "iterator_count", 0)->n);
+      return 1;
+    }
+    case B_ITERATOR_APPLY: {
+      PArr *items = iter_entries(&args[0], "iterator_apply", 0);
+      PCall c;
+      phprt_resolve_callable(&c, &args[1]);
+      PArr *cargs = nargs > 2 && deref(&args[2])->tag == PHP_ARRAY ? arr(deref(&args[2])) : NULL;
+      int64_t n = 0;
+      for (int64_t e = 0; e < items->n; e++) {
+        PV ret;
+        memset(&ret, 0, sizeof ret);
+        PV list;
+        if (cargs) set_parr(&list, cargs);
+        else set_parr(&list, new_arr(0));
+        phprt_call_spread(&c, &ret, &list);
+        n++;
+        if (!phprt_truthy(&ret)) break;
+      }
+      set_long(r, n);
+      return 1;
+    }
+    case B_JSON_VALIDATE: {
+      PV a[1];
+      a[0] = args[0];
+      PV out;
+      memset(&out, 0, sizeof out);
+      json_builtin(B_JSON_DECODE, &out, a, 1);
+      int ok = json_error == 0;
+      set_bool(r, ok);
+      return 1;
+    }
+    case B_BASE_CONVERT: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t from = get_long(deref(&args[1])), to = get_long(deref(&args[2]));
+      if (from < 2 || from > 36) fatalf("ValueError", "base_convert(): Argument #2 ($from_base) must be between 2 and 36 (inclusive)");
+      if (to < 2 || to > 36) fatalf("ValueError", "base_convert(): Argument #3 ($to_base) must be between 2 and 36 (inclusive)");
+      uint64_t v = 0;
+      for (int64_t i = 0; i < s->len; i++) {
+        int c = tolower((unsigned char)s->s[i]);
+        int d = isdigit(c) ? c - '0' : isalpha(c) ? c - 'a' + 10 : 99;
+        if (d >= from) continue;
+        v = v * (uint64_t)from + (uint64_t)d;
+      }
+      char buf[80];
+      int k = 79;
+      buf[k] = 0;
+      do {
+        buf[--k] = "0123456789abcdefghijklmnopqrstuvwxyz"[v % (uint64_t)to];
+        v /= (uint64_t)to;
+      } while (v);
+      set_pstr(r, cstr(buf + k));
+      return 1;
+    }
+    case B_COUNT_CHARS: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t mode = nargs > 1 ? get_long(deref(&args[1])) : 0;
+      int64_t counts[256] = {0};
+      for (int64_t i = 0; i < s->len; i++) counts[(unsigned char)s->s[i]]++;
+      if (mode == 3 || mode == 4) {
+        Buf b = {0};
+        for (int c = 0; c < 256; c++)
+          if ((counts[c] != 0) == (mode == 3)) {
+            char ch = (char)c;
+            buf_put(&b, &ch, 1);
+          }
+        set_pstr(r, buf_str(&b));
+        return 1;
+      }
+      PArr *a = new_arr(256);
+      for (int c = 0; c < 256; c++) {
+        if (mode == 1 && !counts[c]) continue;
+        if (mode == 2 && counts[c]) continue;
+        PV k;
+        set_long(&k, c);
+        set_long(arr_lookup_w(a, &k), counts[c]);
+      }
+      set_parr(r, a);
+      return 1;
+    }
+    case B_STR_GETCSV: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t pos = 0;
+      PArr *a = csv_parse(s->s, s->len, &pos, opt_char(args, nargs, 1, ','), opt_char(args, nargs, 2, '"'),
+                          opt_char(args, nargs, 3, '\\'));
+      if (s->len == 0) {
+        a = new_arr(1);
+        set_null(arr_append(a));
+      }
+      set_parr(r, a);
+      return 1;
+    }
+    case B_FGETCSV: {
+      PRes *res = stream_arg(&args[0], "fgetcsv");
+      char sep = opt_char(args, nargs, 2, ','), enc = opt_char(args, nargs, 3, '"'), esc = opt_char(args, nargs, 4, '\\');
+      /* a record: lines until the quotes balance */
+      Buf line = {0};
+      int c, inq = 0, any = 0;
+      while ((c = fgetc(res->fp)) != EOF) {
+        any = 1;
+        char ch = (char)c;
+        buf_put(&line, &ch, 1);
+        if (ch == enc) inq = !inq;
+        if (ch == '\n' && !inq) break;
+      }
+      if (!any) {
+        set_bool(r, 0);
+        return 1;
+      }
+      int64_t pos = 0;
+      if (line.n == 1 && line.p[0] == '\n') {
+        PArr *a = new_arr(1);
+        set_null(arr_append(a));
+        set_parr(r, a);
+        return 1;
+      }
+      set_parr(r, csv_parse(line.p, line.n, &pos, sep, enc, esc));
+      return 1;
+    }
+    case B_FPUTCSV: {
+      PRes *res = stream_arg(&args[0], "fputcsv");
+      const PV *f = deref(&args[1]);
+      Buf b = {0};
+      char esc[2] = {opt_char(args, nargs, 4, '\\'), 0};
+      PStr *eol = nargs > 5 ? to_str(deref(&args[5])) : cstr("\n");
+      csv_row(&b, f->tag == PHP_ARRAY ? arr(f) : new_arr(0), opt_char(args, nargs, 2, ','), opt_char(args, nargs, 3, '"'), esc, eol->s);
+      size_t w = fwrite(b.p, 1, (size_t)b.n, res->fp);
+      set_long(r, (int64_t)w);
+      free(b.p);
+      return 1;
+    }
+    case B_GET_DECLARED_CLASSES: class_names(r, 0); return 1;
+    case B_GET_DECLARED_INTERFACES: class_names(r, 1); return 1;
+    case B_GET_DECLARED_TRAITS: class_names(r, 2); return 1;
+    case B_GET_DEFINED_FUNCTIONS: {
+      PArr *a = new_arr(2), *internal = new_arr(256), *user = new_arr(16);
+      for (int i = 0; builtin_name(i); i++)
+        if (strncmp(builtin_name(i), "__phprt_", 8)) set_pstr(arr_append(internal), cstr(builtin_name(i)));
+      PArr *fs = phprt_all_functions();
+      for (int64_t e = 0; fs && e < fs->n; e++)
+        if (fs->vals[e].tag != PHP_UNDEF) *arr_append(user) = fs->keys[e];
+      set_parr(arr_set_cstr(a, "internal"), internal);
+      set_parr(arr_set_cstr(a, "user"), user);
+      set_parr(r, a);
+      return 1;
+    }
+    case B_GET_DEFINED_CONSTANTS: {
+      PArr *cs = phprt_all_constants(), *a = new_arr(cs ? cs->n + 1 : 1);
+      for (int64_t e = 0; cs && e < cs->n; e++)
+        if (cs->vals[e].tag != PHP_UNDEF) *arr_lookup_w(a, &cs->keys[e]) = pv_copy(deref(&cs->vals[e]));
+      if (nargs > 0 && phprt_truthy(&args[0])) {
+        PArr *g = new_arr(1);
+        set_parr(arr_set_cstr(g, "Core"), a);
+        a = g;
+      }
+      set_parr(r, a);
+      return 1;
+    }
+    case B_HASH_FILE: {
+      int fi = 1;
+      PStr *p = to_str(deref(&args[fi]));
+      FILE *f = fopen(p->s, "rb");
+      if (!f) {
+        warnf("hash_file(%s): Failed to open stream: %s", p->s, strerror(errno));
+        set_bool(r, 0);
+        return 1;
+      }
+      Buf b = {0};
+      char chunk[8192];
+      size_t n;
+      while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) buf_put(&b, chunk, (int64_t)n);
+      fclose(f);
+      PV a[3];
+      a[0] = *deref(&args[0]);
+      set_pstr(&a[1], buf_str(&b));
+      int raw = nargs > fi + 1 && phprt_truthy(&args[fi + 1]);
+      set_bool(&a[2], raw);
+      lib_builtin(B_HASH, r, a, 3);
+      return 1;
+    }
+    case B_STREAM_GET_META_DATA: {
+      PRes *s = stream_arg(&args[0], "stream_get_meta_data");
+      PArr *a = new_arr(10);
+      set_bool(arr_set_cstr(a, "timed_out"), 0);
+      set_bool(arr_set_cstr(a, "blocked"), 1);
+      set_bool(arr_set_cstr(a, "eof"), s->fp && feof(s->fp));
+      int std = s->fp == stdin || s->fp == stdout || s->fp == stderr;
+      set_pstr(arr_set_cstr(a, "wrapper_type"), cstr(std ? "PHP" : "plainfile"));
+      set_pstr(arr_set_cstr(a, "stream_type"), cstr("STDIO"));
+      set_pstr(arr_set_cstr(a, "mode"), cstr(s->fp == stdin ? "rb" : std ? "wb" : "r+"));
+      set_long(arr_set_cstr(a, "unread_bytes"), 0);
+      set_bool(arr_set_cstr(a, "seekable"), !std);
+      set_pstr(arr_set_cstr(a, "uri"), cstr(s->fp == stdin ? "php://stdin" : s->fp == stdout ? "php://stdout" : s->fp == stderr ? "php://stderr" : ""));
+      set_parr(r, a);
+      return 1;
+    }
+    case B_STREAM_SET_BLOCKING:
+    case B_STREAM_SET_TIMEOUT:
+      stream_arg(&args[0], id == B_STREAM_SET_BLOCKING ? "stream_set_blocking" : "stream_set_timeout");
+      set_bool(r, 1);
+      return 1;
+    case B_STREAM_CONTEXT_CREATE: {
+      PRes *res = phprt_new_res(r, NULL, NULL);
+      res->type = "stream-context";
+      return 1;
+    }
+    case B_STREAM_IS_LOCAL: {
+      const PV *v = deref(&args[0]);
+      if (v->tag == PHP_RESOURCE) set_bool(r, 1);
+      else {
+        PStr *s = to_str(v);
+        set_bool(r, !strstr(s->s, "://") || !strncmp(s->s, "file://", 7));
+      }
+      return 1;
+    }
+    case B_INET_PTON: {
+      PStr *s = to_str(deref(&args[0]));
+      unsigned char out[16];
+      if (inet_pton(AF_INET, s->s, out) == 1) set_pstr(r, new_str((char *)out, 4));
+      else if (inet_pton(AF_INET6, s->s, out) == 1) set_pstr(r, new_str((char *)out, 16));
+      else set_bool(r, 0);
+      return 1;
+    }
+    case B_INET_NTOP: {
+      PStr *s = to_str(deref(&args[0]));
+      char buf[64];
+      if (s->len == 4 && inet_ntop(AF_INET, s->s, buf, sizeof buf)) set_pstr(r, cstr(buf));
+      else if (s->len == 16 && inet_ntop(AF_INET6, s->s, buf, sizeof buf)) set_pstr(r, cstr(buf));
+      else set_bool(r, 0);
+      return 1;
+    }
+    case B_PACK: do_pack(r, args, nargs); return 1;
+    case B_UNPACK: do_unpack(r, args, nargs); return 1;
+    case B_SHELL_EXEC: {
+      int st;
+      PStr *out = run_shell(to_str(deref(&args[0]))->s, &st, 0);
+      if (!out || out->len == 0) set_null(r);
+      else set_pstr(r, out);
+      return 1;
+    }
+    case B_EXEC:
+    case B_SYSTEM:
+    case B_PASSTHRU: {
+      int st = -1;
+      PStr *out = run_shell(to_str(deref(&args[0]))->s, &st, id != B_EXEC);
+      if (!out) {
+        set_bool(r, 0);
+        return 1;
+      }
+      /* the lines, without trailing whitespace; the last one is the result */
+      PArr *lines = NULL;
+      if (id == B_EXEC && nargs > 1) {
+        PV *o = W(&args[1]);
+        if (o->tag != PHP_ARRAY) set_parr(o, new_arr(4));
+        lines = arr(o);
+      }
+      PStr *last = cstr("");
+      int64_t start = 0;
+      for (int64_t i = 0; i <= out->len; i++) {
+        if (i == out->len || out->s[i] == '\n') {
+          if (i == out->len && i == start) break;
+          int64_t e = i;
+          while (e > start && isspace((unsigned char)out->s[e - 1])) e--;
+          last = new_str(out->s + start, e - start);
+          if (lines) set_pstr(arr_append(lines), last);
+          start = i + 1;
+        }
+      }
+      int rc_arg = id == B_EXEC ? 2 : 1;
+      if (nargs > rc_arg) set_long(W(&args[rc_arg]), st);
+      if (id == B_PASSTHRU) set_null(r);
+      else set_pstr(r, last);
+      return 1;
+    }
+    case B_POPEN: {
+      PStr *cmd = to_str(deref(&args[0])), *mode = to_str(deref(&args[1]));
+      fflush(stdout);
+      FILE *f = popen(cmd->s, strchr(mode->s, 'w') ? "w" : "r");
+      if (!f) set_bool(r, 0);
+      else {
+        PRes *res = phprt_new_res(r, f, NULL);
+        res->dir_kind = 3; /* a pipe: pclose */
+      }
+      return 1;
+    }
+    case B_PCLOSE: {
+      PRes *s = stream_arg(&args[0], "pclose");
+      int st = pclose(s->fp);
+      s->closed = 1;
+      s->type = "Unknown";
+      set_long(r, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+      return 1;
+    }
+    case B_FLOCK: {
+      PRes *s = stream_arg(&args[0], "flock");
+      int64_t op = get_long(deref(&args[1]));
+      int o = (op & 3) == 1 ? LOCK_SH : (op & 3) == 2 ? LOCK_EX : LOCK_UN;
+      if (op & 4) o |= LOCK_NB;
+      set_bool(r, flock(fileno(s->fp), o) == 0);
+      return 1;
+    }
+    case B_PHP_UNAME: {
+      struct utsname u;
+      uname(&u);
+      const char *mode = nargs > 0 ? to_str(deref(&args[0]))->s : "a";
+      char buf[1024];
+      switch (mode[0]) {
+        case 's': set_pstr(r, cstr(u.sysname)); break;
+        case 'n': set_pstr(r, cstr(u.nodename)); break;
+        case 'r': set_pstr(r, cstr(u.release)); break;
+        case 'v': set_pstr(r, cstr(u.version)); break;
+        case 'm': set_pstr(r, cstr(u.machine)); break;
+        default:
+          snprintf(buf, sizeof buf, "%s %s %s %s %s", u.sysname, u.nodename, u.release, u.version, u.machine);
+          set_pstr(r, cstr(buf));
+      }
+      return 1;
+    }
+    case B_SIMILAR_TEXT: {
+      PStr *a = to_str(deref(&args[0])), *b = to_str(deref(&args[1]));
+      /* php's: the longest common substring, then the same on each side, recursively */
+      int64_t sim = 0;
+      struct { int64_t a0, a1, b0, b1; } stack[256];
+      int sp = 0;
+      stack[sp].a0 = 0; stack[sp].a1 = a->len; stack[sp].b0 = 0; stack[sp].b1 = b->len; sp++;
+      while (sp > 0) {
+        sp--;
+        int64_t a0 = stack[sp].a0, a1 = stack[sp].a1, b0 = stack[sp].b0, b1 = stack[sp].b1;
+        int64_t best = 0, pa = 0, pb = 0;
+        for (int64_t i = a0; i < a1; i++)
+          for (int64_t j = b0; j < b1; j++) {
+            int64_t k = 0;
+            while (i + k < a1 && j + k < b1 && a->s[i + k] == b->s[j + k]) k++;
+            if (k > best) { best = k; pa = i; pb = j; }
+          }
+        if (!best) continue;
+        sim += best;
+        if (sp < 254) {
+          if (pa > a0 && pb > b0) { stack[sp].a0 = a0; stack[sp].a1 = pa; stack[sp].b0 = b0; stack[sp].b1 = pb; sp++; }
+          if (pa + best < a1 && pb + best < b1) {
+            stack[sp].a0 = pa + best; stack[sp].a1 = a1; stack[sp].b0 = pb + best; stack[sp].b1 = b1; sp++;
+          }
+        }
+      }
+      if (nargs > 2) {
+        int64_t tot = a->len + b->len;
+        set_double(W(&args[2]), tot ? sim * 2.0 * 100.0 / (double)tot : 0.0);
+      }
+      set_long(r, sim);
+      return 1;
+    }
+    case B_SOUNDEX: {
+      PStr *s = to_str(deref(&args[0]));
+      static const char codes[] = "01230120022455012623010202";
+      char out[5] = "0000";
+      int k = 0;
+      char last = 0;
+      for (int64_t i = 0; i < s->len && k < 4; i++) {
+        int c = toupper((unsigned char)s->s[i]);
+        if (c < 'A' || c > 'Z') continue;
+        char code = codes[c - 'A'];
+        if (k == 0) {
+          out[k++] = (char)c;
+          last = code;
+        } else if (code != last) {
+          if (code != '0') out[k++] = code;
+          last = code;
+        }
+      }
+      set_pstr(r, k ? cstr(out) : cstr(""));
+      return 1;
+    }
+    case B_CHUNK_SPLIT: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t len = nargs > 1 ? get_long(deref(&args[1])) : 76;
+      PStr *end = nargs > 2 ? to_str(deref(&args[2])) : cstr("\r\n");
+      if (len < 1) fatalf("ValueError", "chunk_split(): Argument #2 ($length) must be greater than 0");
+      Buf b = {0};
+      for (int64_t i = 0; i < s->len; i += len) {
+        buf_put(&b, s->s + i, i + len > s->len ? s->len - i : len);
+        buf_put(&b, end->s, end->len);
+      }
+      set_pstr(r, buf_str(&b));
+      return 1;
+    }
+    case B_QUOTEMETA: {
+      PStr *s = to_str(deref(&args[0]));
+      Buf b = {0};
+      for (int64_t i = 0; i < s->len; i++) {
+        if (strchr(".\\+*?[^]$()", s->s[i]) && s->s[i]) buf_put(&b, "\\", 1);
+        buf_put(&b, &s->s[i], 1);
+      }
+      set_pstr(r, buf_str(&b));
+      return 1;
+    }
+    case B_FSYNC:
+    case B_FDATASYNC: {
+      PRes *s = stream_arg(&args[0], id == B_FSYNC ? "fsync" : "fdatasync");
+      fflush(s->fp);
+      set_bool(r, fsync(fileno(s->fp)) == 0);
+      return 1;
+    }
+    case B_FNMATCH: {
+      PStr *p = to_str(deref(&args[0])), *s = to_str(deref(&args[1]));
+      int64_t fl = nargs > 2 ? get_long(deref(&args[2])) : 0;
+      set_bool(r, fnmatch(p->s, s->s, (int)fl) == 0);
+      return 1;
+    }
+    case B_CLASS_USES: {
+      const PV *v = deref(&args[0]);
+      PClass *c = v->tag == PHP_OBJECT ? obj(v)->cls : load_class(to_str(v)->s, to_str(v)->len);
+      if (!c) {
+        warnf("class_uses(): Class %s does not exist and could not be loaded", to_str(v)->s);
+        set_bool(r, 0);
+        return 1;
+      }
+      /* from the class's Reflection array: its traits */
+      PArr *a = new_arr(4);
+      if (c->refl) {
+        PV info;
+        if (phprt_unserialize(c->refl, (int64_t)strlen(c->refl), &info) && info.tag == PHP_ARRAY) {
+          int64_t e = arr_find_cstr(arr(&info), "traits");
+          if (e >= 0 && arr(&info)->vals[e].tag == PHP_ARRAY) {
+            PArr *t = arr(&arr(&info)->vals[e]);
+            for (int64_t k = 0; k < t->n; k++) {
+              PStr *nm = to_str(&t->vals[k]);
+              *arr_set_cstr(a, nm->s) = t->vals[k];
+            }
+          }
+        }
+      }
+      set_parr(r, a);
+      return 1;
+    }
+    case B_UTF8_ENCODE: {
+      PStr *out = convert_enc(to_str(deref(&args[0])), 1, 0, 0, 0, 0);
+      set_pstr(r, out);
+      return 1;
+    }
+    case B_UTF8_DECODE: {
+      PStr *out = convert_enc(to_str(deref(&args[0])), 0, 1, 0, 0, 1);
+      set_pstr(r, out ? out : cstr(""));
+      return 1;
+    }
+    /* ---- mb_* (UTF-8) */
+    case B_MB_STRWIDTH: {
+      int64_t n;
+      long *cps = utf8_points(to_str(deref(&args[0])), &n);
+      int64_t w = 0;
+      for (int64_t i = 0; i < n; i++) w += cp_width(cps[i]);
+      free(cps);
+      set_long(r, w);
+      return 1;
+    }
+    case B_MB_STRIMWIDTH: {
+      int64_t n;
+      long *cps = utf8_points(to_str(deref(&args[0])), &n);
+      int64_t start = get_long(deref(&args[1])), width = get_long(deref(&args[2]));
+      PStr *marker = nargs > 3 ? to_str(deref(&args[3])) : cstr("");
+      if (start < 0) start += n;
+      if (start < 0) start = 0;
+      if (start > n) start = n;
+      int64_t total = 0;
+      for (int64_t i = start; i < n; i++) total += cp_width(cps[i]);
+      if (width < 0) width += total;
+      if (total <= width) {
+        set_pstr(r, utf8_of_points(cps + start, n - start));
+        free(cps);
+        return 1;
+      }
+      int64_t mn;
+      long *mcps = utf8_points(marker, &mn);
+      int64_t mw = 0;
+      for (int64_t i = 0; i < mn; i++) mw += cp_width(mcps[i]);
+      int64_t w = 0, end = start;
+      while (end < n && w + cp_width(cps[end]) <= width - mw) w += cp_width(cps[end++]);
+      PStr *head = utf8_of_points(cps + start, end - start);
+      Buf b = {0};
+      buf_put(&b, head->s, head->len);
+      buf_put(&b, marker->s, marker->len);
+      set_pstr(r, buf_str(&b));
+      free(cps);
+      free(mcps);
+      return 1;
+    }
+    case B_MB_CONVERT_CASE: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t mode = get_long(deref(&args[1]));
+      int64_t n;
+      long *cps = utf8_points(s, &n);
+      int word = 0;
+      for (int64_t i = 0; i < n; i++) {
+        int m = (int)(mode % 4);  /* 0 upper, 1 lower, 2 title, 3 fold (lower) */
+        int letter = (cps[i] < 128 ? isalnum((int)cps[i]) : 1) || cps[i] == '\'';
+        if (m == 0) cps[i] = (long)case_map((unsigned)cps[i], 1);
+        else if (m == 1 || m == 3) cps[i] = (long)case_map((unsigned)cps[i], 0);
+        else {
+          cps[i] = (long)case_map((unsigned)cps[i], !word);
+          word = letter;
+        }
+      }
+      set_pstr(r, utf8_of_points(cps, n));
+      free(cps);
+      return 1;
+    }
+    case B_MB_STRRPOS:
+    case B_MB_STRIPOS:
+    case B_MB_STRRIPOS: {
+      PStr *h = to_str(deref(&args[0])), *nd = to_str(deref(&args[1]));
+      int64_t off = nargs > 2 ? get_long(deref(&args[2])) : 0;
+      int ci = id != B_MB_STRRPOS;
+      int64_t hn, nn;
+      long *hc = utf8_points(h, &hn), *nc = utf8_points(nd, &nn);
+      if (ci) {
+        for (int64_t i = 0; i < hn; i++) hc[i] = (long)case_map((unsigned)hc[i], 0);
+        for (int64_t i = 0; i < nn; i++) nc[i] = (long)case_map((unsigned)nc[i], 0);
+      }
+      int64_t from = off < 0 ? hn + off : off;
+      if (from < 0 || from > hn) {
+        free(hc);
+        free(nc);
+        fatalf("ValueError", "%s(): Argument #3 ($offset) must be contained in argument #1 ($haystack)",
+               id == B_MB_STRRPOS ? "mb_strrpos" : id == B_MB_STRIPOS ? "mb_stripos" : "mb_strripos");
+      }
+      int64_t found = -1;
+      int rev = id != B_MB_STRIPOS;
+      for (int64_t i = rev ? hn - nn : (off < 0 ? from : from); rev ? i >= 0 : i + nn <= hn; i += rev ? -1 : 1) {
+        if (rev && off >= 0 && i < from) break;
+        if (rev && off < 0 && i + nn > hn + off + nn) continue;
+        int64_t k = 0;
+        while (k < nn && hc[i + k] == nc[k]) k++;
+        if (k == nn) {
+          found = i;
+          break;
+        }
+      }
+      free(hc);
+      free(nc);
+      if (found < 0) set_bool(r, 0);
+      else set_long(r, found);
+      return 1;
+    }
+    case B_MB_STR_PAD: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t len = get_long(deref(&args[1]));
+      PStr *pad = nargs > 2 ? to_str(deref(&args[2])) : cstr(" ");
+      int64_t type = nargs > 3 ? get_long(deref(&args[3])) : 1;
+      int64_t sn, pn;
+      long *sc = utf8_points(s, &sn), *pc = utf8_points(pad, &pn);
+      if (pn == 0) fatalf("ValueError", "mb_str_pad(): Argument #3 ($pad_string) must be a non-empty string");
+      int64_t total = len - sn;
+      if (total <= 0) {
+        set_pstr(r, s);
+        return 1;
+      }
+      int64_t left = type == 0 ? total : type == 2 ? total / 2 : 0, right = total - left;
+      long *o = xalloc(sizeof(long) * (size_t)(len + 1));
+      int64_t k = 0;
+      for (int64_t i = 0; i < left; i++) o[k++] = pc[i % pn];
+      for (int64_t i = 0; i < sn; i++) o[k++] = sc[i];
+      for (int64_t i = 0; i < right; i++) o[k++] = pc[i % pn];
+      set_pstr(r, utf8_of_points(o, k));
+      free(o);
+      free(sc);
+      free(pc);
+      return 1;
+    }
+    case B_MB_SUBSTR_COUNT: {
+      PStr *h = to_str(deref(&args[0])), *nd = to_str(deref(&args[1]));
+      if (!nd->len) fatalf("ValueError", "mb_substr_count(): Argument #2 ($needle) must not be empty");
+      int64_t c = 0;
+      for (int64_t i = 0; i + nd->len <= h->len;) {
+        if (!memcmp(h->s + i, nd->s, (size_t)nd->len)) {
+          c++;
+          i += nd->len;
+        } else {
+          i++;
+        }
+      }
+      set_long(r, c);
+      return 1;
+    }
+    case B_MB_STRCUT: {
+      PStr *s = to_str(deref(&args[0]));
+      int64_t start = get_long(deref(&args[1]));
+      int64_t len = nargs > 2 && deref(&args[2])->tag != PHP_NULL ? get_long(deref(&args[2])) : s->len;
+      if (start < 0) start += s->len;
+      if (start < 0) start = 0;
+      if (start > s->len) start = s->len;
+      while (start > 0 && ((unsigned char)s->s[start] & 0xC0) == 0x80) start--;
+      if (len < 0) len += s->len - start;
+      int64_t end = start + len > s->len ? s->len : start + len;
+      if (end < start) end = start;
+      while (end < s->len && end > start && ((unsigned char)s->s[end] & 0xC0) == 0x80) end--;
+      set_pstr(r, new_str(s->s + start, end - start));
+      return 1;
+    }
+    case B_MB_CONVERT_ENCODING: {
+      const PV *v = deref(&args[0]);
+      PStr *to = to_str(deref(&args[1]));
+      int ig, tr;
+      int t = enc_of(to->s, &ig, &tr), f = 0;
+      if (nargs > 2 && deref(&args[2])->tag != PHP_NULL) {
+        const PV *fv = deref(&args[2]);
+        PStr *fs = fv->tag == PHP_ARRAY ? (arr(fv)->n ? to_str(deref(&arr(fv)->vals[0])) : cstr("UTF-8")) : to_str(fv);
+        char first[64];
+        snprintf(first, sizeof first, "%s", fs->s);
+        char *comma = strchr(first, ',');
+        if (comma) *comma = 0;
+        f = enc_of(first, &ig, &tr);
+      }
+      if (t < 0 || f < 0) {
+        fatalf("ValueError", "mb_convert_encoding(): Argument #%d ($%s) must be a valid encoding, \"%s\" given", t < 0 ? 2 : 3,
+               t < 0 ? "to_encoding" : "from_encoding", t < 0 ? to->s : to_str(deref(&args[2]))->s);
+      }
+      if (v->tag == PHP_ARRAY) {
+        PArr *a = arr(v), *o = new_arr(a->n + 1);
+        for (int64_t e = 0; e < a->n; e++) {
+          if (a->vals[e].tag == PHP_UNDEF) continue;
+          PStr *x = convert_enc(to_str(deref(&a->vals[e])), f == 3 ? 1 : f, t == 3 ? 1 : t, 0, 0, 1);
+          set_pstr(arr_lookup_w(o, &a->keys[e]), x);
+        }
+        set_parr(r, o);
+        return 1;
+      }
+      set_pstr(r, convert_enc(to_str(v), f == 3 ? 1 : f, t == 3 ? 1 : t, 0, 0, 1));
+      return 1;
+    }
+    case B_MB_DETECT_ENCODING: {
+      PStr *s = to_str(deref(&args[0]));
+      int ascii = 1;
+      for (int64_t i = 0; i < s->len; i++) if ((unsigned char)s->s[i] > 0x7F) ascii = 0;
+      int strict = nargs > 2 && phprt_truthy(&args[2]);
+      /* the first of the candidates (default ASCII, UTF-8) the string is valid in */
+      const char *cands[16];
+      int nc = 0;
+      PArr *list = NULL;
+      if (nargs > 1 && deref(&args[1])->tag != PHP_NULL) {
+        const PV *lv = deref(&args[1]);
+        if (lv->tag == PHP_ARRAY) list = arr(lv);
+        else {
+          static char tmp[256];
+          snprintf(tmp, sizeof tmp, "%s", to_str(lv)->s);
+          for (char *tok = strtok(tmp, ", "); tok && nc < 16; tok = strtok(NULL, ", ")) cands[nc++] = tok;
+        }
+      }
+      if (list)
+        for (int64_t e = 0; e < list->n && nc < 16; e++) cands[nc++] = to_str(deref(&list->vals[e]))->s;
+      if (!nc && !list) { cands[nc++] = "ASCII"; cands[nc++] = "UTF-8"; }
+      for (int i = 0; i < nc; i++) {
+        int ig, tr;
+        int e = enc_of(cands[i], &ig, &tr);
+        if ((e == 2 && ascii) || (e == 0 && valid_utf8(s)) || e == 1 || e == 3) {
+          static const char *names[] = {"UTF-8", "ISO-8859-1", "ASCII", "Windows-1252"};
+          set_pstr(r, cstr(names[e]));
+          return 1;
+        }
+      }
+      (void)strict;
+      set_bool(r, 0);
+      return 1;
+    }
+    case B_MB_LIST_ENCODINGS: {
+      PArr *a = new_arr(4);
+      static const char *names[] = {"BASE64", "UUENCODE", "HTML-ENTITIES", "Quoted-Printable", "7bit", "8bit", "UTF-8",
+                                    "ASCII", "ISO-8859-1", "Windows-1252"};
+      for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) set_pstr(arr_append(a), cstr(names[i]));
+      set_parr(r, a);
+      return 1;
+    }
+    case B_FORWARD_STATIC_CALL:
+    case B_FORWARD_STATIC_CALL_ARRAY: {
+      PCall c;
+      phprt_resolve_callable(&c, &args[0]);
+      if (id == B_FORWARD_STATIC_CALL) phprt_call(&c, r, args + 1, nargs - 1);
+      else phprt_call_spread(&c, r, &args[1]);
+      return 1;
+    }
+    case B_DEBUG_PRINT_BACKTRACE: set_null(r); return 1;
+    case B_GETDATE: {
+      int64_t ts = nargs > 0 && deref(&args[0])->tag != PHP_NULL ? get_long(deref(&args[0])) : (int64_t)time(NULL);
+      struct tm tm;
+      break_time(ts, 0, &tm);
+      static const char *days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+      static const char *months[] = {"January", "February", "March", "April", "May", "June", "July", "August",
+                                     "September", "October", "November", "December"};
+      PArr *a = new_arr(12);
+      set_long(arr_set_cstr(a, "seconds"), tm.tm_sec);
+      set_long(arr_set_cstr(a, "minutes"), tm.tm_min);
+      set_long(arr_set_cstr(a, "hours"), tm.tm_hour);
+      set_long(arr_set_cstr(a, "mday"), tm.tm_mday);
+      set_long(arr_set_cstr(a, "wday"), tm.tm_wday);
+      set_long(arr_set_cstr(a, "mon"), tm.tm_mon + 1);
+      set_long(arr_set_cstr(a, "year"), tm.tm_year + 1900);
+      set_long(arr_set_cstr(a, "yday"), tm.tm_yday);
+      set_pstr(arr_set_cstr(a, "weekday"), cstr(days[tm.tm_wday]));
+      set_pstr(arr_set_cstr(a, "month"), cstr(months[tm.tm_mon]));
+      PV z;
+      set_long(&z, 0);
+      set_long(arr_lookup_w(a, &z), ts);
+      set_parr(r, a);
+      return 1;
+    }
+    case B_IDATE: {
+      PStr *f = to_str(deref(&args[0]));
+      int64_t ts = nargs > 1 && deref(&args[1])->tag != PHP_NULL ? get_long(deref(&args[1])) : (int64_t)time(NULL);
+      if (f->len != 1) fatalf("ValueError", "idate(): Argument #1 ($format) must be one character");
+      PStr *s = format_date(f, ts, 0);
+      set_long(r, strtoll(s->s, NULL, 10));
+      return 1;
+    }
+    default: return phprt_reflect_builtin(id, r, args, nargs);
+  }
+}

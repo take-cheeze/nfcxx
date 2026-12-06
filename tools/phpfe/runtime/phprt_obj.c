@@ -25,6 +25,8 @@ const PClass *phprt_closure_class;
 static PArr *classes;   /* lowercased name -> PHP_PTR to PClass */
 static PArr *functions; /* lowercased name -> PHP_PTR to PCall template */
 static PArr *constants;
+PArr *phprt_all_functions(void) { return functions; }
+PArr *phprt_all_constants(void) { return constants; }
 static PArr *globals;   /* the global variables: name -> REFERENCE */
 static PArr *cur_symtab; /* the variables of the code being included: name -> REFERENCE (globals at the top) */
 static int64_t next_obj_id;

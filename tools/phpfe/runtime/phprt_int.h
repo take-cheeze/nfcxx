@@ -230,6 +230,8 @@ int64_t builtin_byref(int id);
 void builtin_call(int id, PV *ret, PV *args, int nargs);
 const char *builtin_name(int id);
 int phprt_reflect_builtin(int id, PV *r, PV *args, int nargs);
+int phprt_ext_builtin(int id, PV *r, PV *args, int nargs);
+void phprt_note_error(int level, const char *msg); /* for error_get_last */
 extern const PClass *phprt_closure_class;
 
 #endif /* NFCXX_PHPRT_INT_H */

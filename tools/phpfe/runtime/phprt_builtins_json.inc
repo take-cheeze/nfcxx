@@ -495,8 +495,10 @@ static int in_error_handler;
 /* An error of LEVEL with message MSG: the user's handler (set_error_handler) when it takes LEVEL, else 1 to print it. */
 int phprt_user_error(int level, const char *msg) {
   if (in_error_handler || error_handler.tag == PHP_UNDEF || error_handler.tag == PHP_NULL ||
-      !(error_handler_levels & level))
+      !(error_handler_levels & level)) {
+    phprt_note_error(level, msg);
     return 1;
+  }
   PCall c;
   phprt_resolve_callable(&c, &error_handler);
   PV args[4], r;
@@ -525,7 +527,9 @@ int phprt_user_error(int level, const char *msg) {
   in_error_handler = 0;
   phprt_file = file;
   phprt_line = line;
-  return deref(&r)->tag == PHP_FALSE;
+  if (deref(&r)->tag != PHP_FALSE) return 0;
+  phprt_note_error(level, msg);
+  return 1;
 }
 
 /* An uncaught exception: the set_exception_handler handler, if any (1 when it ran). */

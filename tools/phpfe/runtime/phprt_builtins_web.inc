@@ -2324,6 +2324,6 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_IGNORE_USER_ABORT: set_long(r, 0); return 1;
     case B_SESSION_STATUS: set_long(r, 1); return 1; /* PHP_SESSION_NONE */
-    default: return phprt_reflect_builtin(id, r, args, nargs);
+    default: return phprt_ext_builtin(id, r, args, nargs);
   }
 }
