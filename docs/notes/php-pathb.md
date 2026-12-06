@@ -91,6 +91,8 @@ module. The file's top-level code is `php_file_ID`, the one exported name, run w
   `break` and `continue` out of a `try` pop its handler and run its `finally` block on the way.
 - **References.** `=&`, by-reference parameters, `foreach (... as &$v)`, `[&$x]`, `use (&$x)`, `global` and `static`
   make the two places share one reference box (`phprt_assign_ref`); reads see through it, writes go to it.
+  A function declared `function &f()` returns a reference when its caller binds the call with `=&` (or passes it
+  by reference): the caller sets `phprt_keep_ref` just before the call, and `return $place` then hands back the box.
 - **Operations** on values are runtime calls (`phprt_binop`, `phprt_unop`, `phprt_incdec`, `phprt_dim_r`,
   `phprt_prop_r`, ...). `phprt_line` follows the statement being run, for the file and line errors and new exceptions
   name.

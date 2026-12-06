@@ -60,6 +60,9 @@ enum {
 void php_main(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
 /* The line of the `new` or `throw` being run (an exception's getLine()), and the file (__FILE__, set by php_main). */
 extern int phprt_line;
+extern int phprt_keep_ref;
+void phprt_copy_ref(PV *dst, const PV *src);
+void phprt_assign_ref_or_value(PV *dst, PV *src);
 extern int phprt_caller_line; /* the line of the call, set by a user function's start */
 extern const char *phprt_file;
 /* declare(strict_types=1) of the file (typed properties), and the class of the code calling a builtin that takes a
