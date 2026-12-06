@@ -1653,6 +1653,70 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
   define_type(dst, cbase, super, name, target, 0, 0);
 }
 
+/* CLASS and MODULE in a `class << self` body of a class or module body (target, the body's self, is that class): a class or
+ * module of the singleton class, a constant of it (MClass.sconsts, as mrbbc_setconst_singleton's) named as CRuby 4.0 names
+ * it, "#<Class:0x...>::Name" (the singleton class has no name of its own; the address is the outer class's here, CRuby's is
+ * the singleton class's). It is registered under that full name only, so a plain read of Name outside the body's lexical
+ * scope is a NameError (CRuby's), while the body, its methods and its classes read it (getconst_lex_walk's "::<<" scopes).
+ * A constant of the name that is already there is reopened (its kind and superclass checked as define_type does). With a
+ * cbase (`class A::B` in the body) it is define_type's. */
+void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module) {
+  MClass *outer, *c, *sup = NULL;
+  MConst *e;
+  if (tag_of(cbase) == MRBBC_CLS || tag_of(target) != MRBBC_CLS) {
+    if (tag_of(target) != MRBBC_CLS)
+      mrbbc_raise("NotImplementedError", "a class in the singleton class of an object is not lowered yet");
+    define_type(dst, cbase, super, name, target, is_module != 0, 0);
+    return;
+  }
+  outer = cls_of(target);
+  if (!is_module && tag_of(super) != MRBBC_NIL) {
+    if (tag_of(super) != MRBBC_CLS || cls_of(super)->is_module) {
+      char msg[160];
+      Buf b = BUF_INIT;
+      inspect_value(&b, super);
+      snprintf(msg, sizeof msg, "superclass must be a Class (%s given)", b.p);
+      buf_release(&b);
+      mrbbc_raise("TypeError", msg);
+    }
+    sup = cls_of(super);
+    if (sup == builtin_cls(BC_ARRAY) || sup == builtin_cls(BC_RANGE) || sup == builtin_cls(BC_STRING))
+      mrbbc_raise("NotImplementedError", "subclassing a core class of values is not lowered yet");
+  }
+  e = const_find_in(outer->sconsts, name);
+  if (e != NULL) {
+    char msg[600];
+    if (tag_of(&e->val) != MRBBC_CLS || cls_of(&e->val)->is_module != (is_module != 0)) {
+      snprintf(msg, sizeof msg, "%s is not a %s", name, is_module ? "module" : "class");
+      mrbbc_raise("TypeError", msg);
+    }
+    c = cls_of(&e->val);
+    if (sup != NULL && c->super != sup) {
+      snprintf(msg, sizeof msg, "superclass mismatch for class %s", name);
+      mrbbc_raise("TypeError", msg);
+    }
+    *dst = e->val;
+    return;
+  }
+  check_mutable(target);
+  c = gc_alloc(GC_CLS, sizeof *c);
+  {
+    size_t n = 32 + strlen(name);
+    char *full = alloc(n);
+    snprintf(full, n, "#<Class:0x%0*lx>::%s", (int)(2 * sizeof(void *)), (unsigned long)(uintptr_t)outer, name);
+    c->key = c->name = full;
+    c->owned_name = full;
+    gc_grow(c, n);
+  }
+  c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
+  c->is_module = is_module != 0;
+  meth_epoch++;
+  c->next = class_registry;
+  class_registry = c;
+  set_obj(dst, MRBBC_CLS, c);
+  mrbbc_setconst_singleton(target, name, dst);
+}
+
 /* Native stream gems provide IO's constants; Ruby host I/O remains unsupported. */
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
   define_type(dst, cbase, super, name, target, 0, 1);
@@ -1914,35 +1978,54 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   *dst = v;
 }
 
-static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
-  char path[512];
-  size_t n = strlen(scope);
-  if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
-  memcpy(path, scope, n + 1);
-  /* "Outer::<<" is the body of a `class << self` in the body of Outer (and the methods and blocks lexically in it): the
-   * constants of Outer's singleton class (mrbbc_setconst_singleton) first, then the scope Outer as it is read there */
-  if (n > 4 && strcmp(path + n - 4, "::<<") == 0) {
-    MClass *c;
-    MConst *k;
-    path[n - 4] = '\0';
-    c = find_full(path);
-    k = c != NULL ? const_find_in(c->sconsts, name) : NULL;
-    if (k != NULL) {
-      *dst = k->val;
-      return;
-    }
-    getconst_lex_walk(dst, path, name);
-    return;
+/* The class of a lexical scope: its full name, or for a scope in a `class << self` body ("Outer::<<", "Outer::<<::A::B") the
+ * outer class for "Outer::<<" and the classes of the singleton class (mrbbc_class_singleton) by their own names after it. */
+static MClass *scope_class(const char *path) {
+  const char *mark = strstr(path, "::<<");
+  char outer_name[512], seg[256];
+  MClass *outer, *c;
+  MConst *k;
+  const char *rest, *cut;
+  size_t len;
+  if (mark == NULL) return find_full(path);
+  len = (size_t)(mark - path);
+  if (len >= sizeof outer_name) return NULL;
+  memcpy(outer_name, path, len);
+  outer_name[len] = '\0';
+  outer = find_full(outer_name);
+  rest = mark + 4;
+  if (outer == NULL || *rest == '\0') return outer;
+  if (strncmp(rest, "::", 2) != 0) return NULL;
+  rest += 2;
+  cut = strstr(rest, "::");
+  len = cut != NULL ? (size_t)(cut - rest) : strlen(rest);
+  if (len >= sizeof seg) return NULL;
+  memcpy(seg, rest, len);
+  seg[len] = '\0';
+  k = const_find_in(outer->sconsts, seg);
+  if (k == NULL || tag_of(&k->val) != MRBBC_CLS) return NULL;
+  c = cls_of(&k->val);
+  if (cut == NULL) return c;
+  {
+    char full[1024];
+    snprintf(full, sizeof full, "%s%s", c->name, cut);
+    return find_full(full);
   }
+}
+
+/* The lexical scopes of path, innermost first ("A::B", then "A"): a constant of each, or a class or module defined in it.
+ * 1 when one has the name (in dst). path is cut as the walk goes out. */
+static int lex_scopes(MV *dst, char *path, const char *name) {
+  size_t n = strlen(path);
   while (n > 0) {
     MClass *c = find_full(path);
     MConst *k = c != NULL ? const_find(c, name) : NULL;
     if (k != NULL) {
       *dst = k->val;
-      return;
+      return 1;
     }
     /* a class or module defined in the scope (scope::name) is a constant of it too, ahead of an outer one of the name */
-    if (c != NULL && n + 2 + strlen(name) < sizeof path) {
+    if (c != NULL && n + 2 + strlen(name) < 512) {
       char inner[512];
       MClass *nested;
       size_t m = strlen(name);
@@ -1952,7 +2035,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
       nested = find_full(inner);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
-        return;
+        return 1;
       }
     }
     {
@@ -1965,6 +2048,77 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
       n = strlen(path);
     }
   }
+  return 0;
+}
+
+static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
+  char path[512];
+  size_t n = strlen(scope);
+  if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
+  memcpy(path, scope, n + 1);
+  /* "Outer::<<" is the body of a `class << self` in the body of Outer (and the methods and blocks lexically in it): the
+   * constants of Outer's singleton class (mrbbc_setconst_singleton) first, then the scope Outer as it is read there */
+  if (n > 4 && strcmp(path + n - 4, "::<<") == 0) {
+    MClass *c;
+    MConst *k;
+    path[n - 4] = '\0';
+    c = scope_class(path);
+    k = c != NULL ? const_find_in(c->sconsts, name) : NULL;
+    if (k != NULL) {
+      *dst = k->val;
+      return;
+    }
+    getconst_lex_walk(dst, path, name);
+    return;
+  }
+  /* a scope inside a class of a `class << self` body ("Outer::<<::A"): A's constants and the scopes out to the body's, whose
+   * walk (above) goes on, then A's ancestors (CRuby's cref, then the ancestors of the innermost class) */
+  if (strstr(path, "::<<::") != NULL) {
+    MClass *inner = scope_class(path);
+    while (strstr(path, "::<<::") != NULL) {
+      MClass *c = scope_class(path);
+      MConst *k = c != NULL ? const_find(c, name) : NULL;
+      char *cut;
+      if (k != NULL) {
+        *dst = k->val;
+        return;
+      }
+      if (c != NULL) {
+        char nested_name[1024];
+        MClass *nested;
+        snprintf(nested_name, sizeof nested_name, "%s::%s", c->name, name);
+        nested = find_full(nested_name);
+        if (nested != NULL) {
+          set_obj(dst, MRBBC_CLS, nested);
+          return;
+        }
+      }
+      cut = strrchr(path, ':');
+      if (cut == NULL || cut == path || cut[-1] != ':') break;
+      cut[-1] = '\0';
+    }
+    {
+      /* the body's own scope ("Outer::<<": the singleton class's constants, then Outer's scopes), then the innermost class's
+       * ancestors and the top level */
+      size_t m = strlen(path);
+      MClass *oc;
+      MConst *k;
+      if (m > 4 && strcmp(path + m - 4, "::<<") == 0) {
+        path[m - 4] = '\0';
+        oc = find_full(path);
+        k = oc != NULL ? const_find_in(oc->sconsts, name) : NULL;
+        if (k != NULL) {
+          *dst = k->val;
+          return;
+        }
+        if (lex_scopes(dst, path, name)) return;
+      }
+      if (inner != NULL && anc_const(dst, inner, name)) return;
+      mrbbc_getconst(dst, name);
+      return;
+    }
+  }
+  if (lex_scopes(dst, path, name)) return;
   /* then the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
   if (anc_const(dst, find_full(scope), name)) return;
   /* then the superclasses of the innermost class (Object's constants are the top level's, below): `MAPPER_DB[4] = self` in

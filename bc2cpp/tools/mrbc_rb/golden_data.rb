@@ -1057,6 +1057,9 @@ SNIPPETS = [
   "foo(1)..bar\n2",
   "x = foo\nr = x...foo(1)",
   "x = foo\ncase x\nwhen 1..3 then foo\nwhen ..0 then bar\nwhen 5.. then baz\nend",
+  # a range over several lines (the right end in parentheses, as in discourse_webauthn): RANGE_* takes the right end's last line
+  "def m(d, s)\n  x =\n    d[\n      s..(\n        s + d.size - 1\n      )\n    ]\n  y = d[foo(\n    1)...bar(2,\n    3)]\n  [x, y, d[s..(\n    s + 1)]]\nend",
+  "a = s[1..(s.size -\n  1)]\nb = foo((s.bar..\n  3), 4)\nc = (1..(\n  2)).to_a",
   # class variables and special globals
   "a = $1\nb = $~\nc = $&\n$1\n$2\nfoo($1, $`, $')",
   "@@a = 3",
