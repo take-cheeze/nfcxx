@@ -3,8 +3,9 @@
 # (scripts/setup-angelscript.sh, built by the host g++). tests/angelscript/game.cpp (value types) and world.cpp (reference
 # types, inheritance, operators, accessors, variables), extras.cpp (string, string_view and vector conversions, postfix
 # operators, conversion operators, nested classes), calls.cpp (std::function callbacks as funcdefs, default arguments),
-# spaces.cpp (nested namespaces, virtual bases), cycles.cpp (garbage collected types) and handles.cpp (std::function
-# results and data members, arrays of handles) are built
+# spaces.cpp (nested namespaces, virtual bases), cycles.cpp (garbage collected types), handles.cpp (std::function
+# results and data members, arrays of handles) and lists.cpp (list initialization: list constructors and factories from
+# std::initializer_list, std::span and std::vector constructors) are built
 # with nfcxx -std=c++26 -freflection once per backend, run, and their output compared with expected.txt and
 # <name>.expected.txt. Each is built twice per backend: with native calls against libangelscript.a, and with
 # -DAS_MAX_PORTABILITY (every registration through the generic calling convention) against libangelscript-portable.a,
@@ -24,7 +25,7 @@ for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles; do
+  for prog in game world extras calls spaces cycles handles lists; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
     if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \

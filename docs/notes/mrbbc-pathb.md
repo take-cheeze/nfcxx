@@ -155,10 +155,9 @@ At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 48
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
 and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
 
-`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
-Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
-Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
-lowered). A builtin method's name raises NotImplementedError.
+`to_enum` and `enum_for` construct the linked Ruby Enumerator when available. Without it, they eagerly collect
+the values yielded by a program method into an Array. Calls to the fallback support up to 14 fixed positional
+arguments and no block or keywords.
 
 ### Discourse census
 
@@ -273,6 +272,13 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
 
+`Proc#parameters`, `Proc#lambda?` and the other parameter queries (see "Blocks"; one census run before and after): 15156
+refusals in 5153 functions before, 15150 in 5152 after (mruby core 1024 to 1018: the five `parameters` calls of
+`lib/service/` and `lib/route_matcher.rb`, whose `ordinary_params_allowed?` now lowers whole, and `lambda?` in
+`lib/validators/stripped_length_validator.rb`; route_matcher's is `request.parameters`, a Rails request's, which the closed
+world answers with NoMethodError as for any other builtin name on a value it does not have); 183 files without a refusal either way. The census had no `proc` or `arity` refusal
+left. The `each_with_index` Enumerator fix changes no refusal (it was a wrong result, not a refusal).
+
 Then the last two own forms and the one file the emitter did not compile: a rescue around a `begin ... ensure`
 (`lib/backup_restore/creator.rb`'s add_path_to_archive; the ensure's host, see "Ensure with rescues"), a class opened in a
 `class << self` body (`lib/freedom_patches/translate_accelerator.rb`'s `I18n::MissingTranslation`; see "Classes"), and a
@@ -311,6 +317,17 @@ ActiveSupport's `truncate(n, separator:)` and a gem's `key(builder:)`, which no 
 in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby or CRuby), and `select` with arguments
 (32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
 errors).
+
+With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
+run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
+Data member's reader is one more function): 2 own forms, 1003 mruby core, 2535 CRuby core, 9113 Discourse, 2359
+external (mrbbc's own: 1005), from 15132 in 5144 of 15670 (mrbbc's own 1020). The TDEFs in blocks go from 116 (97 of them
+Discourse's) to 76 (65): the defs of the 20 `Data.define` blocks (`lib/json_api_kit/`, `lib/admin_dashboard/`; 30 sites in all) and the
+two `Module.new` blocks of `lib/freedom_patches/propshaft_patches.rb` are lowered, and with the Data classes' readers
+the calls of their members elsewhere in those files (`lib/discourse_mcp/server.rb`, `lib/remote_image.rb`,
+`lib/backup_restore/creator.rb`). Left: the `included`, `class_methods` and ActiveModel `attribute` blocks, the
+`class_eval` of gem classes in `lib/migration/safe_migrate.rb` and `object.singleton_class.class_eval` in
+`lib/onebox/engine.rb`.
 
 ### Discourse boot discovery
 
@@ -683,11 +700,10 @@ and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks cla
 and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
 against the pinned interpreter.
 
-Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. A method's single `rescue` or `ensure` clause is lowered as a protected region (see the rescue paragraph below); a
-`ensure` clause runs on the body's normal exit and on a return out of it, and re-raises the body's error. Catch tables
-with several handlers, and blocks or class bodies, remain refused, as do exception instances and the wider exception
-API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+Exceptions with the default initializer can be constructed with no message, a
+String, or nil. Specialized NameError and SystemCallError initializers and
+non-String message conversions remain unsupported. Class raises still refuse
+custom construction and formatting hooks.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -799,8 +815,8 @@ inside a begin/rescue returns from the method; that is the pinned fork's codegen
 
 `Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
-many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
-inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+many is ArgumentError "struct size differs"). Refused: a keyword_init and computed member names (a block, inspect, equality,
+to_h, members and subclassing are lowered since; see "Class.new and Struct.new blocks"). `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1273,6 +1289,69 @@ Class` is the builtin after `k = Class.new` (before, a second `Class.new` after 
 `class_new_block.rb` (CRuby's run: the pinned mruby ignores a bare `private` in the block), `struct_new_block.rb` (CRuby's:
 the pinned build has no Struct) and `sdef_in_method.rb` cover these.
 
+`Module.new { ... }` (the receiver the constant `Module`, no argument) is a class block too: `mrbbc_class_new_blk` makes an
+anonymous module (registered, named by the first constant that holds it) and runs the block with it as self. A bare
+`module_function` in any class block sets the block's mode to module functions (its defs are also public singleton methods
+of self), as it does in a module body. `module_new_block.rb` (CRuby's run) covers a module included, extended, a
+`Module.new` included in a class body whose method calls super, private, attr_accessor, `def self.m` and module_function.
+
+A constant set to an anonymous class or module in a named class or module (`A::X = Data.define(...)`, `class A; X =
+Struct.new(:a); end`) takes the full name `A::X`, as CRuby's does (before, only a top-level constant named one). A class
+made with a Struct or Data class as its superclass (`class Row < Struct.new(:id)`, `class P < Data.define(:x)`) has its
+members (`inherit_members`: a copy of the superclass's list), so its new, inspect, equality and to_h are the Struct's or
+Data's.
+
+### Data.define
+
+`Data.define(:a, :b)` and `Data.define(:a, :b) { ... }` of literal Symbol members (the receiver the constant `Data`, no
+keywords; `data_names`; none for `Data.define`) lower at their site (`Shared::data_sites`): `mrbbc_data_define` makes the
+class (a subclass of the builtin `Data`, `MClass.is_data`; NotImplementedError when the receiver is not the builtin), and
+`mrbbc_data_member` defines each member's reader, an accessor of a method number the lowering fixes (as a Struct member's
+is) that reads the member by its plain name: an instance has no instance variables of its own. The literal block then runs
+as a class block (`mrbbc_class_exec`). CRuby 4.0's Data:
+
+- `new` takes the members positionally or by keywords (a Symbol or a String key, `data_init`); a missing one is
+  ArgumentError `missing keyword: :b` (`missing keywords: :a, :b`), reported before an unknown key's `unknown keyword: :c`
+  (`unknown keywords: ...`); more positional arguments than members is `wrong number of arguments (given 3, expected
+  0..2)`, and positional and keyword arguments together `wrong number of arguments (given 2, expected 0)`. The instance is
+  frozen: an instance variable set in its method is a FrozenError (the runtime's class FrozenError, a RuntimeError, is
+  now rescuable by `rescue => e` and by its name). An initialize of the program in a Data class (which `new`'s keywords
+  would reach) is NotImplementedError; `Data.new` is CRuby's NoMethodError.
+- `==` (the same class, the members `==`), `eql?` (the members `eql?`; `eql?` of one argument lowers for any receiver,
+  `mrbbc_eql`, as a Hash key's equality), `hash` (equal for eql? instances; also a Struct's), `to_h` (`{a: 1, b: 2}`, a
+  Struct's too), `members` (of the class or an instance, a Struct's too, `mrbbc_data_members`), `with` (the receiver with
+  no keywords, else a new frozen instance with the keywords' members; positional arguments and unknown keywords are
+  ArgumentErrors, `mrbbc_data_with`), and `inspect`/`to_s` (`#<data Name a=1, b="x">`; `#<data a=1>` for a class no
+  constant names). A self call of `members`, `with` or `to_h` in a program that defines none of them is the receiver's call
+  on self.
+- super in a method of a Data or Struct class (or a subclass of one) reaches the builtin `to_h`, `inspect`, `to_s`, `==`,
+  `eql?`, `hash` or `members` (`super_lookup` records it, `mrbbc_super_builtin` runs it: `def to_h = super.merge(...)`).
+
+`data_define.rb` (CRuby's run: the pinned mruby has no Data) covers these, with a class method and a private method of
+the block, a nested and an anonymous class, a subclass of a Data class and of a Struct class.
+
+### class_eval blocks
+
+`X.class_eval { ... }`, `module_eval`, `class_exec(args) { ... }` and `module_exec` with a literal block
+(`eval_block_site`; no keywords or splat, no argument for class_eval and module_eval) lower when the receiver is a program
+class or module: a constant that a CLASS or MODULE names, or that a SETCONST sets to what a Class.new, Module.new,
+Struct.new or Data.define site makes (`Shared::type_names`; R[a] the GETCONST or the last name of a GETMCNST, no jump into
+the instructions between it and the call), or self in a class or module body (not a `class << obj` one) or in a class
+block (LOADSELF R[a], or the self call). The block is a class block (its defs are methods of the receiver, its bare
+private/protected/public/module_function its own mode, define_method and attr_* the receiver's), and `mrbbc_eval_blk` runs
+it with the receiver as self (and as its argument; the _exec forms give it the call's arguments): NoMethodError when the
+receiver is not a class or module, NotImplementedError for a builtin class. The call's value is the block's, a `break`'s
+value too.
+
+A program that defines a method of the call's name keeps its call (the site is not taken). The blocks keep their lexical
+scope for constants, as CRuby's blocks keep their cref: a constant in a class_eval block or in a method it defines is
+looked up in the scopes the block is written in, then in the ancestors of the innermost of them, not in the receiver
+(CRuby's `A.class_eval { def m = X }` in class B reads B's X, and a constant only A or A's superclass has is a
+NameError). A constant set in such a block (SETCONST in a block) stays refused. Left: a class_eval of a receiver the
+program does not make (a gem's class, `obj.singleton_class.class_eval`: their self is outside the closed world), and
+ActiveSupport's `included do` and `class_methods do` blocks, which the gem runs with a self the lowering cannot see.
+`class_eval_block.rb` (CRuby's run) covers these.
+
 ### Classes
 
 A class body is a child irep that an `EXEC` runs, as the function `mrb_k<N>(MV *ret, MV *argv, MV *blk)` (numbered over
@@ -1507,6 +1586,20 @@ instance method or a builtin; a singleton method's is NotImplementedError), `rec
 lowered; `==` and Hash keys compare the receiver (identity) and the body, so optcarrot's `@peeks[peek] ||= peek` finds the
 Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was equal to any Proc). Tests:
 `method_objects.rb`, `method_objects_eq.rb`, `rterr/method_*.rb` (CRuby's output, `.want`).
+
+`Proc#arity`, `Proc#parameters`, `Proc#lambda?`, `Method#arity` and `Method#parameters` (`mrbbc_proc_query`) read the
+parameter lists of the program's blocks and methods, which the lowering writes as two data items when the program makes
+one of these calls (`param_shapes_data`: `mrbbc_blk_shapes`, a line per block number, `mrbbc_meth_shapes`, a line per
+method number; each line `L` for a lambda's or a method's, `P` for a proc's, then the kind and name of each parameter
+from the ENTER's aspec and the local names, the keywords from the body's KARG and KEY_P). The arity is CRuby's: min is
+the required parameters plus one for any required keyword, max the required and optional ones plus one for any keyword,
+unlimited with a rest; a lambda or a method gives min when min == max, a proc min when max is limited, else -min-1
+(`proc { |x = 1| }` is 0, `lambda { |x = 1| }` -1). A proc lists its required parameters as `:opt`; an anonymous `*`,
+`**` and `&` are named so. A block is a lambda when it is a `->` body or the literal block of `lambda { }` (or made
+strict by `mrbbc_lambda`). A block given as `&:name` (a Symbol here) is Symbol#to_proc's lambda: arity -2,
+`[[:req], [:rest]]`. A Method of a builtin has unnamed parameters by its arity, an accessor's by its counts.
+`lambda?` of a Method value and a block with `&nil` or `**nil` raise NotImplementedError. `proc_arity.rb` (CRuby's
+output, `.want`).
 
 - `BLOCK a b` fills a 32-byte closure in a slot of the caller's frame (`mrbbc_block`: the block number, a copy of R(0)
   as self, the frame), and R[a] is the closure's address with the BLK tag (7).
@@ -2046,6 +2139,20 @@ CRuby's where the pinned mruby differs or has no such method):
   `each` gives the receiver, `select` and `reject` of a Hash give a Hash. Any other use of a blockless map is refused as
   before; `each_with_index.map { }` was already lowered (the blockless `each_with_index` is the Array of pairs).
   `with_index_fused.rb`.
+- The blockless `each_with_index` (of an Array, a Hash or an Integer Range) is the Array of `[element, index]` pairs, and
+  `to_enum(:name)` the Array of the values the method yields, but the Enumerator they stand for yields the element and the
+  index as two values. CRuby's Enumerable hands those to a block in two ways: `map`, `flat_map`, `each`, `filter_map`,
+  `find_index`, `count`, `all?`, `any?`, `none?`, `one?`, `take_while` and `uniq` yield them as several values (a `|x|`
+  block gets the element, `|*x|` both, a lambda of one parameter raises ArgumentError), where `select`, `reject`, `find`,
+  `sort_by`, `group_by`, `each_with_object`, `inject`, ... pack them into the pair (as an Array's yield does). The Array
+  is marked (`GCHdr.multi`: an each_with_index's pairs, or to_enum's values when every yield gave two or more), and the
+  first group's iterators on a marked Array (`mrbbc_iter`'s map, each, flat_map, filter_map, any?, all? and take_while,
+  `mrbbc_blk_misc`'s count, none? and uniq, `mrbbc_find_index_blk`) wrap the block in a spreading closure
+  (`enum_multi_block`; `Clo.spread`), whose yield hands the pair's items to the block as its arguments. `each` gives the
+  elements (each_with_index's receiver, an equal Array); `to_a` gives an unmarked copy. Before, `%w[x y].each_with_index.map
+  { |x| x }` gave the pairs (CRuby: `["x", "y"]`). `enum_multi_values.rb`, `rterr/enum_multi_lambda.rb` (CRuby's output,
+  `.want`). The other blockless forms (`each_slice`, `each_char`, the fused `with_index`) yield one value or yield the two
+  already.
 
 The block-taking builtins rpg-maker-clone's engine uses (CRuby's semantics):
 

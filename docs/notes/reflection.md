@@ -72,6 +72,7 @@ What it registers, from reflection alone:
 | `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
 | `asOBJ_GC` and the collector's behaviours | a class annotated `[[=nfcasbind::gc]]` (a counted reference type): `asBEHAVE_GETREFCOUNT`, `_SETGCFLAG`, `_GETGCFLAG` from its `ref_count()`, `set_gc_flag()` and `gc_flag()` (`nfcasbind::gc_counted` is a base with them and `add_ref`/`release`; any `add_ref`/`release` clears the flag); `asBEHAVE_ENUMREFS` and `_RELEASEREFS` generated from its fields (private too, a base's too) that are pointers to counted types or `std::vector`s of them, each given to `GCEnumCallback` or released and cleared, then the class's own `enum_refs(asIScriptEngine *)` / `release_refs(asIScriptEngine *)` for references held otherwise. Its factories tell the collector of each new object (`NotifyGarbageCollectorOfNewObject`, with the type info of the calling script's engine); an object the host makes is not tracked unless the host does that |
 | `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
+| `asBEHAVE_LIST_CONSTRUCT`, `asBEHAVE_LIST_FACTORY` | list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1.5, 2.5};`, `{repeat E}`) from a public constructor whose first parameter (the others defaulted) is a `std::initializer_list<E>`, a `std::span<const E>` (dynamic extent) or a `std::vector<E>` (by value, `const &` or `&&`; also the `array<E>` constructor it is anyway), in that order of preference when a class has several (the engine takes one): a value type's list constructor (`list_construct`, with the object first), a counted reference type's list factory (`list_make`, which tells the collector of a garbage collected one, as `make` does). `E` is a script value type (a primitive, an enum, `string`, a bound value class, which the engine default-constructs and assigns in its buffer, so it needs a default constructor unless POD) or a pointer to a reference type (`Bag@`, not counted for the C++ side). The wrapper copies the elements out of the engine's buffer (an `asUINT` count, then the elements at multiples of 4 bytes when they are 4 bytes or more and packed when smaller, so an 8-byte one is 4 bytes off its alignment: read with `memcpy`, or copy-constructed in place for a non-trivial class) into the parameter. A `std::initializer_list` cannot be made with a length known at run time: one is made for each length up to `NFCASBIND_LIST_MAX` (16 unless defined before the include; `std::initializer_list<E>{at(0), ..., at(n - 1)}`), and a longer list raises a script exception without constructing (null from a factory); `std::span` and `std::vector` take any length. A list of lists is the inner type's own list constructor (`Shape s = {{1, 2}, {3}};`) |
 | copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
 | `opImplCast`, `opCast` | between a reference type and a public base (virtual too) of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
@@ -100,16 +101,19 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 its message callback says why.
 
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
-member: it is reached through methods), a vector of reference type objects (not pointers) or of pointers to `const`,
-pointer parameters to anything but a reference type and `const char`, the conversions on free operators and factories'
-handles, function pointers (a script function has no C function pointer; `std::function` is mapped), a `std::function`
-non-`const` reference parameter or result, a `std::function` of `std::function`s, a callback returning `const char *` or
-`std::string_view` (nothing would own the string), a postfix `++`/`--` of a virtual base, and references the collector
-would have to find in other containers or in a `std::function` (a script delegate, or a native callable holding handles:
-a cycle through one is not collected). The types in the declaration of `nfcasbind_native`'s method are found from its
-namespace: a type outside the bound namespace that only another namespace has makes that registration fail. Its methods
-are kept per engine and C++ signature (the last one registered): a delegate made for one namespace's funcdef can be
-returned where the same C++ signature has another namespace's funcdef (the same types bound twice). An inline namespace is a script namespace like any other (P2996 has no query for
+member: it is reached through methods; `std::initializer_list` and `std::span` only as a list constructor's parameter), a
+vector of reference type objects (not pointers) or of pointers to `const`, list patterns other than `{repeat E}` (a fixed
+tuple such as `{repeat {string, int}}`, or `?` elements), a `std::initializer_list` constructor given more than
+`NFCASBIND_LIST_MAX` values, pointer parameters to anything but a reference type and `const char`, the conversions on free
+operators and factories' handles, function pointers (a script function has no C function pointer; `std::function` is
+mapped), a `std::function` non-`const` reference parameter or result, a `std::function` of `std::function`s, a callback
+returning `const char *` or `std::string_view` (nothing would own the string), a postfix `++`/`--` of a virtual base, and
+references the collector would have to find in other containers or in a `std::function` (a script delegate, or a native
+callable holding handles: a cycle through one is not collected). The types in the declaration of `nfcasbind_native`'s
+method are found from its namespace: a type outside the bound namespace that only another namespace has makes that
+registration fail. Its methods are kept per engine and C++ signature (the last one registered): a delegate made for one
+namespace's funcdef can be returned where the same C++ signature has another namespace's funcdef (the same types bound
+twice). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
 The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
@@ -153,7 +157,11 @@ non-`const` reference, returned and kept counted by a class, and of a `nocount` 
 counts printed; `std::function` results the script calls (a native callable, a script function returned as itself, a
 native one given back and returned again, a composition of both), callbacks with an array of handles as parameter and
 result; `std::function` members set by the script (a lambda, a function, `null`) and by the host and read back; every object
-and every copy of the native callable freed when the engine is released. It reports SKIP
+and every copy of the native callable freed when the engine is released. `tests/angelscript/lists.cpp` (`lists.expected.txt`):
+list initialization of value types and reference types (a counted one, a garbage collected one from a list of its own
+handles in a cycle) from `std::initializer_list`, `std::span` and `std::vector` constructors, of `int`, `int8`, `double`,
+an enum, `string` and a registered value class, empty lists, a list of lists, a global initialized from a list, sixteen
+values and seventeen (a script exception). It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way

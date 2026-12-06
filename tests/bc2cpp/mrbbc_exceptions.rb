@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Uncaught native class raises, and the exception constructions that stay refused. Rescue and rescued exception objects are in
+# Uncaught native class raises, and raised exception objects and unsupported hooks. Rescue and rescued exception objects are in
 # mrbbc_rescue.rb.
 require 'open3'
 require 'tmpdir'
@@ -19,7 +19,7 @@ cases = {
   'inherited_hook' => ['class E < StandardError; def initialize(x); end; end; class F < E; end; raise F, "x"', '(NotImplementedError)'],
   'exception_hook' => ['class E < StandardError; def self.exception(x); nil; end; end; raise E, "x"', '(NotImplementedError)'],
   'format_hook' => ['class E < StandardError; def to_s; "custom"; end; end; raise E', '(NotImplementedError)'],
-  'object' => ['StandardError.new', '(NotImplementedError)'],
+  'object' => ['raise StandardError.new("constructed")', 'constructed (StandardError)'],
   'nonstring' => ['raise StandardError, 123', '(NotImplementedError)']
 }
 Dir.mktmpdir('mrbbc-exceptions') do |dir|
