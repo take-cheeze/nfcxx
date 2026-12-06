@@ -262,6 +262,17 @@ PV *phprt_global_place(const PV *key) {
   return W(symtab_entry(globals_table(), k->s));
 }
 
+/* unset($GLOBALS['x']): the global x is unset; the code of the top level, whose variables are those globals, sees it */
+void phprt_unset_global(const PV *key) {
+  PStr *k = to_str(deref(key));
+  PArr *g = globals_table();
+  int64_t e = arr_find_cstr(g, k->s);
+  if (e < 0) return;
+  PV *slot = &g->vals[e];
+  if (slot->tag == PHP_REFERENCE) memset(&ref_of(slot)->val, 0, sizeof(PV));
+  else memset(slot, 0, sizeof *slot);
+}
+
 void phprt_globals_copy(PV *dst) {
   PArr *g = globals_table(), *a = new_arr(g->n + 1);
   for (int64_t e = 0; e < g->n; e++) {

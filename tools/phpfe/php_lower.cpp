@@ -1542,6 +1542,9 @@ class Fn {
     const Node *t = N(tv);
     if (t && t->is("VAR")) {
       call("phprt_unset_var", {P(var(*t))});
+    } else if (t && t->is("DIM") && !t->get("dim").is_null() && is_kind(t->get("expr"), "VAR") &&
+               N(t->get("expr"))->get("name").k == Value::Str && N(t->get("expr"))->str("name") == "GLOBALS") {
+      call("phprt_unset_global", {P(expr(t->get("dim")))});
     } else if (t && t->is("DIM") && !t->get("dim").is_null()) {
       Target base = target_dim_base(t->get("expr"));
       int k = expr(t->get("dim"));
@@ -1902,7 +1905,14 @@ class Fn {
       else if (f == "EXEC_INCLUDE_ONCE") kind = PHPRT_INCLUDE_ONCE;
       else if (f == "EXEC_REQUIRE") kind = PHPRT_REQUIRE;
       else if (f == "EXEC_REQUIRE_ONCE") kind = PHPRT_REQUIRE_ONCE;
-      else refuse("eval()", e.line);
+      else if (!defer_missing) refuse("eval()", e.line);
+      else {
+        // --defer-missing: the rest of the file is compiled; eval() is an error when it runs
+        expr(e.get("expr"));
+        at_line(e.line);
+        call("phprt_fatal", {cstr_ptr("Error"), cstr_ptr("eval() is not available in compiled code")});
+        return tmp();
+      }
       int path = expr(e.get("expr"));
       int t = tmp();
       call("phprt_include", {P(t), P(path), c_int(kind), symtab_ptr(), this_obj(), scope_cls()});
@@ -2599,8 +2609,13 @@ class Fn {
         ntmp_cur_ = save;
         jump(lend);
         put_label(lval);
-        int v = fresh(a);
-        call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+        if (is_kind(a, "DIM") && N(a)->get("dim").is_null()) {
+          // f($a[]) is a write only when the parameter is by reference
+          call("phprt_fatal", {cstr_ptr("Error"), cstr_ptr("Cannot use [] for reading")});
+        } else {
+          int v = fresh(a);
+          call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+        }
         put_label(lend);
       } else if (cs < 0 && i < 64 && (byref >> i) & 1) {
         if (!place) {
