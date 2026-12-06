@@ -7,3 +7,4 @@
 - `tests/hexagon/flatlink.rb` links the extended-immediate forms clang emits for larger programs: `R_HEX_11_X` loads and
   stores, `R_HEX_6_X` on shifted-register stores and `add(Rs,add(Ru,##))`, `R_HEX_8_X` on `combine` and
   `add|sub|and|or(##,asl|lsr(Rx,#))`.
+- `tests/hexagon/flatlink.rb` links `R_HEX_8_X` on a duplex whose high sub-instruction is `Rx = add(Rx,##)` (clang-19 emits it).

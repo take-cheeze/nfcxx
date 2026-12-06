@@ -116,6 +116,10 @@ def apply_abs(image, place, typ, v, where)
   elsif typ == R_HEX_16_X && top == 0x48
     # memw(##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_8_X && ((w >> 14) & 3) == 0 && (top & 0x18) == 0 && (3..7).cover?(((w >> 29) << 1) | ((w >> 13) & 1))
+    # Rx = add(Rx,##s32) as the high (ALU) sub-instruction of a duplex (duplex classes 3-7; its sub-opcode, word bits [28:27],
+    # is 00): bits [25:20], as for Rd = #u6 (clang-19 emits it; checked against llvm-mc encodings of each low bit).
+    w = ins(w, 20, 6, v & 0x3f)
   elsif typ == R_HEX_8_X && top == 0x7c
     # Rdd = combine(##u32,#s8): bits [10:5].
     w = ins(w, 5, 6, v & 0x3f)
