@@ -292,6 +292,9 @@ int phprt_isset_prop(const PV *obj, const char *name, PClass *scope);
 void phprt_unset_prop(PV *obj, const char *name, PClass *scope);
 /* Static properties and class constants of CLS. */
 PV *phprt_sprop(PClass *cls, const char *name, PClass *scope);
+PV *phprt_sprop_w(PClass *cls, const char *name, PClass *scope); /* a place: no uninitialized check */
+/* isset, ??, empty: the value, or null when undeclared, inaccessible or uninitialized */
+void phprt_sprop_q(PV *dst, PClass *cls, const char *name, PClass *scope);
 void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope);
 int phprt_instanceof(const PV *v, PClass *cls);
 /* instanceof NAME with a class that may not exist (false then). */

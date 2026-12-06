@@ -1580,7 +1580,7 @@ void phprt_unset_prop(PV *ov, const char *name, PClass *scope) {
   }
 }
 
-PV *phprt_sprop(PClass *cls, const char *name, PClass *scope) {
+static PV *sprop_at(PClass *cls, const char *name, PClass *scope, int check) {
   if (!cls->init_state) phprt_class_ensure(cls);
   int64_t e = arr_find_cstr(cls->sprops, name);
   if (e < 0) fatalf("Error", "Access to undeclared static property %s::$%s", cls->name->s, name);
@@ -1588,10 +1588,28 @@ PV *phprt_sprop(PClass *cls, const char *name, PClass *scope) {
   if (!can_access(pi->flags, pi->decl, scope))
     fatalf("Error", "Cannot access %s property %s::$%s", vis_word(pi->flags), cls->name->s, name);
   PV *p = &cls->sprops->vals[e];
-  if (pi->type && ref_of(p)->val.tag == PHP_UNDEF)
+  if (check && pi->type && ref_of(p)->val.tag == PHP_UNDEF)
     fatalf("Error", "Typed static property %s::$%s must not be accessed before initialization", pi->decl->name->s, name);
   return p;
 }
+
+PV *phprt_sprop(PClass *cls, const char *name, PClass *scope) { return sprop_at(cls, name, scope, 1); }
+
+void phprt_sprop_q(PV *dst, PClass *cls, const char *name, PClass *scope) {
+  if (!cls->init_state) phprt_class_ensure(cls);
+  int64_t e = arr_find_cstr(cls->sprops, name), f = arr_find_cstr(cls->sprop_flags, name);
+  if (e < 0 || f < 0) {
+    set_null(W(dst));
+    return;
+  }
+  PProp *pi = ptr_of(&cls->sprop_flags->vals[f]);
+  if (!can_access(pi->flags, pi->decl, scope) || ref_of(&cls->sprops->vals[e])->val.tag == PHP_UNDEF) {
+    set_null(W(dst));
+    return;
+  }
+  phprt_copy(dst, &cls->sprops->vals[e]);
+}
+PV *phprt_sprop_w(PClass *cls, const char *name, PClass *scope) { return sprop_at(cls, name, scope, 0); }
 
 void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope) {
   int64_t e = arr_find_cstr(cls->cases, name);

@@ -2001,7 +2001,8 @@ class Fn {
     if (t.base == Target::Temp) return P(t.temp);
     if (t.base == Target::VarVar) return call_ptr("phprt_symtab_place", {symtab_ptr(), P(t.temp)});
     if (t.base == Target::Global) return call_ptr("phprt_global_place", {P(t.temp)});
-    if (t.base == Target::SProp) return call_ptr("phprt_sprop", {t.cls, t.name, scope_cls()});
+    // a place (written, or read by isset and ??): an uninitialized typed property is no error here
+    if (t.base == Target::SProp) return call_ptr("phprt_sprop_w", {t.cls, t.name, scope_cls()});
     return P(var(*t.var));
   }
 
@@ -2505,7 +2506,9 @@ class Fn {
         int b = quiet(n->get("expr"));
         std::string nm = name_op(n->get("prop"));
         r = call_int("phprt_isset_prop", {P(b), nm, scope_cls()});
-      } else if (n && (n->is("STATIC_PROP") || n->is("CLASS_CONST"))) {
+      } else if (n && n->is("STATIC_PROP")) {
+        r = call_int("phprt_isset", {P(quiet(tv))});
+      } else if (n && n->is("CLASS_CONST")) {
         int x = expr(tv);
         r = call_int("phprt_isset", {P(x)});
       } else {
@@ -2801,6 +2804,13 @@ class Fn {
       std::string nm = name_op(n->get("prop"));
       int t = tmp();
       call("phprt_prop_r", {P(t), P(b), nm, scope_cls(), c_int(1)});
+      return t;
+    }
+    if (n && n->is("STATIC_PROP")) {
+      int kind;
+      std::string c = class_ref(n->get("class"), kind);
+      int t = tmp();
+      call("phprt_sprop_q", {P(t), c, name_op(n->get("prop")), scope_cls()});
       return t;
     }
     return expr(v);
