@@ -87,6 +87,36 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
               kCmKeepIf = 6, kCmFilterBang = 7;
+// The CRuby core builtins of the Discourse census (enum mrbbc_core_extra; append only).
+constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxFullMessage = 3, kCxLineno = 4, kCxLabel = 5,
+              kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
+              kCxCvarSet = 11, kCxCvarDefined = 12, kCxCvars = 13, kCxConstSet = 14, kCxRemoveIvar = 15,
+              kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19;
+// Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
+constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
+              kRndSample = 6, kRndKernelSrand = 7;
+// The CRuby core builtin of a name and count (kCx*), or -1 (core_extra_method)
+int core_extra_method(const std::string &name, unsigned n) {
+  if (n == 0 && name == "cause") return kCxCause;
+  if (n == 1 && name == "set_backtrace") return kCxSetBacktrace;
+  if (n == 0 && name == "backtrace_locations") return kCxBacktraceLocations;
+  if (n == 0 && name == "full_message") return kCxFullMessage;
+  if (n == 0 && name == "lineno") return kCxLineno;
+  if (n == 0 && name == "label") return kCxLabel;
+  if (n == 0 && name == "base_label") return kCxBaseLabel;
+  if (n == 0 && name == "absolute_path") return kCxAbsolutePath;
+  if (n == 1 && name == "class_variable_get") return kCxCvarGet;
+  if (n == 2 && name == "class_variable_set") return kCxCvarSet;
+  if (n == 1 && name == "class_variable_defined?") return kCxCvarDefined;
+  if (n <= 1 && name == "class_variables") return kCxCvars;
+  if (n == 2 && name == "const_set") return kCxConstSet;
+  if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
+  if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
+  if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
+  if (n == 0 && name == "lazy") return kCxLazy;
+  if (n == 0 && name == "force") return kCxForce;
+  return -1;
+}
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
 constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
@@ -3215,6 +3245,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          has_blk && n == 0 && name == "select!" ? kCmSelectBang : has_blk && n == 0 && name == "keep_if" ? kCmKeepIf :
          has_blk && n == 0 && name == "filter!" ? kCmFilterBang : -1)
       : -1;
+  // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
+  // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
+  // (mrbbc_core_extra)
+  const int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  // rand of a Random (or the Random class, or Kernel), Random.srand, Random#seed, and shuffle, shuffle! and sample with an
+  // optional random: keyword (mrbbc_random)
+  const int random_fn = (!dispatch && !has_blk && (k == 0 || k == 1))
+      ? (k == 0 && n <= 1 && name == "rand" ? kRndRand : k == 0 && n <= 1 && name == "srand" ? kRndSrand :
+         k == 0 && n == 0 && name == "seed" ? kRndSeed : n == 0 && name == "shuffle" ? kRndShuffle :
+         n == 0 && name == "shuffle!" ? kRndShuffleBang : n <= 1 && name == "sample" ? kRndSample : -1)
+      : -1;
   // the methods of Set, Mutex and Monitor, to_set and eql? (mrbbc_set_send, by name)
   const bool set_send = set_send_method(name, n, k, has_blk);
   // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
@@ -3292,7 +3333,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc) {
@@ -3309,7 +3350,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && !time_send && !uri) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !uri) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call)
@@ -3562,6 +3603,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const long " + num(nargs) + ") (const int " + num(send_more) + ")))");
     // inject(:sym) may call the program's operator method, and dig and values_at a Hash's default proc
     if (send_more == kXInject || send_more == kXReduce || send_more == kXDig || send_more == kXValuesAt) emit_unwind_check(c);
+  } else if (random_fn >= 0) {
+    // the arguments are R[a+1] .. R[a+n]; the random: pair the two registers after them (nil for none); no program code runs
+    const std::string none = nil_block(c, "rndnil" + pc);
+    c.line("(eval (call void &\"mrbbc_random\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) + " (const long " +
+           num(n) + ") " + (k ? c.reg(a + n + 1) : none) + " " + (k ? c.reg(a + n + 2) : none) + " (const int " +
+           num(random_fn) + ")))");
+  } else if (core_extra >= 0) {
+    // the arguments are R[a+1] .. R[a+n] (R[a] with none, not read); no program code runs
+    c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(core_extra) + ")))");
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); the block, when the call has
     // one, is after them
@@ -3981,6 +4032,9 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (send_family(name, mode)) return n >= 1;
   if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") return n == 1;
   if (name == "instance_variable_set") return n == 2;
+  // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
+  const int extra = core_extra_method(name, n);
+  if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;
   int which = 0;
   if (str1_method(name, which)) return n == 1;
   if (str_chomp_method(name, which)) return n <= 1;
@@ -6127,6 +6181,55 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
           if (dispatch) c.line("))");
+          break;
+        }
+        // catch(tag) { } and catch { |tag| } and throw(tag[, value]) of a program that defines neither (mrbbc_catch,
+        // mrbbc_throw): the catch runs its block in a protected region that takes the throw of its tag
+        if (name == "catch" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op == mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_catch\" " + c.reg(x[0]) + " " + c.reg(n == 1 ? x[0] + 1 : x[0]) + " (const long " +
+                 num(n) + ") " + c.reg(block_reg(x[0], n, k)) + "))");
+          emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          break;
+        }
+        if (name == "throw" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_throw\" " + c.reg(x[0] + 1) + " (const long " + num(n) + ") " +
+                 c.reg(n == 2 ? x[0] + 2 : x[0] + 1) + "))");
+          break;
+        }
+        // Kernel#rand and srand of a program that defines neither (mrbbc_random: CRuby's MT19937 default generator)
+        if ((name == "rand" || name == "srand") && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_random\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(n ? x[0] + 1 : x[0]) +
+                 " (const long " + num(n) + ") " + c.reg(0) + " " + c.reg(0) + " (const int " +
+                 num(name == "rand" ? kRndKernelRand : kRndKernelSrand) + ")))");
+          break;
+        }
+        // caller and caller_locations of a program that defines neither (mrbbc_core_extra: the runtime's one stand-in frame)
+        if ((name == "caller" || name == "caller_locations") && sh.defined.count(name) == 0 && k == 0 && n <= 2 &&
+            in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(0) + " " +
+                 c.reg(n ? x[0] + 1 : x[0]) + " (const long " + num(n) + ") (const int " +
+                 num(name == "caller" ? kCxCaller : kCxCallerLocations) + ")))");
+          break;
+        }
+        // raise(..., cause: value) of a program that does not define raise (mrbbc_raise_cause): the one keyword pair is the
+        // key and value registers after the positional arguments
+        // (the key a literal :cause: the nearest write of its register before the call is a LOADSYM of it)
+        auto cause_key = [&]() {
+          const unsigned reg = x[0] + n + 1;
+          for (std::size_t j = idx; j-- > 0;) {
+            const mrb::Insn &w = insns[j];
+            if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty()) continue;
+            if (w.args[0] != reg) continue;
+            return w.op == mrb::OP_LOADSYM && sym_at(irep, w.args.at(1), w.pc) == "cause";
+          }
+          return false;
+        };
+        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0 && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
+            cause_key()) {
+          const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
+          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n) + ") " + second + " " +
+                 c.reg(x[0] + n + 1) + " " + c.reg(x[0] + n + 2) + "))");
           break;
         }
         // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the

@@ -248,6 +248,12 @@ static int ary_spaceship(const MV *a, const MV *b);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
 static void regex_init(const MV *obj, long argc, long kw);
+static void random_init(const MV *obj, long argc, long kw);
+static int lazy_value(const MV *v);
+static void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
+static void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
+static void lazy_of(MV *dst, const MV *recv);
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE };
 static void count_set(unsigned char table[256], const MStr *set);
 static long utf8_span(const char *p, long len);
 
@@ -362,7 +368,8 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
-       BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR, BC_TIME, BC_COUNT };
+       BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_COUNT };
 static MClass *builtin_cls(int k);
 static void set_new(MV *dst, MClass *cls);
 static MClass *class_of_value(const MV *v);
@@ -484,8 +491,15 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
   exit(1);
 }
 
+/* Exception#cause: a raise of a new error (mrbbc_raise, and Kernel#raise in mrbbc_raise_call) while $! is an exception
+ * (in a rescue clause, an ensure clause during an exception, or a method either calls) makes the error's exception object
+ * at once and records $! as its cause (the hidden ivar "cause"), as CRuby's raise does; `raise ..., cause: x` gives the cause
+ * (explicit_cause, nil for none). A raised exception object keeps a cause it has; the cause is never the exception itself. A
+ * re-raise (mrbbc_reraise: a rescue that does not match, an ensure's RAISEIF, a bare raise) does not change it, nor does a
+ * throw. Only with a handler to take the error: an uncaught one prints no cause. */
+static void raise_new(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 void mrbbc_raise(const char *cls, const char *message) {
-  raise_record(cls, message, NULL);
+  raise_new(cls, message, NULL);
 }
 
 /* A raw malloc'd buffer: the items of an array, the keys and values of a hash, a class's full name, or a temporary of one
@@ -1713,6 +1727,10 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     time_init(obj, argc, kw);
     return -1;
   }
+  if (obj_of(obj)->cls == builtin_cls(BC_RANDOM)) {
+    random_init(obj, argc, kw);  /* Random.new([seed]) */
+    return -1;
+  }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL && obj_of(obj)->cls->is_data)
     mrbbc_raise("NotImplementedError", "an initialize of a Data class (which Data#initialize's keywords reach) is not lowered yet");
@@ -1810,7 +1828,7 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError", "Complex"};
+      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -2034,6 +2052,8 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Complex") == 0) return builtin_cls(BC_COMPLEX);
   if (strcmp(name, "Time") == 0) return builtin_cls(BC_TIME);
   if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
+  if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
+  if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
   if (strcmp(name, "Mutex") == 0 || strcmp(name, "Thread::Mutex") == 0) return builtin_cls(BC_MUTEX);
@@ -3155,6 +3175,13 @@ void mrbbc_no_method(const MV *recv, const char *name) { no_method(name, recv); 
  * stack and the current value are rooted by mark_roots. */
 static MV errinfo_cur;
 static int errinfo_ready;
+/* catch and throw (mrbbc_catch, mrbbc_throw): the innermost catch of the running context (a CatchRec on its C stack; each
+ * fiber has its own, saved in its ExecCtx), and a throw's target and value while the throw unwinds to it */
+#define THROW_KIND "#<throw>"
+static void *catch_top;
+static void *throw_target;
+static MV throw_value;
+static int throw_ready;
 static MV *errinfo_stack;
 static long errinfo_n, errinfo_cap;
 static void errinfo_setup(void) {
@@ -3185,6 +3212,56 @@ void mrbbc_errinfo_pop(void) {
   else errinfo_cur = nil_value();
 }
 
+static int ivar_defined(const MV *self, const char *key);
+static MV explicit_cause;
+static int explicit_cause_set, cause_busy;
+
+static void raise_new(const char *cls, const char *message, const MV *exception) {
+  MV cause;
+  int given = explicit_cause_set;
+  errinfo_setup();
+  explicit_cause_set = 0;
+  cause = given ? explicit_cause : errinfo_cur;
+  explicit_cause = nil_value();
+  if (runtime_guard != NULL && !cause_busy && tag_of(&cause) != MRBBC_NIL && strcmp(cls, THROW_KIND) != 0 &&
+      strcmp(cls, "NoMemoryError") != 0) {
+    MV exc = nil_value();
+    int mark = gc_protect(&exc);
+    gc_protect(&cause);
+    cause_busy = 1;
+    if (exception != NULL) {
+      exc = *exception;
+    } else {
+      MrbbcCallError rec;
+      snprintf(rec.kind, sizeof rec.kind, "%s", cls);
+      snprintf(rec.message, sizeof rec.message, "%s", message);
+      rec.exception = nil_value();
+      mrbbc_rescue_class(&exc, &rec);
+    }
+    if (tag_of(&exc) == MRBBC_OBJ && !same_value(&exc, &cause) && (given || !ivar_defined(&exc, "cause")))
+      mrbbc_setiv(&exc, "cause", &cause);
+    cause_busy = 0;
+    gc_unprotect(mark);
+    if (tag_of(&exc) != MRBBC_NIL) raise_record(cls, message, &exc);
+  }
+  raise_record(cls, message, exception);
+}
+
+/* raise(..., cause: value) (k == 1, the pair key, value): the cause the raise records instead of $! (nil: none). Only the
+ * cause keyword is lowered; a cause with no other argument is CRuby's ArgumentError, and a cause that is not an exception
+ * object (nor nil) its TypeError. */
+void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key, const MV *value) {
+  if (tag_of(key) != MRBBC_SYM || strcmp(sym_of(key), "cause") != 0)
+    mrbbc_raise("NotImplementedError", "raise with a keyword other than cause: is not lowered yet");
+  if (n == 0) mrbbc_raise("ArgumentError", "only cause is given with no arguments");
+  if (tag_of(value) != MRBBC_NIL && !(tag_of(value) == MRBBC_OBJ && exception_class(obj_of(value)->cls)))
+    mrbbc_raise("TypeError", "exception object expected");
+  explicit_cause = *value;
+  explicit_cause_set = 1;
+  mrbbc_raise_call(first, n, second);
+  /* not reached: mrbbc_raise_call reads explicit_cause through raise_new */
+}
+
 /* Class raises use the default exception protocol; custom construction and formatting hooks must not be skipped. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (n == 0) {
@@ -3205,7 +3282,7 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   if (tag_of(first) == MRBBC_OBJ && n == 1 && exception_class(obj_of(first)->cls)) {
     MV message;
     mrbbc_getiv(&message, first, "mesg");
-    raise_record(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
+    raise_new(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
   }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
@@ -5919,8 +5996,8 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   if (tag_of(recv) == MRBBC_REGEXP) {
     rxv = recv;
-  } else if (tag_of(recv) == MRBBC_STR && tag_of(arg) == MRBBC_REGEXP && which != MRBBC_RX_EQQ) {
-    rxv = arg;      /* "text" =~ /re/, "text".match(/re/) and match? with the String as the subject */
+  } else if ((tag_of(recv) == MRBBC_STR || tag_of(recv) == MRBBC_SYM) && tag_of(arg) == MRBBC_REGEXP && which != MRBBC_RX_EQQ) {
+    rxv = arg;      /* "text" =~ /re/, "text".match(/re/) and match? with the String (or a Symbol's name) as the subject */
     subject = recv;
   } else if (tag_of(recv) == MRBBC_NIL && which == MRBBC_RX_MATCH_OP) {
     *dst = nil_value();
@@ -6759,7 +6836,8 @@ static MClass *builtin_cls(int k) {
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
                                                "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError",
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
-                                                "MonitorMixin", "ThreadError", "Time"};
+                                                "MonitorMixin", "ThreadError", "UncaughtThrowError",
+                                                "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -6771,7 +6849,7 @@ static MClass *builtin_cls(int k) {
   if (k == BC_MONITOR_MIXIN) sup = NULL;
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   if (k == BC_FROZEN_ERROR) sup = builtin_cls(BC_RUNTIME_ERROR);
-  if (k == BC_MATH_DOMAIN_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
+  if (k == BC_MATH_DOMAIN_ERROR || k == BC_UNCAUGHT_THROW_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
@@ -7130,6 +7208,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             int c = ary_spaceship(&prev, &key);
             if (c == 2) mrbbc_raise("ArgumentError", "comparison of Array with Array failed");
             gt = c > 0;
+          } else if (tag_of(&prev) == MRBBC_SYM && tag_of(&key) == MRBBC_SYM) {
+            gt = strcmp(sym_of(&prev), sym_of(&key)) > 0;  /* Symbol#<=>: their names, bytewise */
           } else if (tag_of(&prev) == MRBBC_TIME && tag_of(&key) == MRBBC_TIME) {
             gt = time_key_cmp(&prev, &key) > 0;
           } else {
@@ -7251,6 +7331,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_TO_A: {
+      if (lazy_value(recv)) {
+        lazy_force(dst, recv, -1, NULL, 0);
+        return;
+      }
       /* Array#to_a is the receiver. Hash#to_a is an Array of [key, value] pairs in the hash's order; the roots keep the hash
        * and the results across the allocations. Any other receiver is not lowered (a Range included). */
       MV roots[3];
@@ -7332,6 +7416,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else r = enc_objects[0];
       break;
     case MRBBC_M_FIRST:
+      if (lazy_value(recv)) {
+        lazy_force(dst, recv, 1, NULL, 1);
+        return;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
       break;
@@ -8315,6 +8403,91 @@ void mrbbc_loop(MV *dst, const MV *blk) {
     call_user(dst, id, &call.roots[4], NULL);
   }
   mrbbc_gc_leave(&frame);
+}
+
+/* ---- catch and throw ----
+ * catch(tag) { |tag| ... } (no tag: a new Object) runs the block in a protected region (mrbbc_protect) with a record of its
+ * tag on the context's catch chain. throw(tag[, value]) looks for the innermost catch of that tag (the same object: CRuby
+ * compares the tags by identity) and, when there is one, raises an error of the kind THROW_KIND with no exception object:
+ * no rescue clause matches it (its exception is nil, see mrbbc_rescue_class), the ensure clauses on the way run, and the
+ * catch's region takes it and gives the thrown value (nil without one). With no catch of the tag it is UncaughtThrowError,
+ * "uncaught throw " and the tag's inspect, an ArgumentError (rescuable as one). A catch of a fiber does not take a throw of
+ * another fiber's (the chain is per context), as in CRuby. A break, a next or a return out of the block passes through. */
+typedef struct CatchRec {
+  const MV *tag;
+  struct CatchRec *prev;
+} CatchRec;
+
+typedef struct CatchCall {
+  MV roots[5]; /* block, self, tag, the block's value, pending exit value */
+  long status;
+  MV *home;
+} CatchCall;
+
+static void catch_body(void *data) {
+  CatchCall *call = data;
+  mrbbc_yield(&call->roots[3], &call->roots[0], &call->roots[1], 1);
+  if (mrbbc_unwinding()) mrbbc_unwind_hold(&call->status, &call->roots[4], &call->home);
+}
+
+void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
+  CatchCall call;
+  CatchRec rec;
+  MrbbcGCFrame frame;
+  MrbbcCallError error;
+  int ok;
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given");
+  mrbbc_gc_enter(&frame, call.roots, 5);
+  mrbbc_error_roots(&frame, &error, &error);
+  call.roots[0] = *blk;
+  call.status = 0;
+  call.home = NULL;
+  if (n >= 1) {
+    call.roots[2] = *tag;
+  } else {
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = object_cls();
+    o->ivars = NULL;
+    o->sdefs = NULL;
+    o->ext = NULL;
+    set_obj(&call.roots[2], MRBBC_OBJ, o);
+  }
+  mrbbc_blk_args(&call.roots[1], &call.roots[0]);
+  rec.tag = &call.roots[2];
+  rec.prev = catch_top;
+  catch_top = &rec;
+  ok = mrbbc_protect(catch_body, &call, &error);
+  catch_top = rec.prev;
+  if (ok) {
+    *dst = call.roots[3];
+    if (call.status != 0) mrbbc_unwind_release(call.status, &call.roots[4], &call.home);
+  } else if (strcmp(error.kind, THROW_KIND) == 0 && throw_target == &rec) {
+    *dst = throw_value;
+    throw_target = NULL;
+    throw_value = nil_value();
+  } else {
+    mrbbc_reraise(&error);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_throw(const MV *tag, long n, const MV *value) {
+  CatchRec *r;
+  for (r = catch_top; r != NULL; r = r->prev) {
+    if (same_value(r->tag, tag)) break;
+  }
+  if (r == NULL) {
+    Buf b = BUF_INIT;
+    char msg[300];
+    inspect_value(&b, tag);
+    snprintf(msg, sizeof msg, "uncaught throw %.*s", (int)(b.n < 260 ? b.n : 260), b.p ? b.p : "");
+    buf_release(&b);
+    mrbbc_raise("UncaughtThrowError", msg);
+  }
+  throw_ready = 1;
+  throw_value = n >= 2 ? *value : nil_value();
+  throw_target = r;
+  mrbbc_raise(THROW_KIND, "");
 }
 
 /* alias_method, module_function and private_class_method (lowering's metadef): the declarations of a self call in the
@@ -10407,6 +10580,33 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
+  if (lazy_value(recv)) {
+    /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
+     * run it */
+    int op = method == MRBBC_I_MAP ? LZ_MAP : method == MRBBC_I_SELECT || method == MRBBC_I_FILTER ? LZ_SELECT :
+             method == MRBBC_I_REJECT ? LZ_REJECT : method == MRBBC_I_FILTER_MAP ? LZ_FILTER_MAP :
+             method == MRBBC_I_TAKE_WHILE ? LZ_TAKE_WHILE : -1;
+    if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("ArgumentError", "tried to call lazy map without a block");
+    if (op >= 0) {
+      lazy_add(dst, recv, op, blk);
+    } else if (method == MRBBC_I_EACH) {
+      MV keep = *recv;
+      int mark = gc_protect(&keep);
+      lazy_force(dst, recv, -1, blk, 0);
+      if (!mrbbc_unwinding()) *dst = keep;
+      gc_unprotect(mark);
+    } else if (method == MRBBC_I_FIND || method == MRBBC_I_DETECT) {
+      MV lz;
+      int mark;
+      lazy_add(&lz, recv, LZ_SELECT, blk);
+      mark = gc_protect(&lz);
+      lazy_force(dst, &lz, 1, NULL, 1);
+      gc_unprotect(mark);
+    } else {
+      mrbbc_raise("NotImplementedError", "this method of Enumerator::Lazy is not lowered yet");
+    }
+    return;
+  }
   if (tag_of(recv) == MRBBC_RANGE && tag_of(blk) == MRBBC_BLK) {
     /* A block method over a Range of Integers (each, all?, any?, map, select, ...): the values are made as an Array (bounded)
      * and the Array's method runs on them; each gives the Range itself. */
@@ -12166,6 +12366,11 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t n, i;
+  if (lazy_value(recv) && tag_of(count) == MRBBC_INT) {
+    if (int_of(count) < 0) mrbbc_raise("ArgumentError", "attempt to take negative size");
+    lazy_force(dst, recv, (long)int_of(count), NULL, 0);
+    return;
+  }
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_first(dst, set_ary_, count));
     return;
@@ -14832,6 +15037,8 @@ static void mark_roots(void) {
   if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);
   for (i = 0; i < (size_t)errinfo_n; i++) mark_value(&errinfo_stack[i]);
+  if (throw_ready) mark_value(&throw_value);
+  if (explicit_cause_set) mark_value(&explicit_cause);
   mark_value(&host_args);
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   mark_value(&thread_current_v);
@@ -15184,6 +15391,7 @@ typedef struct ExecCtx {
   int unwind_pending, unwind_break;
   MV *unwind_home;
   MV unwind_value;
+  void *catch_top;         /* the innermost catch of the context (CatchRec) */
   struct ExecCtx *resumer; /* while it runs or resumes another: the context that resumed it (NULL for the root, and for a
                             * fiber entered by a transfer) */
   struct Fiber *fiber;     /* the Fiber record; for the root, the one Fiber.current made (NULL before) */
@@ -15249,6 +15457,7 @@ static void ctx_save(ExecCtx *c) {
   c->unwind_break = unwind_break;
   c->unwind_home = unwind_home;
   c->unwind_value = unwind_value;
+  c->catch_top = catch_top;
 }
 
 static void ctx_load(const ExecCtx *c) {
@@ -15266,6 +15475,7 @@ static void ctx_load(const ExecCtx *c) {
   unwind_break = c->unwind_break;
   unwind_home = c->unwind_home;
   unwind_value = c->unwind_value;
+  catch_top = c->catch_top;
 }
 
 #if MRBBC_FIBER_ASM == 1
@@ -15634,6 +15844,7 @@ static void fiber_ctx_init(Fiber *f) {
   f->ctx.unwind_pending = f->ctx.unwind_break = 0;
   f->ctx.unwind_home = NULL;
   f->ctx.unwind_value = nil_value();
+  f->ctx.catch_top = NULL;
 #if MRBBC_FIBER_ASAN
   f->ctx.asan_bottom = f->ctx.stack_lo;
   f->ctx.asan_size = f->ctx.stack_size;
@@ -15893,8 +16104,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
       return;
     case MRBBC_M_PATH:
-      /* File#path, and a URI's path (its @path too) */
-      if ((tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) && !is_uri_object(recv))
+      /* File#path, a Location's path, and a URI's path (its @path too) */
+      if ((tag_of(recv) != MRBBC_OBJ ||
+           (strcmp(obj_of(recv)->cls->name, "File") != 0 && obj_of(recv)->cls != builtin_cls(BC_LOCATION))) &&
+          !is_uri_object(recv))
         no_method("path", recv);
       mrbbc_getiv(dst, recv, "@path");
       return;
@@ -16218,6 +16431,13 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       }
       no_method("count", recv);
     case MRBBC_S1_TAKE:
+      if (lazy_value(recv)) {
+        if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+        if (int_of(arg) < 0) mrbbc_raise("ArgumentError", "attempt to take negative size");
+        lazy_add(dst, recv, LZ_TAKE, arg);
+        return;
+      }
+      /* fall through */
     case MRBBC_S1_DELETE_AT: {
       int64_t k;
       if (tag_of(recv) != MRBBC_ARY) no_method(which == MRBBC_S1_TAKE ? "take" : "delete_at", recv);
@@ -16255,7 +16475,14 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
     case MRBBC_S1_SLICE_BANG:
       slice_bang1(dst, recv, arg);
       return;
-    case MRBBC_S1_EACH_SLICE: {
+    case MRBBC_S1_EACH_SLICE:
+      if (lazy_value(recv)) {
+        if (tag_of(arg) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+        if (int_of(arg) <= 0) mrbbc_raise("ArgumentError", "invalid slice size");
+        lazy_add(dst, recv, LZ_EACH_SLICE, arg);
+        return;
+      }
+      {
       /* Array#each_slice(k) without a block: the Array of the slices, runs of k elements as new Arrays (the last may be
        * shorter). That is the Enumerator's to_a: the lowering takes an Array for the Enumerator, as each_char's. */
       MV out, slice;
@@ -17474,6 +17701,10 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
       MV line;
       int mark;
       if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
+      if (ivar_defined(recv, "bt")) {  /* set_backtrace's */
+        mrbbc_getiv(dst, recv, "bt");
+        return;
+      }
       line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
       mark = gc_protect(&line);
       *dst = new_ary_value(1);
@@ -17556,6 +17787,1070 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }
+}
+
+/* ---- the CRuby core builtins of mrbbc_core_extra (the Discourse census's CRuby core names) ---- */
+
+/* A Thread::Backtrace::Location stand-in: the runtime keeps no source locations or call frames, so the one location there is
+ * names the program (path and absolute_path, as Exception#backtrace's one String does), line 0 and the label "<main>". */
+static void location_new(MV *dst) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  MClass *cls = builtin_cls(BC_LOCATION);  /* made (allocated) before the object, which nothing roots yet */
+  mrbbc_gc_enter(&frame, roots, 2);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = cls;
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  roots[1] = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+  mrbbc_setiv(&roots[0], "@path", &roots[1]);
+  roots[1] = new_str_value("<main>", 6);
+  mrbbc_setiv(&roots[0], "@label", &roots[1]);
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* caller and caller_locations (start, length): the one stand-in frame (a String of the program's name, or a Location), as
+ * Exception#backtrace has; an empty Array for a length of 0. Arguments are checked as CRuby's: Integers, a negative start is
+ * ArgumentError, a negative length too. */
+static void caller_list(MV *dst, const MV *args, long nargs, int locations) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long len = 1;
+  if (nargs > 2) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..2)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (nargs >= 1 && tag_of(&args[0]) == MRBBC_RANGE)
+    mrbbc_raise("NotImplementedError", "caller with a Range is not lowered yet");
+  if (nargs >= 1 && tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+  if (nargs >= 1 && int_of(&args[0]) < 0) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "negative level (%ld)", (long)int_of(&args[0]));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (nargs == 2 && tag_of(&args[1]) != MRBBC_NIL) {
+    if (tag_of(&args[1]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    if (int_of(&args[1]) < 0) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "negative size (%ld)", (long)int_of(&args[1]));
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (int_of(&args[1]) == 0) len = 0;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(1);
+  if (len > 0) {
+    if (locations) location_new(&roots[1]);
+    else roots[1] = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+static int exception_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && exception_class(obj_of(v)->cls); }
+
+/* A name of a class variable (@@ and an identifier): its C string, else CRuby's NameError (TypeError for neither a Symbol
+ * nor a String). */
+static const char *cvar_name(const MV *name, char *buf, size_t size) {
+  const char *key;
+  size_t i;
+  int ok;
+  if (tag_of(name) != MRBBC_SYM && tag_of(name) != MRBBC_STR) {
+    char msg[300];
+    Buf b = BUF_INIT;
+    inspect_value(&b, name);
+    snprintf(msg, sizeof msg, "%.*s is not a symbol nor a string", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
+    buf_release(&b);
+    mrbbc_raise("TypeError", msg);
+  }
+  key = name_cstr(name, buf, size);
+  ok = key[0] == '@' && key[1] == '@' && key[2] != '\0' && !(key[2] >= '0' && key[2] <= '9');
+  for (i = 2; ok && key[i] != '\0'; i++) {
+    unsigned char ch = (unsigned char)key[i];
+    ok = ch == '_' || ch >= 0x80 || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  }
+  if (!ok) {
+    char msg[300];
+    snprintf(msg, sizeof msg, "'%s' is not allowed as a class variable name", key);
+    mrbbc_raise("NameError", msg);
+  }
+  return key;
+}
+
+/* class_variables: the names (Symbols) of c's class variables, then (inherit) its superclasses', each once, in the order they
+ * were set (the ivar lists hold the newest first) */
+static void cvar_names(MV *dst, MClass *c, int inherit) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(4);
+  for (; c != NULL; c = inherit ? c->super : NULL) {
+    MIvar *v;
+    long start = ary_of(&roots[0])->len, i, j;
+    for (v = c->ivars; v != NULL; v = v->next) {
+      int seen = 0;
+      if (v->name[0] != '@' || v->name[1] != '@') continue;
+      for (i = 0; i < start && !seen; i++) seen = strcmp(sym_of(&ary_of(&roots[0])->items[i]), v->name) == 0;
+      if (seen) continue;
+      roots[1] = sym_value(intern(v->name));
+      mrbbc_ary_push(&roots[0], &roots[1]);
+    }
+    for (i = start, j = ary_of(&roots[0])->len - 1; i < j; i++, j--) {
+      MV t = ary_of(&roots[0])->items[i];
+      ary_of(&roots[0])->items[i] = ary_of(&roots[0])->items[j];
+      ary_of(&roots[0])->items[j] = t;
+    }
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* instance_methods and public_instance_methods (inherit true by default): the names of the program's methods an instance of
+ * the class or module answers (public and protected ones; public only for public_instance_methods), the class's own first,
+ * then those of its ancestors (included modules and superclasses) up to Object, each name once; a private one hides the
+ * name. The builtin methods (Object's and Kernel's, a core class's) are not listed: the runtime has no list of them. */
+static void instance_method_names(MV *dst, MClass *c, int inherit, int public_only) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MClass **mro;
+  long n = 0, i, k;
+  mro = mro_of(c, &n);
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(8);
+  roots[1] = new_ary_value(8); /* every name met, private ones included */
+  for (i = 0; i < (inherit ? n : 1); i++) {
+    MDef *d, **order;
+    long nd = 0, j;
+    if (mro[i] == object_cls() && c != object_cls()) break;
+    for (d = mro[i]->defs; d != NULL; d = d->next) nd++;
+    order = alloc((size_t)(nd + 1) * sizeof *order);
+    for (d = mro[i]->defs, j = nd; d != NULL; d = d->next) order[--j] = d;  /* the list holds the newest first */
+    for (j = 0; j < nd; j++) {
+      d = order[j];
+      MV sym = sym_value(intern(d->name));
+      int seen = 0;
+      for (k = 0; k < ary_of(&roots[1])->len && !seen; k++) seen = same_value(&ary_of(&roots[1])->items[k], &sym);
+      if (seen) continue;
+      mrbbc_ary_push(&roots[1], &sym);
+      if (d->visibility == 1 || (public_only && d->visibility == 2)) continue;
+      mrbbc_ary_push(&roots[0], &sym);
+    }
+    free(order);
+  }
+  free(mro);
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+static void arity_range(long nargs, long lo, long hi) {
+  if (nargs < lo || nargs > hi) {
+    char msg[96];
+    if (lo == hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", nargs, lo);
+    else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", nargs, lo, hi);
+    mrbbc_raise("ArgumentError", msg);
+  }
+}
+
+void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
+  char buf[256];
+  (void)blk;
+  switch (which) {
+    case MRBBC_CX_CAUSE:
+      if (!exception_value(recv)) no_method("cause", recv);
+      arity_range(nargs, 0, 0);
+      mrbbc_getiv(dst, recv, "cause");
+      return;
+    case MRBBC_CX_SET_BACKTRACE: {
+      /* an Array of Strings, a String (an Array of it) or nil; backtrace gives it (and backtrace_locations is unchanged) */
+      MV bt = args[0];
+      int mark;
+      if (!exception_value(recv)) no_method("set_backtrace", recv);
+      arity_range(nargs, 1, 1);
+      if (tag_of(&bt) == MRBBC_ARY) {
+        long i;
+        for (i = 0; i < ary_of(&bt)->len; i++) {
+          if (tag_of(&ary_of(&bt)->items[i]) != MRBBC_STR) bt = nil_value(), i = -2;
+          if (i == -2) break;
+        }
+        if (i == -2) mrbbc_raise("TypeError", "backtrace must be an Array of String or an Array of Thread::Backtrace::Location");
+      } else if (tag_of(&bt) != MRBBC_STR && tag_of(&bt) != MRBBC_NIL) {
+        mrbbc_raise("TypeError", "backtrace must be an Array of String or an Array of Thread::Backtrace::Location");
+      }
+      mark = gc_protect(&bt);
+      if (tag_of(&bt) == MRBBC_STR) {
+        MV one = new_ary_value(1);
+        int m2 = gc_protect(&one);
+        mrbbc_ary_push(&one, &bt);
+        bt = one;
+        gc_unprotect(m2);
+      }
+      mrbbc_setiv(recv, "bt", &bt);
+      *dst = bt;
+      gc_unprotect(mark);
+      return;
+    }
+    case MRBBC_CX_BACKTRACE_LOCATIONS:
+      /* the stand-in of the raise's location (see location_new), as backtrace's one String */
+      if (!exception_value(recv)) no_method("backtrace_locations", recv);
+      arity_range(nargs, 0, 0);
+      caller_list(dst, args, 0, 1);
+      return;
+    case MRBBC_CX_FULL_MESSAGE: {
+      /* CRuby's full_message without highlighting: "LOCATION: MESSAGE (CLASS)" (the first line of the message, then the
+       * class, then the other lines), "unhandled exception" for an empty message, and a "\tfrom LINE" line for each further
+       * backtrace entry; LOCATION is the first backtrace entry (the program's name) */
+      MV roots[2];
+      MrbbcGCFrame frame;
+      Buf o = BUF_INIT;
+      const MStr *m;
+      if (!exception_value(recv)) no_method("full_message", recv);
+      arity_range(nargs, 0, 0);
+      mrbbc_gc_enter(&frame, roots, 2);
+      mrbbc_core_more(&roots[0], recv, blk, args, 0, MRBBC_CM_BACKTRACE);
+      mrbbc_getiv(&roots[1], recv, "mesg");
+      if (tag_of(&roots[0]) == MRBBC_ARY && ary_of(&roots[0])->len > 0 && tag_of(&ary_of(&roots[0])->items[0]) == MRBBC_STR) {
+        const MStr *l = str_of(&ary_of(&roots[0])->items[0]);
+        buf_put(&o, l->p, (size_t)l->len);
+      } else {
+        buf_str(&o, mrbbc_progname);
+      }
+      buf_str(&o, ": ");
+      m = tag_of(&roots[1]) == MRBBC_STR ? str_of(&roots[1]) : NULL;
+      if (m == NULL || m->len == 0) {
+        buf_str(&o, "unhandled exception");
+      } else {
+        const char *nl = memchr(m->p, '\n', (size_t)m->len);
+        size_t first = nl != NULL ? (size_t)(nl - m->p) : (size_t)m->len;
+        buf_put(&o, m->p, first);
+        buf_str(&o, " (");
+        buf_str(&o, obj_of(recv)->cls->name);
+        buf_str(&o, ")");
+        if (nl != NULL) buf_put(&o, nl, (size_t)m->len - first);
+      }
+      buf_char(&o, '\n');
+      if (tag_of(&roots[0]) == MRBBC_ARY) {
+        long i;
+        for (i = 1; i < ary_of(&roots[0])->len; i++) {
+          const MV *l = &ary_of(&roots[0])->items[i];
+          if (tag_of(l) != MRBBC_STR) continue;
+          buf_str(&o, "\tfrom ");
+          buf_put(&o, str_of(l)->p, (size_t)str_of(l)->len);
+          buf_char(&o, '\n');
+        }
+      }
+      roots[0] = new_str_value(o.p, (long)o.n);
+      buf_release(&o);
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    case MRBBC_CX_LINENO:
+    case MRBBC_CX_LABEL:
+    case MRBBC_CX_BASE_LABEL:
+    case MRBBC_CX_ABSOLUTE_PATH: {
+      static const char *const names[] = {"lineno", "label", "base_label", "absolute_path"};
+      if (tag_of(recv) != MRBBC_OBJ || obj_of(recv)->cls != builtin_cls(BC_LOCATION))
+        no_method(names[which - MRBBC_CX_LINENO], recv);
+      arity_range(nargs, 0, 0);
+      if (which == MRBBC_CX_LINENO) *dst = int_value(0);
+      else mrbbc_getiv(dst, recv, which == MRBBC_CX_ABSOLUTE_PATH ? "@path" : "@label");
+      return;
+    }
+    case MRBBC_CX_CALLER:
+    case MRBBC_CX_CALLER_LOCATIONS:
+      caller_list(dst, args, nargs, which == MRBBC_CX_CALLER_LOCATIONS);
+      return;
+    case MRBBC_CX_CVAR_GET:
+    case MRBBC_CX_CVAR_SET:
+    case MRBBC_CX_CVAR_DEFINED: {
+      static const char *const names[] = {"class_variable_get", "class_variable_set", "class_variable_defined?"};
+      const char *key;
+      MIvar *v;
+      if (tag_of(recv) != MRBBC_CLS) no_method(names[which - MRBBC_CX_CVAR_GET], recv);
+      arity_range(nargs, which == MRBBC_CX_CVAR_SET ? 2 : 1, which == MRBBC_CX_CVAR_SET ? 2 : 1);
+      key = cvar_name(&args[0], buf, sizeof buf);
+      v = cvar_node(cls_of(recv), key);
+      if (which == MRBBC_CX_CVAR_DEFINED) {
+        *dst = bool_value(v != NULL);
+      } else if (which == MRBBC_CX_CVAR_GET) {
+        if (v == NULL) {
+          char msg[400];
+          snprintf(msg, sizeof msg, "uninitialized class variable %s in %s", key, cls_of(recv)->name);
+          mrbbc_raise("NameError", msg);
+        }
+        *dst = v->val;
+      } else {
+        MV val = args[1];
+        int mark = gc_protect(&val);
+        check_mutable(recv);
+        mrbbc_setcv(recv, persist_name(key), &val);
+        *dst = val;
+        gc_unprotect(mark);
+      }
+      return;
+    }
+    case MRBBC_CX_CVARS:
+      if (tag_of(recv) != MRBBC_CLS) no_method("class_variables", recv);
+      arity_range(nargs, 0, 1);
+      cvar_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]));
+      return;
+    case MRBBC_CX_CONST_SET: {
+      /* const_set(name, value) of a class or module: a constant name (an upper-case letter first, then an identifier),
+       * set as a SETCONST of the class's body would (a class value is named by it at the top level) */
+      const char *key;
+      size_t i;
+      int ok;
+      MV val;
+      int mark;
+      if (tag_of(recv) != MRBBC_CLS) no_method("const_set", recv);
+      arity_range(nargs, 2, 2);
+      if (tag_of(&args[0]) != MRBBC_SYM && tag_of(&args[0]) != MRBBC_STR) {
+        char msg[300];
+        Buf b = BUF_INIT;
+        inspect_value(&b, &args[0]);
+        snprintf(msg, sizeof msg, "%.*s is not a symbol nor a string", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
+        buf_release(&b);
+        mrbbc_raise("TypeError", msg);
+      }
+      key = name_cstr(&args[0], buf, sizeof buf);
+      ok = key[0] >= 'A' && key[0] <= 'Z';
+      for (i = 1; ok && key[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)key[i];
+        ok = ch == '_' || ch >= 0x80 || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+      }
+      if (!ok) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "wrong constant name %s", key);
+        mrbbc_raise("NameError", msg);
+      }
+      val = args[1];
+      mark = gc_protect(&val);
+      mrbbc_setconst(recv, persist_name(key), &val);
+      *dst = val;
+      gc_unprotect(mark);
+      return;
+    }
+    case MRBBC_CX_REMOVE_IVAR: {
+      /* remove_instance_variable(name): the value of the removed variable; NameError when it is not set */
+      MIvar **head, **pp;
+      char check[300];
+      const char *key;
+      MV ignored;
+      arity_range(nargs, 1, 1);
+      mrbbc_ivar_dyn(&ignored, recv, &args[0], &args[0], MRBBC_IVAR_DEFINED); /* checks the name */
+      key = name_cstr(&args[0], buf, sizeof buf);
+      head = ivars_of(recv);
+      for (pp = head; pp != NULL && *pp != NULL; pp = &(*pp)->next) {
+        if (strcmp((*pp)->name, key) == 0) {
+          check_mutable(recv);
+          *dst = (*pp)->val;
+          *pp = (*pp)->next;
+          ivar_epoch++; /* the instance variable caches may hold the node */
+          return;
+        }
+      }
+      snprintf(check, sizeof check, "instance variable %s not defined", key);
+      mrbbc_raise("NameError", check);
+    }
+    case MRBBC_CX_INSTANCE_METHODS:
+    case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
+      if (tag_of(recv) != MRBBC_CLS)
+        no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" : "public_instance_methods", recv);
+      arity_range(nargs, 0, 1);
+      if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || core_class(cls_of(recv)->name) == cls_of(recv))
+        mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
+      instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]), which == MRBBC_CX_PUBLIC_INSTANCE_METHODS);
+      return;
+    case MRBBC_CX_LAZY:
+      arity_range(nargs, 0, 0);
+      lazy_of(dst, recv);
+      return;
+    case MRBBC_CX_FORCE:
+      if (!lazy_value(recv)) no_method("force", recv);
+      arity_range(nargs, 0, 0);
+      lazy_force(dst, recv, -1, NULL, 0);
+      return;
+    default:
+      mrbbc_raise("NotImplementedError", "this method is not lowered yet");
+  }
+}
+
+/* ---- Random, Kernel#rand and srand, Array#shuffle and sample ----
+ * CRuby's generator: MT19937 (mt19937.c), seeded as CRuby's rand_init does (an Integer seed of one 32-bit word, its
+ * absolute value, is init_genrand's; a longer one init_by_array's of its words, the lowest first, without a top word of 1),
+ * so a seeded Random (Random.new(seed), Kernel#srand(seed)) gives CRuby's numbers: rand(n) is limited_rand's masked
+ * retry, a Float genrand_res53 (an inclusive Float range int_pair_to_real_inclusive), and shuffle and sample draw as
+ * array.c's RAND_UPTO does. The default generator is seeded from the clock when first used (CRuby reads the system's
+ * entropy; only the numbers' properties hold). A Random is an instance of the builtin class Random whose hidden ivar "mt" is
+ * a String holding its state and "seed" its seed. Bignum bounds and seeds raise NotImplementedError. */
+#define MT_N 624
+#define MT_M 397
+typedef struct MtState { uint32_t s[MT_N]; int i; } MtState;
+static MtState mt_default;
+static int64_t mt_default_seed;
+static int mt_default_ready;
+
+static void mt_init_genrand(MtState *m, uint32_t seed) {
+  int j;
+  m->s[0] = seed;
+  for (j = 1; j < MT_N; j++) m->s[j] = 1812433253u * (m->s[j - 1] ^ (m->s[j - 1] >> 30)) + (uint32_t)j;
+  m->i = MT_N;
+}
+
+static void mt_init_by_array(MtState *m, const uint32_t *key, int len) {
+  int i = 1, j = 0, k;
+  mt_init_genrand(m, 19650218u);
+  for (k = MT_N > len ? MT_N : len; k; k--) {
+    m->s[i] = (m->s[i] ^ ((m->s[i - 1] ^ (m->s[i - 1] >> 30)) * 1664525u)) + key[j] + (uint32_t)j;
+    i++;
+    j++;
+    if (i >= MT_N) { m->s[0] = m->s[MT_N - 1]; i = 1; }
+    if (j >= len) j = 0;
+  }
+  for (k = MT_N - 1; k; k--) {
+    m->s[i] = (m->s[i] ^ ((m->s[i - 1] ^ (m->s[i - 1] >> 30)) * 1566083941u)) - (uint32_t)i;
+    i++;
+    if (i >= MT_N) { m->s[0] = m->s[MT_N - 1]; i = 1; }
+  }
+  m->s[0] = 0x80000000u;
+  m->i = MT_N;
+}
+
+static uint32_t mt_next(MtState *m) {
+  uint32_t y;
+  if (m->i >= MT_N) {
+    int k;
+    for (k = 0; k < MT_N; k++) {
+      y = (m->s[k] & 0x80000000u) | (m->s[(k + 1) % MT_N] & 0x7fffffffu);
+      m->s[k] = m->s[(k + MT_M) % MT_N] ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
+    }
+    m->i = 0;
+  }
+  y = m->s[m->i++];
+  y ^= y >> 11;
+  y ^= (y << 7) & 0x9d2c5680u;
+  y ^= (y << 15) & 0xefc60000u;
+  y ^= y >> 18;
+  return y;
+}
+
+static void mt_seed(MtState *m, int64_t seed) {
+  uint64_t a = seed < 0 ? (uint64_t)0 - (uint64_t)seed : (uint64_t)seed;
+  if (a <= 0xffffffffu) {
+    mt_init_genrand(m, (uint32_t)a);
+  } else {
+    uint32_t key[2];
+    key[0] = (uint32_t)a;
+    key[1] = (uint32_t)(a >> 32);
+    mt_init_by_array(m, key, key[1] == 1 ? 1 : 2);
+  }
+}
+
+/* a value in 0..limit (limited_rand: the words under the limit's mask, drawn again while past the limit) */
+static uint64_t mt_limited(MtState *m, uint64_t limit) {
+  uint64_t mask = limit, v;
+  int i;
+  if (limit == 0) return 0;
+  mask |= mask >> 1; mask |= mask >> 2; mask |= mask >> 4; mask |= mask >> 8; mask |= mask >> 16; mask |= mask >> 32;
+retry:
+  v = 0;
+  for (i = 1; i >= 0; i--) {
+    if ((mask >> (i * 32)) & 0xffffffffu) {
+      v |= (uint64_t)mt_next(m) << (i * 32);
+      v &= mask;
+      if (limit < v) goto retry;
+    }
+  }
+  return v;
+}
+
+/* [0, 1): genrand_res53 */
+static double mt_real(MtState *m) {
+  uint32_t a = mt_next(m) >> 5, b = mt_next(m) >> 6;
+  return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0);
+}
+
+/* [0, 1]: int_pair_to_real_inclusive, ((a << 32 | b) * (2**53 + 1)) >> 64 scaled by 2**-53, without 128-bit arithmetic */
+static double mt_real_incl(MtState *m) {
+  uint32_t a = mt_next(m), b = mt_next(m);
+  uint64_t x = ((uint64_t)a << 32) | b, lo = x << 53, hi = x >> 11, sum = lo + x;
+  return ldexp((double)(hi + (sum < lo)), -53);
+}
+
+static MtState *mt_of_default(void) {
+  if (!mt_default_ready) {
+    mt_default_seed = (int64_t)time(NULL) ^ ((int64_t)clock() << 20) ^ (int64_t)(uintptr_t)&mt_default;
+    if (mt_default_seed < 0) mt_default_seed = -mt_default_seed;
+    mt_seed(&mt_default, mt_default_seed);
+    mt_default_ready = 1;
+  }
+  return &mt_default;
+}
+
+static int random_object(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RANDOM); }
+
+/* the state of a generator value: a Random's, or the default one for the Random class, Kernel and nil */
+static MtState *mt_of(const MV *gen) {
+  if (random_object(gen)) {
+    MV st;
+    mrbbc_getiv(&st, gen, "mt");
+    if (tag_of(&st) != MRBBC_STR || str_of(&st)->len != (long)sizeof(MtState))
+      mrbbc_raise("NotImplementedError", "a Random without its state is not lowered yet");
+    return (MtState *)(void *)str_of(&st)->p;
+  }
+  return mt_of_default();
+}
+
+static int64_t seed_arg(const MV *v) {
+  if (tag_of(v) == MRBBC_FLT) {
+    double d = flt_of(v);
+    if (d != d || d >= 9.2e18 || d <= -9.2e18) mrbbc_raise("NotImplementedError", "a Bignum seed is not lowered yet");
+    return (int64_t)d;
+  }
+  if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum seed is not lowered yet");
+  if (tag_of(v) != MRBBC_INT) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  return int_of(v);
+}
+
+/* Random.new([seed]): obj[1] is the seed (none: one from the default generator, as CRuby makes a new one) */
+static void random_init(const MV *obj, long argc, long kw) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int64_t seed;
+  if (kw != 0 || argc > 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", argc + (kw != 0));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  seed = argc == 1 ? seed_arg(&obj[1]) : (int64_t)(mt_limited(mt_of_default(), ((uint64_t)1 << 62) - 1));
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *obj;
+  roots[1] = new_str_value("", 0);
+  mrbbc_str_resize(&roots[1], (long)sizeof(MtState));
+  mt_seed((MtState *)(void *)str_of(&roots[1])->p, seed);
+  mrbbc_setiv(&roots[0], "mt", &roots[1]);
+  roots[1] = int_value(seed);
+  mrbbc_setiv(&roots[0], "seed", &roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void random_invalid(const MV *v) __attribute__((noreturn));
+static void random_invalid(const MV *v) {
+  char msg[200];
+  Buf b = BUF_INIT;
+  inspect_value(&b, v);
+  snprintf(msg, sizeof msg, "invalid argument - %.*s", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "");
+  buf_release(&b);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+/* rand of a generator: none (or nil for Kernel's) a Float in [0, 1); an Integer n, 0...n (Kernel's: its absolute value, and
+ * 0 is a Float); a Float x, [0, x) (Kernel's: its Integer part, as rb_f_rand converts it); a Range of Integers or Floats,
+ * a value in it. kernel is Kernel#rand's laxer checks (Random's: ArgumentError "invalid argument"). */
+static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int kernel) {
+  const MV *a = nargs >= 1 ? &args[0] : NULL;
+  if (nargs > 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (a == NULL || (kernel && tag_of(a) == MRBBC_NIL)) {
+    *dst = flt_value(mt_real(m));
+    return;
+  }
+  if (tag_of(a) == MRBBC_RANGE) {
+    const MRange *r = (const MRange *)ptr_of(a);
+    if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT) {
+      int64_t lo = int_of(&r->first), hi = int_of(&r->last) - (r->exclude ? 1 : 0);
+      if (hi < lo) {
+        if (kernel) *dst = nil_value();
+        else random_invalid(a);
+        return;
+      }
+      *dst = int_value(lo + (int64_t)mt_limited(m, (uint64_t)(hi - lo)));
+      return;
+    }
+    if ((tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_FLT) &&
+        (tag_of(&r->last) == MRBBC_INT || tag_of(&r->last) == MRBBC_FLT)) {
+      double lo = num_double(&r->first), max = num_double(&r->last) - lo;
+      if (isinf(max) || isnan(max)) mrbbc_raise("NotImplementedError", "rand of an infinite Float Range is not lowered yet");
+      if (max > 0.0) {
+        *dst = flt_value(lo + (r->exclude ? mt_real(m) : mt_real_incl(m)) * max);
+      } else if (max == 0.0 && !r->exclude) {
+        *dst = flt_value(lo + 0.0);
+      } else if (kernel) {
+        *dst = nil_value();
+      } else {
+        random_invalid(a);
+      }
+      return;
+    }
+    mrbbc_raise("NotImplementedError", "rand of a Range of these values is not lowered yet");
+  }
+  if (tag_of(a) == MRBBC_FLT && !kernel) {
+    double max = flt_of(a);
+    if (!(max > 0.0) || isinf(max)) random_invalid(a);
+    *dst = flt_value(mt_real(m) * max);
+    return;
+  }
+  if (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) {
+    int64_t n;
+    if (tag_of(a) == MRBBC_FLT) {
+      double d = flt_of(a);
+      if (d != d || d >= 9.2e18 || d <= -9.2e18) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
+      n = (int64_t)d;
+    } else {
+      n = int_of(a);
+    }
+    if (n < 0 && kernel) n = -n;
+    if (n <= 0) {
+      if (kernel) *dst = flt_value(mt_real(m));
+      else random_invalid(a);
+      return;
+    }
+    *dst = int_value((int64_t)mt_limited(m, (uint64_t)n - 1));
+    return;
+  }
+  if (tag_of(a) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
+  if (kernel) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(a));
+    mrbbc_raise("TypeError", msg);
+  }
+  random_invalid(a);
+}
+
+/* the random: keyword of shuffle and sample (key nil: none): a Random, or the Random class or Kernel for the default */
+static MtState *random_kw(const MV *key, const MV *val) {
+  if (tag_of(key) == MRBBC_NIL) return mt_of_default();
+  if (tag_of(key) != MRBBC_SYM || strcmp(sym_of(key), "random") != 0) {
+    char msg[300];
+    Buf b = BUF_INIT;
+    inspect_value(&b, key);
+    snprintf(msg, sizeof msg, "unknown keyword: %.*s", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
+    buf_release(&b);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (random_object(val) || (tag_of(val) == MRBBC_CLS && (cls_of(val) == builtin_cls(BC_RANDOM) || cls_of(val) == kernel_module())))
+    return mt_of(val);
+  mrbbc_raise("NotImplementedError", "a random: generator that is not a Random is not lowered yet");
+}
+
+/* RAND_UPTO(max) of array.c: 0...max */
+static long rand_upto(MtState *m, long max) { return (long)mt_limited(m, (uint64_t)(max - 1)); }
+
+void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val, int which) {
+  switch (which) {
+    case MRBBC_RND_KERNEL_RAND:
+      random_rand(dst, mt_of_default(), args, nargs, 1);
+      return;
+    case MRBBC_RND_RAND:
+      /* recv.rand: a Random, the Random class (its default generator, with Random#rand's checks), or Kernel */
+      if (random_object(recv) || (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_RANDOM))) {
+        random_rand(dst, mt_of(recv), args, nargs, 0);
+        return;
+      }
+      if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == kernel_module()) {
+        random_rand(dst, mt_of_default(), args, nargs, 1);
+        return;
+      }
+      no_method("rand", recv);
+    case MRBBC_RND_SRAND:
+    case MRBBC_RND_KERNEL_SRAND: {
+      /* Kernel#srand([seed]) and Random.srand: the default generator seeded again; the previous seed is the value */
+      int64_t old;
+      if (nargs > 1) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (which == MRBBC_RND_SRAND && !(tag_of(recv) == MRBBC_CLS && (cls_of(recv) == builtin_cls(BC_RANDOM) || cls_of(recv) == kernel_module())))
+        no_method("srand", recv);
+      mt_of_default();
+      old = mt_default_seed;
+      mt_default_seed = nargs == 1 ? seed_arg(&args[0]) : (int64_t)mt_limited(&mt_default, ((uint64_t)1 << 62) - 1);
+      mt_seed(&mt_default, mt_default_seed);
+      *dst = int_value(old);
+      return;
+    }
+    case MRBBC_RND_SEED:
+      if (!random_object(recv)) no_method("seed", recv);
+      mrbbc_getiv(dst, recv, "seed");
+      return;
+    case MRBBC_RND_SHUFFLE:
+    case MRBBC_RND_SHUFFLE_BANG: {
+      /* array.c's shuffle!: from the last position down, each swapped with one at or before it */
+      MtState *m;
+      MV out;
+      long i;
+      int mark;
+      if (tag_of(recv) != MRBBC_ARY) no_method(which == MRBBC_RND_SHUFFLE ? "shuffle" : "shuffle!", recv);
+      if (nargs != 0) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      m = random_kw(key, val);
+      if (which == MRBBC_RND_SHUFFLE_BANG) {
+        check_mutable(recv);
+        out = *recv;
+      } else {
+        out = new_ary_value(ary_of(recv)->len);
+        mark = gc_protect(&out);
+        for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
+        gc_unprotect(mark);
+      }
+      for (i = ary_of(&out)->len; i;) {
+        long j = rand_upto(m, i--);
+        MV t = ary_of(&out)->items[i];
+        ary_of(&out)->items[i] = ary_of(&out)->items[j];
+        ary_of(&out)->items[j] = t;
+      }
+      *dst = out;
+      return;
+    }
+    case MRBBC_RND_SAMPLE: {
+      /* array.c's sample: one element (nil for an empty Array), or n distinct positions drawn as it draws them (1, 2 and
+       * 3 by their own formulas, up to 10 into a sorted list, more by a partial Fisher-Yates shuffle) */
+      MtState *m;
+      const MAry *a;
+      long len, n, i, j, k;
+      MV out;
+      int mark;
+      if (tag_of(recv) != MRBBC_ARY) no_method("sample", recv);
+      if (nargs > 1) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      m = random_kw(key, val);
+      a = ary_of(recv);
+      len = a->len;
+      if (nargs == 0) {
+        if (len == 0) *dst = nil_value();
+        else *dst = a->items[len == 1 ? 0 : rand_upto(m, len)];
+        return;
+      }
+      if (tag_of(&args[0]) != MRBBC_INT) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(&args[0]));
+        mrbbc_raise("TypeError", msg);
+      }
+      n = (long)int_of(&args[0]);
+      if (n < 0) mrbbc_raise("ArgumentError", "negative sample number");
+      if (n > len) n = len;
+      out = new_ary_value(n);
+      mark = gc_protect(&out);
+      if (n <= 3) {
+        long idx[3];
+        if (n >= 1) idx[0] = rand_upto(m, len);
+        if (n >= 2) {
+          j = rand_upto(m, len - 1);
+          if (n == 2) {
+            if (j >= idx[0]) j++;
+            idx[1] = j;
+          } else {
+            long l = j, g = idx[0];
+            k = rand_upto(m, len - 2);
+            if (j >= idx[0]) { l = idx[0]; g = ++j; }
+            if (k >= l && (++k >= g)) ++k;
+            idx[1] = j;
+            idx[2] = k;
+          }
+        }
+        for (i = 0; i < n; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[idx[i]]);
+      } else if (n <= 10) {
+        long idx[10], sorted[10], left = len;
+        sorted[0] = idx[0] = rand_upto(m, left);
+        for (i = 1; i < n; i++) {
+          k = rand_upto(m, --left);
+          for (j = 0; j < i; ++j) {
+            if (k < sorted[j]) break;
+            ++k;
+          }
+          memmove(&sorted[j + 1], &sorted[j], sizeof sorted[0] * (size_t)(i - j));
+          sorted[j] = idx[i] = k;
+        }
+        for (i = 0; i < n; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[idx[i]]);
+      } else {
+        for (i = 0; i < len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
+        for (i = 0; i < n; i++) {
+          MV t;
+          j = rand_upto(m, len - i) + i;
+          t = ary_of(&out)->items[j];
+          ary_of(&out)->items[j] = ary_of(&out)->items[i];
+          ary_of(&out)->items[i] = t;
+        }
+        ary_of(&out)->len = n;
+      }
+      *dst = out;
+      gc_unprotect(mark);
+      return;
+    }
+    default:
+      mrbbc_raise("NotImplementedError", "this method is not lowered yet");
+  }
+}
+
+/* ---- Enumerator::Lazy (lazy, and its map, select, filter, reject, filter_map, take_while, take, each_slice, first, to_a,
+ * force, each and find) ----
+ * recv.lazy of an Array, a Hash (its [key, value] pairs) or a Range of Integers (an endless one too) is an instance of the
+ * builtin class Enumerator::Lazy with the source in its hidden ivar "src" and its stages in "ops", an Array of [code, block
+ * or count] pairs; each stage method gives a new Lazy with one more. first, first(n), to_a, force, each and find run the
+ * elements through the stages one at a time, as CRuby's, and stop once they have what they need (a take that has taken its
+ * count, a take_while whose block is falsy, or the count of first): a block runs only for the elements that reach it. */
+static int lazy_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_LAZY); }
+
+static void lazy_new(MV *dst, const MV *src, const MV *ops) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  MClass *cls;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *src;
+  roots[1] = *ops;
+  cls = builtin_cls(BC_LAZY);  /* made (allocated) before the object, which nothing roots yet */
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = cls;
+  set_obj(&roots[2], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[2], "src", &roots[0]);
+  mrbbc_setiv(&roots[2], "ops", &roots[1]);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* recv.lazy */
+static void lazy_of(MV *dst, const MV *recv) {
+  MV roots[1];
+  MrbbcGCFrame frame;
+  if (lazy_value(recv)) {
+    *dst = *recv;
+    return;
+  }
+  if (tag_of(recv) == MRBBC_RANGE) {
+    const MRange *r = (const MRange *)ptr_of(recv);
+    if (tag_of(&r->first) != MRBBC_INT || (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
+      mrbbc_raise("NotImplementedError", "lazy of a Range of non-Integers is not lowered yet");
+  } else if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) {
+    if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "lazy of an object is not lowered yet");
+    no_method("lazy", recv);
+  }
+  mrbbc_gc_enter(&frame, roots, 1);
+  roots[0] = new_ary_value(0);
+  lazy_new(dst, recv, &roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void lazy_add(MV *dst, const MV *lz, int op, const MV *val) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *lz;
+  roots[3] = *val;
+  mrbbc_getiv(&roots[1], &roots[0], "ops");
+  roots[2] = new_ary_value(ary_of(&roots[1])->len + 1);
+  for (i = 0; i < ary_of(&roots[1])->len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[1])->items[i]);
+  roots[1] = new_ary_value(2);
+  {
+    MV code = int_value(op);
+    mrbbc_ary_push(&roots[1], &code);
+  }
+  mrbbc_ary_push(&roots[1], &roots[3]);
+  mrbbc_ary_push(&roots[2], &roots[1]);
+  mrbbc_getiv(&roots[1], &roots[0], "src");
+  lazy_new(dst, &roots[1], &roots[2]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The run of a Lazy: roots[0] its ops, roots[1] the result Array (or nil), roots[2] the each block (or nil), roots[3] the
+ * per-stage state (an Array: a take's count so far, an each_slice's buffer). */
+typedef struct LazyRun {
+  MV roots[4];
+  long limit; /* the count the result stops at (-1: none) */
+} LazyRun;
+
+enum { LZ_GO = 0, LZ_FULL = 1, LZ_UNWIND = 2, LZ_END = 3 }; /* LZ_END + i: stage i ended the source */
+
+static int lazy_yield(MV *out, const MV *blk, const MV *v) {
+  MV argv[2];
+  int mark;
+  if (tag_of(blk) == MRBBC_BLK) mrbbc_blk_args(argv, blk);
+  else argv[0] = nil_value();  /* a Symbol block (&:name) */
+  argv[1] = *v;
+  mark = gc_protect(&argv[1]);
+  gc_protect(&argv[0]);
+  mrbbc_yield(out, blk, argv, 1);
+  gc_unprotect(mark);
+  return mrbbc_unwinding();
+}
+
+static int lazy_push(LazyRun *run, long i, const MV *v) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int rc = LZ_GO;
+  long nops = ary_of(&run->roots[0])->len;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *v;
+  if (i == nops) {
+    if (tag_of(&run->roots[2]) != MRBBC_NIL) {
+      if (lazy_yield(&roots[1], &run->roots[2], &roots[0])) rc = LZ_UNWIND;
+    } else {
+      mrbbc_ary_push(&run->roots[1], &roots[0]);
+      if (run->limit >= 0 && ary_of(&run->roots[1])->len >= run->limit) rc = LZ_FULL;
+    }
+    mrbbc_gc_leave(&frame);
+    return rc;
+  }
+  {
+    const MV *pair = &ary_of(&run->roots[0])->items[i];
+    int op = (int)int_of(&ary_of(pair)->items[0]);
+    roots[2] = ary_of(pair)->items[1];
+    switch (op) {
+      case LZ_MAP:
+      case LZ_SELECT:
+      case LZ_REJECT:
+      case LZ_FILTER_MAP:
+      case LZ_TAKE_WHILE: {
+        int truth;
+        if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
+        truth = mrbbc_truthy_ptr(&roots[1]);
+        if (op == LZ_MAP || (op == LZ_FILTER_MAP && truth)) rc = lazy_push(run, i + 1, &roots[1]);
+        else if ((op == LZ_SELECT && truth) || (op == LZ_REJECT && !truth) || (op == LZ_TAKE_WHILE && truth))
+          rc = lazy_push(run, i + 1, &roots[0]);
+        else if (op == LZ_TAKE_WHILE) rc = LZ_END + (int)i;
+        break;
+      }
+      case LZ_TAKE: {
+        MV *count = &ary_of(&run->roots[3])->items[i];
+        int64_t taken = int_of(count) + 1;
+        *count = int_value(taken);
+        rc = lazy_push(run, i + 1, &roots[0]);
+        if (rc == LZ_GO && taken >= int_of(&roots[2])) rc = LZ_END + (int)i;
+        break;
+      }
+      case LZ_EACH_SLICE: {
+        MV *buf = &ary_of(&run->roots[3])->items[i];
+        if (tag_of(buf) == MRBBC_NIL) {
+          roots[1] = new_ary_value(4);
+          ary_of(&run->roots[3])->items[i] = roots[1];
+          buf = &ary_of(&run->roots[3])->items[i];
+        }
+        mrbbc_ary_push(buf, &roots[0]);
+        buf = &ary_of(&run->roots[3])->items[i];
+        if (ary_of(buf)->len >= int_of(&roots[2])) {
+          roots[1] = *buf;
+          ary_of(&run->roots[3])->items[i] = nil_value();
+          rc = lazy_push(run, i + 1, &roots[1]);
+        }
+        break;
+      }
+      default:
+        mrbbc_raise("NotImplementedError", "this stage of Enumerator::Lazy is not lowered yet");
+    }
+  }
+  mrbbc_gc_leave(&frame);
+  return rc;
+}
+
+/* the end of the source (or of stage from - 1's): each_slice buffers after it pass their last, shorter slice on */
+static int lazy_flush(LazyRun *run, long from) {
+  long i, nops = ary_of(&run->roots[0])->len;
+  for (i = from; i < nops; i++) {
+    MV *buf = &ary_of(&run->roots[3])->items[i];
+    if (tag_of(buf) == MRBBC_ARY && ary_of(buf)->len > 0) {
+      MV slice = *buf;
+      int mark = gc_protect(&slice), rc;
+      ary_of(&run->roots[3])->items[i] = nil_value();
+      rc = lazy_push(run, i + 1, &slice);
+      gc_unprotect(mark);
+      if (rc == LZ_FULL || rc == LZ_UNWIND) return rc;
+      if (rc >= LZ_END) return lazy_flush(run, rc - LZ_END + 1);
+    }
+  }
+  return LZ_GO;
+}
+
+/* Runs the Lazy: into an Array of at most limit elements (-1: all; one: the first element or nil instead), or yielding each
+ * to each_blk (the value is then nil; the caller gives the receiver) */
+static void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
+  LazyRun run;
+  MrbbcGCFrame frame;
+  MV src;
+  long i, nops;
+  int rc = LZ_GO, mark;
+  mrbbc_gc_enter(&frame, run.roots, 4);
+  mrbbc_getiv(&run.roots[0], lz, "ops");
+  run.roots[1] = new_ary_value(0);
+  run.roots[2] = each_blk != NULL ? *each_blk : nil_value();
+  run.limit = limit;
+  nops = ary_of(&run.roots[0])->len;
+  run.roots[3] = new_ary_value(nops);
+  for (i = 0; i < nops; i++) {
+    MV none = int_value(0);
+    const MV *pair = &ary_of(&run.roots[0])->items[i];
+    if (int_of(&ary_of(pair)->items[0]) == LZ_EACH_SLICE) none = nil_value();
+    mrbbc_ary_push(&run.roots[3], &none);
+  }
+  mrbbc_getiv(&src, lz, "src");
+  mark = gc_protect(&src);
+  if (limit == 0) rc = LZ_FULL;
+  for (i = 0; i < nops && rc == LZ_GO; i++) {  /* a take(0) ends the source before the first element */
+    const MV *pair = &ary_of(&run.roots[0])->items[i];
+    if (int_of(&ary_of(pair)->items[0]) == LZ_TAKE && int_of(&ary_of(pair)->items[1]) == 0) rc = LZ_END + (int)i;
+  }
+  if (rc == LZ_GO) {
+    if (tag_of(&src) == MRBBC_RANGE) {
+      const MRange *r = (const MRange *)ptr_of(&src);
+      int64_t k = int_of(&r->first), last = 0;
+      int endless = tag_of(&r->last) == MRBBC_NIL;
+      if (!endless) last = int_of(&r->last) - (r->exclude ? 1 : 0);
+      for (; rc == LZ_GO && (endless || k <= last); k++) {
+        MV item = int_value(k);
+        rc = lazy_push(&run, 0, &item);
+      }
+    } else if (tag_of(&src) == MRBBC_ARY) {
+      for (i = 0; rc == LZ_GO && i < ary_of(&src)->len; i++) {
+        MV item = ary_of(&src)->items[i];
+        rc = lazy_push(&run, 0, &item);
+      }
+    } else {
+      for (i = 0; rc == LZ_GO && i < hash_of(&src)->len; i++) {
+        MV pair = new_ary_value(2);
+        int m2 = gc_protect(&pair);
+        mrbbc_ary_push(&pair, &hash_of(&src)->keys[i]);
+        mrbbc_ary_push(&pair, &hash_of(&src)->vals[i]);
+        rc = lazy_push(&run, 0, &pair);
+        gc_unprotect(m2);
+      }
+    }
+  }
+  if (rc == LZ_GO) rc = lazy_flush(&run, 0);
+  else if (rc >= LZ_END) rc = lazy_flush(&run, rc - LZ_END + 1);
+  gc_unprotect(mark);
+  if (rc == LZ_UNWIND && each_blk == NULL) {
+    /* a break or a return out of a stage's block while first, to_a or force runs it: the call that took the block has
+     * returned (CRuby's break is LocalJumpError there too; its return would leave the block's method, which the lowering's
+     * first and to_a do not check for) */
+    int brk = unwind_break;
+    unwind_pending = 0;
+    unwind_break = 0;
+    unwind_home = NULL;
+    mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "a return out of a block of Enumerator::Lazy is not lowered yet");
+  }
+  if (rc != LZ_UNWIND) {
+    if (each_blk != NULL) *dst = nil_value();
+    else if (one) *dst = ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value();
+    else *dst = run.roots[1];
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 /* The block's comparison of two elements (sort { |a, b| ... }): the sign of its Integer or Float result. nil (or any other
