@@ -1,0 +1,50 @@
+<?php
+// Array literals, keys (normalized), appends, nested writes, copy-on-write, foreach, the array builtins.
+$a = [3, 1, 2];
+$a[] = 5;
+$a["x"] = "y";
+$a["7"] = "seven";
+$a[] = "eight";
+$a[true] = "one";
+$a[2.7] = "two";
+$a[null] = "empty";
+print_r($a);
+var_dump(count($a), $a[7], $a[""]);
+$b = $a;           // a copy
+$b[0] = 100;
+echo $a[0], " ", $b[0], "\n";
+$m = [];
+$m["r"]["c"] = 1;
+$m["r"]["d"][] = 2;
+$m["r"]["d"][] = 3;
+$m["s"][5] = 4;
+var_dump($m);
+$neg = [-5 => "a"]; $neg[] = "b"; var_dump($neg);
+foreach ([1, 2, 3] as $v) echo $v * 2, " ";
+echo "\n";
+foreach (["a" => 1, "b" => 2] as $k => $v) echo "$k:$v ";
+echo "\n";
+$src = [1, 2, 3];
+foreach ($src as $v) { $src[] = $v; }   // foreach iterates over the original
+echo implode(",", $src), "\n";
+$keys = array_keys(["p" => 1, "q" => 2]); $vals = array_values(["p" => 1, "q" => 2]);
+echo implode(",", $keys), " ", implode(",", $vals), " ", array_sum([1, 2.5, "3"]), "\n";
+print_r(array_merge([1, 2], ["a" => 1], [3], ["a" => 2]));
+print_r(array_reverse(["x" => 1, 2, 3]));
+print_r(array_slice([1, 2, 3, 4, 5], 1, 3));
+print_r(array_slice(["a" => 1, 5 => 2, 3], -2));
+var_dump(in_array("2", [1, 2, 3]), in_array("2", [1, 2, 3], true), array_key_exists("x", ["x" => null]), isset($a["nope"]));
+print_r(range(1, 10, 3)); print_r(range(5, 1)); print_r(range(0, 1, 0.25));
+$s = [5, 3, 8, 1]; sort($s); echo implode(" ", $s), "\n"; rsort($s); echo implode(" ", $s), "\n";
+$mixed = ["b", "a", 10, 9, "10"]; sort($mixed); var_dump($mixed);
+$st = [1, 2]; echo array_push($st, 3, 4), " ", array_pop($st), " ", array_shift($st), " ", implode(",", $st), "\n";
+$st[] = 9; print_r($st);
+unset($st[1]); print_r($st);
+$st[] = 10; print_r($st);
+echo max([1, 5, 3]), " ", min(4, 2, 8), " ", max("apple", "banana"), " ", max([1, 2], [1, 3])[1], "\n";
+[$p, $q] = [1, 2]; [$p, $q] = [$q, $p]; echo "$p $q\n";
+["x" => $xx, "y" => $yy] = ["y" => "Y", "x" => "X"]; echo "$xx $yy\n";
+[[$n1, $n2], $n3] = [[1, 2], 3]; echo $n1 + $n2 + $n3, "\n";
+foreach ([[1, 2], [3, 4]] as [$l, $r]) echo $l * $r, " ";
+echo "\n", [1, 2, 3][2], " ", ["k" => [1, ["z" => "deep"]]]["k"][1]["z"], "\n";
+$u = [1, 2] + [5, 6, 7]; print_r($u);

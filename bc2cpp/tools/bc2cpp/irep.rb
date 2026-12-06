@@ -291,7 +291,10 @@ def mrbc_command(mrbc)
      .find { |path| File.file?(path) && File.executable?(path) }
 end
 
-def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true)
+# +it_param+: the emitter compiles CRuby 3.4's implicit block parameter `it` (MrbcRb.it_param) instead of the fork's method
+# call; the mrbbc backend (backend.rb), which compiles CRuby programs, asks for it. Only in the default mode: verify and
+# snapshot compare with what the fork's mrbc writes, and the mrbc fallback compiles the call.
+def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true, it_param: false)
   mrb_path = File.join(out_dir, "#{symbol}.mrb")
   paths = Array(src_paths)
   mrbc = mrbc_command(mrbc)
@@ -308,7 +311,7 @@ def run_mrbc(src_paths, symbol, out_dir, mrbc: MRBC, emitter: true)
   analysis_only = !emitter && mrbc && mode != 'verify'
   reason = 'analysis-only input' if analysis_only
   unless mode == '0' || analysis_only
-    result, reason = mrbc_rb_image(paths)
+    result, reason = mrbc_rb_image(paths, it_param: it_param && !%w[verify snapshot].include?(mode))
     if result
       image = result.image
       if mode == 'verify'
@@ -357,13 +360,16 @@ end
 
 # [the RITE binary of the source files +paths+ from the Ruby emitter (a MrbcRb::Result: binary plus irep tree), nil]
 # or [nil, "Unsupported(message)"] when it does not cover them.
-def mrbc_rb_image(paths)
+# +it_param+: see run_mrbc.
+def mrbc_rb_image(paths, it_param: false)
   require_relative '../mrbc_rb/mrbc_rb'
-  image = if paths.size == 1
-            MrbcRb.compile_result(File.binread(paths.first), paths.first)
-          else
-            MrbcRb.compile_files_result(paths.map { |path| [File.binread(path), path] })
-          end
+  image = MrbcRb.with_options(**MrbcRb.options, it_param: it_param) do
+    if paths.size == 1
+      MrbcRb.compile_result(File.binread(paths.first), paths.first)
+    else
+      MrbcRb.compile_files_result(paths.map { |path| [File.binread(path), path] })
+    end
+  end
   [image, nil]
 rescue MrbcRb::Error => e
   # Unsupported, or a source Prism rejects (mrbc then reports the syntax error itself).
