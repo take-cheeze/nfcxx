@@ -1094,7 +1094,14 @@ void phprt_unop(int op, PV *dst, const PV *a0) {
     case PHPOP_CAST_BOOL: set_bool(&r, phprt_truthy(a)); break;
     case PHPOP_CAST_ARRAY:
       if (a->tag == PHP_ARRAY) phprt_assign(&r, a);
-      else set_parr(&r, to_array(a));
+      else if (a->tag == PHP_OBJECT &&
+               (phprt_instanceof_name(a, "ArrayObject") || phprt_instanceof_name(a, "ArrayIterator"))) {
+        /* their storage, as php's (runtime/spl.php keeps it in a private property) */
+        PCall c;
+        phprt_resolve_method(&c, a, "getArrayCopy", NULL);
+        memset(&r, 0, sizeof r);
+        phprt_call(&c, &r, NULL, 0);
+      } else set_parr(&r, to_array(a));
       break;
     case PHPOP_CAST_OBJECT: {
       if (a->tag == PHP_OBJECT) {

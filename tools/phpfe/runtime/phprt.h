@@ -113,6 +113,7 @@ enum { PHPRT_INCLUDE = 0, PHPRT_INCLUDE_ONCE = 1, PHPRT_REQUIRE = 2, PHPRT_REQUI
 void phprt_reg_file(const char *path, PFn fn);  /* the compiled files (build/.../files.c) */
 void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PClass *scope);
 void phprt_run_main(const char *path);
+void phprt_run_prelude(PFn fn);
 void phprt_init_globals(int argc, char **argv, const char *script);
 void phprt_autoload_register(const PV *callable, int prepend);
 void phprt_autoload_unregister(const PV *callable);

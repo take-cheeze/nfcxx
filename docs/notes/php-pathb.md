@@ -89,6 +89,10 @@ module. The file's top-level code is `php_file_ID`, the one exported name, run w
 - **Exceptions.** `try` pushes a handler (`phprt_try_push`) and calls `_setjmp` on it; `throw` and every runtime
   error longjmp to the innermost handler, whose code dispatches on the catch clauses (`phprt_exc_is`). `return`,
   `break` and `continue` out of a `try` pop its handler and run its `finally` block on the way.
+- **goto** jumps to a label of the same function; a label inside try or catch blocks is reached only from inside them
+  (php refuses the rest), and a jump out of try blocks pops their handlers and runs their finally blocks, as `break`.
+- **SPL.** The SPL classes are PHP code (`runtime/spl.php`): `scripts/php-build.sh` compiles the file once as the
+  module `php_file_spl`, links it into every program, and the driver runs it (`phprt_run_prelude`) before the entry.
 - **References.** `=&`, by-reference parameters, `foreach (... as &$v)`, `[&$x]`, `use (&$x)`, `global` and `static`
   make the two places share one reference box (`phprt_assign_ref`); reads see through it, writes go to it.
   A function declared `function &f()` returns a reference when its caller binds the call with `=&` (or passes it

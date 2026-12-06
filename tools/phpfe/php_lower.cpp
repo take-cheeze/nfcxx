@@ -560,6 +560,10 @@ class Fn {
       for (const Value *p : d_->params->list()) cv(N(*p)->str("name"));
     for (const FnDecl::Use &u : d_->uses) cv(u.name);
     for (const Value *s : body) scan(*s);
+    {
+      std::vector<const Value *> path;
+      for (const Value *s : body) scan_labels(*s, path, false);
+    }
     if (d_->kind == FnDecl::Main && cv_.count("this")) has_this_ = true;  // a file included by a method
     if (needs_symtab_) symtab_ = cv("\1symtab");
     scanning_ = false;
@@ -757,7 +761,16 @@ class Fn {
   struct TryCtx {
     bool handler;
     const Value *finally;
+    const Value *id = nullptr;  // the try or catch body: the place of goto labels
   };
+  // goto labels of the function: its IR label and the try and catch bodies around it, outermost first
+  struct GotoLabel {
+    std::string ir;
+    std::vector<const Value *> path;
+    bool in_finally = false;
+    bool placed = false;
+  };
+  std::map<std::string, GotoLabel> goto_labels_;
   std::vector<TryCtx> tries_;
   TypeDecl ret_;
   bool scanning_ = true;
@@ -963,6 +976,50 @@ class Fn {
       }
     }
     for (const auto &kv : n->kids) scan(kv.second);
+  }
+
+  // The goto labels of the function, with the try and catch bodies they are in.
+  void scan_labels(const Value &v, std::vector<const Value *> &path, bool in_finally) {
+    const Node *n = N(v);
+    if (!n) return;
+    if (n->is("FUNC_DECL") || n->is("CLASS") || n->is("CLOSURE") || n->is("ARROW_FUNC")) return;
+    if (n->is("LABEL")) {
+      GotoLabel &l = goto_labels_[n->str("name")];
+      l.ir = label();
+      l.path = path;
+      l.in_finally = in_finally;
+      return;
+    }
+    if (n->is("TRY")) {
+      path.push_back(&n->get("try"));
+      scan_labels(n->get("try"), path, in_finally);
+      path.pop_back();
+      for (const Value *cv : exprs_of(n->get("catches"))) {
+        const Value &body = N(*cv)->get("stmts");
+        path.push_back(&body);
+        scan_labels(body, path, in_finally);
+        path.pop_back();
+      }
+      scan_labels(n->get("finally"), path, true);
+      return;
+    }
+    for (const auto &kv : n->kids) scan_labels(kv.second, path, in_finally);
+  }
+
+  void goto_stmt(const Node &s) {
+    std::string name = s.str("label");
+    auto it = goto_labels_.find(name);
+    if (it == goto_labels_.end()) refuse("'goto' to undefined label '" + name + "'", s.line);
+    const GotoLabel &l = it->second;
+    if (l.in_finally) refuse("goto into a finally block", s.line);
+    // the label's try and catch bodies must be around the goto too: php refuses a jump into one
+    if (l.path.size() > tries_.size()) refuse("goto into a try block", s.line);
+    for (std::size_t i = 0; i < l.path.size(); ++i)
+      if (tries_[i].id != l.path[i]) refuse("goto into a try block", s.line);
+    for (std::size_t i = 0; i < tries_.size(); ++i)
+      if (!tries_[i].id) refuse("goto out of a finally block", s.line);
+    unwind_to(l.path.size());
+    jump(l.ir);
   }
 
   // ---------------------------------------------------------------- functions
@@ -1234,6 +1291,13 @@ class Fn {
       }
       loops_.pop_back();
       put_label(lend);
+    } else if (s.is("GOTO")) {
+      goto_stmt(s);
+    } else if (s.is("LABEL")) {
+      GotoLabel &l = goto_labels_[s.str("name")];
+      // a finally block is lowered once per way out: only gotos are refused into it, so its copies need no label
+      put_label(l.placed ? label() : l.ir);
+      l.placed = true;
     } else if (s.is("BREAK") || s.is("CONTINUE")) {
       bool brk = s.is("BREAK");
       const char *word = brk ? "break" : "continue";
@@ -1356,7 +1420,7 @@ class Fn {
   }
 
   static bool is_statement_only(const Node &s) {
-    static const std::set<std::string> kinds = {"GOTO", "LABEL", "HALT_COMPILER", "USE_TRAIT"};
+    static const std::set<std::string> kinds = {"HALT_COMPILER", "USE_TRAIT"};
     return kinds.count(s.kind) != 0;
   }
 
@@ -1415,7 +1479,7 @@ class Fn {
     std::string lcatch = label(), lnormal = label(), lfin_exc = label();
     std::string buf = call_ret(kPtr, "phprt_try_push", {});
     branch(call_int("_setjmp", {buf}), false, lcatch);
-    tries_.push_back({true, finally});
+    tries_.push_back({true, finally, &s.get("try")});
     stmts(s.get("try"));
     tries_.pop_back();
     call("phprt_try_pop", {});
@@ -1449,7 +1513,7 @@ class Fn {
         std::string b2 = call_ret(kPtr, "phprt_try_push", {});
         branch(call_int("_setjmp", {b2}), false, lfin_exc);
       }
-      tries_.push_back({finally != nullptr, finally});
+      tries_.push_back({finally != nullptr, finally, &c.get("stmts")});
       stmts(c.get("stmts"));
       tries_.pop_back();
       if (finally) call("phprt_try_pop", {});
@@ -1479,7 +1543,7 @@ class Fn {
     if (t && t->is("VAR")) {
       call("phprt_unset_var", {P(var(*t))});
     } else if (t && t->is("DIM") && !t->get("dim").is_null()) {
-      Target base = target(t->get("expr"));
+      Target base = target_dim_base(t->get("expr"));
       int k = expr(t->get("dim"));
       call("phprt_unset_dim", {ptr(base), P(k)});
     } else if (t && t->is("PROP")) {
@@ -1551,7 +1615,7 @@ class Fn {
       return t;
     }
     if (n && n->is("DIM")) {
-      Target t = target(n->get("expr"));
+      Target t = target_dim_base(n->get("expr"));
       const Value &dim = n->get("dim");
       if (!dim.is_null()) {
         int k = expr(dim);
@@ -1591,6 +1655,21 @@ class Fn {
       return t;
     }
     refuse_target(v);
+  }
+
+  // The base of a dimension written: a place, or the value of $this (ArrayAccess) or of an expression that is no place
+  // (self::C[k], [..][k], ((array) $x)[k], met as a by-reference argument or in isset): a write goes to a temporary.
+  Target target_dim_base(const Value &bv) {
+    bool on_value = (is_kind(bv, "VAR") && N(bv)->get("name").k == Value::Str && N(bv)->str("name") == "this") ||
+                    !(is_place(bv) || is_kind(bv, "CALL") || is_kind(bv, "METHOD_CALL") ||
+                      is_kind(bv, "STATIC_CALL") || is_kind(bv, "NULLSAFE_METHOD_CALL"));
+    if (!on_value) return target(bv);
+    Target t;
+    t.base = Target::Temp;
+    int x = expr(bv);
+    t.temp = tmp();
+    call("phprt_copy", {P(t.temp), P(x)});
+    return t;
   }
 
   // The object a property access is on: a place, or the value of an expression (an object is a handle, so a write

@@ -1228,9 +1228,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_FEOF: {
       PRes *s = stream_arg(&args[0], "feof");
-      int c = fgetc(s->fp);
-      if (c != EOF) ungetc(c, s->fp);
-      set_bool(r, c == EOF);
+      set_bool(r, feof(s->fp) != 0); /* as php: true once a read met the end */
       return 1;
     }
     case B_FFLUSH: set_bool(r, fflush(stream_arg(&args[0], "fflush")->fp) == 0); return 1;
