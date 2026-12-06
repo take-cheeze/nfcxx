@@ -51,7 +51,7 @@ text; `MRBC_RB_VERSION` replaces the version line), `-h`, an unknown option, a m
 (usage text and status of mrbc.c), and `-v` where the run ends without compiling (mrbc prints the version when it parses the
 first `-v`: so `-v` alone, `-v` with an unreadable input or a usage error show it first, as mrbc does).
 `bin/mrbc_rb --help` (an addition; mrbc has none, it prints its usage and exits 1 for any unknown switch) lists these, the
-additions (`--disasm`, `--help`) and the fallback; `-h` stays byte for byte mrbc's usage.
+additions (`--disasm`, `--help`, `--it-param`) and the fallback; `-h` stays byte for byte mrbc's usage.
 Handed to the real mrbc (`MRBC_FALLBACK`), or an error naming the reason without it: `-v`/`--verbose` with a program (the C
 parser's AST dump, then the disassembly with the addresses of the irep structs: neither is reproducible from a Prism tree/RITE
 image byte for byte; `--disasm` is the listing alone), a syntax error (mrbc words its own message), an input after the first that
@@ -139,6 +139,27 @@ build provide one on demand: the callable runs at most once (thread-safe), only 
 `MRBC_FALLBACK` is not set in ENV, and a build the emitter covers completely never builds a C mrbc. rpg-maker-clone's
 `build_config.rb` points it at the `host/mrbc` sub-build that mruby would have made first. `mruby_build_test.rb` checks it
 without an oracle.
+
+### CRuby's implicit block parameter (`--it-param`, opt in)
+
+The fork's parser has no `it` parameter: a block's `it` is a call of the method `it`, and the emitter compiles it so (the
+default, verified byte for byte with the other block forms of golden_data.rb). The mrbbc routes compile CRuby programs, where
+`it` (CRuby 3.4) is the block's first argument, so the emitter has an opt-in option for them: `MrbcRb.with_options(it_param:
+true)`, `bin/mrbc_rb --it-param`, and `run_mrbc(..., it_param: true)` in bc2cpp's `irep.rb`. With it, `MrbcRb.it_param`
+rewrites the Prism tree before codegen: a block or lambda whose parameters are Prism's `ItParametersNode` gets one numbered
+parameter (a `NumberedParametersNode` of maximum 1, `_1` added to its locals) and each `ItLocalVariableReadNode` becomes a
+read of the local `_1`, so the block compiles to the bytes of the same block written with `_1`: one required parameter
+(CRuby's arity 1, a lambda strict about it), the first value yielded, a single Array not splatted. Prism has already applied
+CRuby's rules: a local variable named `it` (the block's own or an enclosing scope's) stays a local read, `self.it` and an
+`it` in a `def` stay calls, and `it` beside ordinary parameters is a syntax error; an `ItLocalVariableReadNode` always reads
+the innermost block's own parameter. `it_param_test.rb` checks the option on and off (no oracle needed).
+
+It is on for bc2cpp's `--backend=mrbbc` (`backend.rb`, so `script_world/mrbbc_build.rb`, the `tests/bc2cpp/mrbbc_*.rb`
+programs and the Discourse tests) and for the Discourse census (which runs `MrbcRb::Cli` in process). It is never on for
+the C++ route, in the `verify` and `snapshot` modes below (they compare with what the fork's mrbc writes), nor for
+`tests/mrbbc/lower/run.sh`, whose reference is the pinned mruby. `--it-param` hands nothing to the real mrbc (`MRBC_FALLBACK`),
+which would compile the call: what needs the fallback fails instead. On the mrbbc route a file the emitter does not cover
+still goes to the mrbc fallback when there is one (`BC2CPP_NO_MRBC` unset), and its `it` is then the call.
 
 ## Verification modes and the CI policy (`BC2CPP_MRBC_RB`)
 

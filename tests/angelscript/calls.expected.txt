@@ -1,0 +1,11 @@
+registration failures: 0
+funcdefs: int fn_int_int(int) string fn_string_string_in(const string&in) Point fn_Point_Point(Point) void fn_void_int(int)
+script: apply: 42 9 12
+script: shout: hi there!
+script: moved: 11,6
+script: timer: ticks=3 total=606 scaled=40,12
+script: points: 0,0 5,0 5,6
+script: volume: 6 12 20
+script: nodes: leaf=1 trunk=7
+host: live nodes=0
+OK

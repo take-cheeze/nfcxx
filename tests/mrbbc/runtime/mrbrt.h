@@ -499,6 +499,9 @@ void mrbbc_ary_push(MV *ary, const MV *v);
  * is mrbbc_ary_len of the array). */
 void mrbbc_splat(MV *dst, const MV *v);
 void mrbbc_ary_cat(MV *dst, const MV *src);
+/* ARYCAT of a splat that only a send, __send__ or public_send reads (the lowering checks the next instruction): an Array
+ * splatted alone (dst nil) is passed as it is, since the send copies its elements before anything runs; else mrbbc_ary_cat. */
+void mrbbc_ary_cat_arg(MV *dst, const MV *src);
 /* ARGARY's rest (vm.c): the elements of src appended to the array dst when src is an Array, nothing otherwise. */
 void mrbbc_ary_cat_array(MV *dst, const MV *src);
 MV *mrbbc_splat_argv(const MV *self, const MV *ary);
@@ -801,6 +804,20 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
                          const MV *mode, const char *shadow);
 void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw);
 long mrbbc_dm_kw(void);
+/* super(args) in a define_method body whose frame is body (or a block in it): the number of the superclass method of the name
+ * define_method defined, from the class it defined it on, or -1 for the builtin initialize (as mrbbc_find_super). A zsuper
+ * there is CRuby's RuntimeError (mrbbc_dm_zsuper). */
+int mrbbc_dm_super(const MV *self, const MV *body, long argc, long kw);
+void mrbbc_dm_zsuper(void) __attribute__((noreturn));
+/* Class.new { } and Class.new(superclass) { } (argc 0 or 1): the new class, then its block run with the class as self and its
+ * argument (mrbbc_class_exec, also Struct.new(:a) { }'s); a def in such a block defines a method of self
+ * (mrbbc_def_in_block, with the block's visibility slot mode). */
+/* obj.singleton_class.alias_method(name, old) of run-time names: an alias among obj's singleton methods (shadow: the names
+ * the lowering calls as builtins, refused); dst is the new name's Symbol */
+void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow);
+void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk);
+void mrbbc_class_exec(const MV *cls, const MV *blk);
+void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long max, int flags, const MV *mode);
 /* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written
  * to *name), then the keyword hash kw. The count is the array's length less one. */
 MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw);

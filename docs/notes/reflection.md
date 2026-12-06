@@ -1,7 +1,8 @@
 # C++26 static reflection (`-freflection`) and AngelScript bindings from it
 
 EDG implements P2996 (static reflection: `^^`, splices `[: :]`, `std::meta` in `<meta>`), P3394 (annotations,
-`[[=value]]`), the enumerating form of P1306 expansion statements, `define_static_string`/`define_static_array` and
+`[[=value]]`), P1306 expansion statements (enumerating, and iterating over a constant range; not destructuring),
+`define_static_string`/`define_static_array` and
 `std::meta::substitute`. The front end keeps it behind a flag (`--set_flag=reflection`); `nfcxx -freflection`, GCC 16's
 spelling, sets it. With it, `__cpp_impl_reflection` is 202603. `^^` and `<meta>` work from `-std=c++23` (the driver's
 default) too; the expansion statements (`template for`) need `-std=c++26`.
@@ -23,7 +24,7 @@ repeated `-freflection` is kept once. `tests/reflection/run.sh` checks the defau
 builds and runs with it, `^^` is refused without it and after `-fno-reflection`, the macro follows the option, `-c` then
 the link, and `-fsyntax-only`.
 
-On macOS (libc++), EDG's `<meta>` needed two front end fixes: `std::string_view` is `std::__1::basic_string_view` there,
+On macOS (libc++), EDG's `<meta>` needed front end fixes: `std::string_view` is `std::__1::basic_string_view` there,
 and its `std::vector` (the result of `members_of` and the other queries), `source_location` and `strong_ordering`
 are `std::__1` classes: `types.c` `is_namespace_std_or_inline_in_it`, used by `is_std_class` and `il.c`
 `check_consistent_string_view_type`, accepts an inline namespace of `std`; and `meta.stdh` no longer
@@ -60,58 +61,109 @@ What it registers, from reflection alone:
 
 | AngelScript call | From |
 | --- | --- |
-| `RegisterEnum`, `RegisterEnumValue` | `enumerators_of`, the value by splicing the enumerator |
-| `RegisterObjectType(name, sizeof, flags)` | `asOBJ_VALUE`; the `asOBJ_APP_CLASS_*` traits as `asGetTypeTraits<T>()` computes them (not constexpr in `angelscript.h`, so computed again); `asOBJ_POD` for a trivially copyable and destructible class; `asOBJ_APP_CLASS_ALLFLOATS` or `_ALLINTS` from the leaf members (bases and member classes flattened), which the x64 native calls need to pass and return a small class in registers as g++ does |
-| `RegisterObjectProperty` | public non-static data members with a script type, at `offset_of` |
-| `RegisterObjectMethod` | public member functions, each overload through `&[:m:]` (no casts), `const` kept; operators as `opAdd`, `opSub`, `opNeg`, `opMul`, `opDiv`, `opMod`, `opEquals`, `opAddAssign` ..., `opIndex`, `opCall` |
-| `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | each public constructor but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
-| copy constructor, destructor, `opAssign` | for a class that is not POD, from the type traits |
+| `RegisterEnum`, `RegisterEnumValue` | `enumerators_of`, the value by splicing the enumerator; an enum declared in a class is registered in the class's namespace (`Door::Open`) |
+| a class declared in a class | registered, with its members, in the outer class's namespace (`Inventory::Slot`) when it is public |
+| `RegisterObjectType(name, sizeof, flags)` | a value type: `asOBJ_VALUE`; the `asOBJ_APP_CLASS_*` traits as `asGetTypeTraits<T>()` computes them (not constexpr in `angelscript.h`, so computed again); `asOBJ_POD` for a trivially copyable and destructible class; `asOBJ_APP_CLASS_ALLFLOATS` or `_ALLINTS` from the leaf members (bases and member classes flattened), which the x64 native calls need to pass and return a small class in registers as g++ does. A class annotated `[[=nfcasbind::ref]]`: `asOBJ_REF`; `[[=nfcasbind::nocount]]`: `asOBJ_REF \| asOBJ_NOCOUNT` |
+| `asBEHAVE_ADDREF`, `asBEHAVE_RELEASE` | a `ref` class's `add_ref()`/`release()` (or `AddRef()`/`Release()`, its own or a base's), registered with the type name so that any declaration can take `T &inout` |
+| `RegisterObjectProperty` | public non-static data members with a script type, at `offset_of`, those of public non-virtual bases too (at the base's offset plus the member's); a pointer to a `nocount` class is a handle property |
+| `RegisterObjectMethod` | public member functions, a base's too unless the class declares one of the same name (as C++ hides it), each overload through `&[:m:]` converted to a member pointer of the class (the conversion adds a base's offset; a virtual function still dispatches); `const` kept; `get_x()`/`set_x()` as the accessors of the property `x`; operators as `opAdd`, `opSub`, `opNeg`, `opMul`, `opDiv`, `opMod`, `opAnd`, `opOr`, `opXor`, `opShl`, `opShr`, `opCom`, `opPreInc`, `opPreDec`, `opEquals`, the compound assignments (`opAddAssign` ... `opShrAssign`), `opIndex`, `opCall`; postfix `++`/`--` as `opPostInc`/`opPostDec` (through a wrapper passing the `int`); conversion functions as `opImplConv` (`opConv` when `explicit`), to a pointer as `opImplCast`/`opCast` |
+| `opCmp` | a value type for which `std::three_way_comparable<T>` holds: `a <=> b` as -1, 0 or 1 (the script's `<`, `<=`, `>`, `>=`); else one with `<`: from `a < b` and `b < a` |
+| free operators | an operator function of the namespace whose first operand is a bound value type: a method of it called with the object first (`asCALL_CDECL_OBJFIRST`, through a wrapper, so the function can take it by value); otherwise, whose last is: the reversed method (`opMul_r`, `asCALL_CDECL_OBJLAST`) |
+| `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
+| `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
+| copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
+| `opImplCast`, `opCast` | between a reference type and a public base of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
+| `RegisterGlobalProperty` | the namespace's variables with a script type (`const` kept), and objects of a `nocount` class |
+| conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view`, `std::vector<T>` or `std::function` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
+| `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`, registered once), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running; a script exception is passed on to the calling script |
+| default arguments | a function, method, static member function, constructor or factory with defaulted parameters: one more registration for each, without it and the ones after it (`volume(w, h = 2, d = 3)` is also `volume(int)` and `volume(int, int)`), through a wrapper (`prefix_call`, `prefix_method`, or `construct`/`make` over the first parameter types) in which C++ supplies the default (reflection does not give its value) |
 
 Types: `bool`, the integers by size (`int8` ... `uint64`), `float`, `double`, `std::string` as `string` (the
-`scriptstdstring` add-on), and the enums and classes by name. `const T &` and `T &&` parameters are `&in`, `T &` is
-`&out`; parameter names are not passed (a C++ name can be a script keyword such as `out`). A member whose type has no
-script spelling (pointers, `char`, containers) is left out, as are private and protected members and anything annotated
-`[[=nfcasbind::skip]]`; `[[=nfcasbind::rename{"dot"}]]` gives a script name. Each call returns the number of
-registrations the engine refused; its message callback says why.
+`scriptstdstring` add-on; `const char *` and `std::string_view` too, as parameters (`const string &in`) and results),
+`std::vector<T>` of a script value type as the array add-on's `array<T>` (when `<scriptarray.h>` is on the include path
+and the engine has `RegisterScriptArray`): `const array<T> &in` for a vector parameter or `const` reference, `array<T>
+&inout` for a non-`const` reference (the vector the function changed is copied back into the script's array),
+`array<T>@` for a result (a new array the engine takes over); and the enums and classes by name (not the standard
+library's). For a value type, `const T &` and `T &&` parameters are
+`&in` and `T &` is `&out`; a reference to a reference type is `&inout`. A pointer to a reference type is a handle: `T@+`
+for a counted one (the engine counts on the way in and out, so the C++ function does not), `T@` for a `nocount` one. A
+reference type is never passed or returned by value. Parameter names are not passed (a C++ name can be a script keyword
+such as `out`). A member whose type has no script spelling (other pointers, `char`, containers) is left out, as are
+private and protected members, a class in a class, and anything annotated `[[=nfcasbind::skip]]`;
+`[[=nfcasbind::rename{"dot"}]]` gives a script name. Each call returns the number of registrations the engine refused;
+its message callback says why.
 
-Not mapped: reference types (`asOBJ_REF`, handles `@`, reference counting), templates (only their instances could be
-bound), default arguments (`has_default_argument` says there is one, not its value), `&inout` and pointer parameters,
-global variables, conversion operators and `opCmp` from `<=>`.
+Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
+member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
+and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
+C function pointer; `std::function` is mapped), a `std::function` result or data member, nested namespaces, virtual
+bases, garbage collected types (`asOBJ_GC`), and the generic calling convention (`asCALL_GENERIC`, for targets without
+AngelScript's native calls).
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
-Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds
-`tests/angelscript/game.cpp` with nfcxx on both backends against it and compares the output with `expected.txt`: two
-enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`, a static member),
-an overload set, a renamed method, a non-POD class with a `std::string` member and a nested class member, a `&out`
-parameter, free functions, the script's writes seen by the host, and the skipped class, skipped, private and pointer
-members absent from the engine. It reports SKIP when the source cannot be downloaded.
+Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`. `tests/angelscript/run.sh` builds four
+programs with nfcxx on both backends against it and compares their output. `tests/angelscript/game.cpp`
+(`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
+a static member), an overload set, a renamed method, a non-POD class with a `std::string` member and a nested class
+member, a `&out` parameter, free functions, the script's writes seen by the host, and the skipped class, skipped,
+private and pointer members absent from the engine. `tests/angelscript/world.cpp` (`world.expected.txt`): a counted
+reference type and a derived one made by their factories, a virtual call through the base's handle, the implicit
+upcast and `cast<>` back, handles in and out of free functions and `&inout`, every object deleted once the engine is
+released; a `nocount` object as a global property; `get_`/`set_` accessors; namespace variables; `opCmp` and `opEquals`
+from a defaulted `<=>`; bitwise, shift and prefix `++` operators; a free operator and its reversed form; an enum in a
+class; a value type with two bases, the second at a non-zero offset, copied by the script.
+`tests/angelscript/extras.cpp` (`extras.expected.txt`): `const char *` and `std::string_view` parameters and results,
+`std::vector<std::string>` and `std::vector<int>` in, out through a non-`const` reference and returned, `opCmp` from
+`<` on a class declared in a class, postfix `++`/`--`, an implicit and an `explicit` conversion operator.
+`tests/angelscript/calls.cpp` (`calls.expected.txt`): `std::function` parameters given script functions and lambdas
+(`int(int)`, a `std::string` and a value class in and out), one kept by the host and called later, a funcdef shared by
+two functions; default arguments on a free function, a method, a static member function, a value type's constructor and
+a reference type's factory. It reports SKIP
+when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way
 
-Each was met writing `nfcasbind`; the header works around them, and the commit that added it did not change EDG.
+Each was met writing `nfcasbind` (whose header still has the workarounds it was written with). All but 6 are fixed in EDG
+now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them. `nfcasbind` itself uses `template for` over ranges
+(`bind_funcdefs`, the default-argument overloads) since the first fix.
 
-1. **Only enumerating expansion statements.** `template for (constexpr auto x : {a, b, c})` works; iterating over a
-   range (`template for (constexpr info m : std::define_static_array(members_of(...)))`, even over a `constexpr
-   std::array`) is refused with `expected a "{"`. `<meta>` has the alternative the header uses:
-   `[:std::meta::expand(range):] >> [&]<std::meta::info m> { ... };` (a lambda per element: no `break` or `return` out of
-   the loop).
-2. **`?:` on `std::string` prvalues at compile time.** `std::string d = b ? std::string("ab") : std::string("cd");`
-   and then growing `d` past the small-string buffer fails in a constant evaluation with "attempt to access expired
-   storage" (probably libstdc++'s small-string pointer left pointing into the temporary). Assigning in `if`/`else`
-   works, as do a plain return and `+`.
-3. **`^^T` of a type parameter set from a splice.** In `template <class T> void f()`, instantiated as
-   `f<typename[:m:]>()` from inside an `expand` lambda, `^^T` used inside a lambda of `f` is an "invalid reflection";
-   `dealias(^^T)` is valid (the header's `detail::self<T>()`). Separately, `has_identifier(^^T)` is false for a type
-   parameter even where `identifier_of(^^T)` works.
-4. **A function template found through a using-directive.** `substitute(^^construct, ...)` where `construct` is found
-   by `using namespace detail;` gives an invalid reflection; `^^detail::construct` works.
-5. **A consteval call as an argument inside an `expand` lambda.** `e->RegisterEnumValue(n, cstr(script_name(v)), ...)`
-   inside the lambda made the whole `operator>>` an immediate function ("attempt to access run-time storage" for `e`);
-   the same value in a `constexpr` local first works. Not reduced further.
-6. **An unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct game::<unnamed>`
-   with no counterpart in the source (at the line of a class with a `std::string` member); `has_identifier` filters it.
-   Not reproduced in isolation.
+1. **Fixed: iterating expansion statements.** `template for` took only a brace list; over a range
+   (`template for (constexpr info m : std::define_static_array(members_of(...)))`, a `constexpr std::array`) it said
+   `expected a "{"`. `statements.c` `check_expansion_statement` now evaluates the range once at compile time
+   (`interpret.c` `interpret_expansion_range`: an array, or a class with `begin`/`end` members traversed with the same
+   iteration plan `reflect_constant_array` uses) and expands over its elements as constants. So every element must be a
+   constant (`template for (auto x : v)` over a run-time `std::vector` is refused as not constant), and a reference
+   declaration binds a copy of the element, not the element in the range. The destructuring form (a `std::tuple`, an
+   aggregate, an array of run-time values) is still refused with `expected a "{"`. `std::meta::expand` keeps working.
+2. **Fixed: `?:` on class prvalues in a constant evaluation.** `std::string d = b ? std::string("ab") :
+   std::string("cd");` and then growing `d` failed with "attempt to access expired storage" (as did `std::string pt = c ?
+   "" : f();`). The interpreter builds the chosen operand (an `enk_temp_init` whose consumer wants a prvalue) directly in
+   `d`, but gave the addresses made during that construction the current full-expression's allocation number, so the
+   small-string pointer `std::string` stores into itself expired with the full-expression. `interpret.c` now gives them
+   the destination's.
+3. **Fixed: `^^T` of a type argument written as a splice.** `f<typename[:m:]>()` bound `T` to the splice's typeref,
+   which `identifier_of` and its kin took for an invalid reflection (`dealias(^^T)` was valid). `strip_template_arg`
+   (`il.h`) now sees through a non-dependent splice typeref; `has_identifier(^^T)` is true where `identifier_of` works.
+4. **Fixed: names found through a using-directive or using-declaration.** `^^f` reflected the namespace projection
+   symbol rather than `f` (an invalid reflection; `substitute(^^f, ...)` failed). `scan_reflection_operator` (`expr.c`)
+   reflects the projected entity, so `^^f == ^^ns::f`, and `^^Derived::m == ^^Base::m` for `using Base::m;`.
+5. **Fixed: a consteval call as the argument of another consteval call in a lambda.** `e->reg(cstr(name_of(v)))`
+   (with `name_of` returning a `std::string`, so not a constant on its own) made the lambda an immediate function ("attempt
+   to access run-time storage" for `e`): `consteval_failure` (`exprutil.c`) escalated before it asked whether the call was
+   an argument of an enclosing call. Such a call is now left pending, as in a function that cannot escalate; it does not
+   escalate when the enclosing immediate invocation folds (P2564R3), and still does when it is left unfolded.
+6. **Open: an unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct
+   game::<unnamed>` with no counterpart in the source (at the line of a class with a `std::string` member);
+   `has_identifier` filters it. Not reproduced in isolation.
+7. **Fixed: `has_parent` of a namespace.** `parent_of_reflection` (`interpret.c`) handled no namespaces, so
+   `has_parent(^^std)` (and of any namespace) was false. A namespace's parent is now its enclosing namespace, and a
+   namespace alias's the namespace it is declared in; the global namespace has none.
+8. **Fixed: `template_of` of an instance of a partial specialization.** Once `std::function<int(int)>` (an instance
+   of the partial specialization `function<R(A...)>`) was instantiated, `template_of` returned the partial
+   specialization, not `^^std::function` (before instantiation it returned the primary template). P2996 gives the primary
+   template; `template_instance_for_reflection` (`interpret.c`) now maps a partial specialization to it (the argument list
+   was already the primary template's).
 
 And one that is not about reflection, on the gcc backend: in a function template, a lambda that uses a
 `static constexpr const char *n = "E";` of the enclosing function together with another string literal was emitted as C

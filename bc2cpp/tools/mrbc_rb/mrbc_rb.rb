@@ -169,9 +169,52 @@ module MrbcRb
     if result.value.statements.body.empty?
       compiler.compile_empty(empty_program_line(source, result))
     else
-      compiler.compile(result.value)
+      compiler.compile(it_param(result.value, source))
     end
     compiler.result
+  end
+
+  # CRuby 3.4's implicit block parameter, opt in: with_options(it_param: true) (`mrbc_rb --it-param`). The fork's parser
+  # has no `it` parameter: a block's `it` is a call of the method `it` (the default here, which the byte-for-byte checks
+  # against the fork's mrbc verify). With the option a block whose parameters are `it` (Prism's ItParametersNode) is
+  # compiled as the block `{ _1 }` (NumberedParametersNode, maximum 1: one required parameter named _1, as the fork's
+  # parser makes it), and its `it` reads (ItLocalVariableReadNode) as a read of that local. CRuby's `it` block is such a
+  # block: arity 1 (a lambda's too), the first value yielded, no splat of a single Array. Prism has already applied
+  # CRuby's rules: a local variable named `it` (assigned in the block or an enclosing scope) is a LocalVariableReadNode,
+  # an `it` that is no block's parameter (in a def, or `self.it`) a CallNode, and `it` in a block with ordinary
+  # parameters a syntax error. An ItLocalVariableReadNode always reads the innermost block's parameter (depth 0): a block
+  # nested in an `it` block that says `it` is an `it` block of its own. +source+ only skips the walk when no `it` is in
+  # it. Not for the C++ route or the byte checks (BC2CPP_MRBC_RB=verify or snapshot): the fork's mrbc compiles a call.
+  def self.it_param(node, source)
+    return node unless options[:it_param] && source.b.match?(/\bit\b/n) # bytes: a source need not be valid UTF-8
+
+    it_param_rewrite(node)
+  end
+
+  def self.it_param_rewrite(node)
+    case node
+    when Prism::ItLocalVariableReadNode
+      return Prism::LocalVariableReadNode.new(node.send(:source), -1, node.location, 0, :_1, 0)
+    when Prism::BlockNode, Prism::LambdaNode
+      if (params = node.parameters).is_a?(Prism::ItParametersNode)
+        numbered = Prism::NumberedParametersNode.new(params.send(:source), -1, params.location, 0, 1)
+        return node.copy(parameters: numbered, locals: [*node.locals, :_1], body: it_param_rewrite(node.body)) # Prism lists _1 last
+      end
+    end
+    return node unless node.is_a?(Prism::Node)
+
+    changes = {}
+    node.deconstruct_keys(nil).each do |key, v|
+      case v
+      when Prism::Node
+        nv = it_param_rewrite(v)
+        changes[key] = nv unless nv.equal?(v)
+      when Array
+        nv = v.map { |e| it_param_rewrite(e) }
+        changes[key] = nv unless nv.zip(v).all? { |a, b| a.equal?(b) }
+      end
+    end
+    changes.empty? ? node : node.copy(**changes)
   end
 
   # Source forms the fork reads differently from Prism, rewritten (without moving a line) to the form Prism reads as the fork
@@ -322,7 +365,7 @@ module MrbcRb
         raise Error, "parse error: #{result.errors.map(&:message).join('; ')}"
       end
 
-      stmts = result.value.statements.body
+      stmts = it_param(result.value, source).statements.body
       locals |= result.value.locals
       unless token_seen
         frozen = frozen_magic_comment?(source, frozen)

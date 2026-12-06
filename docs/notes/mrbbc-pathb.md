@@ -168,11 +168,12 @@ a time with `mrbbc_lower --report-all`. The checkout is a shallow fetch of the p
 it, kept in `build/discourse-census/upstream` and reused (no overlay); `DISCOURSE_CHECKOUT` points at another one (such as
 the discovery's `source`). Without a checkout and without the network it skips (exit 0), or fails with
 `--require-checkout`. Each file is compiled alone by the Ruby emitter (bc2cpp/tools/mrbc_rb, in process, as the other
-Discourse tests compile; `MRBC` names a C mrbc instead); a file the compiler does not take counts as "not compiled", not as
-a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
+Discourse tests compile, with `--it-param`: a block's `it` is CRuby 3.4's implicit parameter; `MRBC` names a C mrbc
+instead); a file the compiler does not take counts as "not compiled", not as a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
 file does not define is refused, and the report sorts those by the method's name, first match wins: `mruby core` (a name in
 `tests/mrbbc/runtime/mrbbc_builtin_names.inc`, the pinned mruby's methods: a builtin mrbbc lacks, or lacks in that form),
-`CRuby core` (a name only `ruby --disable-gems` has, and the `it` block parameter, which mruby's parser makes a call),
+`CRuby core` (a name only `ruby --disable-gems` has, and, with `MRBC`, the `it` block parameter, which mruby's parser makes a
+call),
 `Discourse` (a `def`, attr_*, alias, `alias_method`, `define_method` or `delegate` of the name somewhere in `lib/` or
 `app/`) and `external` (Rails, ActiveSupport and the other gems). mrbbc's own refusals are those that name no method
 (opcodes and forms) and the mruby core ones; `--max-own N` fails above N of them, `--max-refusals N` above N in all. A
@@ -259,6 +260,30 @@ ActiveSupport::Concern in `lib/json_api_kit/`) and a `def` in a method or a bloc
 With the own forms (one census run on the merged tree): 183 files without a refusal; 15156 refusals in 5153 of 15662
 functions: 2 own forms, 1024 mruby core, 2569 CRuby core, 9194 Discourse, 2367 external (mrbbc's own: 1026).
 
+With more of define_method (see "define_method and proc" and "Class.new and Struct.new blocks"): a body's `&blk`
+parameter, super, yield, block_given? and break; the defs of a `Struct.new(...) do ... end` and a `Class.new do ... end`
+block; `def obj.m` in a method or a block; and `obj.singleton_class.alias_method(new, old)` of run-time names: 183 files
+without a refusal; 15132 refusals in 5144 of 15670 functions: 2 own forms, 1018 mruby core, 2567 CRuby core, 9184
+Discourse, 2361 external (mrbbc's own: 1020). Of the forms the census listed above, the `define_singleton_method` of
+`lib/scheduler/defer.rb` (`|*, **, &blk|`), the two `singleton_class.alias_method` (whose names are made at run time, not
+literal) and the defs of the two `Struct.new` blocks (`lib/user_comm_screener.rb`, `lib/oneboxer.rb`: 9 TDEFs) and of a
+`Data.define` block's `def self.for` (SDEF) are lowered. Left: 97 TDEFs and 1 SDEF in blocks whose self the program does not
+set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`, ActiveModel's `attribute`, a
+`class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
+`private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
+`module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
+compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
+option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
+block `{ _1 }`; the lowering needed nothing new. The default emitter output, verified against the fork's mrbc, is unchanged.
+`tests/bc2cpp/mrbbc_it_param.rb` compares `it` programs with CRuby (a map, nested blocks, a local or a method named it,
+several yielded values, lambdas). After it: 193 files without a refusal; 15082 refusals in 5082 functions: 20 own forms,
+1126 mruby core, 2371 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146); no refusal is new and none is about
+`it`.
+
+With the own forms and the metaprogramming self calls above, before the builtins below (one census run on the merged tree): 194 files without a
+refusal; 14947 refusals in 5034 of 15662 functions: 2 own forms, 1024 mruby core, 2360 CRuby core, 9194 Discourse, 2367
+external (mrbbc's own: 1026).
 
 Lowered next, from the mruby core names (see "Mruby core builtins of the Discourse census"): `Exception#backtrace` (33 SEND0)
 and `exception` (12), `reverse_each` without a block (12), `clamp` (10), `truncate` (26: of one argument, most of them
@@ -1167,7 +1192,8 @@ while the outer locals stay the creator's. Keyword parameters of the block take 
 `return` in the body returns from the defined method (the body is a lambda body; `mrbbc_dm_call` pushes a frame whose base
 is the closure's home so a `return` from a nested block finds it live). `alias_method`, `method`, `instance_method`,
 visibility changes and `module_function` copy the closure with the entry. `mrbbc_dm_call` also takes the block the defined method's call gave
-(`%2`), for the body's `&b` parameter once a block's own block parameter is set up (it is refused until then).
+(`%2`), which is the body's `&b` parameter (`mrbbc_dm_call` leaves it for the block's prologue, `mrbbc_blk_param`; nil
+without one), as CRuby's.
 
 The defined method takes the default visibility of the body it is called in, as CRuby's does: in a class body the current
 `private`/`protected`/`public`/`module_function` mode; in a block of a class body (`%i[a b].each { |n| define_method(n) {
@@ -1175,15 +1201,64 @@ The defined method takes the default visibility of the body it is called in, as 
 that and no backward jump (otherwise a bare non-public visibility call refuses it: `err/define_method_private_block.rb`). In a
 `class << obj` body `define_method` defines singleton methods; `define_singleton_method` is always public.
 
-Refused in a define_method body: `super` and zsuper (the defined method's owner and name are not in the block's frame),
-`block_given?` and a yield of the defined method's block, a block parameter (`&blk`) of the body, a `break` in the body
-itself, and BLKPUSH/ARGARY. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+In a define_method body and the blocks in it, as in CRuby:
+
+- `super(args)` is the superclass method of the name define_method defined (an alias of the method still looks up that
+  name), from the class it defined it on: `mrbbc_define_method` records the class, the name and the owner's kind on the
+  entry (`MDef.dm_owner`, `dm_sym`, `dm_kind`, copied with the entry by aliases, visibility changes and Method objects),
+  `mrbbc_dm_call` keeps them in its record (a GC frame of five values, the second a marker Symbol), and `mrbbc_dm_super`
+  finds that record from the body's frame (the body's own frame record is the one after it, with the home's frame between
+  them; a block in the body passes the body's frame from its closure, `dm_frame`) and looks the method up as SUPER does
+  (`super_lookup`, shared with `mrbbc_find_super`: the superclass, a module's next ancestor, a class's or an object's
+  singleton). The call goes through the program's dispatcher (`mrbbc_user_call_kw`). Without a block argument the super
+  passes the block of the method the body was made in (CRuby's; mruby passes none): that method's block slot.
+- A zsuper is CRuby's RuntimeError `implicit argument passing of super from method defined by define_method() is not
+  supported. Specify all arguments explicitly.` (`mrbbc_dm_zsuper`, at its ARGARY). mrbc compiles a zsuper with ARGARY only
+  when a method of parameters encloses it; elsewhere (a class body, a method of none) it compiles `super` as it compiles
+  `super()`, so a SUPER of no arguments there is refused (`err/define_method_super.rb`): the one raises in CRuby, the other
+  calls.
+- `yield` and `block_given?` read the block of the method the body was made in, as any block's do (CRuby's: not the block
+  the defined method's call gives, which only a `&b` parameter takes). A body made in a class body has none (its
+  `block_given?` is false; its `yield` is CRuby's SyntaxError), one made in a method has that method's, also after the
+  method returned (its heap frame).
+- A `break` in the body itself leaves the defined method with its value, as a `return` does (the body is a lambda body);
+  one in a block value used as the body (`define_method(:m, &b)`) too (`mrbbc_dm_call` takes a break whose target is the
+  frame the block was made in).
+
+Refused in a define_method body: a `&nil` parameter, and a SUPER of no arguments where mrbc does not tell a zsuper from
+`super()` (above). A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
 lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
 
 `proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
 mruby; a `break` in its body is refused. `define_method_*.rb` (`define_method_return.rb`: `return x * 2 if x > 0` in the body and a return
-from a block within it), `define_singleton_method_forms.rb`, `proc_literal.rb` and the
-`rterr/define_method_*.rb` programs cover these.
+from a block within it; `define_method_super.rb`, `define_method_block_param.rb`, `define_method_yield.rb` and
+`define_method_break.rb`, whose `.want` is CRuby's run), `define_singleton_method_forms.rb`, `proc_literal.rb` and the
+`rterr/define_method_*.rb` programs (`rterr/define_method_zsuper.rb`: CRuby's RuntimeError) cover these.
+
+`obj.singleton_class.alias_method(new, old)` (and `singleton_class.alias_method` of self), where the singleton class is only
+the receiver of the alias_method (`singleton_alias_site`: the instructions between them set the arguments in the registers
+above it, with no jump), is an alias among obj's singleton methods of names known at run time (Symbols or Strings,
+`mrbbc_alias_singleton_dyn`, which refuses a name the lowering calls as a builtin, as `mrbbc_define_method` does). Its
+value is the new name's Symbol (CRuby's); the program's send family then looks names up at run time. The singleton class
+itself is still not a value. `singleton_class_alias.rb` (CRuby's run) covers it.
+
+### Class.new and Struct.new blocks
+
+The literal block of `Class.new { ... }`, `Class.new(superclass) { ... }` (the receiver the constant `Class`) and of a
+`Struct.new(:a, ...) { ... }` of literal members is a class block (`Shared::class_blocks`, `class_exec_site`): the runtime
+makes the class (`mrbbc_class_new_blk`; the struct's members first) and runs the block with the class as self and as its
+argument (`mrbbc_class_exec`), as CRuby's `class_eval` of the block does. In a class block a `def` is a method of self
+(`mrbbc_def_in_block`, NotImplementedError when self is not a class), a bare `private`, `protected` or `public` sets the
+block's default visibility (its own visibility slot, public at its start), and `define_method` takes it; `def self.m`,
+attr_*, define_method, instance variables and super in its methods are the class's. A `break` in the block is the call's
+value. A `define_method` in a block nested in a class block is refused when the class block has a bare non-public
+visibility call. A def in any other block is still refused (its self is the receiver of a call the lowering does not
+follow), but `def obj.m` (SDEF) is lowered in methods and in any block: it defines on obj whatever runs it.
+
+A class `Class.new` or `Struct.new` made is not found by its placeholder name until a constant names it, so `GETCONST
+Class` is the builtin after `k = Class.new` (before, a second `Class.new` after one assigned to a local failed).
+`class_new_block.rb` (CRuby's run: the pinned mruby ignores a bare `private` in the block), `struct_new_block.rb` (CRuby's:
+the pinned build has no Struct) and `sdef_in_method.rb` cover these.
 
 ### Classes
 
@@ -1863,6 +1938,46 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
 - A send with a splat of fewer than eight arguments (`f(*args)`) copies them into a GC-rooted array on the C stack
   instead of a new Array, `*a` of an Array copies its items in one `memcpy`, and `a[i, n] = b` with an Array `b` (other
   than `a`) and `i` within `a` moves the tail and copies `b`'s items in place.
+- The splat of `send(*a)`, `__send__(*a)` and `public_send(*a)` (the ARYCAT right before a SEND, or before an SSEND in a
+  method or a block, of one of those names the program does not define, with the splat as its only argument) is the
+  Array `a` itself, not a copy (`mrbbc_ary_cat_arg`): `mrbbc_send_splat` copies the elements out before the method runs,
+  and `mrbbc_splat_shift` only reads them, so nothing keeps or changes the Array. Any other ARYCAT appends an Array's items
+  from the Array itself rather than from a copy of it. `send_splat_alias.rb`.
+- `String#<<` and the other appends that go through `mrbbc_str_resize` double the String's capacity (`str_reserve`) and
+  count only the bytes added towards the collector's threshold. They grew it to the exact length and counted the whole
+  capacity each time, so `pixels.pack("C*")` (optcarrot's checksum, 61,440 one-byte appends) counted 1.9 GB and forced a
+  collection.
+- A method lookup that misses on a pointer comparison hashes the name for its interned id once per walk of a class
+  chain, on the first non-empty method list, not once per class.
+
+#### The hot-path figure and the collector
+
+The hot-path figure is optcarrot's own fps over the last 10 of the 180 frames, so one collection in frames 170-179 moves
+it by a quarter. The native figure fell from about 63 (bf4140b11, eb89a70e0 and a56fcccea: 60-66) to about 44-46 at
+de406a45c, whose runtime raised the collector's threshold (16 MiB at least, 3 times the live bytes, was 4 MiB and 2
+times). The CPU time hardly changed (a 600-frame run takes the same within the noise, and the steady frames run at 60-64
+on both). What moved is where the collections fall: optcarrot's CPU made about 9,900 Arrays a frame, a copy of
+`DISPATCH[@opcode]` for each `send(*DISPATCH[@opcode])`, and the collection that sweeps them (about 1.3 million dead
+Arrays: mark 8 ms, sweep 40 ms, `free` per object) now fell around frame 170. The last collection (1.9 GB counted of
+39 MB live) was the checksum's `pack("C*")` above, after the figure is taken.
+
+With the splat passed as it is no collection runs after start-up (two, both before the first frame; 120 MB counted in
+all, was 2.1 GB), and the figure is the steady rate. `tests/bc2cpp/run_optcarrot.sh` on a shared 4-core machine (load
+4-8), the same bundle, the executables of the main before the change and after it alternated:
+
+| run | native before | CRuby | native after | CRuby |
+| --- | --- | --- | --- | --- |
+| 1 | 46.49 | 61.35 | 66.29 | 58.55 |
+| 2 | 44.52 | 60.52 | 65.12 | 58.61 |
+| 3 | 42.46 | 59.88 | 65.80 | 59.36 |
+| 4 | 42.32 | 42.66 | 64.77 | 47.72 |
+
+Before, five more runs of the executable alone gave 41.8, 46.3, 46.3, 46.3 and 46.7; after, 50.2 to 63.7 while the test
+suites ran beside it (the dips are the machine's load: they move from run to run, and the per-frame history has no
+collection in them). CRuby's figure follows the load (42.66 and 47.72 in run 4). So the native route is about 1.1 times
+CRuby's interpreter again (0.71-0.76 before). The profile of the run (perf) has no single hot spot left: the lowered
+CPU loop and `mrbbc_getidx`, `mrbbc_user_yield`, `mrbbc_bind`, `mrbbc_find_ic` and the frame clearing of
+`mrbbc_gc_enter` (memset) are 4-8% each.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
