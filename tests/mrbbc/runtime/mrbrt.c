@@ -2098,7 +2098,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
   if (cls_of(cls) == builtin_cls(BC_ARRAY))
     mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
-  /* Hash.new without a block (a default value or capacity argument) is not lowered; Hash.new { } is mrbbc_hash_new_blk */
+  /* Hash.new without a block (a default value or capacity argument) is not lowered; Hash.new { } is mrbbc_new_blk */
   if (cls_of(cls) == builtin_cls(BC_HASH))
     mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
@@ -2113,7 +2113,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_MATCH)) mrbbc_raise("NoMethodError", "undefined method 'new' for class MatchData");
-  /* Fiber.new { } is mrbbc_hash_new_blk; without a block it is mruby's ArgumentError */
+  /* Fiber.new { } is mrbbc_new_blk; without a block it is mruby's ArgumentError */
   if (cls_of(cls) == builtin_cls(BC_FIBER)) mrbbc_raise("ArgumentError", "no block given");
   if (cls_of(cls) == builtin_cls(BC_STRUCT))
     mrbbc_raise("NotImplementedError", "Struct.new with member names the program computes is not lowered yet");
@@ -10036,24 +10036,33 @@ void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key) {
   *dst = bool_value(hash_index(hash_of(recv), key) >= 0);
 }
 
-/* Hash.new with a block: a new empty Hash whose default proc is the block. The receiver must be the builtin Hash class;
- * the lowering passes only a closed block (hash_default_closed in mrb_lower.cpp). Fiber.new { } comes here too (the same
- * call form): a new fiber whose body is the block (fiber_new, see "Fiber"). */
+/* Hash and Fiber retain the block directly. A Ruby class receives it in initialize. */
 static void fiber_new(MV *dst, const MV *blk);
-void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
-  MV roots[2];
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
+  MV roots[3];
   MrbbcGCFrame frame;
+  MClass *c;
+  int id;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
-  if (cls_of(cls) == builtin_cls(BC_FIBER)) {
+  c = cls_of(cls);
+  if (c->is_module) mrbbc_no_method(cls, "new");
+  if (c == builtin_cls(BC_CLASS) || c == builtin_cls(BC_MODULE))
+    mrbbc_raise("NotImplementedError", "new with a block is not lowered for this receiver");
+  if (c == builtin_cls(BC_FIBER)) {
     fiber_new(dst, blk);
     return;
   }
-  if (cls_of(cls) != builtin_cls(BC_HASH)) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
-  if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Hash.new with a block of this kind is not lowered yet");
-  mrbbc_gc_enter(&frame, roots, 2);
+  mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *blk;
-  mrbbc_hash_new(&roots[1], 0);
-  hash_of(&roots[1])->dflt = roots[0];
+  if (c == builtin_cls(BC_HASH)) {
+    if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("NotImplementedError", "Hash.new with a block of this kind is not lowered yet");
+    mrbbc_hash_new(&roots[1], 0);
+    hash_of(&roots[1])->dflt = roots[0];
+  } else {
+    mrbbc_alloc(&roots[1], cls);
+    id = mrbbc_find_init(&roots[1], 0, 0);
+    if (id >= 0) mrbbc_user_call(id, &roots[2], &roots[1], &roots[0], 0);
+  }
   *dst = roots[1];
   mrbbc_gc_leave(&frame);
 }

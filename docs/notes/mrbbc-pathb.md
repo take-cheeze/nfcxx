@@ -1597,7 +1597,7 @@ optcarrot's PPU (a `main_loop` in a fiber whose methods call `Fiber.yield if @hc
 natively. The fibers are stackful: each runs on its own C stack, so a yield from a method the block calls, or from a block a
 runtime iterator (`times`, `each`, `map`) yields to, suspends every C frame between it and the fiber's start.
 
-- Lowering: `Fiber.new { }` is the `new`-with-a-block call that `Hash.new { }` lowers to (`mrbbc_hash_new_blk`; the runtime
+- Lowering: `Fiber.new { }` is the `new`-with-a-block call that `Hash.new { }` lowers to (`mrbbc_new_blk`; the runtime
   makes a fiber when the receiver is the builtin `Fiber`). `resume`, `transfer` and `yield` with up to 14 positional
   arguments pass the argument vector (`mrbbc_fiber_resume`, `mrbbc_fiber_transfer`, `mrbbc_fiber_yield`), `alive?` its
   receiver (`mrbbc_fiber_alive`); `Fiber.current` is the zero-argument builtin `current` (`MRBBC_M_CURRENT`, as
