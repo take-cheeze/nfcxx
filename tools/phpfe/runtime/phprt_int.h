@@ -31,6 +31,7 @@ typedef struct PArr {
   int64_t *hash;      /* open addressing: entry index, or -1 */
   int64_t hcap;       /* a power of two, at least 2 * cap */
   int64_t ipos;       /* the internal pointer (current, next, reset, end): an entry index */
+  int64_t packed;     /* the keys are 0, 1, ..., n-1 in order: found by index, HASH unused (NULL until needed) */
 } PArr;
 
 typedef struct PRef {

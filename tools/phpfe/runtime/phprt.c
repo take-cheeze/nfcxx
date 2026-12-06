@@ -161,23 +161,43 @@ PArr *new_arr(int64_t cap) {
   a->vals = xalloc(sizeof(PV) * (size_t)cap);
   a->next = INT64_MIN;
   a->ipos = 0;
-  a->hcap = 8;
-  while (a->hcap < 2 * cap) a->hcap *= 2;
-  a->hash = xalloc(sizeof(int64_t) * (size_t)a->hcap);
-  for (int64_t i = 0; i < a->hcap; i++) a->hash[i] = -1;
+  a->hcap = 0;
+  a->hash = NULL;
+  a->packed = 1;
   return a;
 }
 
-static void rehash(PArr *a) {
+/* The hash of the entries, sized for the capacity. */
+static void build_hash(PArr *a) {
+  int64_t hcap = 8;
+  while (hcap < 2 * a->cap) hcap *= 2;
+  if (hcap != a->hcap || !a->hash) {
+    free(a->hash);
+    a->hcap = hcap;
+    a->hash = xalloc(sizeof(int64_t) * (size_t)hcap);
+  }
   for (int64_t i = 0; i < a->hcap; i++) a->hash[i] = -1;
+  uint64_t m = (uint64_t)a->hcap - 1;
   for (int64_t e = 0; e < a->n; e++) {
-    uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(&a->keys[e]) & m;
+    uint64_t h = hash_key(&a->keys[e]) & m;
     while (a->hash[h] >= 0) h = (h + 1) & m;
     a->hash[h] = e;
   }
 }
 
+/* After the keys changed: packed again, or the hash rebuilt. */
+static void rehash(PArr *a) {
+  a->packed = 1;
+  for (int64_t e = 0; e < a->n; e++)
+    if (a->keys[e].tag != PHP_LONG || a->keys[e].v != e) {
+      a->packed = 0;
+      break;
+    }
+  if (!a->packed) build_hash(a);
+}
+
 int64_t arr_find(const PArr *a, const PV *k) {
+  if (a->packed) return k->tag == PHP_LONG && (uint64_t)k->v < (uint64_t)a->n ? k->v : -1;
   uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(k) & m;
   while (a->hash[h] >= 0) {
     if (key_eq(&a->keys[a->hash[h]], k)) return a->hash[h];
@@ -188,32 +208,59 @@ int64_t arr_find(const PArr *a, const PV *k) {
 
 /* A new entry KEY (not present) with a null value; its index. */
 int64_t arr_insert(PArr *a, const PV *k) {
+  int grown = 0;
   if (a->n == a->cap) {
     a->cap *= 2;
     a->keys = realloc(a->keys, sizeof(PV) * (size_t)a->cap);
     a->vals = realloc(a->vals, sizeof(PV) * (size_t)a->cap);
     if (!a->keys || !a->vals) xalloc((size_t)-1);
-    free(a->hash);
-    a->hcap *= 2;
-    a->hash = xalloc(sizeof(int64_t) * (size_t)a->hcap);
-    rehash(a);
+    grown = 1;
   }
   int64_t e = a->n++;
   a->keys[e] = *k;
   set_null(&a->vals[e]);
-  uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(k) & m;
-  while (a->hash[h] >= 0) h = (h + 1) & m;
-  a->hash[h] = e;
+  if (a->packed) {
+    if (!(k->tag == PHP_LONG && k->v == e)) {
+      a->packed = 0;
+      build_hash(a);
+    }
+  } else if (grown) {
+    build_hash(a);
+  } else {
+    uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(k) & m;
+    while (a->hash[h] >= 0) h = (h + 1) & m;
+    a->hash[h] = e;
+  }
   if (k->tag == PHP_LONG && (a->next == INT64_MIN || k->v >= a->next))
     a->next = k->v < INT64_MAX ? k->v + 1 : INT64_MAX;
   return e;
 }
 
 void arr_remove(PArr *a, int64_t e) {
+  int last = e == a->n - 1;
+  if (!a->packed) {
+    /* take E out of the hash (backward-shift deletion), then renumber the entries after it */
+    uint64_t m = (uint64_t)a->hcap - 1, h = hash_key(&a->keys[e]) & m;
+    while (a->hash[h] != e) h = (h + 1) & m;
+    for (uint64_t j = h;;) {
+      j = (j + 1) & m;
+      if (a->hash[j] < 0) break;
+      uint64_t ideal = hash_key(&a->keys[a->hash[j]]) & m;
+      /* the entry at J may move to H unless its ideal slot lies cyclically in (H, J] */
+      if ((j > h && (ideal <= h || ideal > j)) || (j < h && ideal <= h && ideal > j)) {
+        a->hash[h] = a->hash[j];
+        h = j;
+      }
+    }
+    a->hash[h] = -1;
+    if (!last)
+      for (int64_t i = 0; i < a->hcap; i++)
+        if (a->hash[i] > e) a->hash[i]--;
+  }
   memmove(&a->keys[e], &a->keys[e + 1], sizeof(PV) * (size_t)(a->n - e - 1));
   memmove(&a->vals[e], &a->vals[e + 1], sizeof(PV) * (size_t)(a->n - e - 1));
   a->n--;
-  rehash(a);
+  if (a->packed && !last) rehash(a);  /* the keys after E no longer match their places */
 }
 
 /* The value slot of KEY, created (null) when missing. */
