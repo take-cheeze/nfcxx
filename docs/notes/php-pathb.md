@@ -161,7 +161,9 @@ constants and interfaces), constructor promotion, static properties and methods,
 `static`, `X::class`, `instanceof`, `clone`, `new` with a class name in a variable, `?->`; anonymous classes
 (`new class(...) extends P implements I {...}`, declared the first time the `new` runs); generators (`yield`, keys,
 `yield from` arrays, Traversables and generators, `send`, `throw`, `getReturn`; each generator runs its body on a stack
-of its own, a ucontext, and sets its try handlers aside while suspended: `runtime/phprt_gen.inc`); namespaces and `use`;
+of its own, a ucontext, and sets its try handlers aside while suspended: `runtime/phprt_gen.inc`); destructors and
+`register_shutdown_function` (see below); writes into what a call returns (`f()->p = 1`, `f()['k'] = 1`); namespaces
+and `use`;
 `include`/`require` (`_once`); functions and classes declared anywhere; variable variables (`$$name`, `${expr}`),
 `$GLOBALS`, the superglobals, `func_get_args`; the `@` operator; dynamic member names (`$o->$name`,
 `$o->{expr}()`, `Cls::$m()`); named arguments (also through `...` and `call_user_func_array` with string keys, and
@@ -174,7 +176,7 @@ writes, `[]` appends, `unset`, destructuring, also in `foreach`); every arithmet
 logical operator, compound assignments, casts (`(object)` included), `isset`, `empty`, `print`, `exit`/`die`, the
 magic constants; the alternative control syntax; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
 
-Refused (exit 3, `refused: WHAT (line N)`): destructors (`__destruct`: objects are never freed), `eval`, `goto`, string offsets as write targets, and the functions of PHP's own library the runtime does not have (`php_internal_functions.inc` lists PHP's;
+Refused (exit 3, `refused: WHAT (line N)`): `eval`, `goto`, string offsets as write targets, and the functions of PHP's own library the runtime does not have (`php_internal_functions.inc` lists PHP's;
 a function that is neither PHP's nor the program's is found by name when it is called, and is php's "Call to
 undefined function" error if it is missing then).
 
@@ -182,6 +184,10 @@ undefined function" error if it is missing then).
 
 - Objects are never freed, so php's reuse of a freed object's id (`#3` in `var_dump`) is not reproduced: a program
   that drops objects and dumps later ones shows higher ids. `spl_object_id` differs in the same way.
+- Objects are never freed, so `__destruct` runs only when the program ends: after the shutdown functions, for the
+  global variables (the last one first), then for every other object in creation order, as php's shutdown does. php
+  also runs a destructor as soon as the last reference to its object goes (`unset($o)`, `$o = null`); here it waits
+  for the end.
 - An anonymous class's name lacks the NUL byte php puts after `@anonymous` (`class@anonymous/path/file.php:3$0`).
 - A generator that is never finished keeps its stack (8 MiB reserved, committed as used) until the program ends.
 - Only the first line of an uncaught error is php's: the `Stack trace:` lines name `{main}` only.

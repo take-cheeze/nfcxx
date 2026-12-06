@@ -1219,6 +1219,13 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_DEBUG_BACKTRACE: set_parr(r, new_arr(1)); return 1;
     case B_GC_COLLECT_CYCLES: set_long(r, 0); return 1;
+    case B_REGISTER_SHUTDOWN_FUNCTION: {
+      PCall c;
+      phprt_resolve_callable(&c, &args[0]); /* a TypeError now when it is not callable */
+      phprt_register_shutdown(&args[0], args + 1, nargs - 1);
+      set_null(r);
+      return 1;
+    }
     case B_STR_WORD_COUNT: {
       PStr *s = to_str(deref(&args[0]));
       int64_t fmt = nargs > 1 ? get_long(deref(&args[1])) : 0;
