@@ -26,6 +26,17 @@ if ! grep -q '(call int &"decls"' "$out/tiny_on.ir" && grep -q '(call int &"decl
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 tiers.ir > "$out/tiers_on.ir" || fail=1
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-growth=1.3 --tiers= tiers.ir > "$out/tiers_off.ir" || fail=1
 if ! grep -q '(call int &"mid"' "$out/tiers_on.ir" && grep -q '(call int &"mid"' "$out/tiers_off.ir"; then echo "inline tiers: ok"; else echo "inline tiers: FAIL"; fail=1; fi
+# --device-module: a callee over --max-callee is still inlined where the call passes the address of a local array ("acc" with
+# k's `float sum[4]`, which then can be scalar-replaced), not where it passes another pointer ("acc2"), nor a callee that
+# calls one over the cap itself ("wrap", which calls acc2); without --device-module they all stay calls.
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-callee=4 --tiers= --device-module slot_arg.ir | grep '^(function "k"' > "$out/slot_arg_dev.ir" || fail=1
+"${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --max-callee=4 --tiers= slot_arg.ir | grep '^(function "k"' > "$out/slot_arg_host.ir" || fail=1
+if ! grep -q '(call void &"acc" ' "$out/slot_arg_dev.ir" && grep -q '(call void &"acc2" ' "$out/slot_arg_dev.ir" \
+   && grep -q '(call void &"wrap" ' "$out/slot_arg_dev.ir" && grep -q '(call void &"acc" ' "$out/slot_arg_host.ir"; then
+  echo "local array argument: ok"
+else
+  echo "local array argument: FAIL"; fail=1
+fi
 # The same file through the whole pipeline (inline, then scalar replacement with constant propagation and unrolling): the
 # golden tests/pathb-ir-opt/helper_sroa.golden.ir.
 "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" --inline --sroa helper.ir > "$out/helper_sroa.ir" || fail=1

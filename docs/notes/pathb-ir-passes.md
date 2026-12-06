@@ -31,7 +31,15 @@ aggregates (SROA), which is the next pass.
 Each inlined copy is a full copy of the callee, and the callees grow with each round, so the output can grow by more than 30x
 at the default depth (an 8.9 MB unit of libstdc++-heavy code went to 300 MB in 79 s). Two caps bound it:
 
-- `--max-callee=N` (default 150): a callee that costs more than N is refused ("callee over --max-callee").
+- `--max-callee=N` (default 150): a callee that costs more than N is refused ("callee over --max-callee"). With
+  `--device-module` (a GPU device unit) a callee of up to 1000 is still inlined, past `--max-growth` too, at a call that
+  passes the address of one of the caller's local arrays or structs (over 8 bytes; the slot itself, or a let of its bitcast,
+  offset or index): only the inlined copy lets the object be scalar-replaced, and out of line it stays in the thread's local
+  memory (the PTX emitter inlines the call anyway, so the growth is the IR's, not the code's). llama.cpp's mmq kernels hand
+  their accumulator `float sum[64]` to the tile type's vec_dot, a callee of 280 to 560. A callee that itself calls a
+  function over `--max-callee` (as the module came in) is not taken: flash attention's `flash_attn_tile_iter` (560 to 610,
+  called at two places of the tile kernel, which the emitter keeps one call) grew the dkq256 unit from 12.5M PTX lines to
+  20M (`tests/pathb-ir-opt/slot_arg.ir`).
 - `--max-growth=F` (default 2.0): once the module has grown to F times its node count on entry, only a callee of at most
   `--max-tiny=N` (default 16, 0 for none) is inlined any more ("module over --max-growth" for the others). An accessor or
   wrapper costs about what its call does, and the first functions of the module must not use the budget up for the later ones.

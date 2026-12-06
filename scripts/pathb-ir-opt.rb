@@ -419,8 +419,10 @@ def local_address_argument?(call)
   call.drop(3).any? { |a| a.is_a?(String) && a.start_with?("$\"") }
 end
 
-def refusal(fn, name, cap_factor = 1)
-  return "callee over --max-callee" if $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
+# cap_factor: the --max-callee multiple (LOCAL_ARG_CALLEE_FACTOR); skip_cap: the reason without the --max-callee test (a call
+# site that passes a local aggregate, slot_arg_call?)
+def refusal(fn, name, cap_factor = 1, skip_cap = false)
+  return "callee over --max-callee" if !skip_cap && $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
   return "ctor/dtor" if fn.any? { |f| head(f) == "constructor" || head(f) == "destructor" }
   # Zero-cost exception tables (docs/notes/pathb-zero-cost-eh.md): a callee with landing pads is inlined with them
   # (eh_inline); a callee with a dynamic exception specification when spec_copyable? (spec_inlinable?: its filter is dropped).
@@ -569,6 +571,64 @@ def callee_info(fn)
     deep: early && return_in_loop?(stmts, false), eh: eh }
 end
 
+# --device-module: a callee over --max-callee (up to SLOT_ARG_MAX_CALLEE), or past --max-growth, is still inlined at a call
+# that passes the address of one of the caller's local arrays or structs. Only the inlined copy lets the object be
+# scalar-replaced and its accesses indexed by constants: out of line, its address escapes into the call, and the object stays
+# in memory (on a GPU, the thread's local memory). llama.cpp's mmq kernels pass their accumulator, `float sum[64]`, to the
+# vec_dot of the tile type, a callee of 280 to 560, as nvcc's inliner takes it (LLVM's bonus for an alloca argument). The
+# PTX emitter inlines every device call in any case, so the growth past the budget is the IR's, not the code's.
+# Only a callee that calls no function over --max-callee itself (as the module came in, $big_callers) is taken: one that does
+# is a body of the kernel's size, whose copies multiply what it calls. Flash attention's tile kernel calls
+# flash_attn_tile_iter (cost 560-610, with VKQ, KQ_max and KQ_sum) at two places, and the emitter keeps it one call there
+# (docs/notes/gpu.md, the 2M-line budget); taken here, the dkq256 unit grew from 12.5M PTX lines to 20M.
+SLOT_ARG_MAX_CALLEE = 1000
+$big_callers = {}
+
+def big_callers(fns)
+  out = {}
+  return out if $inline_max_callee <= 0
+  costs = {}
+  fns.each do |name, f|
+    walk = lambda do |x|
+      return false unless x.is_a?(Array)
+      if x[0] == "call" && x[2].is_a?(String) && x[2].start_with?("&\"") && (g = fns[unq(x[2])]) && !g.equal?(f) &&
+         costs.fetch(unq(x[2])) { costs[unq(x[2])] = node_cost(g) } > $inline_max_callee
+        return true
+      end
+      x.any? { |y| walk.call(y) }
+    end
+    out[name] = true if walk.call(f.drop(2))
+  end
+  out
+end
+
+def slot_arg_call?(call, fn, st)
+  return false unless $device_module && st[:fn] && node_cost(fn) <= SLOT_ARG_MAX_CALLEE && !$big_callers[unq(fn[1])]
+  agg = st[:agg_ptrs] ||= aggregate_slot_ptrs(st[:fn])
+  call.drop(3).any? { |a| a.is_a?(String) && (agg[:slots][a] || agg[:regs][a]) }
+end
+
+# The caller's slots of an array or struct over 8 bytes ($"name"), and the registers that hold an address into one (a let of
+# its bitcast, offset or index, from the slot or such a register).
+def aggregate_slot_ptrs(fn)
+  slots = {}
+  fn.each do |f|
+    next unless head(f) == "slot" && f.length >= 4
+    slots["$#{f[1]}"] = true if %w[array struct union].include?(head(f[2])) && f[3].to_i > 8
+  end
+  regs = {}
+  walk = lambda do |x|
+    return unless x.is_a?(Array)
+    if head(x) == "let" && x.length == 4 && %w[bitcast offset index].include?(head(x[3]))
+      base = head(x[3]) == "bitcast" ? x[3][2] : x[3][1]
+      regs[x[1]] = true if base.is_a?(String) && (slots[base] || regs[base])
+    end
+    x.each { |y| walk.call(y) }
+  end
+  walk.call(fn.drop(2))
+  { slots: slots, regs: regs }
+end
+
 # Replaces one call statement by the callee's statements. Returns [hoisted slots, statements] or nil.
 def expand_call(s, fns, st)
   parts = call_statement(s)
@@ -584,6 +644,9 @@ def expand_call(s, fns, st)
   if reason == "callee over --max-callee" && local_arg
     key = "#{cname}\0local-arg"   # inline_pass drops it with the callee's own entry when the callee changes
     reason = st[:rc].fetch(key) { st[:rc][key] = refusal(fn, cname, LOCAL_ARG_CALLEE_FACTOR) }
+  end
+  if reason == "callee over --max-callee" && slot_arg_call?(call, fn, st)
+    reason = st[:rc].fetch([cname, :slot_arg]) { st[:rc][[cname, :slot_arg]] = refusal(fn, cname, 1, true) }
   end
   if reason
     st[:refused][reason] = (st[:refused][reason] || 0) + 1
@@ -604,7 +667,7 @@ def expand_call(s, fns, st)
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
-  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg
+  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
   end
@@ -886,6 +949,7 @@ def inline_pass(forms, max_depth, report)
   forms.each { |f| fns[unq(f[1])] = f if head(f) == "function" }
   $eh_defs_names = fns
   $eh_bad = forms.any? { |f| head(f) == "function" && f.any? { |x| head(x) == "eh-spec" } } ? throwing_functions(forms) : {}
+  $big_callers = $device_module ? big_callers(fns) : {}
   refused = {}
   inlined = 0
   counter = { k: 0 }
@@ -920,7 +984,7 @@ def inline_pass(forms, max_depth, report)
       end
       name = unq(f[1])
       ehty = f.find { |x| head(x) == "eh-types" }
-      st = { next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: node_cost(f), refused: refused, rc: reasons,
+      st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: node_cost(f), refused: refused, rc: reasons,
              ic: infos, attrs: attrs, attr_from: [], over: over, tc: tiny_costs, cap: cap, section: section_of(f),
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
@@ -936,6 +1000,7 @@ def inline_pass(forms, max_depth, report)
       fns[name] = forms[i]
       reasons.delete(name)
       reasons.delete("#{name}\0local-arg")
+      reasons.delete([name, :slot_arg])
       infos.delete(name)
       unless st[:attr_from].empty? || attrs.key?(name)
         src = attrs[st[:attr_from].first]

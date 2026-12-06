@@ -2292,18 +2292,46 @@ struct UnrollPlan {
   std::vector<long long> values;   // the counter's value in each copy
 };
 
-// Whether the counter indexes an array in the body: a bounds check of a register loaded from the counter. Those loops
-// are unrolled whatever their length (up to kMaxUnroll): the copies are what make a per-thread array's elements constant.
+// Whether the counter indexes an array in the body: a bounds check of a register loaded from the counter, or an element
+// address (index) into a slot of the function whose index is computed from the counter (a per-thread array that the body
+// reaches through a pointer, as an inlined callee's parameter: llama.cpp's mmq vec_dot adds to `sum[(j0/8 + n)*4 + l]` of
+// its caller's accumulator). Those loops are unrolled whatever their length (up to kMaxUnroll): the copies are what make a
+// per-thread array's elements constant.
 static bool indexes_array(const std::vector<const Node *> &body, const std::string &counter) {
-  std::set<std::string> loaded;  // the registers loaded from the counter
+  std::set<std::string> loaded;     // the registers loaded from the counter
+  std::set<std::string> derived;    // the registers computed from those (and those)
+  std::set<std::string> slot_addr;  // the registers that hold an address into a slot
+  std::function<bool(const Node &)> uses_derived = [&](const Node &y) {
+    if (y.kind == Node::Atom) return derived.count(y.text) > 0;
+    for (const Node &c : y.items)
+      if (uses_derived(c)) return true;
+    return false;
+  };
+  auto is_slot_addr = [&](const Node &b) {
+    return (b.kind == Node::Sym && b.sig == '$') || (b.kind == Node::Atom && slot_addr.count(b.text));
+  };
+  bool found = false;
   std::function<void(const Node &)> find_loads = [&](const Node &x) {
-    if (head_of(x) == "let" && x.items.size() == 4 && head_of(x.items[3]) == "load" && x.items[3].items.size() == 3 &&
-        x.items[3].items[2].kind == Node::Sym && x.items[3].items[2].text == counter)
-      loaded.insert(x.items[1].text);
+    if (head_of(x) == "let" && x.items.size() == 4 && x.items[1].kind == Node::Atom) {
+      const Node &rhs = x.items[3];
+      const std::string rh = head_of(rhs);
+      if (rh == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].text == counter) {
+        loaded.insert(x.items[1].text);
+        derived.insert(x.items[1].text);
+      } else if (rh != "load" && uses_derived(rhs)) {
+        derived.insert(x.items[1].text);
+      }
+      if ((rh == "bitcast" && rhs.items.size() == 3 && is_slot_addr(rhs.items[2])) ||
+          ((rh == "offset" || rh == "index") && rhs.items.size() >= 3 && is_slot_addr(rhs.items[1])))
+        slot_addr.insert(x.items[1].text);
+      if (rh == "index" && rhs.items.size() >= 3 && is_slot_addr(rhs.items[1]) && rhs.items[2].kind == Node::Atom &&
+          derived.count(rhs.items[2].text))
+        found = true;
+    }
     for (const Node &c : x.items) find_loads(c);
   };
   for (const Node *s : body) find_loads(*s);
-  bool found = false;
+  if (found) return true;
   std::function<void(const Node &)> find_bounds = [&](const Node &x) {
     if (head_of(x) == "bounds" && x.items.size() >= 2 && x.items[1].kind == Node::Atom && loaded.count(x.items[1].text))
       found = true;
@@ -2403,15 +2431,31 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const
       b.items[2].items[3].items[2].kind == Node::Sym && b.items[2].items[3].items[2].sig == '$' &&
       b.items[2].items[3].items[2].text != name && slot_value(b.items[2].items[3].items[2].text, slot_bound))
     bi = 2;
-  const size_t ci = bi ? 3 : 2;  // the test's let
-  const Node &l1 = b.items[1], &l2 = b.items[ci], &iff = b.items[ci + 1];
+  const Node &l1 = b.items[1];
   if (!(head_of(l1) == "let" && l1.items.size() == 4 && is_load_of(l1.items[3], name))) return "test does not load the counter";
+  // A 4-byte counter compared as an 8-byte integer: (let X T8 (iconv T8 c)) before the test, as C converts the int of
+  // `for (int ksc = 0; ksc < sizeof(int); ++ksc)` (llama.cpp's q6_K mmq vec_dot) to the size_t of the bound. The
+  // conversion keeps the value (sign-extends an int), so the test compares the counter's value in 64 bits.
+  bool wide = false;
+  if (!bi && cty.size == 4 && b.items.size() >= 5 && head_of(b.items[2]) == "let" && b.items[2].items.size() == 4 &&
+      head_of(b.items[2].items[3]) == "iconv" && b.items[2].items[3].items.size() == 3 &&
+      b.items[2].items[3].items[2].kind == Node::Atom && b.items[2].items[3].items[2].text == l1.items[1].text) {
+    Ty wt;
+    try {
+      wt = parse_type(&b.items[2].items[2]);
+    } catch (const Refused &) {
+      wt = Ty{};
+    }
+    wide = wt.kind == "int" && !wt.is_bool && wt.size == 8;
+  }
+  const size_t ci = bi || wide ? 3 : 2;  // the test's let
+  const Node &l2 = b.items[ci], &iff = b.items[ci + 1];
   const Node &cmp = l2.items.size() == 4 ? l2.items[3] : l2;
   const std::string ch = head_of(cmp);
   if (!(head_of(l2) == "let" && l2.items.size() == 4 && cmp.items.size() == 4 &&
         (ch == "lt.s" || ch == "le.s" || ch == "lt.u" || ch == "le.u" || ch == "ne")))
     return "test is not a comparison (lt, le or ne)";
-  const std::string &c = l1.items[1].text;
+  const std::string &c = wide ? b.items[2].items[1].text : l1.items[1].text;
   bool counter_left;
   long long bound = 0;
   auto bound_of = [&](const Node &x, long long *v) {
@@ -2444,6 +2488,7 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const
   // the copies run the body's statements after the test: the test's registers are not used there
   std::vector<std::string> atoms = {l1.items[1].text, l2.items[1].text};
   if (bi) atoms.push_back(b.items[bi].items[1].text);
+  if (wide) atoms.push_back(b.items[2].items[1].text);
   p.body.clear();
   p.exits = false;
   for (size_t i = ci + 2; i < b.items.size(); i++) {
@@ -2471,13 +2516,15 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const
   auto as_u = [&](long long v) -> unsigned long long {
     return bits == 64 ? static_cast<unsigned long long>(v) : (static_cast<unsigned long long>(v) & 0xffffffffull);
   };
-  const long long bnd = norm(static_cast<unsigned long long>(bound));
+  // (wide: the bound is an 8-byte constant, and the counter's value, sign-extended as its type gives it, is compared in 64 bits)
+  const long long bnd = wide ? bound : norm(static_cast<unsigned long long>(bound));
   auto test = [&](long long v) {
     long long a = counter_left ? v : bnd, z = counter_left ? bnd : v;
+    auto u = [&](long long x) { return wide ? static_cast<unsigned long long>(x) : as_u(x); };
     if (ch == "lt.s") return a < z;
     if (ch == "le.s") return a <= z;
-    if (ch == "lt.u") return as_u(a) < as_u(z);
-    if (ch == "le.u") return as_u(a) <= as_u(z);
+    if (ch == "lt.u") return u(a) < u(z);
+    if (ch == "le.u") return u(a) <= u(z);
     return a != z;
   };
   auto step = [&](long long v) -> long long {
