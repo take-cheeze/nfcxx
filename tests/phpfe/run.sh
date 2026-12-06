@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# The PHP front end (tools/phpfe, docs/notes/php-pathb.md) against the reference interpreter, php 8.3 (`php` on PATH, or
+# PHP=...). Every program is lowered to Path B IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb, assembled by
+# build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
+#   run/*.php      stdout and the exit status must equal php's.
+#   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
+#                  equal php's first line without the file and line numbers it names.
+#   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
+# Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
+# Exit 77 (skip) when php is not installed.
+set -u
+shopt -s nullglob
+root=$(cd "$(dirname "$0")/../.." && pwd)
+dir=$root/tests/phpfe
+php=${PHP:-php}
+if ! command -v "$php" > /dev/null 2>&1; then
+  echo "phpfe: skipped (no php; set PHP to a PHP 8.3 CLI)"
+  exit 77
+fi
+work=${TMPDIR:-/tmp}/phpfe.$$
+mkdir -p "$work"
+trap 'rm -rf "$work"' EXIT
+# The reference runs without a php.ini, so its settings are the defaults the runtime follows (display_errors off,
+# precision 14, serialize_precision -1).
+ref() { "$php" -n -d error_reporting=22527 -d display_errors=0 -d log_errors=1 "$@"; }
+
+# Build the front end and the runtime once (scripts/php-build.sh rebuilds them when stale).
+"$root/scripts/php-build.sh" --emit-ir "$dir/run/arith.php" > /dev/null || { echo "phpfe: the front end does not build"; exit 1; }
+
+fail=0
+n=0
+for f in "$dir"/run/*.php; do
+  base=$(basename "$f" .php)
+  if ! "$root/scripts/php-build.sh" "$f" -o "$work/$base" 2> "$work/$base.err"; then
+    echo "FAIL $base: $(head -3 "$work/$base.err")"
+    fail=1
+    continue
+  fi
+  n=$((n + 1))
+  (cd "$dir/run" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
+  (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
+  if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
+    echo "FAIL $base: status $gs (php $ws)"
+    diff "$work/$base.want" "$work/$base.got" | head -10
+    fail=1
+  fi
+done
+
+nr=0
+for f in "$dir"/rterr/*.php; do
+  base=rterr_$(basename "$f" .php)
+  if ! "$root/scripts/php-build.sh" "$f" -o "$work/$base" 2> "$work/$base.err"; then
+    echo "FAIL $base: $(head -3 "$work/$base.err")"
+    fail=1
+    continue
+  fi
+  nr=$((nr + 1))
+  "$work/$base" > "$work/$base.got" 2> "$work/$base.gerr"; gs=$?
+  ref "$f" > "$work/$base.want" 2> "$work/$base.werr"; ws=$?
+  # php names the file and line (and the call site of a function); the runtime does not know them.
+  want=$(grep -m1 '^PHP Fatal error' "$work/$base.werr" |
+    sed 's/, called in [^ ]* on line [0-9]* and defined//; s/ in [^ ]* on line [0-9]*//; s/ in [^ ]*:[0-9]*$//')
+  got=$(grep -m1 '^PHP Fatal error' "$work/$base.gerr")
+  if [ "$gs" -ne "$ws" ] || [ "$want" != "$got" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
+    echo "FAIL $base: status $gs (php $ws), [$got] (php [$want])"
+    fail=1
+  fi
+done
+
+nf=0
+for f in "$dir"/refused/*.php; do
+  base=refused_$(basename "$f" .php)
+  "$root/scripts/php-build.sh" --emit-ir "$f" > "$work/$base.ir" 2> "$work/$base.err"; st=$?
+  nf=$((nf + 1))
+  if [ "$st" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.ir" ]; then
+    echo "FAIL $base: expected a refusal (exit 3), got exit $st: $(head -2 "$work/$base.err")"
+    fail=1
+  fi
+done
+
+# Every builtin the front end knows is a function of the reference.
+names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc")
+for name in $names; do
+  if [ "$(ref -r "echo function_exists('$name') ? 1 : 0;")" != 1 ]; then
+    echo "FAIL builtin $name is not a function of $php"
+    fail=1
+  fi
+done
+
+# The driver's .php route (scripts/nfcxx-php.rb): ./nfcxx builds and runs a program, prints the IR, and refuses the options and
+# input mixes it does not take (status 2) and a construct outside the subset (status 3).
+nd=0
+drv() { nd=$((nd + 1)); }
+if ! (cd "$work" && "$root/nfcxx" -O2 "$dir/run/control.php" -o drv_control) 2> "$work/drv.err"; then
+  echo "FAIL driver: nfcxx prog.php -o prog: $(head -3 "$work/drv.err")"; fail=1
+elif [ "$("$work/drv_control")" != "$(ref "$dir/run/control.php" 2> /dev/null)" ]; then
+  echo "FAIL driver: the program nfcxx built prints differently from php"; fail=1
+fi
+drv
+(cd "$work" && "$root/nfcxx" "$dir/run/arith.php") && [ -x "$work/a.out" ] || { echo "FAIL driver: no a.out without -o"; fail=1; }
+drv
+"$root/nfcxx" --emit-ir "$dir/run/arith.php" | grep -q '^(producer "php")$' || { echo "FAIL driver: --emit-ir"; fail=1; }
+drv
+for bad in "-c" "-shared" "-S"; do
+  "$root/nfcxx" $bad "$dir/run/arith.php" -o "$work/bad" 2> /dev/null; st=$?
+  [ "$st" -eq 2 ] || { echo "FAIL driver: $bad with a .php input: status $st, expected 2"; fail=1; }
+  drv
+done
+"$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
+[ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
+drv
+"$root/nfcxx" "$dir/refused/class.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+{ [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
+drv
+
+if [ "$fail" -ne 0 ]; then
+  echo "phpfe: FAILED"
+  exit 1
+fi
+echo "phpfe: $n programs print what php prints, $nr runtime errors match, $nf refusals, $nd driver checks"

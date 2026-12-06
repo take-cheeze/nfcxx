@@ -35,6 +35,8 @@
 #   --gnu-version: GCC version the g++ front end emulates, e.g. 130000 (EDG default when unset)
 #   -fsanitize=undefined|CHECK[,CHECK...]: the undefined behavior sanitizer (docs/notes/ubsan.md). Implies Path B, whose IR has the
 #                  checks; a failing check prints "file:line: runtime error: ..." and aborts. -fno-sanitize=all turns it off.
+#   file.php:      PHP 8.3 source (a subset): the PHP front end (tools/phpfe) and Path B build it; [-o out] [--emit-ir]
+#                  [--keep-intermediates]. Built alone, with no other input. scripts/nfcxx-php.rb, docs/notes/php-pathb.md.
 #   file.cpp2:     Cpp2 source, experimental: cppfront (build/cppfront, scripts/setup-cppfront.sh) translates it to C++ first.
 #                  docs/notes/cpp2.md.
 #   --trace=FILE: write a Chrome trace-event JSON file (open in ui.perfetto.dev); NFCXX_TRACE=FILE too.
@@ -100,11 +102,19 @@ require_relative "nfcxx-cache-config"
 require_relative "nfcxx-sycl"
 require_relative "nfcxx-syntax-only"
 require_relative "nfcxx-layout-dump"
+require_relative "nfcxx-php"
 
 root = File.expand_path("..", __dir__)
 ROOT = root
 oracle = File.join(root, "tests", "driver-body", "nfcxx-oracle.sh")
 SYCL_SCRIPT = File.join(root, "scripts", "nfcxx-sycl.rb")
+
+# A .php input (scripts/nfcxx-php.rb, docs/notes/php-pathb.md): the PHP front end and Path B build it, by scripts/php-build.sh.
+# No other route takes a .php file, so this one runs before them all.
+if (php_plan = NfcxxPhp.plan(ARGV))
+  $stderr.write("nfcxx: driver: php\n") if ENV["NFCXX_DRIVER_TRACE"] == "1"
+  exit NfcxxPhp.run(php_plan, ROOT)
+end
 
 # The class layout dumps (-fdump-record-layouts, -fdump-vtable-layouts, -fdump-lang-class=, /d1reportAllClassLayout, ...; docs/notes/
 # layout-dump.md) run first, on the C++ inputs, and their options are removed: the compile then goes on as if they were not given.

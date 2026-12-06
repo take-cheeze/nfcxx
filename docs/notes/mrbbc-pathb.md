@@ -260,6 +260,19 @@ ActiveSupport::Concern in `lib/json_api_kit/`) and a `def` in a method or a bloc
 With the own forms (one census run on the merged tree): 183 files without a refusal; 15156 refusals in 5153 of 15662
 functions: 2 own forms, 1024 mruby core, 2569 CRuby core, 9194 Discourse, 2367 external (mrbbc's own: 1026).
 
+With more of define_method (see "define_method and proc" and "Class.new and Struct.new blocks"): a body's `&blk`
+parameter, super, yield, block_given? and break; the defs of a `Struct.new(...) do ... end` and a `Class.new do ... end`
+block; `def obj.m` in a method or a block; and `obj.singleton_class.alias_method(new, old)` of run-time names: 183 files
+without a refusal; 15132 refusals in 5144 of 15670 functions: 2 own forms, 1018 mruby core, 2567 CRuby core, 9184
+Discourse, 2361 external (mrbbc's own: 1020). Of the forms the census listed above, the `define_singleton_method` of
+`lib/scheduler/defer.rb` (`|*, **, &blk|`), the two `singleton_class.alias_method` (whose names are made at run time, not
+literal) and the defs of the two `Struct.new` blocks (`lib/user_comm_screener.rb`, `lib/oneboxer.rb`: 9 TDEFs) and of a
+`Data.define` block's `def self.for` (SDEF) are lowered. Left: 97 TDEFs and 1 SDEF in blocks whose self the program does not
+set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`, ActiveModel's `attribute`, a
+`class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
+`private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
+`module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+
 `Proc#parameters`, `Proc#lambda?` and the other parameter queries (see "Blocks"; one census run before and after): 15156
 refusals in 5153 functions before, 15150 in 5152 after (mruby core 1024 to 1018: the five `parameters` calls of
 `lib/service/` and `lib/route_matcher.rb`, whose `ordinary_params_allowed?` now lowers whole, and `lambda?` in
@@ -1185,7 +1198,8 @@ while the outer locals stay the creator's. Keyword parameters of the block take 
 `return` in the body returns from the defined method (the body is a lambda body; `mrbbc_dm_call` pushes a frame whose base
 is the closure's home so a `return` from a nested block finds it live). `alias_method`, `method`, `instance_method`,
 visibility changes and `module_function` copy the closure with the entry. `mrbbc_dm_call` also takes the block the defined method's call gave
-(`%2`), for the body's `&b` parameter once a block's own block parameter is set up (it is refused until then).
+(`%2`), which is the body's `&b` parameter (`mrbbc_dm_call` leaves it for the block's prologue, `mrbbc_blk_param`; nil
+without one), as CRuby's.
 
 The defined method takes the default visibility of the body it is called in, as CRuby's does: in a class body the current
 `private`/`protected`/`public`/`module_function` mode; in a block of a class body (`%i[a b].each { |n| define_method(n) {
@@ -1193,15 +1207,64 @@ The defined method takes the default visibility of the body it is called in, as 
 that and no backward jump (otherwise a bare non-public visibility call refuses it: `err/define_method_private_block.rb`). In a
 `class << obj` body `define_method` defines singleton methods; `define_singleton_method` is always public.
 
-Refused in a define_method body: `super` and zsuper (the defined method's owner and name are not in the block's frame),
-`block_given?` and a yield of the defined method's block, a block parameter (`&blk`) of the body, a `break` in the body
-itself, and BLKPUSH/ARGARY. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+In a define_method body and the blocks in it, as in CRuby:
+
+- `super(args)` is the superclass method of the name define_method defined (an alias of the method still looks up that
+  name), from the class it defined it on: `mrbbc_define_method` records the class, the name and the owner's kind on the
+  entry (`MDef.dm_owner`, `dm_sym`, `dm_kind`, copied with the entry by aliases, visibility changes and Method objects),
+  `mrbbc_dm_call` keeps them in its record (a GC frame of five values, the second a marker Symbol), and `mrbbc_dm_super`
+  finds that record from the body's frame (the body's own frame record is the one after it, with the home's frame between
+  them; a block in the body passes the body's frame from its closure, `dm_frame`) and looks the method up as SUPER does
+  (`super_lookup`, shared with `mrbbc_find_super`: the superclass, a module's next ancestor, a class's or an object's
+  singleton). The call goes through the program's dispatcher (`mrbbc_user_call_kw`). Without a block argument the super
+  passes the block of the method the body was made in (CRuby's; mruby passes none): that method's block slot.
+- A zsuper is CRuby's RuntimeError `implicit argument passing of super from method defined by define_method() is not
+  supported. Specify all arguments explicitly.` (`mrbbc_dm_zsuper`, at its ARGARY). mrbc compiles a zsuper with ARGARY only
+  when a method of parameters encloses it; elsewhere (a class body, a method of none) it compiles `super` as it compiles
+  `super()`, so a SUPER of no arguments there is refused (`err/define_method_super.rb`): the one raises in CRuby, the other
+  calls.
+- `yield` and `block_given?` read the block of the method the body was made in, as any block's do (CRuby's: not the block
+  the defined method's call gives, which only a `&b` parameter takes). A body made in a class body has none (its
+  `block_given?` is false; its `yield` is CRuby's SyntaxError), one made in a method has that method's, also after the
+  method returned (its heap frame).
+- A `break` in the body itself leaves the defined method with its value, as a `return` does (the body is a lambda body);
+  one in a block value used as the body (`define_method(:m, &b)`) too (`mrbbc_dm_call` takes a break whose target is the
+  frame the block was made in).
+
+Refused in a define_method body: a `&nil` parameter, and a SUPER of no arguments where mrbc does not tell a zsuper from
+`super()` (above). A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
 lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
 
 `proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
 mruby; a `break` in its body is refused. `define_method_*.rb` (`define_method_return.rb`: `return x * 2 if x > 0` in the body and a return
-from a block within it), `define_singleton_method_forms.rb`, `proc_literal.rb` and the
-`rterr/define_method_*.rb` programs cover these.
+from a block within it; `define_method_super.rb`, `define_method_block_param.rb`, `define_method_yield.rb` and
+`define_method_break.rb`, whose `.want` is CRuby's run), `define_singleton_method_forms.rb`, `proc_literal.rb` and the
+`rterr/define_method_*.rb` programs (`rterr/define_method_zsuper.rb`: CRuby's RuntimeError) cover these.
+
+`obj.singleton_class.alias_method(new, old)` (and `singleton_class.alias_method` of self), where the singleton class is only
+the receiver of the alias_method (`singleton_alias_site`: the instructions between them set the arguments in the registers
+above it, with no jump), is an alias among obj's singleton methods of names known at run time (Symbols or Strings,
+`mrbbc_alias_singleton_dyn`, which refuses a name the lowering calls as a builtin, as `mrbbc_define_method` does). Its
+value is the new name's Symbol (CRuby's); the program's send family then looks names up at run time. The singleton class
+itself is still not a value. `singleton_class_alias.rb` (CRuby's run) covers it.
+
+### Class.new and Struct.new blocks
+
+The literal block of `Class.new { ... }`, `Class.new(superclass) { ... }` (the receiver the constant `Class`) and of a
+`Struct.new(:a, ...) { ... }` of literal members is a class block (`Shared::class_blocks`, `class_exec_site`): the runtime
+makes the class (`mrbbc_class_new_blk`; the struct's members first) and runs the block with the class as self and as its
+argument (`mrbbc_class_exec`), as CRuby's `class_eval` of the block does. In a class block a `def` is a method of self
+(`mrbbc_def_in_block`, NotImplementedError when self is not a class), a bare `private`, `protected` or `public` sets the
+block's default visibility (its own visibility slot, public at its start), and `define_method` takes it; `def self.m`,
+attr_*, define_method, instance variables and super in its methods are the class's. A `break` in the block is the call's
+value. A `define_method` in a block nested in a class block is refused when the class block has a bare non-public
+visibility call. A def in any other block is still refused (its self is the receiver of a call the lowering does not
+follow), but `def obj.m` (SDEF) is lowered in methods and in any block: it defines on obj whatever runs it.
+
+A class `Class.new` or `Struct.new` made is not found by its placeholder name until a constant names it, so `GETCONST
+Class` is the builtin after `k = Class.new` (before, a second `Class.new` after one assigned to a local failed).
+`class_new_block.rb` (CRuby's run: the pinned mruby ignores a bare `private` in the block), `struct_new_block.rb` (CRuby's:
+the pinned build has no Struct) and `sdef_in_method.rb` cover these.
 
 ### Classes
 

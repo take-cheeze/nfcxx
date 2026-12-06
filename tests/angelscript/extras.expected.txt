@@ -1,0 +1,7 @@
+registration failures: 0
+script: items: 3 last=bow first=sword b*=1
+script: lengths: 3 3,5,6
+script: range sum: 10 greeting: hello
+script: slot: bow true true true
+script: counter: 2 old=3 nonzero=true zero=false
+OK

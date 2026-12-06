@@ -10,6 +10,7 @@ covers say so.
 | Note | One line |
 | --- | --- |
 | [panthera.md](notes/panthera.md) | Proposal: Ampere's open Panthera performance model as a measurement loop for an AArch64 codegen target (what it is, what nfcxx has, what is not built or measured). No test covers it. |
+| [php-pathb.md](notes/php-pathb.md) | The PHP front end (`tools/phpfe`): a PHP 8.3 subset parsed from source and lowered to Path B IR, run through QBE with a C runtime of PHP's values (copy-on-write arrays, PHP 8 comparison, php's float output); why not opcache's opcode dump; what is refused. `tests/phpfe/run.sh`. |
 | [build-self-hosting.md](notes/build-self-hosting.md) | What the build fetches, which host tools it needs for which step, and how to build offline from mirrored submodules. |
 | [asan.md](notes/asan.md) | `nfcxx -fsanitize=address`: AddressSanitizer on the qbe (default) and gcc backends; backend selection, limits. `tests/asan/run.sh`. |
 | [asan-plan.md](notes/asan-plan.md) | Plan for AddressSanitizer on Path B and wasm (the qbe milestones are done): emitter checks, libasan reuse, milestones. |
@@ -77,10 +78,11 @@ covers say so.
 ## Status matrix
 
 "Test" is the script that exercises the claim. "CI" is the workflow that runs it (`ci.yml`,
-`realworld.yml`, `hexagon.yml`); "none" means no workflow runs it. A test marked "needs X" skips or fails without X.
+`realworld.yml`, `hexagon.yml`, `phpfe.yml`); "none" means no workflow runs it. A test marked "needs X" skips or fails without X.
 
 | Area | Supported (test) | CI |
 | --- | --- | --- |
+| PHP front end (`./nfcxx prog.php`, `tools/phpfe`, `scripts/nfcxx-php.rb`, `scripts/php-build.sh`; `docs/notes/php-pathb.md`) | A PHP 8.3 subset (functions with defaults and scalar types, strings with interpolation and heredocs, arrays with copy-on-write and destructuring, every operator, loops, switch, 58 builtins including `printf`, `var_dump`, `print_r`, `sort`) compiles through Path B IR and QBE: 14 programs print what php 8.3 prints and exit with its status, 15 runtime errors give php's status and first error line, 20 constructs are refused by name (classes, closures, references, exceptions, ...). Needs php for the reference, else it skips (`tests/phpfe/run.sh`) | phpfe.yml |
 | C++20 modules (`export module`, `import`; `docs/notes/modules.md`): interface units with classes, templates, inline functions and enums, chains of imports, one-command and `-c` routes with `--module-dir` | `tests/modules/run.sh` (both backends) | ci.yml |
 | Path A, gcc backend (`nfcxx --backend=gcc`: EDG's C through `gcc -O2 -fwrapv -fno-strict-aliasing`) | The 15 programs of `tests/cases` (`NFCXX_BACKEND=gcc tests/run.sh`); freestanding library (`tests/lib/run.sh`); builtin probes (`tests/builtins/run.sh`); C inputs (`tests/c/run.sh`); tinyxml2 (`tests/realworld/run.sh`); doctest on the hosted headers (`tests/realworld/run_doctest.sh`, gcc only) | ci.yml, realworld.yml |
 | Path A, qbe backend (the default off x86-64 Linux, and for ASan, freestanding, modules and cosmo: EDG's C -> `qbe-prep` -> cproc -> QBE -> asm; `scripts/qbe-cc`) | Same `tests/cases`, `tests/lib`, `tests/builtins`, `tests/c`, tinyxml2 as above with `NFCXX_BACKEND=qbe` or the default; C++ exceptions (`tests/cases/exceptions.cpp`); signed overflow wraps (`tests/cases/signed_overflow_wraps.cpp`); Lua and mruby as C (`run_lua.sh`, `run_mruby.sh`); CoreCLR's workstation GC compiles, 34 translation units (`run_coreclr_gc.sh`, `docs/notes/coreclr-gc.md`) | ci.yml, realworld.yml |

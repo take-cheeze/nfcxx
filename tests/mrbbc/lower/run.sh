@@ -59,6 +59,10 @@
 # req and has no Method#parameters).
 # class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 # return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+# define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
+# class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
+# define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
+# differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
 # clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
 # keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
 # select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).

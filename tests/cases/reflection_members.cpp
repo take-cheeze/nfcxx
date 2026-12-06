@@ -2,7 +2,7 @@
 // EXPECT: 42
 // C++26 static reflection (P2996) through nfcxx -freflection (docs/notes/reflection.md): members and offsets, an overload's
 // address from a splice (&[:m:], a member pointer at run time), enumerators, annotations (P3394), substitute, and the
-// std::meta::expand idiom that stands in for `template for` over a range (EDG expands brace lists only).
+// std::meta::expand idiom (a lambda per element; `template for` over a range is tests/cases/reflection_expansion_and_lookup.cpp).
 #include <meta>
 #include <cstddef>
 #include <new>
