@@ -30,6 +30,12 @@
 //                                  std::shared_ptr<T> or std::unique_ptr<T> one a proxy the host may keep (it holds the
 //                                  script object counted); a script exception in a method is passed on to the running
 //                                  script, or thrown as nfcasbind::script_error when none runs
+//   [[=nfcasbind::script_template]] (a class template) a script template type (`Stack<class T>`, asOBJ_TEMPLATE) whose
+//                                  instances are the specializations a type alias of the template's namespace names
+//                                  (`using IntStack = Stack<int>;`), each registered by bind_namespace (or bind_type<
+//                                  Stack<int>>) as an explicit template specialization (`Stack<int>`) with the instance's
+//                                  members and kind (the template's annotations apply to every instance); its template
+//                                  callback refuses the other subtypes a script names (`Stack<double>` does not build)
 // A counted type with a weakref_flag() (or GetWeakRefFlag()) member returning the asILockableSharedBool * it owns takes
 // weak references (asBEHAVE_GET_WEAKREF_FLAG: the weakref add-on's weakref<T>, const_weakref<T>); nfcasbind::weakref_counted
 // is a base with add_ref(), release() and the flag, set when the count drops to zero, and gc_counted has it too.
@@ -109,6 +115,8 @@ struct nohandle_t {};
 inline constexpr nohandle_t nohandle{};
 struct script_interface_t {};
 inline constexpr script_interface_t script_interface{};
+struct script_template_t {};
+inline constexpr script_template_t script_template{};
 
 // the C++ side of a script object implementing the script interface I (below)
 template <class I> class script_proxy;
@@ -194,7 +202,8 @@ using namespace std::meta;
 
 consteval access_context all() { return access_context::unchecked(); }
 
-consteval bool skipped(info r) { return !annotations_of_with_type(r, ^^skip_t).empty(); }
+consteval info instantiated(info t);
+consteval bool skipped(info r) { return !annotations_of_with_type(is_type(r) ? instantiated(r) : r, ^^skip_t).empty(); }
 
 // 0 a value type (or no class), 1 a counted reference type, 2 a reference type the host owns, 3 a scoped reference type
 // (no handles: the script owns each object it makes, deleted at the end of its scope), 4 a reference type without
@@ -203,6 +212,7 @@ consteval int type_kind(info t)
 {
   t = dealias(remove_cv(t));
   if (!is_class_type(t)) return 0;
+  t = instantiated(t);
   if (!annotations_of_with_type(t, ^^nocount_t).empty()) return 2;
   if (!annotations_of_with_type(t, ^^scoped_t).empty()) return 3;
   if (!annotations_of_with_type(t, ^^nohandle_t).empty()) return 4;
@@ -212,7 +222,7 @@ consteval int type_kind(info t)
 consteval bool is_gc(info t)
 {
   t = dealias(remove_cv(t));
-  return is_class_type(t) && !annotations_of_with_type(t, ^^gc_t).empty();
+  return is_class_type(t) && !annotations_of_with_type(instantiated(t), ^^gc_t).empty();
 }
 
 // a class annotated [[=nfcasbind::script_interface]]
@@ -325,9 +335,12 @@ consteval std::string namespace_path(info ns)
 // namespace the type is in when the namespace is under the one bind_namespace binds (bind_namespace<^^game> binds game::geo
 // into the script namespace geo), or the plain name otherwise (as the engine finds it in the default namespace or one around
 // it).
+consteval bool script_template_instance(info t);
+consteval std::string instance_type_name(info t);
 consteval std::string type_name(info t)
 {
   if (!has_identifier(t)) return "";
+  if (script_template_instance(t)) return instance_type_name(t);
   if (has_parent(t) && is_type(parent_of(t)) && is_class_type(parent_of(t))) {
     if (!is_public(t)) return "";
     std::string p = type_name(parent_of(t));
@@ -402,6 +415,101 @@ consteval bool has_handles(info t)
   int k = type_kind(t);
   return k == 1 || k == 2;
 }
+
+// A class template annotated [[=nfcasbind::script_template]] is an AngelScript template type (`Stack<class T>`, asOBJ_TEMPLATE)
+// whose instances are the C++ specializations named by a type alias in the template's namespace (`using IntStack =
+// Stack<int>;`): each one is registered as an explicit template specialization of the script template (`Stack<int>`, a
+// type of its own with the C++ instance's members, flags and kind), and the template's callback refuses every other subtype
+// when a script names it (`Stack<double>`). An instance's annotations are the template's (instantiated with it), so
+// [[=nfcasbind::ref]] and the others on the template apply to every instance.
+
+// t with its class template specialization instantiated, when its template is defined (EDG: annotations_of a
+// specialization not yet instantiated gives none), for one of a template outside the standard library
+template <class T> constexpr bool instantiable = requires { sizeof(T); }; // (instantiates T when it can)
+consteval info instantiated(info t)
+{
+  info d = dealias(remove_cv(t));
+  if (is_class_type(d) && has_template_arguments(d) && !is_complete_type(d) && !in_std(d)) (void)extract<bool>(substitute(^^instantiable, {d}));
+  return t;
+}
+// a specialization of a class template annotated [[=nfcasbind::script_template]]
+consteval bool script_template_instance(info t)
+{
+  if (!is_type(t)) return false;
+  t = dealias(remove_cv(t));
+  if (!is_class_type(t) || !has_template_arguments(t) || in_std(t)) return false;
+  return !annotations_of_with_type(instantiated(t), ^^script_template_t).empty();
+}
+// a template argument's script spelling as a subtype: a value type's (a primitive, an enum, string, a value class, another
+// instance; unqualified, as the engine's declarations take no qualified subtype), or "" (a pointer, a cv-qualified type, a
+// reference type, a type with no script spelling, a value)
+consteval std::string subtype_name(info a)
+{
+  if (!is_type(a)) return ""; // (AngelScript's templates have type parameters only)
+  a = dealias(a);
+  if (is_const_type(a) || is_volatile_type(a) || is_reference_type(a) || is_pointer_type(a) || type_kind(a) != 0 || a == ^^void)
+    return "";
+  return unqualified(base_type(a));
+}
+// the script name of an instance of a script template as it is registered, "Stack<int>" ("" when a template argument has no
+// subtype spelling)
+consteval std::string instance_name(info t)
+{
+  t = dealias(remove_cv(t));
+  std::string n = script_name(t) + "<";
+  bool first = true;
+  for (info a : template_arguments_of(t)) {
+    std::string s = subtype_name(a);
+    if (s.empty()) return "";
+    n += (first ? "" : ", ") + s;
+    first = false;
+  }
+  return n + ">";
+}
+// the script template's declaration, "Stack<class T>" ("Pair<class T1, class T2>")
+consteval std::string template_declaration(info t)
+{
+  t = dealias(remove_cv(t));
+  std::size_t k = template_arguments_of(t).size();
+  std::string d = script_name(t) + "<";
+  for (std::size_t i = 0; i < k; i++) d += (i ? ", class T" : "class T") + (k == 1 ? std::string() : std::string(1, char('1' + i)));
+  return d + ">";
+}
+// the template parameters' names as a declaration uses them, "Stack<T>" ("Pair<T1, T2>")
+consteval std::string template_self(info t)
+{
+  t = dealias(remove_cv(t));
+  std::size_t k = template_arguments_of(t).size();
+  std::string d = script_name(t) + "<";
+  for (std::size_t i = 0; i < k; i++) d += (i ? ", T" : "T") + (k == 1 ? std::string() : std::string(1, char('1' + i)));
+  return d + ">";
+}
+// the first type alias of ns naming the type t (the one registering it), or a null reflection
+consteval info instance_alias(info ns, info t)
+{
+  for (info m : members_of(ns, all()))
+    if (is_type_alias(m) && !skipped(m) && dealias(m) == t) return m;
+  return info{};
+}
+// an instance of a script template that is bound: named by a type alias of the template's namespace, not skipped, with a
+// subtype spelling for each argument
+consteval bool bound_instance(info t)
+{
+  t = dealias(remove_cv(t));
+  if (!script_template_instance(t) || skipped(t)) return false;
+  info ns = parent_of(template_of(t));
+  return is_namespace(ns) && instance_alias(ns, t) != info{} && !instance_name(t).empty();
+}
+// a declaration's name for an instance: its script template's namespace marked as type_name's ("\x01game\x02Stack<int>"),
+// "" for one not bound
+consteval std::string instance_type_name(info t)
+{
+  t = dealias(remove_cv(t));
+  if (!bound_instance(t)) return "";
+  return "\x01" + namespace_path(parent_of(template_of(t))) + "\x02" + instance_name(t);
+}
+// the name a class is registered under: an instance's "Stack<int>", another class's script name
+consteval std::string class_name(info t) { return script_template_instance(t) ? instance_name(t) : script_name(t); }
 
 // a pointer to a value type with a script type (a primitive, an enum, string, a bound value class; not void, char or a
 // script interface): the parameter is a reference to the object it points to, `T &inout` (which a value type has only with
@@ -2495,14 +2603,41 @@ template <class T> int bind_interface_members(asIScriptEngine *e)
 }
 } // namespace detail
 
-// (a class)
+namespace detail {
+// while an instance of a script template is registered: the template callback accepts its subtype then (the engine makes
+// the template instance it replaces), and refuses every subtype otherwise, as a script naming a registered instance
+// (`Stack<int>`) gets the specialization without asking the callback
+inline thread_local bool specializing = false;
+inline bool template_callback(asITypeInfo *, bool &) { return specializing; }
+
+// the script template of the instance T in the engine's current default namespace, once: a reference type the host owns
+// (no instance of its own is ever made: each instance is a specialization of its own kind) and its template callback
+template <class T> int bind_script_template(asIScriptEngine *e)
+{
+  static constexpr const char *d = cstr(template_declaration(self<T>()));
+  static constexpr const char *tn = cstr(template_self(self<T>()));
+  int r = e->RegisterObjectType(d, 0, asOBJ_REF | asOBJ_NOCOUNT | asOBJ_TEMPLATE);
+  if (r == asALREADY_REGISTERED) return 0;
+  if (r < 0) return 1;
+  r = e->RegisterObjectBehaviour(tn, asBEHAVE_TEMPLATE_CALLBACK, "bool f(int &in, bool &out)", NFCASBIND_FN(cdecl_, (&template_callback)));
+  return r < 0 ? 1 : 0;
+}
+} // namespace detail
+
+// (a class; an instance of a script template as a specialization of it)
 template <class T> int detail::bind_class_name(asIScriptEngine *e)
 {
   using namespace std::meta;
   using namespace detail;
   counter c;
-  static constexpr const char *n = cstr(script_name(self<T>()));
+  static constexpr const char *n = cstr(class_name(self<T>()));
+  static constexpr bool instance = script_template_instance(self<T>());
+  if constexpr (instance) {
+    c.failed += bind_script_template<T>(e);
+    specializing = true;
+  }
   int id = e->RegisterObjectType(n, type_kind(self<T>()) == 0 ? (int)sizeof(T) : 0, type_flags<T>());
+  specializing = false;
   c(id);
   if (id >= 0) type_infos<T>::set(e, e->GetTypeInfoById(id)); // (a dictionary value's type id)
   if constexpr (is_gc(self<T>())) {
@@ -2553,7 +2688,7 @@ template <class T> int detail::bind_class_name(asIScriptEngine *e)
     c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", NFCASBIND_FN(objfirst, (&destroy<T>))));
   }
   [:expand(members_of(self<T>(), all())):] >> [&]<info m> {
-    if constexpr (nested_type(self<T>(), m)) {
+    if constexpr (!instance && nested_type(self<T>(), m)) {
       in_namespace ns(e, n);
       if constexpr (is_enum_type(m)) c.failed += bind_enum<typename[:m:]>(e);
       else c.failed += bind_type_name<typename[:m:]>(e);
@@ -2567,7 +2702,10 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
   using namespace std::meta;
   using namespace detail;
   counter c;
-  static constexpr const char *tname = cstr(script_name(self<T>()));
+  static constexpr const char *tname = cstr(class_name(self<T>()));
+  // (an instance of a script template has no namespace of its name: no nested types, no static member functions)
+  static constexpr bool instance = script_template_instance(self<T>());
+  if constexpr (instance && tname[0] == '\0') return 0;
   static constexpr int kind = type_kind(self<T>());
   static constexpr bool pod = (type_flags<T>() & asOBJ_POD) != 0;
 
@@ -2600,7 +2738,7 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
 
   // the classes declared in T: their members, in T's namespace
   [:expand(members_of(self<T>(), all())):] >> [&]<info m> {
-    if constexpr (nested_type(self<T>(), m) && is_class_type(m)) {
+    if constexpr (!instance && nested_type(self<T>(), m) && is_class_type(m)) {
       in_namespace ns(e, tname);
       c.failed += bind_members<typename[:m:]>(e);
     }
@@ -2682,7 +2820,9 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
         if (needs_unsafe(m) && !unsafe_refs(e)) return; // (T * to a value type: `T &inout`)
         if constexpr (d[0] != '\0') {
-          if constexpr (is_static_member(m)) {
+          if constexpr (is_static_member(m) && instance) {
+            // (left out: no namespace "Stack<int>")
+          } else if constexpr (is_static_member(m)) {
             // a static member function is a global function in the class's namespace (Vec2::unit_x()), under the
             // engine's current default namespace
             in_namespace ns(e, tname);
@@ -2768,12 +2908,28 @@ namespace detail {
 // a namespace declared in a namespace being bound (not an alias, not skipped): bound with it, into the script namespace of
 // its name (an unnamed one into the same one)
 consteval bool child_namespace(info m) { return is_namespace(m) && !is_namespace_alias(m) && !skipped(m); }
+// a class template specialization, which EDG's members_of(namespace) lists with the namespace's members (the
+// specializations instantiated so far, and some of the template's own, Box<T>): bound only as a script template's
+// instance (bind_namespace_instances), from the type alias naming it
+consteval bool specialization(info m) { return is_type(m) && !is_type_alias(m) && has_template_arguments(m); }
+// the members of the namespace ns the bind_namespace_* functions expand: not its type aliases, namespace aliases and class
+// template specializations, which bind nothing themselves (an instance is bound from its type, bound_instances). EDG
+// mangles a reflection template argument naming a type alias as the type it names (docs/notes/reflection.md, "EDG gaps"
+// 6): the lambda specialization for the alias would be one with the type's, and either one's body could be the one
+// called for both.
+consteval std::vector<info> namespace_members(info ns)
+{
+  std::vector<info> v;
+  for (info m : members_of(ns, all()))
+    if (!is_type_alias(m) && !is_namespace_alias(m) && !specialization(m)) v.push_back(m);
+  return v;
+}
 
 // a namespace's names (enums, classes and theirs), in its namespaces too
 template <info NS> void bind_namespace_names(asIScriptEngine *e, counter &c)
 {
-  [:expand(members_of(NS, all())):] >> [&]<info m> {
-    if constexpr (is_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m)) {
+  [:expand(namespace_members(NS)):] >> [&]<info m> {
+    if constexpr (is_type(m) && has_identifier(m) && !skipped(m)) {
       if constexpr (is_enum_type(m)) c.failed += bind_enum<typename[:m:]>(e);
       else if constexpr (is_class_type(m) && is_complete_type(m) && !is_proxy(m)) c.failed += bind_type_name<typename[:m:]>(e);
     } else if constexpr (child_namespace(m) && has_identifier(m)) {
@@ -2786,12 +2942,41 @@ template <info NS> void bind_namespace_names(asIScriptEngine *e, counter &c)
   };
 }
 
-// then the members of its classes, its functions, operators and variables
+// the instances of the script templates of the namespace ns that it binds: each one named by a type alias of ns (once,
+// in the order of their first aliases)
+consteval std::vector<info> bound_instances(info ns)
+{
+  std::vector<info> v;
+  for (info m : members_of(ns, all())) {
+    if (!is_type_alias(m)) continue;
+    info t = dealias(m);
+    if (bound_instance(t) && parent_of(template_of(t)) == ns && instance_alias(ns, t) == m) v.push_back(t);
+  }
+  return v;
+}
+
+// then the instances of its script templates (after all names: a subtype may be any class of the namespaces), in its
+// namespaces too
+template <info NS> void bind_namespace_instances(asIScriptEngine *e, counter &c)
+{
+  [:expand(bound_instances(NS)):] >> [&]<info t> { c.failed += bind_type_name<typename[:t:]>(e); };
+  [:expand(namespace_members(NS)):] >> [&]<info m> {
+    if constexpr (child_namespace(m) && has_identifier(m)) {
+      static constexpr const char *n = cstr(std::string(identifier_of(m)));
+      in_namespace ns(e, n);
+      bind_namespace_instances<m>(e, c);
+    } else if constexpr (child_namespace(m)) {
+      bind_namespace_instances<m>(e, c);
+    }
+  };
+}
+
+// then the members of its classes (and instances), its functions, operators and variables
 template <info NS> void bind_namespace_members(asIScriptEngine *e, counter &c)
 {
-  [:expand(members_of(NS, all())):] >> [&]<info m> {
-    if constexpr (is_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m) && is_class_type(m) && is_complete_type(m) &&
-                  !is_proxy(m))
+  [:expand(bound_instances(NS)):] >> [&]<info t> { c.failed += bind_members<typename[:t:]>(e); };
+  [:expand(namespace_members(NS)):] >> [&]<info m> {
+    if constexpr (is_type(m) && has_identifier(m) && !skipped(m) && is_class_type(m) && is_complete_type(m) && !is_proxy(m))
       c.failed += bind_members<typename[:m:]>(e);
     else if constexpr (is_function(m) && !skipped(m) && !is_template(m) && !is_deleted(m)) {
       if constexpr (is_operator_function(m)) bind_operator<m>(e, c);
@@ -2822,6 +3007,7 @@ template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
   root = {path, e->GetDefaultNamespace()};
   // names first, so that members can use any class of the namespaces
   bind_namespace_names<NS>(e, c);
+  bind_namespace_instances<NS>(e, c);
   bind_namespace_members<NS>(e, c);
   root = prev;
   return c.failed;
