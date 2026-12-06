@@ -1,0 +1,46 @@
+nfcasbind (0, 0) ERR: enum 'Wide' not registered: its type is wider than int
+safe engine: failures=1 bump=0 len2=1 add_to=0 take=1
+nfcasbind (0, 0) ERR: enum 'Wide' not registered: its type is wider than int
+registration failures: 1
+absent: peek=0 widen=0 Wide=0 opMod=0
+declarations:
+  void bump(int&inout)
+  void scale(Vec&inout, int)
+  int len2(const Vec&in)
+  void recolor(Color&inout)
+  void append(string&inout, const string&in)
+  double mid(const double&in, const double&in)
+  Path::Path(const Path&in)
+  Path::Path()
+  Path Path::opDiv(const string&in) const
+  bool Path::opEquals(const string&in) const
+  Path Path::opAdd_r(const string&in) const
+  int Path::opMul(const int[]&in) const
+  string Path::opOr(fn_string_string_in@) const
+  Path& Path::opAssign(const Path&in)
+  Box::Box(const Box&in)
+  Box::Box(const Vec&in)
+  Box::Box(const string&in)
+  Box::Box(const string&in, const int[]&in)
+  Box& Box::opAssign(const Box&in)
+  int Meter::get_n() const
+  void Meter::set_n(int)
+  int Meter::opPostInc()
+  int Meter::opPostDec()
+  void Meter::drain(int&inout)
+  Counted& Meter::opPreInc()
+  Counted@ Meter::opImplCast()
+  Item& Item::opAssign(const Item&in)
+  Crate@ Crate(const Item@[]&in, const string&in)
+  Crate@ Crate(Item@, fn_int_int@)
+  Crate@ Crate(int&inout)
+script: pointers: 42 6,8 len2=100 color=7 abcd mid=2.5
+script: methods: total=14 t=15 reset=0,3
+script: flags: 1 -2147483648 bits=2147483648 high=true,false
+script: boxes: 14:vec -1:lbl 6:sum
+script: paths: usr/lib /usr/lib eq=true,false mul=6 or=usr/lib! <usr/lib>
+script: crates: axe,bow/pair axe+30 5 made=6
+script: assign: bow' bow same=false
+script: meter: was=0 then=3 n=2 drained=102
+host: live items=0 crates=0 meters=0
+OK

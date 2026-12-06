@@ -27,20 +27,23 @@
 // Other classes are value types (asOBJ_VALUE). Calls are native, or all generic (asCALL_GENERIC) with NFCASBIND_GENERIC or
 // AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
 // asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
-// `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
+// `T@+` for a counted one, so the C++ side never counts); a pointer parameter to a value type a reference (`T &inout`, which
+// needs asEP_ALLOW_UNSAFE_REFERENCES set before binding, else the function is left out; `const T &in` for a pointer to
+// const), never null. An enum of a type wider than int is refused (its values would not fit the script's int). A reference
+// type's own copy assignment is its opAssign. const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path; std::vector<T *> of a reference type
 // array<T@>, the C++ side not counting the handles), std::function<R(A...)> a funcdef (a script function or lambda, called
 // back through a context; as a result or a data member's property accessors, the script function it holds, or a delegate
-// of a hidden nfcasbind_native object calling a native callable), through generated wrappers. A parameter with a default
-// argument gives an overload without it. A constructor taking a std::initializer_list<E>, std::span<const E> or
-// std::vector<E> is the type's list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX
-// values for an initializer_list). std::array<T, N> is array<T> too (another length is a script exception), a std::span<const T>
+// of a hidden nfcasbind_native object calling a native callable), through generated wrappers (free operators',
+// constructors' and factories' too). A parameter with a default argument gives an overload without it. A constructor taking
+// a std::initializer_list<E>, std::span<const E> or std::vector<E> is the type's list initialization (`Poly p = {1, 2, 3};`,
+// `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an initializer_list). std::array<T, N> is array<T> too (another length is a script exception), a std::span<const T>
 // parameter `const array<T> &in` (a std::span<T> one `array<T> &inout`, written back), std::map / std::unordered_map<std::string,
 // V> the dictionary add-on's dictionary (with <scriptdictionary.h> on the include path), std::optional<T *> of a reference type
 // T's handle; a data member of a container type is a pair of property accessors converting a copy. Namespaces in the bound one
 // are script namespaces of their names; a virtual base's members go through wrappers (its fields as property accessors).
-// Members whose types have no script spelling (other pointers, char, other containers) are left out. See
-// docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the code below works around.
+// Members whose types have no script spelling (other pointers, pointer results to value types, char, other containers) are
+// left out. See docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the code below works around.
 #pragma once
 
 #include <angelscript.h>
@@ -294,6 +297,20 @@ consteval bool in_std(info t)
   }
 }
 
+// an enum whose values do not all fit the script's (an int: RegisterEnumValue, AngelScript 2.38): an underlying type wider
+// than int. It is not registered (bind_enum counts one refusal and says so to the message callback) and has no script type,
+// so what uses it is left out, rather than its values truncated (and its objects, 8 bytes, read and written as 4). One of an
+// unsigned type of int's size is registered, each value as the int of the same bits (0x80000000u is -2147483648 to the
+// script, and the same value again to C++).
+consteval bool wide_enum(info t) { return size_of(dealias(remove_cv(t))) > sizeof(int); }
+
+// const char * (a string the function reads, or returns): the script's string, through a wrapper (conv_call)
+consteval bool is_cstring(info t)
+{
+  t = dealias(t);
+  return is_pointer_type(t) && is_same_type(dealias(remove_pointer(t)), ^^const char);
+}
+
 // the script spelling of a type without reference or cv ("" when there is none)
 consteval std::string base_type(info t)
 {
@@ -313,8 +330,24 @@ consteval std::string base_type(info t)
   if (t == ^^float) return "float";
   if (t == ^^double) return "double";
   if (t == dealias(^^std::string)) return "string";
+  if (is_enum_type(t) && wide_enum(t)) return ""; // (bind_enum refuses it)
   if ((is_class_type(t) || is_enum_type(t)) && !skipped(t) && !in_std(t)) return type_name(t);
   return "";
+}
+
+// a pointer to a value type with a script type (a primitive, an enum, string, a bound value class; not void, char or a
+// script interface): the parameter is a reference to the object it points to, `T &inout` (which a value type has only with
+// asEP_ALLOW_UNSAFE_REFERENCES: the function is left out without it, unsafe_refs) or `const T &in` for a pointer to const,
+// the script reference's address becoming the pointer (arg_conv). A C++ null cannot be passed (a script reference is never
+// null). A result is not mapped: nothing would say who owns the object or how long it lives.
+consteval bool value_pointer(info t)
+{
+  t = dealias(t);
+  if (!is_pointer_type(t)) return false;
+  info u = remove_pointer(t);
+  if (is_volatile_type(u) || is_pointer_type(u) || type_kind(u) != 0 || is_interface(u) || is_cstring(t)) return false;
+  u = dealias(remove_cv(u));
+  return !is_same_type(u, ^^void) && !base_type(u).empty();
 }
 
 // a pointer to a reference type: its handle (`T@+`, or `T@` for one the host owns; `const T@+` for a pointer to const)
@@ -327,13 +360,6 @@ consteval std::string handle_type(info t)
   std::string h = b + (k == 1 ? "@+" : "@");
   if (is_const_type(u)) return "const " + h;
   return h;
-}
-
-// const char * (a string the function reads, or returns): the script's string, through a wrapper (conv_call)
-consteval bool is_cstring(info t)
-{
-  t = dealias(t);
-  return is_pointer_type(t) && is_same_type(dealias(remove_pointer(t)), ^^const char);
 }
 
 // std::string_view, by value or reference
@@ -461,8 +487,9 @@ consteval std::string funcdef(info t, bool name)
   n += word(rt, r, is_lvalue_reference_type(rt) || is_rvalue_reference_type(rt) ? (is_mutable_ref(rt) ? "_out" : "_in") : "");
   bool first = true;
   for (info a : callback_params(t)) {
-    // (no proxy the other way; the containers but std::vector are not converted for a callback)
-    std::string pt = is_callback(a) || iface_of(a) != info{} || container_kind(a) != 0 ? "" : param_type(a);
+    // (no proxy the other way; no pointer to a value type: the callback would get the script's reference; the containers
+    // but std::vector are not converted for a callback)
+    std::string pt = is_callback(a) || iface_of(a) != info{} || value_pointer(a) || container_kind(a) != 0 ? "" : param_type(a);
     if (pt.empty()) return "";
     std::string_view sv = pt;
     n += "_" + word(a, pt, sv.ends_with("&in") ? "_in" : sv.ends_with("&out") || sv.ends_with("&inout") ? "_out" : "");
@@ -475,11 +502,12 @@ consteval std::string funcdef(info t, bool name)
 }
 
 // a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector, std::function,
-// a script interface (the script object to a proxy), the other containers (container_kind)
+// a script interface (the script object to a proxy), a pointer to a value type (the reference's address), the other
+// containers (container_kind)
 consteval bool converted(info t)
 {
   return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t) || iface_of(t) != info{} ||
-         container_kind(t) != 0;
+         value_pointer(t) || container_kind(t) != 0;
 }
 
 consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
@@ -581,6 +609,10 @@ consteval std::string param_type(info t)
     }
     if (is_const_type(u) || is_rvalue_reference_type(t)) return "const " + b + " &in";
     return b + " &out";
+  }
+  if (value_pointer(t)) {
+    info u = remove_pointer(dealias(t));
+    return is_const_type(u) ? "const " + base_type(u) + " &in" : base_type(u) + " &inout";
   }
   if (is_pointer_type(t)) return handle_type(t);
   if (type_kind(t) != 0) return ""; // a reference type is not passed by value
@@ -852,6 +884,16 @@ consteval bool needs_conversion(info f)
   return false;
 }
 
+// a function with a T * parameter to a value type (`T &inout`, value_pointer): the engine takes its declaration only with
+// asEP_ALLOW_UNSAFE_REFERENCES set (unsafe_refs; else it is left out, as an unmapped one is)
+consteval bool needs_unsafe(info f)
+{
+  for (info p : parameters_of(f))
+    if (value_pointer(type_of(p)) && !is_const_type(remove_pointer(dealias(type_of(p))))) return true;
+  return false;
+}
+inline bool unsafe_refs(asIScriptEngine *e) { return e->GetEngineProperty(asEP_ALLOW_UNSAFE_REFERENCES) != 0; }
+
 // List initialization (`Poly p = {1, 2, 3};`): a constructor whose first parameter (the others defaulted) is one of these
 // is the type's list constructor (a value type) or list factory (a reference type), `{repeat E}`:
 // 1 std::initializer_list<E>, 2 std::span<const E> (or std::span<E>) of dynamic extent, 3 std::vector<E> by value, const
@@ -935,6 +977,11 @@ template <> struct ret_conv<std::string_view> {
   static std::string to(std::string_view s) { return std::string(s); }
 };
 template <> struct ret_conv<const std::string_view &> : ret_conv<std::string_view> {};
+// a pointer to a value type (`T &inout`, `const T &in`): the address of the object the script's reference refers to
+template <class T> requires(value_pointer(^^T *)) struct arg_conv<T *> {
+  using script = T &;
+  static T *from(T &r) { return &r; }
+};
 
 // std::vector<E>: its E
 template <class T> struct vector_of : std::false_type {};
@@ -1648,10 +1695,10 @@ template <class T, info M> struct container_field {
   }
 };
 
-// a postfix ++ or -- (whose int parameter the script form has not), called with the object first
-template <auto F, class P = std::remove_const_t<decltype(F)>> struct postfix;
-template <auto F, class C, class R> struct postfix<F, R (C::*)(int)> {
-  static R call(C *s) { return (s->*F)(0); }
+// a postfix ++ or -- (whose int parameter the script form has not) of T or of a base (a virtual one too: the member access
+// finds it), called with the object first
+template <class T, info F> struct postfix {
+  static typename[:return_type_of(F):] call(T *s) { return s->[:F:](0); }
 };
 
 template <class T, class... A> void construct(void *mem, script_arg<A>... a)
@@ -1871,15 +1918,24 @@ template <class D, class B, class R, class... A> struct rebind<D, R (B::*)(A...)
 };
 
 // a free function called with the object as its first (obj_first) or last (obj_last) argument: AngelScript passes the object
-// by pointer (asCALL_CDECL_OBJFIRST, _OBJLAST), the function may take it by value or reference
+// by pointer (asCALL_CDECL_OBJFIRST, _OBJLAST), the function may take it by value or reference; the other operand and the
+// result converted as conv_call converts them (a string_view, a vector, a std::function, a pointer to a value type)
 template <auto F, class P = decltype(F)> struct obj_first;
 template <auto F, class R, class S, class... A> struct obj_first<F, R (*)(S, A...)> {
-  static R call(std::remove_reference_t<S> *s, A... a) { return F(*s, static_cast<A>(a)...); }
+  static script_ret<R> call(std::remove_reference_t<S> *s, script_arg<A>... a)
+  {
+    if constexpr (std::is_void_v<R>) F(*s, arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+    else return ret_conv<R>::to(F(*s, arg_conv<A>::from(std::forward<script_arg<A>>(a))...));
+  }
 };
 template <auto F, class R, class S, class... A> struct obj_first<F, R (*)(S, A...) noexcept> : obj_first<F, R (*)(S, A...)> {};
 template <auto F, class P = decltype(F)> struct obj_last;
 template <auto F, class R, class A, class S> struct obj_last<F, R (*)(A, S)> {
-  static R call(A a, std::remove_reference_t<S> *s) { return F(static_cast<A>(a), *s); }
+  static script_ret<R> call(script_arg<A> a, std::remove_reference_t<S> *s)
+  {
+    if constexpr (std::is_void_v<R>) F(arg_conv<A>::from(std::forward<script_arg<A>>(a)), *s);
+    else return ret_conv<R>::to(F(arg_conv<A>::from(std::forward<script_arg<A>>(a)), *s));
+  }
 };
 template <auto F, class R, class A, class S> struct obj_last<F, R (*)(A, S) noexcept> : obj_last<F, R (*)(A, S)> {};
 
@@ -1892,8 +1948,20 @@ template <class T> int compare(const T &a, const T &b)
 // opCmp from < alone (a class without <=>)
 template <class T> int compare_less(const T &a, const T &b) { return a < b ? -1 : b < a ? 1 : 0; }
 
-// opAssign, called with the object first
-template <class T> T &assign(T *s, const T &o) { return *s = o; }
+// whether t declares a public copy assignment of its own (user-provided; not deleted or skipped)
+consteval bool own_copy_assignment(info t)
+{
+  for (info m : members_of(t, all()))
+    if (is_copy_assignment(m) && is_user_provided(m) && is_public(m) && !is_deleted(m) && !skipped(m)) return true;
+  return false;
+}
+
+// opAssign, called with the object first (the object returned whatever the C++ assignment returns)
+template <class T> T &assign(T *s, const T &o)
+{
+  *s = o;
+  return *s;
+}
 
 template <class D, class B> B *upcast(D *d) { return d; }
 template <class B, class D> D *downcast(B *b) { return dynamic_cast<D *>(b); }
@@ -2123,6 +2191,7 @@ template <info F> void bind_funcdefs(asIScriptEngine *e, counter &c)
 
 template <info F> void bind_function(asIScriptEngine *e, counter &c)
 {
+  if (needs_unsafe(F) && !unsafe_refs(e)) return;
   bind_funcdefs<F>(e, c);
   constexpr const char *d = cstr(declaration(F, script_name(F), false, 0));
   if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&conv_call<&[:F:]>::call))));
@@ -2150,6 +2219,10 @@ template <info F> void bind_operator(asIScriptEngine *e, counter &c)
 {
   constexpr std::string_view base = cstr(operator_name(F));
   constexpr std::size_t n = parameters_of(F).size();
+  if (needs_unsafe(F) && !unsafe_refs(e)) return;
+  if constexpr (!base.empty() && n >= 1 && n <= 2 &&
+                (operand_class(parameters_of(F)[0]) != info{} || (n == 2 && operand_class(parameters_of(F)[1]) != info{})))
+    bind_funcdefs<F>(e, c); // (a std::function operand's funcdef)
   if constexpr (!base.empty() && n >= 1 && n <= 2) {
     constexpr info first = operand_class(parameters_of(F)[0]);
     if constexpr (first != info{}) {
@@ -2245,15 +2318,22 @@ template <class E> int bind_enum(asIScriptEngine *e)
   using namespace std::meta;
   detail::counter c;
   static constexpr const char *n = detail::cstr(detail::script_name(detail::self<E>()));
-  c(e->RegisterEnum(n));
-  [:expand(enumerators_of(detail::self<E>())):] >> [&]<info v> {
-    if constexpr (!detail::skipped(v)) {
-      // a constexpr local, not cstr(...) in the call: EDG made the lambda immediate for that (EDG gap 5, fixed since)
-      constexpr const char *vn = detail::cstr(detail::script_name(v));
-      c(e->RegisterEnumValue(n, vn, (int)[:v:]));
-    }
-  };
-  return c.failed;
+  if constexpr (detail::wide_enum(detail::self<E>())) {
+    // the script's enum values are ints: one of a wider type is refused here (wide_enum), not truncated
+    static constexpr const char *why = detail::cstr("enum '" + std::string(n) + "' not registered: its type is wider than int");
+    e->WriteMessage("nfcasbind", 0, 0, asMSGTYPE_ERROR, why);
+    return 1;
+  } else {
+    c(e->RegisterEnum(n));
+    [:expand(enumerators_of(detail::self<E>())):] >> [&]<info v> {
+      if constexpr (!detail::skipped(v)) {
+        // a constexpr local, not cstr(...) in the call: EDG made the lambda immediate for that (EDG gap 5, fixed since)
+        constexpr const char *vn = detail::cstr(detail::script_name(v));
+        c(e->RegisterEnumValue(n, vn, (int)[:v:]));
+      }
+    };
+    return c.failed;
+  }
 }
 
 namespace detail {
@@ -2389,6 +2469,12 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
       c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&assign<T>))));
     }
   }
+  // a reference type's own copy assignment (user-provided, public): opAssign, the script's value assignment through handles
+  // (`a = b;`, where `@a = b;` is the handle's). An implicit or defaulted one is not: it would copy the reference count too.
+  if constexpr (kind != 0 && own_copy_assignment(self<T>())) {
+    static constexpr const char *d = cstr(std::string(tname) + " &opAssign(const " + tname + " &in)");
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&assign<T>))));
+  }
   if constexpr (kind == 0 && std::three_way_comparable<T>) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
     c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&compare<T>))));
@@ -2448,6 +2534,7 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
       if constexpr (is_constructor(m)) {
         if constexpr (kind != 2 && !is_copy_constructor(m) && !is_move_constructor(m)) {
           static constexpr const char *d = cstr(declaration(m, "", true, 0));
+          if (needs_unsafe(m) && !unsafe_refs(e)) return; // (T * to a value type: `T &inout`)
           if constexpr (d[0] != '\0') bind_funcdefs<m>(e, c);
           if constexpr (d[0] != '\0' && kind == 0) {
             constexpr auto wrap = [:substitute(^^detail::construct, params_after(self<T>(), m)):];
@@ -2474,12 +2561,11 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
         // postfix: T opPostInc(), through a wrapper passing the int
         static constexpr const char *d =
             cstr(return_type(return_type_of(m)) + (operator_of(m) == op_plus_plus ? " opPostInc()" : " opPostDec()"));
-        if constexpr (!return_type(return_type_of(m)).empty() && !via_virtual(self<T>(), m)) {
-          constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
-          c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&postfix<fp>::call))));
-        }
+        if constexpr (!return_type(return_type_of(m)).empty())
+          c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&postfix<T, m>::call))));
       } else if constexpr (!is_special_member_function(m)) {
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
+        if (needs_unsafe(m) && !unsafe_refs(e)) return; // (T * to a value type: `T &inout`)
         if constexpr (d[0] != '\0') {
           if constexpr (is_static_member(m)) {
             // a static member function is a global function in the class's namespace (Vec2::unit_x()), under the
