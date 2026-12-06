@@ -60,6 +60,8 @@
 # class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 # define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 # differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
+# data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
+# module_function in a block, and has no class_exec.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

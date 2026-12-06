@@ -272,6 +272,17 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
 
+With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
+run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
+Data member's reader is one more function): 2 own forms, 1003 mruby core, 2535 CRuby core, 9113 Discourse, 2359
+external (mrbbc's own: 1005), from 15132 in 5144 of 15670 (mrbbc's own 1020). The TDEFs in blocks go from 116 (97 of them
+Discourse's) to 76 (65): the defs of the 20 `Data.define` blocks (`lib/json_api_kit/`, `lib/admin_dashboard/`; 30 sites in all) and the
+two `Module.new` blocks of `lib/freedom_patches/propshaft_patches.rb` are lowered, and with the Data classes' readers
+the calls of their members elsewhere in those files (`lib/discourse_mcp/server.rb`, `lib/remote_image.rb`,
+`lib/backup_restore/creator.rb`). Left: the `included`, `class_methods` and ActiveModel `attribute` blocks, the
+`class_eval` of gem classes in `lib/migration/safe_migrate.rb` and `object.singleton_class.class_eval` in
+`lib/onebox/engine.rb`.
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -757,8 +768,8 @@ inside a begin/rescue returns from the method; that is the pinned fork's codegen
 
 `Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
-many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
-inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+many is ArgumentError "struct size differs"). Refused: a keyword_init and computed member names (a block, inspect, equality,
+to_h, members and subclassing are lowered since; see "Class.new and Struct.new blocks"). `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1226,6 +1237,69 @@ A class `Class.new` or `Struct.new` made is not found by its placeholder name un
 Class` is the builtin after `k = Class.new` (before, a second `Class.new` after one assigned to a local failed).
 `class_new_block.rb` (CRuby's run: the pinned mruby ignores a bare `private` in the block), `struct_new_block.rb` (CRuby's:
 the pinned build has no Struct) and `sdef_in_method.rb` cover these.
+
+`Module.new { ... }` (the receiver the constant `Module`, no argument) is a class block too: `mrbbc_class_new_blk` makes an
+anonymous module (registered, named by the first constant that holds it) and runs the block with it as self. A bare
+`module_function` in any class block sets the block's mode to module functions (its defs are also public singleton methods
+of self), as it does in a module body. `module_new_block.rb` (CRuby's run) covers a module included, extended, a
+`Module.new` included in a class body whose method calls super, private, attr_accessor, `def self.m` and module_function.
+
+A constant set to an anonymous class or module in a named class or module (`A::X = Data.define(...)`, `class A; X =
+Struct.new(:a); end`) takes the full name `A::X`, as CRuby's does (before, only a top-level constant named one). A class
+made with a Struct or Data class as its superclass (`class Row < Struct.new(:id)`, `class P < Data.define(:x)`) has its
+members (`inherit_members`: a copy of the superclass's list), so its new, inspect, equality and to_h are the Struct's or
+Data's.
+
+### Data.define
+
+`Data.define(:a, :b)` and `Data.define(:a, :b) { ... }` of literal Symbol members (the receiver the constant `Data`, no
+keywords; `data_names`; none for `Data.define`) lower at their site (`Shared::data_sites`): `mrbbc_data_define` makes the
+class (a subclass of the builtin `Data`, `MClass.is_data`; NotImplementedError when the receiver is not the builtin), and
+`mrbbc_data_member` defines each member's reader, an accessor of a method number the lowering fixes (as a Struct member's
+is) that reads the member by its plain name: an instance has no instance variables of its own. The literal block then runs
+as a class block (`mrbbc_class_exec`). CRuby 4.0's Data:
+
+- `new` takes the members positionally or by keywords (a Symbol or a String key, `data_init`); a missing one is
+  ArgumentError `missing keyword: :b` (`missing keywords: :a, :b`), reported before an unknown key's `unknown keyword: :c`
+  (`unknown keywords: ...`); more positional arguments than members is `wrong number of arguments (given 3, expected
+  0..2)`, and positional and keyword arguments together `wrong number of arguments (given 2, expected 0)`. The instance is
+  frozen: an instance variable set in its method is a FrozenError (the runtime's class FrozenError, a RuntimeError, is
+  now rescuable by `rescue => e` and by its name). An initialize of the program in a Data class (which `new`'s keywords
+  would reach) is NotImplementedError; `Data.new` is CRuby's NoMethodError.
+- `==` (the same class, the members `==`), `eql?` (the members `eql?`; `eql?` of one argument lowers for any receiver,
+  `mrbbc_eql`, as a Hash key's equality), `hash` (equal for eql? instances; also a Struct's), `to_h` (`{a: 1, b: 2}`, a
+  Struct's too), `members` (of the class or an instance, a Struct's too, `mrbbc_data_members`), `with` (the receiver with
+  no keywords, else a new frozen instance with the keywords' members; positional arguments and unknown keywords are
+  ArgumentErrors, `mrbbc_data_with`), and `inspect`/`to_s` (`#<data Name a=1, b="x">`; `#<data a=1>` for a class no
+  constant names). A self call of `members`, `with` or `to_h` in a program that defines none of them is the receiver's call
+  on self.
+- super in a method of a Data or Struct class (or a subclass of one) reaches the builtin `to_h`, `inspect`, `to_s`, `==`,
+  `eql?`, `hash` or `members` (`super_lookup` records it, `mrbbc_super_builtin` runs it: `def to_h = super.merge(...)`).
+
+`data_define.rb` (CRuby's run: the pinned mruby has no Data) covers these, with a class method and a private method of
+the block, a nested and an anonymous class, a subclass of a Data class and of a Struct class.
+
+### class_eval blocks
+
+`X.class_eval { ... }`, `module_eval`, `class_exec(args) { ... }` and `module_exec` with a literal block
+(`eval_block_site`; no keywords or splat, no argument for class_eval and module_eval) lower when the receiver is a program
+class or module: a constant that a CLASS or MODULE names, or that a SETCONST sets to what a Class.new, Module.new,
+Struct.new or Data.define site makes (`Shared::type_names`; R[a] the GETCONST or the last name of a GETMCNST, no jump into
+the instructions between it and the call), or self in a class or module body (not a `class << obj` one) or in a class
+block (LOADSELF R[a], or the self call). The block is a class block (its defs are methods of the receiver, its bare
+private/protected/public/module_function its own mode, define_method and attr_* the receiver's), and `mrbbc_eval_blk` runs
+it with the receiver as self (and as its argument; the _exec forms give it the call's arguments): NoMethodError when the
+receiver is not a class or module, NotImplementedError for a builtin class. The call's value is the block's, a `break`'s
+value too.
+
+A program that defines a method of the call's name keeps its call (the site is not taken). The blocks keep their lexical
+scope for constants, as CRuby's blocks keep their cref: a constant in a class_eval block or in a method it defines is
+looked up in the scopes the block is written in, then in the ancestors of the innermost of them, not in the receiver
+(CRuby's `A.class_eval { def m = X }` in class B reads B's X, and a constant only A or A's superclass has is a
+NameError). A constant set in such a block (SETCONST in a block) stays refused. Left: a class_eval of a receiver the
+program does not make (a gem's class, `obj.singleton_class.class_eval`: their self is outside the closed world), and
+ActiveSupport's `included do` and `class_methods do` blocks, which the gem runs with a self the lowering cannot see.
+`class_eval_block.rb` (CRuby's run) covers these.
 
 ### Classes
 

@@ -294,6 +294,7 @@ typedef struct MClass {
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
   long ninc, capinc, next_, capext;
+  int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
 } MClass;
 
 typedef struct MObj {
@@ -309,7 +310,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
        BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_COUNT };
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
@@ -1369,8 +1370,11 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
 
 /* The superclass method of name for a method of owner (of the kind, OWNER_*) called on self: its number (check_arity), or -1
  * for the builtin initialize (nil); NoMethodError when there is none. */
+static int data_builtin_name(const char *name);
+static const char *super_builtin_name;
 static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw) {
   MDef *d = NULL;
+  super_builtin_name = NULL;
   if (kind == OWNER_OBJECT_SINGLETON) {
     /* a singleton method of an object: its superclass is the object's class, so the method of the class and its superclasses */
     if (tag_of(self) == MRBBC_OBJ) d = find_chain(obj_of(self)->cls, name, NULL);
@@ -1398,6 +1402,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     d = find_chain(owner->super, name, NULL);
   }
   if (d != NULL) return check_arity(d, argc, kw);
+  if (tag_of(self) == MRBBC_OBJ && (obj_of(self)->cls->is_data || obj_of(self)->cls->is_struct) && kind == OWNER_INSTANCE &&
+      data_builtin_name(name)) {
+    super_builtin_name = name;
+    return -1;
+  }
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
       char msg[128];
@@ -1430,6 +1439,7 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
 void mrbbc_no_super(void) { mrbbc_raise("NoMethodError", "super called outside of method"); }
 
 void mrbbc_super_nil(MV *dst) {
+  super_builtin_name = NULL;
   *dst = nil_value();
 }
 
@@ -1443,6 +1453,107 @@ static void struct_init(const MV *obj, long argc, long kw) {
     MV v = i < argc ? obj[1 + i] : nil_value();
     mrbbc_setiv(obj, c->smembers[i], &v);
   }
+}
+
+/* The name of a Struct's or a Data's member i: a Struct keeps "@name" keys, a Data the plain names */
+static const char *member_name(const MClass *c, long i) {
+  const char *key = c->smembers[i];
+  return key[0] == '@' ? key + 1 : key;
+}
+
+static void inspect_value(Buf *b, const MV *v);
+static void buf_str(Buf *b, const char *s);
+
+/* new of a Data class (CRuby's Data#initialize): the positional arguments are the members in order, or the keywords name
+ * them (a Symbol or a String key); a missing member is ArgumentError "missing keyword(s): :a, :b" (before an unknown key's
+ * "unknown keyword(s): :c"); more positional arguments than members, or positional and keyword arguments together, are the
+ * count's ArgumentError. The instance is frozen. */
+static void data_init(const MV *obj, long argc, long kw) {
+  MClass *c = obj_of(obj)->cls;
+  long n = c->nsmembers, i, j, nmiss = 0, nunk = 0;
+  char msg[1024];
+  char *set;
+  if (argc > 0 && kw == 1) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc + 1);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (argc > n) {
+    if (n == 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc);
+    else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..%ld)", argc, n);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  set = calloc((size_t)(n + 1), 1);
+  if (set == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  for (i = 0; i < argc; i++) {
+    mrbbc_setiv(obj, c->smembers[i], &obj[1 + i]);
+    set[i] = 1;
+  }
+  if (kw == 1) {
+    const MV *h = &obj[1 + argc];
+    Buf unk = BUF_INIT;
+    if (tag_of(h) != MRBBC_HASH) {
+      free(set);
+      mrbbc_raise("NotImplementedError", "keyword arguments of this kind to a Data are not lowered yet");
+    }
+    for (j = 0; j < hash_of(h)->len; j++) {
+      const MV *key = &hash_of(h)->keys[j];
+      const char *kname = NULL;
+      long klen = 0;
+      if (tag_of(key) == MRBBC_SYM) {
+        kname = sym_of(key);
+        klen = (long)strlen(kname);
+      } else if (tag_of(key) == MRBBC_STR) {
+        kname = str_of(key)->p;
+        klen = str_of(key)->len;
+      }
+      for (i = 0; i < n && kname != NULL; i++) {
+        if ((long)strlen(c->smembers[i]) == klen && memcmp(c->smembers[i], kname, (size_t)klen) == 0) break;
+      }
+      if (kname != NULL && i < n) {
+        mrbbc_setiv(obj, c->smembers[i], &hash_of(h)->vals[j]);
+        set[i] = 1;
+      } else {
+        if (nunk++ > 0) buf_str(&unk, ", ");
+        inspect_value(&unk, key);
+      }
+    }
+    for (i = 0; i < n; i++) nmiss += !set[i];
+    if (nmiss == 0 && nunk > 0) {
+      snprintf(msg, sizeof msg, "unknown keyword%s: %.*s", nunk > 1 ? "s" : "", (int)unk.n, unk.p ? unk.p : "");
+      buf_release(&unk);
+      free(set);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    buf_release(&unk);
+  }
+  nmiss = 0;
+  for (i = 0; i < n; i++) nmiss += !set[i];
+  if (nmiss > 0) {
+    size_t o = (size_t)snprintf(msg, sizeof msg, "missing keyword%s: ", nmiss > 1 ? "s" : "");
+    long k = 0;
+    for (i = 0; i < n; i++) {
+      if (set[i]) continue;
+      if (o < sizeof msg) o += (size_t)snprintf(msg + o, sizeof msg - o, "%s:%s", k++ > 0 ? ", " : "", c->smembers[i]);
+    }
+    free(set);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  free(set);
+  HDR(ptr_of(obj))->frozen = 1;
+}
+
+/* A subclass of a Struct or Data class (class P < Data.define(:x)) has its superclass's members: the members are read from
+ * the class of an instance, so the subclass takes a copy of them. */
+static void inherit_members(MClass *c, const MClass *sup) {
+  if (sup == NULL || !(sup->is_struct || sup->is_data)) return;
+  c->is_struct = sup->is_struct;
+  c->is_data = sup->is_data;
+  if (sup->nsmembers > 0) {
+    c->smembers = malloc((size_t)sup->nsmembers * sizeof *c->smembers);
+    if (c->smembers == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(c->smembers, sup->smembers, (size_t)sup->nsmembers * sizeof *c->smembers);
+  }
+  c->nsmembers = sup->nsmembers;
 }
 
 static const char *type_text(const MV *v);
@@ -1477,7 +1588,13 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     return -1;
   }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
+  if (d != NULL && obj_of(obj)->cls->is_data)
+    mrbbc_raise("NotImplementedError", "an initialize of a Data class (which Data#initialize's keywords reach) is not lowered yet");
   if (d != NULL) return check_arity(d, argc, kw);
+  if (obj_of(obj)->cls->is_data) {
+    data_init(obj, argc, kw);
+    return -1;
+  }
   if (obj_of(obj)->cls->is_struct) {
     struct_init(obj, argc, kw);
     return -1;
@@ -1622,6 +1739,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->defs = NULL;
     c->ivars = NULL;
     c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
+    if (!is_module) inherit_members(c, sup);
     meth_epoch++;
     c->is_module = is_module;
     c->consts = NULL;
@@ -1653,6 +1771,8 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
+  if (strcmp(name, "Data") == 0) return builtin_cls(BC_DATA);
+  if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
@@ -1797,6 +1917,17 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     cls_of(val)->name = name;
     cls_of(val)->key = name;
     cls_of(val)->anon = 0;
+  } else if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && !c->anon && cls_of(val)->owned_name == NULL) {
+    /* a constant of a named class or module (A::X = Data.define(...)): the full name, as CRuby gives it */
+    MClass *k = cls_of(val);
+    size_t n = strlen(c->name) + 2 + strlen(name) + 1;
+    char *full = alloc(n);
+    snprintf(full, n, "%s::%s", c->name, name);
+    k->name = full;
+    k->owned_name = full;
+    gc_grow(k, n);
+    k->key = name;
+    k->anon = 0;
   }
 }
 
@@ -2054,6 +2185,7 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   if (cls_of(cls) == builtin_cls(BC_FIBER)) mrbbc_raise("ArgumentError", "no block given");
   if (cls_of(cls) == builtin_cls(BC_STRUCT))
     mrbbc_raise("NotImplementedError", "Struct.new with member names the program computes is not lowered yet");
+  if (cls_of(cls) == builtin_cls(BC_DATA)) mrbbc_raise("NoMethodError", "undefined method 'new' for class Data");
   if (strcmp(cls_of(cls)->name, "IO") == 0 || strcmp(cls_of(cls)->name, "File") == 0 || strcmp(cls_of(cls)->name, "Dir") == 0)
     mrbbc_raise("NotImplementedError", "constructing host handles is not lowered yet");
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -3024,6 +3156,24 @@ static void struct_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
+/* Data#inspect (and to_s): #<data Name a=1, b="x"> (no name for a class no constant names yet) */
+static void data_inspect(Buf *b, const MV *v) {
+  const MClass *c = obj_of(v)->cls;
+  long i;
+  buf_str(b, "#<data ");
+  if (!c->anon) buf_str(b, c->name);
+  for (i = 0; i < c->nsmembers; i++) {
+    MV item = nil_value();
+    if (i > 0) buf_str(b, ", ");
+    else if (!c->anon) buf_char(b, ' ');
+    buf_str(b, c->smembers[i]);
+    buf_char(b, '=');
+    mrbbc_getiv(&item, v, c->smembers[i]);
+    inspect_value(b, &item);
+  }
+  buf_char(b, '>');
+}
+
 static void inspect_value(Buf *b, const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: buf_str(b, "nil"); break;
@@ -3086,6 +3236,10 @@ static void inspect_value(Buf *b, const MV *v) {
       int id = user_method(v, "inspect", 0);
       if (id < 0 && obj_of(v)->cls->is_struct) {
         struct_inspect(b, v);
+        break;
+      }
+      if (id < 0 && obj_of(v)->cls->is_data) {
+        data_inspect(b, v);
         break;
       }
       if (id < 0) mrbbc_raise("NotImplementedError", "inspect of an instance is not lowered yet");
@@ -3273,7 +3427,8 @@ static int value_eq(const MV *a, const MV *b) {
     /* a Struct instance without a program == (Struct#==): the same class, and every member equal */
     if (id < 0) {
       long i;
-      if (!obj_of(a)->cls->is_struct || tag_of(b) != MRBBC_OBJ || obj_of(b)->cls != obj_of(a)->cls) return 0;
+      if (!(obj_of(a)->cls->is_struct || obj_of(a)->cls->is_data) || tag_of(b) != MRBBC_OBJ || obj_of(b)->cls != obj_of(a)->cls)
+        return 0;
       for (i = 0; i < obj_of(a)->cls->nsmembers; i++) {
         MV x = nil_value(), y = nil_value();
         mrbbc_getiv(&x, a, obj_of(a)->cls->smembers[i]);
@@ -3605,7 +3760,8 @@ static int key_eql(const MV *x, const MV *y) {
       /* Struct#eql?: the same class and every member eql? (a Struct class with its own eql? or hash is compared by
        * identity, as any other instance is: a program's eql? and hash are not called for a key) */
       if (same_value(x, y)) return 1;
-      if (!obj_of(x)->cls->is_struct || obj_of(y)->cls != obj_of(x)->cls || user_method(x, "eql?", 1) >= 0 ||
+      if (!(obj_of(x)->cls->is_struct || obj_of(x)->cls->is_data) || obj_of(y)->cls != obj_of(x)->cls ||
+          user_method(x, "eql?", 1) >= 0 ||
           user_method(x, "hash", 0) >= 0)
         return 0;
       for (i = 0; i < obj_of(x)->cls->nsmembers; i++) {
@@ -6175,7 +6331,8 @@ static MClass *builtin_cls(int k) {
                                                "TypeError", "SystemCallError", "Struct", "Encoding", "NameError", "NoMethodError", "ZeroDivisionError",
                                                "IndexError", "EncodingError", "Encoding::UndefinedConversionError",
                                                "Encoding::InvalidByteSequenceError", "Encoding::CompatibilityError", "Float",
-                                               "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError"};
+                                               "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError",
+                                               "Data", "FrozenError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -6185,6 +6342,7 @@ static MClass *builtin_cls(int k) {
       k == BC_LOCAL_JUMP_ERROR)
     sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
+  if (k == BC_FROZEN_ERROR) sup = builtin_cls(BC_RUNTIME_ERROR);
   if (k == BC_MATH_DOMAIN_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
@@ -6372,9 +6530,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             break;
           }
           id = user_method(recv, "to_s", 0);
-          if (id < 0 && obj_of(recv)->cls->is_struct) {
+          if (id < 0 && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
             Buf b = BUF_INIT;
-            struct_inspect(&b, recv);
+            if (obj_of(recv)->cls->is_data) data_inspect(&b, recv);
+            else struct_inspect(&b, recv);
             r = new_str_value(b.p ? b.p : "", (long)b.n);
             buf_release(&b);
             break;
@@ -10579,6 +10738,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = "Class";
   c->super = sup;
+  inherit_members(c, sup);
   meth_epoch++;
   c->anon = 1;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
@@ -10607,6 +10767,19 @@ void mrbbc_class_exec(const MV *cls, const MV *blk) {
 /* Class.new { } and Class.new(superclass) { } (argc 0 or 1): the new class (mrbbc_class_new), then its block
  * (mrbbc_class_exec). Another receiver than the builtin Class is not lowered. */
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk) {
+  if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
+    /* Module.new { }: an anonymous module (named by the constant that first holds it), its block run with it as self */
+    MClass *c = gc_alloc(GC_CLS, sizeof *c);
+    c->key = c->name = "Module";
+    c->is_module = 1;
+    c->anon = 1;
+    meth_epoch++;
+    c->next = class_registry;
+    class_registry = c;
+    set_obj(dst, MRBBC_CLS, c);
+    mrbbc_class_exec(dst, blk);
+    return;
+  }
   if (mrbbc_new_kind(recv, argc) != 1) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
   mrbbc_class_new(dst, recv, argc, superclass);
   mrbbc_class_exec(dst, blk);
@@ -10617,6 +10790,229 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
 void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long max, int flags, const MV *mode) {
   if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   mrbbc_def_in_mode(self, name, id, min, max, flags, mode);
+}
+
+/* whether c is one of the runtime's builtin classes (Object, Integer, String, Struct, Data, ...), which a class_eval's
+ * defs do not reopen */
+static int builtin_class(const MClass *c) {
+  int k;
+  if (c == object_cls()) return 1;
+  for (k = 0; k < BC_COUNT; k++) {
+    if (bcls[k] == c) return 1;
+  }
+  return 0;
+}
+
+/* recv.class_eval { }, module_eval, class_exec(args) { } and module_exec with the lowering's literal block (a class block):
+ * argv is the receiver then the call's arguments (argc of them). kind 0 (class_eval, module_eval) gives the block the
+ * receiver as its argument, 1 (the _exec forms) the arguments. The receiver is self in the block and must be a class or a
+ * module (NoMethodError for another value, as CRuby's; a builtin class is not reopened). The block's value is the call's. */
+void mrbbc_eval_blk(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  if (tag_of(&argv[0]) != MRBBC_CLS) no_method(name, &argv[0]);
+  if (builtin_class(cls_of(&argv[0]))) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s of the builtin class %s is not lowered yet", name, cls_of(&argv[0])->name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->meth || clo_of(blk)->collect || clo_of(blk)->lambda)
+    mrbbc_raise("NotImplementedError", "a block of this kind for class_eval is not lowered yet");
+  block_param_next = nil_value();
+  if (kind == 0) {
+    mrbbc_gc_enter(&frame, roots, 4);
+    roots[0] = *blk;
+    roots[1] = argv[0];
+    roots[2] = argv[0];
+    mrbbc_user_yield(&roots[3], &roots[0], &roots[1], 1);
+    *dst = roots[3];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *blk;
+  mrbbc_user_yield(&roots[1], &roots[0], argv, argc);
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* ---- Data: the classes of Data.define with literal member names (the lowering gives each reader its method number) ---- */
+void mrbbc_data_define(MV *dst, const MV *recv) {
+  MClass *c;
+  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_DATA))
+    mrbbc_raise("NotImplementedError", "define of a receiver other than the builtin Data is not lowered yet");
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = "Data";
+  c->super = builtin_cls(BC_DATA);
+  meth_epoch++;
+  c->is_data = 1;
+  c->anon = 1;
+  c->next = class_registry;
+  class_registry = c;
+  set_obj(dst, MRBBC_CLS, c);
+}
+
+/* One member of a Data class: its reader (the lowered accessor of get_id, which reads the member by its plain name) */
+void mrbbc_data_member(const MV *cls, const char *name, long get_id) {
+  MClass *c = cls_of(cls);
+  const char **m;
+  mrbbc_def_in(cls, name, (int)get_id, 0, 0, 2);
+  m = realloc(c->smembers, (size_t)(c->nsmembers + 1) * sizeof *m);
+  if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  c->smembers = m;
+  c->smembers[c->nsmembers++] = name;
+}
+
+/* the class of a Struct or Data class or instance, or NULL */
+static MClass *member_class(const MV *v) {
+  MClass *c = tag_of(v) == MRBBC_OBJ ? obj_of(v)->cls : tag_of(v) == MRBBC_CLS ? cls_of(v) : NULL;
+  return c != NULL && (c->is_struct || c->is_data) ? c : NULL;
+}
+
+/* members of a Data or Struct class or instance: the Symbols of its members, in order */
+void mrbbc_data_members(MV *dst, const MV *recv) {
+  MClass *c = member_class(recv);
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i;
+  if (c == NULL) no_method("members", recv);
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = new_ary_value(c->nsmembers);
+  for (i = 0; i < c->nsmembers; i++) {
+    roots[1] = sym_value(intern(member_name(c, i)));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_h of a Data or Struct instance: {member: value, ...} */
+static void data_to_h(MV *dst, const MV *recv) {
+  MClass *c = obj_of(recv)->cls;
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *recv;
+  mrbbc_hash_new(&roots[1], c->nsmembers);
+  for (i = 0; i < c->nsmembers; i++) {
+    roots[2] = sym_value(intern(member_name(c, i)));
+    roots[3] = nil_value();
+    mrbbc_getiv(&roots[3], &roots[0], c->smembers[i]);
+    mrbbc_hash_set(&roots[1], &roots[2], &roots[3]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Data#with(**kwargs): the receiver itself with no keywords, else a new instance of its class with the receiver's members
+ * and the keywords' values (the same checks as new's); positional arguments are an ArgumentError */
+void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  MClass *c;
+  long i;
+  if (tag_of(&argv[0]) != MRBBC_OBJ || !obj_of(&argv[0])->cls->is_data) no_method("with", &argv[0]);
+  if (argc > 0) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc + (kw == 1));
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (kw != 1) {
+    *dst = argv[0];
+    return;
+  }
+  c = obj_of(&argv[0])->cls;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = argv[0];
+  data_to_h(&roots[1], &roots[0]);
+  for (i = 0; i < hash_of(&argv[1])->len; i++) mrbbc_hash_set(&roots[1], &hash_of(&argv[1])->keys[i], &hash_of(&argv[1])->vals[i]);
+  {
+    MV cls = ptr_value(MRBBC_CLS, c);
+    mrbbc_alloc(&roots[2], &cls);
+  }
+  roots[3] = roots[1];
+  /* the new instance's arguments: no positional ones, the merged hash as the keywords (roots[2..3] is that vector) */
+  data_init(&roots[2], 0, 1);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_eql(MV *dst, const MV *recv, const MV *other) { *dst = bool_value(key_eql(recv, other)); }
+
+/* Data#hash and Struct#hash: the same for instances that are eql? (the class and the members' codes) */
+static int64_t data_hash(const MV *v, int depth) {
+  const MClass *c = obj_of(v)->cls;
+  uint64_t h = mix64((uint64_t)(uintptr_t)c);
+  long i;
+  for (i = 0; i < c->nsmembers; i++) {
+    MV item = nil_value();
+    uint64_t e = 0;
+    mrbbc_getiv(&item, v, c->smembers[i]);
+    if (tag_of(&item) == MRBBC_OBJ && member_class(&item) != NULL && depth < 8) e = (uint64_t)data_hash(&item, depth + 1);
+    else if (!key_code(&item, &e, 0)) e = 0;
+    h = mix64(h * 31 + e);
+  }
+  return (int64_t)(h >> 2);
+}
+
+/* The superclass method the lookup chose for a Data's or a Struct's method (super_lookup): its builtin of the name, which
+ * mrbbc_super_builtin runs; NULL when the lookup chose none (the builtin initialize, whose value is nil). */
+static const char *super_builtin_name = NULL;
+
+static int data_builtin_name(const char *name) {
+  static const char *const names[] = {"to_h", "inspect", "to_s", "==", "eql?", "hash", "members"};
+  size_t i;
+  for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+    if (strcmp(names[i], name) == 0) return 1;
+  }
+  return 0;
+}
+
+/* The value of a SUPER whose lookup found no program method (-1): nil for the builtin initialize, else the builtin of a Data
+ * or a Struct the lookup chose (super_builtin_name) on self (argv[0]) and the arguments */
+void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
+  const char *name = super_builtin_name;
+  super_builtin_name = NULL;
+  if (name == NULL) {
+    *dst = nil_value();
+    return;
+  }
+  if (argc + (kw == 1) != ((strcmp(name, "==") == 0 || strcmp(name, "eql?") == 0) ? 1 : 0)) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %d)", argc + (kw == 1),
+             (strcmp(name, "==") == 0 || strcmp(name, "eql?") == 0) ? 1 : 0);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (strcmp(name, "to_h") == 0) {
+    data_to_h(dst, &argv[0]);
+  } else if (strcmp(name, "members") == 0) {
+    mrbbc_data_members(dst, &argv[0]);
+  } else if (strcmp(name, "hash") == 0) {
+    *dst = int_value(data_hash(&argv[0], 0));
+  } else if (strcmp(name, "inspect") == 0 || strcmp(name, "to_s") == 0) {
+    Buf b = BUF_INIT;
+    if (obj_of(&argv[0])->cls->is_data) data_inspect(&b, &argv[0]);
+    else struct_inspect(&b, &argv[0]);
+    *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else {
+    /* == and eql?: the same class and every member == (eql?) */
+    const MV *a = &argv[0], *o = &argv[1];
+    const MClass *c = obj_of(a)->cls;
+    int eq = same_value(a, o);
+    long i;
+    if (!eq && tag_of(o) == MRBBC_OBJ && obj_of(o)->cls == c) {
+      eq = 1;
+      for (i = 0; i < c->nsmembers && eq; i++) {
+        MV x = nil_value(), y = nil_value();
+        mrbbc_getiv(&x, a, c->smembers[i]);
+        mrbbc_getiv(&y, o, c->smembers[i]);
+        eq = strcmp(name, "==") == 0 ? value_eq(&x, &y) : key_eql(&x, &y);
+      }
+    }
+    *dst = bool_value(eq);
+  }
 }
 
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
@@ -11182,6 +11578,10 @@ void mrbbc_ary_to_h(MV *dst, const MV *recv) {
   MrbbcGCFrame frame;
   long i;
   if (tag_of(recv) == MRBBC_HASH) { *dst = *recv; return; }
+  if (tag_of(recv) == MRBBC_OBJ && member_class(recv) != NULL) {
+    data_to_h(dst, recv);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "to_h");
   mrbbc_gc_enter(&frame, roots, 4);
   roots[0] = *recv;
@@ -12499,6 +12899,7 @@ static void free_object(GCHdr *h) {
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:
+      free((void *)((MClass *)p)->smembers);
       free(((MClass *)p)->owned_name);
       free(((MClass *)p)->incs);
       free(((MClass *)p)->exts);
@@ -13541,6 +13942,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       /* Match mruby's byte hash independently of the host word size. */
       uint32_t hash = UINT32_C(0x811c9dc5);
       const MStr *str;
+      if (tag_of(recv) == MRBBC_OBJ && member_class(recv) != NULL) {
+        *dst = int_value(data_hash(recv, 0));
+        return;
+      }
       if (tag_of(recv) != MRBBC_STR) no_method("hash", recv);
       str = str_of(recv);
       for (i = 0; i < str->len; i++) {
