@@ -1,0 +1,23 @@
+registration failures: 0
+funcdefs: bool T[]::less(const T&in, const T&in) int fn_int_int(int) int fn_int_array_Item_h_in(const Item@[]&in) Item@[]@ fn_array_Item_h_array_Item_h_in(const Item@[]&in) void fn_void_int(int)
+script: total: 16
+script: doubled: c=20 b=10 a=2 c=20 count(c)=3
+script: heavy: c=20 b=10 c=20 count(c)=5
+script: bag: a=2 c=20 count(a)=3
+script: slots: 2 sum=3 true true
+script: adder: 6 15
+script: echo: true 8 6
+script: echo native: false 7 adders=2
+script: compose: 11 60
+script: visit: 420
+script: reverser: c=20 a=2 b=10 c=20
+script: null: true
+script: unset: true true
+script: button: clicks=17
+script: transform: 107 clicks=118
+script: transform: true clicks=120
+script: transform: 5 clicks=126
+script: cleared: true clicks=126
+host: after main items=0 bags=0 buttons=0 adders=0
+host: live items=0 bags=0 buttons=0 adders=0
+OK
