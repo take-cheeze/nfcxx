@@ -9354,19 +9354,27 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   mrbbc_gc_leave(&frame);
 }
 
-/* to_enum(name = :each, *args) and enum_for of an object (argv[0], argv[1..argc] the name and the arguments) without a block:
- * the Array of the values the program method `name` yields when called with args and a block (the Enumerator's to_a, as a
- * blockless each_slice or step is lowered). The method runs at once; a builtin method is not lowered. */
+/* Use the linked Enumerator when available. Standalone programs without it still collect eagerly. */
 void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
-  /* roots: the Array, the collector, the result, then the receiver and the arguments of the call */
   MV roots[3 + 16];
   MrbbcGCFrame frame;
+  MClass *enumerator = find_class("Enumerator");
   char buf[256];
   const char *key = "each";
   long n = argc > 0 ? argc - 1 : 0, k;
   int id;
   mrbbc_gc_enter(&frame, roots, 3 + 16);
-  if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
+  if (argc > 14) mrbbc_raise("NotImplementedError", "to_enum with more than 14 arguments is not lowered yet");
+  if (enumerator != NULL) {
+    set_obj(&roots[0], MRBBC_CLS, enumerator);
+    for (k = 0; k <= argc; k++) roots[4 + k] = argv[k];
+    mrbbc_alloc(&roots[3], &roots[0]);
+    id = mrbbc_find_init(&roots[3], argc + 1, 0);
+    if (id >= 0) mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], argc + 1);
+    *ret = roots[3];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   id = user_method(&argv[0], key, n);
   if (id < 0) {
