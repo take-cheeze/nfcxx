@@ -133,6 +133,13 @@ warning (`include`) or error (`require`). `--skip-refused` leaves out the files 
 - **Namespaces.** `namespace` (both forms), `use` (classes, `function`, `const`, group use) and `namespace\` resolve
   names in the front end, as PHP's compiler does; `__NAMESPACE__`, `::class` and `__FUNCTION__` give qualified names.
 
+Two real programs are the yardstick, built with `--skip-refused --defer-missing --root` over their whole tree:
+a Laravel 13 application (about 11000 files; vendor included) whose `artisan --version`, `artisan list` and
+`artisan help migrate` print what php prints, and WordPress, whose `index.php` prints the same "Requirements Not
+Met" page as `php -n index.php` (no mysqli). Each failure on the way pointed at a missing piece: the language
+features (goto, lazy class constants, `instanceof $name`), the preludes (SPL, Reflection, DateTime), and builtins
+whose optional parameters were missing.
+
 ## Runtime (tools/phpfe/runtime)
 
 `phprt.c` holds the values, operators, arrays and builtins; `phprt_obj.c` the references, classes, objects, closures
@@ -211,6 +218,9 @@ undefined function" error if it is missing then).
 - `strtotime` reads absolute dates (`YYYY-MM-DD`, with a time and a zone or `Z`, `@ts`), `now`, `today`,
   `tomorrow`, `yesterday`, `midnight` and relative parts (`+1 day`, `2 weeks ago`, `next month`); other forms give
   false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
+- `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has no drivers.
+  `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
+  Windows-1252 (as ISO-8859-1) and ASCII.
 - The `mb_*` functions take UTF-8 only; their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.
 - `assert()` that fails throws `AssertionError` without php's text of the asserted expression.
 - An anonymous class's name lacks the NUL byte php puts after `@anonymous` (`class@anonymous/path/file.php:3$0`).
