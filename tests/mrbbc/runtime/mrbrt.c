@@ -7670,6 +7670,24 @@ void mrbbc_then(MV *dst, const MV *recv, const MV *blk) {
   gc_unprotect(mark);
 }
 
+void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("ArgumentError", "no block given");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *blk;
+  roots[2] = *recv;
+  if (tag_of(&roots[0]) == MRBBC_BLK && !clo_of(&roots[0])->meth && !clo_of(&roots[0])->collect) {
+    /* Rebinding must not change self in an existing Proc that the caller can reuse. */
+    Clo *copy = gc_alloc(GC_CLO, sizeof *copy);
+    *copy = *clo_of(&roots[0]);
+    copy->self = roots[2];
+    set_obj(&roots[0], MRBBC_BLK, copy);
+  }
+  mrbbc_yield(dst, &roots[0], &roots[1], 1);
+  mrbbc_gc_leave(&frame);
+}
+
 typedef struct LoopCall {
   MV roots[5]; /* block, self, ignored yield result, pending exit value, exception */
   long status;

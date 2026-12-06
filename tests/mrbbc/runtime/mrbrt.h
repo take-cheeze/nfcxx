@@ -427,6 +427,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
 /* tap (lower_send's tap): yields the receiver to the block and gives the receiver. */
 void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
 /* then and yield_self (lower_send's then): give the block's value for the receiver. */
+void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
