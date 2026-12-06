@@ -6,7 +6,7 @@
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
 #                  equal php's first line without the file and line numbers it names.
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
-# Also checked: the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
+# Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
 # Exit 77 (skip) when php is not installed.
 set -u
 shopt -s nullglob
@@ -87,8 +87,34 @@ for name in $names; do
   fi
 done
 
+# The driver's .php route (scripts/nfcxx-php.rb): ./nfcxx builds and runs a program, prints the IR, and refuses the options and
+# input mixes it does not take (status 2) and a construct outside the subset (status 3).
+nd=0
+drv() { nd=$((nd + 1)); }
+if ! (cd "$work" && "$root/nfcxx" -O2 "$dir/run/control.php" -o drv_control) 2> "$work/drv.err"; then
+  echo "FAIL driver: nfcxx prog.php -o prog: $(head -3 "$work/drv.err")"; fail=1
+elif [ "$("$work/drv_control")" != "$(ref "$dir/run/control.php" 2> /dev/null)" ]; then
+  echo "FAIL driver: the program nfcxx built prints differently from php"; fail=1
+fi
+drv
+(cd "$work" && "$root/nfcxx" "$dir/run/arith.php") && [ -x "$work/a.out" ] || { echo "FAIL driver: no a.out without -o"; fail=1; }
+drv
+"$root/nfcxx" --emit-ir "$dir/run/arith.php" | grep -q '^(producer "php")$' || { echo "FAIL driver: --emit-ir"; fail=1; }
+drv
+for bad in "-c" "-shared" "-S"; do
+  "$root/nfcxx" $bad "$dir/run/arith.php" -o "$work/bad" 2> /dev/null; st=$?
+  [ "$st" -eq 2 ] || { echo "FAIL driver: $bad with a .php input: status $st, expected 2"; fail=1; }
+  drv
+done
+"$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
+[ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
+drv
+"$root/nfcxx" "$dir/refused/class.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+{ [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
+drv
+
 if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints, $nr runtime errors match, $nf refusals"
+echo "phpfe: $n programs print what php prints, $nr runtime errors match, $nf refusals, $nd driver checks"

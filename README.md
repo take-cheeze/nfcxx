@@ -58,7 +58,7 @@ tests/angelscript/run.sh  # nfcasbind (lib/asbind): AngelScript registrations ge
 scripts/setup-libclang-edg.sh # libclang's C API on the EDG front end: cpfe that lists declarations (docs/notes/libclang-edg.md)
 scripts/build-libclang-edg.rb # build/libclang-edg/libclang-edg.so, a libclang-compatible shared library
 tests/libclang-edg/run.sh # the library against the system libclang, through the C API and clang.cindex
-scripts/php-build.sh prog.php -o prog # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe, docs/notes/php-pathb.md)
+./nfcxx prog.php -o prog     # PHP 8.3 subset -> Path B IR -> QBE (tools/phpfe; also scripts/php-build.sh; docs/notes/php-pathb.md)
 tests/phpfe/run.sh        # PHP programs against the php CLI: output, exit status, runtime errors, refusals
 ```
 

@@ -9,6 +9,8 @@ on:
       - "tools/phpfe/**"
       - "tests/phpfe/**"
       - "scripts/php-build.sh"
+      - "scripts/nfcxx-php.rb"
+      - "scripts/nfcxx.rb"
       - "scripts/pathb-qbe-emit.rb"
       - ".github/workflows/phpfe.yml"
   workflow_dispatch:

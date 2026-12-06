@@ -5,10 +5,20 @@ Status: **first implementation.** A PHP 8.3 subset compiles to native executable
 whose status and first error line equal php's, and 20 constructs that are refused by name.
 
 ```
-scripts/php-build.sh prog.php -o prog     # build and link (the front end and runtime are built into build/phpfe)
-scripts/php-build.sh --emit-ir prog.php   # print the IR
+./nfcxx prog.php -o prog                  # the driver's .php route (scripts/nfcxx-php.rb), by scripts/php-build.sh
+./nfcxx --emit-ir prog.php                # print the IR
+scripts/php-build.sh prog.php -o prog     # the same build without the driver (front end and runtime built into build/phpfe)
 tests/phpfe/run.sh                        # the suite against php (skips, exit 77, without php)
 ```
+
+## The driver
+
+`./nfcxx` takes a `.php` input before any other route (`scripts/nfcxx.rb` calls `scripts/nfcxx-php.rb`, which runs
+`scripts/php-build.sh`). Its options are `-o FILE` (default `a.out`), `--emit-ir`, `--keep-intermediates` (or
+`NFCXX_KEEP_INTERMEDIATES=1`; the directory is named on stderr), and `-O0`..`-O3`, `-Os`, `-g`, `-w`, which are taken and
+ignored. The program is linked with the PHP runtime as a whole, so a `.php` input is built alone: another input, `-c`,
+`-S`, `-E`, `-shared` or any other option is refused with status 2. A construct outside the subset exits 3 with the
+front end's `refused:` line.
 
 ## Pipeline
 
