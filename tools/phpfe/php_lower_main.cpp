@@ -61,13 +61,15 @@ int run_dumper(const char *file, std::string &out) {
 
 int main(int argc, char **argv) {
   const char *tree_file = nullptr;
+  std::string id = "0";
   int i = 1;
-  if (argc == 4 && std::strcmp(argv[1], "--tree") == 0) {
-    tree_file = argv[2];
-    i = 3;
+  for (; i + 1 < argc; i += 2) {
+    if (std::strcmp(argv[i], "--tree") == 0) tree_file = argv[i + 1];
+    else if (std::strcmp(argv[i], "--id") == 0) id = argv[i + 1];
+    else break;
   }
   if (argc != i + 1) {
-    std::fprintf(stderr, "usage: %s [--tree prog.tree] prog.php\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--tree prog.tree] [--id ID] prog.php\n", argv[0]);
     return 2;
   }
   const char *file = argv[i];
@@ -88,7 +90,7 @@ int main(int argc, char **argv) {
   }
   try {
     std::shared_ptr<php::Node> tree = php::read_tree(text);
-    std::string ir = php::lower_module(*tree, file);
+    std::string ir = php::lower_module(*tree, file, id);
     std::fwrite(ir.data(), 1, ir.size(), stdout);
   } catch (const php::Refused &e) {
     std::fprintf(stderr, "%s\n", e.what());

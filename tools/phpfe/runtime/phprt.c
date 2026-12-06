@@ -26,8 +26,14 @@ void fatalf(const char *kind, const char *fmt, ...) {
   phprt_throw_new(kind, buf);
 }
 
+int phprt_silence;
+
+int phprt_silence_begin(void) { return phprt_silence++; }
+void phprt_silence_end(int saved) { phprt_silence = saved; }
+
 void warnf(const char *fmt, ...) {
   va_list ap;
+  if (phprt_silence) return;
   fflush(stdout);
   fputs("PHP Warning:  ", stderr);
   va_start(ap, fmt);
@@ -38,6 +44,7 @@ void warnf(const char *fmt, ...) {
 
 void deprecatedf(const char *fmt, ...) {
   va_list ap;
+  if (phprt_silence) return;
   fflush(stdout);
   fputs("PHP Deprecated:  ", stderr);
   va_start(ap, fmt);
@@ -1691,6 +1698,7 @@ void builtin_call(int id, PV *ret, PV *args, int nargs) {
   phprt_builtin(id, ret, args, nargs);
 }
 
+#include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {

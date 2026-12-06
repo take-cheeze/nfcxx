@@ -12,7 +12,7 @@ namespace php {
 
 // The IR module of FILE (the tree of a PHP file, a STMT_LIST). SOURCE_NAME names the module. Throws Refused for a
 // construct outside the subset.
-std::string lower_module(const Node &file, const std::string &source_name);
+std::string lower_module(const Node &file, const std::string &source_name, const std::string &id = "0");
 
 }  // namespace php
 

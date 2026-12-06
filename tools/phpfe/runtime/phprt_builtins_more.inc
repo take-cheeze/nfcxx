@@ -367,10 +367,21 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       set_bool(r, found);
       return 1;
     }
+    case B_SPL_AUTOLOAD_REGISTER:
+      if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) phprt_autoload_register(deref(&args[0]), nargs > 2 && phprt_truthy(&args[2]));
+      set_bool(r, 1);
+      return 1;
+    case B_SPL_AUTOLOAD_UNREGISTER:
+      phprt_autoload_unregister(deref(&args[0]));
+      set_bool(r, 1);
+      return 1;
+    case B_SPL_AUTOLOAD_FUNCTIONS: phprt_autoload_functions(r); return 1;
     case B_CLASS_EXISTS:
     case B_INTERFACE_EXISTS: {
       PStr *n = to_str(&args[0]);
-      PClass *c = find_class(n->s, n->len);
+      int autoload = nargs < 2 || phprt_truthy(&args[1]);
+      const char *nm = n->s[0] == '\\' ? n->s + 1 : n->s;
+      PClass *c = autoload ? load_class(nm, (int64_t)strlen(nm)) : find_class(nm, (int64_t)strlen(nm));
       int is_iface = c && (c->flags & PHPCLASS_INTERFACE);
       set_bool(r, c && (id == B_INTERFACE_EXISTS ? is_iface : !is_iface && !(c->flags & PHPCLASS_TRAIT)));
       return 1;
@@ -764,6 +775,6 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_FMOD: set_double(r, fmod(get_double(&args[0]), get_double(&args[1]))); return 1;
-    default: return 0;
+    default: return sys_builtin(id, r, args, nargs);
   }
 }

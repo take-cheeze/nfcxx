@@ -1,13 +1,15 @@
 # PHP to Path B IR (tools/phpfe)
 
 Status: **first implementation.** A PHP 8.3 subset compiles to native executables through the Path B IR and QBE.
-`tests/phpfe/run.sh` checks 23 programs whose stdout and exit status equal the `php` CLI's (8.3.6), 17 runtime errors
-whose status and first error line (file and line included) equal php's, and 12 constructs that are refused by name.
+`tests/phpfe/run.sh` checks 26 programs (one of several files) whose stdout and exit status equal the `php` CLI's
+(8.3.6), 18 runtime errors whose status and first error line (file and line included) equal php's, and 6 constructs
+that are refused by name.
 
 ```
 ./nfcxx prog.php -o prog                  # the driver's .php route (scripts/nfcxx-php.rb), by scripts/php-build.sh
 ./nfcxx --emit-ir prog.php                # print the IR
 scripts/php-build.sh prog.php -o prog     # the same build without the driver (front end and runtime built into build/phpfe)
+scripts/php-build.sh main.php --root DIR -o prog   # a program of many files: every *.php under DIR compiled in
 tests/phpfe/run.sh                        # the suite against php (skips, exit 77, without php)
 ```
 
@@ -57,11 +59,12 @@ reference interpreter stays the oracle.
 
 ## Lowering
 
-Every PHP function, method and closure body is an IR function with one signature,
-`(PV *ret, PV *args, int nargs, PObj *self, PClass *called)`: `php_fn_NAME` for a function (NAME lowercased, as PHP
-function names are case-insensitive), `php_m_CLASS_NAME` for a method (`self` is `$this`, `called` the class
-`static::` names), `php_cl_N` for a closure (`self` is the Closure object, which holds the bound variables, `$this` and
-the scope), and `php_main` for the top-level code, called by `runtime/driver.c`.
+Each PHP file is one IR module (`php_lower --id ID file.php`). Every PHP function, method and closure body is an IR
+function with one signature, `(PV *ret, PV *args, int nargs, PObj *self, PClass *called)`: `pID_fn_N_NAME` for a
+function, `pID_m_CLASS_NAME` for a method (`self` is `$this`, `called` the class `static::` names), `pID_cl_N` for a
+closure (`self` is the Closure object, which holds the bound variables, `$this` and the scope); these are local to the
+module. The file's top-level code is `php_file_ID`, the one exported name, run when the file is included (or by
+`runtime/driver.c` for the entry file).
 
 - **Values.** A `PV` is 16 bytes, the IR's `(abi-type "PV" 16 8 (memory))`: the tag at offset 0 (Zend's `IS_UNDEF`
   ... `IS_OBJECT` numbers, and `IS_REFERENCE` for a value shared by `&`), the payload at offset 8 (an integer, the bits
@@ -70,11 +73,14 @@ the scope), and `php_main` for the top-level code, called by `runtime/driver.c`.
   (`$this`, the parameters, a closure's bound variables, then every `$name` of the body in order of appearance), then
   the temporaries of the statement being lowered (reused from one statement to the next). `phprt_frame_init` marks them
   undefined; `phprt_frame_release` lets go of the references a frame holds before it returns.
-- **Declarations.** `php_main` starts by registering the functions (for calls by name: callables, `call_user_func`)
-  and the classes, parents and interfaces first: `phprt_class_begin`, the constants, properties (promoted constructor
-  parameters included) and methods, `phprt_class_end` (which links the inherited members and checks abstract methods,
-  final and visibility rules), then the constant expressions (class constants, property defaults, enum case values).
-  A trait's members are copied into each class that uses it.
+- **Declarations.** A file's code starts by declaring its top-level functions and the top-level classes whose
+  parent, interfaces and traits are the runtime's or other such classes of the file (PHP's early binding), parents
+  first: `phprt_class_begin`, the traits and interfaces, constants, properties (promoted constructor parameters
+  included) and methods, `phprt_class_end` (which copies the traits' members, with `insteadof` and `as`, links the
+  inherited members and checks abstract methods, final and visibility rules), then the constant expressions. The other
+  functions and classes (in blocks, in functions, or extending a class of another file) are declared when their
+  statement runs, as in PHP. A trait's methods are compiled once; their code finds the class it runs as with
+  `phprt_method_scope`.
 - **Control flow** is IR: `if`, the loops, `switch`, `match` (strict `===` arms, UnhandledMatchError), `break N` and
   `continue N`, `&&`, `||`, `?:`, `??`, `?->` (a null ends the chain) are labels and gotos. Calls between user functions
   are direct calls; the arguments are consecutive values of the caller's frame. Method calls, static calls, `new`, calls
@@ -91,6 +97,25 @@ the scope), and `php_main` for the top-level code, called by `runtime/driver.c`.
 - **Evaluation order** follows the Zend compiler where it shows: a variable operand is read when the operator runs (in
   `$i + $i++` the left operand sees the increment, as in php), the offsets of an assignment target are evaluated
   before the value, and the element is fetched for writing after it.
+
+## Whole programs
+
+`scripts/php-build.sh` compiles the entry file and every other file it is given (or that is under a `--root`
+directory) into one executable, a module each, and writes `files.c`: `phprt_files_init` registers each file's
+`php_file_ID` under its real path, and `phprt_entry` names the entry. `include`, `require` and their `_once` forms
+resolve the path as PHP does (relative to the working directory, then the including file's directory unless it starts
+with `./` or `../`) and run the compiled file; a file that was not compiled in is php's "Failed to open stream"
+warning (`include`) or error (`require`). `--skip-refused` leaves out the files the front end refuses.
+
+- **Variables.** The top-level code binds its variables by name to the current symbol table (`phprt_global_var`), the
+  globals or, for a file included in a function, that function's table: a function that includes files, or uses `$$`,
+  `extract`, `compact` or `get_defined_vars`, builds one of its variables (`phprt_symtab_add`). `$GLOBALS['x']` reads
+  and writes the global `x`; the superglobals (`$_SERVER`, `$_ENV`, `$argv`, `$argc`, ...) are bound in every scope.
+- **Names.** Calls of a function declared at the top of the same file are direct; the others go by name at run time
+  (`phprt_resolve_fn`, with PHP's fallback from `ns\f` to the global `f`). A class name goes through a per-module
+  cache (`phprt_class_cached`), which runs the `spl_autoload_register` loaders the first time a class is missing.
+- **Namespaces.** `namespace` (both forms), `use` (classes, `function`, `const`, group use) and `namespace\` resolve
+  names in the front end, as PHP's compiler does; `__NAMESPACE__`, `::class` and `__FUNCTION__` give qualified names.
 
 ## Runtime (tools/phpfe/runtime)
 
@@ -129,7 +154,9 @@ or strict with `declare(strict_types=1)`); closures and arrow functions (`use` b
 bound `$this`), first-class callables (`f(...)`, `$o->m(...)`), callable strings and arrays, calls of a callable value,
 argument unpacking; classes, abstract and final classes, interfaces, traits, enums (pure and backed, with methods,
 constants and interfaces), constructor promotion, static properties and methods, class constants, `self`, `parent`,
-`static`, `X::class`, `instanceof`, `clone`, `new` with a class name in a variable, `?->`; `try`/`catch` (several and
+`static`, `X::class`, `instanceof`, `clone`, `new` with a class name in a variable, `?->`; namespaces and `use`;
+`include`/`require` (`_once`); functions and classes declared anywhere; variable variables (`$$name`, `${expr}`),
+`$GLOBALS`, the superglobals, `func_get_args`; the `@` operator; `try`/`catch` (several and
 union types)/`finally`, `throw` as a statement and an expression; `match`; references (`=&`, `&` parameters,
 `foreach` by reference, `[&$x]`), `global`, `static` variables; `const` and `define`; integers, floats, strings with
 every escape and interpolation, heredoc and nowdoc; arrays (literals with keys and `...` spreads, nested reads and
@@ -138,9 +165,10 @@ logical operator, compound assignments, casts (`(object)` included), `isset`, `e
 magic constants; the alternative control syntax; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
 
 Refused (exit 3, `refused: WHAT (line N)`): anonymous classes, destructors (`__destruct`: objects are never freed),
-dynamic property and method names (`$o->$name`), variable variables, named arguments, generators, namespaces,
-`include`/`require`, `goto`, string offsets as write targets, functions and classes declared inside blocks or other
-functions, the superglobals and `$argv`, and unknown functions.
+dynamic property and method names (`$o->$name`), named arguments, generators, `eval`, `goto`, string offsets as write
+targets, and the functions of PHP's own library the runtime does not have (`php_internal_functions.inc` lists PHP's;
+a function that is neither PHP's nor the program's is found by name when it is called, and is php's "Call to
+undefined function" error if it is missing then).
 
 ## Known differences
 

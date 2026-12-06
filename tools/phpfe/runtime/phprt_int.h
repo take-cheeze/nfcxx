@@ -64,7 +64,22 @@ struct PClass {
   PMethod *ctor, *tostring, *invoke, *get, *set, *isset, *unset, *call, *callstatic;
   int linked;
   int native;           /* a builtin class: 1 Closure, 2 Throwable kin */
+  struct PTraitUse *uses; /* `use T` until the class is linked */
 };
+
+/* A class's `use T { ... }`: the traits, and the insteadof / as adaptations (applied by phprt_class_end). */
+typedef struct PTraitUse {
+  PClass **traits;
+  int ntraits;
+  struct PTraitAdapt {
+    PClass *trait;      /* NULL: the first trait that has the method */
+    char *method;       /* lowercased */
+    char *alias;        /* NULL: only the visibility changes; with EXCLUDE: unused */
+    int flags;          /* PHPM_PUBLIC/PROTECTED/PRIVATE or 0 */
+    int exclude;        /* T::m insteadof ...: TRAIT's m is left out */
+  } *ad;
+  int nad;
+} PTraitUse;
 
 struct PObj {
   PClass *cls;
@@ -169,6 +184,8 @@ PStr *buf_str(Buf *b);
 /* objects (phprt_obj.c) */
 PObj *new_obj(PClass *cls);
 PClass *find_class(const char *name, int64_t len);
+PClass *load_class(const char *name, int64_t len);
+PArr *phprt_cur_symtab(void);
 int instance_of_class(const PClass *c, const PClass *of);
 PStr *obj_to_str(PObj *o);
 /* The visible properties of O from SCOPE in order, as an array (foreach, (array), get_object_vars); MANGLE: PHP's
