@@ -188,6 +188,7 @@ PClass *find_class(const char *name, int64_t len);
 PClass *load_class(const char *name, int64_t len);
 void phprt_class_alias(PClass *c, const char *alias);
 PArr *phprt_all_classes(void);
+void phprt_gen_traverse(PObj *o);
 PArr *phprt_cur_symtab(void);
 int instance_of_class(const PClass *c, const PClass *of);
 PStr *obj_to_str(PObj *o);

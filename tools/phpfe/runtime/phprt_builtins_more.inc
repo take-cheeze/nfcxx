@@ -138,7 +138,10 @@ static PClass *class_arg(const PV *v0, int allow_string) {
   return NULL;
 }
 
-static PArr *values_in_order(const PV *v, const char *fn) {
+static PArr *iter_entries(const PV *v, const char *fn, int keys);
+static PArr *values_in_order(const PV *v, const char *fn) { return iter_entries(v, fn, 1); }
+/* an array, or a Traversable's entries (KEYS: by their keys, else appended) */
+static PArr *iter_entries(const PV *v, const char *fn, int keys) {
   const PV *x = deref(v);
   if (x->tag == PHP_ARRAY) return arr(x);
   if (x->tag == PHP_OBJECT) {
@@ -148,6 +151,10 @@ static PArr *values_in_order(const PV *v, const char *fn) {
     memset(&key, 0, sizeof key);
     memset(&val, 0, sizeof val);
     while (phprt_fe_fetch(&iter, &pos, &key, &val)) {
+      if (!keys) {
+        *arr_append(a) = pv_copy(&val);
+        continue;
+      }
       PV k = norm_key(&key);
       *arr_lookup_w(a, &k) = pv_copy(&val);
     }
@@ -416,7 +423,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_ITERATOR_TO_ARRAY: {
       int keys = nargs > 1 ? phprt_truthy(&args[1]) : 1;
-      PArr *a = values_in_order(&args[0], "iterator_to_array");
+      PArr *a = iter_entries(&args[0], "iterator_to_array", keys);
       if (keys) {
         set_parr(r, arr_copy(a));
       } else {

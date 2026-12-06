@@ -511,6 +511,7 @@ void phprt_fe_reset(PV *iter, PV *pos, const PV *subject) {
       o = obj(x);
     }
     if (instance_of_class(o->cls, it)) {
+      if (!strcmp(o->cls->name->s, "Generator")) phprt_gen_traverse(o);
       set_pobj(iter, o);
       set_long(pos, 0);
       return;
