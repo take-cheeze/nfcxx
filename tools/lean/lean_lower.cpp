@@ -2861,10 +2861,239 @@ void inline_ops(std::vector<Op> &ops, Fun &caller, std::size_t self, const std::
   ops = std::move(out);
 }
 
+// Except.bind in tail position. The exporter keeps `ma >>= f` as a call to its wrapper (__wrap_Except.bind), which
+// applies the closure f, so a `do` block that recurses after a `←` (tokenize, parseItems) recursed through the
+// wrapper, leanf_apply and the closure: several stack frames per step and a deep stack (155 MB on a 2 MB input).
+// Lean's compiler inlines the bind and the continuation. Here, for `call d BIND ma f; return d` where f is a closure
+// built in the same block with one argument missing and used nowhere else:
+//   ctag t ma; if t (then proj v ma 0; <f's function applied to its captures and v, in tail position>)
+//              (else return ma)
+// and the closure is dropped. The continuation's body is inlined there when it is small and structured (its params
+// stand for the captures and v, its other slots and labels are renamed), so the step's recursive call becomes a
+// self tail call, which the lowering turns into a jump; otherwise it is a direct call and return.
+constexpr std::size_t kTailInlineMaxOps = 80;
+
+void count_ops(const std::vector<Op> &ops, std::size_t &n, bool &ok) {
+  for (const Op &o : ops) {
+    ++n;
+    if (o.kind == Op::Kind::Loop || o.kind == Op::Kind::Break || o.kind == Op::Kind::Continue ||
+        o.kind == Op::Kind::Inc || o.kind == Op::Kind::Dec)
+      ok = false;
+    count_ops(o.then_ops, n, ok);
+    count_ops(o.else_ops, n, ok);
+    count_ops(o.default_ops, n, ok);
+    for (const auto &c : o.cases) count_ops(c.second, n, ok);
+  }
+}
+
+void max_label(const std::vector<Op> &ops, long &m) {
+  for (const Op &o : ops) {
+    if (o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto) m = std::max(m, o.a);
+    max_label(o.then_ops, m);
+    max_label(o.else_ops, m);
+    max_label(o.default_ops, m);
+    max_label(o.body_ops, m);
+    max_label(o.step_ops, m);
+    for (const auto &c : o.cases) max_label(c.second, m);
+  }
+}
+
+// Every slot an op tree names, as use or def (count of mentions).
+void slot_mentions(const std::vector<Op> &ops, std::map<long, long> &m) {
+  for (const Op &o : ops) {
+    SlotSet u, d;
+    op_uses(o, u);
+    op_defs(o, d);
+    for (long x : u) ++m[x];
+    for (long x : d) ++m[x];
+    slot_mentions(o.then_ops, m);
+    slot_mentions(o.else_ops, m);
+    slot_mentions(o.default_ops, m);
+    slot_mentions(o.body_ops, m);
+    slot_mentions(o.step_ops, m);
+    for (const auto &c : o.cases) slot_mentions(c.second, m);
+  }
+}
+
+bool defines_any(const std::vector<Op> &ops, long below) {
+  for (const Op &o : ops) {
+    SlotSet d;
+    op_defs(o, d);
+    for (long x : d)
+      if (x < below) return true;
+    if (defines_any(o.then_ops, below) || defines_any(o.else_ops, below) || defines_any(o.default_ops, below))
+      return true;
+    for (const auto &c : o.cases)
+      if (defines_any(c.second, below)) return true;
+  }
+  return false;
+}
+
+std::vector<Op> rename_tree(const std::vector<Op> &ops, const std::function<long(long)> &S, long lbase) {
+  std::vector<Op> out;
+  out.reserve(ops.size());
+  for (const Op &c : ops) {
+    Op r = c;
+    switch (c.kind) {
+      case Op::Kind::Add: case Op::Kind::Sub: case Op::Kind::Mul: case Op::Kind::Div: case Op::Kind::Mod:
+      case Op::Kind::Eq: case Op::Kind::Lt:
+        r.dst = S(c.dst); r.a = S(c.a); r.b = S(c.b);
+        break;
+      case Op::Kind::Call: case Op::Kind::Pap: case Op::Kind::Extern: case Op::Kind::Ctor:
+        r.dst = S(c.dst);
+        for (long &a : r.args) a = S(a);
+        break;
+      case Op::Kind::Apply:
+        r.dst = S(c.dst); r.a = S(c.a);
+        for (long &a : r.args) a = S(a);
+        break;
+      case Op::Kind::Tagof: case Op::Kind::Ctag: case Op::Kind::Copy: case Op::Kind::Proj:
+        r.dst = S(c.dst); r.a = S(c.a);
+        break;
+      case Op::Kind::If:
+        r.a = S(c.a);
+        r.then_ops = rename_tree(c.then_ops, S, lbase);
+        r.else_ops = rename_tree(c.else_ops, S, lbase);
+        break;
+      case Op::Kind::Switch:
+        r.a = S(c.a);
+        for (auto &cs : r.cases) cs.second = rename_tree(cs.second, S, lbase);
+        r.default_ops = rename_tree(c.default_ops, S, lbase);
+        break;
+      case Op::Kind::Return:
+        r.dst = S(c.dst);
+        break;
+      case Op::Kind::Goto: case Op::Kind::Label:
+        r.a = c.a + lbase;
+        break;
+      case Op::Kind::Const: case Op::Kind::World: case Op::Kind::Str:
+        r.dst = S(c.dst);
+        break;
+      default:  // Unreachable
+        break;
+    }
+    out.push_back(std::move(r));
+  }
+  return out;
+}
+
+struct TailBind {
+  long bind = -1;                 // index of __wrap_Except.bind
+  const std::vector<Fun> *orig;   // the functions before this pass
+  std::size_t inlined = 0;
+};
+
+void tail_binds(std::vector<Op> &ops, Fun &caller, std::size_t self, TailBind &tb, std::map<long, long> &mentions,
+                long &next_label) {
+  for (Op &o : ops) {
+    tail_binds(o.then_ops, caller, self, tb, mentions, next_label);
+    tail_binds(o.else_ops, caller, self, tb, mentions, next_label);
+    tail_binds(o.default_ops, caller, self, tb, mentions, next_label);
+    for (auto &c : o.cases) tail_binds(c.second, caller, self, tb, mentions, next_label);
+  }
+  for (std::size_t i = 0; i + 1 < ops.size(); ++i) {
+    const Op &call = ops[i];
+    if (call.kind != Op::Kind::Call || call.a != tb.bind || call.args.size() != 2) continue;
+    if (ops[i + 1].kind != Op::Kind::Return || ops[i + 1].dst != call.dst) continue;
+    const long ma = call.args[0], f = call.args[1];
+    if (ma < 0 || f < 0 || mentions[f] != 2) continue;  // the pap's def and this use
+    std::size_t j = i;
+    while (j-- > 0)
+      if (ops[j].kind == Op::Kind::Pap && ops[j].dst == f) break;
+    if (j >= i) continue;
+    const Op pap = ops[j];
+    if ((std::size_t)pap.a >= tb.orig->size()) continue;
+    const Fun &fn = (*tb.orig)[(std::size_t)pap.a];
+    if (pap.b != (long)pap.args.size() + 1 || fn.params.size() != pap.args.size() + 1) continue;
+    bool caps_ok = true;
+    for (long c : pap.args) caps_ok = caps_ok && c >= 0;
+    if (!caps_ok) continue;
+    const long t = caller.nlocals++, v = caller.nlocals++;
+    std::vector<Op> then_ops;
+    Op pr;
+    pr.kind = Op::Kind::Proj;
+    pr.dst = v;
+    pr.a = ma;
+    pr.b = 0;
+    then_ops.push_back(pr);
+    std::size_t n = 0;
+    bool ok = true;
+    count_ops(fn.ops, n, ok);
+    const long np = (long)fn.params.size();
+    if (ok && n <= kTailInlineMaxOps && (std::size_t)pap.a != self && !fn.unboxed && !fn.ops.empty() &&
+        !defines_any(fn.ops, np)) {
+      std::vector<long> pmap(pap.args.begin(), pap.args.end());
+      pmap.push_back(v);
+      const long base = caller.nlocals;
+      caller.nlocals += fn.nlocals;
+      long lmax = -1;
+      max_label(fn.ops, lmax);
+      const long lbase = next_label;
+      next_label += lmax + 1;
+      auto S = [&](long x) { return x < 0 ? x : x < np ? pmap[(std::size_t)x] : x + base; };
+      for (Op &x : rename_tree(fn.ops, S, lbase)) then_ops.push_back(std::move(x));
+    } else {
+      const long r = caller.nlocals++;
+      Op c;
+      c.kind = Op::Kind::Call;
+      c.dst = r;
+      c.a = pap.a;
+      c.args = pap.args;
+      c.args.push_back(v);
+      then_ops.push_back(c);
+      Op ret;
+      ret.kind = Op::Kind::Return;
+      ret.dst = r;
+      then_ops.push_back(ret);
+    }
+    Op ct;
+    ct.kind = Op::Kind::Ctag;
+    ct.dst = t;
+    ct.a = ma;
+    Op br;
+    br.kind = Op::Kind::If;
+    br.a = t;
+    br.then_ops = std::move(then_ops);
+    Op er;
+    er.kind = Op::Kind::Return;
+    er.dst = ma;
+    br.else_ops.push_back(er);
+    // Replace: drop the pap, then the call and the return become the test.
+    std::vector<Op> out(ops.begin(), ops.begin() + (long)j);
+    out.insert(out.end(), ops.begin() + (long)j + 1, ops.begin() + (long)i);
+    out.push_back(ct);
+    out.push_back(std::move(br));
+    out.insert(out.end(), ops.begin() + (long)i + 2, ops.end());
+    ops = std::move(out);
+    ++tb.inlined;
+    return;  // the block changed; the caller's loop runs again
+  }
+}
+
 void inline_small_calls(Lcnf &mod) {
   if (getenv("LEAN_PATHB_NOINLINE_SMALL")) return;
   const std::vector<Fun> orig = mod.fns;
   for (std::size_t k = 0; k < mod.fns.size(); ++k) inline_ops(mod.fns[k].ops, mod.fns[k], k, orig);
+  TailBind tb;
+  for (std::size_t k = 0; k < mod.fns.size(); ++k)
+    if (mod.fns[k].name == "__wrap_Except.bind") tb.bind = (long)k;
+  if (tb.bind < 0 || getenv("LEAN_PATHB_NOINLINE_BIND")) return;
+  const std::vector<Fun> before = mod.fns;
+  tb.orig = &before;
+  for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+    Fun &f = mod.fns[k];
+    if (f.unboxed) continue;
+    for (int round = 0; round < 64; ++round) {
+      const std::size_t was = tb.inlined;
+      std::map<long, long> mentions;
+      slot_mentions(f.ops, mentions);
+      long lmax = -1;
+      max_label(f.ops, lmax);
+      long next_label = lmax + 1;
+      tail_binds(f.ops, f, k, tb, mentions, next_label);
+      if (tb.inlined == was) break;
+    }
+  }
 }
 }  // namespace
 

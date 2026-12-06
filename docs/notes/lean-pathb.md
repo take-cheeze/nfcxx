@@ -516,7 +516,15 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   builds a cell and masks it to test the kind or read the tag. Other kinds keep their layouts (the header is still
   16 bytes). `thread_local_init.ir`: 600 → 540 ms, 319 → 273 MB; the bench: tree 79, list 68, acc 35 ms (Lean
   AOT 83–91 ms).
+- **`Except.bind` continuations inlined at tail position.** The checker's parser is a chain of `Except` binds:
+  `call d Except.bind ma f; return d` with `f` a closure built just before. Each such bind recursed through
+  `leanf_apply`, one native frame per token, so the stack peaked at 155 MB and every step paid a closure allocation
+  and an indirect call. `inline_small_calls` now rewrites that shape to `ctag t ma; if t (proj v ma 0; <f's body>)
+  (else return ma)`: the closure is gone and the continuation runs in place (its body is renamed into fresh slots
+  and labels; a body over 80 ops, or with loops or RC ops, becomes a direct call to `f` instead). Up to 64 rounds
+  per function, so nested binds flatten too. `LEAN_PATHB_NOINLINE_BIND=1` turns it off.
+  `thread_local_init.ir`: 600 → 400 ms, 273 → 118 MB peak (Lean: about 220 ms, 120 MB).
 
-What remains of the gap to Lean AOT on the checker (about 2.5x): freeing (`free_obj`, 15%: the `String.toList` cells,
+What remains of the gap to Lean AOT on the checker (about 1.8x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).

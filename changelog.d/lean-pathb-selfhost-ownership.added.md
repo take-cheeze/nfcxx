@@ -11,3 +11,5 @@
   string literals (`thread_local_init.ir`: 693 → 597 ms).
   Projections from an exclusive constructor take its fields over without an inc (Lean's expanded reset).
   Constructor cells have a 16-byte header (the tag and field count share the kind's word).
+  `Except.bind` continuations at tail position run inline instead of through a closure (`thread_local_init.ir`:
+  600 → 400 ms, peak memory 273 → 118 MB).
