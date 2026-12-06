@@ -105,6 +105,26 @@ CProgram render_c(const std::vector<const UOp*>& roots, bool profile = false);
 // without a Hexagon; HexagonModule builds and runs it for a Hexagon.
 CProgram render_hexagon(const std::vector<const UOp*>& roots);
 
+// ---- kernel generators as scripts (docs/notes/uop-kernel-script.md) ----
+//
+// The graph of `roots` as JSON for a kernel generator outside the library: every node once, sources first, as
+//   {"op": "ADD", "dtype": "int32", "shape": [2, 3], "arg": [...], "src": [indices], "name": "x" (Var), "value": "..." (Const)}
+// with "roots" (node indices, in order) and "inputs" (the Vars sorted by name: the order of `in` in nfcuop_run). A Const value is
+// the decimal integer, or the float in C's %a form ("inf", "-inf", "nan" for those), exact either way.
+std::string graph_json(const std::vector<const UOp*>& roots);
+
+// Renders the graph with a script instead of render_c: `python script --target <target> [args...]` reads graph_json on stdin
+// and writes the program in a line protocol (docs/notes/uop-kernel-script.md): `key value` lines
+// (kernels, vector_kernels, arena_bytes, temporaries, kernel <name>), then a line `source`, then the C source to the end. The
+// source defines nfcuop_run with render_c's static ABI, so CModule and HexagonModule run it. Editing the script changes the
+// generated code with no rebuild of the library. The interpreter is $NFCUOP_PYTHON, else python3. A script that refuses a graph
+// exits with a non-zero status, and its stderr is the Error's message.
+struct ScriptOptions {
+  std::string target = "host";      // "host" or "hexagon"
+  std::vector<std::string> args;    // more arguments for the script (e.g. "--tile=4")
+};
+CProgram render_script(const std::vector<const UOp*>& roots, const std::string& script, const ScriptOptions& options = {});
+
 // Where the Hexagon tools are. from_env: $NFCUOP_HEXAGON_CC (default "clang"), $NFCUOP_HEXAGON_RT (default build/hexagon/rt.s
 // under $NFCXX_ROOT, else the current directory), $NFCUOP_HEXAGON_FLATLINK (default tests/hexagon/flatlink.rb there, run with
 // $NFCUOP_RUBY, default "ruby") and $NFCUOP_HEXAGON_QEMU (qemu-hexagon in Linux user mode; empty: build only).

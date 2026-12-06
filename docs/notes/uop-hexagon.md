@@ -91,8 +91,9 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
 - **int8 and int16.** Quantized models need `vrmpy` (u8 x i8 dot products into int32 lanes, already probed in `tests/hexagon/hvx_vrmpy*.c`
   and `scripts/pathb-hvx-emit.rb`), but nfcuop's `DType` has no 8- or 16-bit integers yet, and `hir` has no QuantizeLinear,
   DequantizeLinear, MatMulInteger or QLinearMatMul. Both come before an int8 matmul.
-- **Tiling and layout.** The matmul keeps one accumulator per 32 outputs and reloads the `A` element each time; register tiling (several
-  accumulators, unroll-and-jam over `m`) and an NHWC layout for convolutions are the next performance steps. Nothing has been timed.
+- **Tiling and layout.** `render_hexagon`'s matmul keeps one accumulator per 32 outputs. Register tiling (several accumulators,
+  unroll-and-jam over `m`) exists in the script generator (`scripts/uopgen --tile=N`, `docs/notes/uop-kernel-script.md`), not yet in the
+  library; an NHWC layout for convolutions is the next step. Nothing has been timed.
 - **A device.** A FastRPC skeleton for the Q8B or the 12S (the Hexagon SDK is on the Q8B), and a comparison with onnxsim's TVM and QNN
   numbers on the same models.
 - **onnxsim.** An exporter on onnxsim's side (`nfcxx_export.py`, shaped like its `xnnpack_codegen`) that hands a simplified ModelProto to

@@ -233,6 +233,9 @@ name) and returns the outputs as `Array`s. In the numpy API: `np.backend = ut::S
   in-place reuse of an input by an output (see Memory). An output that is a reshape of a reduction is copied.
 - **Hexagon**: `render_hexagon` is the same renderer for a Hexagon DSP: freestanding C, a static arena, and `Int32` loop nests in HVX
   vectors (`docs/notes/uop-hexagon.md`).
+- **Kernel generator scripts**: `render_script` hands the graph (`graph_json`) to a Python script that writes the C program, and
+  `scripts/uopgen` is `render_c`/`render_hexagon` ported to Python, so code-generation experiments need no rebuild
+  (`docs/notes/uop-kernel-script.md`).
 - **nfcxx as the C compiler**: `NFCUOP_CC=./nfcxx` (it passes `-shared -o`, not the gcc flags). `tests/uop/run.sh` runs the `quick` part of `test_cgen` that way on both
   nfcxx back ends; that path (cproc with hexadecimal float literals, `INFINITY`, `static inline`) was not run where this was written, so CI is its first run.
 

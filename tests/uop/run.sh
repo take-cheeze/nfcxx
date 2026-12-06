@@ -35,8 +35,9 @@
 #   - tests/uop/test_hexagon.cpp  the Hexagon form of the C rendering (render_hexagon, docs/notes/uop-hexagon.md): which loop nests run
 #                               in HVX vectors, the generated code against the interpreter bit for bit on the host, and with clang's
 #                               Hexagon target and build/hexagon/rt.s (scripts/setup-hexagon-rt.sh) the programs built for Hexagon; run
-#                               under qemu-hexagon when $NFCUOP_HEXAGON_QEMU is set (clang: $NFCUOP_HEXAGON_CC). Prints SKIP for each
-#                               part it cannot run
+#                               under qemu-hexagon when $NFCUOP_HEXAGON_QEMU is set (clang: $NFCUOP_HEXAGON_CC); also the kernel generator
+#                               script scripts/uopgen (with python3): its source equal to the library's, and its tiled matmuls run like
+#                               the rest. Prints SKIP for each part it cannot run
 #   - tests/uop/test_cgen.cpp   C rendering (nfcuop_cgen.hpp): fusion, and generated C equal bit for bit to the interpreter on random
 #                               graphs of every dtype and through the numpy API; the generated C is compiled with $NFCUOP_CC or cc.
 #                               On the nfcxx back ends it is run a second time with `nfcxx` itself as the C compiler (the `quick` set)

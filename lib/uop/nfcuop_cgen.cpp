@@ -1317,6 +1317,119 @@ std::string hexagon_harness(const CProgram& p) {
 
 }  // namespace
 
+// ---- kernel generators as scripts ----
+
+namespace {
+
+std::string json_string(const std::string& s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') { out += '\\'; out += static_cast<char>(c); }
+    else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); out += b; }
+    else out += static_cast<char>(c);
+  }
+  return out + "\"";
+}
+
+std::string json_ints(const Shape& v) {
+  std::string out = "[";
+  for (size_t k = 0; k < v.size(); k++) out += (k ? ", " : "") + std::to_string(v[k]);
+  return out + "]";
+}
+
+// a Const's value, exactly: the integer, or the float as %a ("inf", "-inf", "nan")
+std::string json_value(const Scalar& s) {
+  if (!is_float(s.dtype)) return std::to_string(s.i);
+  if (std::isnan(s.f)) return "nan";
+  if (std::isinf(s.f)) return s.f < 0 ? "-inf" : "inf";
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%a", s.f);
+  return buf;
+}
+
+}  // namespace
+
+std::string graph_json(const std::vector<const UOp*>& roots) {
+  std::vector<const UOp*> order;
+  std::unordered_map<const UOp*, size_t> index;
+  for (const UOp* r : roots)
+    for (const UOp* u : toposort(r))
+      if (index.insert({u, order.size()}).second) order.push_back(u);
+  std::map<std::string, const UOp*> vars;
+  std::ostringstream o;
+  o << "{\"version\": 1, \"nodes\": [\n";
+  for (size_t k = 0; k < order.size(); k++) {
+    const UOp* u = order[k];
+    o << "  {\"op\": \"" << name(u->op) << "\", \"dtype\": \"" << name(u->dtype) << "\", \"shape\": " << json_ints(u->shape)
+      << ", \"arg\": " << json_ints(u->arg) << ", \"src\": [";
+    for (size_t j = 0; j < u->src.size(); j++) o << (j ? ", " : "") << index.at(u->src[j]);
+    o << "]";
+    if (u->op == Op::Var) {
+      o << ", \"name\": " << json_string(u->name);
+      auto it = vars.find(u->name);
+      if (it != vars.end() && it->second != u) throw Error("graph_json: two variables named " + u->name + " differ in dtype or shape");
+      vars[u->name] = u;
+    }
+    if (u->op == Op::Const) o << ", \"value\": \"" << json_value(u->value) << "\"";
+    o << "}" << (k + 1 < order.size() ? "," : "") << "\n";
+  }
+  o << "], \"roots\": [";
+  for (size_t k = 0; k < roots.size(); k++) o << (k ? ", " : "") << index.at(roots[k]);
+  o << "], \"inputs\": [";
+  size_t k = 0;
+  for (const auto& kv : vars) o << (k++ ? ", " : "") << json_string(kv.first);
+  o << "]}\n";
+  return o.str();
+}
+
+CProgram render_script(const std::vector<const UOp*>& roots, const std::string& script, const ScriptOptions& opt) {
+  if (roots.empty()) throw Error("render_script: no outputs");
+  if (opt.target != "host" && opt.target != "hexagon") throw Error("render_script: unknown target " + opt.target);
+  const char* tmpdir = std::getenv("TMPDIR");
+  std::string tmpl = std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/nfcuop-gen-XXXXXX";
+  std::vector<char> dir(tmpl.begin(), tmpl.end());
+  dir.push_back(0);
+  if (!mkdtemp(dir.data())) throw Error("render_script: cannot create a temporary directory");
+  const std::string d = dir.data(), in = d + "/graph.json", out = d + "/prog.txt", err = d + "/err.txt";
+  { std::ofstream f(in); f << graph_json(roots); }
+  std::string cmd = env_or("NFCUOP_PYTHON", "python3") + " " + shell_quote(script) + " --target=" + opt.target;
+  for (const std::string& a : opt.args) cmd += " " + shell_quote(a);
+  cmd += " < " + shell_quote(in) + " > " + shell_quote(out) + " 2> " + shell_quote(err);
+  const int st = std::system(cmd.c_str());
+  const std::string text = read_file(out), errors = read_file(err);
+  for (const char* f : {"graph.json", "prog.txt", "err.txt"}) unlink((d + "/" + f).c_str());
+  rmdir(d.c_str());
+  if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) throw Error("render_script: " + script + " failed:\n" + errors);
+  // the header lines, then `source` and the C source
+  CProgram p;
+  p.target = opt.target;
+  size_t pos = 0;
+  bool source = false;
+  while (pos < text.size()) {
+    size_t nl = text.find('\n', pos);
+    if (nl == std::string::npos) nl = text.size();
+    const std::string line = text.substr(pos, nl - pos);
+    pos = nl + 1;
+    if (line == "source") { source = true; break; }
+    const size_t sp = line.find(' ');
+    const std::string key = line.substr(0, sp), val = sp == std::string::npos ? "" : line.substr(sp + 1);
+    if (key == "kernels") p.kernels = std::atoi(val.c_str());
+    else if (key == "vector_kernels") p.vector_kernels = std::atoi(val.c_str());
+    else if (key == "temporaries") p.temporaries = std::atoi(val.c_str());
+    else if (key == "arena_bytes") p.arena_bytes = std::atoll(val.c_str());
+    else if (key == "kernel") p.kernel_names.push_back(val);
+    else if (!key.empty()) throw Error("render_script: " + script + " wrote an unknown header line: " + line);
+  }
+  if (!source) throw Error("render_script: " + script + " wrote no `source` line");
+  p.source = pos < text.size() ? text.substr(pos) : std::string();
+  // the ABI is the graph's: the Vars sorted by name, then the roots in order
+  std::map<std::string, const UOp*> vars;
+  for (const UOp* r : roots) for (const UOp* u : toposort(r)) if (u->op == Op::Var) vars[u->name] = u;
+  for (const auto& kv : vars) p.inputs.push_back(CInput{kv.first, kv.second->dtype, kv.second->shape, {}, {}});
+  for (const UOp* r : roots) p.outputs.push_back(COutput{r->dtype, r->shape, {}, {}});
+  return p;
+}
+
 HexagonToolchain HexagonToolchain::from_env() {
   const std::string root = env_or("NFCXX_ROOT", ".");
   HexagonToolchain t;

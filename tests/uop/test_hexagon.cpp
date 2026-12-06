@@ -249,6 +249,62 @@ static void compare(const Batch& b, const std::vector<Array>& got, const Env& en
   }
 }
 
+// ---- the kernel generator as a script (scripts/uopgen, docs/notes/uop-kernel-script.md) ----
+
+// the first line where two sources differ, for the failure message
+static std::string first_difference(const std::string& a, const std::string& b) {
+  size_t k = 0, line = 1;
+  while (k < a.size() && k < b.size() && a[k] == b[k]) if (a[k++] == '\n') line++;
+  auto at = [&](const std::string& s) { size_t st = s.rfind('\n', k ? k - 1 : 0); st = st == std::string::npos ? 0 : st + 1; return s.substr(st, s.find('\n', k) - st); };
+  return "line " + std::to_string(line) + ":\n    library: " + at(a) + "\n    uopgen:  " + at(b);
+}
+
+static std::string after_first_line(const std::string& s) {
+  const size_t nl = s.find('\n');
+  return nl == std::string::npos ? std::string() : s.substr(nl + 1);
+}
+
+// scripts/uopgen/uopgen.py writes what the library writes (but for its first line, a comment), for both targets; its register tiling
+// (--tile) gives new programs, which join the batches, so the host and Hexagon runs below check them against the interpreter too.
+static void script_runs() {
+  const char* root = std::getenv("NFCXX_ROOT");
+  const std::string script = std::string(root && *root ? root : ".") + "/scripts/uopgen/uopgen.py";
+  if (!std::ifstream(script)) { std::printf("SKIP uopgen: no %s\n", script.c_str()); return; }
+  if (std::system("python3 -c 1 > /dev/null 2>&1") != 0) { std::printf("SKIP uopgen: no python3\n"); return; }
+  const size_t n = batches.size();
+  int tiled = 0;
+  for (size_t k = 0; k < n; k++) {
+    const Batch b = batches[k];
+    const CProgram ph = render_script(b.roots, script, ScriptOptions{"hexagon", {}});
+    CHECK(after_first_line(ph.source) == after_first_line(b.prog.source));
+    CHECK(ph.kernel_names == b.prog.kernel_names && ph.kernels == b.prog.kernels && ph.vector_kernels == b.prog.vector_kernels);
+    CHECK(ph.arena_bytes == b.prog.arena_bytes && ph.temporaries == b.prog.temporaries && ph.target == "hexagon");
+    if (after_first_line(ph.source) != after_first_line(b.prog.source)) std::printf("  (uopgen hexagon source differs: %s, %s)\n", b.label.c_str(), first_difference(b.prog.source, ph.source).c_str());
+    // render_c keeps a malloc for an intermediate with a dimension of unknown meaning, even in a static program; the script, which
+    // sees only sizes, places every intermediate in the arena. The sources are compared when render_c placed them all.
+    const CProgram pc = render_c(b.roots);
+    const CProgram ps = render_script(b.roots, script, ScriptOptions{"host", {}});
+    CHECK(ps.kernel_names == pc.kernel_names);
+    if (pc.unplanned == 0 && !pc.dynamic) {
+      CHECK(after_first_line(ps.source) == after_first_line(pc.source) && ps.arena_bytes == pc.arena_bytes);
+      if (after_first_line(ps.source) != after_first_line(pc.source)) std::printf("  (uopgen host source differs: %s, %s)\n", b.label.c_str(), first_difference(pc.source, ps.source).c_str());
+    }
+    for (int tile : {2, 3, 4}) {
+      Batch t = b;
+      t.label = b.label + ", uopgen --tile=" + std::to_string(tile);
+      t.prog = render_script(b.roots, script, ScriptOptions{"hexagon", {"--tile=" + std::to_string(tile)}});
+      bool any = false;
+      for (const std::string& name : t.prog.kernel_names) any = any || name.find("[tile ") != std::string::npos;
+      if (!any) continue;
+      tiled++;
+      batches.push_back(t);
+    }
+  }
+  CHECK(tiled >= 6);   // the matmuls at each tile
+  CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs\n", n, tiled);
+}
+
 static void host_runs() {
   for (const Batch& b : batches) {
     std::shared_ptr<CModule> m = CModule::compile(b.prog);
@@ -288,6 +344,7 @@ int main() {
     random_int_graphs();
     matmuls();
     scalar_dtypes();
+    script_runs();
     host_runs();
     hexagon_runs();
   } catch (const Error& e) {

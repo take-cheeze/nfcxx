@@ -28,6 +28,7 @@ on:
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
+      - "scripts/uopgen/**"
       - ".github/workflows/hexagon.yml"
   pull_request:
     paths:
@@ -49,6 +50,7 @@ on:
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
       - "scripts/setup-hexagon-rt.sh"
+      - "scripts/uopgen/**"
       - ".github/workflows/hexagon.yml"
   workflow_dispatch:
 
@@ -96,7 +98,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install clang-19, qemu-user and ruby (runs tests/hexagon/flatlink.rb)
-        run: sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static ruby
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-19 qemu-user-static ruby
 
       - name: The Hexagon arithmetic helpers (compiler-rt, build/hexagon/rt.s)
         run: CLANG=clang-19 scripts/setup-hexagon-rt.sh
