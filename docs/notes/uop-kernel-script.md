@@ -57,11 +57,15 @@ graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches
 built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. An unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 
-## What tiling does (static counts, not timed)
+## What tiling does (static counts; executed packets in `docs/notes/uop-hexagon-measure.md`)
 
 An `[8,64] @ [64,128]` int32 matmul, compiled by clang-18 (`-mv68 -mhvx -O2`): in the innermost hardware loop, `--tile=1` has 2 HVX loads per
 vector multiply (an unaligned load is two `vmem` and a `valign`) and 2.75 to 3.0 packets per vector multiply. `--tile=4` has 0.5 loads per
 vector multiply and 2.4 packets per vector multiply. Nothing has been timed on a device.
+
+Executed under qemu-hexagon, the picture is different (`docs/notes/uop-hexagon-measure.md`): for the plain matmul, `--tile` saves
+nothing (`--tile=4` costs 11% more packets), because the loop is bound by HVX's two-instruction 32-bit multiply, not by loads. For the
+numpy layer's matmul, `--tile=2` cuts packets by 28%.
 
 Next experiments: aligned vector loads where the offsets are multiples of 32 elements (the loads are `memcpy`s, so clang cannot assume
 alignment and emits the `valign` pairs), and qf32 float vectors (`docs/notes/uop-hexagon.md`), both for the script first.

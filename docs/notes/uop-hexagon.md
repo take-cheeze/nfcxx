@@ -76,10 +76,11 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
   product), the numpy layer's `relu(x @ w + bias)`, and scalar `float`, `double`, `int64` and `int32` division, remainder, square root and
   casts. 802 checks, all pass (host g++ with ASan and UBSan, `UOP_HOST=1 UOP_ONLY=test_hexagon tests/uop/run.sh`).
 - For Hexagon, when clang has the target and `rt.s` exists: every batch is built by `HexagonModule`, and the assembly of each one with
-  vector loop nests holds HVX loads and `.w` lane arithmetic. Built here with clang-18. **Not run here under qemu**: running the built
-  programs under qemu-hexagon was not permitted in the session that wrote this, so the qemu comparison
-  (`NFCUOP_HEXAGON_QEMU=qemu-hexagon-static`) has its first run in CI (`uop-hexagon` in `.github/workflows/hexagon.yml`). A hand-written
-  test with the same helpers (integer and float division, `__hexagon_sqrt`) was linked by flatlink.rb but not run either.
+  vector loop nests holds HVX loads and `.w` lane arithmetic. With `NFCUOP_HEXAGON_QEMU` set, each program also runs under
+  qemu-hexagon and is compared with the interpreter. Run here (clang-18, qemu-hexagon 8.2.2): 13 programs, 9 of them tiled by
+  `scripts/uopgen`, 6022 checks, all pass. CI runs it with clang-19 (`uop-hexagon` in `.github/workflows/hexagon.yml`); clang-19 needed
+  one more relocation form in flatlink.rb (`R_HEX_8_X` on a duplex `Rx = add(Rx,##)`).
+- Packet counts under qemu, against scalar code and with tiling: `docs/notes/uop-hexagon-measure.md`.
 
 ## Not done (next steps)
 
@@ -93,7 +94,7 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
   DequantizeLinear, MatMulInteger or QLinearMatMul. Both come before an int8 matmul.
 - **Tiling and layout.** `render_hexagon`'s matmul keeps one accumulator per 32 outputs. Register tiling (several accumulators,
   unroll-and-jam over `m`) exists in the script generator (`scripts/uopgen --tile=N`, `docs/notes/uop-kernel-script.md`), not yet in the
-  library; an NHWC layout for convolutions is the next step. Nothing has been timed.
+  library; an NHWC layout for convolutions is the next step. Packets executed under qemu, not time: `docs/notes/uop-hexagon-measure.md`.
 - **A device.** A FastRPC skeleton for the Q8B or the 12S (the Hexagon SDK is on the Q8B), and a comparison with onnxsim's TVM and QNN
   numbers on the same models.
 - **onnxsim.** An exporter on onnxsim's side (`nfcxx_export.py`, shaped like its `xnnpack_codegen`) that hands a simplified ModelProto to
