@@ -135,6 +135,9 @@ def apply_abs(image, place, typ, v, where)
   elsif typ == R_HEX_11_X && top == 0xa1
     # memb|memh|memw|memd(Rs+##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0xab && (w & 0x80) != 0
+    # memb|memh|memw|memd(Re=##u32) = Rt (absolute-set store; clang-19 emits it): bits [5:0].
+    w = ins(w, 0, 6, v & 0x3f)
   elsif typ == R_HEX_6_X && top == 0xad
     # memb|memh|memw(Ru<<#u2+##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)

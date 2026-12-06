@@ -79,7 +79,7 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
   vector loop nests holds HVX loads and `.w` lane arithmetic. With `NFCUOP_HEXAGON_QEMU` set, each program also runs under
   qemu-hexagon and is compared with the interpreter. Run here (clang-18, qemu-hexagon 8.2.2): 13 programs, 9 of them tiled by
   `scripts/uopgen`, 6022 checks, all pass. CI runs it with clang-19 (`uop-hexagon` in `.github/workflows/hexagon.yml`); clang-19 needed
-  one more relocation form in flatlink.rb (`R_HEX_8_X` on a duplex `Rx = add(Rx,##)`).
+  two more relocation forms in flatlink.rb (`R_HEX_8_X` on a duplex `Rx = add(Rx,##)`, `R_HEX_6_X` on an absolute-set store `memw(Re=##) = Rt`); with them, all 13 programs also pass here with clang-19 under qemu.
 - Packet counts under qemu, against scalar code and with tiling: `docs/notes/uop-hexagon-measure.md`.
 
 ## Not done (next steps)
