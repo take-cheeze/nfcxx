@@ -5,7 +5,7 @@
 #
 # The first file is the entry; the other files (and every *.php under each --root DIR) are compiled into the program too,
 # for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
-# "Whole programs"). --skip-refused leaves out the files the front end refuses (including one fails at run time). -j N
+# "Whole programs"). --skip-refused leaves out the files the front end refuses or cannot read (including one fails at run time). -j N
 # compiles N files at a time. --defer-missing: a call of a PHP library function the runtime does not have is resolved
 # when it runs (php's "Call to undefined function" if nothing defines it), not refused.
 #
