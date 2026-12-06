@@ -93,6 +93,10 @@ int main(int argc, char **argv) {
       g_index_fold = true;
     } else if (a == "--index-fold=off") {
       g_index_fold = false;
+    } else if (a == "--addr-space=on") {
+      g_addr_space = true;
+    } else if (a == "--addr-space=off") {
+      g_addr_space = false;
     } else if (a == "--fast-math") {
       g_fast_math = true;
     } else if (a == "--checks=off") {
@@ -137,13 +141,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }

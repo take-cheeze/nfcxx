@@ -1,7 +1,10 @@
 // `#pragma unroll` on the loops of device code: the result is the host's, whether or not the loop is unrolled. A loop
 // with a constant trip count is unrolled by the driver (pathb-ptx-emit), as nvcc does; the others stay loops. The
 // accumulator, a loop that uses its counter as an index, a loop with a count argument, and a loop whose trip count is
-// not a constant (only the first iteration runs under the guard) are checked against the host.
+// not a constant (only the first iteration runs under the guard) are checked against the host. An int counter that the
+// test converts to size_t (`j < sizeof(int)` in llama.cpp's q6_K mmq vec_dot; 8 iterations here, which the IR passes'
+// unrolling leaves to the emitter) is unrolled with the test in 64 bits: from -2 the converted counter is past the bound
+// at once, and the loop runs no iteration.
 #include <cuda_runtime.h>
 #include <stdio.h>
 
@@ -19,11 +22,20 @@ __global__ void k(int *o, const int *in, int n) {
 #pragma unroll
   for (int j = 0; j < n; j++) g += in[i] + j;
   o[64 + i] = g;
+  int b[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+  for (int j = 0; j < sizeof(long long); ++j) b[j] = (in[(i + j) & 31] >> (4 * j)) & 0xf;
+#pragma unroll
+  for (int j = -2; j < sizeof(long long); ++j) b[j & 7] += 1000;
+  int bs = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) bs += (2 * j + 1) * b[j];
+  o[96 + i] = bs;
 }
 
 int main() {
   const int n = 32;
-  int h_in[n], h[96], want = 0;
+  int h_in[n], h[128], want = 0;
   for (int i = 0; i < n; i++) h_in[i] = (i * 37) % 211 - 60;
   int *d_in, *d_o;
   cudaMalloc(&d_in, sizeof h_in);
@@ -41,7 +53,10 @@ int main() {
     for (int j = 0; j < 5; j++) g += h_in[i] + j;
     if (h[i] != acc) want++;
     if (h[32 + i] != t) want++;
+    int b = 0;
+    for (int j = 0; j < 8; j++) b += (2 * j + 1) * ((h_in[(i + j) & 31] >> (4 * j)) & 0xf);
     if (h[64 + i] != g) want++;
+    if (h[96 + i] != b) want++;
   }
   printf("unroll: %s, %d mismatches\n", cudaGetErrorString(err), want);
   cudaFree(d_in);

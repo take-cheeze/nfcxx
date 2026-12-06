@@ -52,7 +52,7 @@ done
 
 # An instruction the interpreter does not model is refused before it runs (exit 3). A fence is not modelled (bar.sync and
 # atom are, see run_sched.sh). (the first load of the kernel, whatever its registers are: promotion changes the numbers)
-sed '0,/ld.s32 %r[0-9]*, \[%rd[0-9]*\];/s//&\n  fence.sc.gpu;/' "$out/mul2.ptx" > "$out/fence.ptx"
+sed '0,/ld\(.global\)\?.s32 %r[0-9]*, \[%rd[0-9]*\];/s//&\n  fence.sc.gpu;/' "$out/mul2.ptx" > "$out/fence.ptx"
 status=0
 "$out/ptxi" "$out/fence.ptx" "${launch[@]}" > /dev/null 2>&1 || status=$?
 [ "$status" -eq 3 ] || { echo "fence: expected exit 3, got $status" >&2; exit 1; }

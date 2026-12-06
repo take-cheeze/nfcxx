@@ -142,7 +142,13 @@ placeholders, and each device module is registered with the runtime.
 - **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
   checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot
   be moved above it; in llama.cpp's mat-vec kernels they are most of the branches of the inner loop. The address of a
-  function or of a module object is never null, and is not checked in either mode.
+  function or of a module object is never null, and is not checked in either mode. Nor is a pointer the emitter proves
+  never null (`Fn::addr_nonnull`, with `--addr-space`): a slot's or a module object's address and the offsets, element
+  addresses and casts of one, followed through lets, sets and the slots whose address is not taken as for the address
+  spaces, and the arguments of an inlined call. A check that reaches a slot's address through a struct's field
+  registers (a lambda's by-reference captures, which the IR checks at each use) is dropped from the function's PTX when
+  every definition of its register is a frame or module address, a copy of one or a constant offset of one
+  (`Fn::drop_frame_null_checks`). All 72 checks of flash_attn_tile<256,256,2,1,1> were of that kind.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
@@ -155,12 +161,27 @@ placeholders, and each device module is registered with the runtime.
 - **Division by a power of two** (4- and 8-byte integers, a constant divisor) is shifts, with the rounding toward zero
   of a signed dividend: ptxas leaves a 64-bit `div` or `rem` by an immediate a call of its division routine.
 - **Unrolling** (`#pragma unroll`): a loop of constant trip count is unrolled when its counter indexes a per-thread
-  array (as before), when it is short (8 iterations or fewer) with no loop inside, or when its copies stay within 262144
+  array (a bounds check of the counter, or an element address into a slot of the function whose index is computed from
+  the counter: llama.cpp's mmq vec_dot adds to `sum[(j0/8 + n)*4 + l]` of its caller's accumulator, which the IR
+  inliner has made a slot of the kernel, `docs/notes/pathb-ir-passes.md` "Caps"; its `j0` loop was 47K IR nodes a copy,
+  over the budget below, and only q4_0's and q8_0's vec_dot fitted: `mul_mat_q<IQ1_S,128>` had a 608-byte frame and
+  128 registers, 144 and 255 now, as most types; MUL_MAT m=4096 n=512 k=14336 on an RTX 5050, us: iq1_s 8313 -> 2778,
+  q4_K 8548 -> 3390, q2_K 10471 -> 3498, q6_K 7454 -> 4417, nvcc 1850, 1790, 2660, 2310), when it is short (8 iterations or fewer) with no loop inside, or when its copies stay within 262144
   IR nodes, counting the body with its own marked loops unrolled (flash attention's tile kernel for a head size of 512
   inlines a helper with unrolled loops into its `k_KQ_0` loop: counting the body as written gave 6M PTX lines); the counter may count down or shift (`for (offset = 16; offset > 0; offset >>= 1)`), and a body with a
   `switch` (its labels) is unrolled with labels of its own per copy. A body that breaks out of the loop or continues it
   (flash attention's `for (jc0 ...) { ... if (j >= ne01) break; ... }`) is unrolled too: a break branches to the end, a
   continue to the next copy, and each copy first stores its counter value (what the slot holds where a break leaves).
+  The bound may be a load of a slot whose constant is known where the loop starts (and that the loop does not store):
+  flash attention's mma kernel runs `for (k_KQ_0 = k0_start; k_KQ_0 < k0_stop; ...)` and
+  `for (i_VKQ_0 = ...; i_VKQ_0 < i0_stop; ...)` with `const int k0_stop = a < b ? a : b`, whose `?:` the front end
+  lowers to an `if` that sets a register; the `if` folds, and the constant the set gives in its region is the slot's.
+  Without the unroll `Q_B[k_KQ_0/16]` and `VKQ_C[i_VKQ_0/8]` were dynamically indexed, in local memory.
+  An `int` counter that the test converts to an 8-byte integer (`for (int ksc = 0; ksc < sizeof(int); ++ksc)`, a `let`
+  of an `iconv` between the counter's load and the comparison) is taken too, the test run in 64 bits on the
+  sign-extended value: llama.cpp's q6_K mmq vec_dot fills `scA[n][l][k01/4 + ksc]` that way, and q4_K's load_tiles
+  reads the bytes of a local `int` (`sc8[l]`); left loops, both arrays were in local memory (q6_K's kernel: a 640-byte
+  frame, 200 now).
   `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
 - **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
   (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
@@ -179,7 +200,14 @@ placeholders, and each device module is registered with the runtime.
   slot under it (the merge of a `?:` of two struct lvalues) makes the register that slot's alias, when the set and the
   register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
   between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
-  slot stays in memory.
+  slot stays in memory. A slot of up to 256 bytes is a candidate (`NFCXX_SRA_MAX` changes the limit; it was 32): flash
+  attention's mma kernel keeps its per-thread tiles `Q_B`, `KQ_C` and `VKQ_C` (64 bytes each for a head size of 64,
+  256 for 256) in registers, as nvcc does. Three forms that kernel uses are taken: the `__cxa_vec_ctor` of an array of
+  tiles (their member initializers give them a constructor) is one inlined call of the constructor per element; the
+  `memset` that zeroes an object before its constructor sets its fields to zero; and an inline asm output (`"+r"(Dxi[0])`
+  of the mma accumulator, an `int` view of a tile's floats) is the 4-byte field register of the word, moved in and out
+  as bits. For `flash_attn_ext_f16<64,64,4,8>` (sm_120a) the stack frame went from 1904 to 544 bytes and the
+  `nb=4` case of test-backend-ops from about 650 to 116 us (nvcc: 56 us, the GPU shared).
 - **Constants through local scalars**: the integer constant a store puts in a slot whose address is never taken (the
   slot is only loaded and stored) is what a load of the same size reads, up to the next store, on a straight-line path:
   at an `if`'s join only what both branches agree on is kept, a loop's head, step and end keep the entry's constants of
@@ -192,6 +220,27 @@ placeholders, and each device module is registered with the runtime.
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
   nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+  A slot takes frame bytes only when its address is first computed (`Fn::alloc_slot`): one that lives in registers
+  (promoted, or its fields scalarized) has none, and an inlined callee's slots are placed one by one in the caller's
+  frame (the callee's later calls reuse them). ptxas reports the whole `__local_depot` as the kernel's stack, so the
+  frame of flash_attn_tile<256,256,2,1,1> was 8944 bytes for about 200 that it uses. (With the small frame ptxas may keep
+  a dynamically indexed local array in registers behind compare-and-select chains: mul_mat_vec_f's half kernels with
+  6 to 8 columns lose all their `LDL`/`STL` but grow from 760 to 1464 SASS instructions.)
+- **Shared and global accesses name their space** (`pathb-ptx-emit --addr-space=off` turns it off): before a body is
+  compiled, `Fn::addr_space` follows its pointers through lets, sets, offsets, element addresses, casts and the pointer
+  slots whose address is not taken (an inlined callee's by-value pointer parameters, its locals), optimistically, so a
+  loop-carried pointer or an if's merge keeps a space when every definition has it (a null agrees with any). A pointer
+  made from a `__shared__` object or the dynamic shared memory is shared; one made from a kernel's pointer parameter
+  (global memory, as nvcc assumes) or a `__device__` global is global. A callee the emitter inlines gets the spaces of
+  the call's arguments. Beside each shared register the emitter computes its 32-bit shared-state address (`mov.u32` of
+  the symbol, `add.s32` of an offset, `mad.lo.s32` of an index; a set target or slot has one register its sets and
+  stores write), and a load or store through it is `ld.shared`/`st.shared` of that address: `LDS`/`STS`, as nvcc's, and
+  the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global` (not
+  `.nc`: the IR does not say the memory is read-only for the kernel). A pointer that may be either stays generic
+  (`tests/cuda/launch/shared_ptr_arg.cu`). flash_attn_tile's `Q_tmp`, `KV_tmp` and `KQ` reads were all generic `LD.E`.
+  A 1- or 2-byte integer's register holds its value extended to 32 bits (`FnCtx::canon`); right after an `ld.s16` (or
+  `.u16`, `.s8`, `.u8`) of the same signedness into it, the extension is already done and is not repeated: the
+  repeated `shl`/`shr` kept ptxas from merging `KQ`'s 2-byte `LDS.S16` reads into the `LDS.64` beside them.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
@@ -230,6 +279,21 @@ placeholders, and each device module is registered with the runtime.
   one `ld.v4`. Another copy into a scalar-replaced object loads each aligned word of its integer fields once and shifts
   the fields out of it, where each field was a load of its own (flash_attn_ext_vec, head size 64: 216 two-byte loads to
   27 `LD.E.128`, 7.12 to 5.77 us per launch on an RTX 5050).
+  A pointer local stored at several places with the same scalar local's address (`get_int_b4(x, k0 + 0)` in each copy of
+  an unrolled loop: the argument's temporary is the same slot each time) is read as that address too
+  (`promote_same_address_slots`, which took only struct targets). With `--device-module`, a call that passes the address
+  of one of the caller's slots may inline a callee of up to 4x `--max-callee` (`LOCAL_ARG_CALLEE_FACTOR`), past
+  `--max-growth` too (mmvq.cu's 455 kernel instances use the budget up before the last ones): mmvq's
+  `vec_dot_*_q8_1(..., const int &kbx, const int &iqs)` cost more than 150 after their helpers are inlined, so the
+  emitter inlined them after the scalar replacement, and `kbx`, `iqs` and the helpers' `const int &` temporaries stayed in
+  the frame, read with generic `LD` from the local window. Such a kernel's speed swung with ptxas's schedule: the
+  address-space change (generic loads of x and y became `LDG`, the frame reads stayed `LD`) took
+  `mul_mat_vec_q<IQ2_XXS, 3>` (m=4096, k=14336) from 527 to 966 us with nearly the same SASS, and moving `iq2xxs_grid`
+  from `.const` to `.global` alone moved the old build from 528 to 1047 us. Inlined here, with the word-wide `__vsub4`
+  and `__vcmpne4` of the prelude, the kernel is 1464 SASS instructions (3752) with no frame reads left but the bytes of
+  `q2` (`aux8[k0/2]`), and runs in 183 us. In the whole unit, 52 `mul_mat_vec_q` instances (13 types, 2 to 8 columns)
+  take 24.7 ms together, from 52.0 ms; its SASS is 3.62M instructions, from 5.04M; its IR pass is 316 s, from 158 s,
+  and its ptxas 181 s, from 285 s.
 - **Partial aggregate initialization** of a local with constructors (`half2 s[8] = {{0.0f, 0.0f}}`): IL lowering
   makes only the constructor calls of the first element, and Path B zeroes the variable at its declaration first, as
   EDG's C back end does (`tests/pathb-qbe/cases/partial_init_ctor.cpp`).
