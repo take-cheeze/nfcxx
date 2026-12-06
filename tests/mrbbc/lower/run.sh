@@ -77,6 +77,9 @@
 # clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
 # keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
 # select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).
+# uri_parse, uri_classes, uri_errors, uri_setters, uri_merge, uri_www_form and rterr/uri_invalid, rterr/uri_component and
+# rterr/uri_relative_merge are CRuby's run and errors (CRuby's uri library; the pinned mruby has no URI); rterr/uri_ftp is
+# the closed world's NotImplementedError for a URI of the ftp scheme.
 # set_core, set_enum, mutex_monitor, eql_hash_keys, rterr/set_* and rterr/mutex_* are CRuby 4.0's run and errors (the
 # pinned mruby has no Set, Mutex or Monitor, and its uniq and intersect? compare with ==); send0_more_preds is CRuby's
 # value ([1].intersect?([1.0]) is false: CRuby compares by hash and eql?, the pinned mruby's by ==).
