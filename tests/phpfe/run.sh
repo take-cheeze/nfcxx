@@ -8,6 +8,8 @@
 #                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
 #   serve/        prog --serve against php -S: the same responses to the same HTTP requests (serve_check.sh).
+#   typeerr/*.php  --php-strict-types (tools/phpfe/php_check.cpp): exactly the type errors the file marks, `// error: MESSAGE`
+#                  on their lines; and none in run/ and progs/, which run as php runs them.
 # Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
 # Exit 77 (skip) when php, or its php-ast extension, is not installed.
 set -u
@@ -125,6 +127,43 @@ for f in "$dir"/refused/*.php; do
   fi
 done
 
+# typeerr/: the static check of --php-strict-types finds what each file marks, and nothing in the programs that run.
+nt=0
+"$root/scripts/php-build.sh" --php-strict-types --emit-ir "$dir/run/arith.php" > /dev/null 2> "$work/check.err" ||
+  { echo "FAIL php_check: $(head -3 "$work/check.err")"; fail=1; }
+check=$root/build/phpfe/php_check
+for f in "$dir"/typeerr/*.php; do
+  nt=$((nt + 1))
+  grep -n '// error: ' "$f" | sed -E 's|^([0-9]+):.*// error: (.*)$|\1: \2|' > "$work/typeerr.want"
+  "$check" "$f" 2>&1 | sed -E 's|^[^:]*:([0-9]+): type error: |\1: |' > "$work/typeerr.got"
+  if ! cmp -s "$work/typeerr.want" "$work/typeerr.got"; then
+    echo "FAIL typeerr $(basename "$f"):"
+    diff "$work/typeerr.want" "$work/typeerr.got" | head -10
+    fail=1
+  fi
+done
+for f in "$dir"/run/*.php; do
+  nt=$((nt + 1))
+  "$check" "$f" 2> "$work/check.err" || { echo "FAIL php_check $(basename "$f"): $(head -3 "$work/check.err")"; fail=1; }
+done
+for d in "$dir"/progs/*/; do
+  nt=$((nt + 1))
+  { echo "$d/main.php"; find "$d" -name '*.php' ! -name main.php | sort; } > "$work/check.list"
+  "$check" --files "$work/check.list" 2> "$work/check.err" || { echo "FAIL php_check $d: $(head -3 "$work/check.err")"; fail=1; }
+done
+# a vendor/ directory declares for the others and is checked only with --vendor; a build with a type error fails (4)
+mkdir -p "$work/tv/vendor/pkg"
+printf '<?php\nfunction lib(int $n): int { return $n; }\nstrlen([]);\n' > "$work/tv/vendor/pkg/lib.php"
+printf '<?php\nlib(1);\n' > "$work/tv/main.php"
+"$check" "$work/tv/main.php" "$work/tv/vendor/pkg/lib.php" 2> /dev/null || { echo "FAIL php_check: vendor/ checked"; fail=1; }
+"$check" --vendor "$work/tv/main.php" "$work/tv/vendor/pkg/lib.php" 2> /dev/null; st=$?
+[ "$st" -eq 4 ] || { echo "FAIL php_check --vendor: status $st"; fail=1; }
+printf '<?php\nlib([]);\n' > "$work/tv/main.php"
+"$root/scripts/php-build.sh" --php-strict-types "$work/tv/main.php" --root "$work/tv/vendor" -o "$work/tv/prog" 2> "$work/check.err"; st=$?
+{ [ "$st" -eq 4 ] && grep -q 'type error: lib(): Argument #1 (\$n) must be of type int, array given' "$work/check.err"; } ||
+  { echo "FAIL php-build --php-strict-types: status $st: $(head -2 "$work/check.err")"; fail=1; }
+nt=$((nt + 3))
+
 # Every builtin the front end knows is a function of the reference (with its usual extensions: -n loses ctype and
 # mbstring, which are shared modules); the runtime's own (__phprt_*, for runtime/reflection.php) are not php's.
 names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z0-9_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc" | grep -v '^__phprt_')
@@ -160,9 +199,16 @@ drv
 "$root/nfcxx" "$dir/refused/break_outside.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
 { [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
 drv
+if ! (cd "$work" && "$root/nfcxx" --php-strict-types "$dir/run/control.php" -o drv_strict) 2> "$work/drv.err"; then
+  echo "FAIL driver: --php-strict-types: $(head -3 "$work/drv.err")"; fail=1
+fi
+drv
+"$root/nfcxx" --php-strict-types "$dir/typeerr/classes.php" -o "$work/bad" 2> /dev/null; st=$?
+[ "$st" -eq 4 ] || { echo "FAIL driver: --php-strict-types with type errors: status $st, expected 4"; fail=1; }
+drv
 
 if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nd driver checks"
+echo "phpfe: $n programs print what php prints, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nt type checks, $nd driver checks"

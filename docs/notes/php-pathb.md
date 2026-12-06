@@ -17,7 +17,7 @@ tests/phpfe/run.sh                        # the suite against php (skips, exit 7
 
 `./nfcxx` takes a `.php` input before any other route (`scripts/nfcxx.rb` calls `scripts/nfcxx-php.rb`, which runs
 `scripts/php-build.sh`). Its options are `-o FILE` (default `a.out`), `--emit-ir`, `--keep-intermediates` (or
-`NFCXX_KEEP_INTERMEDIATES=1`; the directory is named on stderr), and `-O0`..`-O3`, `-Os`, `-g`, `-w`, which are taken and
+`NFCXX_KEEP_INTERMEDIATES=1`; the directory is named on stderr), `--php-strict-types` (see "Strict types"), and `-O0`..`-O3`, `-Os`, `-g`, `-w`, which are taken and
 ignored. The program is linked with the PHP runtime as a whole, so a `.php` input is built alone: another input, `-c`,
 `-S`, `-E`, `-shared` or any other option is refused with status 2. A construct outside the subset exits 3 with the
 front end's `refused:` line.
@@ -247,6 +247,43 @@ magic constants; the alternative control syntax; inline HTML around `<?php ... ?
 Refused (exit 3, `refused: WHAT (line N)`): `eval`, `goto`, string offsets as write targets, and the functions of PHP's own library the runtime does not have (`php_internal_functions.inc` lists PHP's;
 a function that is neither PHP's nor the program's is found by name when it is called, and is php's "Call to
 undefined function" error if it is missing then).
+
+## Strict types
+
+`--php-strict-types` (of `./nfcxx` and `scripts/php-build.sh`) checks the program's types before it is compiled:
+`tools/phpfe/php_check.cpp` reads every file of the program (php_ast_dump.php `--check` prints their trees, their doc
+comments and their `@phpstan-ignore` comments) and fails the build with status 4 where a value can only be of a type
+PHP rejects there, each as `FILE:LINE: type error: MESSAGE` with PHP's own wording (`f(): Argument #1 ($a) must be of
+type int, string given`). The program's semantics are PHP's: the check adds no rule PHP does not have, it reports
+before the program runs what PHP would throw when it ran that code, or what the program's PHPDoc says cannot happen.
+
+- What is checked: the arguments of calls of the program's functions and methods and of PHP's functions (and of the
+  methods of PHP's classes, by reflection: `php_types.inc`, written by `gen_types.php`), too few arguments (and too
+  many for PHP's functions), unknown named arguments, return values, assignments to typed properties, and assignments
+  to a variable with an inline `/** @var T $x */`.
+- PHP's rules decide: a native type accepts what PHP's coercions in the file's strict_types mode accept (int for
+  float; in weak mode the scalar coercions, an object with `__toString()` for string, and null for PHP's own functions'
+  scalars). A value whose type is not known (mixed) is never an error, and a union is an error only when none of its
+  types is accepted.
+- PHPDoc is trusted, in the syntax of PHPStan and Psalm (PHP has no standard of its own: PSR-5 and PSR-19 are drafts):
+  `@param`, `@return`, `@var` and their `@phpstan-`/`@psalm-` forms, `list<T>`, `array<K, V>`, `T[]`, `array{...}`,
+  `int<0, max>`, `positive-int`, `non-empty-string`, `class-string<T>`, `callable(int): string`, `$this`, `static`,
+  literals, `@template` names (any type). A value must be of the PHPDoc's type with no coercion (PHP does not check it
+  when the program runs), null aside, as PHPStan's levels below 8 do; a PHPDoc type that is not one of its native type's
+  values is an error. A name that is no class of the program or PHP (a `@phpstan-type` alias, a constant) is not
+  checked.
+- Inference: a variable is any of what is assigned to it in its function (flow-insensitive, to a fixpoint), with
+  parameters of their declared types; a variable that may change in ways the function does not show (references,
+  `global`, `static`, `$$`, `extract`, `include`, a by-reference argument) is mixed. In the code a condition guards
+  (`if`, `&&`, `?:`), `is_*()`, `instanceof` and null tests narrow a variable or `$this->prop` until it changes; code the
+  declared types make impossible is not checked.
+- The files under a `vendor/` directory give their declarations and are not checked themselves (`php_check --vendor`
+  checks them too): PHPStan's practice, which analyses a project's own paths. `// @phpstan-ignore-line`,
+  `// @phpstan-ignore-next-line` and `// @phpstan-ignore ID` silence an error as in PHPStan.
+
+The Laravel and WordPress census corpora: no error in Laravel's application (its vendor/ gives the declarations); with
+`--vendor` and in WordPress, the errors found are PHPDoc that the code contradicts (`@param string` given an int,
+`@return array` returning a string).
 
 ## Known differences
 
