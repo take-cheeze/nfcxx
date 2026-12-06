@@ -3,6 +3,7 @@
 // prints the parsed forms in the canonical text (diff-forms.sh); --plan prints the module without its function bodies
 // (diff-plan.sh); --decls prints the declarations (diff-module-decls.sh); --embed writes the registration tail of a .cu
 // file's host copy (embed.cpp).
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -114,12 +115,15 @@ int main(int argc, char **argv) {
       g_struct_slots = false;
     } else if (a.rfind("--sm=", 0) == 0) {
       sm = "sm_" + a.substr(5);
+      g_sm_num = std::atoi(a.c_str() + 5);
     } else if (a.rfind("--kernel=", 0) == 0) {
       kernels.push_back(a.substr(9));
     } else if (a.rfind("--groups-dir=", 0) == 0) {
       groups_dir = a.substr(13);
     } else if (a.rfind("--max-const-bytes=", 0) == 0) {
       max_const_bytes = std::stoull(a.substr(18));
+    } else if (a.rfind("--jobs=", 0) == 0) {
+      g_emit_jobs = static_cast<unsigned>(std::max(1, std::atoi(a.c_str() + 7)));
     } else if (a.rfind("--max-ptx-lines=", 0) == 0) {
       max_ptx_lines = std::stoull(a.substr(16));
     } else if (a == "--eval-cases" && i + 1 < argc) {

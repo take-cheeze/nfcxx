@@ -43,7 +43,8 @@
 # (method_objects, method_objects_eq, rterr/method_undefined, rterr/method_arity, rterr/method_singleton_arity: CRuby's
 # run, as the pinned build has no mruby-method gem; the NameError message is mruby-method's too). The closed world's own
 # answers have a .want too: require_noop (a require is a no-op giving false), rterr/require_type, rterr/kernel_eval and
-# rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/file_binread_unhosted (host I/O
+# rterr/kernel_eval_type (eval raises NotImplementedError; its TypeError is CRuby's), rterr/class_eval_string_self (a self
+# call's class_eval of a String raises the same), rterr/file_binread_unhosted (host I/O
 # without the libuv runtime); optcarrot_core_more is CRuby's run (the pinned build has no Integer#[], String#sum or
 # Hash#compare_by_identity). The case-mapping options (str_case_options and rterr/str_case_option_*: the pinned mruby's
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
@@ -64,7 +65,9 @@
 # define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 # differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
 # data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
-# module_function in a block, and has no class_exec.
+# module_function in a block, and has no class_exec. instance_exec_block, to_enum_each, setconst_block and
+# singleton_class_calls are CRuby's run too: the pinned mruby has no instance_exec, class_exec or singleton_class, and its
+# Enumerator is not lowered (to_enum's each gives the method's value in both).
 # rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the

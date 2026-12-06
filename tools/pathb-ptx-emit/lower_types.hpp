@@ -48,6 +48,8 @@ i128 as_int(const Node *x);
 bool literal_int(const Node *x, i128 *out);
 // The signed 64-bit value with the bit pattern of n.
 i128 signed64(i128 n);
+// v as integer type t holds it: its low bits, sign-extended when t is signed (a narrow register's canonical value).
+long long norm_int(long long v, const Ty &t);
 // The decimal text of an integer.
 std::string i128_text(i128 v);
 
