@@ -1,0 +1,39 @@
+registration failures: 0
+script: track: [] [0,0,0] marks=0 tags=2 wet
+script: track: [3,4,5] total=12 [1.5,2.5,3.5] marks=end,start end=9
+script: caught: std::array of 3 elements given an array of 2
+script: track pos kept: [1.5,2.5,3.5]
+script: track empty: [] total=0
+script: shelf: top/bottom size=[2,3] items=2 bean
+script: featured: true count(a)=3
+script: featured: apple count(a)=4
+script: shop: shop prices=2 2.5
+script: sum3: 6
+script: halves: 2 5 2.5
+script: rotate: [2,3,1]
+script: first_of: x+y
+script: corners: 2 5,5
+script: caught: std::array of 3 elements given an array of 2
+script: caught: std::array of 3 elements given an array of 4
+script: span_sum: 10 empty=0
+script: span_double: [2,4,6,8]
+script: span_double empty: 0
+script: span_join: a,b,c
+script: span_true: 2
+script: span_flip: false true false
+script: span_values: 11
+script: lengths: one,three three=5 total=8
+script: total: 4
+script: describe: a=1.00 b=2.90 c=1.00 | (empty)
+script: bonus: bonus,x,y x=11 bonus=1
+script: capitals: Paris Tokyo
+script: flags: off-on+one+
+script: points: a,b b=3,4 sum=46
+script: item_values: 15 count(i)=2
+script: by_name: pear,plum plum=8 count(j)=4
+script: released: count(j)=3
+script: caught: dictionary value 's' is not of the map's value type
+script: pick: bee true count(b)=2
+script: name_of: ant nothing
+host: live items=0 shelves=0 stores=0
+OK
