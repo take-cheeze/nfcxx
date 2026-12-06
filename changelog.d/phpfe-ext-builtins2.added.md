@@ -1,0 +1,1 @@
+- phpfe: the array_udiff/array_uintersect family, trigonometry, hash_init/hash_update/hash_final, sscanf/fscanf, quoted-printable and more file functions.
