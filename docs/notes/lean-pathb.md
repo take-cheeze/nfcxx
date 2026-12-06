@@ -524,7 +524,18 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   and labels; a body over 80 ops, or with loops or RC ops, becomes a direct call to `f` instead). Up to 64 rounds
   per function, so nested binds flatten too. `LEAN_PATHB_NOINLINE_BIND=1` turns it off.
   `thread_local_init.ir`: 600 → 400 ms, 273 → 118 MB peak (Lean: about 220 ms, 120 MB).
+- **Join points copied into their gotos, scalar-only slots, tagged switches.** A label whose tail is small (24
+  ops) and ends its block is copied into each goto (`dup_joins`; `LEAN_PATHB_NODUP_JOIN=1` turns it off), so the
+  facts tracked per path survive it: `lexAtom`'s `isSpace c || c == '(' || c == ')'` joined before the push, and the
+  meet there gave up the deferred counts of the list cell, so every char inc'd the tail and freed the cell through
+  `free_obj`. A slot whose every definition is a constant, a comparison, a constructor tag or a copy of one is
+  scalar everywhere (`compute_always_small`); the facts that reset at joins and loop heads start from those slots,
+  and the slot coloring only merges them with each other. A switch on a known scalar matches the tagged word
+  (case K is 2K+1). `eval_order_calls.ir`: 3.95G → 3.65G instructions (Lean: 1.58G). Tried and dropped: pushing
+  an exclusive cell on the free list inline instead of `leanrt_ctor_free_keep_v` (7% fewer instructions, 6%
+  slower: the runtime's page bookkeeping keeps allocation sequential; with a page check it was neutral), and
+  switching on a comparison's 0/1 directly (more instructions after QBE).
 
-What remains of the gap to Lean AOT on the checker (about 1.8x): freeing (`free_obj`, 15%: the `String.toList` cells,
+What remains of the gap to Lean AOT on the checker (about 1.7x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).

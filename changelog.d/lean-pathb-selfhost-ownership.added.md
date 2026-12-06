@@ -13,3 +13,5 @@
   Constructor cells have a 16-byte header (the tag and field count share the kind's word).
   `Except.bind` continuations at tail position run inline instead of through a closure (`thread_local_init.ir`:
   600 → 400 ms, peak memory 273 → 118 MB).
+  Small join points are copied into their gotos, scalar-only slots are tracked through joins and loops, and a
+  switch on a known scalar matches the tagged word (8% fewer instructions on the checker).

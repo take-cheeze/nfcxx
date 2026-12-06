@@ -1313,6 +1313,58 @@ static void remap_slots(std::vector<Op> &ops, const std::vector<long> &color) {
   }
 }
 
+// Slots whose every definition is a scalar (see the use in lower_fun): constants, comparisons, constructor tags,
+// and copies of such slots. Params are excluded.
+static std::vector<char> compute_always_small(const Fun &f, long nloc) {
+  std::vector<char> always_small(nloc > 0 ? (std::size_t)nloc : 1, 0);
+  {
+    const long P = (long)f.params.size();
+    std::vector<char> has_def(always_small.size(), 0);
+    std::vector<std::pair<long, const Op *>> defs;
+    std::function<void(const std::vector<Op> &)> walk = [&](const std::vector<Op> &ops) {
+      for (const Op &o : ops) {
+        SlotSet d;
+        op_defs(o, d);
+        for (long x : d)
+          if (x >= 0 && x < nloc) defs.push_back({x, &o});
+        walk(o.then_ops);
+        walk(o.else_ops);
+        walk(o.default_ops);
+        walk(o.body_ops);
+        walk(o.step_ops);
+        for (const auto &c : o.cases) walk(c.second);
+      }
+    };
+    walk(f.ops);
+    for (const auto &xd : defs) has_def[(std::size_t)xd.first] = 1;
+    for (long i = P; i < nloc; ++i) always_small[(std::size_t)i] = has_def[(std::size_t)i];
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const auto &xd : defs) {
+        const long x = xd.first;
+        const Op &o = *xd.second;
+        if (!always_small[(std::size_t)x]) continue;
+        bool ok = false;
+        switch (o.kind) {
+          case Op::Kind::Const: case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Ctag: case Op::Kind::Tagof:
+            ok = o.dst == x;
+            break;
+          case Op::Kind::Copy:
+            ok = o.dst == x && o.a >= 0 && o.a < nloc && always_small[(std::size_t)o.a];
+            break;
+          default:
+            break;
+        }
+        if (!ok) {
+          always_small[(std::size_t)x] = 0;
+          changed = true;
+        }
+      }
+    }
+  }
+  return always_small;
+}
+
 // The fun with its slots colored, or the fun itself when the liveness scheme does not apply to it.
 static Fun color_fun(const Fun &f) {
   g_label_live.clear();
@@ -1327,12 +1379,18 @@ static Fun color_fun(const Fun &f) {
   std::vector<long> color((std::size_t)n, -1);
   for (long i = 0; i < P; ++i) color[(std::size_t)i] = i;
   long ncolors = P;
+  // A scalar-only slot shares a frame slot only with other scalar-only slots, so the merged slot stays
+  // scalar-only (compute_always_small on the colored fun finds it again).
+  const std::vector<char> sm = compute_always_small(f, n);
+  std::map<long, char> color_class;
+  for (long i = 0; i < P; ++i) color_class[i] = 0;
   for (long v = P; v < n; ++v) {
     std::set<long> used;
     for (long u = 0; u < n; ++u)
       if (g.adj[(std::size_t)v][(std::size_t)u] && color[(std::size_t)u] >= 0) used.insert(color[(std::size_t)u]);
     long c = 0;
-    while (used.count(c)) ++c;
+    while (used.count(c) || (color_class.count(c) && color_class[c] != sm[(std::size_t)v])) ++c;
+    color_class[c] = sm[(std::size_t)v];
     color[(std::size_t)v] = c;
     ncolors = std::max(ncolors, c + 1);
   }
@@ -1515,7 +1573,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // sites below check LO tags at run time, so soundness never depends on tracking.
   // Large functions use out-of-line RC calls so deep match trees don't blow up QBE's CFG.
   g_outline_rc = (nloc > 48);
-  std::vector<char> small(nloc > 0 ? (std::size_t)nloc : 1, 0);
+  // Slots that hold a scalar wherever they hold anything: every definition is a constant, a comparison, a
+  // constructor tag or a copy of such a slot (params excluded: their callers are not tracked). They count as
+  // small at every point, so the facts that reset at join points and loop heads start from them, and a slot
+  // reused per iteration (a self tail call's body) needs no release or tag test before it is written or read.
+  std::vector<char> always_small = compute_always_small(f, nloc);
+  std::vector<char> small = always_small;
   // Slots known to hold a heap constructor: a projection from them succeeded (the runtime helper panics on
   // anything else) and nothing has written them since. A later projection skips the shape test.
   std::vector<char> isctor(nloc > 0 ? (std::size_t)nloc : 1, 0);
@@ -2582,23 +2645,28 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "))\n";
       pend.clear();  // a non-terminal branch had nothing pending before it, and each arm flushed its own at its end
       pend_of.clear();
-      if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
+      if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
       // Re-learn consts? No: arms may have overwritten them. Stay invalidated.
     } else if (o.kind == Op::Kind::Switch) {
       std::string sp = reg(), wv = reg();
       locp(o.a, sp);
       out << "  (let " << wv << " long (load long " << sp << "))\n";
-      if (!(o.a >= 0 && o.a < nloc && small[(std::size_t)o.a])) {
+      // A known scalar is matched on its tagged word (case K is the word 2K+1): no unboxing.
+      const bool sw_small = o.a >= 0 && o.a < nloc && small[(std::size_t)o.a];
+      for (const auto &c : o.cases)
+        if (c.first < -(1L << 61) || c.first > (1L << 61)) refuse("switch case out of range");
+      std::string av = wv;
+      if (!sw_small) {
         std::string sc = emit_is_scalar(out, reg, wv);
         out << "  (if " << sc << " (then) (else (unreachable)))\n";
+        av = emit_unbox(out, reg, wv);
       }
-      std::string av = emit_unbox(out, reg, wv);
       out << "  (switch " << av << " (body";
       const std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
       const auto pend_in = pend;
       const auto pend_of_in = pend_of;
       for (const auto &c : o.cases) {
-        out << " (case (const long " << c.first << "))";
+        out << " (case (const long " << (sw_small ? 2 * c.first + 1 : c.first) << "))";
         small = small_in;
         isctor = isctor_in;
         pend = pend_in;
@@ -2619,7 +2687,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "))\n";
       pend.clear();
       pend_of.clear();
-      if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
+      if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Loop) {
       if (nloc > 0) std::fill(isctor.begin(), isctor.end(), 0);  // the body runs again after writing its slots
       out << "  (loop (body";
@@ -2627,7 +2695,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << ") (step";
       emit_ops(o.step_ops, SlotSet{});
       out << "))\n";
-      if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
+      if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Goto) {
       out << "  (goto \"l" << o.a << "\")\n";
       // What is known at the goto holds at the label (nothing runs between them): the label keeps the facts true
@@ -2636,7 +2704,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (in.first++ == 0) in.second = small;
       else
         for (std::size_t i = 0; i < in.second.size(); ++i) in.second[i] &= small[i];
-      if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
+      if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Label) {
       out << "  (label \"l" << o.a << "\")\n";
       // Every goto to it already emitted (forward jumps only) and its facts recorded: keep their meet, with the
@@ -2651,7 +2719,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           for (std::size_t i = 0; i < in.size(); ++i) in[i] &= small[i];
         small = in;
       } else if (nloc > 0) {
-        { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
+        { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
       }
     } else if (o.kind == Op::Kind::Break) {
       out << "  (break)\n";
@@ -3070,10 +3138,151 @@ void tail_binds(std::vector<Op> &ops, Fun &caller, std::size_t self, TailBind &t
   }
 }
 
+// Join-point duplication: a label whose tail (the ops after it, to the end of its block) is small and ends the
+// block (return/goto/unreachable) is copied into each goto that reaches it, and dropped when nothing falls into
+// it. The facts the lowering tracks per path (known scalars, deferred projection counts, the join parameter's
+// value) then survive the join instead of meeting there: in `lexAtom`, `isSpace c || c == '(' || c == ')'`
+// joins before the push, and the meet used to give up the deferred counts of the list cell for every char.
+constexpr std::size_t kJoinDupMaxOps = 24;
+
+void labels_defined(const std::vector<Op> &ops, std::set<long> &out) {
+  for (const Op &o : ops) {
+    if (o.kind == Op::Kind::Label) out.insert(o.a);
+    labels_defined(o.then_ops, out);
+    labels_defined(o.else_ops, out);
+    labels_defined(o.default_ops, out);
+    labels_defined(o.body_ops, out);
+    labels_defined(o.step_ops, out);
+    for (const auto &c : o.cases) labels_defined(c.second, out);
+  }
+}
+
+void relabel(std::vector<Op> &ops, const std::map<long, long> &m) {
+  for (Op &o : ops) {
+    if (o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto) {
+      auto it = m.find(o.a);
+      if (it != m.end()) o.a = it->second;
+    }
+    relabel(o.then_ops, m);
+    relabel(o.else_ops, m);
+    relabel(o.default_ops, m);
+    relabel(o.body_ops, m);
+    relabel(o.step_ops, m);
+    for (auto &c : o.cases) relabel(c.second, m);
+  }
+}
+
+// Gotos to L in an op tree: their count, and whether one sits inside a loop (left alone: the copy would move
+// the tail into the loop, where break/continue and the loop's own facts differ).
+void gotos_to(const std::vector<Op> &ops, long L, bool in_loop, std::size_t &n, bool &bad) {
+  for (const Op &o : ops) {
+    if (o.kind == Op::Kind::Goto && o.a == L) {
+      ++n;
+      if (in_loop) bad = true;
+    }
+    gotos_to(o.then_ops, L, in_loop, n, bad);
+    gotos_to(o.else_ops, L, in_loop, n, bad);
+    gotos_to(o.default_ops, L, in_loop, n, bad);
+    gotos_to(o.body_ops, L, true, n, bad);
+    gotos_to(o.step_ops, L, true, n, bad);
+    for (const auto &c : o.cases) gotos_to(c.second, L, in_loop, n, bad);
+  }
+}
+
+void replace_gotos(std::vector<Op> &ops, long L, const std::vector<Op> &tail, long &next_label) {
+  std::vector<Op> out;
+  out.reserve(ops.size());
+  for (Op &o : ops) {
+    if (o.kind == Op::Kind::Goto && o.a == L) {
+      std::set<long> defs;
+      labels_defined(tail, defs);
+      std::map<long, long> m;
+      for (long d : defs) m[d] = next_label++;
+      std::vector<Op> copy = tail;
+      relabel(copy, m);
+      for (Op &c : copy) out.push_back(std::move(c));
+      continue;
+    }
+    replace_gotos(o.then_ops, L, tail, next_label);
+    replace_gotos(o.else_ops, L, tail, next_label);
+    replace_gotos(o.default_ops, L, tail, next_label);
+    for (auto &c : o.cases) replace_gotos(c.second, L, tail, next_label);
+    out.push_back(std::move(o));
+  }
+  ops = std::move(out);
+}
+
+std::size_t g_joins_dup = 0;
+
+void dup_joins(std::vector<Op> &ops, long &next_label) {
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].kind != Op::Kind::Label) continue;
+    const long L = ops[i].a;
+    std::vector<Op> tail(ops.begin() + (long)i + 1, ops.end());
+    if (!terminal_block(tail)) continue;
+    std::size_t n = 0;
+    bool ok = true;
+    count_ops(tail, n, ok);
+    if (!ok || n > kJoinDupMaxOps) continue;
+    std::size_t in_tail = 0;
+    bool tail_bad = false;
+    gotos_to(tail, L, false, in_tail, tail_bad);
+    if (in_tail) continue;  // the tail jumps back to its own label: a loop
+    std::vector<Op> head(ops.begin(), ops.begin() + (long)i);
+    std::size_t ng = 0;
+    bool bad = false;
+    gotos_to(head, L, false, ng, bad);
+    if (bad || ng == 0 || ng > 4) continue;
+    {  // a label inside the tail reached from before L (flattened join points) would lose its target
+      std::set<long> defs;
+      labels_defined(tail, defs);
+      bool outside = false;
+      for (long d : defs) {
+        std::size_t nd = 0;
+        bool b2 = false;
+        gotos_to(head, d, false, nd, b2);
+        if (nd) outside = true;
+      }
+      if (outside) continue;
+    }
+    const bool falls_in = i == 0 || !terminal_op(ops[i - 1]);
+    replace_gotos(head, L, tail, next_label);
+    ++g_joins_dup;
+    if (falls_in) {
+      head.push_back(ops[i]);
+      for (Op &t : tail) head.push_back(std::move(t));
+    }
+    ops = std::move(head);
+    i = 0;  // rescan: the copies may hold joins of their own (fresh labels, so this terminates)
+    if (ops.empty()) break;
+  }
+  for (Op &o : ops) {
+    dup_joins(o.then_ops, next_label);
+    dup_joins(o.else_ops, next_label);
+    dup_joins(o.default_ops, next_label);
+    dup_joins(o.body_ops, next_label);
+    dup_joins(o.step_ops, next_label);
+    for (auto &c : o.cases) dup_joins(c.second, next_label);
+  }
+}
+
+void inline_tail_binds(Lcnf &mod);
+
 void inline_small_calls(Lcnf &mod) {
   if (getenv("LEAN_PATHB_NOINLINE_SMALL")) return;
   const std::vector<Fun> orig = mod.fns;
   for (std::size_t k = 0; k < mod.fns.size(); ++k) inline_ops(mod.fns[k].ops, mod.fns[k], k, orig);
+  inline_tail_binds(mod);
+  if (getenv("LEAN_PATHB_NODUP_JOIN")) return;
+  for (Fun &f : mod.fns) {
+    long lmax = -1;
+    max_label(f.ops, lmax);
+    long next_label = lmax + 1;
+    dup_joins(f.ops, next_label);
+  }
+}
+
+void inline_tail_binds(Lcnf &mod) {
   TailBind tb;
   for (std::size_t k = 0; k < mod.fns.size(); ++k)
     if (mod.fns[k].name == "__wrap_Except.bind") tb.bind = (long)k;
