@@ -216,6 +216,7 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
@@ -248,6 +249,7 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val);
 void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
 void mrbbc_regexp_compile_check(const MV *cls);
@@ -424,6 +426,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
 void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
 /* then and yield_self (lower_send's then): give the block's value for the receiver. */
 void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk);
+void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
@@ -816,6 +819,7 @@ void mrbbc_dm_zsuper(void) __attribute__((noreturn));
  * (mrbbc_def_in_block, with the block's visibility slot mode). */
 /* obj.singleton_class.alias_method(name, old) of run-time names: an alias among obj's singleton methods (shadow: the names
  * the lowering calls as builtins, refused); dst is the new name's Symbol */
+void mrbbc_remove_singleton(MV *dst, MV *argv, long argc);
 void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow);
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk);
 void mrbbc_class_exec(const MV *cls, const MV *blk);
@@ -824,6 +828,7 @@ void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long
  * literal block: argv is the receiver then the argc arguments, kind 0 class_eval/module_eval, 1 class_exec/module_exec; dst
  * is the block's value. */
 void mrbbc_eval_blk(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name);
+void mrbbc_eval_blk_val(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name);
 /* Data.define(:a, ...): the class (mrbbc_data_define, recv the builtin Data), then each member's reader (mrbbc_data_member);
  * members of a Data or Struct class or instance, Data#with(**kw) (argv: the receiver, then argc arguments and the keyword
  * hash when kw is 1), and the value of a SUPER whose lookup found no program method (nil, or a Data's or Struct's builtin) */
