@@ -173,6 +173,16 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // The state space a pointer register of the body points into: 'S' shared, 'G' global, or 0 when it is not known (see
   // Fn::addr_space in emit_fn.cpp). A load or store through a register of a known space names it (FnCtx::space_of).
   char addr_space(const std::string &atom);
+  bool addr_nonnull(const std::string &atom);
+  // Drops the null checks (setp.eq.u64 P, R, 0; @P trap;) of the registers that every definition in the function's text
+  // makes a frame or module address (or a constant offset or copy of one): the IR's (nonnull) of a slot's address that
+  // reached the check through a struct's field registers (a lambda's by-reference captures), where addr_nonnull cannot
+  // follow it.
+  void drop_frame_null_checks();
+  void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
+  std::unordered_map<std::string, char> addr_nonnull_;
+  std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
+  std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
   // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
   // and the spaces of its parameters (a callee's: those of the arguments of the call it is inlined at).
   std::optional<std::unordered_map<std::string, char>> addr_spaces_;

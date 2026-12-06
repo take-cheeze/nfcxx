@@ -142,7 +142,13 @@ placeholders, and each device module is registered with the runtime.
 - **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
   checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot
   be moved above it; in llama.cpp's mat-vec kernels they are most of the branches of the inner loop. The address of a
-  function or of a module object is never null, and is not checked in either mode.
+  function or of a module object is never null, and is not checked in either mode. Nor is a pointer the emitter proves
+  never null (`Fn::addr_nonnull`, with `--addr-space`): a slot's or a module object's address and the offsets, element
+  addresses and casts of one, followed through lets, sets and the slots whose address is not taken as for the address
+  spaces, and the arguments of an inlined call. A check that reaches a slot's address through a struct's field
+  registers (a lambda's by-reference captures, which the IR checks at each use) is dropped from the function's PTX when
+  every definition of its register is a frame or module address, a copy of one or a constant offset of one
+  (`Fn::drop_frame_null_checks`). All 72 checks of flash_attn_tile<256,256,2,1,1> were of that kind.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a

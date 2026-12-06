@@ -528,71 +528,83 @@ bool Fn::slot_taken(const std::string &slot) {
 // (a value starts unknown and each definition can only lower it), so a loop-carried pointer keeps its space when every
 // definition around the loop has it. Anything else (a pointer loaded from memory, an integer cast) is generic.
 char Fn::addr_space(const std::string &atom) {
-  if (!addr_spaces_) {
-    std::unordered_set<std::string> taken;
-    for (const Node *s : body_) slot_facts(*s, &taken, nullptr);
-    std::unordered_map<std::string, char> val;     // register "%N" or slot "$name" => 0 (no definition yet), S, G or X
-    // the parameters: a kernel's pointers are global; an inlined callee's have the spaces of the call's arguments
-    if (inline_depth_ == 0 && kernel) {
-      for (size_t k = 0; k < params.size(); k++)
-        if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k])) val["%" + std::to_string(k)] = 'G';
-    } else if (inline_depth_ > 0) {
-      for (const auto &[k, v] : param_spaces_) val[k] = v;
-    }
-    std::vector<std::pair<std::string, const Node *>> defs;  // (register or slot, the value it is given)
-    std::function<void(const Node &)> scan = [&](const Node &x) {
-      if (x.kind != Node::List) return;
-      const std::string h = head_of(x);
-      if (h == "let" && x.items.size() == 4 && x.items[1].kind == Node::Atom) {
-        if (parse_type(&x.items[2]).kind == "ptr") {
-          val.emplace(x.items[1].text, 0);
-          defs.emplace_back(x.items[1].text, &x.items[3]);
-        }
-      } else if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom) {
-        defs.emplace_back(x.items[1].text, &x.items[2]);
-      } else if (h == "store" && x.items.size() == 4 && x.items[2].kind == Node::Sym && x.items[2].sig == '$' &&
-                 !taken.count(x.items[2].text)) {
-        const std::string k = "$" + x.items[2].text;
-        if (parse_type(&x.items[1]).kind == "ptr") {
-          val.emplace(k, 0);
-          defs.emplace_back(k, &x.items[3]);
-        } else {
-          val[k] = 'X';
-        }
+  if (!addr_spaces_) addr_facts();
+  auto v = addr_spaces_->find(atom);
+  return v == addr_spaces_->end() || v->second == 'X' ? 0 : v->second;
+}
+
+// Whether a pointer register of the body is never null, by the same following of lets, sets and slots as addr_space: the
+// address of a slot, of a module object or function, and an offset, element address or cast of a pointer that is never
+// null (C++ pointer arithmetic stays inside its object, so it never reaches null). A (nonnull) check of such a register
+// cannot trap, so it is left out.
+bool Fn::addr_nonnull(const std::string &atom) {
+  if (!addr_spaces_) addr_facts();
+  auto v = addr_nonnull_.find(atom);
+  return v != addr_nonnull_.end() && v->second == 'N';
+}
+
+void Fn::addr_facts() {
+  std::unordered_set<std::string> taken;
+  for (const Node *s : body_) slot_facts(*s, &taken, nullptr);
+  // register "%N" or slot "$name" => 0 (no definition yet) or its fact: S, G or X (space), N or X (nonnull)
+  std::unordered_map<std::string, char> space_val, nonnull_val;
+  // the parameters: a kernel's pointers are global (and may be null); an inlined callee's are the call's arguments
+  if (inline_depth_ == 0 && kernel) {
+    for (size_t k = 0; k < params.size(); k++)
+      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k])) space_val["%" + std::to_string(k)] = 'G';
+  } else if (inline_depth_ > 0) {
+    for (const auto &[k, v] : param_spaces_) space_val[k] = v;
+    for (const auto &[k, v] : param_nonnull_) nonnull_val[k] = v;
+  }
+  std::vector<std::pair<std::string, const Node *>> defs;  // (register or slot, the value it is given)
+  std::unordered_set<std::string> tracked;                // the pointer registers and slots that defs describe
+  std::function<void(const Node &)> scan = [&](const Node &x) {
+    if (x.kind != Node::List) return;
+    const std::string h = head_of(x);
+    if (h == "let" && x.items.size() == 4 && x.items[1].kind == Node::Atom) {
+      if (parse_type(&x.items[2]).kind == "ptr") {
+        tracked.insert(x.items[1].text);
+        defs.emplace_back(x.items[1].text, &x.items[3]);
       }
-      for (const Node &c : x.items) scan(c);
-    };
-    for (const Node *s : body_) scan(*s);
-    std::function<char(const Node &)> space = [&](const Node &e) -> char {
+    } else if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom) {
+      defs.emplace_back(x.items[1].text, &x.items[2]);
+    } else if (h == "store" && x.items.size() == 4 && x.items[2].kind == Node::Sym && x.items[2].sig == '$' &&
+               !taken.count(x.items[2].text)) {
+      const std::string k = "$" + x.items[2].text;
+      if (parse_type(&x.items[1]).kind == "ptr") {
+        tracked.insert(k);
+        defs.emplace_back(k, &x.items[3]);
+      } else {
+        space_val[k] = nonnull_val[k] = 'X';
+      }
+    }
+    for (const Node &c : x.items) scan(c);
+  };
+  for (const Node *s : body_) scan(*s);
+  // one optimistic fixed point per fact; leaf gives the fact of a value that is not a register, a slot's load or a
+  // pointer computed from another (0: agrees with any)
+  auto solve = [&](std::unordered_map<std::string, char> &val, const std::function<char(const Node &)> &leaf) {
+    for (const std::string &k : tracked) val.emplace(k, 0);
+    std::function<char(const Node &)> fact = [&](const Node &e) -> char {
       if (e.kind == Node::Atom) {
         auto v = val.find(e.text);
         return v == val.end() ? 'X' : v->second;
       }
-      if (e.kind == Node::Sym && e.sig == '@') {
-        if (mod && mod->shared.count(e.text)) return 'S';
-        if (mod && mod->globals.count(e.text)) return 'G';
-        return 'X';
-      }
-      if (e.kind != Node::List) return 'X';
       const std::string h = head_of(e);
-      if (h == "null") return 0;
-      if (h == "bitcast" && e.items.size() == 3) return space(e.items[2]);
-      if ((h == "offset" || h == "index") && e.items.size() >= 3) return space(e.items[1]);
+      if (h == "bitcast" && e.items.size() == 3) return fact(e.items[2]);
+      if ((h == "offset" || h == "index") && e.items.size() >= 3) return fact(e.items[1]);
       if (h == "load" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '$') {
         auto v = val.find("$" + e.items[2].text);
         return v == val.end() ? 'X' : v->second;
       }
-      if (h == "call" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '&' &&
-          e.items[2].text == "__nfcxx_dynshared_addr")
-        return 'S';
-      return 'X';
+      return leaf(e);
     };
     for (bool changed = true; changed;) {
       changed = false;
       for (const auto &[k, e] : defs) {
         auto v = val.find(k);
         if (v == val.end() || v->second == 'X') continue;
-        const char d = space(*e);
+        const char d = fact(*e);
         const char m = d == 0 ? v->second : (v->second == 0 || v->second == d) ? d : 'X';
         if (m != v->second) {
           v->second = m;
@@ -600,10 +612,26 @@ char Fn::addr_space(const std::string &atom) {
         }
       }
     }
-    addr_spaces_ = std::move(val);
-  }
-  auto v = addr_spaces_->find(atom);
-  return v == addr_spaces_->end() || v->second == 'X' ? 0 : v->second;
+  };
+  auto dynshared = [](const Node &e) {
+    return head_of(e) == "call" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '&' &&
+           e.items[2].text == "__nfcxx_dynshared_addr";
+  };
+  solve(space_val, [&](const Node &e) -> char {
+    if (e.kind == Node::Sym && e.sig == '@') {
+      if (mod && mod->shared.count(e.text)) return 'S';
+      if (mod && mod->globals.count(e.text)) return 'G';
+      return 'X';
+    }
+    if (head_of(e) == "null") return 0;
+    return dynshared(e) ? 'S' : 'X';
+  });
+  solve(nonnull_val, [&](const Node &e) -> char {
+    if (e.kind == Node::Sym && (e.sig == '$' || e.sig == '@' || e.sig == '&')) return 'N';
+    return dynshared(e) ? 'N' : 'X';
+  });
+  addr_spaces_ = std::move(space_val);
+  addr_nonnull_ = std::move(nonnull_val);
 }
 
 std::string Fn::shared_twin_of(const Node &v) {
@@ -703,6 +731,115 @@ void Fn::compile() {
   promote_slots(body_, slot_types_);
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
+  if (g_addr_space && g_device_checks) drop_frame_null_checks();
+}
+
+void Fn::drop_frame_null_checks() {
+  // each 64-bit register => its definitions: 'Y' a frame or module address, 'X' anything else, or the registers it is a
+  // copy or constant offset of
+  std::unordered_map<std::string, std::vector<std::string>> from;
+  std::unordered_set<std::string> bad;
+  auto is_imm = [](const std::string &t) {
+    return !t.empty() && t.find_first_not_of("-0123456789") == std::string::npos;
+  };
+  auto scan = [&](const std::string &line) {
+    size_t i = line.find_first_not_of(" \t");
+    if (i == std::string::npos) return;
+    if (line[i] == '@') {  // a guard: the definition may happen
+      i = line.find(' ', i);
+      if (i == std::string::npos) return;
+      i = line.find_first_not_of(" \t", i);
+      if (i == std::string::npos) return;
+    }
+    if (line[i] == '/' || line[i] == '.' || line[i] == '$' || line[i] == '}' || line[i] == '{') return;
+    const size_t sp_ = line.find(' ', i);
+    if (sp_ == std::string::npos) return;
+    const std::string op = line.substr(i, sp_ - i);
+    if (op.back() == ':') return;  // a label
+    const std::string rest = line.substr(sp_ + 1);
+    // the destination: the first operand (a vector or a call's results: every register in it)
+    const char open = rest.empty() ? 0 : rest[0];
+    if (open == '{' || open == '(') {
+      const size_t close = rest.find(open == '{' ? '}' : ')');
+      const std::string grp = rest.substr(0, close);
+      for (size_t k = grp.find("%rd"); k != std::string::npos; k = grp.find("%rd", k + 1)) {
+        size_t e = k + 3;
+        while (e < grp.size() && isdigit(static_cast<unsigned char>(grp[e]))) e++;
+        bad.insert(grp.substr(k, e - k));
+      }
+      return;
+    }
+    if (rest.compare(0, 3, "%rd") != 0) return;
+    std::vector<std::string> ops;
+    std::string cur;
+    for (char c : rest) {
+      if (c == ',' || c == ';') {
+        size_t a = cur.find_first_not_of(' '), b = cur.find_last_not_of(' ');
+        ops.push_back(a == std::string::npos ? "" : cur.substr(a, b - a + 1));
+        cur.clear();
+        if (c == ';') break;
+      } else {
+        cur += c;
+      }
+    }
+    if (ops.empty()) return;
+    const std::string &d = ops[0];
+    if ((op == "mov.u64" || op == "mov.b64") && ops.size() == 2 && ops[1].compare(0, 3, "%rd") == 0) {
+      from[d].push_back(ops[1]);
+    } else if ((op == "add.u64" || op == "add.s64") && ops.size() == 3 && ops[1].compare(0, 3, "%rd") == 0 && is_imm(ops[2])) {
+      from[d].push_back(ops[1]);
+    } else if ((op == "cvta.shared.u64" || op == "cvta.global.u64" || op == "cvta.const.u64" || op == "cvta.local.u64") &&
+               ops.size() == 2 && ops[1].compare(0, 1, "%") != 0) {
+      from[d].push_back("Y");
+    } else {
+      bad.insert(d);
+    }
+  };
+  for (const std::string &l : prologue_) scan(l);
+  for (const std::string &l : lines) scan(l);
+  // the frame pointer is the generic address of the local depot (cvta.local of its local-space address)
+  std::unordered_set<std::string> ok;
+  for (const auto &[r, srcs] : from)
+    if (!bad.count(r)) ok.insert(r);
+  if (!sp.empty()) {
+    ok.insert(sp);
+    from[sp] = {"Y"};
+    bad.erase(sp);
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto it = ok.begin(); it != ok.end();) {
+      bool all = true;
+      for (const std::string &s : from[*it])
+        if (s != "Y" && !ok.count(s)) all = false;
+      if (!all) {
+        it = ok.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  std::vector<std::string> out;
+  out.reserve(lines.size());
+  for (size_t k = 0; k < lines.size(); k++) {
+    const std::string &l = lines[k];
+    size_t i = l.find("setp.eq.u64 %p");
+    if (i != std::string::npos && k + 1 < lines.size()) {
+      const size_t c1 = l.find(", ", i), c2 = c1 == std::string::npos ? c1 : l.find(", ", c1 + 2);
+      if (c2 != std::string::npos && l.compare(c2, 5, ", 0;") == 0 && l.size() == c2 + 4) {
+        const std::string p = l.substr(i + 12, c1 - i - 12), r = l.substr(c1 + 2, c2 - c1 - 2);
+        const std::string &n = lines[k + 1];
+        const size_t j = n.find_first_not_of(" \t");
+        if (ok.count(r) && j != std::string::npos && n.compare(j, std::string::npos, "@" + p + " trap;") == 0) {
+          k++;  // the check and its trap
+          continue;
+        }
+      }
+    }
+    out.push_back(l);
+  }
+  lines = std::move(out);
 }
 
 void Fn::emit_return() {
@@ -840,6 +977,8 @@ void Fn::stmt(const Node &s) {
       } else if (sp_ == 'G') {
         global_regs.insert(dest);
       }
+      if (addr_nonnull(at(s, 1).text)) nonnull_regs.insert(dest);
+      else nonnull_regs.erase(dest);
     }
     if (local_regs.count(dest) && set_target(at(s, 1).text)) local_regs.erase(dest);
     // an integer operation on constants: its register is known constant (an index of a per-thread array, see token_rhs)
@@ -1152,6 +1291,8 @@ void Fn::stmt(const Node &s) {
     // the address of a function or of a module object is never null
     if (at(s, 1).kind == Node::Sym && (at(s, 1).sig == '&' || at(s, 1).sig == '@')) return;
     if (!g_device_checks) return;
+    // a pointer that is never null (Fn::addr_nonnull): the address of a slot or object, or computed from one
+    if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
     if (p.text == "0") {
@@ -1853,16 +1994,22 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
     }
   }
   // the spaces of the pointer arguments (Fn::addr_space): the callee's parameters point where they do
-  std::map<std::string, char> callee_spaces;
+  std::map<std::string, char> callee_spaces, callee_nonnull;
   for (size_t k = 0; k < args.size() && k < callee->params.size(); k++) {
     const std::string pk = "%" + std::to_string(k);
     auto r = callee_regs.find(pk);
     if (callee->params[k].kind != "ptr" || callee->agg_params[k] || token_params.count(pk) || r == callee_regs.end()) continue;
     if (head_of(args[k]) == "null") callee_spaces[pk] = 0;
     else callee_spaces[pk] = shared_regs.count(r->second.ptx) ? 'S' : global_regs.count(r->second.ptx) ? 'G' : 'X';
+    const Node &a = args[k];
+    const bool nn = (a.kind == Node::Sym && (a.sig == '$' || a.sig == '@' || a.sig == '&')) ||
+                    (a.kind == Node::Atom && addr_nonnull(a.text)) || nonnull_regs.count(r->second.ptx);
+    callee_nonnull[pk] = nn ? 'N' : 'X';
   }
   auto caller_spaces = std::exchange(addr_spaces_, std::nullopt);
+  auto caller_nonnull = std::exchange(addr_nonnull_, {});
   auto caller_param_spaces = std::exchange(param_spaces_, std::move(callee_spaces));
+  auto caller_param_nonnull = std::exchange(param_nonnull_, std::move(callee_nonnull));
   auto caller_twins = std::exchange(stable_twins_, {});
   std::map<std::string, int> callee_slots;
   {
@@ -1940,6 +2087,8 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   sra_scope = caller_sra_scope;
   sra_fields = std::move(caller_fields);
   addr_spaces_ = std::move(caller_spaces);
+  addr_nonnull_ = std::move(caller_nonnull);
+  param_nonnull_ = std::move(caller_param_nonnull);
   inline_callee_ = caller_callee;
   param_spaces_ = std::move(caller_param_spaces);
   stable_twins_ = std::move(caller_twins);
