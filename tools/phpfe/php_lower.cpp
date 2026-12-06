@@ -2299,7 +2299,10 @@ class Fn {
         call("phprt_copy", {P(kc), P(kk)});
         key = P(kc);
       }
-      if (item->flag("ARRAY_ELEM_REF")) {
+      // [&$this]: php 4's idiom; $this is an object handle, so its value is the same
+      bool ref_this = item->flag("ARRAY_ELEM_REF") && is_kind(item->get("value"), "VAR") &&
+                      N(item->get("value"))->get("name").k == Value::Str && N(item->get("value"))->str("name") == "this";
+      if (item->flag("ARRAY_ELEM_REF") && !ref_this) {
         const Value &x = item->get("value");
         if (!is_place(x)) refuse("a reference to this expression in an array", item->line);
         Target tg = target(x);
@@ -2452,7 +2455,7 @@ class Fn {
       int save = ntmp_cur_;
       const Value &a = *args[i];
       bool place = is_place(a) && !(is_kind(a, "VAR") && N(a)->get("name").k == Value::Str &&
-                                    (N(a)->str("name") == "this" || is_superglobal(N(a)->str("name"))));
+                                    (N(a)->str("name") == "this" || N(a)->str("name") == "GLOBALS"));
       if (cs >= 0 && place) {
         std::string lval = label(), lend = label();
         branch(call_int("phprt_call_byref", {P(cs), c_int(static_cast<long long>(i))}), true, lval);
@@ -2465,9 +2468,16 @@ class Fn {
         call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
         put_label(lend);
       } else if (cs < 0 && i < 64 && (byref >> i) & 1) {
-        if (!place) refuse("passing this expression by reference", line_of(a, 0));
-        Target t = target(a);
-        call("phprt_make_ref", {P(base + static_cast<int>(i)), ptr(t)});
+        if (!place) {
+          // a value (end(explode(...))): php passes a temporary, with a notice for a call's result
+          int v = fresh(a);
+          int c = tmp();
+          call("phprt_copy", {P(c), P(v)});
+          call("phprt_make_ref", {P(base + static_cast<int>(i)), P(c)});
+        } else {
+          Target t = target(a);
+          call("phprt_make_ref", {P(base + static_cast<int>(i)), ptr(t)});
+        }
       } else {
         int v = fresh(a);
         call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
@@ -2567,6 +2577,23 @@ class Fn {
         int i = fresh(*args[0]);
         call("phprt_func_get_args", {P(t), "%1", "%2", P(i)});
       }
+      return t;
+    }
+    if ((name == "compact" || name == "extract" || name == "get_defined_vars") && fit == mod_.fns.end()) {
+      // the variables of the code by name: its symbol table
+      if (cc) refuse(name + "(...)", e.line);
+      for (const Value *a : args)
+        if (is_kind(*a, "UNPACK") || is_kind(*a, "NAMED_ARG")) refuse("this call of " + name + "()", e.line);
+      int base = tmp_n(n ? n : 1);
+      for (int i = 0; i < n; ++i) {
+        int save = ntmp_cur_;
+        int v = expr(*args[i]);
+        call("phprt_copy", {P(base + i), P(v)});
+        ntmp_cur_ = save;
+      }
+      int t = tmp();
+      at_line(e.line);
+      call("phprt_" + name, {P(t), symtab_ptr(), P(base), c_int(n)});
       return t;
     }
     if (fit == mod_.fns.end() && bit == builtins().end()) {

@@ -25,6 +25,8 @@ typedef struct PV {
 #define PHP_STRING 6u
 #define PHP_ARRAY 7u
 #define PHP_OBJECT 8u
+/* A resource (fopen's streams, opendir's handles, STDIN/STDOUT/STDERR): the payload is the address of its PRes. */
+#define PHP_RESOURCE 9u
 /* A PHP reference (`&`): the payload is the address of a shared box (PRef) that holds the value. Every holder of the
  * reference (variables, array elements, a closure's by-reference use, a static or global binding) has this PV; reading
  * one reads the box, writing one writes the box. A temporary of the frame never keeps one past the call it is passed to. */
@@ -166,6 +168,10 @@ void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int
 void phprt_builtin(int id, PV *ret, PV *args, int nargs);
 /* exit/die: STATUS NULL is exit with no argument; a string is printed, an integer is the status. */
 void phprt_exit(const PV *status);
+/* compact, extract and get_defined_vars over the code's symbol table (NULL: the file's) */
+void phprt_compact(PV *dst, PV *table, PV *args, int nargs);
+void phprt_extract(PV *dst, PV *table, PV *args, int nargs);
+void phprt_get_defined_vars(PV *dst, PV *table, PV *args, int nargs);
 /* the end of the program: the shutdown functions, then the destructors of the objects (all still alive) */
 void phprt_shutdown(void);
 /* A runtime error: throws a new exception of class KIND (Error, TypeError, ...) with MESSAGE. Uncaught, it prints

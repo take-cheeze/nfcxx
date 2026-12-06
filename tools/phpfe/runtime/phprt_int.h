@@ -5,6 +5,7 @@
 
 #include <setjmp.h>
 #include <stddef.h>
+#include <stdio.h>
 
 #include "phprt.h"
 
@@ -89,6 +90,18 @@ struct PObj {
   void *native;         /* Closure: PClosure */
   int destructed;       /* its __destruct has run */
 };
+
+typedef struct PRes {
+  int64_t id;
+  const char *type; /* "stream", "stream" for a directory too; "Unknown" once closed */
+  FILE *fp;
+  void *dir;        /* a DIR * */
+  int closed;
+  int std;          /* STDIN/STDOUT/STDERR: fclose leaves the FILE open */
+  int dir_kind;
+} PRes;
+static inline PRes *res_of(const PV *v) { return (PRes *)(intptr_t)v->v; }
+PRes *phprt_new_res(PV *dst, FILE *fp, void *dir);
 
 typedef struct PClosure {
   PFn fn;
@@ -190,6 +203,9 @@ PClass *load_class(const char *name, int64_t len);
 void phprt_class_alias(PClass *c, const char *alias);
 PArr *phprt_all_classes(void);
 void phprt_gen_traverse(PObj *o);
+void noticef(const char *fmt, ...);
+void phprt_init_std_streams(void);
+void phprt_ob_end_all(void);
 void phprt_register_shutdown(const PV *fn, PV *args, int nargs);
 void phprt_shutdown_functions(void);
 PArr *phprt_cur_symtab(void);

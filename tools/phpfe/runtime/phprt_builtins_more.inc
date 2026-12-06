@@ -139,7 +139,6 @@ static PClass *class_arg(const PV *v0, int allow_string) {
 }
 
 static PArr *iter_entries(const PV *v, const char *fn, int keys);
-static PArr *values_in_order(const PV *v, const char *fn) { return iter_entries(v, fn, 1); }
 /* an array, or a Traversable's entries (KEYS: by their keys, else appended) */
 static PArr *iter_entries(const PV *v, const char *fn, int keys) {
   const PV *x = deref(v);

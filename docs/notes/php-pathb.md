@@ -162,8 +162,10 @@ constants and interfaces), constructor promotion, static properties and methods,
 (`new class(...) extends P implements I {...}`, declared the first time the `new` runs); generators (`yield`, keys,
 `yield from` arrays, Traversables and generators, `send`, `throw`, `getReturn`; each generator runs its body on a stack
 of its own, a ucontext, and sets its try handlers aside while suspended: `runtime/phprt_gen.inc`); destructors and
-`register_shutdown_function` (see below); writes into what a call returns (`f()->p = 1`, `f()['k'] = 1`); namespaces
-and `use`;
+`register_shutdown_function` (see below); writes into what a call returns (`f()->p = 1`, `f()['k'] = 1`), and a value
+passed to a by-reference parameter (`end(explode(...))`, through a temporary); `compact`, `extract` and
+`get_defined_vars`; resources (`fopen` and the other stream functions, `opendir`, `STDIN`/`STDOUT`/`STDERR`); output
+buffering (`ob_start` with or without a callback, and the rest of `ob_*`); namespaces and `use`;
 `include`/`require` (`_once`); functions and classes declared anywhere; variable variables (`$$name`, `${expr}`),
 `$GLOBALS`, the superglobals, `func_get_args`; the `@` operator; dynamic member names (`$o->$name`,
 `$o->{expr}()`, `Cls::$m()`); named arguments (also through `...` and `call_user_func_array` with string keys, and
@@ -188,6 +190,13 @@ undefined function" error if it is missing then).
   global variables (the last one first), then for every other object in creation order, as php's shutdown does. php
   also runs a destructor as soon as the last reference to its object goes (`unset($o)`, `$o = null`); here it waits
   for the end.
+- A program is a CLI one: `header()` and `setcookie()` send nothing (after output they warn as php's CLI does), and
+  `headers_list()` is empty.
+- `strtotime` reads absolute dates (`YYYY-MM-DD`, with a time and a zone or `Z`, `@ts`), `now`, `today`,
+  `tomorrow`, `yesterday`, `midnight` and relative parts (`+1 day`, `2 weeks ago`, `next month`); other forms give
+  false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
+- The `mb_*` functions take UTF-8 only; their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.
+- `assert()` that fails throws `AssertionError` without php's text of the asserted expression.
 - An anonymous class's name lacks the NUL byte php puts after `@anonymous` (`class@anonymous/path/file.php:3$0`).
 - A generator that is never finished keeps its stack (8 MiB reserved, committed as used) until the program ends.
 - Only the first line of an uncaught error is php's: the `Stack trace:` lines name `{main}` only.

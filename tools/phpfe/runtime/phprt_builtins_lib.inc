@@ -749,7 +749,11 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       set_bool(r, 1);
       return 1;
     }
-    case B_IS_RESOURCE: set_bool(r, 0); return 1;
+    case B_IS_RESOURCE: {
+      const PV *v = deref(&args[0]);
+      set_bool(r, v->tag == PHP_RESOURCE && !res_of(v)->closed);
+      return 1;
+    }
     case B_SYS_GET_TEMP_DIR: {
       const char *t = getenv("TMPDIR");
       if (!t || !*t) t = "/tmp";
