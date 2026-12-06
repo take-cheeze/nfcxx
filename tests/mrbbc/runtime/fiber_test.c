@@ -1,5 +1,5 @@
 /* The fibers' test (tests/mrbbc/runtime/run.sh, and on 32-bit Arm by tests/mrbbc/runtime/fiber_arm.sh under qemu-arm): the
- * runtime's Fiber, driven from C as the lowered code drives it (mrbbc_new_blk makes a fiber, mrbbc_fiber_resume,
+ * runtime's Fiber, driven from C as the lowered code drives it (mrbbc_hash_new_blk makes a fiber, mrbbc_fiber_resume,
  * mrbbc_fiber_yield, mrbbc_fiber_alive), so it runs where QBE has no backend. It checks values passed both ways, a yield
  * from deep C frames, doubles and integers that live across switches (the callee-saved registers, s16-s31 on Arm), two
  * fibers interleaved, an error raised in a fiber and raised again by its resume, resuming a dead fiber, and many suspended
@@ -164,7 +164,7 @@ static void body(MV *ret) {
   mrbbc_getconst(&cls, "Fiber");
   if (overflow_mode) {
     mrbbc_block(&blk, NULL, BLK_OVERFLOW, &self, NULL, NULL);
-    mrbbc_new_blk(&fa, &cls, &blk);
+    mrbbc_hash_new_blk(&fa, &cls, &blk);
     argv0 = fa;
     mrbbc_fiber_resume(&got, &argv0, 0);
     fprintf(stderr, "fiber_test: the overflow was not found\n");
@@ -172,7 +172,7 @@ static void body(MV *ret) {
   }
   /* one fiber: values both ways, from 40 frames down */
   mrbbc_block(&blk, NULL, BLK_COUNTER, &self, NULL, NULL);
-  mrbbc_new_blk(&fa, &cls, &blk);
+  mrbbc_hash_new_blk(&fa, &cls, &blk);
   expect_resume(fr, &fa, 5, 5, "the first yield");
   keep = keep * 1.5;
   expect_resume(fr, &fa, 100, 15, "the second yield");
@@ -183,15 +183,15 @@ static void body(MV *ret) {
   check(!mrbbc_protect(resume_dead, fr, &err) && strcmp(err.kind, "FiberError") == 0, "resuming a dead fiber", 0);
   check(keep == 4.5 && kept == 12345, "the root's values across the switches", (long long)keep);
   /* two fibers interleaved */
-  mrbbc_new_blk(&fa, &cls, &blk);
-  mrbbc_new_blk(&fb, &cls, &blk);
+  mrbbc_hash_new_blk(&fa, &cls, &blk);
+  mrbbc_hash_new_blk(&fb, &cls, &blk);
   expect_resume(fr, &fa, 1, 1, "fiber a, first");
   expect_resume(fr, &fb, 2, 2, "fiber b, first");
   expect_resume(fr, &fb, 0, 12, "fiber b, second");
   expect_resume(fr, &fa, 0, 11, "fiber a, second");
   /* an error in a fiber is raised again by its resume */
   mrbbc_block(&blk, NULL, BLK_RAISE, &self, NULL, NULL);
-  mrbbc_new_blk(&fb, &cls, &blk);
+  mrbbc_hash_new_blk(&fb, &cls, &blk);
   expect_resume(fr, &fb, 0, 7, "the raising fiber's yield");
   check(!mrbbc_protect(resume_raising, fr, &err) && strcmp(err.kind, "RuntimeError") == 0 &&
             strcmp(err.message, "raised in the fiber") == 0,
@@ -201,7 +201,7 @@ static void body(MV *ret) {
   /* suspended fibers nothing references: the collector frees them and their stacks */
   mrbbc_block(&blk, NULL, BLK_IDLE, &self, NULL, NULL);
   for (i = 0; i < 300; i++) {
-    mrbbc_new_blk(&fb, &cls, &blk);
+    mrbbc_hash_new_blk(&fb, &cls, &blk);
     expect_resume(fr, &fb, 0, 1, "an idle fiber's yield");
     if (i % 50 == 49) mrbbc_gc_collect();
   }
