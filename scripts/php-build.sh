@@ -3,7 +3,7 @@
 #
 #   scripts/php-build.sh prog.php -o prog [--emit-ir] [--keep DIR]
 #
-# prog.php --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
+# prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
 #
 # --emit-ir prints the IR and stops. --keep DIR keeps the intermediate files (prog.ir, prog.ssa, prog.s) in DIR. The front
@@ -38,10 +38,11 @@ stale() {
   for f in "$@"; do [ "$f" -nt "$product" ] && return 0; done
   return 1
 }
-fe_srcs=("$src"/php_parse.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp "$src"/php_ast.hpp "$src"/php_lower.hpp \
+fe_srcs=("$src"/php_tree.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp "$src"/php_tree.hpp "$src"/php_lower.hpp \
   "$src"/php_builtins.inc "$src"/runtime/phprt.h)
 if stale "$build/php_lower" "${fe_srcs[@]}"; then
-  c++ -std=c++17 -O2 -o "$build/php_lower.tmp.$$" "$src"/php_parse.cpp "$src"/php_lower.cpp "$src"/php_lower_main.cpp
+  c++ -std=c++17 -O2 -DPHPFE_AST_DUMP="\"$src/php_ast_dump.php\"" -o "$build/php_lower.tmp.$$" "$src"/php_tree.cpp \
+    "$src"/php_lower.cpp "$src"/php_lower_main.cpp
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
 fi
 rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt.h "$src"/php_builtins.inc)
