@@ -1561,7 +1561,7 @@ bool is_jump_op(int op);
 // The calls on a singleton class that the lowering takes (singleton_alias_site's kind): alias_method(new, old),
 // remove_method(names) whose value is not read, class_eval or module_eval of a literal block that does not read its self
 // (self_free_block) and define_method (a self call of the send family with the literal name too).
-constexpr int kSclAlias = 0, kSclRemove = 1, kSclEval = 2, kSclDefine = 3;
+constexpr int kSclAlias = 0, kSclRemove = 1, kSclEval = 2, kSclDefine = 3, kSclPrepend = 4;
 
 // A literal block whose body only defines methods (TDEF) and loads literals, with no parameter: its self (a singleton class
 // in CRuby) is never read, so the block may run with the object as self, the defs going to its singleton (instance_blocks).
@@ -1598,6 +1598,7 @@ std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::I
       if (k != 0 || n == 15) return 0;
       if (p.op == mrb::OP_SEND && call == "alias_method" && n == 2) found = kSclAlias;
       else if (p.op == mrb::OP_SEND && call == "remove_method" && n >= 1) found = kSclRemove;
+      else if (p.op == mrb::OP_SEND && call == "prepend" && n >= 1) found = kSclPrepend;
       else if (p.op == mrb::OP_SENDB && (call == "class_eval" || call == "module_eval") && n == 0 && insns[j - 1].op == mrb::OP_BLOCK &&
                insns[j - 1].args[0] == a + 1 && self_free_block(child_at(irep, insns[j - 1].args[1], insns[j - 1].pc)))
         found = kSclEval;
@@ -1622,8 +1623,8 @@ std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::I
     }
   }
   if (j >= insns.size()) return 0;
-  if (found == kSclRemove) {
-    // remove_method's value is the singleton class, which the lowering does not make: the next instruction must not read it
+  if (found == kSclRemove || found == kSclPrepend) {
+    // remove_method's (and prepend's) value is the singleton class, which the lowering does not make: the next instruction must not read it
     if (j + 1 >= insns.size()) return 0;
     const mrb::Insn &nx = insns[j + 1];
     const bool dead = (nx.op == mrb::OP_RAISEIF || nx.op == mrb::OP_RETURN) ? nx.args[0] != a
@@ -2928,9 +2929,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   {
     auto scl = sh.singleton_calls.find({&c.irep, in.pc});
     if (scl != sh.singleton_calls.end() && !dispatch) {
-      if (scl->second == kSclRemove) {
+      if (scl->second == kSclRemove || scl->second == kSclPrepend) {
         const CallArgs ca = emit_call_args(c, "rmargv" + std::to_string(in.pc), c.reg(a), a, n, 0);
-        c.line("(eval (call void &\"mrbbc_remove_singleton\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+        c.line("(eval (call void &\"" + std::string(scl->second == kSclRemove ? "mrbbc_remove_singleton" : "mrbbc_prepend_singleton") +
+               "\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
         return;
       }
       if (scl->second == kSclEval && has_blk) {
@@ -3029,11 +3031,55 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // instance_exec(args) { ... } (a block value too, a splat of arguments; no keywords): the block runs with the receiver as
   // self and gets the arguments (mrbbc_instance_exec); its value is the call's
+  // with keyword arguments: mrbbc_instance_exec_kw runs a block (its keyword parameters take them), or gives the number of the
+  // program method of a Method block, which is called here with the keyword flag
+  if (name == "instance_exec" && has_blk && k != 0 && !dispatch) {
+    const CallArgs ca = emit_call_args(c, "ieargv" + std::to_string(in.pc), c.reg(a), a, n, k);
+    const std::string id = c.fresh(), go = c.fresh();
+    sh.param_shapes = true;
+    sh.user_call_kw = true;
+    c.line("(let " + id + " int (call int &\"mrbbc_instance_exec_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, k)) + " " + ca.kw + " @\"mrbbc_blk_shapes\"))");
+    const std::string nb = nil_block(c, "ienil" + std::to_string(in.pc));
+    c.line("(let " + go + " bool (lt.s int " + id + " (const int 0)))");
+    c.line("(if " + go + " (then) (else (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
+           nb + " " + ca.argc + " " + ca.kw + "))))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
+  }
   if (name == "instance_exec" && has_blk && k == 0 && !dispatch) {
     const CallArgs ca = emit_call_args(c, "ieargv" + std::to_string(in.pc), c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_instance_exec\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
            c.reg(block_reg(a, n, 0)) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
+  }
+  // Array#sort! (no block) and Array#push(*ary) (the arguments as one Array) of a name the program does not define: the
+  // receiver must be an Array (NoMethodError otherwise; mrbbc_ary_sort_bang, mrbbc_ary_push_splat)
+  if (!dispatch && !has_blk && k == 0) {
+    if (name == "sort!" && n == 0) {
+      c.line("(eval (call void &\"mrbbc_ary_sort_bang\" " + c.reg(a) + " " + c.reg(a) + "))");
+      return;
+    }
+    if (name == "push" && n == 15) {
+      c.line("(eval (call void &\"mrbbc_ary_push_splat\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+      return;
+    }
+  }
+  // recv.call(args, **kw) of a block value or a Method (Proc#call with keyword arguments): mrbbc_call_kw runs a block (its
+  // keyword parameters take them), or gives the number of the program method of a Method, called here with the keyword flag
+  if (name == "call" && k != 0 && !has_blk && !dispatch) {
+    const CallArgs ca = emit_call_args(c, "ckargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+    const std::string id = c.fresh(), go = c.fresh();
+    sh.param_shapes = true;
+    sh.user_call_kw = true;
+    c.line("(let " + id + " int (call int &\"mrbbc_call_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(a) +
+           " " + ca.kw + " @\"mrbbc_blk_shapes\"))");
+    const std::string nb = nil_block(c, "cknil" + std::to_string(in.pc) + sfx);
+    c.line("(let " + go + " bool (lt.s int " + id + " (const int 0)))");
+    c.line("(if " + go + " (then) (else (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " +
+           nb + " " + ca.argc + " " + ca.kw + "))))");
+    emit_unwind_check(c);
     return;
   }
   int code = 0, op = 0;
@@ -4180,11 +4226,22 @@ bool rescue_region(const mrb::Irep &irep, Kind kind) {
 // Several rescue catches (type 0) of a method or the main program, each a protected region (lower_irep). Their ranges are nested
 // or disjoint with distinct starts, and each handler is at or after its body's end. A region nested in another is protected by
 // the outer region's own function (nested mode).
+// Two or more ensures (type 1) of a method, the main program or a block are nested mode's too (several_ensures): each ensure is a
+// region whose handler is its clause, [its target, the RAISEIF that ends the clause], in the region's parent.
+bool several_ensures(const mrb::Irep &irep, Kind kind) {
+  if (!(kind == Kind::Method || kind == Kind::Main || kind == Kind::Block)) return false;
+  return std::count_if(irep.catches.begin(), irep.catches.end(), [](const mrb::Catch &h) { return h.type == 1; }) >= 2;
+}
 bool nested_regions(const mrb::Irep &irep, Kind kind) {
   if (!((kind == Kind::Method || kind == Kind::Main || kind == Kind::Block || kind == Kind::Class) && irep.catches.size() >= 2)) {
     return false;
   }
+  const bool ensures = several_ensures(irep, kind);
   for (const mrb::Catch &h : irep.catches) {
+    if (h.type == 1 && ensures) {
+      if (h.begin >= h.end || h.target != h.end) return false;
+      continue;
+    }
     if (h.type != 0 || h.begin >= h.end || h.target < h.end) return false;
   }
   for (const mrb::Catch &a : irep.catches) {
@@ -4327,6 +4384,13 @@ struct Region {
   std::string rec, errp;
   Region *parent = nullptr;
   std::size_t depth = 0;
+  // an ensure of several_ensures: its clause starts with EXCEPT R(ereg) at fail and ends with the RAISEIF at eraise; esave is the
+  // record of its body's error and eexc the root of its exception (both in its parent's function), and the clause's exit check
+  // (emit_ensure_resume) is at the labels "eq<tag>" (the check) and "ec<tag>" (the code after the RAISEIF)
+  bool ens = false;
+  std::size_t eraise = 0, elen = 0;
+  unsigned ereg = 0;
+  std::string tag;
 };
 
 // Whether region `inner` is inside region `outer` (strictly): outer is an ancestor of inner.
@@ -4572,7 +4636,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.given = c.fresh();
     // a define_method body of keyword parameters takes the keywords of the method's call (mrbbc_dm_kw, from mrbbc_dm_call)
     std::string kwop = method ? "%4" : "(const long 0)";
-    if (!method && sh.dm_bodies.count(&irep) != 0 && pr.kd != 0) {
+    // and so does any block of keyword parameters that instance_exec runs with keywords (mrbbc_instance_exec_kw); the flag is 0
+    // for any other yield
+    if (!method && pr.kd != 0) {
       kwop = c.fresh();
       c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
     }
@@ -4680,6 +4746,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
       r->rec = "rdata_" + std::to_string(h.begin);
       r->errp = "%" + std::to_string(80000 + h.begin);  // a local of the region's own function (numbered apart from registers)
+      r->ens = h.type == 1;
+      r->tag = std::to_string(h.begin) + "_" + std::to_string(owned.size());
       r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
       r->ctx->given = c.given;
       r->ctx->kdict = c.kdict;
@@ -4818,6 +4886,48 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return best;
   };
+  // several_ensures: each ensure's clause is EXCEPT R(a) at its target, then the clause's code, then the first RAISEIF R(a) past
+  // it (mruby's codegen keeps R(a) for the clause: a construct nested in the clause uses higher registers). The clause is in the
+  // region's parent, whose function holds its records (esave, the root eexc).
+  std::vector<std::pair<std::size_t, std::size_t>> ensure_clauses;  // [target, the end of the RAISEIF) of each ensure
+  for (Region *r : nest ? regions : std::vector<Region *>()) {
+    if (!r->ens) continue;
+    const mrb::Insn *ex = nullptr;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == r->fail) ex = &in;
+    }
+    if (ex == nullptr || ex->op != mrb::OP_EXCEPT) throw std::runtime_error("malformed: an ensure clause of " + fname + " does not start with EXCEPT");
+    r->ereg = ex->args[0];
+    r->elen = ex->len;
+    std::size_t end = 0;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc <= r->fail || r->eraise != 0) continue;
+      if ((in.op == mrb::OP_EXCEPT || in.op == mrb::OP_RAISEIF) && in.args[0] == r->ereg) {
+        if (in.op == mrb::OP_EXCEPT) throw Refused("refused: an ensure clause that reuses its EXCEPT register is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        r->eraise = in.pc;
+        end = in.pc + in.len;
+      }
+    }
+    if (r->eraise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
+    if (region_at(r->eraise) != r->parent || region_at(r->fail) != r->parent) {
+      throw Refused("refused: an ensure clause outside its protected region's parent (pc " + std::to_string(r->fail) + ")");
+    }
+    for (const Region *q : regions) {
+      if (q->begin < end && r->fail < q->end && !(r->fail <= q->begin && q->end <= end) && !(q->begin <= r->fail && end <= q->end)) {
+        throw Refused("refused: a protected region across an ensure clause (pc " + std::to_string(q->begin) + ")");
+      }
+    }
+    ensure_clauses.push_back({r->fail, end});
+    Ctx &pcx = r->parent != nullptr ? *r->parent->ctx : oc;
+    pcx.add_slot("eexc_" + r->tag, kV());
+  }
+  // the ensure (several_ensures) whose clause starts or ends at pc: its EXCEPT or its RAISEIF
+  auto ensure_at = [&](std::size_t pc) -> const Region * {
+    for (const Region *r : regions) {
+      if (r->ens && (r->fail == pc || r->eraise == pc)) return r;
+    }
+    return nullptr;
+  };
   // The code of a rescue clause is [rt, clause_end): for a single rescue, the body's exit jump at re goes past the clause, to
   // the code after the begin block, which is where the clause ends (0 when the body has no such jump, and the clause is not
   // known); with two regions (a rescue inside an ensure), the clause ends at the ensure clause. A bare `raise` in the clause
@@ -4860,6 +4970,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   else if (rescue && !two && !ensure) unknown_rt = rt;
   if (nest) {
     for (const Region *r : regions) {
+      if (r->ens) continue;  // an ensure's clause tracks no $! (it is refused there, see GETGV)
       std::size_t ce = 0;
       for (const mrb::Insn &in : insns) {
         if (in.pc == r->end && in.op == mrb::OP_JMP) ce = jump_target(in, s16(in.args[0]));
@@ -4888,6 +4999,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   };
   auto emit_pops = [](Ctx &c, int n) {
     for (int i = 0; i < n; ++i) c.line("(eval (call void &\"mrbbc_errinfo_pop\"))");
+  };
+  // several_ensures: $! (and a bare raise) in an ensure clause, outside a rescue clause in it, is the pending error, which
+  // the clause does not push: refused
+  auto ensure_errinfo_unknown = [&](std::size_t pc) {
+    for (const auto &e : ensure_clauses) {
+      if (pc < e.first || pc >= e.second) continue;
+      bool rescued = false;
+      for (const Clause &k : clauses) rescued = rescued || (k.rt >= e.first && k.rt <= pc && pc < k.end);
+      if (!rescued) return true;
+    }
+    return false;
   };
   auto clause_starts_at = [&](std::size_t pc) {
     for (const Clause &k : clauses) {
@@ -5030,6 +5152,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
     pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
     pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
+    if (r.ens) {
+      // an ensure's body raised: its error is kept in esave (its exception rooted by eexc) while the clause runs, which is
+      // entered past its EXCEPT with R(a) true; no exit is pending (status 0), and the RAISEIF re-raises it
+      const std::string sp = pc.fresh();
+      pc.line("(let " + sp + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
+      pc.line("(store long " + sp + " (const long 0))");
+      pc.line("(eval (call void &\"mrbbc_ensure_save\" " + pc.reg(r.ereg) + " $\"eexc_" + r.tag + "\" $\"esave_" + r.tag +
+              "\" " + pe + "))");
+      // (the clause's code may start with a region of its own: its protect call, before which "p<pc>" is)
+      std::string into = lbl(r.fail + r.elen);
+      for (const Region *x : regions) {
+        if (x->begin == r.fail + r.elen && x->parent == r.parent) into = "\"p" + std::to_string(x->begin) + "\"";
+      }
+      pc.line("(goto " + into + ")");
+      return;
+    }
     pc.line("(goto " + lbl(r.fail) + ")");
   };
 
@@ -6244,6 +6382,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (n == 0 && in.pc >= unknown_rt) {
             refuse_method(name, "in a rescue clause whose end is not known is not lowered yet");
           }
+          if (n == 0 && ensure_errinfo_unknown(in.pc)) {
+            refuse_method(name, "with no arguments in an ensure clause of a function with several ensures is not lowered yet");
+          }
           if (n == 0 && rescue && clause_end != 0 && in.pc >= rt && in.pc < clause_end && xclause_at(in.pc) == nullptr) {
             // a bare raise in a rescue clause re-raises the rescued error (rerr, the error mrbbc_protect recorded); with two
             // regions the clause's region clears rerr when it starts, and rsave holds the error (the region function has its
@@ -6307,7 +6448,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // instance_exec(args, &blk) of self: the block with self as self (mrbbc_instance_exec); class_eval(&blk) and the others
         // of self with a block that is not a class block (mrbbc_eval_blk_val)
-        if (sh.defined.count(name) == 0 && k == 0 && self_blk &&
+        if (sh.defined.count(name) == 0 && (k == 0 || name == "instance_exec") && self_blk &&
             (name == "instance_exec" || ((name == "class_exec" || name == "module_exec") ||
                                          ((name == "class_eval" || name == "module_eval") && n == 0)))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
@@ -6708,6 +6849,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (in.pc >= unknown_rt) {
             throw Refused("refused: $! in a rescue clause whose end is not known is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
+          if (ensure_errinfo_unknown(in.pc)) {
+            throw Refused("refused: $! in an ensure clause of a function with several ensures is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          }
           c.line("(eval (call void &\"mrbbc_errinfo_get\" " + c.reg(x[0]) + "))");
           break;
         }
@@ -7026,6 +7170,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(eval (call void &\"mrbbc_ensure_enter\" " + c.reg(x[0]) + " $\"rerr\"))");
           else if (in.op == mrb::OP_EXCEPT) c.line("(eval (call void &\"mrbbc_ensure_flag\" " + c.reg(x[0]) + " $\"rerr\"))");
           else c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"rerr\"))");
+        } else if (const Region *er = ensure_at(in.pc); er != nullptr && in.op != mrb::OP_RESCUE) {
+          // several_ensures: the clause is entered here when its body ended or left (R(a) nil, the exit pending in the status
+          // of the region's record), or past this EXCEPT when it raised (emit_protect_nested). Its RAISEIF re-raises the
+          // body's error, and otherwise takes the pending exit (emit_ensure_resume) or goes on.
+          if (in.op == mrb::OP_EXCEPT) {
+            store_tag(c, c.reg(x[0]), kTagNil);
+          } else {
+            c.line("(eval (call void &\"mrbbc_ensure_reraise\" " + c.reg(x[0]) + " $\"esave_" + er->tag + "\"))");
+            c.line("(goto \"eq" + er->tag + "\")");
+            c.body << "  (label \"ec" << er->tag << "\")\n";
+          }
         } else if (nest) {
           // nested mode: the handler of a region is in its parent's function (or in the function), and it reads the shared
           // error record (the $"rerr" token is the region's errp there, see the region functions)
@@ -7185,6 +7340,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         return std::string("\"x") + std::to_string(pc) + "\"";
       };
       dc.body << "  (label " << r.dispatch << ")\n";
+      if (r.ens) {
+        // several_ensures: every exit of the body runs the clause first, its status kept in the record (the fall-out, -1, and
+        // an exit to the clause itself are none), and the clause's RAISEIF takes it here (emit_ensure_resume's labels)
+        dc.line("(goto " + go(r.end) + ")");
+        dc.body << "  (label \"eq" << r.tag << "\")\n";
+      }
       const std::string sp = dc.fresh(), st = dc.fresh(), back = dc.fresh();
       dc.line("(let " + sp + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
       dc.line("(let " + st + " long (load long " + sp + "))");
@@ -7220,15 +7381,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         dc.line("  (return)))");
       }
       const std::string fell = dc.fresh();
+      const std::string after = r.ens ? "\"ec" + r.tag + "\"" : go(r.end);
       dc.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
-      dc.line("(if " + fell + " (then (goto " + go(r.end) + ")))");
+      dc.line("(if " + fell + " (then (goto " + after + ")))");
       for (std::size_t k : r.exits) {
         if (k == r.end) continue;
         const std::string hit = dc.fresh();
         dc.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
         dc.line("(if " + hit + " (then (goto " + go(k) + ")))");
       }
-      dc.line("(goto " + go(r.end) + ")");
+      dc.line("(goto " + after + ")");
     };
     std::vector<Region *> order;
     for (Region *r : regions) {
@@ -7280,6 +7442,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (nest || mixed) {
     for (const Region *ch : regions) {
       if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
+      if (ch->parent == nullptr && ch->ens) fn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     }
   }
   fn << body << ")\n";
@@ -7331,6 +7494,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
+        if (ch->parent == r && ch->ens) rfn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << 352 + kV() << " 8)\n";
       }
     }
     rfn << pre.str();

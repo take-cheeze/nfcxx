@@ -115,6 +115,9 @@ void mrbbc_errinfo_pop(void);
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error);
 void mrbbc_ensure_enter(MV *dst, MrbbcCallError *error);
 void mrbbc_ensure_reraise(const MV *pending, const MrbbcCallError *error);
+/* An ensure of several in one function (mrb_lower.cpp's several_ensures) whose body raised: the error is copied to the ensure's
+ * own record (dst; root holds its exception, a collector root) and flag, the clause's EXCEPT register, is true. */
+void mrbbc_ensure_save(MV *flag, MV *root, MrbbcCallError *dst, const MrbbcCallError *src);
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src);
 /* Class variables (mrb_lower.cpp: GETCV, SETCV and defined?(@@x) through class_variable_defined?): self is the class. */
 void mrbbc_getcv(MV *dst, const MV *self, const char *name);
@@ -441,6 +444,19 @@ void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
 /* then and yield_self (lower_send's then): give the block's value for the receiver. */
 void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk);
+/* instance_exec with keyword arguments (argv[argc+1] is their hash, kw the flag): the block runs and -1 is returned, or, for a
+ * Method of a program method, the number of the method to call with the keywords (mrbbc_user_call_kw). bshapes is the
+ * lowering's mrbbc_blk_shapes. */
+int mrbbc_instance_exec_kw(MV *dst, MV *argv, long argc, const MV *blk, long kw, const char *bshapes);
+/* recv.call(args, **kw) of a block value or a Method: as mrbbc_instance_exec_kw, with the block's own self. */
+int mrbbc_call_kw(MV *dst, MV *argv, long argc, const MV *recv, long kw, const char *bshapes);
+/* Array#sort! of no block (in place; *dst gets the receiver), Array#push(*ary), Kernel#rand (argv[1..argc]) and Array#sample
+ * (argv[1..argc]: none or a count). */
+void mrbbc_ary_sort_bang(MV *dst, const MV *recv);
+void mrbbc_ary_push_splat(MV *dst, const MV *recv, const MV *ary);
+/* class_variable_get (which 0), class_variable_set (1) and class_variable_defined? (2): argv[0] the class, argv[1] the name,
+ * argv[2] the value of set. */
+void mrbbc_cvar_call(MV *dst, const MV *argv, int which);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
@@ -847,6 +863,8 @@ void mrbbc_dm_zsuper(void) __attribute__((noreturn));
 /* obj.singleton_class.alias_method(name, old) of run-time names: an alias among obj's singleton methods (shadow: the names
  * the lowering calls as builtins, refused); dst is the new name's Symbol */
 void mrbbc_remove_singleton(MV *dst, MV *argv, long argc);
+/* obj.singleton_class.prepend(modules): argv[0] obj, argv[1..argc] the modules (an object of a program class); *dst gets obj. */
+void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc);
 void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow);
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk);
 void mrbbc_class_exec(const MV *cls, const MV *blk);

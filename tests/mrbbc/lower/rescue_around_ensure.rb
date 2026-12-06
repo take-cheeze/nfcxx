@@ -3,7 +3,7 @@
 # break and next through the clause with the rescue around; retry of the outer rescue; an else clause; a rescue inside the
 # ensure with the rescue around both; an unmatched outer rescue; two rescues around the ensure; the construct in a method
 # called from another method's ensure-protected body (an ensure inside a rescue inside an ensure; in one method that is two
-# ensures in one catch table, err/ensure_rescue_ensure.rb).
+# ensures in one catch table, ensure_rescue_ensure.rb).
 $log = []
 
 def body_raise(x)

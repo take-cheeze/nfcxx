@@ -1,0 +1,1 @@
+[[1, 2, 3], [1, 2, 3], true, ["apple", "fig", "pear"], [1, 2, 3], [1, 2, 3, 0, 2, 3], 12, [4], [10, 20, 30, 40], [], nil, [], nil, "admin/1", "mod/2", ["u", "pw"], [:c, {guardian: :mod, extra: 2}], [[1, 2], {guardian: :mod, extra: 2}], 0, 2, [:a, :b], false, 5, true]

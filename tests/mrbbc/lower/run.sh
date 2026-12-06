@@ -69,7 +69,11 @@
 # data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
 # module_function in a block, and has no class_exec. instance_exec_block, to_enum_each, setconst_block and
 # singleton_class_calls are CRuby's run too: the pinned mruby has no instance_exec, class_exec or singleton_class, and its
-# Enumerator is not lowered (to_enum's each gives the method's value in both).
+# Enumerator is not lowered (to_enum's each gives the method's value in both). instance_exec_kw and rterr/instance_exec_kw_arity
+# are CRuby's run and error too (instance_exec with keyword arguments), and so are singleton_class_prepend and
+# rterr/singleton_class_prepend_class (the pinned mruby has no singleton_class).
+# core_forms_more, rterr/ary_sample_negative and rterr/cvar_get_bad_name are CRuby's run and errors (the pinned mruby has no
+# Array#sample or class_variable_get, and its rand(2.5) is a Float where CRuby's Kernel#rand truncates the limit).
 # rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
