@@ -1,0 +1,1 @@
+implicit argument passing of super from method defined by define_method() is not supported. Specify all arguments explicitly. (RuntimeError)
