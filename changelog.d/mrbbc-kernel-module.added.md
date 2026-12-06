@@ -1,0 +1,1 @@
+- mrbbc loads Ruby methods into Kernel and exposes the same module through Object.ancestors.

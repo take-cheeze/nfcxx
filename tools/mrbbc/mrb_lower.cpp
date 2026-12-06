@@ -2293,8 +2293,7 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
 // The argument vector and count of a call, as IR operands. A call with n arguments (k keyword pairs at R[a+n+1]) has them in
 // a slot of its own named `key` (self, then the arguments, then the keyword hash), and the count is n. A splat (n = 15: the
 // arguments are the elements of the array in R[a+1]) is built by the runtime: its vector is self then the elements, and the
-// count is the array's length (mrbbc_splat_argv, mrbbc_ary_len). A splat with keyword arguments is not lowered (refused by
-// the caller). `self` is the receiver's operand.
+// count is the array's length. A splat with keywords appends the keyword hash to the vector. `self` is the receiver's operand.
 struct CallArgs {
   std::string argv, argc, kw;
 };
@@ -2384,13 +2383,13 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
     const std::string obj = "newobj" + tag;
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc_splat\" $\"" + obj + "\" " + c.reg(a) + "))");
-    const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, 0);
+    const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
     const std::string id = c.fresh();
     c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + ca.argv + " " + ca.argc + " " + ca.kw + "))");
     const std::string nb = nil_block(c, "newnil" + tag);
     emit_method_branches(c, sh, "initialize", id, c.reg(a), ca.argv, nb, ca.argc, ca.kw);
     if (sh.native_names.count("initialize") != 0)
-      c.line("(eval (call void &\"mrbbc_native_user_call\" " + id + " " + c.reg(a) + " " + ca.argv + " " + nb + " " + ca.argc + "))");
+      emit_native_call(c, id, c.reg(a), ca.argv, nb, ca.argc, ca.kw, k);
     emit_unwind_check(c);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
     return;
@@ -3147,7 +3146,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call)
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
