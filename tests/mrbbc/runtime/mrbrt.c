@@ -1723,12 +1723,12 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     regex_init(obj, argc, kw);
     return -1;
   }
-  if (obj_of(obj)->cls == builtin_cls(BC_RANDOM)) {
-    random_init(obj, argc, kw);  /* Random.new([seed]) */
-    return -1;
-  }
   if (tag_of(obj) == MRBBC_TIME) {
     time_init(obj, argc, kw);
+    return -1;
+  }
+  if (obj_of(obj)->cls == builtin_cls(BC_RANDOM)) {
+    random_init(obj, argc, kw);  /* Random.new([seed]) */
     return -1;
   }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
