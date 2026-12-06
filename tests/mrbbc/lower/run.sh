@@ -59,6 +59,9 @@
 # req and has no Method#parameters).
 # class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 # return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+# clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
+# keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
+# select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
