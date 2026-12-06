@@ -5,12 +5,13 @@
 # operators, conversion operators, nested classes), calls.cpp (std::function callbacks as funcdefs, default arguments),
 # spaces.cpp (nested namespaces, virtual bases), cycles.cpp (garbage collected types), handles.cpp (std::function
 # results and data members, arrays of handles), lists.cpp (list initialization: list constructors and factories from
-# std::initializer_list, std::span and std::vector constructors) and behaviors.cpp (script classes implementing C++
-# interfaces) are built
-# with nfcxx -std=c++26 -freflection once per backend, run, and their output compared with expected.txt and
-# <name>.expected.txt. Each is built twice per backend: with native calls against libangelscript.a, and with
-# -DAS_MAX_PORTABILITY (every registration through the generic calling convention) against libangelscript-portable.a,
-# which has no native calls, so a registration that is not generic fails; the output must be the same.
+# std::initializer_list, std::span and std::vector constructors), behaviors.cpp (script classes implementing C++
+# interfaces) and pointers.cpp (pointer parameters to value types, conversions on free operators, constructors and
+# factories, a virtual base's postfix operators, wide enums, a reference type's opAssign) are built with nfcxx -std=c++26
+# -freflection once per backend, run, and their output compared with expected.txt and <name>.expected.txt. Each is built
+# twice per backend: with native calls against libangelscript.a, and with -DAS_MAX_PORTABILITY (every registration
+# through the generic calling convention) against libangelscript-portable.a, which has no native calls, so a registration
+# that is not generic fails; the output must be the same.
 # docs/notes/reflection.md.
 #   NFCXX_BACKEND=pathb|gcc   (default: pathb and gcc)
 # Needs the AngelScript source from the Ubuntu archive the first time (scripts/setup-angelscript.sh); without it: SKIP.
@@ -26,7 +27,7 @@ for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors; do
+  for prog in game world extras calls spaces cycles handles lists behaviors pointers; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
     if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
