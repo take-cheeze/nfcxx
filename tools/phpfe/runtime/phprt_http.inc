@@ -555,11 +555,16 @@ int64_t phprt_http_respond(int fd, const char *body, size_t len, int status) {
     buf_puts(&b, host);
     buf_puts(&b, "\r\n");
   }
-  time_t now = time(NULL);
-  char d[64];
-  buf_puts(&b, "Date: ");
-  buf_puts(&b, cookie_date((int64_t)now, d, sizeof d));
-  buf_puts(&b, "\r\nConnection: close\r\n");
+  int dated = 0; /* php -S leaves out its Date when the script sent one */
+  for (int i = 0; i < nhttp_hdrs; i++) dated |= hdr_name_is(http_hdrs[i], "Date", 4);
+  if (!dated) {
+    time_t now = time(NULL);
+    char d[64];
+    buf_puts(&b, "Date: ");
+    buf_puts(&b, cookie_date((int64_t)now, d, sizeof d));
+    buf_puts(&b, "\r\n");
+  }
+  buf_puts(&b, "Connection: close\r\n");
   int has_type = 0;
   for (int i = 0; i < nhttp_hdrs; i++) {
     if (hdr_name_is(http_hdrs[i], "Content-Type", 12)) has_type = 1;

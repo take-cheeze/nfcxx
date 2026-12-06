@@ -789,6 +789,16 @@ final class Attribute {
     public function __construct(public int $flags = Attribute::TARGET_ALL) {}
 }
 
+final class ReflectionReference {
+    private function __construct(private string $id) {}
+    public static function fromArrayElement(array $array, int|string $key): ?ReflectionReference {
+        $id = __phprt_ref_id($array, $key);
+        if ($id === false) throw new ReflectionException('Array key not found');
+        return $id === null ? null : new ReflectionReference(sha1($id, true));
+    }
+    public function getId(): string { return $this->id; }
+}
+
 #[Attribute(Attribute::TARGET_METHOD)]
 final class ReturnTypeWillChange { public function __construct() {} }
 

@@ -131,7 +131,10 @@ directory) into one executable, a module each, and writes `files.c`: `phprt_file
 `php_file_ID` under its real path, and `phprt_entry` names the entry. `include`, `require` and their `_once` forms
 resolve the path as PHP does (relative to the working directory, then the including file's directory unless it starts
 with `./` or `../`) and run the compiled file; a file that was not compiled in is php's "Failed to open stream"
-warning (`include`) or error (`require`). `--skip-refused` leaves out the files the front end refuses.
+warning (`include`) or error (`require`), except a file with no PHP code in it (no `<?`), whose text is printed as php
+prints it. `--skip-refused` leaves out the files the front end refuses. A program that writes PHP files and includes
+them (Blade's compiled views) needs them written before the build and compiled in: for Laravel,
+`php artisan view:cache`, then the files of `storage/framework/views` given to the build.
 
 - **Variables.** The top-level code binds its variables by name to the current symbol table (`phprt_global_var`), the
   globals or, for a file included in a function, that function's table: a function that includes files, or uses `$$`,
@@ -147,7 +150,11 @@ Two real programs are the yardstick, built with `--skip-refused --defer-missing 
 Laravel 13 application (about 11000 files; vendor included) whose artisan commands print what php prints (`--version`,
 `list`, `about`, `env`, `route:list`, `config:show`, `event:list`, `schedule:list`, `migrate:status`, `help`;
 `inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress, whose `index.php` prints
-the same "Requirements Not Met" page as `php -n index.php` (no mysqli). Each failure on the way pointed at a missing
+the same "Requirements Not Met" page as `php -n index.php` (no mysqli). Laravel's `public/index.php` under
+`prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
+(cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
+in the database session over encrypted cookies that either server reads. The debug error page (`APP_DEBUG=true`)
+needs `highlight_file`, which the runtime lacks. Each failure on the way pointed at a missing
 piece: the language features (goto, lazy class constants, `instanceof $name`, string offsets), the preludes (SPL,
 Reflection, DateTime, DOM, Random), processes (proc_open), and builtins whose optional parameters were missing.
 
@@ -190,6 +197,9 @@ and exceptions; `phprt_int.h` what the two share.
   come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
   pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
   state is kept by object id in a static array, so `var_dump` shows what php's does.
+- **openssl and xxh** (`phprt_builtins_openssl.inc`, libcrypto): `openssl_encrypt`/`openssl_decrypt` with the AEAD
+  modes, php's IV and key padding and warnings, the cipher lengths, `openssl_digest`, `openssl_random_pseudo_bytes`,
+  `openssl_error_string`; `hash()` knows `xxh32`, `xxh64`, `xxh3` and `xxh128` (libxxhash, header only).
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
   connections and reads each request with http_parser (nodejs/http-parser); a complete request is answered by a
@@ -246,8 +256,12 @@ undefined function" error if it is missing then).
   global variables (the last one first), then for every other object in creation order, as php's shutdown does. php
   also runs a destructor as soon as the last reference to its object goes (`unset($o)`, `$o = null`); here it waits
   for the end.
-- A program is a CLI one: `header()` and `setcookie()` send nothing (after output they warn as php's CLI does), and
-  `headers_list()` is empty.
+- Outside `--serve` a program is a CLI one: `header()` and `setcookie()` send nothing (after output they warn as php's
+  CLI does), and `headers_list()` is empty. Under `--serve`, errors go to stderr as with `display_errors=0`, not
+  into the page as php -S's default shows them.
+- `unset($$name)` empties the variable's slot, which a reference to it (`$b = &$a; unset($$n)` for `a`) shares, where
+  php only unbinds the name. A class constant naming one written after it is evaluated by running the class's
+  initializers again (up to 8 passes), not on its first use.
 - `strtotime` reads absolute dates (`YYYY-MM-DD`, with a time and a zone or `Z`, `@ts`), `now`, `today`,
   `tomorrow`, `yesterday`, `midnight` and relative parts (`+1 day`, `2 weeks ago`, `next month`); other forms give
   false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
@@ -256,7 +270,7 @@ undefined function" error if it is missing then).
 - `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has only the sqlite driver.
   `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
   Windows-1252 (as ISO-8859-1) and ASCII.
-- The `mb_*` functions take UTF-8 only; their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.
+- The `mb_*` functions take UTF-8 (`mb_strlen` and `mb_substr` also a single-byte encoding: `8bit`, `ASCII`, `ISO-8859-1`); their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.
 - `assert()` that fails throws `AssertionError` without php's text of the asserted expression.
 - An anonymous class's name lacks the NUL byte php puts after `@anonymous` (`class@anonymous/path/file.php:3$0`).
 - A generator that is never finished keeps its stack (8 MiB reserved, committed as used) until the program ends.

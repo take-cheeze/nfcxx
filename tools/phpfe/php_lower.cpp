@@ -2023,7 +2023,10 @@ class Fn {
         !is_kind(target_v, "DIM"))
       refuse("a foreach value target of this kind", s.line);
     if (byref && !is_kind(target_v, "VAR")) refuse("foreach by reference into this target", s.line);
-    if (!key.is_null() && !is_kind(key, "VAR")) refuse("a foreach key target other than a variable", s.line);
+    bool key_place = !key.is_null() && !is_kind(key, "VAR");
+    if (key_place && !is_kind(key, "PROP") && !is_kind(key, "DIM") && !is_kind(key, "STATIC_PROP"))
+      refuse("a foreach key target of this kind", s.line);
+    if (key_place && byref) refuse("foreach by reference with this key target", s.line);
     int iter = tmp(), pos = tmp();
     if (byref) {
       const Value &subj = s.get("expr");
@@ -2043,16 +2046,20 @@ class Fn {
     int body_save = ntmp_cur_;
     std::string ltop = label(), lend = label();
     put_label(ltop);
-    std::string kp = key.is_null() ? kNullPV : P(var(*N(key)));
+    // a key into a property or an element: fetched into a temporary, assigned after the value (as php does)
+    int ktmp = key_place ? tmp() : -1;
+    std::string kp = key.is_null() ? kNullPV : key_place ? P(ktmp) : P(var(*N(key)));
     if (byref) {
       branch(call_int("phprt_fe_fetch_ref", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
     } else if (is_kind(target_v, "VAR")) {
       branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
+      if (key_place) assign_to(key, ktmp);
     } else {
       int t = tmp();
       branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(t)}), true, lend);
       if (is_kind(target_v, "ARRAY")) destructure(*N(target_v), t);
       else assign_to(target_v, t);
+      if (key_place) assign_to(key, ktmp);
       ntmp_cur_ = body_save;
     }
     loops_.push_back({lend, ltop, tries_.size()});
@@ -2163,7 +2170,11 @@ class Fn {
 
   void unset_target(const Value &tv, int ln) {
     const Node *t = N(tv);
-    if (t && t->is("VAR")) {
+    if (t && t->is("VAR") && t->get("name").k != Value::Str) {
+      // unset($$name): the variable of the symbol table
+      int x = expr(t->get("name"));
+      call("phprt_symtab_unset", {symtab_ptr(), P(x)});
+    } else if (t && t->is("VAR")) {
       call("phprt_unset_var", {P(var(*t))});
     } else if (t && t->is("DIM") && !t->get("dim").is_null() && is_kind(t->get("expr"), "VAR") &&
                N(t->get("expr"))->get("name").k == Value::Str && N(t->get("expr"))->str("name") == "GLOBALS") {

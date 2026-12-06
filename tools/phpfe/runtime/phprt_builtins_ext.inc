@@ -844,6 +844,7 @@ static int select_keep(PV *v, fd_set *set) {
 }
 
 #include "phprt_builtins_sqlite.inc"
+#include "phprt_builtins_openssl.inc"
 
 int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
@@ -2105,6 +2106,23 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_PHPRT_SQLITE: return sqlite_builtin(r, args, nargs);
-    default: return phprt_reflect_builtin(id, r, args, nargs);
+    case B_PHPRT_REF_ID: {
+      /* ReflectionReference::fromArrayElement: the reference's address as a string, null for a plain value, false
+       * when the key is not there */
+      const PV *a = deref(&args[0]);
+      PV k = norm_key(deref(&args[1]));
+      int64_t e = a->tag == PHP_ARRAY ? arr_find(arr(a), &k) : -1;
+      if (e < 0) set_bool(r, 0);
+      else if (arr(a)->vals[e].tag != PHP_REFERENCE) set_null(r);
+      else {
+        char t[32];
+        snprintf(t, sizeof t, "%p", (void *)ref_of(&arr(a)->vals[e]));
+        set_pstr(r, cstr(t));
+      }
+      return 1;
+    }
+    default:
+      if (openssl_builtin(id, r, args, nargs)) return 1;
+      return phprt_reflect_builtin(id, r, args, nargs);
   }
 }

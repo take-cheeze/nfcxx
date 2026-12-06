@@ -259,6 +259,17 @@ PV *phprt_symtab_place(PV *table, const PV *name) {
   return W(symtab_entry(table_of(table), k->s));
 }
 
+/* unset($$name): the variable is undefined (its slot, which the function's own variable shares, is emptied) */
+void phprt_symtab_unset(PV *table, const PV *name) {
+  PStr *k = to_str(deref(name));
+  PArr *t = table_of(table);
+  int64_t e = arr_find_cstr(t, k->s);
+  if (e < 0) return;
+  PV *slot = &t->vals[e];
+  if (slot->tag == PHP_REFERENCE) memset(&ref_of(slot)->val, 0, sizeof(PV));
+  else memset(slot, 0, sizeof *slot);
+}
+
 PV *phprt_global_place(const PV *key) {
   PStr *k = to_str(deref(key));
   return W(symtab_entry(globals_table(), k->s));
@@ -371,10 +382,45 @@ static const char *include_word(int kind) {
   return w[kind & 3];
 }
 
+/* A file that is not one of the compiled ones but has no PHP code (no "<?") is its text: include prints it, as php
+ * does (Symfony's error page includes its images this way). 1 when PATH is such a file. */
+static int include_text(const char *path) {
+  char cwd[4096], dir[4096];
+  const char *bases[2];
+  int nb = 0;
+  if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "/");
+  bases[nb++] = cwd;
+  if (path[0] != '/' && strncmp(path, "./", 2) != 0 && strncmp(path, "../", 3) != 0)
+    bases[nb++] = dir_of(phprt_file, dir, sizeof dir);
+  for (int i = 0; i < nb; i++) {
+    PStr *p = norm_path(path, bases[i]);
+    FILE *f = fopen(p->s, "rb");
+    if (!f) continue;
+    Buf b = {0};
+    char chunk[65536];
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) buf_put(&b, chunk, (int64_t)n);
+    int is_dir = ferror(f);
+    fclose(f);
+    if (is_dir || (b.n >= 2 && memmem(b.p, (size_t)b.n, "<?", 2))) {
+      free(b.p);
+      return 0;
+    }
+    phprt_out(b.p, b.n);
+    free(b.p);
+    return 1;
+  }
+  return 0;
+}
+
 void phprt_include(PV *dst, const PV *pathv, int kind, PV *symtab, PObj *self, PClass *scope) {
   PStr *path = to_str(deref(pathv));
   PStr *found = NULL;
   PFn fn = path->len ? find_file(path->s, &found) : NULL;
+  if (!fn && path->len && include_text(path->s)) {
+    set_long(W(dst), 1);
+    return;
+  }
   if (!fn) {
     if (path->len == 0) warnf("%s(): Filename cannot be empty", include_word(kind));
     else warnf("%s(%s): Failed to open stream: No such file or directory", include_word(kind), path->s);
@@ -903,6 +949,11 @@ void phprt_class_prop_default(PClass *c, const char *name, const PV *v) {
 
 void phprt_class_init(PClass *c, PFn init) { c->init = init; }
 
+/* A class's constants are evaluated by its init function in the order written; one that names a constant written
+ * later (php evaluates them when first used) reads null while the init runs and asks for another pass (const_retry),
+ * which sees the later ones set. */
+static int init_depth, const_retry;
+
 void phprt_class_ensure(PClass *c) {
   for (; c; c = c->parent) {
     if (c->init_state) continue;
@@ -911,9 +962,17 @@ void phprt_class_ensure(PClass *c) {
     if (c->init) {
       const char *file = phprt_file;
       int line = phprt_line, strict = phprt_strict;
-      PV r = {0};
-      memset(&r, 0, sizeof r);
-      c->init(&r, NULL, 0, NULL, c);
+      int outer_retry = const_retry;
+      init_depth++;
+      for (int pass = 0; pass < 8; pass++) {
+        const_retry = 0;
+        PV r = {0};
+        memset(&r, 0, sizeof r);
+        c->init(&r, NULL, 0, NULL, c);
+        if (!const_retry) break;
+      }
+      init_depth--;
+      const_retry = outer_retry;
       phprt_file = file;
       phprt_line = line;
       phprt_strict = strict;
@@ -1631,6 +1690,11 @@ void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope) {
     fatalf("Error", "Cannot access %s constant %s::%s", vis_word(flags), cls->name->s, name);
   const PV *v = &cls->consts->vals[e];
   if (ref_of(v)->val.tag == PHP_UNDEF) phprt_class_ensure(cls);
+  if (ref_of(v)->val.tag == PHP_UNDEF && init_depth) {
+    const_retry = 1;
+    set_null(W(dst));
+    return;
+  }
   if (ref_of(v)->val.tag == PHP_UNDEF) fatalf("Error", "Cannot use %s::%s before it is evaluated", cls->name->s, name);
   phprt_copy(dst, v);
 }
@@ -2168,7 +2232,7 @@ static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
     const char *s = str(v)->s;
     const char *dc = strstr(s, "::");
     if (dc) {
-      PClass *cls = lookup_class(s, dc - s);
+      PClass *cls = load_class(s, dc - s);
       if (!cls) {
         if (err) fatalf("Error", "Class \"%.*s\" not found", (int)(dc - s), s);
         return 0;
@@ -2220,7 +2284,7 @@ static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err) {
       return 1;
     }
     if (target->tag == PHP_STRING) {
-      PClass *cls = lookup_class(str(target)->s, str(target)->len);
+      PClass *cls = load_class(str(target)->s, str(target)->len);
       if (!cls) {
         if (err) fatalf("Error", "Class \"%s\" not found", str(target)->s);
         return 0;

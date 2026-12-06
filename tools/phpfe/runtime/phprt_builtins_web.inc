@@ -111,6 +111,17 @@ static void ob_push(const PV *cb) {
   else set_null(&l->cb);
 }
 
+/* an mb_* function's encoding argument (at IDX) names a single-byte encoding: its characters are the bytes */
+static int mb_bytewise(PV *args, int nargs, int idx) {
+  if (nargs <= idx || deref(&args[idx])->tag == PHP_NULL) return 0;
+  const char *e = to_str(deref(&args[idx]))->s;
+  static const char *const single[] = {"8bit", "binary", "ascii", "us-ascii", "iso-8859-1", "latin1", "windows-1252",
+                                       "cp1252"};
+  for (size_t i = 0; i < sizeof single / sizeof single[0]; i++)
+    if (!strcasecmp(e, single[i])) return 1;
+  return 0;
+}
+
 static void headers_sent_warning(void) {
   warnf("Cannot modify header information - headers already sent by (output started at %s:%d)", output_file,
         output_line);
@@ -1240,7 +1251,35 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         cb = NULL;
       }
       ob_push(cb);
+      obs[nobs - 1].chunk = nargs > 1 ? get_long(deref(&args[1])) : 0;
       set_bool(r, 1);
+      return 1;
+    }
+    case B_OB_GET_STATUS: {
+      /* the levels as php describes them: name, type (1 user), flags (stdflags, user, started), sizes */
+      int full = nargs > 0 && phprt_truthy(deref(&args[0]));
+      PArr *all = new_arr(nobs + 1);
+      for (int i = full ? 0 : nobs - 1; i >= 0 && i < nobs; i++) {
+        const PV *cb = &obs[i].cb;
+        const char *nm = "default output handler";
+        if (cb->tag == PHP_STRING) nm = str(cb)->s;
+        else if (cb->tag == PHP_OBJECT) nm = "Closure::__invoke";
+        int user = cb->tag != PHP_NULL;
+        PArr *a = new_arr(8);
+        set_pstr(arr_set_cstr(a, "name"), cstr(nm));
+        set_long(arr_set_cstr(a, "type"), user);
+        set_long(arr_set_cstr(a, "flags"), 0x70 | user | ((obs[i].flags & 1) ? 0x1000 : 0));
+        set_long(arr_set_cstr(a, "level"), i);
+        set_long(arr_set_cstr(a, "chunk_size"), obs[i].chunk);
+        set_long(arr_set_cstr(a, "buffer_size"), obs[i].chunk > 1 ? (obs[i].chunk + 4095) / 4096 * 4096 : 16384);
+        set_long(arr_set_cstr(a, "buffer_used"), obs[i].b.n);
+        if (!full) {
+          set_parr(r, a);
+          return 1;
+        }
+        set_parr(arr_append(all), a);
+      }
+      set_parr(r, all);
       return 1;
     }
     case B_OB_GET_CONTENTS:
@@ -1883,18 +1922,23 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       set_bool(r, 1);
       return 1;
     }
-    case B_MB_STRLEN: set_long(r, utf8_len(to_str(deref(&args[0])))); return 1;
+    case B_MB_STRLEN: {
+      PStr *s = to_str(deref(&args[0]));
+      set_long(r, mb_bytewise(args, nargs, 1) ? s->len : utf8_len(s));
+      return 1;
+    }
     case B_MB_STRTOLOWER: set_pstr(r, mb_case(to_str(deref(&args[0])), 0)); return 1;
     case B_MB_STRTOUPPER: set_pstr(r, mb_case(to_str(deref(&args[0])), 1)); return 1;
     case B_MB_SUBSTR: {
       PStr *s = to_str(deref(&args[0]));
-      int64_t n = utf8_len(s), st = get_long(deref(&args[1]));
+      int bytes = mb_bytewise(args, nargs, 3);
+      int64_t n = bytes ? s->len : utf8_len(s), st = get_long(deref(&args[1]));
       if (st < 0) st = n + st < 0 ? 0 : n + st;
       if (st > n) st = n;
       int64_t len = nargs > 2 && deref(&args[2])->tag != PHP_NULL ? get_long(deref(&args[2])) : n - st;
       if (len < 0) len = n - st + len < 0 ? 0 : n - st + len;
       if (st + len > n) len = n - st;
-      int64_t b0 = utf8_offset(s, st), b1 = utf8_offset(s, st + len);
+      int64_t b0 = bytes ? st : utf8_offset(s, st), b1 = bytes ? st + len : utf8_offset(s, st + len);
       set_pstr(r, new_str(s->s + b0, b1 - b0));
       return 1;
     }

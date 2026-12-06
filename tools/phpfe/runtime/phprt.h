@@ -109,6 +109,7 @@ PV *phprt_global_place(const PV *key);
 /* $$name in a function with a symbol table (TABLE; NULL: the file's current one) */
 void phprt_symtab_get(PV *dst, PV *table, const PV *name, int quiet);
 PV *phprt_symtab_place(PV *table, const PV *name);           /* $GLOBALS[KEY] for writing */
+void phprt_symtab_unset(PV *table, const PV *name);          /* unset($$name) */
 void phprt_globals_copy(PV *dst);                /* $GLOBALS read */
 enum { PHPRT_INCLUDE = 0, PHPRT_INCLUDE_ONCE = 1, PHPRT_REQUIRE = 2, PHPRT_REQUIRE_ONCE = 3 };
 void phprt_reg_file(const char *path, PFn fn);  /* the compiled files (build/.../files.c) */
@@ -152,6 +153,7 @@ int phprt_truthy(const PV *v);
 /* isset of a variable: defined and not null. */
 int phprt_isset(const PV *v);
 void phprt_echo(const PV *v);
+void phprt_out(const char *p, int64_t n); /* output (into the output buffers) */
 
 /* Arrays. phprt_array_add appends (KEY NULL) or sets KEY in the array literal at ARR. phprt_dim_w returns the element of
  * CONTAINER at KEY (NULL: a new element at the end) for a write: an undefined or null container becomes an empty array,

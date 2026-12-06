@@ -1,7 +1,7 @@
 <?php
 // Writes php_constants.inc (see its header) from the php CLI that runs this: php tools/phpfe/gen_constants.php > tools/phpfe/php_constants.inc
 $exts = ['Core', 'date', 'pcre', 'filter', 'hash', 'json', 'random', 'standard', 'mbstring', 'ctype', 'tokenizer', 'libxml', 'dom',
-    'iconv'];
+    'iconv', 'openssl'];
 // paths and build settings of the php that runs this, not of the compiled program
 $skip = ['PHP_BINARY', 'DEFAULT_INCLUDE_PATH', 'PEAR_INSTALL_DIR', 'PEAR_EXTENSION_DIR', 'PHP_EXTENSION_DIR', 'PHP_PREFIX',
     'PHP_BINDIR', 'PHP_LIBDIR', 'PHP_DATADIR', 'PHP_SYSCONFDIR', 'PHP_LOCALSTATEDIR', 'PHP_CONFIG_FILE_PATH',

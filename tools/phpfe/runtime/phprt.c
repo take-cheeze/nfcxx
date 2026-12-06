@@ -1349,6 +1349,7 @@ typedef struct {
   Buf b;
   PV cb;     /* ob_start's callback, or null */
   int flags; /* PHP_OUTPUT_HANDLER_STARTED once the callback has seen a chunk */
+  int64_t chunk; /* ob_start's chunk size (ob_get_status) */
 } ObLevel;
 static ObLevel *obs;
 static int nobs, capobs;

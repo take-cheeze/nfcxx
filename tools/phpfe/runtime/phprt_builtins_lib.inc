@@ -202,6 +202,30 @@ static uint32_t crc32_of(const unsigned char *d, size_t n) {
   return ~c;
 }
 
+/* hash()'s xxh32, xxh64, xxh3 and xxh128 (libxxhash, header only), seed 0, in their canonical byte order: the
+ * digest's length, or 0 for another name */
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+static int xxh_digest(const char *algo, const char *p, size_t n, unsigned char *d) {
+  if (!strcasecmp(algo, "xxh32")) {
+    XXH32_canonicalFromHash((XXH32_canonical_t *)d, XXH32(p, n, 0));
+    return 4;
+  }
+  if (!strcasecmp(algo, "xxh64")) {
+    XXH64_canonicalFromHash((XXH64_canonical_t *)d, XXH64(p, n, 0));
+    return 8;
+  }
+  if (!strcasecmp(algo, "xxh3")) {
+    XXH64_canonicalFromHash((XXH64_canonical_t *)d, XXH3_64bits(p, n));
+    return 8;
+  }
+  if (!strcasecmp(algo, "xxh128")) {
+    XXH128_canonicalFromHash((XXH128_canonical_t *)d, XXH3_128bits(p, n));
+    return 16;
+  }
+  return 0;
+}
+
 static void digest_result(PV *r, const unsigned char *d, int n, int raw) {
   if (raw) set_pstr(r, new_str((const char *)d, n));
   else set_pstr(r, hex_of(d, n));
@@ -714,6 +738,8 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
         uint32_t c = crc32_of(p, (size_t)s->len);
         unsigned char be[4] = {(unsigned char)(c >> 24), (unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c};
         digest_result(r, be, 4, raw);
+      } else if (xxh_digest(algo->s, s->s, (size_t)s->len, d) > 0) {
+        digest_result(r, d, xxh_digest(algo->s, s->s, (size_t)s->len, d), raw);
       } else {
         fatalf("ValueError", "hash(): Argument #1 ($algo) must be a valid hashing algorithm");
       }
