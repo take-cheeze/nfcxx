@@ -113,7 +113,9 @@ void phprt_symtab_add(PV *table, const char *name, PV *place) {
   if (t->tag != PHP_ARRAY) phprt_new_array(t);
   PV *slot = arr_set_cstr(arr(t), name);
   memset(slot, 0, sizeof *slot);
+  int unset = W(place)->tag == PHP_UNDEF;
   phprt_assign_ref(slot, place); /* the table's entry is the variable itself */
+  if (unset) ref_of(place)->val.tag = PHP_UNDEF; /* still not set (compact, extract, get_defined_vars see it) */
 }
 
 static PArr *table_of(PV *table) {
@@ -127,12 +129,109 @@ void phprt_symtab_get(PV *dst, PV *table, const PV *name, int quiet) {
   PArr *t = table_of(table);
   PStr *k = to_str(deref(name));
   int64_t e = arr_find_cstr(t, k->s);
-  if (e < 0 || deref(&t->vals[e])->tag == PHP_UNDEF) {
+  if (e < 0 || W(&t->vals[e])->tag == PHP_UNDEF) {
     if (!quiet) warnf("Undefined variable $%s", k->s);
     set_null(W(dst));
     return;
   }
   phprt_copy(dst, deref(&t->vals[e]));
+}
+
+static void compact_name(PArr *out, PArr *t, const PV *v0, int depth) {
+  const PV *v = deref(v0);
+  if (v->tag == PHP_ARRAY) {
+    if (depth > 64) return;
+    PArr *a = arr(v);
+    for (int64_t e = 0; e < a->n; e++)
+      if (a->vals[e].tag != PHP_UNDEF) compact_name(out, t, &a->vals[e], depth + 1);
+    return;
+  }
+  PStr *k = to_str(v);
+  int64_t e = arr_find_cstr(t, k->s);
+  if (e < 0 || W(&t->vals[e])->tag == PHP_UNDEF) {
+    warnf("compact(): Undefined variable $%s", k->s);
+    return;
+  }
+  *arr_set_cstr(out, k->s) = pv_copy(deref(&t->vals[e]));
+}
+
+/* compact('a', ['b', 'c']): an array of the variables named */
+void phprt_compact(PV *dst, PV *table, PV *args, int nargs) {
+  PArr *t = table_of(table), *out = new_arr(nargs + 1);
+  for (int i = 0; i < nargs; i++) compact_name(out, t, &args[i], 0);
+  set_parr(W(dst), out);
+}
+
+static int valid_var_name(const PStr *k) {
+  if (!k->len) return 0;
+  unsigned char c = (unsigned char)k->s[0];
+  if (!(c == '_' || isalpha(c) || c >= 0x80)) return 0;
+  for (int64_t i = 1; i < k->len; i++) {
+    c = (unsigned char)k->s[i];
+    if (!(c == '_' || isalnum(c) || c >= 0x80)) return 0;
+  }
+  return 1;
+}
+
+/* extract($array, $flags = EXTR_OVERWRITE, $prefix = ""): EXTR_OVERWRITE, EXTR_SKIP, EXTR_PREFIX_SAME,
+ * EXTR_PREFIX_ALL, EXTR_IF_EXISTS and EXTR_REFS; the number of variables set */
+void phprt_extract(PV *dst, PV *table, PV *args, int nargs) {
+  if (nargs < 1) phprt_fatal("ArgumentCountError", "extract() expects at least 1 argument, 0 given");
+  PV *src = &args[0];
+  const PV *a0 = deref(src);
+  if (a0->tag != PHP_ARRAY)
+    fatalf("TypeError", "extract(): Argument #1 ($array) must be of type array, %s given", type_name(a0));
+  int64_t flags = nargs > 1 ? get_long(deref(&args[1])) : 0;
+  int refs = (flags & 256) != 0;
+  flags &= 255;
+  PStr *prefix = nargs > 2 ? to_str(deref(&args[2])) : NULL;
+  if ((flags == 2 || flags == 3) && nargs < 3) phprt_fatal("ArgumentCountError", "extract(): Argument #3 ($prefix) is required when using this extract type");
+  PArr *t = table_of(table), *a = arr(a0);
+  int64_t count = 0;
+  for (int64_t e = 0; e < a->n; e++) {
+    if (a->vals[e].tag == PHP_UNDEF) continue;
+    PStr *k = a->keys[e].tag == PHP_STRING ? str(&a->keys[e]) : NULL;
+    int64_t f = k ? arr_find_cstr(t, k->s) : -1;
+    int exists = f >= 0 && W(&t->vals[f])->tag != PHP_UNDEF;
+    PStr *name = k;
+    switch (flags) {
+      case 1: if (exists) continue; break;                 /* EXTR_SKIP */
+      case 2: if (exists) name = NULL; break;              /* EXTR_PREFIX_SAME */
+      case 3: name = NULL; break;                          /* EXTR_PREFIX_ALL */
+      case 6: if (!exists) continue; break;                /* EXTR_IF_EXISTS */
+      default: break;
+    }
+    if (!name && (flags == 2 || flags == 3)) {
+      PStr *ks = to_str(&a->keys[e]);
+      Buf b = {0};
+      buf_put(&b, prefix->s, prefix->len);
+      buf_puts(&b, "_");
+      buf_put(&b, ks->s, ks->len);
+      name = buf_str(&b);
+    }
+    if (!name || !valid_var_name(name) || !strcmp(name->s, "this")) continue;
+    PV *slot = symtab_entry(t, name->s);
+    if (refs) {
+      PArr *w = separate(W(src));
+      phprt_assign_ref(slot, &w->vals[e]);
+      a = w;
+    } else {
+      phprt_assign(slot, deref(&a->vals[e]));
+    }
+    count++;
+  }
+  set_long(W(dst), count);
+}
+
+/* get_defined_vars(): the variables that are set, by name */
+void phprt_get_defined_vars(PV *dst, PV *table, PV *args, int nargs) {
+  (void)args, (void)nargs;
+  PArr *t = table_of(table), *out = new_arr(t->n + 1);
+  for (int64_t e = 0; e < t->n; e++) {
+    if (W(&t->vals[e])->tag == PHP_UNDEF) continue;
+    *arr_lookup_w(out, &t->keys[e]) = pv_copy(&t->vals[e]);
+  }
+  set_parr(W(dst), out);
 }
 
 PV *phprt_symtab_place(PV *table, const PV *name) {
@@ -2264,6 +2363,7 @@ void phprt_shutdown(void) {
     }
   }
   while (next < ndtor_objs) destruct(dtor_objs[next++]);
+  phprt_ob_end_all();
 }
 
 static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
@@ -2271,6 +2371,7 @@ static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *cal
 static void uncaught(PObj *o) {
   if (phprt_user_exception(o)) {
     phprt_shutdown_functions();
+    phprt_ob_end_all();
     fflush(stdout);
     exit(255);
   }
@@ -2287,6 +2388,7 @@ static void uncaught(PObj *o) {
           (long long)get_long(&line));
   /* php runs the shutdown functions after a fatal error, but no destructor */
   phprt_shutdown_functions();
+  phprt_ob_end_all();
   fflush(stdout);
   exit(255);
 }
@@ -2601,6 +2703,7 @@ static void init_constants(void) {
 void phprt_init(void) {
   init_builtins();
   init_constants();
+  phprt_init_std_streams();
 }
 
 #include "phprt_gen.inc"

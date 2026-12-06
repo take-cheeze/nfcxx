@@ -47,6 +47,13 @@ void warnf(const char *fmt, ...) {
   va_end(ap);
 }
 
+void noticef(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  report(8, "Notice", fmt, ap);
+  va_end(ap);
+}
+
 void deprecatedf(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -75,6 +82,7 @@ const char *type_name(const PV *v) {
     case PHP_STRING: return "string";
     case PHP_ARRAY: return "array";
     case PHP_OBJECT: return obj(v)->cls->name->s;
+    case PHP_RESOURCE: return "resource";
     default: return "unknown";
   }
 }
@@ -656,6 +664,7 @@ PStr *to_str(const PV *v0) {
     case PHP_DOUBLE: fmt_double(dbl(v), 14, 0, buf); return cstr(buf);
     case PHP_ARRAY: warnf("Array to string conversion"); return cstr("Array");
     case PHP_OBJECT: return obj_to_str(obj(v));
+    case PHP_RESOURCE: snprintf(buf, sizeof buf, "Resource id #%lld", (long long)res_of(v)->id); return cstr(buf);
     default: phprt_fatal("Error", "unknown value");
   }
 }
@@ -764,6 +773,7 @@ int64_t get_long(const PV *v0) {
     }
     case PHP_ARRAY: return arr(v)->n ? 1 : 0;
     case PHP_OBJECT: warnf("Object of class %s could not be converted to int", obj(v)->cls->name->s); return 1;
+    case PHP_RESOURCE: return res_of(v)->id;
     default: return 0;
   }
 }
@@ -783,6 +793,7 @@ double get_double(const PV *v0) {
     }
     case PHP_ARRAY: return arr(v)->n ? 1 : 0;
     case PHP_OBJECT: warnf("Object of class %s could not be converted to float", obj(v)->cls->name->s); return 1;
+    case PHP_RESOURCE: return (double)res_of(v)->id;
     default: return 0;
   }
 }
@@ -796,6 +807,7 @@ int phprt_truthy(const PV *v0) {
     case PHP_STRING: return !(str(v)->len == 0 || (str(v)->len == 1 && str(v)->s[0] == '0'));
     case PHP_ARRAY: return arr(v)->n > 0;
     case PHP_OBJECT: return 1;
+    case PHP_RESOURCE: return 1;
     default: return 0;
   }
 }
@@ -855,6 +867,13 @@ int compare(const PV *a0, const PV *b0) {
     } else c = 1;
     return sign * c;
   }
+  if (ta == PHP_RESOURCE || tb == PHP_RESOURCE) {
+    /* a resource compares as its id */
+    PV x = *a, y = *b;
+    if (ta == PHP_RESOURCE) set_long(&x, res_of(a)->id);
+    if (tb == PHP_RESOURCE) set_long(&y, res_of(b)->id);
+    return compare(&x, &y);
+  }
   if (ta == PHP_LONG && tb == PHP_LONG) return a->v == b->v ? 0 : a->v < b->v ? -1 : 1;
   if ((ta == PHP_LONG || ta == PHP_DOUBLE) && (tb == PHP_LONG || tb == PHP_DOUBLE)) return cmp_d(num_d(a), num_d(b));
   if (ta == PHP_ARRAY && tb == PHP_ARRAY) return cmp_arrays(arr(a), arr(b));
@@ -898,6 +917,7 @@ int identical(const PV *a0, const PV *b0) {
       return 1;
     }
     case PHP_OBJECT: return obj(a) == obj(b);
+    case PHP_RESOURCE: return res_of(a) == res_of(b);
     default: return 1;
   }
 }
@@ -1170,9 +1190,35 @@ void phprt_incdec(int op, PV *var, PV *dst) {
   }
 }
 
+/* All of the program's output: into the innermost output buffer (ob_start), else to stdout. */
+typedef struct {
+  Buf b;
+  PV cb;     /* ob_start's callback, or null */
+  int flags; /* PHP_OUTPUT_HANDLER_STARTED once the callback has seen a chunk */
+} ObLevel;
+static ObLevel *obs;
+static int nobs, capobs;
+int phprt_output_started;           /* headers_sent() */
+static const char *output_file = ""; /* where the first byte went out */
+static int output_line;
+
+void phprt_out(const char *p, int64_t n) {
+  if (n <= 0) return;
+  if (nobs) {
+    buf_put(&obs[nobs - 1].b, p, n);
+    return;
+  }
+  if (!phprt_output_started) {
+    phprt_output_started = 1;
+    output_file = phprt_file ? phprt_file : "";
+    output_line = phprt_line;
+  }
+  fwrite(p, 1, (size_t)n, stdout);
+}
+
 void phprt_echo(const PV *v) {
   PStr *s = to_str(v);
-  fwrite(s->s, 1, (size_t)s->len, stdout);
+  phprt_out(s->s, s->len);
 }
 
 /* ---------------------------------------------------------------- calls */
@@ -1326,6 +1372,7 @@ static void var_export(Buf *b, const PV *v0, int level) {
   const PV *v = deref(v0);
   char tmp[64];
   switch (v->tag) {
+    case PHP_RESOURCE: warnf("var_export does not handle resources"); buf_puts(b, "NULL"); break;
     case PHP_NULL: buf_puts(b, "NULL"); break;
     case PHP_FALSE: buf_puts(b, "false"); break;
     case PHP_TRUE: buf_puts(b, "true"); break;
@@ -1419,6 +1466,10 @@ static void var_dump(Buf *b, const PV *v0, int indent) {
   if (indent > 0 && v0->tag == PHP_REFERENCE && ref_of(v0)->rc > 1) buf_puts(b, "&");
   switch (v->tag) {
     case PHP_NULL: buf_puts(b, "NULL\n"); break;
+    case PHP_RESOURCE:
+      snprintf(tmp, sizeof tmp, "resource(%lld) of type (%s)\n", (long long)res_of(v)->id, res_of(v)->type);
+      buf_puts(b, tmp);
+      break;
     case PHP_FALSE: buf_puts(b, "bool(false)\n"); break;
     case PHP_TRUE: buf_puts(b, "bool(true)\n"); break;
     case PHP_LONG: snprintf(tmp, sizeof tmp, "int(%lld)\n", (long long)v->v); buf_puts(b, tmp); break;
@@ -1806,11 +1857,13 @@ void builtin_call(int id, PV *ret, PV *args, int nargs) {
 }
 
 static int lib_builtin(int id, PV *r, PV *args, int nargs);
+static int web_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_json.inc"
 #include "phprt_builtins_pcre.inc"
 #include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
 #include "phprt_builtins_lib.inc"
+#include "phprt_builtins_web.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r;
@@ -1950,8 +2003,9 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       break;
     }
     case B_GETTYPE: {
-      static const char *names[] = {"NULL", "NULL", "boolean", "boolean", "integer", "double", "string", "array", "object"};
-      set_pstr(&r, cstr(names[deref(&args[0])->tag]));
+      static const char *names[] = {"NULL", "NULL", "boolean", "boolean", "integer", "double", "string", "array", "object", "resource"};
+      const PV *gv = deref(&args[0]);
+      set_pstr(&r, cstr(gv->tag == PHP_RESOURCE && res_of(gv)->closed ? "resource (closed)" : names[gv->tag]));
       break;
     }
     case B_VAR_EXPORT: {
@@ -1960,7 +2014,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       if (nargs > 1 && phprt_truthy(&args[1])) {
         set_pstr(&r, buf_str(&b));
       } else {
-        fwrite(b.p, 1, (size_t)b.n, stdout);
+        phprt_out(b.p, b.n);
         free(b.p);
       }
       break;
@@ -1969,7 +2023,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       for (int i = 0; i < nargs; i++) {
         Buf b = {0};
         var_dump(&b, &args[i], 0);
-        fwrite(b.p, 1, (size_t)b.n, stdout);
+        phprt_out(b.p, b.n);
         free(b.p);
       }
       break;
@@ -1977,7 +2031,11 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       Buf b = {0};
       buf_put(&b, "", 0);
       print_r(&b, &args[0], 0);
-      fwrite(b.p, 1, (size_t)b.n, stdout);
+      if (nargs > 1 && phprt_truthy(&args[1])) {
+        set_pstr(&r, buf_str(&b));
+        break;
+      }
+      phprt_out(b.p, b.n);
       free(b.p);
       set_bool(&r, 1);
       break;
@@ -2199,7 +2257,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_SPRINTF: set_pstr(&r, format(args, nargs, "sprintf")); break;
     case B_PRINTF: {
       PStr *s = format(args, nargs, "printf");
-      fwrite(s->s, 1, (size_t)s->len, stdout);
+      phprt_out(s->s, s->len);
       set_long(&r, s->len);
       break;
     }
