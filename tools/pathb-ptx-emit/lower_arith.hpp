@@ -90,6 +90,16 @@ class FnCtx {
   std::set<std::string> shared_regs;
   // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
   std::string shared_access(const std::string &areg);
+  // the registers that hold a generic address of the frame (a slot, and offsets and casts of it) => the register of the
+  // same address in the local state space, computed beside it from spl: a load or store through one is ld.local or
+  // st.local of that address, as nvcc's accesses of a local array (ptxas then knows the access is the thread's own memory,
+  // LDL/STL with an immediate offset, and not a generic one that may be shared or global)
+  std::map<std::string, std::string> local_regs;
+  std::string spl;  // the PTX register holding the frame's local-space address ("" when the frame is not set up)
+  // [local-state address] of a generic register in local_regs, or ""
+  std::string local_access(const std::string &areg);
+  // ".shared" or ".local" with its converted address in at, or "" with at the generic [areg]
+  std::string space_of(const std::string &areg, std::string &at);
   // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
   std::map<std::string, std::pair<std::string, long long>> param_addr;

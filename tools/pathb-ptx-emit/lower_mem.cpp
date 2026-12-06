@@ -22,6 +22,24 @@ std::string FnCtx::shared_access(const std::string &areg) {
   return "[" + s + "]";
 }
 
+std::string FnCtx::local_access(const std::string &areg) {
+  auto it = local_regs.find(areg);
+  return it == local_regs.end() ? "" : "[" + it->second + "]";
+}
+
+std::string FnCtx::space_of(const std::string &areg, std::string &at) {
+  if (std::string sh = shared_access(areg); !sh.empty()) {
+    at = sh;
+    return ".shared";
+  }
+  if (std::string lo = local_access(areg); !lo.empty()) {
+    at = lo;
+    return ".local";
+  }
+  at = "[" + areg + "]";
+  return "";
+}
+
 const RegInfo *FnCtx::promoted_slot(const Node &addr) const {
   if (!(addr.kind == Node::Sym && addr.sig == '$')) return nullptr;
   auto it = promoted.find(addr.text);
@@ -165,8 +183,9 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     } else {
       std::string areg = reg_of(addr.text, addr.ty);
       if (g_local_trace && frame_origin.count(areg)) emit("// frame " + frame_origin[areg] + " load");
-      if (std::string sh = shared_access(areg); !sh.empty()) emit("ld.shared." + mem_type(ty) + " " + dest + ", " + sh + ";");
-      else emit("ld." + mem_type(ty) + " " + dest + ", [" + areg + "];");
+      std::string at_;
+      const std::string sp_ = space_of(areg, at_);
+      emit("ld" + sp_ + "." + mem_type(ty) + " " + dest + ", " + at_ + ";");
     }
     return true;
   }
@@ -189,6 +208,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     emit("mov.u64 " + dest + ", " + reg_of(v.text, v.ty) + ";");
     if (auto pa = param_addr.find(reg_of(v.text, v.ty)); pa != param_addr.end()) param_addr[dest] = pa->second;
     if (shared_regs.count(reg_of(v.text, v.ty))) shared_regs.insert(dest);
+    if (auto lt = local_regs.find(reg_of(v.text, v.ty)); lt != local_regs.end()) local_regs[dest] = lt->second;
     return true;
   }
   if (h == "offset") {
@@ -203,6 +223,11 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (auto pa = param_addr.find(breg0); pa != param_addr.end())
       param_addr[dest] = {pa->second.first, pa->second.second + static_cast<long long>(n)};
     if (shared_regs.count(breg0)) shared_regs.insert(dest);
+    if (auto lt = local_regs.find(breg0); lt != local_regs.end()) {
+      std::string tl = fresh("rd");
+      emit("add.s64 " + tl + ", " + lt->second + ", " + i128_text(n) + ";");
+      local_regs[dest] = tl;
+    }
     return true;
   }
   if (h == "index") {
@@ -228,6 +253,13 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     }
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
     if (shared_regs.count(breg)) shared_regs.insert(dest);
+    if (auto lt = local_regs.find(breg); lt != local_regs.end()) {
+      // the same element of the local address: dest - breg is the byte offset the lines above computed
+      std::string d = fresh("rd"), tl = fresh("rd");
+      emit("sub.s64 " + d + ", " + dest + ", " + breg + ";");
+      emit("add.s64 " + tl + ", " + lt->second + ", " + d + ";");
+      local_regs[dest] = tl;
+    }
     return true;
   }
   if (h == "pdiff") {
@@ -294,8 +326,9 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
     } else {
       std::string areg = reg_of(addr.text, addr.ty);
       if (g_local_trace && frame_origin.count(areg)) emit("// frame " + frame_origin[areg] + " store");
-      if (std::string sh = shared_access(areg); !sh.empty()) emit("st.shared." + mem_type(ty) + " " + sh + ", " + reg_of(val.text, ty) + ";");
-      else emit("st." + mem_type(ty) + " [" + areg + "], " + reg_of(val.text, ty) + ";");
+      std::string at_;
+      const std::string sp_ = space_of(areg, at_);
+      emit("st" + sp_ + "." + mem_type(ty) + " " + at_ + ", " + reg_of(val.text, ty) + ";");
     }
     return true;
   }

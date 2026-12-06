@@ -165,7 +165,12 @@ placeholders, and each device module is registered with the runtime.
   moves 4-byte words four or two at a time (`ld.v4.b32`, `st.v2.b32`) when the memory side's alignment allows it, and
   a copy of a 16-byte aligned type (`int4`) between memory is `ld.v2.u64`. Frame slots of 16 bytes or more are 16-byte
   aligned for it: `ggml_cuda_memcpy_1<16>` copies a local `half2[4]` as an `int4`, which nvcc keeps in registers.
-  `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+  A copy of an object of 2-byte alignment (a `half`, or the temporaries of the device prelude's half arithmetic) moves
+  16-bit words through its field registers. `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+- **Frame accesses are `.local`**: the frame pointer is generic (`cvta.local` of `__local_depot`, for the addresses that
+  are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
+  computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
+  nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
 - **Compile time.** The driver passes the kernel list to the IR passes (`pathb-ir-opt.rb --kernel-roots=<dev>.kernels`):
   the functions the kernels do not reach are dropped before the inliner and again after it, with every global and data
   object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch

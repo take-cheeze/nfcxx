@@ -459,8 +459,9 @@ void Fn::compile() {
   sp_set_ = frame_ > 0 || printf_in_body || g_inline_device;
   if (sp_set_) {
     sp = fresh("rd");
-    prologue_.push_back("mov.u64 " + sp + ", __local_depot" + std::to_string(index_) + ";");
-    prologue_.push_back("cvta.local.u64 " + sp + ", " + sp + ";");
+    spl = fresh("rd");
+    prologue_.push_back("mov.u64 " + spl + ", __local_depot" + std::to_string(index_) + ";");
+    prologue_.push_back("cvta.local.u64 " + sp + ", " + spl + ";");
   }
   for (size_t k = 0; k < params.size(); k++) {
     const Ty ty = params[k];
@@ -586,12 +587,16 @@ void Fn::stmt(const Node &s) {
     }
     std::string dest = ir_reg(at(s, 1).text, ty);
     add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
+    local_regs.erase(dest);
     rval(at(s, 3), dest, ty);
     canon(dest, ty);
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && shared_regs.count(regs.at(at(s, 3).text).ptx))
       shared_regs.insert(dest);
+    if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && local_regs.count(regs.at(at(s, 3).text).ptx))
+      local_regs[dest] = local_regs.at(regs.at(at(s, 3).text).ptx);
     // a register a set changes later (a merge of an if, a loop-carried value) may hold another address: generic
     if (shared_regs.count(dest) && set_target(at(s, 1).text)) shared_regs.erase(dest);
+    if (local_regs.count(dest) && set_target(at(s, 1).text)) local_regs.erase(dest);
     // an integer operation on constants: its register is known constant (an index of a per-thread array, see token_rhs)
     auto const_operand = [&](const Node &o, long long &k) {
       i128 lit = 0;
@@ -703,9 +708,11 @@ void Fn::stmt(const Node &s) {
         std::string t = fresh(piece_reg(static_cast<int>(w)));  // the register that holds a word of this size
         const std::string ty = "u" + std::to_string(w * 8);
         if (g_local_trace && frame_origin.count(sr)) emit("// frame " + frame_origin[sr] + " load");
-        emit("ld." + ty + " " + t + ", [" + sr + "+" + std::to_string(off) + "];");
+        std::string sa, da;
+        const std::string ss = space_of(sr, sa), ds = space_of(dr, da);
+        emit("ld" + ss + "." + ty + " " + t + ", [" + sa.substr(1, sa.size() - 2) + "+" + std::to_string(off) + "];");
         if (g_local_trace && frame_origin.count(dr)) emit("// frame " + frame_origin[dr] + " store");
-        emit("st." + ty + " [" + dr + "+" + std::to_string(off) + "], " + t + ";");
+        emit("st" + ds + "." + ty + " [" + da.substr(1, da.size() - 2) + "+" + std::to_string(off) + "], " + t + ";");
       }
     }
   } else if (h == "if") {
@@ -1867,9 +1874,11 @@ std::vector<const Node *> Fn::body_forms(const Fn *f, std::unique_ptr<Node> &hol
   return body;
 }
 
-// The width of the words a copy of n bytes moves, given the object's alignment: 4, or 0 when it does not divide.
+// The width of the words a copy of n bytes moves, given the object's alignment: 4, else 2 (a half, or a struct of
+// halves: copy_words moves it as 16-bit accesses), or 0 when neither divides.
 long long copy_word(long long n, long long typed) {
-  return n > 0 && n % 4 == 0 && typed >= 4 ? 4 : 0;
+  if (n > 0 && n % 4 == 0 && typed >= 4) return 4;
+  return n > 0 && n % 2 == 0 && typed >= 2 ? 2 : 0;
 }
 
 // A use the alias scan does not take: the struct stays in memory.
