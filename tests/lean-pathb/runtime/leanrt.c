@@ -101,9 +101,10 @@ static int64_t str_len(LO w) { return ((Str *)(uintptr_t)w)->len; }
  * the current page goes back on that head, one freed into another page goes on that page's list, and the page joins
  * the class's queue of pages with free cells once a quarter of its cells are free (a page with only a cell or two
  * free would make the inline pop miss again at once). When the head runs dry, allocation takes the next queued page,
- * or a fresh one. Reuse therefore stays within a page at a time. Up to CELL_HOT_FREES cells of other pages still go
- * on the head between two refills, so a cell freed and allocated again at once (a path copied by a persistent
- * update) comes back while it is in the cache, as with one list. One global list per size (the earlier scheme) handed out
+ * or a fresh one. Reuse therefore stays within a page at a time. CELL_HOT_FREES cells of other pages may still go
+ * on the head between two refills (a cell freed and allocated again at once then comes back while it is in the
+ * cache, as with one list); it is 0 by default, since the lowered code now frees most cells right where they die and
+ * the self-hosted checker ran 4-5% faster, on one large file and on four, with every foreign cell sent home. One global list per size (the earlier scheme) handed out
  * the cells of a large structure freed in one sweep in that sweep's order, scattered over the whole heap, and every
  * later pass over new data missed the cache: the self-hosted nfcxx_ir checked six large IR files in 1.6x the time
  * the six took one by one. */
@@ -135,7 +136,7 @@ typedef struct CellClass {
   int64_t head_frees;          /* cells of other pages pushed on the head since it was last empty */
 } CellClass;
 #ifndef CELL_HOT_FREES
-#define CELL_HOT_FREES 1024
+#define CELL_HOT_FREES 0
 #endif
 static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1], g_class_str[1];
 
