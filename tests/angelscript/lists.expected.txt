@@ -1,0 +1,26 @@
+registration failures: 0
+Poly: void $list(int&in) { repeat int }
+Words: void $list(int&in) { repeat string }
+Path: void $list(int&in) { repeat Point }
+Bytes: void $list(int&in) { repeat int8 }
+Palette: void $list(int&in) { repeat Color }
+Shape: void $list(int&in) { repeat Poly }
+Bag: Bag@ $list(int&in) { repeat double }
+Crowd: Crowd@ $list(int&in) { repeat Crowd@ }
+script: poly: 4 values, sum 10, third 3, total 10
+script: empty poly: 0
+script: sixteen: sum 136
+script: words: lists of strings
+script: path of default points: 0
+script: walk: 11
+script: bytes: 102
+script: palette: 3 blue, 1 red
+script: shape: 4 parts, total 21
+script: bag: 3 values, sum 6.75
+script: empty bag: 0
+script: crowd: 3 members, x has 1
+void too_long(): more than 16 values in a list for a std::initializer_list constructor
+host: kept has 3 values, sum 60
+host: after a full cycle: bags=0 crowds=0
+host: after shutdown: bags=0 crowds=0
+OK
