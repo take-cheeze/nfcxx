@@ -155,6 +155,14 @@ At the pin (05331c6): 176 native methods, 38 Ruby files, 27 refusals in 22 of 48
 `find_index` with a block, 8 for block parameters (`&b`: Array#sort and sort!, StringIO#each and StringIO.open), `$stderr`,
 and `to_enum` (StringIO#each without a block). All of them are lowered now: 0 refusals in 4806 functions.
 
+`to_enum(name = :each, *args)` and `enum_for` of self, without a block and in a program that defines neither, are the
+Array of the values the program method yields (`mrbbc_to_enum`: the method is called at once with a collector block, a
+Proc whose yield appends its argument, or an Array of several; the Enumerator's `to_a`, as a blockless `each_slice` is
+lowered). A builtin method's name raises NotImplementedError. `to_enum(:m, args).each { ... }` and `enum_for` of self, where the
+Enumerator is only the receiver of a literal-block or block-value `each` right after it (`enum_each_site`), are the call of `m`
+with that block (`mrbbc_enum_each`, the to_enum's arguments kept in a slot of the function): the each yields what `m` yields
+and its value is `m`'s return value, as CRuby's Enumerator#each (before, the collected Array). `to_enum_each.rb` (CRuby's
+run) covers it.
 `to_enum` and `enum_for` construct the linked Ruby Enumerator when available. Without it, they eagerly collect
 the values yielded by a program method into an Array. Calls to the fallback support up to 14 fixed positional
 arguments and no block or keywords.
@@ -328,6 +336,30 @@ mrbbc's own 758); no refusal is new. Two of those names are left: the self call 
 `json_api_kit/.../order/segments.rb` (a program object's, which includes Enumerable) and the self call `backtrace` of
 `service/base/try_step.rb` (the program's own method, defined in another file); `methods` (3) is route_matcher.rb's own
 attr_reader, refused as a self call of an Object method name.
+With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
+run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
+Data member's reader is one more function): 2 own forms, 1003 mruby core, 2535 CRuby core, 9113 Discourse, 2359
+external (mrbbc's own: 1005), from 15132 in 5144 of 15670 (mrbbc's own 1020). The TDEFs in blocks go from 116 (97 of them
+Discourse's) to 76 (65): the defs of the 20 `Data.define` blocks (`lib/json_api_kit/`, `lib/admin_dashboard/`; 30 sites in all) and the
+two `Module.new` blocks of `lib/freedom_patches/propshaft_patches.rb` are lowered, and with the Data classes' readers
+the calls of their members elsewhere in those files (`lib/discourse_mcp/server.rb`, `lib/remote_image.rb`,
+`lib/backup_restore/creator.rb`). Left: the `included`, `class_methods` and ActiveModel `attribute` blocks, the
+`class_eval` of gem classes in `lib/migration/safe_migrate.rb` and `object.singleton_class.class_eval` in
+`lib/onebox/engine.rb`.
+
+Then `instance_exec` with arguments and block values, `class_eval`/`class_exec` of block values, a self call's
+`class_eval(string)`, the calls on `singleton_class` and `to_enum(:m).each` (see "class_eval blocks", "define_method and
+proc" and "rpg-maker-clone census"; SETCONST in a block, also lowered, has no census site). Before (one census run): 203 files
+without a refusal; 14620 refusals in 4932 of 15755 functions: 0 own forms, 810 mruby core, 2326 CRuby core, 9122 Discourse,
+2362 external (mrbbc's own: 810). After: 203 files without a refusal; 14599 refusals in 4919 functions: 0 own forms, 803
+mruby core, 2312 CRuby core, 9122 Discourse, 2362 external (mrbbc's own: 803); no refusal is new. Of the 15 `instance_exec`
+refusals 13 are lowered (left: two with keyword arguments, `lib/service/base/step.rb` and `lib/service/runner.rb`); the
+`class_eval` of `lib/service/base/steps_helpers.rb` and `lib/service/contract_base.rb` (block values),
+`lib/plugin/instance.rb`'s `class_eval %Q{...}` (a run-time NotImplementedError), `lib/scheduler/defer.rb`'s
+`singleton_class.remove_method(:later)` and `lib/onebox/engine.rb`'s `object.singleton_class.class_eval do def
+method_added ... end end` are lowered. Left of these names: `e.singleton_class.prepend(FilteredBacktrace)`
+(`lib/service/base/try_step.rb`), `@content.to_enum(:scan, pattern)` (a builtin's Enumerator) and the `remove_method` of
+`lib/migration/safe_migrate.rb` (in blocks a gem's class_eval runs).
 
 ### Discourse boot discovery
 
@@ -438,7 +470,8 @@ CRuby in three layouts with default/stress GC. It needed of the closed world:
 - `GC.stat`: a Hash of `count`, `heap_live_slots` and `total_allocated_objects` (the collector's own counts).
   These three are the classes only when the program defines no class of the name.
 - Block-form `instance_eval` runs the block with the receiver as self and as its
-  argument. Captured locals and nonlocal exits retain their original scope.
+  argument. Captured locals and nonlocal exits retain their original scope. `instance_exec` does the same with the call's
+  arguments (see "class_eval blocks").
 - `class_eval`, `module_eval` and `instance_eval` of a String lower to a run-time NotImplementedError (a closed world has no
   eval): the SQL, Redis and HTTP patches a production build never installs compile, and a call stops the program. The test
   checks that natively; the runtime's NotImplementedError is never rescued.
@@ -815,8 +848,8 @@ inside a begin/rescue returns from the method; that is the pinned fork's codegen
 
 `Struct.new(:a, :b)` with literal symbol members lowers at its site: the class gets a reader and a writer per member (method
 numbers fixed by the lowering, as attr_accessor's are), and `new` takes the members positionally (missing ones are nil; too
-many is ArgumentError "struct size differs"). Refused: a keyword_init, a block, computed member names, and Struct instances'
-inspect, equality and subclassing. `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
+many is ArgumentError "struct size differs"). Refused: a keyword_init and computed member names (a block, inspect, equality,
+to_h, members and subclassing are lowered since; see "Class.new and Struct.new blocks"). `File.open(path[, "r" | "rb"]) { |io| ... }` reads the file whole and yields a File whose
 `read` returns the content once; after the block, `read` raises IOError.
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
@@ -1269,7 +1302,22 @@ the receiver of the alias_method (`singleton_alias_site`: the instructions betwe
 above it, with no jump), is an alias among obj's singleton methods of names known at run time (Symbols or Strings,
 `mrbbc_alias_singleton_dyn`, which refuses a name the lowering calls as a builtin, as `mrbbc_define_method` does). Its
 value is the new name's Symbol (CRuby's); the program's send family then looks names up at run time. The singleton class
-itself is still not a value. `singleton_class_alias.rb` (CRuby's run) covers it.
+itself is still not a value. The same shape (`singleton_alias_site`, its kind `kScl*`) takes three more calls on
+`obj.singleton_class` (or `singleton_class` of self), all on obj's own singleton method table:
+
+- `remove_method(names)` (Symbols or Strings) removes each name's singleton method of obj (`mrbbc_remove_singleton`; a name
+  it does not have is a NameError, as CRuby's), when the next instruction does not read the call's value (CRuby's value is
+  the singleton class, which the lowering does not make): Discourse's `ensure singleton_class.remove_method(:later)`.
+- `class_eval`/`module_eval` of a literal block that only defines methods and loads literals, with no parameter
+  (`self_free_block`: its self, the singleton class in CRuby, is never read): the block runs with obj as self
+  (`mrbbc_instance_eval`) and its defs are singleton methods of obj (`instance_blocks`, as an instance_eval block's).
+- `define_method(name) { }` (or a body value), and `send`/`__send__`/`public_send(:define_method, ...)`: obj's
+  `define_singleton_method`.
+
+Left: `singleton_class.prepend(mod)` (a prepended module goes before obj's own singleton methods, which the per-object tables
+do not order) and any other use of the singleton class as a value (`self` in a class_eval block of it, `instance_methods`,
+...): the runtime makes no singleton class object. `singleton_class_alias.rb` and `singleton_class_calls.rb` (CRuby's run)
+cover these.
 
 ### Class.new and Struct.new blocks
 
@@ -1288,6 +1336,91 @@ A class `Class.new` or `Struct.new` made is not found by its placeholder name un
 Class` is the builtin after `k = Class.new` (before, a second `Class.new` after one assigned to a local failed).
 `class_new_block.rb` (CRuby's run: the pinned mruby ignores a bare `private` in the block), `struct_new_block.rb` (CRuby's:
 the pinned build has no Struct) and `sdef_in_method.rb` cover these.
+
+`Module.new { ... }` (the receiver the constant `Module`, no argument) is a class block too: `mrbbc_class_new_blk` makes an
+anonymous module (registered, named by the first constant that holds it) and runs the block with it as self. A bare
+`module_function` in any class block sets the block's mode to module functions (its defs are also public singleton methods
+of self), as it does in a module body. `module_new_block.rb` (CRuby's run) covers a module included, extended, a
+`Module.new` included in a class body whose method calls super, private, attr_accessor, `def self.m` and module_function.
+
+A constant set to an anonymous class or module in a named class or module (`A::X = Data.define(...)`, `class A; X =
+Struct.new(:a); end`) takes the full name `A::X`, as CRuby's does (before, only a top-level constant named one). A class
+made with a Struct or Data class as its superclass (`class Row < Struct.new(:id)`, `class P < Data.define(:x)`) has its
+members (`inherit_members`: a copy of the superclass's list), so its new, inspect, equality and to_h are the Struct's or
+Data's.
+
+### Data.define
+
+`Data.define(:a, :b)` and `Data.define(:a, :b) { ... }` of literal Symbol members (the receiver the constant `Data`, no
+keywords; `data_names`; none for `Data.define`) lower at their site (`Shared::data_sites`): `mrbbc_data_define` makes the
+class (a subclass of the builtin `Data`, `MClass.is_data`; NotImplementedError when the receiver is not the builtin), and
+`mrbbc_data_member` defines each member's reader, an accessor of a method number the lowering fixes (as a Struct member's
+is) that reads the member by its plain name: an instance has no instance variables of its own. The literal block then runs
+as a class block (`mrbbc_class_exec`). CRuby 4.0's Data:
+
+- `new` takes the members positionally or by keywords (a Symbol or a String key, `data_init`); a missing one is
+  ArgumentError `missing keyword: :b` (`missing keywords: :a, :b`), reported before an unknown key's `unknown keyword: :c`
+  (`unknown keywords: ...`); more positional arguments than members is `wrong number of arguments (given 3, expected
+  0..2)`, and positional and keyword arguments together `wrong number of arguments (given 2, expected 0)`. The instance is
+  frozen: an instance variable set in its method is a FrozenError (the runtime's class FrozenError, a RuntimeError, is
+  now rescuable by `rescue => e` and by its name). An initialize of the program in a Data class (which `new`'s keywords
+  would reach) is NotImplementedError; `Data.new` is CRuby's NoMethodError.
+- `==` (the same class, the members `==`), `eql?` (the members `eql?`; `eql?` of one argument lowers for any receiver,
+  `mrbbc_eql`, as a Hash key's equality), `hash` (equal for eql? instances; also a Struct's), `to_h` (`{a: 1, b: 2}`, a
+  Struct's too), `members` (of the class or an instance, a Struct's too, `mrbbc_data_members`), `with` (the receiver with
+  no keywords, else a new frozen instance with the keywords' members; positional arguments and unknown keywords are
+  ArgumentErrors, `mrbbc_data_with`), and `inspect`/`to_s` (`#<data Name a=1, b="x">`; `#<data a=1>` for a class no
+  constant names). A self call of `members`, `with` or `to_h` in a program that defines none of them is the receiver's call
+  on self.
+- super in a method of a Data or Struct class (or a subclass of one) reaches the builtin `to_h`, `inspect`, `to_s`, `==`,
+  `eql?`, `hash` or `members` (`super_lookup` records it, `mrbbc_super_builtin` runs it: `def to_h = super.merge(...)`).
+
+`data_define.rb` (CRuby's run: the pinned mruby has no Data) covers these, with a class method and a private method of
+the block, a nested and an anonymous class, a subclass of a Data class and of a Struct class.
+
+### class_eval blocks
+
+`X.class_eval { ... }`, `module_eval`, `class_exec(args) { ... }` and `module_exec` with a literal block
+(`eval_block_site`; no keywords or splat, no argument for class_eval and module_eval) lower when the receiver is a program
+class or module: a constant that a CLASS or MODULE names, or that a SETCONST sets to what a Class.new, Module.new,
+Struct.new or Data.define site makes (`Shared::type_names`; R[a] the GETCONST or the last name of a GETMCNST, no jump into
+the instructions between it and the call), or self in a class or module body (not a `class << obj` one) or in a class
+block (LOADSELF R[a], or the self call). The block is a class block (its defs are methods of the receiver, its bare
+private/protected/public/module_function its own mode, define_method and attr_* the receiver's), and `mrbbc_eval_blk` runs
+it with the receiver as self (and as its argument; the _exec forms give it the call's arguments): NoMethodError when the
+receiver is not a class or module, NotImplementedError for a builtin class. The call's value is the block's, a `break`'s
+value too.
+
+A program that defines a method of the call's name keeps its call (the site is not taken). The blocks keep their lexical
+scope for constants, as CRuby's blocks keep their cref: a constant in a class_eval block or in a method it defines is
+looked up in the scopes the block is written in, then in the ancestors of the innermost of them, not in the receiver
+(CRuby's `A.class_eval { def m = X }` in class B reads B's X, and a constant only A or A's superclass has is a
+NameError). A constant set in such a block is a constant of the block's lexical scope too (see below). Left: a class_eval of a receiver the
+program does not make (a gem's class: its self is outside the closed world), and
+ActiveSupport's `included do` and `class_methods do` blocks, which the gem runs with a self the lowering cannot see.
+`class_eval_block.rb` (CRuby's run) covers these.
+
+The same calls with any other block (a block value, `k.class_eval(&blk)`, `class_exec(*args, &blk)`, or a literal block of a
+receiver the lowering does not know) and of any receiver, also as self calls (`class_eval(&block)` in a Class.new block), run
+the block with the receiver as self (`mrbbc_eval_blk_val`: a copy of the closure with the receiver as its self, as
+instance_eval's, through `mrbbc_yield`, so a lambda's arity, a Method's own receiver and a block's `return` keep their
+meaning); the receiver must be a class or module (NoMethodError otherwise), and a def in such a block stays refused (its
+self is not known where the block is written). A self call's `class_eval(string)` raises NotImplementedError when it runs, as
+a receiver's does (`rterr/class_eval_string_self.rb`).
+
+`instance_exec(args) { ... }` (a literal block or a block value, a splat of arguments, as a self call or on a receiver; no
+keyword arguments) runs the block with the receiver as self and the call's arguments (`mrbbc_instance_exec`, as
+`mrbbc_instance_eval`'s copy of the closure); a break is the call's value. A `def` in the literal block of an instance_exec or
+an instance_eval (`Shared::instance_blocks`, when the program defines no method of the call's name) is a singleton method of
+the receiver, as CRuby's (its cref is the receiver's singleton class): of an object, or a class method of a class.
+`instance_exec_block.rb` (CRuby's run) covers these. Left: instance_exec with keyword arguments (`instance_exec(**args,
+&method)`), whose yield would have to hand the block its keywords.
+
+A constant assigned in a block (SETCONST in a block: a Class.new, Struct.new, class_eval or each block in a class body or at
+the top level) is a constant of the block's lexical scope, as CRuby's cref, not of the block's self
+(`mrbbc_setconst_lex` with the scope `Shared::lexical` names, `mrbbc_setconst_object` at the top level; an anonymous class it
+holds takes its name as a class body's constant gives it). A block in a `class << obj` body is still refused; a method cannot
+assign a constant (CRuby's SyntaxError). `setconst_block.rb` (CRuby's run) covers it.
 
 ### Classes
 
@@ -2210,7 +2343,8 @@ exit trampoline, as every other exit does.
 
 Nested rescue regions are lowered (see "Nested rescue" below), and so are an `ensure` with further rescues ("Ensure with
 rescues"; a rescue whose body holds an ensure is the ensure's host there). Still refused: a `retry` out of a rescue clause
-inside an ensure, two ensures in one catch table, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+inside an ensure, two ensures in one catch table (see "Ensure with rescues": still refused), and catch tables with several
+handlers that are neither nested nor disjoint. A `break` or `next` out of an
 `ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ### Ensure jumps
@@ -2277,6 +2411,15 @@ regions without holding them ("a rescue across the regions of an ensure") or tha
 ("around the clauses of an ensure"), a rescue whose clause end is not known, a bare `raise` in the rescue clause of a rescue
 inside an ensure with another rescue in that clause, and two ensures in one catch table (an ensure inside a rescue inside an
 ensure in one method, err/ensure_rescue_ensure.rb: the ensure's records, regions and exit checks are one set per function).
+
+Two ensures in one function (sequential ones, one in another's body or clause, or one inside a rescue inside another) stay
+refused. `lower_irep` keeps the ensure as scalars of the function: its pcs (rb, re, rt, ens, the clause's RAISEIF and exit,
+pend_leave and pend_targets), its regions reg1 to reg3, its host and carriers, and the records retpend, rdata, rerr and rsave,
+which the region functions reach as fixed tokens (`$"retpend"`, words 96 to 112 of a carrier's record). Per-ensure lowering
+needs every one of those, and every check that names them in the instruction loop (the clause's EXCEPT and RAISEIF, the held
+jumps, the exit checks, the region dispatch, the `$!` pops), to be a record of its own per catch, with an ensure's machinery
+in the function of the region that holds it; that is a rewrite of mixed mode, not an extension, and the Discourse census has
+no such function (0 own forms), so it is left for a later change.
 
 ### Nested rescue
 

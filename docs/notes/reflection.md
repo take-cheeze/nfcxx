@@ -70,7 +70,9 @@ What it registers, from reflection alone:
 | `opCmp` | a value type for which `std::three_way_comparable<T>` holds: `a <=> b` as -1, 0 or 1 (the script's `<`, `<=`, `>`, `>=`); else one with `<`: from `a < b` and `b < a` |
 | free operators | an operator function of the namespace whose first operand is a bound value type: a method of it called with the object first (`asCALL_CDECL_OBJFIRST`, through a wrapper, so the function can take it by value); otherwise, whose last is: the reversed method (`opMul_r`, `asCALL_CDECL_OBJLAST`) |
 | `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
+| `asOBJ_GC` and the collector's behaviours | a class annotated `[[=nfcasbind::gc]]` (a counted reference type): `asBEHAVE_GETREFCOUNT`, `_SETGCFLAG`, `_GETGCFLAG` from its `ref_count()`, `set_gc_flag()` and `gc_flag()` (`nfcasbind::gc_counted` is a base with them and `add_ref`/`release`; any `add_ref`/`release` clears the flag); `asBEHAVE_ENUMREFS` and `_RELEASEREFS` generated from its fields (private too, a base's too) that are pointers to counted types or `std::vector`s of them, each given to `GCEnumCallback` or released and cleared, then the class's own `enum_refs(asIScriptEngine *)` / `release_refs(asIScriptEngine *)` for references held otherwise. Its factories tell the collector of each new object (`NotifyGarbageCollectorOfNewObject`, with the type info of the calling script's engine); an object the host makes is not tracked unless the host does that |
 | `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
+| `asBEHAVE_LIST_CONSTRUCT`, `asBEHAVE_LIST_FACTORY` | list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1.5, 2.5};`, `{repeat E}`) from a public constructor whose first parameter (the others defaulted) is a `std::initializer_list<E>`, a `std::span<const E>` (dynamic extent) or a `std::vector<E>` (by value, `const &` or `&&`; also the `array<E>` constructor it is anyway), in that order of preference when a class has several (the engine takes one): a value type's list constructor (`list_construct`, with the object first), a counted reference type's list factory (`list_make`, which tells the collector of a garbage collected one, as `make` does). `E` is a script value type (a primitive, an enum, `string`, a bound value class, which the engine default-constructs and assigns in its buffer, so it needs a default constructor unless POD) or a pointer to a reference type (`Bag@`, not counted for the C++ side). The wrapper copies the elements out of the engine's buffer (an `asUINT` count, then the elements at multiples of 4 bytes when they are 4 bytes or more and packed when smaller, so an 8-byte one is 4 bytes off its alignment: read with `memcpy`, or copy-constructed in place for a non-trivial class) into the parameter. A `std::initializer_list` cannot be made with a length known at run time: one is made for each length up to `NFCASBIND_LIST_MAX` (16 unless defined before the include; `std::initializer_list<E>{at(0), ..., at(n - 1)}`), and a longer list raises a script exception without constructing (null from a factory); `std::span` and `std::vector` take any length. A list of lists is the inner type's own list constructor (`Shape s = {{1, 2}, {3}};`) |
 | copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
 | `opImplCast`, `opCast` | between a reference type and a public base (virtual too) of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
 | `RegisterGlobalFunction` | static member functions (in a namespace named after the class: `Vec2::unit_x()`) and the namespace's free functions |
@@ -78,6 +80,7 @@ What it registers, from reflection alone:
 | `RegisterGlobalProperty` | the namespace's variables with a script type (`const` kept), and objects of a `nocount` class |
 | conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view`, `std::vector<T>` or `std::function` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
 | `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`, registered once), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running; a script exception is passed on to the calling script |
+| `RegisterInterface`, `RegisterInterfaceMethod` | a class annotated `[[=nfcasbind::script_interface]]` (abstract, with a virtual destructor): a script interface, registered with the names, whose methods are its public pure virtual functions (a base's too) whose types pass as they are (no converted type, no reference or pointer result; a handle parameter is a plain `T@`, as an interface method takes no auto handle); script classes implement it (`class Wander : Behavior { ... }`). Its proxy is a class of the same namespace (or class) deriving from `nfcasbind::script_proxy<T>` (found by reflection, not registered itself), which the user writes, since C++26 cannot declare overrides from reflection (no member injection): each pure virtual function overridden by `return call<^^T::f>(args...);`. `call<M>` runs the interface method M was registered as (its function kept per engine) on the script object in a context from the engine's pool, which finds the script class's method; a script exception is passed on to the script running (the method returning a value-initialized result), or thrown as `nfcasbind::script_error` when the host called with no script running. With a proxy, a `T *` parameter is the handle `T@` (null as `nullptr`), a `T &` one `T &inout` (the engine checks for null), each seen through a proxy made for the call and destroyed after it (the function must not keep the pointer); a `std::shared_ptr<T>` or `std::unique_ptr<T>` parameter is `T@` too, a new proxy the host keeps as long as it likes, until before the engine is shut down. A proxy holds a reference to the script object (`AddRef` when made, `Release` when destroyed) |
 | default arguments | a function, method, static member function, constructor or factory with defaulted parameters: one more registration for each, without it and the ones after it (`volume(w, h = 2, d = 3)` is also `volume(int)` and `volume(int, int)`), through a wrapper (`prefix_call`, `prefix_method`, or `construct`/`make` over the first parameter types) in which C++ supplies the default (reflection does not give its value) |
 
 Types: `bool`, the integers by size (`int8` ... `uint64`), `float`, `double`, `std::string` as `string` (the
@@ -96,10 +99,17 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 its message callback says why.
 
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
-member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
-and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
+member: it is reached through methods; `std::initializer_list` and `std::span` only as a list constructor's parameter), a vector of reference types, list patterns other than `{repeat E}` (a fixed tuple such as `{repeat {string, int}}`, or `?` elements), a `std::initializer_list` constructor given more than `NFCASBIND_LIST_MAX` values, pointer parameters to anything but a reference type,
+a script interface and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
 C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
-virtual base, and garbage collected types (`asOBJ_GC`). An inline namespace is a script namespace like any other (P2996 has no query for
+virtual base, and references the collector would have to find in other containers or in a `std::function` (a
+delegate). Of script interfaces: a script object given back to a script (a `T *` or smart pointer result: the proxy
+would have to be unwrapped), a C++ implementation of the interface given to a script, a `T *` parameter of a callback or
+of an interface method, overloaded interface methods in `call<^^T::f>` (the reflection must name one), methods with
+converted types, a non-pure virtual function (not a method of the script interface; a proxy may override it in C++), a
+data member of the interface, interfaces deriving from interfaces in the script (a base's pure virtual functions are
+flattened into the derived interface instead), and the same script object's identity across calls (each conversion
+makes a new proxy). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
 The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
@@ -113,7 +123,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds five programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds eight programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -134,7 +144,20 @@ two functions; default arguments on a free function, a method, a static member f
 a reference type's factory. `tests/angelscript/spaces.cpp` (`spaces.expected.txt`): nested namespaces bound twice (into
 the global namespace and into `app`), types of a sibling, child and parent namespace in fields, methods, constructors, a
 free operator, a funcdef and a base class, an unnamed namespace; a diamond of virtual bases with the shared base's field
-as accessors, its methods and counting through wrappers, and handle casts to and from it. It reports SKIP
+as accessors, its methods and counting through wrappers, and handle casts to and from it.
+`tests/angelscript/cycles.cpp` (`cycles.expected.txt`): garbage collected types (`gc_counted`, a derived one, one with its
+own counting and `enum_refs`) in cycles the script drops (two nodes, a node and itself, a parent and its children through a
+private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps. `tests/angelscript/lists.cpp` (`lists.expected.txt`):
+list initialization of value types and reference types (a counted one, a garbage collected one from a list of its own
+handles in a cycle) from `std::initializer_list`, `std::span` and `std::vector` constructors, of `int`, `int8`, `double`,
+an enum, `string` and a registered value class, empty lists, a list of lists, a global initialized from a list, sixteen
+values and seventeen (a script exception).
+`tests/angelscript/behaviors.cpp` (`behaviors.expected.txt`): a script interface of four methods (`int`, `std::string`
+from a `const` one, a value class in and out, `void`) implemented by three script classes, passed to host functions as
+`Behavior *` (and null), `const Behavior &`, `Behavior &`, `std::unique_ptr<Behavior>` and `std::shared_ptr<Behavior>`, three
+of them kept and called by the host after the script returned; a script exception in a method caught by the calling
+script's `try`/`catch`, and thrown to the host as `nfcasbind::script_error`; an interface in a nested namespace; no proxy
+alive at the end and every script object released. It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way

@@ -1,0 +1,1 @@
+- mrbbc compat: `nfcx_presym.h` names `row_int`, which rpg-maker-clone's `mruby-lcf` native now registers (`LCF.row_int`), so the engine bridge compiles `lcf.cxx` again.
