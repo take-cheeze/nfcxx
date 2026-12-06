@@ -158,7 +158,10 @@ placeholders, and each device module is registered with the runtime.
   array (as before), when it is short (8 iterations or fewer) with no loop inside, or when its copies stay within 262144
   IR nodes, counting the body with its own marked loops unrolled (flash attention's tile kernel for a head size of 512
   inlines a helper with unrolled loops into its `k_KQ_0` loop: counting the body as written gave 6M PTX lines); the counter may count down or shift (`for (offset = 16; offset > 0; offset >>= 1)`), and a body with a
-  `switch` (its labels) is unrolled with labels of its own per copy. `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
+  `switch` (its labels) is unrolled with labels of its own per copy. A body that breaks out of the loop or continues it
+  (flash attention's `for (jc0 ...) { ... if (j >= ne01) break; ... }`) is unrolled too: a break branches to the end, a
+  continue to the next copy, and each copy first stores its counter value (what the slot holds where a break leaves).
+  `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
 - **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
   (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
   an aggregate initializer (8-byte integer stores) sets the fields it covers. A copy between such an array and memory
@@ -177,6 +180,14 @@ placeholders, and each device module is registered with the runtime.
   register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
   between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
   slot stays in memory.
+- **Constants through local scalars**: the integer constant a store puts in a slot whose address is never taken (the
+  slot is only loaded and stored) is what a load of the same size reads, up to the next store, on a straight-line path:
+  at an `if`'s join only what both branches agree on is kept, a loop's head, step and end keep the entry's constants of
+  the slots the loop does not store (a switch's arms the same), a label (a goto's target) forgets them all, and an
+  inlined body has its own. The loaded register is a constant for the folds above, so flash attention's
+  `jc = jc0 + jc1` (the counters of unrolled loops, stored in slots by the front end) indexes `VKQ`, `KQ_max`, `KQ_sum`
+  and `KQ_acc` at constants and they live in registers. The struct-slot analysis forwards the same way, with the same
+  joins, so the two agree on which index is a constant.
 - **Frame accesses are `.local`**: the frame pointer is generic (`cvta.local` of `__local_depot`, for the addresses that
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as

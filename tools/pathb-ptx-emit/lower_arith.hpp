@@ -84,6 +84,9 @@ class FnCtx {
   std::map<std::string, int> slots;             // slot name => byte offset in the frame
   std::map<std::string, RegInfo> promoted;      // slot name => the register its scalar lives in (--promote=slots)
   std::map<std::string, long long> const_slots; // slot name => its value in an unrolled copy of a loop (Fn::unroll_loop)
+  // slot name => (the integer constant the last store on this straight-line path put in it, the store's size): a load of
+  // the same size is that constant (Fn::forward_store). Only slots whose address is not taken.
+  std::map<std::string, std::pair<long long, long long>> slot_consts;
   // register => the alignment of the object a pointer register points to (its pointer type names a struct); a copy from or
   // to it can use words of that alignment
   std::map<std::string, long long> ptr_align;

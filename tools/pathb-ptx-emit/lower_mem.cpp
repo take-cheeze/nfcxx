@@ -178,6 +178,16 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       const_regs[dest] = const_slots.at(at(x, 2).text);
       return true;
     }
+    if (at(x, 2).kind == Node::Sym && at(x, 2).sig == '$' && ty.kind == "int" && !ty.is_bool) {
+      // the constant the last store put in the slot on this path
+      auto k = slot_consts.find(at(x, 2).text);
+      if (k != slot_consts.end() && k->second.second == type_size(ty)) {
+        const long long v = norm_int(k->second.first, ty);  // the bits as the load's type reads them
+        emit("mov." + ptx_type(ty) + " " + dest + ", " + imm(ty, v) + ";");
+        const_regs[dest] = v;
+        return true;
+      }
+    }
     if (ty.kind == "int" && type_size(ty) == 2) {
       // a 2-byte field's 16-bit register, extended as the type says (the canonical value)
       if (const std::string t = token_value(at(x, 2)); !t.empty())

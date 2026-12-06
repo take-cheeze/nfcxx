@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "ir.hpp"
@@ -157,13 +158,27 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
   int branch_id_ = 0, branch_seq_ = 0;
   std::map<std::string, int> let_branch_;
+  // Store-to-load forwarding of integer constants through the slots whose address is not taken (FnCtx::slot_consts):
+  // forward_store records or forgets what a store puts in its slot; known_int is an operand's constant (a literal, or a
+  // register known constant that no set changes).
+  void forward_store(const Node &s);
+  bool known_int(const Node &o, long long &k);
+  bool slot_taken(const std::string &slot);
+  std::map<const void *, std::pair<size_t, std::unordered_set<std::string>>> taken_slots_;  // body => (its size, taken slots)
   // --struct-slots: the struct slots of this function whose fields live in registers (sra_slots, sra_fields), and the
   // pointer slots that carry their addresses (carrier_slots).
   void plan_struct_slots();
   // The uses of the aliases (the slots of seed_slots, or the registers of seed_regs, at offset 0) in body: the fields
   // they reach, the pointer slots they are stored in, and ok when every use is one of the forms the pass takes.
+  // facts: the body's registers that a set changes and its slots whose address is taken, when the caller has them (a
+  // scan of each candidate slot of one body); null computes them.
+  struct BodyFacts {
+    std::unordered_set<std::string> set_targets, taken, named;  // named: every slot the body mentions
+  };
+  static BodyFacts body_facts(const std::vector<const Node *> &body);
   void scan_aliases(const std::vector<const Node *> &body, const std::set<std::string> &seed_slots,
-                    const std::set<std::string> &seed_regs, int depth, AliasFields &out) const;
+                    const std::set<std::string> &seed_regs, int depth, AliasFields &out,
+                    const BodyFacts *facts = nullptr) const;
   // The body of a function's form (its statements, without the header), read from f's form or a fresh load into holder.
   std::vector<const Node *> body_forms(const Fn *f, std::unique_ptr<Node> &holder) const;
 };
