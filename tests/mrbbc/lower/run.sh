@@ -56,6 +56,10 @@
 # visibility of a singleton method).
 # class_block_return, rterr/class_block_return and hashcat_to_hash are CRuby's run: the pinned mruby ends a class body at a
 # return in its block (CRuby raises LocalJumpError) and does not convert `**obj` with to_hash.
+# define_method_super, define_method_block_param, define_method_yield, define_method_break, rterr/define_method_zsuper,
+# class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
+# define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
+# differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
 # rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
