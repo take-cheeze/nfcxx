@@ -12,8 +12,9 @@
 //   [[=nfcasbind::ref]]            (a class) a reference type, counted by its add_ref()/release() (or AddRef()/Release())
 //                                  members; its public constructors are factories (`Entity@ e = Entity("orc")`)
 //   [[=nfcasbind::nocount]]        (a class) a reference type the host owns: no factories, no counting
-// Other classes are value types (asOBJ_VALUE) with native calling conventions; the asOBJ_APP_CLASS_* traits, asOBJ_POD and the
-// all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
+// Other classes are value types (asOBJ_VALUE). Calls are native, or all generic (asCALL_GENERIC) with NFCASBIND_GENERIC or
+// AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
+// asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
 // script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
@@ -817,8 +818,109 @@ template <class T> int compare(const T &a, const T &b)
 // opCmp from < alone (a class without <=>)
 template <class T> int compare_less(const T &a, const T &b) { return a < b ? -1 : b < a ? 1 : 0; }
 
+// opAssign, called with the object first
+template <class T> T &assign(T *s, const T &o) { return *s = o; }
+
 template <class D, class B> B *upcast(D *d) { return d; }
 template <class B, class D> D *downcast(B *b) { return dynamic_cast<D *>(b); }
+
+// How a registered function is called: natively (asCALL_CDECL, _CDECL_OBJFIRST, _CDECL_OBJLAST, _THISCALL), or, with
+// NFCASBIND_GENERIC defined (or AngelScript's AS_MAX_PORTABILITY, for targets without its native calls), through the
+// generic calling convention: gen<F, K>::call reads each argument from the asIScriptGeneric, calls F, and stores its
+// result, for the same functions and wrappers the native registrations use.
+#if defined(NFCASBIND_GENERIC) || defined(AS_MAX_PORTABILITY)
+inline constexpr bool generic_calls = true;
+#else
+inline constexpr bool generic_calls = false;
+#endif
+enum class conv { cdecl_, objfirst, objlast };
+
+// argument i as the parameter type A: a reference or handle argument holds the address, an object passed by value is the
+// object the engine made (GetArgObject), a primitive is in place
+template <class A> A gen_arg(asIScriptGeneric *g, asUINT i)
+{
+  using U = std::remove_cvref_t<A>;
+  if constexpr (std::is_reference_v<A>) return static_cast<A>(**static_cast<std::remove_reference_t<A> **>(g->GetAddressOfArg(i)));
+  else if constexpr (std::is_pointer_v<U>) return *static_cast<U *>(g->GetAddressOfArg(i));
+  else if constexpr (std::is_class_v<U>) return *static_cast<U *>(g->GetArgObject(i));
+  else return *static_cast<U *>(g->GetAddressOfArg(i));
+}
+// the object (asCALL_CDECL_OBJFIRST, _OBJLAST's object parameter, or a constructor's memory) as the parameter type S
+template <class S> S gen_obj(asIScriptGeneric *g)
+{
+  if constexpr (std::is_pointer_v<S>) return static_cast<S>(g->GetObject());
+  else return static_cast<S>(*static_cast<std::remove_reference_t<S> *>(g->GetObject()));
+}
+// parameter I of N of a function called as K
+template <class P, conv K, std::size_t I, std::size_t N> P gen_param(asIScriptGeneric *g)
+{
+  if constexpr (K == conv::objfirst && I == 0) return gen_obj<P>(g);
+  else if constexpr (K == conv::objlast && I + 1 == N) return gen_obj<P>(g);
+  else return gen_arg<P>(g, (asUINT)(K == conv::objfirst ? I - 1 : I));
+}
+// stores what f() returns: a reference or a handle as an address (the engine counts an auto handle `T@+` as for a native
+// call), a value constructed in the return location
+template <class R, class Call> void gen_result(asIScriptGeneric *g, Call &&f)
+{
+  if constexpr (std::is_void_v<R>) f();
+  else if constexpr (std::is_reference_v<R>) g->SetReturnAddress((void *)std::addressof(f()));
+  else if constexpr (std::is_pointer_v<R>) g->SetReturnAddress((void *)f());
+  else new (g->GetAddressOfReturnLocation()) std::remove_cv_t<R>(f());
+}
+
+template <auto F, conv K, class P = std::remove_cv_t<decltype(F)>> struct gen;
+template <auto F, conv K, class R, class... A> struct gen<F, K, R (*)(A...)> {
+  template <std::size_t... I> static void run(asIScriptGeneric *g, std::index_sequence<I...>)
+  {
+    gen_result<R>(g, [&]() -> R { return F(gen_param<A, K, I, sizeof...(A)>(g)...); });
+  }
+  static void call(asIScriptGeneric *g) { run(g, std::index_sequence_for<A...>{}); }
+};
+template <auto F, conv K, class R, class... A> struct gen<F, K, R (*)(A...) noexcept> : gen<F, K, R (*)(A...)> {};
+// the member function F (of T or of a base of it) called on the object, a T
+template <class T, auto F, class P = std::remove_cv_t<decltype(F)>> struct gen_method;
+template <class T, auto F, class R, class... A> struct gen_method_of {
+  template <std::size_t... I> static void run(asIScriptGeneric *g, std::index_sequence<I...>)
+  {
+    T *s = static_cast<T *>(g->GetObject());
+    gen_result<R>(g, [&]() -> R { return (s->*F)(gen_arg<A>(g, (asUINT)I)...); });
+  }
+  static void call(asIScriptGeneric *g) { run(g, std::index_sequence_for<A...>{}); }
+};
+template <class T, auto F, class C, class R, class... A> struct gen_method<T, F, R (C::*)(A...)> : gen_method_of<T, F, R, A...> {};
+template <class T, auto F, class C, class R, class... A>
+struct gen_method<T, F, R (C::*)(A...) const> : gen_method_of<const T, F, R, A...> {};
+template <class T, auto F, class C, class R, class... A>
+struct gen_method<T, F, R (C::*)(A...) noexcept> : gen_method_of<T, F, R, A...> {};
+template <class T, auto F, class C, class R, class... A>
+struct gen_method<T, F, R (C::*)(A...) const noexcept> : gen_method_of<const T, F, R, A...> {};
+
+struct fn_ref {
+  asSFuncPtr ptr;
+  asDWORD conv;
+};
+// F registered as K: natively, or through gen<F, K> (generic_calls)
+template <conv K, auto F> fn_ref fn()
+{
+  if constexpr (generic_calls) return {asFUNCTION((&gen<F, K>::call)), asCALL_GENERIC};
+  else if constexpr (K == conv::objfirst) return {asFUNCTION(F), asCALL_CDECL_OBJFIRST};
+  else if constexpr (K == conv::objlast) return {asFUNCTION(F), asCALL_CDECL_OBJLAST};
+  else return {asFUNCTION(F), asCALL_CDECL};
+}
+// the member function F of T or of a base of T, called on a T (asCALL_THISCALL): F as the base declares it, converted to a
+// member pointer of T here (as a template argument the converted pointer would name the same instance as the base's own)
+template <class T, auto F> fn_ref method_fn()
+{
+  if constexpr (generic_calls) return {asFUNCTION((&gen_method<T, F>::call)), asCALL_GENERIC};
+  else {
+    constexpr typename rebind<T, std::remove_cv_t<decltype(F)>>::type fp = F;
+    return {asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL};
+  }
+}
+// the function pointer and calling convention arguments of a registration
+#define NFCASBIND_FN(K, F) \
+  ::nfcasbind::detail::fn<::nfcasbind::detail::conv::K, F>().ptr, ::nfcasbind::detail::fn<::nfcasbind::detail::conv::K, F>().conv
+#define NFCASBIND_METHOD(T, F) ::nfcasbind::detail::method_fn<T, F>().ptr, ::nfcasbind::detail::method_fn<T, F>().conv
 
 struct counter {
   int failed = 0;
@@ -905,13 +1007,13 @@ template <info F> void bind_function(asIScriptEngine *e, counter &c)
 {
   bind_funcdefs<F>(e, c);
   constexpr const char *d = cstr(declaration(F, script_name(F), false, 0));
-  if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&conv_call<&[:F:]>::call), asCALL_CDECL));
-  else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&[:F:]), asCALL_CDECL));
+  if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&conv_call<&[:F:]>::call))));
+  else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&[:F:]))));
   if constexpr (d[0] != '\0') {
     // f(a, b = 1): also f(a)
     template for (constexpr int k : std::define_static_array(default_counts(F))) {
       static constexpr const char *dk = cstr(declaration(F, script_name(F), false, 0, k));
-      c(e->RegisterGlobalFunction(qualify(dk), asFUNCTION((&prefix_call<F, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+      c(e->RegisterGlobalFunction(qualify(dk), NFCASBIND_FN(cdecl_, (&prefix_call<F, std::make_index_sequence<k>>::call))));
     }
   }
 }
@@ -935,11 +1037,11 @@ template <info F> void bind_operator(asIScriptEngine *e, counter &c)
     if constexpr (first != info{}) {
       static constexpr const char *t = cstr(base_type(first));
       static constexpr const char *d = cstr(declaration(F, std::string(base), false, 1));
-      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), asFUNCTION(&obj_first<&[:F:]>::call), asCALL_CDECL_OBJFIRST));
+      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), NFCASBIND_FN(objfirst, (&obj_first<&[:F:]>::call))));
     } else if constexpr (n == 2 && operand_class(parameters_of(F)[1]) != info{}) {
       static constexpr const char *t = cstr(base_type(operand_class(parameters_of(F)[1])));
       static constexpr const char *d = cstr(declaration(F, std::string(base) + "_r", false, 2));
-      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), asFUNCTION(&obj_last<&[:F:]>::call), asCALL_CDECL_OBJLAST));
+      if constexpr (d[0] != '\0') c(e->RegisterObjectMethod(qualify(t), qualify(d), NFCASBIND_FN(objlast, (&obj_last<&[:F:]>::call))));
     }
   }
 }
@@ -999,13 +1101,11 @@ template <class T> int bind_type_name(asIScriptEngine *e)
       // in a virtual base
       constexpr auto a = &prefix_method<T, add, std::index_sequence<>>::call;
       constexpr auto r = &prefix_method<T, rel, std::index_sequence<>>::call;
-      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", asFUNCTION(a), asCALL_CDECL_OBJFIRST));
-      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", asFUNCTION(r), asCALL_CDECL_OBJFIRST));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", NFCASBIND_FN(objfirst, (a))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", NFCASBIND_FN(objfirst, (r))));
     } else if constexpr (add != info{} && rel != info{}) {
-      constexpr typename rebind<T, std::remove_const_t<decltype(&[:add:])>>::type a = &[:add:];
-      constexpr typename rebind<T, std::remove_const_t<decltype(&[:rel:])>>::type r = &[:rel:];
-      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", asSMethodPtr<sizeof(a)>::Convert(a), asCALL_THISCALL));
-      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", asSMethodPtr<sizeof(r)>::Convert(r), asCALL_THISCALL));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ADDREF, "void f()", NFCASBIND_METHOD(T, (&[:add:]))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASE, "void f()", NFCASBIND_METHOD(T, (&[:rel:]))));
     } else {
       c(-1); // a counted reference type needs add_ref() and release()
     }
@@ -1032,20 +1132,20 @@ template <class T> int bind_members(asIScriptEngine *e)
   if constexpr (kind == 0 && !pod) {
     if constexpr (std::is_copy_constructible_v<T>) {
       static constexpr const char *d = cstr("void f(const " + std::string(tname) + " &in)");
-      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), asFUNCTION(&copy_construct<T>), asCALL_CDECL_OBJFIRST));
+      c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), NFCASBIND_FN(objfirst, (&copy_construct<T>))));
     }
-    c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_DESTRUCT, "void f()", asFUNCTION(&destruct<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_DESTRUCT, "void f()", NFCASBIND_FN(objfirst, (&destruct<T>))));
     if constexpr (std::is_copy_assignable_v<T>) {
       static constexpr const char *d = cstr(std::string(tname) + " &opAssign(const " + tname + " &in)");
-      c(e->RegisterObjectMethod(qualify(tname), qualify(d), asMETHODPR(T, operator=, (const T &), T &), asCALL_THISCALL));
+      c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&assign<T>))));
     }
   }
   if constexpr (kind == 0 && std::three_way_comparable<T>) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
-    c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&compare<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&compare<T>))));
   } else if constexpr (kind == 0 && requires(const T &a) { { a < a } -> std::convertible_to<bool>; }) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
-    c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&compare_less<T>), asCALL_CDECL_OBJFIRST));
+    c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&compare_less<T>))));
   }
 
   // the classes declared in T: their members, in T's namespace
@@ -1064,10 +1164,10 @@ template <class T> int bind_members(asIScriptEngine *e)
       } else if constexpr (std::is_copy_constructible_v<typename[:remove_cv(type_of(m)):]>) {
         // in a virtual base: no fixed offset, so accessors (by value; none to set a const one)
         static constexpr const char *g = cstr(property_type(remove_cv(type_of(m))) + " get_" + script_name(m) + "() const property");
-        c(e->RegisterObjectMethod(qualify(tname), qualify(g), asFUNCTION((&field_access<T, m>::get)), asCALL_CDECL_OBJFIRST));
+        c(e->RegisterObjectMethod(qualify(tname), qualify(g), NFCASBIND_FN(objfirst, (&field_access<T, m>::get))));
         if constexpr (!is_const_type(type_of(m)) && std::is_copy_assignable_v<typename[:type_of(m):]>) {
           static constexpr const char *st = cstr("void set_" + script_name(m) + "(" + property_type(type_of(m)) + ") property");
-          c(e->RegisterObjectMethod(qualify(tname), qualify(st), asFUNCTION((&field_access<T, m>::set)), asCALL_CDECL_OBJFIRST));
+          c(e->RegisterObjectMethod(qualify(tname), qualify(st), NFCASBIND_FN(objfirst, (&field_access<T, m>::set))));
         }
       }
     }
@@ -1084,21 +1184,21 @@ template <class T> int bind_members(asIScriptEngine *e)
           if constexpr (d[0] != '\0') bind_funcdefs<m>(e, c);
           if constexpr (d[0] != '\0' && kind == 0) {
             constexpr auto wrap = [:substitute(^^detail::construct, params_after(self<T>(), m)):];
-            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), asFUNCTION(wrap), asCALL_CDECL_OBJFIRST));
+            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(d), NFCASBIND_FN(objfirst, (wrap))));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, "", true, 0, k));
               constexpr auto wk = [:substitute(^^detail::construct, params_after(self<T>(), m, k)):];
-              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(dk), asFUNCTION(wk), asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_CONSTRUCT, qualify(dk), NFCASBIND_FN(objfirst, (wk))));
             }
           } else if constexpr (d[0] != '\0') {
             // a factory: the same parameters, returning the new object (counted once by its constructor)
             static constexpr const char *fd = cstr(std::string(tname) + "@ f" + std::string(d).substr(6));
             constexpr auto wrap = [:substitute(^^detail::make, params_after(self<T>(), m)):];
-            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fd), asFUNCTION(wrap), asCALL_CDECL));
+            c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fd), NFCASBIND_FN(cdecl_, (wrap))));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *fk = cstr(std::string(tname) + "@ f" + declaration(m, "", true, 0, k).substr(6));
               constexpr auto wk = [:substitute(^^detail::make, params_after(self<T>(), m, k)):];
-              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fk), asFUNCTION(wk), asCALL_CDECL));
+              c(e->RegisterObjectBehaviour(qualify(tname), asBEHAVE_FACTORY, qualify(fk), NFCASBIND_FN(cdecl_, (wk))));
             }
           }
         }
@@ -1109,7 +1209,7 @@ template <class T> int bind_members(asIScriptEngine *e)
             cstr(return_type(return_type_of(m)) + (operator_of(m) == op_plus_plus ? " opPostInc()" : " opPostDec()"));
         if constexpr (!return_type(return_type_of(m)).empty() && !via_virtual(self<T>(), m)) {
           constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
-          c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&postfix<fp>::call), asCALL_CDECL_OBJFIRST));
+          c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&postfix<fp>::call))));
         }
       } else if constexpr (!is_special_member_function(m)) {
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
@@ -1119,34 +1219,32 @@ template <class T> int bind_members(asIScriptEngine *e)
             // engine's current default namespace
             in_namespace ns(e, tname);
             bind_funcdefs<m>(e, c);
-            if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&conv_call<&[:m:]>::call), asCALL_CDECL));
-            else c(e->RegisterGlobalFunction(qualify(d), asFUNCTION(&[:m:]), asCALL_CDECL));
+            if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&conv_call<&[:m:]>::call))));
+            else c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&[:m:]))));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
-              c(e->RegisterGlobalFunction(qualify(dk), asFUNCTION((&prefix_call<m, std::make_index_sequence<k>>::call)), asCALL_CDECL));
+              c(e->RegisterGlobalFunction(qualify(dk), NFCASBIND_FN(cdecl_, (&prefix_call<m, std::make_index_sequence<k>>::call))));
             }
           } else if constexpr (via_virtual(self<T>(), m)) {
             // a method of a virtual base: called on T through a wrapper (with T * first), with its default-argument
             // overloads the same way
             bind_funcdefs<m>(e, c);
             constexpr auto w = &prefix_method<T, m, std::make_index_sequence<parameters_of(m).size()>>::call;
-            c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(w), asCALL_CDECL_OBJFIRST));
+            c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (w))));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
-              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
-                                        asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), NFCASBIND_FN(objfirst, (&prefix_method<T, m, std::make_index_sequence<k>>::call))));
             }
           } else {
             bind_funcdefs<m>(e, c);
             constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
             if constexpr (needs_conversion(m))
-              c(e->RegisterObjectMethod(qualify(tname), qualify(d), asFUNCTION(&conv_call<fp>::call), asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_FN(objfirst, (&conv_call<fp>::call))));
             else
-              c(e->RegisterObjectMethod(qualify(tname), qualify(d), asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(d), NFCASBIND_METHOD(T, (&[:m:]))));
             template for (constexpr int k : std::define_static_array(default_counts(m))) {
               static constexpr const char *dk = cstr(declaration(m, script_name(m), false, 0, k));
-              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), asFUNCTION((&prefix_method<T, m, std::make_index_sequence<k>>::call)),
-                                        asCALL_CDECL_OBJFIRST));
+              c(e->RegisterObjectMethod(qualify(tname), qualify(dk), NFCASBIND_FN(objfirst, (&prefix_method<T, m, std::make_index_sequence<k>>::call))));
             }
           }
         }
@@ -1163,10 +1261,10 @@ template <class T> int bind_members(asIScriptEngine *e)
         using B = typename[:bt:];
         static constexpr const char *bn = cstr(base_type(bt));
         static constexpr const char *up = cstr(std::string(bn) + (kind == 1 ? "@+" : "@") + " opImplCast()");
-        c(e->RegisterObjectMethod(qualify(tname), qualify(up), asFUNCTION((&upcast<T, B>)), asCALL_CDECL_OBJFIRST));
+        c(e->RegisterObjectMethod(qualify(tname), qualify(up), NFCASBIND_FN(objfirst, (&upcast<T, B>))));
         if constexpr (std::is_polymorphic_v<B>) {
           static constexpr const char *down = cstr(std::string(tname) + (kind == 1 ? "@+" : "@") + " opCast()");
-          c(e->RegisterObjectMethod(qualify(bn), qualify(down), asFUNCTION((&downcast<B, T>)), asCALL_CDECL_OBJFIRST));
+          c(e->RegisterObjectMethod(qualify(bn), qualify(down), NFCASBIND_FN(objfirst, (&downcast<B, T>))));
         }
       }
     };
