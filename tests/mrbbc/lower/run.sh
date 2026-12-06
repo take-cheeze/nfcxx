@@ -65,6 +65,8 @@
 # class_new_block, struct_new_block and singleton_class_alias are CRuby's run and error: the pinned mruby has no
 # define_singleton_method, Struct or singleton_class, passes no block to a define_method body's super, has no zsuper error,
 # differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
+# data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
+# module_function in a block, and has no class_exec.
 # rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the

@@ -1,0 +1,1 @@
+- bc2cpp: the register flow behind element-read roots and loop arenas no longer refuses methods that skip a send after an inlined block, or that call a by-reference lambda in place. Their element reads get the same liveness test as other methods' reads, rather than being rooted unconditionally (−92 roots in rpg-maker-clone's rpg2k unit, −568 B of Wio QSPI).

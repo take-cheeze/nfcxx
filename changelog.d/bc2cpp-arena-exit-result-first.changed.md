@@ -1,0 +1,1 @@
+- bc2cpp: a compiled method's arena exit takes its result before the entry index, so the result stays in the first argument register and each call site loads only the index. This saves 1.8 KB of code on the Wio (568 B internal flash, 1,264 B QSPI).

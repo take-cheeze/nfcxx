@@ -8,4 +8,7 @@ class C
   end
 end
 h = {k: 5}
-[C.new(1, **h).v, C.new(2, **{}).v]
+args = [3]
+fixed = [C.new(1, **h).v, C.new(2, **{}).v]
+splatted = [C.new(*args, k: 7).v, C.new(*args, **h).v, C.new(*args, **{}).v]
+fixed + splatted
