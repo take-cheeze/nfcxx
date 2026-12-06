@@ -299,6 +299,8 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
+/* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
+void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
 /* OP_AREF (`a, b = x`): an array's element i, or for a value that is not an array, the value at 0 and nil otherwise. */
 void mrbbc_aref(MV *dst, const MV *v, long i);
@@ -323,12 +325,20 @@ long mrbbc_blk_id(const MV *blk);
 MV *mrbbc_blk_frame(const MV *blk);
 MV *mrbbc_blk_home(const MV *blk);
 void mrbbc_lambda_returns(MV *dst, const MV *blk);
+/* A block's &b parameter (its prologue): the block the yield that runs it was handed (mrbbc_call_any_blk), else nil. */
+void mrbbc_blk_param(MV *dst);
+/* recv.call(args) { ... } for a name the program does not define: the block value recv is yielded and handed blk (its &b). */
+void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk);
+/* A `->` lambda made as a block (it reads its creator's frame): the lambda's arity, as mrbbc_lambda's (max -1 for a rest). */
+void mrbbc_lambda_arity(const MV *blk, long min, long max);
 void mrbbc_blk_args(MV *argv, const MV *blk);
 void mrbbc_blk_load(MV *dst, const MV *blk);
 void mrbbc_blk_given(MV *dst, const MV *blk);
 /* `&nil` in a parameter list: a block given to the method raises ArgumentError "no block accepted". */
 void mrbbc_noblock(const MV *blk);
 void mrbbc_return_block(const MV *value, MV *home);
+/* A return in a block whose home is a class body (not in a lambda { }): CRuby's LocalJumpError "unexpected return". */
+void mrbbc_return_unexpected(void);
 void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
