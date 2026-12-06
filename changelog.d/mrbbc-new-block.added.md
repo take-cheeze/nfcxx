@@ -1,0 +1,1 @@
+- mrbbc forwards a block to initialize when constructing a Ruby class without positional arguments.

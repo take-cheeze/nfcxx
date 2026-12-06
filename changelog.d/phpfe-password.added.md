@@ -1,0 +1,1 @@
+- phpfe: `password_hash`, `password_verify`, `password_get_info`, `password_needs_rehash`, `password_algos` and `crypt`: bcrypt (`$2y$`) and the other crypt(3) schemes on libxcrypt, argon2i/argon2id on libargon2, with php's defaults and errors. Programs now link `-lcrypt -largon2`.

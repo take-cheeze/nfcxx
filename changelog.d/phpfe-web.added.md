@@ -1,0 +1,1 @@
+PHP front end: output buffering, resources (streams, directory handles, STDIN/STDOUT/STDERR), serialize/unserialize, date/mktime/strtotime, compact/extract/get_defined_vars, entity and slash functions, filter_var and about 90 more library functions; a value can be passed to a by-reference parameter.

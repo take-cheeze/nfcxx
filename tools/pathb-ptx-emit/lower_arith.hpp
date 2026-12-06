@@ -40,6 +40,9 @@ extern bool g_int_gpu;
 // --fmad=on: f32 and f64 add, sub and mul without a rounding modifier, so ptxas may contract a multiply and an add into
 // an fma, as nvcc does by default (-fmad=true). Off (the emitter's default), each is rounded (.rn) on its own.
 extern bool g_fmad;
+// --sm=N: the target's number (75 for sm_75, 120 for sm_120a), for an instruction only newer targets have
+// (cvt.rn.f16x2.f32 from sm_80)
+extern int g_sm_num;
 // --fast-math: nvcc's -use_fast_math for f32: subnormals flushed (.ftz), division and square root approximate
 // (div.approx.ftz, sqrt.approx.ftz), and the exp and log sequences flushed too. f64 is unchanged.
 extern bool g_fast_math;
@@ -64,6 +67,7 @@ extern bool g_unroll_loops;
 // LOCAL_TRACE=1 (attribution only, off by default): each frame load and store is marked in the PTX as a comment with the slot
 // its address came from.
 extern bool g_local_trace;
+extern bool g_addr_space;  // --addr-space: pointers derived from shared or global objects are accessed in their state space (emit_fn.cpp)
 
 // --struct-slots (default; --struct-slots=off turns it off): a struct slot whose every use is a field access, possibly
 // through the address of the slot handed to an inlined function, has a register per field (Fn::plan_struct_slots).
@@ -78,9 +82,17 @@ class FnCtx {
   std::map<std::string, RegInfo> regs;          // IR register "%N" => its PTX register and type
   std::map<std::string, int> count = {{"p", 0}, {"r", 0}, {"rd", 0}, {"f", 0}, {"fd", 0}, {"h", 0}};
   int nlab = 0;
-  std::map<std::string, int> slots;             // slot name => byte offset in the frame
+  // slot name => byte offset in the frame, or -1 until its address is first taken (alloc_slot places it then)
+  std::map<std::string, int> slots;
+  // The frame offset of a slot whose address is needed for the first time: a slot that lives in registers (promoted,
+  // its fields scalarized) never asks, so it takes no frame bytes. The frame grows only in Fn (emit_fn.cpp).
+  virtual int alloc_slot(const std::string &name) { throw BadIR("slot " + name + " has no frame offset"); }
+  virtual ~FnCtx() = default;
   std::map<std::string, RegInfo> promoted;      // slot name => the register its scalar lives in (--promote=slots)
   std::map<std::string, long long> const_slots; // slot name => its value in an unrolled copy of a loop (Fn::unroll_loop)
+  // slot name => (the integer constant the last store on this straight-line path put in it, the store's size): a load of
+  // the same size is that constant (Fn::forward_store). Only slots whose address is not taken.
+  std::map<std::string, std::pair<long long, long long>> slot_consts;
   // register => the alignment of the object a pointer register points to (its pointer type names a struct); a copy from or
   // to it can use words of that alignment
   std::map<std::string, long long> ptr_align;
@@ -88,8 +100,25 @@ class FnCtx {
   // the registers that hold a generic address of shared memory (a __shared__ object, the dynamic shared memory, and
   // offsets and casts of them): a load or store through one is ld.shared or st.shared of the converted address
   std::set<std::string> shared_regs;
+  // a register of shared_regs => the register of the same address in the shared state space (32 bits), computed beside
+  // it: a load or store through it is ld.shared or st.shared of that address, as nvcc's (LDS and STS with the offset in
+  // the instruction, no generic address); the generic chain is left to ptxas to drop
+  std::map<std::string, std::string> shared_twin;
+  // the registers that hold a generic address of global memory (a kernel's pointer parameter, offsets of it; see
+  // Fn::addr_space): a load or store through one is ld.global or st.global of the converted address
+  std::set<std::string> global_regs;
   // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
   std::string shared_access(const std::string &areg);
+  // the registers that hold a generic address of the frame (a slot, and offsets and casts of it) => the register of the
+  // same address in the local state space, computed beside it from spl: a load or store through one is ld.local or
+  // st.local of that address, as nvcc's accesses of a local array (ptxas then knows the access is the thread's own memory,
+  // LDL/STL with an immediate offset, and not a generic one that may be shared or global)
+  std::map<std::string, std::string> local_regs;
+  std::string spl;  // the PTX register holding the frame's local-space address ("" when the frame is not set up)
+  // [local-state address] of a generic register in local_regs, or ""
+  std::string local_access(const std::string &areg);
+  // ".shared" or ".local" with its converted address in at, or "" with at the generic [areg]
+  std::string space_of(const std::string &areg, std::string &at);
   // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
   std::map<std::string, std::pair<std::string, long long>> param_addr;
@@ -113,8 +142,16 @@ class FnCtx {
   // The field register that an access of type ty through addr reaches, or null when addr is not an alias token.
   const RegInfo *sra_field(const Node &addr, const Ty &ty) const;
   const RegInfo *sra_zero_store(const Node &addr, const Ty &ty, const Node &val);
+  const RegInfo *sra_zero_range(const std::string &tok, long long n);
   // The 4-byte field register at byte off of an alias token (a copy moves a struct word by word through these).
   const RegInfo *sra_word(const std::string &tok, long long off, long long w) const;
+  // The 16-bit register of the 2-byte integer field at byte off of an alias token, or null when there is none. A 4-byte
+  // integer field over two of them has the ptx "{%hLO, %hHI}" (Fn::plan_struct_slots): it is read and written by mov.b32's
+  // packing and unpacking, as nvcc's half2 is.
+  const RegInfo *sra_half(const std::string &tok, long long off) const;
+  // The code that reads or writes a field register as a 32-bit word (a packed pair of halves, or a register).
+  std::string field_get32(const RegInfo &f);
+  void field_put32(const RegInfo &f, const std::string &v);
   std::string sp = "%sp";                       // the PTX register holding the frame's generic address
   const ModuleSymbols *mod = nullptr;           // the module's data symbols (the @name operands), null when none
   // The module's functions by PTX name: true for a kernel (the `&name` operands are the functions' addresses), null when none.

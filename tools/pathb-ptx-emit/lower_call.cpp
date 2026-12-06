@@ -197,6 +197,7 @@ void FnCtx::asm_stmt(const Node &s) {
     Ty ty;
   };
   std::vector<Store> stores;
+  std::vector<std::pair<const RegInfo *, std::string>> field_stores;  // an output's field register, the asm's register
   // An ldmatrix with .shared reads through a 32-bit shared-state address, so its pointer input (a generic address) is
   // converted. Without a state space (llama.cpp's mma.cuh) the address is generic, and the "l" operand is passed as it
   // is, as nvcc does: the converted offset read as a generic address was an illegal memory access (ldmatrix.cu).
@@ -227,6 +228,15 @@ void FnCtx::asm_stmt(const Node &s) {
         emit("mov." + ptx_type(ty) + " " + r + ", " + v.text + ";");
       }
       regs.push_back(r);
+    } else if (const std::string tok = token_value(arg); !tok.empty()) {
+      // a 4-byte word of a struct slot in registers (scan_aliases took it as a copy word): its field register, moved in
+      // and out as bits (a tile's float read and written by "+r")
+      if (type_size(ty) != 4 || ty.kind == "ptr") throw BadIR("asm output of " + std::to_string(type_size(ty)) + " bytes through " + tok);
+      const RegInfo *f = sra_word(tok, 0, 4);
+      std::string r = fresh(asm_class(ty));
+      if (kind == "inout") emit("mov.b32 " + r + ", " + field_get32(*f) + ";");
+      regs.push_back(r);
+      field_stores.push_back({f, r});
     } else {
       Operand a = operand(arg);
       std::string r = fresh(asm_class(ty));
@@ -262,4 +272,5 @@ void FnCtx::asm_stmt(const Node &s) {
     p = q + 1;
   }
   for (const Store &st : stores) emit("st." + mem_type(st.ty) + " [" + st.addr + "], " + st.reg + ";");
+  for (const auto &[f, r] : field_stores) field_put32(*f, r);
 }

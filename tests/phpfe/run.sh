@@ -3,11 +3,13 @@
 # PHP=...). Every program is lowered to Path B IR, emitted to QBE IL by scripts/pathb-qbe-emit.rb, assembled by
 # build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
 #   run/*.php      stdout and the exit status must equal php's.
+#   progs/*/       the same for a program of several files (main.php, with every *.php of the directory compiled in).
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
-#                  equal php's first line without the file and line numbers it names.
+#                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
+#   serve/        prog --serve against php -S: the same responses to the same HTTP requests (serve_check.sh).
 # Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
-# Exit 77 (skip) when php is not installed.
+# Exit 77 (skip) when php, or its php-ast extension, is not installed.
 set -u
 shopt -s nullglob
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,12 +19,26 @@ if ! command -v "$php" > /dev/null 2>&1; then
   echo "phpfe: skipped (no php; set PHP to a PHP 8.3 CLI)"
   exit 77
 fi
+# The front end parses with PHP's own parser through the php-ast extension (tools/phpfe/php_ast_dump.php).
+if ! "$php" -r 'exit(extension_loaded("ast") ? 0 : 1);' 2> /dev/null; then
+  echo "phpfe: skipped (php has no php-ast extension; install php8.3-ast or php-ast)"
+  exit 77
+fi
 work=${TMPDIR:-/tmp}/phpfe.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 # The reference runs without a php.ini, so its settings are the defaults the runtime follows (display_errors off,
 # precision 14, serialize_precision -1).
-ref() { "$php" -n -d error_reporting=22527 -d display_errors=0 -d log_errors=1 "$@"; }
+# mbstring, ctype, iconv, dom, pdo and pdo_sqlite are shared modules on most installs: -n drops them, so they are loaded
+# by name when php has them (pdo_sqlite after pdo).
+exts=
+for e in mbstring ctype iconv dom pdo pdo_sqlite; do
+  if ! "$php" -n $exts -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null &&
+    "$php" -n $exts -d extension=$e -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null; then
+    exts="$exts -d extension=$e"
+  fi
+done
+ref() { "$php" -n $exts -d error_reporting=22527 -d display_errors=0 -d log_errors=1 "$@"; }
 
 # Build the front end and the runtime once (scripts/php-build.sh rebuilds them when stale).
 "$root/scripts/php-build.sh" --emit-ir "$dir/run/arith.php" > /dev/null || { echo "phpfe: the front end does not build"; exit 1; }
@@ -41,10 +57,42 @@ for f in "$dir"/run/*.php; do
   (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
   if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws)"
-    diff "$work/$base.want" "$work/$base.got" | head -10
+    diff -a "$work/$base.want" "$work/$base.got" | head -10
     fail=1
   fi
 done
+
+# progs/NAME/main.php: a program of several files (include, autoloading), every *.php under progs/NAME compiled in.
+for d in "$dir"/progs/*/; do
+  base=prog_$(basename "$d")
+  if ! "$root/scripts/php-build.sh" "$d/main.php" --root "$d" -o "$work/$base" 2> "$work/$base.err"; then
+    echo "FAIL $base: $(head -3 "$work/$base.err")"
+    fail=1
+    continue
+  fi
+  n=$((n + 1))
+  (cd "$d" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
+  (cd "$d" && ref main.php > "$work/$base.want" 2> /dev/null); ws=$?
+  if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
+    echo "FAIL $base: status $gs (php $ws)"
+    diff -a "$work/$base.want" "$work/$base.got" | head -10
+    fail=1
+  fi
+done
+
+# serve/: the program built from it answers HTTP (prog --serve) as php -S does (serve_check.sh).
+ns=0
+if command -v curl > /dev/null; then
+  if ! "$root/scripts/php-build.sh" "$dir/serve/index.php" --root "$dir/serve" -o "$work/serve" 2> "$work/serve.err"; then
+    echo "FAIL serve: $(head -3 "$work/serve.err")"
+    fail=1
+  elif ! ns=$("$dir/serve_check.sh" "$work/serve" "$work" "$php" -n $exts -d error_reporting=22527 -d display_errors=0 \
+    -d log_errors=1); then
+    echo "$ns"
+    ns=0
+    fail=1
+  fi
+fi
 
 nr=0
 for f in "$dir"/rterr/*.php; do
@@ -57,9 +105,8 @@ for f in "$dir"/rterr/*.php; do
   nr=$((nr + 1))
   "$work/$base" > "$work/$base.got" 2> "$work/$base.gerr"; gs=$?
   ref "$f" > "$work/$base.want" 2> "$work/$base.werr"; ws=$?
-  # php names the file and line (and the call site of a function); the runtime does not know them.
-  want=$(grep -m1 '^PHP Fatal error' "$work/$base.werr" |
-    sed 's/, called in [^ ]* on line [0-9]* and defined//; s/ in [^ ]* on line [0-9]*//; s/ in [^ ]*:[0-9]*$//')
+  # The whole first line, the file and line php names included.
+  want=$(grep -m1 '^PHP Fatal error' "$work/$base.werr")
   got=$(grep -m1 '^PHP Fatal error' "$work/$base.gerr")
   if [ "$gs" -ne "$ws" ] || [ "$want" != "$got" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
     echo "FAIL $base: status $gs (php $ws), [$got] (php [$want])"
@@ -78,10 +125,11 @@ for f in "$dir"/refused/*.php; do
   fi
 done
 
-# Every builtin the front end knows is a function of the reference.
-names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc")
+# Every builtin the front end knows is a function of the reference (with its usual extensions: -n loses ctype and
+# mbstring, which are shared modules); the runtime's own (__phprt_*, for runtime/reflection.php) are not php's.
+names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z0-9_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc" | grep -v '^__phprt_')
 for name in $names; do
-  if [ "$(ref -r "echo function_exists('$name') ? 1 : 0;")" != 1 ]; then
+  if [ "$("$php" -r "echo function_exists('$name') ? 1 : 0;")" != 1 ]; then
     echo "FAIL builtin $name is not a function of $php"
     fail=1
   fi
@@ -109,7 +157,7 @@ done
 "$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
 [ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
 drv
-"$root/nfcxx" "$dir/refused/class.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+"$root/nfcxx" "$dir/refused/break_outside.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
 { [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
 drv
 
@@ -117,4 +165,4 @@ if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints, $nr runtime errors match, $nf refusals, $nd driver checks"
+echo "phpfe: $n programs print what php prints, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nd driver checks"

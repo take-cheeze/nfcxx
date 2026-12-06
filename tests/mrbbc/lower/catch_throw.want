@@ -1,0 +1,1 @@
+[1, nil, 5, 7, :bottom, 20, 1, [:ensure], UncaughtThrowError, "uncaught throw :zz", "uncaught throw \"s\"", 1, 11, :same, UncaughtThrowError, [2, 5], nil, [-1, 2], 100, 300, 4]

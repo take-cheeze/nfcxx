@@ -87,6 +87,36 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
               kCmKeepIf = 6, kCmFilterBang = 7;
+// The CRuby core builtins of the Discourse census (enum mrbbc_core_extra; append only).
+constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxFullMessage = 3, kCxLineno = 4, kCxLabel = 5,
+              kCxBaseLabel = 6, kCxAbsolutePath = 7, kCxCaller = 8, kCxCallerLocations = 9, kCxCvarGet = 10,
+              kCxCvarSet = 11, kCxCvarDefined = 12, kCxCvars = 13, kCxConstSet = 14, kCxRemoveIvar = 15,
+              kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19;
+// Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
+constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
+              kRndSample = 6, kRndKernelSrand = 7;
+// The CRuby core builtin of a name and count (kCx*), or -1 (core_extra_method)
+int core_extra_method(const std::string &name, unsigned n) {
+  if (n == 0 && name == "cause") return kCxCause;
+  if (n == 1 && name == "set_backtrace") return kCxSetBacktrace;
+  if (n == 0 && name == "backtrace_locations") return kCxBacktraceLocations;
+  if (n == 0 && name == "full_message") return kCxFullMessage;
+  if (n == 0 && name == "lineno") return kCxLineno;
+  if (n == 0 && name == "label") return kCxLabel;
+  if (n == 0 && name == "base_label") return kCxBaseLabel;
+  if (n == 0 && name == "absolute_path") return kCxAbsolutePath;
+  if (n == 1 && name == "class_variable_get") return kCxCvarGet;
+  if (n == 2 && name == "class_variable_set") return kCxCvarSet;
+  if (n == 1 && name == "class_variable_defined?") return kCxCvarDefined;
+  if (n <= 1 && name == "class_variables") return kCxCvars;
+  if (n == 2 && name == "const_set") return kCxConstSet;
+  if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
+  if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
+  if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
+  if (n == 0 && name == "lazy") return kCxLazy;
+  if (n == 0 && name == "force") return kCxForce;
+  return -1;
+}
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
 constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
@@ -214,6 +244,7 @@ struct Shared {
   std::set<const mrb::Irep *> top_blocks;        // the block bodies whose home is not a method (the main program or a class body)
   std::set<const mrb::Irep *> main_blocks;       // the block bodies whose home is the main program (a return from one leaves it)
   bool top_return = false;                       // a block of the main program has a RETURN_BLK (the main program takes it)
+  bool uses_uri = false;                         // the program reads the constant URI or calls URI(...) (uri_method)
   std::map<const mrb::Irep *, const mrb::Irep *> block_method;  // a block body -> the method body it is made in (at any depth)
   std::set<const mrb::Irep *> method_blocks;     // the block bodies a method makes directly (their creator is the method)
   std::map<const mrb::Irep *, int> depth;        // a block body -> the number of blocks it is in (1: made by a non-block)
@@ -223,6 +254,7 @@ struct Shared {
   std::set<std::string> defined;                 // the names a TDEF of the program defines
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
+  std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils) the send's receiver is, or ""
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -1137,6 +1169,37 @@ bool binary_method(const std::string &name, int &op) {
   return true;
 }
 
+// Time's methods that the runtime answers by name (mrbbc_time_send), with n arguments and k keyword pairs: the class methods
+// now, at, utc/gm and local/mktime, the instance methods (accessors, zone conversions, iso8601/xmlschema, strftime, floor and
+// ceil with digits), and Process.clock_gettime(id, unit). Only now and at take keywords (in:). eql? is here too, for a Time and
+// the builtin values (key_eql's comparison). The names other builtins
+// lower already (to_s, inspect, to_i, to_f, hash, to_a, min, round, floor, ceil, Array#at's at(x), the operators) answer a
+// Time in the runtime through those builtins.
+bool time_method(const std::string &name, unsigned n, unsigned k) {
+  if (n == 15) return false;
+  if (name == "now") return n == 0 && k <= 1;
+  if (name == "at") return n >= 1 && n <= 3 && k <= 1;
+  if (k != 0) return false;
+  if (name == "utc" || name == "gm" || name == "local" || name == "mktime") return n <= 8 || n == 10;
+  if (name == "clock_gettime") return n == 2;
+  if (n == 0) {
+    static const char *const names[] = {
+        "year", "month", "mon", "day", "mday", "hour", "sec", "usec", "tv_usec", "nsec", "tv_nsec", "tv_sec", "subsec", "wday",
+        "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "gmtime", "getutc", "getgm", "localtime",
+        "getlocal", "iso8601", "xmlschema", "to_r", "sunday?", "monday?", "tuesday?", "wednesday?", "thursday?", "friday?",
+        "saturday?", "dst?", "isdst", "ctime", "asctime"};
+    for (const char *t : names) {
+      if (name == t) return true;
+    }
+    return false;
+  }
+  if (n == 1) {
+    return name == "eql?" || name == "localtime" || name == "getlocal" || name == "iso8601" || name == "xmlschema" || name == "strftime" ||
+           name == "floor" || name == "ceil";
+  }
+  return false;
+}
+
 // The arities of the builtins that exist on one builtin class only (mrbbc_arity_fail in the runtime): whether a count is outside
 // the arity of the name.
 bool builtin_arity_out(const std::string &name, long n) {
@@ -1956,6 +2019,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
+    if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
     if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
@@ -2541,6 +2605,66 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
   return false;
 }
 
+// The host constant (File, Dir, IO or FileUtils) that R[reg] holds at insns[idx], or "": the instruction that last wrote
+// R[reg], found back in the same straight-line code as unknown_const_value finds it, is a GETCONST of that name (which the
+// program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
+// (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
+std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
+                            std::uint32_t reg) {
+  std::size_t j = idx;
+  while (j > 0) {
+    const mrb::Insn &w = insns[--j];
+    if (is_jump_op(w.op)) return "";
+    if (ext_prefix(w) || w.args.empty()) continue;
+    if (w.args[0] > reg) continue;
+    if (w.args[0] != reg) return "";
+    for (const mrb::Insn &in : insns) {
+      if (!is_jump_op(in.op)) continue;
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t t = jump_target(in, s16(off));
+      if (t > w.pc && t <= insns[idx].pc) return "";
+    }
+    if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
+    const std::string name = sym_at(irep, w.args.at(1), w.pc);
+    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils") return "";
+    if (sh.const_names.count(name) != 0) return "";
+    if (w.op == mrb::OP_GETMCNST) {
+      // `::File`: the OCLASS right before it put Object in the same register
+      if (j == 0 || insns[j - 1].op != mrb::OP_OCLASS || insns[j - 1].args.empty() || insns[j - 1].args[0] != reg) return "";
+    }
+    return name;
+  }
+  return "";
+}
+
+// The class methods of File, Dir and FileUtils that the host's call (mrbbc_host_const_send) runs, by the argument count
+// (15: a splat). The other forms of these names (File.basename of one argument, File.read, exist?, ...) are lowered
+// elsewhere, and a name not here is a run-time refusal (mrbbc_send_unknown_const, NoMethodError for a name CRuby's class
+// does not have either).
+bool host_class_method(const std::string &cls, const std::string &name, unsigned n) {
+  const bool any = n >= 1;  // one or more paths, or a splat
+  if (cls == "File") {
+    return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
+           (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
+           ((name == "absolute_path?" || name == "size" || name == "size?" || name == "zero?" || name == "empty?" ||
+             name == "symlink?" || name == "readlines") && n == 1) ||
+           ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
+  }
+  if (cls == "Dir") {
+    return ((name == "entries" || name == "children" || name == "rmdir" || name == "delete" || name == "unlink" ||
+             name == "empty?" || name == "glob") && n == 1) ||
+           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any);
+  }
+  if (cls == "FileUtils") {
+    return ((name == "mkdir_p" || name == "makedirs" || name == "mkpath" || name == "rm_rf" || name == "rm_r" ||
+             name == "rmtree" || name == "rm_f" || name == "rm" || name == "remove" || name == "touch" || name == "mkdir") &&
+            n == 1) ||
+           ((name == "mv" || name == "move" || name == "cp" || name == "copy") && n == 2) ||
+           ((name == "pwd" || name == "getwd") && n == 0);
+  }
+  return false;
+}
+
 bool unknown_const_recv(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
   const mrb::Insn &in = insns[idx];
   if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB) return false;
@@ -2637,6 +2761,27 @@ void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
 // The builtins lower_send runs for a name with n arguments, without a block or keywords (zero_arg_method, binary_method,
 // reflection_method, mod_query_method, str1_method, str_chomp_method, str_idx_method, acc_method in their ranges, <<,
 // round, join with a separator, and new): the candidates of a dynamic name that are not program methods.
+// The methods of mrbbc_set_send (by name, at run time): Ruby 4.0's core Set (add, add?, delete?, subset?, superset?, ...),
+// to_set, eql?, Array#union/difference/intersection, and Mutex's and Monitor's (synchronize with a block, lock, unlock, ...)
+// of a program on one thread; whether the call's shape is one of theirs.
+bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (k != 0 || n == 15) return false;
+  if (name == "synchronize" || name == "mon_synchronize") return n == 0 && has_blk;
+  if (has_blk) return name == "to_set" && n == 0;
+  if (name == "to_set" || name == "lock" || name == "unlock" || name == "try_lock" || name == "locked?" ||
+      name == "owned?" || name == "mon_enter" || name == "mon_exit" || name == "mon_try_enter" || name == "mon_locked?" ||
+      name == "mon_owned?" || name == "mon_initialize")
+    return n == 0;
+  if (name == "add" || name == "add?" || name == "delete?" || name == "subset?" || name == "superset?" ||
+      name == "proper_subset?" || name == "proper_superset?" || name == "disjoint?" || name == "subtract" ||
+      name == "eql?")
+    return n == 1;
+  if (name == "union" || name == "difference" || name == "intersection") return n <= 14;
+  // merge of one argument is a Hash's or a Set's (mrbbc_hash_merge); of more, a Set's
+  if (name == "merge") return n >= 2 && n <= 14;
+  return false;
+}
+
 bool lowered_builtin(const std::string &name, unsigned n) {
   int code = 0, op = 0, which = 0;
   if (n == 0 && (zero_arg_method(name, code) || str_mut_method(name, which))) return true;
@@ -2680,6 +2825,39 @@ bool send_block_closed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     if (p.op == mrb::OP_BLOCK && !p.args.empty() && p.args[0] == blk) return hash_default_closed(child_at(irep, p.args[1], p.pc));
   }
   return false;
+}
+
+// The methods of CRuby's uri library that a program reading the constant URI (or calling URI(...)) has lowered, with n
+// arguments (mrbbc_uri_send): the module's (URI.parse, join, the www-form codecs, regexp), URI::DEFAULT_PARSER's (escape,
+// unescape, make_regexp) and a URI's readers and setters. path, to_s, ==, +, merge, merge! and a one-argument join are the
+// generic builtins' (the runtime hands a URI receiver to the URI code). A program without URI keeps these names refused: a
+// request's host or a configuration's port is no URI. A URI's user (its reader) is not lowered: in Discourse that name is
+// a User's far more often than a URI's.
+bool uri_method(const std::string &name, unsigned n) {
+  static const char *const readers[] = {"scheme", "host", "hostname", "port", "password", "userinfo", "query",
+                                        "fragment", "opaque", "request_uri", "absolute?", "absolute", "relative?",
+                                        "hierarchical?", "normalize", "normalize!", "default_port", "authority", "origin",
+                                        "to_str", "decoded_user", "decoded_password"};
+  static const char *const setters[] = {"scheme=", "host=", "hostname=", "port=", "path=", "query=", "fragment=",
+                                        "user=", "password=", "userinfo=", "opaque="};
+  static const char *const codecs[] = {"encode_www_form", "encode_www_form_component", "decode_www_form",
+                                       "decode_www_form_component", "encode_uri_component", "decode_uri_component",
+                                       "escape", "unescape"};
+  if (n == 0) {
+    for (const char *r : readers)
+      if (name == r) return true;
+  }
+  if (n == 1) {
+    for (const char *w : setters)
+      if (name == w) return true;
+  }
+  if (n == 1 || n == 2) {
+    for (const char *w : codecs)
+      if (name == w) return true;
+  }
+  if (n == 1 && name == "parse") return true;
+  if (n <= 1 && (name == "regexp" || name == "make_regexp")) return true;
+  return n >= 2 && n <= 14 && name == "join";
 }
 
 // R[a] = R[a].name(R[a+1] .. R[a+n]) with an explicit receiver (SEND0, SEND, and SENDB with the block in R[a+n+1]). The
@@ -2727,6 +2905,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
+  // arguments' conversions run no program code (a path is a String), so there is no unwind check.
+  if (!dispatch && !has_blk && k == 0 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
+      host_class_method(sh.host_const_recv, name, n)) {
+    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    sh.shadow.insert(name);
+    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    return;
+  }
   if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
@@ -2866,9 +3054,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_block_site(c, c.reg(a), in.pc + in.len);
     return;
   }
-  // Array#sort! (no block), Array#push(*ary) (the arguments as one Array), Array#sample / sample(n) of a name the program
-  // does not define: the receiver must be an Array (NoMethodError otherwise; mrbbc_ary_sort_bang, mrbbc_ary_push_splat,
-  // mrbbc_ary_sample)
+  // Array#sort! (no block) and Array#push(*ary) (the arguments as one Array) of a name the program does not define: the
+  // receiver must be an Array (NoMethodError otherwise; mrbbc_ary_sort_bang, mrbbc_ary_push_splat)
   if (!dispatch && !has_blk && k == 0) {
     if (name == "sort!" && n == 0) {
       c.line("(eval (call void &\"mrbbc_ary_sort_bang\" " + c.reg(a) + " " + c.reg(a) + "))");
@@ -2876,20 +3063,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     if (name == "push" && n == 15) {
       c.line("(eval (call void &\"mrbbc_ary_push_splat\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
-      return;
-    }
-    if (name == "sample" && n <= 1) {
-      const CallArgs ca = emit_call_args(c, "smargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
-      c.line("(eval (call void &\"mrbbc_ary_sample\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
-      return;
-    }
-    // class_variable_get(name), class_variable_set(name, value), class_variable_defined?(name) of a class or module
-    // (mrbbc_cvar_call: NoMethodError for any other receiver, NameError for a name without @@)
-    const int cv = name == "class_variable_get" && n == 1 ? 0 : name == "class_variable_set" && n == 2 ? 1
-                 : name == "class_variable_defined?" && n == 1 ? 2 : -1;
-    if (cv >= 0) {
-      const CallArgs ca = emit_call_args(c, "cvargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
-      c.line("(eval (call void &\"mrbbc_cvar_call\" " + c.reg(a) + " " + ca.argv + " (const int " + std::to_string(cv) + ")))");
       return;
     }
   }
@@ -2965,6 +3138,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // tap takes no arguments (a block is required at run time, but the call lowers without one too); then/yield_self and
   // loop take no arguments and require the block (mrbbc_tap, mrbbc_then, mrbbc_loop)
   const bool tap = n == 0 && k == 0 && name == "tap";
+  // the methods of CRuby's uri library (uri_method, mrbbc_uri_send) in a program that reads URI; encode_www_form of
+  // `key: value` pairs takes them as its Hash, as CRuby does
+  const bool uri = sh.uses_uri && !has_blk &&
+                   ((k == 0 && uri_method(name, n)) || (n == 0 && k != 0 && name == "encode_www_form"));
   const bool instance_eval_block = has_blk && n == 0 && k == 0 && name == "instance_eval";
   const bool then_yield = has_blk && n == 0 && k == 0 && (name == "then" || name == "yield_self");
   const bool loop = has_blk && n == 0 && k == 0 && name == "loop";
@@ -3005,9 +3182,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
-  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
-  // Fiber.new { } is the same call (the runtime makes a fiber for the receiver Fiber).
-  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
+  // Zero-argument new with a block dispatches by class at runtime.
+  const bool zero_new_blk = has_blk && n == 0 && k == 0 && name == "new";
   // Fiber#resume(args), Fiber#transfer(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_transfer,
   // mrbbc_fiber_yield, mrbbc_fiber_alive): the runtime raises NoMethodError for another receiver. Fiber is a builtin
   // constant, so Fiber.yield is not a send on an unknown constant (unknown_const_recv). Fiber.current is the zero-argument
@@ -3115,6 +3291,19 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          has_blk && n == 0 && name == "select!" ? kCmSelectBang : has_blk && n == 0 && name == "keep_if" ? kCmKeepIf :
          has_blk && n == 0 && name == "filter!" ? kCmFilterBang : -1)
       : -1;
+  // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
+  // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
+  // (mrbbc_core_extra)
+  const int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  // rand of a Random (or the Random class, or Kernel), Random.srand, Random#seed, and shuffle, shuffle! and sample with an
+  // optional random: keyword (mrbbc_random)
+  const int random_fn = (!dispatch && !has_blk && (k == 0 || k == 1))
+      ? (k == 0 && n <= 1 && name == "rand" ? kRndRand : k == 0 && n <= 1 && name == "srand" ? kRndSrand :
+         k == 0 && n == 0 && name == "seed" ? kRndSeed : n == 0 && name == "shuffle" ? kRndShuffle :
+         n == 0 && name == "shuffle!" ? kRndShuffleBang : n <= 1 && name == "sample" ? kRndSample : -1)
+      : -1;
+  // the methods of Set, Mutex and Monitor, to_set and eql? (mrbbc_set_send, by name)
+  const bool set_send = set_send_method(name, n, k, has_blk);
   // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
   const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && name == "merge!";
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
@@ -3145,6 +3334,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
+  // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
+  const bool time_send = !has_blk && time_method(name, n, k);
   // eql? of one argument (mrbbc_eql: a Hash key's equality, which a Data's or Struct's members take eql? too); also the
   // fallback of a program's eql? for a receiver of no program eql?
   const bool eql_one = !has_blk && n == 1 && k == 0 && name == "eql?";
@@ -3153,9 +3344,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
   const bool ivar_def = !has_blk && n == 1 && k == 0 && name == "instance_variable_defined?";
   const bool const_get = !has_blk && n == 1 && k == 0 && name == "const_get";
-  // File.open of one or two arguments (mrbbc_file_open): the block gets an IO of the file's content; without a block the IO
-  // is the value
-  const bool file_open = k == 0 && (n == 1 || n == 2) && name == "open";
+  // File.open of one to three arguments (mrbbc_file_open): a reading block gets an IO of the file's content, a writing one
+  // (a "w" or "a" mode, or open(2) flags) an IO of the open file; without a block the IO is the value
+  const bool file_open = k == 0 && n >= 1 && n <= 3 && name == "open";
   // recv.method(name) (mrbbc_method_new), and Method#arity, owner, receiver and to_proc (mrbbc_method_query)
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
   // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
@@ -3167,16 +3358,19 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int proc_query = (!has_blk && n == 0 && k == 0)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
-  // and flush (a splat of arguments too: `@io.write(*args)`), and an IO's close, closed? and rewind; a stream's << is
-  // mrbbc_append's
+  // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
+  // flock, fsync, fileno, chmod and readline; a stream's << is mrbbc_append's
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")));
+       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
+       // an open File's flock(op), fsync, fileno and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
+       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno")) || (name == "chmod" && n == 1) ||
+       (name == "readline" && n == 0 && mode != SendMode::kSelf));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
-  if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n)) {
+  if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri) {
     sh.shadow.insert(name);
     c.line("(eval (call void &\"mrbbc_arity_fail\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" (const long " + num(n) + ")))");
     return;
@@ -3184,9 +3378,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -3202,7 +3396,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !uri) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call)
@@ -3455,6 +3649,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const long " + num(nargs) + ") (const int " + num(send_more) + ")))");
     // inject(:sym) may call the program's operator method, and dig and values_at a Hash's default proc
     if (send_more == kXInject || send_more == kXReduce || send_more == kXDig || send_more == kXValuesAt) emit_unwind_check(c);
+  } else if (random_fn >= 0) {
+    // the arguments are R[a+1] .. R[a+n]; the random: pair the two registers after them (nil for none); no program code runs
+    const std::string none = nil_block(c, "rndnil" + pc);
+    c.line("(eval (call void &\"mrbbc_random\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) + " (const long " +
+           num(n) + ") " + (k ? c.reg(a + n + 1) : none) + " " + (k ? c.reg(a + n + 2) : none) + " (const int " +
+           num(random_fn) + ")))");
+  } else if (core_extra >= 0) {
+    // the arguments are R[a+1] .. R[a+n] (R[a] with none, not read); no program code runs
+    c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(core_extra) + ")))");
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); the block, when the call has
     // one, is after them
@@ -3464,6 +3668,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     // exception(message) clones the receiver, which runs the program's initialize_copy when it defines one
     else if (core_more == kCmException) emit_unwind_check(c);
+  } else if (set_send) {
+    // the receiver and the arguments in a vector, the block (or nil), and the name (mrbbc_set_send)
+    const CallArgs ca = emit_call_args(c, "setargv" + pc, c.reg(a), a, n, 0);
+    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "setnil" + pc);
+    c.line("(eval (call void &\"mrbbc_set_send\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n) + ") " + blk +
+           " @\"" + symbol_data(sh, name) + "\"))");
+    // a program's eql? and hash may run (Set membership), and synchronize yields
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   } else if (blk_misc >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read)
     c.line("(eval (call void &\"mrbbc_blk_misc\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
@@ -3542,8 +3755,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : sort_by_blk ? "mrbbc_ary_sort_by_blk" : "mrbbc_ary_index_blk") + "\" " +
            c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
     emit_unwind_check(c);
-  } else if (hash_new_blk) {
-    c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (zero_new_blk) {
+    c.line("(eval (call void &\"mrbbc_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (fiber_resume || fiber_transfer || fiber_yield) {
     // the switch runs the program on another stack and comes back here: no pending return or break crosses it
     const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
@@ -3566,6 +3780,24 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ca.argc + "))");
     emit_unwind_check(c);
     store_tag(c, c.reg(a), kTagNil);
+  } else if (uri) {
+    // encode_www_form's to_s of a key or a value may be the program's: the unwind check follows. Its keyword pairs are its
+    // Hash, built in a slot (as merge's) and passed as the one argument (R[a+1], the first pair's key, is free then)
+    if (k != 0) {
+      if (k != 15) {
+        const std::string h = "urikw" + pc;
+        c.add_slot(h, kV());
+        c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+        for (unsigned i = 0; i < k; ++i) {
+          c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + 1 + 2 * i) + " " +
+                 c.reg(a + 1 + 2 * i + 1) + "))");
+        }
+        c.line("(copy " + vsize() + " " + c.reg(a + 1) + " $\"" + h + "\")");
+      }
+    }
+    const CallArgs ca = emit_call_args(c, "uargv" + pc, c.reg(a), a, k != 0 ? 1 : n, 0);
+    c.line("(eval (call void &\"mrbbc_uri_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
+    emit_unwind_check(c);
   } else if (host) {
     // a stream's to_s of an argument may be the program's: the unwind check follows
     const CallArgs ca = emit_call_args(c, "hargv" + pc, c.reg(a), a, n, 0);
@@ -3587,6 +3819,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // the digits are R[a+1] when given; a call with none passes R[a] (not read)
     c.line("(eval (call void &\"mrbbc_round\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + "))");
+  } else if (time_send) {
+    // Time's method of the name (mrbbc_time_send), the keyword hash after the arguments
+    const CallArgs ca = emit_call_args(c, "timeargv" + pc, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_time_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
+           symbol_data(sh, name) + "\"))");
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   } else {
@@ -3841,6 +4078,9 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (send_family(name, mode)) return n >= 1;
   if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") return n == 1;
   if (name == "instance_variable_set") return n == 2;
+  // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
+  const int extra = core_extra_method(name, n);
+  if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;
   int which = 0;
   if (str1_method(name, which)) return n == 1;
   if (str_chomp_method(name, which)) return n <= 1;
@@ -3853,6 +4093,11 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "tap") return n == 0;
   // dup, clone, freeze and frozen? of self: the SEND0 builtins (a program object's copy runs its initialize_copy)
   if (name == "dup" || name == "clone" || name == "freeze" || name == "frozen?") return n == 0;
+  // MonitorMixin's methods of self (an object of a class that includes it): mon_initialize, synchronize, mon_enter, ...
+  if (name == "mon_initialize" || name == "mon_enter" || name == "mon_exit" || name == "mon_locked?" ||
+      name == "mon_owned?" || name == "mon_try_enter")
+    return n == 0;
+  if (name == "synchronize" || name == "mon_synchronize") return n == 0;
   return (name == "start_with?" || name == "end_with?");
 }
 
@@ -5036,6 +5281,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
+    sh.host_const_recv = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB)
+                             ? host_const_name(sh, irep, insns, idx, in.args.at(0)) : std::string();
     // (with a host the check is in the host, right after the clause's RAISEIF: the exit may be past the host's end)
     const bool pend_check_here = host == nullptr && pend_leave != 0 && in.pc == pend_leave &&
                                  (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
@@ -6074,6 +6321,55 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           if (dispatch) c.line("))");
           break;
         }
+        // catch(tag) { } and catch { |tag| } and throw(tag[, value]) of a program that defines neither (mrbbc_catch,
+        // mrbbc_throw): the catch runs its block in a protected region that takes the throw of its tag
+        if (name == "catch" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op == mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_catch\" " + c.reg(x[0]) + " " + c.reg(n == 1 ? x[0] + 1 : x[0]) + " (const long " +
+                 num(n) + ") " + c.reg(block_reg(x[0], n, k)) + "))");
+          emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          break;
+        }
+        if (name == "throw" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_throw\" " + c.reg(x[0] + 1) + " (const long " + num(n) + ") " +
+                 c.reg(n == 2 ? x[0] + 2 : x[0] + 1) + "))");
+          break;
+        }
+        // Kernel#rand and srand of a program that defines neither (mrbbc_random: CRuby's MT19937 default generator)
+        if ((name == "rand" || name == "srand") && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_random\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(n ? x[0] + 1 : x[0]) +
+                 " (const long " + num(n) + ") " + c.reg(0) + " " + c.reg(0) + " (const int " +
+                 num(name == "rand" ? kRndKernelRand : kRndKernelSrand) + ")))");
+          break;
+        }
+        // caller and caller_locations of a program that defines neither (mrbbc_core_extra: the runtime's one stand-in frame)
+        if ((name == "caller" || name == "caller_locations") && sh.defined.count(name) == 0 && k == 0 && n <= 2 &&
+            in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(0) + " " +
+                 c.reg(n ? x[0] + 1 : x[0]) + " (const long " + num(n) + ") (const int " +
+                 num(name == "caller" ? kCxCaller : kCxCallerLocations) + ")))");
+          break;
+        }
+        // raise(..., cause: value) of a program that does not define raise (mrbbc_raise_cause): the one keyword pair is the
+        // key and value registers after the positional arguments
+        // (the key a literal :cause: the nearest write of its register before the call is a LOADSYM of it)
+        auto cause_key = [&]() {
+          const unsigned reg = x[0] + n + 1;
+          for (std::size_t j = idx; j-- > 0;) {
+            const mrb::Insn &w = insns[j];
+            if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty()) continue;
+            if (w.args[0] != reg) continue;
+            return w.op == mrb::OP_LOADSYM && sym_at(irep, w.args.at(1), w.pc) == "cause";
+          }
+          return false;
+        };
+        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0 && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
+            cause_key()) {
+          const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
+          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n) + ") " + second + " " +
+                 c.reg(x[0] + n + 1) + " " + c.reg(x[0] + n + 2) + "))");
+          break;
+        }
         // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the
         // program (no rescue is lowered yet, so the call never returns). 0-2 positional arguments, no keywords, splat
         // or block (mrbbc_raise_call): a String raises RuntimeError with its bytes, a class raises "exception object
@@ -6148,20 +6444,6 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             ((name == "tap") || (self_blk && (name == "then" || name == "yield_self" || name == "loop" || name == "instance_eval")))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, self_blk);
-          break;
-        }
-        // rand / rand(max) of self (Kernel#rand: mrbbc_rand), and class_variable_get/set/defined? of self (a class body or a
-        // class method: the receiver form, with self copied in)
-        if (sh.defined.count(name) == 0 && k == 0 && !self_blk && name == "rand" && n <= 1) {
-          const CallArgs ca = emit_call_args(c, "rdargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
-          c.line("(eval (call void &\"mrbbc_rand\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
-          break;
-        }
-        if (sh.defined.count(name) == 0 && k == 0 && !self_blk &&
-            (((name == "class_variable_get" || name == "class_variable_defined?") && n == 1) ||
-             (name == "class_variable_set" && n == 2))) {
-          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
         // instance_exec(args, &blk) of self: the block with self as self (mrbbc_instance_exec); class_eval(&blk) and the others
@@ -6262,6 +6544,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "Complex" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_complex\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
+        // Kernel#URI of one argument (mrbbc_kernel_uri): a URI itself, or a String parsed (CRuby's uri library)
+        if (name == "URI" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_uri\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // Kernel#Integer of one or two arguments (a String with an optional base, or a number): mrbbc_kernel_integer

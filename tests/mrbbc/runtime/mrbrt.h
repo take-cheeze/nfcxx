@@ -46,7 +46,8 @@ enum mrbbc_tag {
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
   MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
   MRBBC_BIG = 16, /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
-  MRBBC_CPX = 17 /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_CPX = 17, /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_TIME = 18 /* a Time: its instant and its zone mode, collected */
 };
 
 #ifndef MRBBC_VALUE
@@ -243,6 +244,15 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
+/* argv[0].name(argv[1..argc]) of File, Dir or FileUtils itself (the lowering's host_class_method names): File's path methods
+ * (dirname, basename with a suffix, join, split, expand_path, absolute_path, absolute_path?), and with MRBBC_LIBUV=1 the
+ * file system's (File.size, delete, rename, chmod, readlines, Dir.entries, glob, mkdir, FileUtils.mkdir_p, rm_rf, ...). */
+void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
+/* URI (CRuby's uri library): Kernel#URI (argv[0] self, argv[1] the argument), and the URI builtins by name (argv[0] the
+ * receiver, argv[1..argc] the arguments): URI.parse and the module's methods, URI::DEFAULT_PARSER's, a URI's readers and
+ * setters */
+void mrbbc_kernel_uri(MV *dst, MV *argv, long argc);
+void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
@@ -444,14 +454,16 @@ int mrbbc_call_kw(MV *dst, MV *argv, long argc, const MV *recv, long kw, const c
  * (argv[1..argc]: none or a count). */
 void mrbbc_ary_sort_bang(MV *dst, const MV *recv);
 void mrbbc_ary_push_splat(MV *dst, const MV *recv, const MV *ary);
-void mrbbc_rand(MV *dst, const MV *argv, long argc);
-void mrbbc_ary_sample(MV *dst, const MV *recv, const MV *argv, long argc);
 /* class_variable_get (which 0), class_variable_set (1) and class_variable_defined? (2): argv[0] the class, argv[1] the name,
  * argv[2] the value of set. */
 void mrbbc_cvar_call(MV *dst, const MV *argv, int which);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
+/* catch(tag) { |tag| } (n arguments: 0 or 1; without a tag the block gets a new Object) and throw(tag[, value]) (n is the
+ * count): the thrown value is the catch's, a throw with no catch of its tag (by identity) is UncaughtThrowError. */
+void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk);
+void mrbbc_throw(const MV *tag, long n, const MV *value);
 /* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
 enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS };
 void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
@@ -549,6 +561,10 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+/* The methods only Ruby 4.0's core Set has (add, add?, delete?, subset?, superset?, disjoint?, union, ...), to_set, eql?,
+ * Array#union/difference/intersection, and Mutex's and Monitor's (synchronize, lock, unlock, mon_initialize, ...), by name:
+ * argv[0] is the receiver and argv[1..argc] the arguments, blk the block (nil for none). dst may alias argv[0]. */
+void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
@@ -726,9 +742,10 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 /* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
-/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class), or
- * Fiber.new { block }: a new fiber whose body is blk (the receiver the builtin Fiber class). */
+/* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
  * argv[1..argc] the arguments; dst = recv.alive? (Fiber.current is the zero-argument send MRBBC_M_CURRENT) */
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);
@@ -793,6 +810,10 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+/* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
+ * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
+ * a NoMethodError. */
+void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
@@ -875,4 +896,22 @@ long mrbbc_splat_name_argc(const MV *ary);
 enum mrbbc_core_more { MRBBC_CM_BACKTRACE, MRBBC_CM_EXCEPTION, MRBBC_CM_REVERSE_EACH, MRBBC_CM_CLAMP, MRBBC_CM_TRUNCATE,
                        MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG };
 void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* The CRuby core builtins of the Discourse census (mrbbc_core_extra; the codes of mrb_lower.cpp's kCx*, append only):
+ * Exception#cause, set_backtrace, backtrace_locations and full_message, Thread::Backtrace::Location's lineno, label,
+ * base_label and absolute_path, Kernel#caller and caller_locations, class_variable_get, _set and _defined?,
+ * class_variables, const_set, remove_instance_variable, instance_methods and public_instance_methods, and lazy, and a Lazy's
+ * force. */
+enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRACE_LOCATIONS, MRBBC_CX_FULL_MESSAGE,
+                        MRBBC_CX_LINENO, MRBBC_CX_LABEL, MRBBC_CX_BASE_LABEL, MRBBC_CX_ABSOLUTE_PATH, MRBBC_CX_CALLER,
+                        MRBBC_CX_CALLER_LOCATIONS, MRBBC_CX_CVAR_GET, MRBBC_CX_CVAR_SET, MRBBC_CX_CVAR_DEFINED,
+                        MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
+                        MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE };
+void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* Kernel#rand (recv not read), rand of a Random, the Random class or Kernel, Kernel#srand (the self call, recv not read) and Random.srand, Random#seed, and Array#shuffle, shuffle! and sample (key and val: the random: keyword pair, key nil without
+ * one): mrbbc_random, with CRuby's MT19937 (enum mrbbc_random; mrb_lower.cpp's kRnd*, append only). */
+enum mrbbc_random { MRBBC_RND_KERNEL_RAND, MRBBC_RND_RAND, MRBBC_RND_SRAND, MRBBC_RND_SEED, MRBBC_RND_SHUFFLE,
+                    MRBBC_RND_SHUFFLE_BANG, MRBBC_RND_SAMPLE, MRBBC_RND_KERNEL_SRAND };
+void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val, int which);
+/* raise(first[, second], cause: value): the raise with that cause (see mrbbc_raise_call) */
+void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key, const MV *value);
 #endif /* MRBBC_MRBRT_H */

@@ -3,6 +3,7 @@
 // prints the parsed forms in the canonical text (diff-forms.sh); --plan prints the module without its function bodies
 // (diff-plan.sh); --decls prints the declarations (diff-module-decls.sh); --embed writes the registration tail of a .cu
 // file's host copy (embed.cpp).
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -92,6 +93,10 @@ int main(int argc, char **argv) {
       g_index_fold = true;
     } else if (a == "--index-fold=off") {
       g_index_fold = false;
+    } else if (a == "--addr-space=on") {
+      g_addr_space = true;
+    } else if (a == "--addr-space=off") {
+      g_addr_space = false;
     } else if (a == "--fast-math") {
       g_fast_math = true;
     } else if (a == "--checks=off") {
@@ -114,12 +119,15 @@ int main(int argc, char **argv) {
       g_struct_slots = false;
     } else if (a.rfind("--sm=", 0) == 0) {
       sm = "sm_" + a.substr(5);
+      g_sm_num = std::atoi(a.c_str() + 5);
     } else if (a.rfind("--kernel=", 0) == 0) {
       kernels.push_back(a.substr(9));
     } else if (a.rfind("--groups-dir=", 0) == 0) {
       groups_dir = a.substr(13);
     } else if (a.rfind("--max-const-bytes=", 0) == 0) {
       max_const_bytes = std::stoull(a.substr(18));
+    } else if (a.rfind("--jobs=", 0) == 0) {
+      g_emit_jobs = static_cast<unsigned>(std::max(1, std::atoi(a.c_str() + 7)));
     } else if (a.rfind("--max-ptx-lines=", 0) == 0) {
       max_ptx_lines = std::stoull(a.substr(16));
     } else if (a == "--eval-cases" && i + 1 < argc) {
@@ -133,13 +141,13 @@ int main(int argc, char **argv) {
     } else if (a == "--emit") {
       emit = true;
     } else if (a.size() > 1 && a[0] == '-' && a[1] == '-') {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     } else if (!have_file) {
       file = a;
       have_file = true;
     } else {
-      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
+      std::fprintf(stderr, "usage: pathb-ptx-emit [--sm=75] [--f2i=convert] [--int=gpu] [--fmad=on|off] [--fast-math] [--checks=on|off] [--index-fold=on|off] [--addr-space=on|off] [--inline=device|off] [--promote=slots|off] [--kernel=NAME]... [FILE.ir | -] > out.ptx\n");
       return 1;
     }
   }

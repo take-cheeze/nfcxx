@@ -92,6 +92,7 @@ pass local_targs.cu "local targs: no error, 43 43"
 pass macro_targs.cu "macro targs: no error, 64 64"
 pass using_namespace.cu "using namespace: no error, 28 28"
 pass shared_align.cu "shared align launch: no error, 0 mismatches"
+pass shared_ptr_arg.cu "shared ptr arg: no error, 0 mismatches"
 pass vec4_alignas.cu "vec4 alignas: no error, 0 mismatches"
 # Mutant: the sum drops its last element, so the check must see mismatches.
 if "$root/nfcxx" -c -I"$cuda/include" vec4_alignas_mutant.cu -o "$out/vm.o" > "$out/vm.log" 2>&1 \
@@ -199,6 +200,8 @@ else
 fi
 # half <-> float in device code (cast, initialization, return, generic cast, half arithmetic, half2 lanes): values, not bits.
 pass half_convert.cu "half convert: no error, 0 mismatches"
+# half2 operations on the packed 32-bit word (f16x2 instructions), the lane order, and a lane write into a packed value.
+pass half2_packed.cu "half2 packed: no error, 0 mismatches"
 # A dependent launch whose instance address is taken too (both host addresses find the device entry), and a launch
 # of a function with no device code (cudaGetLastError reports it once).
 pass stub_addr.cu "stub addr: no error, invalid device function, no error, 0 mismatches"

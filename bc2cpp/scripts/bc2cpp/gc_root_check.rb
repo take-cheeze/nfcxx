@@ -430,6 +430,15 @@ SOURCE = <<~RUBY
       [r, pair]
     end
 
+    # Neither a Hash literal whose keys are literals (HASH_LITERAL_KEYS) nor `===` on a literal (EQQ_LITERAL_NATIVE)
+    # runs Ruby code, so a read held across them needs no root.
+    def literal_between
+      r = @cells[2]
+      h = { a: 1, "s" => 2, 3 => r }
+      w = case @mode when "busy" then 1 when 7 then 2 else 3 end
+      [r, h.size, w]
+    end
+
     def flip_flag
       @flag = @flag == :on ? true : nil
     end
@@ -593,7 +602,7 @@ CASES = %w[ivar_return ivar_local gvar_overwrite ary_overwrite hash_overwrite ar
 KEPT_CASES = %w[callee_store_kept].freeze
 # Cases that need no store root, so they match with the roots switched off too. callee_pop_kept's root is
 # GC_KEEP_REMOVED's, which stays on; callee_result's is its callee's arena exit (CALLEE_ARENA).
-UNROOTED_CASES = %w[pure_between imm_flag_overwrite clean_callee_between rescue_dead_read block_dead_read
+UNROOTED_CASES = %w[pure_between literal_between imm_flag_overwrite clean_callee_between rescue_dead_read block_dead_read
                     loop_dead_read callee_pop_kept callee_result].freeze
 
 SCENARIO = <<~CPP
@@ -642,6 +651,10 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
   pure_body = ->(text) { text[/GcRoot_pure_between_impl\(mrb_state\* M, mrb_value self\) \{.*?\n\}\n/m].to_s }
   suite.check('an element read followed only by PURE_CALLS is not rooted',
               pure_body.call(code).include?('bc2cpp_ary_entry(M,') && !pure_body.call(code).include?('bc2cpp_keep('))
+  literal_body = code[/GcRoot_literal_between_impl\(mrb_state\* M, mrb_value self\) \{.*?\n\}\n/m].to_s
+  suite.check('a read held across a literal-keyed Hash literal and a literal `===` is not rooted',
+              literal_body.include?('mrb_hash_new_capa(M, 3)') && literal_body.include?('bc2cpp_equal_literal(M, ') &&
+              !literal_body.include?('bc2cpp_keep('))
   suite.check('a slot holding only immediates replaces its value unrooted (IMMEDIATE_OLD)',
               !embedded_store.call('ivar_flag') && code.include?('/* IMMEDIATE_OLD */'))
   suite.check('a slot that also holds a String roots the value an immediate store replaces',
