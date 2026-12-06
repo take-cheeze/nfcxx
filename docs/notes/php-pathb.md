@@ -184,6 +184,12 @@ and exceptions; `phprt_int.h` what the two share.
   `-lpcre2-8`), with php's delimiters, modifiers, match arrays and empty-match stepping. PHP's predefined constants
   (`php_constants.inc`, generated from php by `gen_constants.php`) are folded by the front end and known to
   `constant()` and `defined()`.
+- **PDO** (`runtime/spl.php` over `phprt_builtins_sqlite.inc`): the sqlite driver only (any other DSN is "could not find
+  driver", as a php without that driver). The PHP side keeps pdo_sqlite's rules: parameters are bound at `execute()`
+  (an unknown one is SQLite's error 25 there), `execute(array)` binds every value as a string, integers and floats
+  come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
+  pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
+  state is kept by object id in a static array, so `var_dump` shows what php's does.
 
 ## The subset
 

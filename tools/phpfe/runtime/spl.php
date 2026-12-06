@@ -1157,8 +1157,17 @@ final class Fiber {
     public static function getCurrent(): ?Fiber { return self::$current; }
 }
 
-// ---- PDO without drivers: its constants and exceptions (a connection fails: "could not find driver")
-class PDOException extends RuntimeException { public $errorInfo = null; }
+// ---- PDO with the sqlite driver (phprt_builtins_sqlite.inc); any other driver is "could not find driver"
+class PDOException extends RuntimeException {
+    public $errorInfo = null;
+    /** @internal an exception whose code is an SQLSTATE (a string, as php's) */
+    public static function __phprt_make(string $message, int|string $code, ?array $info): PDOException {
+        $e = new PDOException($message);
+        $e->code = $code;
+        $e->errorInfo = $info;
+        return $e;
+    }
+}
 class PDO {
     const PARAM_NULL = 0;
     const PARAM_BOOL = 5;
@@ -1263,12 +1272,459 @@ class PDO {
     const SQLITE_OPEN_CREATE = 4;
     const SQLITE_ATTR_READONLY_STATEMENT = 1001;
     const SQLITE_ATTR_EXTENDED_RESULT_CODES = 1002;
+    // the state of each connection, by object id (static, so that var_dump shows none of it, as php's)
+    private static array $h = [];
+
     public function __construct(string $dsn, ?string $username = null, ?string $password = null, ?array $options = null) {
-        throw new PDOException('could not find driver');
+        $colon = strpos($dsn, ':');
+        if ($colon === false) {
+            throw new PDOException('PDO::__construct(): Argument #1 ($dsn) must be a valid data source name');
+        }
+        $driver = substr($dsn, 0, $colon);
+        if ($driver !== 'sqlite') throw new PDOException('could not find driver');
+        $path = substr($dsn, $colon + 1);
+        $flags = 6; // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        if ($options !== null && isset($options[PDO::SQLITE_ATTR_OPEN_FLAGS])) $flags = (int)$options[PDO::SQLITE_ATTR_OPEN_FLAGS];
+        $db = __phprt_sqlite('open', $path, $flags);
+        if (is_array($db)) {
+            $e = PDOException::__phprt_make('SQLSTATE[HY000] [' . $db[0] . '] ' . $db[1], $db[0], null);
+            throw $e;
+        }
+        self::$h[spl_object_id($this)] = ['db' => $db, 'errmode' => PDO::ERRMODE_EXCEPTION, 'case' => PDO::CASE_NATURAL,
+            'nulls' => PDO::NULL_NATURAL, 'stringify' => false, 'fetch' => PDO::FETCH_BOTH,
+            'err' => ['00000', null, null], 'stclass' => ['PDOStatement'], 'timeout' => 60, 'tx' => false];
+        if ($options !== null) {
+            foreach ($options as $k => $v) {
+                if ($k !== PDO::SQLITE_ATTR_OPEN_FLAGS) $this->setAttribute($k, $v);
+            }
+        }
     }
-    public static function getAvailableDrivers(): array { return []; }
+
+    /** @internal */
+    public function __phprt_state(): array { return self::$h[spl_object_id($this)]; }
+    /** @internal */
+    public function __phprt_set_err(array $info): void { self::$h[spl_object_id($this)]['err'] = $info; }
+
+    /** @internal The error of the last SQLite call: PDO's SQLSTATE and message, raised per the error mode. */
+    public function __phprt_fail(string $where, ?PDOStatement $stmt = null): void {
+        $h = self::$h[spl_object_id($this)];
+        [$code, $msg] = __phprt_sqlite('error', $h['db']);
+        $state = match ($code) { 19 => '23000', 12 => '42S02', 9 => '01002', 22 => 'HYC00', 18 => '22001', default => 'HY000' };
+        $info = [$state, $code, $msg];
+        self::$h[spl_object_id($this)]['err'] = $info;
+        if ($stmt !== null) $stmt->__phprt_set_err($info);
+        $text = 'SQLSTATE[' . $state . ']: ' . self::__phprt_state_text($state) . ': ' . $code . ' ' . $msg;
+        self::__phprt_raise($h['errmode'], $where, $text, $state, $info);
+    }
+
+    /** @internal */
+    public static function __phprt_state_text(string $state): string {
+        return match ($state) {
+            '23000' => 'Integrity constraint violation', '42S02' => 'Base table or view not found',
+            '22001' => 'String data, right truncated', '01002' => 'Disconnect error',
+            'HYC00' => 'Optional feature not implemented', 'HY093' => 'Invalid parameter number',
+            'IM001' => 'Driver does not support this function', default => 'General error',
+        };
+    }
+
+    /** @internal */
+    public static function __phprt_raise(int $mode, string $where, string $text, string $state, ?array $info): void {
+        if ($mode === PDO::ERRMODE_EXCEPTION) throw PDOException::__phprt_make($text, $state, $info);
+        if ($mode === PDO::ERRMODE_WARNING) trigger_error($where . '(): ' . $text, E_USER_WARNING);
+    }
+
+    private function ok(): void { self::$h[spl_object_id($this)]['err'] = ['00000', null, null]; }
+
+    public function exec(string $statement): int|false {
+        $h = self::$h[spl_object_id($this)];
+        if (!__phprt_sqlite('exec', $h['db'], $statement)) {
+            $this->__phprt_fail('PDO::exec');
+            return false;
+        }
+        $this->ok();
+        return __phprt_sqlite('changes', $h['db']);
+    }
+
+    public function prepare(string $query, array $options = []): PDOStatement|false {
+        $h = self::$h[spl_object_id($this)];
+        $st = __phprt_sqlite('prepare', $h['db'], $query);
+        if ($st === false) {
+            $this->__phprt_fail('PDO::prepare');
+            return false;
+        }
+        $this->ok();
+        $class = $h['stclass'][0];
+        $stmt = $class === 'PDOStatement' ? new PDOStatement() : __phprt_new_without_ctor($class);
+        $stmt->__phprt_init($this, $st, $query);
+        if ($class !== 'PDOStatement' && method_exists($stmt, '__construct')) $stmt->__construct(...($h['stclass'][1] ?? []));
+        return $stmt;
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false {
+        $stmt = $this->prepare($query);
+        if ($stmt === false) return false;
+        if (!$stmt->execute()) return false;
+        if ($fetchMode !== null) $stmt->setFetchMode($fetchMode, ...$fetchModeArgs);
+        return $stmt;
+    }
+
+    public function lastInsertId(?string $name = null): string|false {
+        return (string)__phprt_sqlite('last_id', self::$h[spl_object_id($this)]['db']);
+    }
+
+    public function beginTransaction(): bool {
+        if ($this->inTransaction()) throw PDOException::__phprt_make('There is already an active transaction', 0, null);
+        if ($this->exec('BEGIN') === false) return false;
+        return true;
+    }
+
+    public function commit(): bool {
+        if (!$this->inTransaction()) throw PDOException::__phprt_make('There is no active transaction', 0, null);
+        return $this->exec('COMMIT') !== false;
+    }
+
+    public function rollBack(): bool {
+        if (!$this->inTransaction()) throw PDOException::__phprt_make('There is no active transaction', 0, null);
+        return $this->exec('ROLLBACK') !== false;
+    }
+
+    public function inTransaction(): bool {
+        return !__phprt_sqlite('autocommit', self::$h[spl_object_id($this)]['db']);
+    }
+
+    public function setAttribute(int $attribute, mixed $value): bool {
+        $id = spl_object_id($this);
+        switch ($attribute) {
+            case PDO::ATTR_ERRMODE:
+                if (!in_array($value, [0, 1, 2], true)) throw new ValueError('PDO::setAttribute(): Argument #2 ($value) must be one of PDO::ERRMODE_SILENT, PDO::ERRMODE_WARNING, or PDO::ERRMODE_EXCEPTION');
+                self::$h[$id]['errmode'] = $value; return true;
+            case PDO::ATTR_CASE: self::$h[$id]['case'] = (int)$value; return true;
+            case PDO::ATTR_ORACLE_NULLS: self::$h[$id]['nulls'] = (int)$value; return true;
+            case PDO::ATTR_STRINGIFY_FETCHES: self::$h[$id]['stringify'] = (bool)$value; return true;
+            case PDO::ATTR_DEFAULT_FETCH_MODE: self::$h[$id]['fetch'] = (int)$value; return true;
+            case PDO::ATTR_STATEMENT_CLASS: self::$h[$id]['stclass'] = (array)$value; return true;
+            case PDO::ATTR_TIMEOUT:
+                self::$h[$id]['timeout'] = (int)$value;
+                __phprt_sqlite('busy_timeout', self::$h[$id]['db'], (int)$value * 1000);
+                return true;
+            case PDO::ATTR_EMULATE_PREPARES: case PDO::ATTR_PERSISTENT: case PDO::ATTR_AUTOCOMMIT:
+            case PDO::SQLITE_ATTR_EXTENDED_RESULT_CODES: case PDO::ATTR_DEFAULT_STR_PARAM:
+                return true;
+        }
+        return false;
+    }
+
+    public function getAttribute(int $attribute): mixed {
+        $h = self::$h[spl_object_id($this)];
+        switch ($attribute) {
+            case PDO::ATTR_DRIVER_NAME: return 'sqlite';
+            case PDO::ATTR_SERVER_VERSION: case PDO::ATTR_CLIENT_VERSION: return __phprt_sqlite('version');
+            case PDO::ATTR_ERRMODE: return $h['errmode'];
+            case PDO::ATTR_CASE: return $h['case'];
+            case PDO::ATTR_ORACLE_NULLS: return $h['nulls'];
+            case PDO::ATTR_STRINGIFY_FETCHES: return $h['stringify'];
+            case PDO::ATTR_DEFAULT_FETCH_MODE: return $h['fetch'];
+            case PDO::ATTR_PERSISTENT: return false;
+            case PDO::ATTR_STATEMENT_CLASS: return $h['stclass'];
+        }
+        self::__phprt_raise($h['errmode'], 'PDO::getAttribute',
+            'SQLSTATE[IM001]: Driver does not support this function: driver does not support that attribute', 'IM001', ['IM001', null, null]);
+        return false;
+    }
+
+    public function errorCode(): ?string { return self::$h[spl_object_id($this)]['err'][0]; }
+    public function errorInfo(): array { return self::$h[spl_object_id($this)]['err']; }
+
+    public function quote(string $string, int $type = PDO::PARAM_STR): string|false {
+        $nul = strpos($string, "\0");
+        if ($nul !== false) $string = substr($string, 0, $nul); // sqlite3_mprintf("%Q") reads a C string
+        return "'" . str_replace("'", "''", $string) . "'";
+    }
+
+    public static function getAvailableDrivers(): array { return ['sqlite']; }
 }
+
 class PDOStatement implements IteratorAggregate {
     public string $queryString = '';
-    public function getIterator(): Iterator { return new ArrayIterator([]); }
+    // the state of each statement, by object id (see PDO::$h)
+    private static array $s = [];
+
+    /** @internal */
+    public function __phprt_init(PDO $pdo, $st, string $query): void {
+        $this->queryString = $query;
+        $h = $pdo->__phprt_state();
+        self::$s[spl_object_id($this)] = ['pdo' => $pdo, 'st' => $st, 'cols' => null, 'row' => null, 'done' => true,
+            'binds' => [], 'refs' => [], 'mode' => [$h['fetch']], 'count' => 0, 'err' => ['00000', null, null],
+            'bound' => []];
+    }
+
+    /** @internal */
+    public function __phprt_set_err(array $info): void { self::$s[spl_object_id($this)]['err'] = $info; }
+
+    public function bindValue(int|string $param, mixed $value, int $type = PDO::PARAM_STR): bool {
+        self::$s[spl_object_id($this)]['binds'][$param] = [$value, $type];
+        unset(self::$s[spl_object_id($this)]['refs'][$param]);
+        return true;
+    }
+
+    public function bindParam(int|string $param, mixed &$var, int $type = PDO::PARAM_STR, int $maxLength = 0, mixed $driverOptions = null): bool {
+        $id = spl_object_id($this);
+        self::$s[$id]['refs'][$param] = &$var;
+        self::$s[$id]['binds'][$param] = [null, $type];
+        return true;
+    }
+
+    public function bindColumn(int|string $column, mixed &$var, int $type = PDO::PARAM_STR, int $maxLength = 0, mixed $driverOptions = null): bool {
+        self::$s[spl_object_id($this)]['bound'][$column] = &$var;
+        return true;
+    }
+
+    public function execute(?array $params = null): bool {
+        $id = spl_object_id($this);
+        $s = self::$s[$id];
+        $st = $s['st'];
+        $pdo = $s['pdo'];
+        __phprt_sqlite('reset', $st);
+        __phprt_sqlite('clear', $st);
+        if ($params !== null) {
+            $pos = 1;
+            foreach ($params as $k => $v) {
+                $key = is_int($k) ? $pos++ : $k;
+                if (!__phprt_sqlite('bind', $st, $key, $v, PDO::PARAM_STR)) { $pdo->__phprt_fail('PDOStatement::execute', $this); return false; }
+            }
+        } else {
+            foreach ($s['binds'] as $k => [$v, $type]) {
+                if (array_key_exists($k, $s['refs'])) $v = $s['refs'][$k];
+                if (!__phprt_sqlite('bind', $st, $k, $v, $type)) { $pdo->__phprt_fail('PDOStatement::execute', $this); return false; }
+            }
+        }
+        $row = __phprt_sqlite('step', $st);
+        if ($row === false) {
+            self::$s[$id]['done'] = true;
+            self::$s[$id]['row'] = null;
+            __phprt_sqlite('reset', $st);
+            $pdo->__phprt_fail('PDOStatement::execute', $this);
+            return false;
+        }
+        self::$s[$id]['cols'] = __phprt_sqlite('columns', $st);
+        if ($row === null) {
+            self::$s[$id]['done'] = true;
+            self::$s[$id]['row'] = null;
+            self::$s[$id]['count'] = __phprt_sqlite('readonly', $st) ? 0 : __phprt_sqlite('changes', $pdo->__phprt_state()['db']);
+            __phprt_sqlite('reset', $st);
+        } else {
+            self::$s[$id]['done'] = false;
+            self::$s[$id]['row'] = $row;
+            self::$s[$id]['count'] = 0;
+        }
+        self::$s[$id]['err'] = ['00000', null, null];
+        $pdo->__phprt_set_err(['00000', null, null]);
+        return true;
+    }
+
+    // the next row as a list, or null
+    private function next(): ?array {
+        $id = spl_object_id($this);
+        $s = self::$s[$id];
+        if ($s['row'] !== null) {
+            self::$s[$id]['row'] = null;
+            $row = $s['row'];
+        } elseif ($s['done']) {
+            return null;
+        } else {
+            $row = __phprt_sqlite('step', $s['st']);
+            if ($row === false) {
+                self::$s[$id]['done'] = true;
+                $s['pdo']->__phprt_fail('PDOStatement::fetch', $this);
+                return null;
+            }
+            if ($row === null) {
+                self::$s[$id]['done'] = true;
+                __phprt_sqlite('reset', $s['st']);
+                return null;
+            }
+        }
+        // the connection's attributes: ATTR_ORACLE_NULLS, ATTR_STRINGIFY_FETCHES
+        $h = $s['pdo']->__phprt_state();
+        if ($h['nulls'] || $h['stringify']) {
+            foreach ($row as $i => $v) {
+                if ($h['nulls'] === PDO::NULL_EMPTY_STRING && $v === '') $v = null;
+                elseif ($h['nulls'] === PDO::NULL_TO_STRING && $v === null) $v = '';
+                if ($h['stringify'] && (is_int($v) || is_float($v))) $v = (string)$v;
+                $row[$i] = $v;
+            }
+        }
+        foreach ($s['bound'] as $c => $_) {
+            $i = is_int($c) ? $c - 1 : array_search($c, $this->names(), true);
+            if ($i !== false && array_key_exists($i, $row)) self::$s[$id]['bound'][$c] = $row[$i];
+        }
+        return $row;
+    }
+
+    private function names(): array {
+        $s = self::$s[spl_object_id($this)];
+        $cols = $s['cols'] ?? __phprt_sqlite('columns', $s['st']);
+        $case = $s['pdo']->__phprt_state()['case'];
+        if ($case === PDO::CASE_LOWER) $cols = array_map('strtolower', $cols);
+        elseif ($case === PDO::CASE_UPPER) $cols = array_map('strtoupper', $cols);
+        return $cols;
+    }
+
+    // ROW in fetch mode MODE (ARG: the column, class or object; CTOR: the constructor's arguments)
+    private function shape(array $row, int $mode, mixed $arg = null, ?array $ctor = null): mixed {
+        $names = $this->names();
+        $flags = $mode & ~0xffff;
+        switch ($mode & 0xffff) {
+            case PDO::FETCH_ASSOC:
+                $out = [];
+                foreach ($row as $i => $v) $out[$names[$i]] = $v;
+                return $out;
+            case PDO::FETCH_NUM:
+                return $row;
+            case PDO::FETCH_NAMED:
+                $out = [];
+                foreach ($row as $i => $v) {
+                    $n = $names[$i];
+                    if (!array_key_exists($n, $out)) $out[$n] = $v;
+                    elseif (is_array($out[$n]) && isset($seen[$n])) $out[$n][] = $v;
+                    else { $out[$n] = [$out[$n], $v]; $seen[$n] = true; }
+                }
+                return $out;
+            case PDO::FETCH_OBJ:
+                $o = new stdClass();
+                foreach ($row as $i => $v) $o->{$names[$i]} = $v;
+                return $o;
+            case PDO::FETCH_COLUMN:
+                $c = (int)($arg ?? 0);
+                if (!array_key_exists($c, $row)) throw new ValueError('Invalid column index');
+                return $row[$c];
+            case PDO::FETCH_CLASS:
+                $class = $arg ?? 'stdClass';
+                if ($flags & PDO::FETCH_CLASSTYPE) { $class = array_shift($row) ?: 'stdClass'; array_shift($names); }
+                $o = __phprt_new_without_ctor($class);
+                $late = ($flags & PDO::FETCH_PROPS_LATE) !== 0;
+                $set = \Closure::bind(function ($names, $row) { foreach ($row as $i => $v) $this->{$names[$i]} = $v; }, $o, $class === 'stdClass' ? null : $class);
+                if (!$late) $set($names, $row);
+                if (method_exists($o, '__construct')) $o->__construct(...($ctor ?? []));
+                if ($late) $set($names, $row);
+                return $o;
+            case PDO::FETCH_INTO:
+                foreach ($row as $i => $v) $arg->{$names[$i]} = $v;
+                return $arg;
+            case PDO::FETCH_FUNC:
+                return $arg(...$row);
+            case PDO::FETCH_BOTH:
+            case PDO::FETCH_DEFAULT:
+            default:
+                $out = [];
+                foreach ($row as $i => $v) { $out[$names[$i]] = $v; $out[$i] = $v; }
+                return $out;
+        }
+    }
+
+    public function fetch(int $mode = PDO::FETCH_DEFAULT, int $cursorOrientation = PDO::FETCH_ORI_NEXT, int $cursorOffset = 0): mixed {
+        $s = self::$s[spl_object_id($this)];
+        $row = $this->next();
+        if ($row === null) return false;
+        if ($mode === PDO::FETCH_DEFAULT) return $this->shape($row, $s['mode'][0], $s['mode'][1] ?? null, $s['mode'][2] ?? null);
+        if (($mode & 0xffff) === PDO::FETCH_CLASS) return $this->shape($row, $mode, $s['mode'][1] ?? 'stdClass', $s['mode'][2] ?? null);
+        if ($mode === PDO::FETCH_INTO) return $this->shape($row, $mode, $s['mode'][1] ?? null);
+        return $this->shape($row, $mode);
+    }
+
+    public function fetchObject(?string $class = 'stdClass', array $constructorArgs = []): object|false {
+        $row = $this->next();
+        if ($row === null) return false;
+        return $this->shape($row, PDO::FETCH_CLASS, $class ?? 'stdClass', $constructorArgs);
+    }
+
+    public function fetchColumn(int $column = 0): mixed {
+        $row = $this->next();
+        if ($row === null) return false;
+        if (!array_key_exists($column, $row)) throw new ValueError('Invalid column index');
+        return $row[$column];
+    }
+
+    public function fetchAll(int $mode = PDO::FETCH_DEFAULT, mixed ...$args): array {
+        $s = self::$s[spl_object_id($this)];
+        if ($mode === PDO::FETCH_DEFAULT) { $mode = $s['mode'][0]; $args = array_slice($s['mode'], 1); }
+        $base = $mode & 0xffff;
+        $out = [];
+        if ($base === PDO::FETCH_KEY_PAIR) {
+            while (($row = $this->next()) !== null) {
+                if (count($row) !== 2) throw PDOException::__phprt_make('SQLSTATE[HY000]: General error: fetch mode requires the result set to contain exactly 2 columns.', 'HY000', null);
+                $out[$row[0]] = $row[1];
+            }
+            return $out;
+        }
+        if ($mode & (PDO::FETCH_GROUP | PDO::FETCH_UNIQUE)) {
+            $unique = ($mode & PDO::FETCH_UNIQUE) === PDO::FETCH_UNIQUE;
+            $inner = $mode & ~(PDO::FETCH_GROUP | PDO::FETCH_UNIQUE);
+            if (($inner & 0xffff) === 0) $inner |= PDO::FETCH_BOTH;
+            while (($row = $this->next()) !== null) {
+                $key = $row[0];
+                $rest = array_slice($row, 1);
+                $saved = self::$s[spl_object_id($this)]['cols'];
+                self::$s[spl_object_id($this)]['cols'] = array_slice($saved ?? __phprt_sqlite('columns', $s['st']), 1);
+                $v = ($inner & 0xffff) === PDO::FETCH_COLUMN ? ($rest[0] ?? null) : $this->shape($rest, $inner, $args[0] ?? null, $args[1] ?? null);
+                self::$s[spl_object_id($this)]['cols'] = $saved;
+                if ($unique) $out[$key] = $v; else $out[$key][] = $v;
+            }
+            return $out;
+        }
+        while (($row = $this->next()) !== null) {
+            $out[] = match ($base) {
+                PDO::FETCH_COLUMN => $this->shape($row, $mode, $args[0] ?? 0),
+                PDO::FETCH_CLASS => $this->shape($row, $mode, $args[0] ?? 'stdClass', $args[1] ?? null),
+                PDO::FETCH_FUNC => $this->shape($row, $mode, $args[0]),
+                default => $this->shape($row, $mode),
+            };
+        }
+        return $out;
+    }
+
+    public function setFetchMode(int $mode, mixed ...$args): bool {
+        self::$s[spl_object_id($this)]['mode'] = [$mode, ...$args];
+        return true;
+    }
+
+    public function rowCount(): int { return self::$s[spl_object_id($this)]['count']; }
+
+    public function columnCount(): int {
+        $s = self::$s[spl_object_id($this)];
+        return count($s['cols'] ?? __phprt_sqlite('columns', $s['st']));
+    }
+
+    public function getColumnMeta(int $column): array|false {
+        $s = self::$s[spl_object_id($this)];
+        $names = __phprt_sqlite('columns', $s['st']);
+        if ($column < 0 || $column >= count($names)) return false;
+        $decl = __phprt_sqlite('decltypes', $s['st'])[$column];
+        $meta = ['native_type' => __phprt_sqlite('types', $s['st'])[$column]];
+        if ($decl !== null) $meta['sqlite:decl_type'] = $decl;
+        return $meta + ['flags' => [], 'name' => $names[$column], 'len' => -1, 'precision' => 0, 'pdo_type' => PDO::PARAM_STR];
+    }
+
+    public function closeCursor(): bool {
+        $id = spl_object_id($this);
+        __phprt_sqlite('reset', self::$s[$id]['st']);
+        self::$s[$id]['row'] = null;
+        self::$s[$id]['done'] = true;
+        return true;
+    }
+
+    public function errorCode(): ?string { return self::$s[spl_object_id($this)]['err'][0]; }
+    public function errorInfo(): array { return self::$s[spl_object_id($this)]['err']; }
+
+    public function getIterator(): Iterator {
+        $rows = [];
+        while (($r = $this->fetch()) !== false) $rows[] = $r;
+        return new ArrayIterator($rows);
+    }
+
+    public function debugDumpParams(): ?bool {
+        echo 'SQL: [' . strlen($this->queryString) . '] ' . $this->queryString . "\n";
+        echo 'Params:  ' . count(self::$s[spl_object_id($this)]['binds']) . "\n";
+        return null;
+    }
 }

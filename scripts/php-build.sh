@@ -58,7 +58,7 @@ if stale "$build/php_lower" "${fe_srcs[@]}"; then
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
 fi
 rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
-  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
+  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
   cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c
   cc -std=c11 -O2 -c -o "$build/phprt_obj.o.tmp.$$" "$src"/runtime/phprt_obj.c
@@ -158,4 +158,4 @@ entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
 # the declarations before their use
 { head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
 cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
-cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/driver.o" -lpcre2-8 -lm
+cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/driver.o" -lpcre2-8 -lsqlite3 -luv -lhttp_parser -lm

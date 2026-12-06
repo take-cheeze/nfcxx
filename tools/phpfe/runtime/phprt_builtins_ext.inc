@@ -843,6 +843,8 @@ static int select_keep(PV *v, fd_set *set) {
   return cnt;
 }
 
+#include "phprt_builtins_sqlite.inc"
+
 int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     case B_ARRAY_INTERSECT_ASSOC: array_setop(r, args, nargs, "array_intersect_assoc", 1, 1, 1); return 1;
@@ -2102,6 +2104,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       set_long(r, strtoll(s->s, NULL, 10));
       return 1;
     }
+    case B_PHPRT_SQLITE: return sqlite_builtin(r, args, nargs);
     default: return phprt_reflect_builtin(id, r, args, nargs);
   }
 }
