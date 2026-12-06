@@ -1411,7 +1411,15 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       int64_t n = get_long(deref(&args[1]));
       if (n <= 0) fatalf("ValueError", "fread(): Argument #2 ($length) must be greater than 0");
       char *b = xalloc((size_t)n);
-      size_t got = fread(b, 1, (size_t)n, s->fp);
+      size_t got;
+      if (s->pipe) {
+        /* a pipe gives what is there (php's non-blocking read), at least one byte or the end */
+        ssize_t k = read(fileno(s->fp), b, (size_t)n);
+        got = k > 0 ? (size_t)k : 0;
+        if (k == 0) s->eof = 1;
+      } else {
+        got = fread(b, 1, (size_t)n, s->fp);
+      }
       set_pstr(r, new_str(b, (int64_t)got));
       free(b);
       return 1;
@@ -1446,7 +1454,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_FEOF: {
       PRes *s = stream_arg(&args[0], "feof");
-      set_bool(r, feof(s->fp) != 0); /* as php: true once a read met the end */
+      set_bool(r, s->eof || feof(s->fp) != 0); /* as php: true once a read met the end */
       return 1;
     }
     case B_FFLUSH: set_bool(r, fflush(stream_arg(&args[0], "fflush")->fp) == 0); return 1;

@@ -105,6 +105,8 @@ typedef struct PRes {
   int closed;
   int std;          /* STDIN/STDOUT/STDERR: fclose leaves the FILE open */
   int dir_kind;
+  int pipe;         /* a pipe of proc_open: fread returns what one read(2) gives; EOF seen in eof */
+  int eof;
 } PRes;
 static inline PRes *res_of(const PV *v) { return (PRes *)(intptr_t)v->v; }
 PRes *phprt_new_res(PV *dst, FILE *fp, void *dir);

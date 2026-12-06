@@ -8,6 +8,10 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <sys/wait.h>
 #include <grp.h>
 #include <pwd.h>
 
@@ -626,6 +630,219 @@ static PArr *scan_str(const char *s, int64_t len, const char *f, int *matched_al
   return out;
 }
 
+
+/* ---- processes (proc_open): a resource of type "process" */
+typedef struct Proc {
+  pid_t pid;
+  PStr *cmd;
+  int done, status;
+} Proc;
+
+extern char **environ;
+
+static Proc *proc_arg(PV *v, const char *fn) {
+  const PV *x = deref(v);
+  if (x->tag != PHP_RESOURCE || strcmp(res_of(x)->type, "process"))
+    fatalf("TypeError", "%s(): Argument #1 ($process) must be of type resource, %s given", fn, type_name(x));
+  return res_of(x)->dir;
+}
+
+static void proc_poll(Proc *p, int block) {
+  if (p->done) return;
+  int st;
+  pid_t w;
+  do w = waitpid(p->pid, &st, block ? 0 : WNOHANG);
+  while (w < 0 && errno == EINTR);
+  if (w == p->pid) {
+    p->done = 1;
+    p->status = st;
+  } else if (w < 0) {
+    p->done = 1;
+    p->status = 0;
+  }
+}
+
+static void do_proc_open(PV *r, PV *args, int nargs) {
+  const PV *cmdv = deref(&args[0]);
+  const PV *specv = deref(&args[1]);
+  if (specv->tag != PHP_ARRAY) fatalf("TypeError", "proc_open(): Argument #2 ($descriptor_spec) must be of type array, %s given", type_name(specv));
+  PArr *spec = arr(specv);
+  /* the command: an array runs the program directly, a string through /bin/sh -c */
+  char **argv;
+  PStr *cmdtext;
+  if (cmdv->tag == PHP_ARRAY) {
+    PArr *a = arr(cmdv);
+    if (!a->n) fatalf("ValueError", "proc_open(): Argument #1 ($command) must have at least one element");
+    argv = xalloc(sizeof(char *) * (size_t)(a->n + 1));
+    int k = 0;
+    for (int64_t e = 0; e < a->n; e++) {
+      if (a->vals[e].tag == PHP_UNDEF) continue;
+      argv[k++] = to_str(deref(&a->vals[e]))->s;
+    }
+    argv[k] = NULL;
+    cmdtext = cstr(argv[0]); /* php's "command" of an array is the program */
+  } else {
+    cmdtext = to_str(cmdv);
+    argv = xalloc(sizeof(char *) * 4);
+    argv[0] = "sh";
+    argv[1] = "-c";
+    argv[2] = cmdtext->s;
+    argv[3] = NULL;
+  }
+  const char *cwd = nargs > 3 && deref(&args[3])->tag != PHP_NULL ? to_str(deref(&args[3]))->s : NULL;
+  char **envp = NULL;
+  if (nargs > 4 && deref(&args[4])->tag == PHP_ARRAY) {
+    PArr *ea = arr(deref(&args[4]));
+    envp = xalloc(sizeof(char *) * (size_t)(ea->n + 1));
+    int k = 0;
+    for (int64_t e = 0; e < ea->n; e++) {
+      if (ea->vals[e].tag == PHP_UNDEF) continue;
+      PStr *v = to_str(deref(&ea->vals[e]));
+      if (ea->keys[e].tag == PHP_STRING) {
+        Buf t = {0};
+        buf_put(&t, str(&ea->keys[e])->s, str(&ea->keys[e])->len);
+        buf_put(&t, "=", 1);
+        buf_put(&t, v->s, v->len);
+        envp[k++] = buf_str(&t)->s;
+      } else {
+        envp[k++] = v->s;
+      }
+    }
+    envp[k] = NULL;
+  }
+  /* the descriptors: [fd, child's end, parent's end (or -1), parent's mode] */
+  int n = 0;
+  int fds[64][3];
+  char modes[64];
+  for (int64_t e = 0; e < spec->n && n < 64; e++) {
+    if (spec->vals[e].tag == PHP_UNDEF || spec->keys[e].tag != PHP_LONG) continue;
+    int fd = (int)spec->keys[e].v;
+    const PV *d = deref(&spec->vals[e]);
+    int child = -1, parent = -1;
+    char mode = 0;
+    if (d->tag == PHP_RESOURCE && res_of(d)->fp) {
+      child = dup(fileno(res_of(d)->fp));
+    } else if (d->tag == PHP_ARRAY && arr(d)->n >= 1) {
+      PArr *da = arr(d);
+      PStr *kind = to_str(deref(&da->vals[0]));
+      if (!strcmp(kind->s, "pipe")) {
+        PStr *m = da->n > 1 ? to_str(deref(&da->vals[1])) : cstr("r");
+        int p[2];
+        if (pipe(p) != 0) {
+          warnf("proc_open(): Unable to create pipe %s", strerror(errno));
+          set_bool(r, 0);
+          return;
+        }
+        if (m->s[0] == 'r') { child = p[0]; parent = p[1]; mode = 'w'; }  /* the child reads */
+        else { child = p[1]; parent = p[0]; mode = 'r'; }
+        fcntl(parent, F_SETFD, FD_CLOEXEC);
+      } else if (!strcmp(kind->s, "file") && da->n > 2) {
+        PStr *path = to_str(deref(&da->vals[1])), *m = to_str(deref(&da->vals[2]));
+        int fl = m->s[0] == 'r' ? O_RDONLY : m->s[0] == 'a' ? O_WRONLY | O_CREAT | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC;
+        if (strchr(m->s, '+')) fl = (fl & ~(O_RDONLY | O_WRONLY)) | O_RDWR;
+        child = open(path->s, fl, 0666);
+        if (child < 0) {
+          warnf("proc_open(%s): Failed to open stream: %s", path->s, strerror(errno));
+          set_bool(r, 0);
+          return;
+        }
+      } else if (!strcmp(kind->s, "redirect") && da->n > 1) {
+        int target = (int)get_long(deref(&da->vals[1]));
+        for (int i = 0; i < n; i++)
+          if (fds[i][0] == target) child = dup(fds[i][1]);
+      } else if (!strcmp(kind->s, "null")) {
+        child = open("/dev/null", O_RDWR);
+      } else {
+        fatalf("ValueError", "proc_open(): Argument #2 ($descriptor_spec) must contain only arrays and streams");
+      }
+    }
+    fds[n][0] = fd;
+    fds[n][1] = child;
+    fds[n][2] = parent;
+    modes[n] = mode;
+    n++;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  pid_t pid = fork();
+  if (pid < 0) {
+    warnf("proc_open(): Fork failed: %s", strerror(errno));
+    set_bool(r, 0);
+    return;
+  }
+  if (pid == 0) {
+    /* the child: its descriptors moved out of the way first, then put in place */
+    for (int i = 0; i < n; i++)
+      if (fds[i][1] >= 0 && fds[i][1] < 64) {
+        int moved = fcntl(fds[i][1], F_DUPFD, 64);
+        close(fds[i][1]);
+        fds[i][1] = moved;
+      }
+    for (int i = 0; i < n; i++)
+      if (fds[i][1] >= 0) {
+        dup2(fds[i][1], fds[i][0]);
+        close(fds[i][1]);
+      }
+    if (cwd && chdir(cwd) != 0) _exit(127);
+    if (envp) environ = envp;
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  PV *pipes = nargs > 2 ? W(&args[2]) : NULL;
+  PArr *pa = new_arr(4);
+  for (int i = 0; i < n; i++) {
+    if (fds[i][1] >= 0) close(fds[i][1]);
+    if (fds[i][2] < 0) continue;
+    FILE *f = fdopen(fds[i][2], modes[i] == 'w' ? "w" : "r");
+    setvbuf(f, NULL, _IONBF, 0);
+    PV k;
+    set_long(&k, fds[i][0]);
+    PRes *res = phprt_new_res(arr_lookup_w(pa, &k), f, NULL);
+    res->pipe = 1;
+  }
+  if (pipes) set_parr(pipes, pa);
+  Proc *p = xalloc(sizeof *p);
+  memset(p, 0, sizeof *p);
+  p->pid = pid;
+  p->cmd = cmdtext;
+  PRes *res = phprt_new_res(r, NULL, p);
+  res->type = "process";
+}
+
+/* stream_select's arrays: the streams in A whose descriptors are in SET (keys kept) */
+static int select_fill(PV *v, fd_set *set, int *maxfd) {
+  PV *t = W(v);
+  if (t->tag != PHP_ARRAY) return 0;
+  PArr *a = arr(t);
+  int cnt = 0;
+  for (int64_t e = 0; e < a->n; e++) {
+    const PV *x = deref(&a->vals[e]);
+    if (a->vals[e].tag == PHP_UNDEF || x->tag != PHP_RESOURCE || !res_of(x)->fp || res_of(x)->closed) continue;
+    int fd = fileno(res_of(x)->fp);
+    FD_SET(fd, set);
+    if (fd > *maxfd) *maxfd = fd;
+    cnt++;
+  }
+  return cnt;
+}
+
+static int select_keep(PV *v, fd_set *set) {
+  PV *t = W(v);
+  if (t->tag != PHP_ARRAY) return 0;
+  PArr *a = arr(t), *o = new_arr(a->n + 1);
+  int cnt = 0;
+  for (int64_t e = 0; e < a->n; e++) {
+    const PV *x = deref(&a->vals[e]);
+    if (a->vals[e].tag == PHP_UNDEF || x->tag != PHP_RESOURCE || !res_of(x)->fp || res_of(x)->closed) continue;
+    if (FD_ISSET(fileno(res_of(x)->fp), set)) {
+      phprt_assign(arr_lookup_w(o, &a->keys[e]), &a->vals[e]);
+      cnt++;
+    }
+  }
+  set_parr(t, o);
+  return cnt;
+}
+
 int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     case B_ARRAY_INTERSECT_ASSOC: array_setop(r, args, nargs, "array_intersect_assoc", 1, 1, 1); return 1;
@@ -917,6 +1134,79 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_CONNECTION_ABORTED: set_long(r, 0); return 1;
     case B_CONNECTION_STATUS: set_long(r, 0); return 1;
     case B_POSIX_GETPID: set_long(r, (int64_t)getpid()); return 1;
+    case B_PROC_OPEN: do_proc_open(r, args, nargs); return 1;
+    case B_PROC_CLOSE: {
+      const PV *x = deref(&args[0]);
+      Proc *p = proc_arg(&args[0], "proc_close");
+      proc_poll(p, 1);
+      res_of(x)->closed = 1;
+      res_of(x)->type = "Unknown";
+      set_long(r, WIFEXITED(p->status) ? WEXITSTATUS(p->status) : -1);
+      return 1;
+    }
+    case B_PROC_GET_STATUS: {
+      Proc *p = proc_arg(&args[0], "proc_get_status");
+      proc_poll(p, 0);
+      PArr *a = new_arr(8);
+      set_pstr(arr_set_cstr(a, "command"), p->cmd);
+      set_long(arr_set_cstr(a, "pid"), p->pid);
+      set_bool(arr_set_cstr(a, "running"), !p->done);
+      set_bool(arr_set_cstr(a, "signaled"), p->done && WIFSIGNALED(p->status));
+      set_bool(arr_set_cstr(a, "stopped"), 0);
+      set_long(arr_set_cstr(a, "exitcode"), p->done && WIFEXITED(p->status) ? WEXITSTATUS(p->status) : -1);
+      set_long(arr_set_cstr(a, "termsig"), p->done && WIFSIGNALED(p->status) ? WTERMSIG(p->status) : 0);
+      set_long(arr_set_cstr(a, "stopsig"), 0);
+      set_parr(r, a);
+      return 1;
+    }
+    case B_PROC_TERMINATE: {
+      Proc *p = proc_arg(&args[0], "proc_terminate");
+      int sig = nargs > 1 ? (int)get_long(deref(&args[1])) : SIGTERM;
+      set_bool(r, !p->done && kill(p->pid, sig) == 0);
+      return 1;
+    }
+    case B_PROC_NICE: set_bool(r, nice((int)get_long(deref(&args[0]))) != -1 || errno == 0); return 1;
+    case B_STREAM_SELECT: {
+      fd_set rs, ws, es;
+      FD_ZERO(&rs);
+      FD_ZERO(&ws);
+      FD_ZERO(&es);
+      int maxfd = -1;
+      select_fill(&args[0], &rs, &maxfd);
+      select_fill(&args[1], &ws, &maxfd);
+      select_fill(&args[2], &es, &maxfd);
+      struct timeval tv, *tp = NULL;
+      if (nargs > 3 && deref(&args[3])->tag != PHP_NULL) {
+        tv.tv_sec = (time_t)get_long(deref(&args[3]));
+        tv.tv_usec = nargs > 4 && deref(&args[4])->tag != PHP_NULL ? (suseconds_t)get_long(deref(&args[4])) : 0;
+        tp = &tv;
+      }
+      int k;
+      do k = select(maxfd + 1, &rs, &ws, &es, tp);
+      while (k < 0 && errno == EINTR);
+      if (k < 0) {
+        warnf("stream_select(): Unable to select [%d]: %s (max_fd=%d)", errno, strerror(errno), maxfd);
+        set_bool(r, 0);
+        return 1;
+      }
+      int cnt = select_keep(&args[0], &rs) + select_keep(&args[1], &ws) + select_keep(&args[2], &es);
+      set_long(r, cnt);
+      return 1;
+    }
+    case B_PHPINFO: {
+      /* the CLI's text form, the general part only */
+      struct utsname u;
+      uname(&u);
+      char b[2048];
+      snprintf(b, sizeof b, "phpinfo()\nPHP Version => %s\n\nSystem => %s %s %s %s %s\nServer API => Command Line Interface\n"
+               "Virtual Directory Support => disabled\nConfiguration File (php.ini) Path => \nLoaded Configuration File => (none)\n"
+               "PHP API => 20230831\nPHP Extension => 20230831\nZend Extension => 420230831\nDebug Build => no\n"
+               "Thread Safety => disabled\nZend Signal Handling => enabled\nZend Memory Manager => enabled\n\n",
+               "8.3.6", u.sysname, u.nodename, u.release, u.version, u.machine);
+      phprt_out(b, (int64_t)strlen(b));
+      set_bool(r, 1);
+      return 1;
+    }
     case B_ERROR_GET_LAST: {
       if (!last_err_msg) {
         set_null(r);
