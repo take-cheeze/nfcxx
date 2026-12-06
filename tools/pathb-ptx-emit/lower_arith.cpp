@@ -80,6 +80,7 @@ Operand FnCtx::operand(const Node &x) {
   if (x.kind == Node::Sym && x.sig == '$') {
     auto it = slots.find(x.text);
     if (it == slots.end()) throw BadIR("slot " + x.text + " is not declared");
+    if (it->second < 0) it->second = alloc_slot(x.text);
     std::string t = fresh("rd");
     emit("add.u64 " + t + ", " + sp + ", " + std::to_string(it->second) + ";");
     if (!spl.empty()) {
@@ -109,6 +110,11 @@ Operand FnCtx::module_operand(const Node &x) {
   if (in(&ModuleSymbols::shared)) {
     emit("cvta.shared.u64 " + t + ", " + ptx_sym(name) + ";");
     shared_regs.insert(t);
+    if (g_addr_space) {
+      std::string tw = fresh("r");
+      emit("mov.u32 " + tw + ", " + ptx_sym(name) + ";");
+      shared_twin[t] = tw;
+    }
   } else if (in(&ModuleSymbols::globals)) {
     emit("cvta.global.u64 " + t + ", " + ptx_sym(name) + ";");
   } else if (in(&ModuleSymbols::consts)) {
@@ -311,6 +317,7 @@ bool g_fmad = false;
 int g_sm_num = 75;
 bool g_fast_math = false;
 bool g_index_fold = true;
+bool g_addr_space = true;
 bool g_device_checks = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
@@ -367,6 +374,14 @@ void FnCtx::float_to_int(const std::string &dest, const Ty &ty, const std::strin
 void FnCtx::canon(const std::string &dest, const Ty &t) {
   if (!(t.kind == "int" && (t.size == 1 || t.size == 2) && !t.is_bool)) return;
   int bits = t.size * 8;
+  // a load of the type's width and signedness extends the value already (ld.s16 of a 2-byte int, say)
+  if (!lines.empty()) {
+    const std::string &l = lines.back();
+    const size_t i = l.find_first_not_of(' ');
+    if (i != std::string::npos && l.compare(i, 3, "ld.") == 0 &&
+        l.find(std::string(".") + (t.is_signed ? "s" : "u") + std::to_string(bits) + " " + dest + ",") != std::string::npos)
+      return;
+  }
   if (t.is_signed) {
     std::string tmp = fresh("r");
     emit("shl.b32 " + tmp + ", " + dest + ", " + std::to_string(32 - bits) + ";");

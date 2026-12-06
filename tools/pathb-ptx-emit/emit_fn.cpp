@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 
@@ -144,6 +145,32 @@ bool is_const_int(const Node &x, long long *v) {
   if (head_of(x) != "const" || x.items.size() != 3 || x.items[1].kind != Node::Atom) return false;
   *v = static_cast<long long>(as_int(&x.items[2]));
   return true;
+}
+
+// (call void &CTOR ATOM): the call of an array element's constructor that __cxa_vec_ctor stands for, with the element's
+// address in ATOM (Fn::vec_ctor and scan_aliases make the same calls)
+Node vec_ctor_call(const std::string &ctor, const std::string &atom) {
+  Node call, sym, arg, ty;
+  call.kind = Node::List;
+  Node head;
+  head.text = "call";
+  ty.text = "void";
+  sym.kind = Node::Sym;
+  sym.sig = '&';
+  sym.text = ctor;
+  arg.text = atom;
+  call.items = {head, ty, sym, arg};
+  return call;
+}
+
+// The constructor function of a __cxa_vec_ctor call: its fourth argument, a function symbol or a register holding one
+// (fn_values: the registers let to a function's address), or "" when it is neither.
+std::string vec_ctor_fn(const Node &x, const std::map<std::string, std::string> &fn_values) {
+  if (x.items.size() != 8) return "";
+  const Node &cn = x.items[6];
+  if (cn.kind == Node::Sym && cn.sig == '&') return cn.text;
+  auto it = fn_values.find(cn.text);
+  return it == fn_values.end() ? "" : it->second;
 }
 
 // Whether an unrolled body x leaves the copies as they are: no return; the counter is only read (a load), never stored
@@ -298,6 +325,15 @@ long long Fn::alloc_frame(long long size, long long align) {
   return off;
 }
 
+int Fn::alloc_slot(const std::string &name) {
+  auto sz = slot_sizes_.find(name);
+  auto al = slot_aligns_.find(name);
+  if (sz == slot_sizes_.end() || al == slot_aligns_.end()) throw BadIR("slot " + name + " has no size");
+  const int off = static_cast<int>(alloc_frame(sz->second, al->second));
+  if (inline_callee_) inline_slot_off_[inline_callee_][name] = off;
+  return off;
+}
+
 void Fn::release() {
   body_.clear();
   form_.reset();
@@ -422,7 +458,7 @@ void Fn::setup() {
       // vector access, and CUDA code copies local arrays of smaller elements that way (ggml_cuda_memcpy_1<16> from a
       // half2[4] in flash attention's mma kernel), which nvcc keeps in registers and never reaches the frame with
       if (size >= 16) align = std::max<long long>(align, 16);
-      slots[f.items[1].text] = static_cast<int>(alloc_frame(size, align));
+      slots[f.items[1].text] = -1;  // placed in the frame when its address is first taken (alloc_slot)
       slot_sizes_[f.items[1].text] = size;
       slot_aligns_[f.items[1].text] = align;
       if (g_promote_slots) {
@@ -510,6 +546,138 @@ bool Fn::slot_taken(const std::string &slot) {
   return it->second.second.count(slot) > 0;
 }
 
+// The state space each pointer register of the body points into, as nvcc's address-space inference finds it: a
+// register made from a __shared__ object (or the dynamic shared memory) by offsets, element addresses and casts is 'S',
+// one made so from a pointer parameter of a kernel (global memory, as nvcc assumes of a kernel's pointer arguments) or a
+// __device__ global is 'G'. The registers and slots are followed through lets, sets and the pointer slots whose address
+// is not taken (an inlined callee's by-value pointer parameters, its locals): a register or slot whose definitions all
+// agree has their space; a null pointer agrees with any (nothing is accessed through it). The answer is optimistic
+// (a value starts unknown and each definition can only lower it), so a loop-carried pointer keeps its space when every
+// definition around the loop has it. Anything else (a pointer loaded from memory, an integer cast) is generic.
+char Fn::addr_space(const std::string &atom) {
+  if (!addr_spaces_) addr_facts();
+  auto v = addr_spaces_->find(atom);
+  return v == addr_spaces_->end() || v->second == 'X' ? 0 : v->second;
+}
+
+// Whether a pointer register of the body is never null, by the same following of lets, sets and slots as addr_space: the
+// address of a slot, of a module object or function, and an offset, element address or cast of a pointer that is never
+// null (C++ pointer arithmetic stays inside its object, so it never reaches null). A (nonnull) check of such a register
+// cannot trap, so it is left out.
+bool Fn::addr_nonnull(const std::string &atom) {
+  if (!addr_spaces_) addr_facts();
+  auto v = addr_nonnull_.find(atom);
+  return v != addr_nonnull_.end() && v->second == 'N';
+}
+
+void Fn::addr_facts() {
+  std::unordered_set<std::string> taken;
+  for (const Node *s : body_) slot_facts(*s, &taken, nullptr);
+  // register "%N" or slot "$name" => 0 (no definition yet) or its fact: S, G or X (space), N or X (nonnull)
+  std::unordered_map<std::string, char> space_val, nonnull_val;
+  // the parameters: a kernel's pointers are global (and may be null); an inlined callee's are the call's arguments
+  if (inline_depth_ == 0 && kernel) {
+    for (size_t k = 0; k < params.size(); k++)
+      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k])) space_val["%" + std::to_string(k)] = 'G';
+  } else if (inline_depth_ > 0) {
+    for (const auto &[k, v] : param_spaces_) space_val[k] = v;
+    for (const auto &[k, v] : param_nonnull_) nonnull_val[k] = v;
+  }
+  std::vector<std::pair<std::string, const Node *>> defs;  // (register or slot, the value it is given)
+  std::unordered_set<std::string> tracked;                // the pointer registers and slots that defs describe
+  std::function<void(const Node &)> scan = [&](const Node &x) {
+    if (x.kind != Node::List) return;
+    const std::string h = head_of(x);
+    if (h == "let" && x.items.size() == 4 && x.items[1].kind == Node::Atom) {
+      if (parse_type(&x.items[2]).kind == "ptr") {
+        tracked.insert(x.items[1].text);
+        defs.emplace_back(x.items[1].text, &x.items[3]);
+      }
+    } else if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom) {
+      defs.emplace_back(x.items[1].text, &x.items[2]);
+    } else if (h == "store" && x.items.size() == 4 && x.items[2].kind == Node::Sym && x.items[2].sig == '$' &&
+               !taken.count(x.items[2].text)) {
+      const std::string k = "$" + x.items[2].text;
+      if (parse_type(&x.items[1]).kind == "ptr") {
+        tracked.insert(k);
+        defs.emplace_back(k, &x.items[3]);
+      } else {
+        space_val[k] = nonnull_val[k] = 'X';
+      }
+    }
+    for (const Node &c : x.items) scan(c);
+  };
+  for (const Node *s : body_) scan(*s);
+  // one optimistic fixed point per fact; leaf gives the fact of a value that is not a register, a slot's load or a
+  // pointer computed from another (0: agrees with any)
+  auto solve = [&](std::unordered_map<std::string, char> &val, const std::function<char(const Node &)> &leaf) {
+    for (const std::string &k : tracked) val.emplace(k, 0);
+    std::function<char(const Node &)> fact = [&](const Node &e) -> char {
+      if (e.kind == Node::Atom) {
+        auto v = val.find(e.text);
+        return v == val.end() ? 'X' : v->second;
+      }
+      const std::string h = head_of(e);
+      if (h == "bitcast" && e.items.size() == 3) return fact(e.items[2]);
+      if ((h == "offset" || h == "index") && e.items.size() >= 3) return fact(e.items[1]);
+      if (h == "load" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '$') {
+        auto v = val.find("$" + e.items[2].text);
+        return v == val.end() ? 'X' : v->second;
+      }
+      return leaf(e);
+    };
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const auto &[k, e] : defs) {
+        auto v = val.find(k);
+        if (v == val.end() || v->second == 'X') continue;
+        const char d = fact(*e);
+        const char m = d == 0 ? v->second : (v->second == 0 || v->second == d) ? d : 'X';
+        if (m != v->second) {
+          v->second = m;
+          changed = true;
+        }
+      }
+    }
+  };
+  auto dynshared = [](const Node &e) {
+    return head_of(e) == "call" && e.items.size() == 3 && e.items[2].kind == Node::Sym && e.items[2].sig == '&' &&
+           e.items[2].text == "__nfcxx_dynshared_addr";
+  };
+  solve(space_val, [&](const Node &e) -> char {
+    if (e.kind == Node::Sym && e.sig == '@') {
+      if (mod && mod->shared.count(e.text)) return 'S';
+      if (mod && mod->globals.count(e.text)) return 'G';
+      return 'X';
+    }
+    if (head_of(e) == "null") return 0;
+    return dynshared(e) ? 'S' : 'X';
+  });
+  solve(nonnull_val, [&](const Node &e) -> char {
+    if (e.kind == Node::Sym && (e.sig == '$' || e.sig == '@' || e.sig == '&')) return 'N';
+    return dynshared(e) ? 'N' : 'X';
+  });
+  addr_spaces_ = std::move(space_val);
+  addr_nonnull_ = std::move(nonnull_val);
+}
+
+std::string Fn::shared_twin_of(const Node &v) {
+  if (head_of(v) == "null") return "0";
+  Operand o = operand(v);
+  const std::string r = reg_of(o.text, o.ty);
+  if (auto tw = shared_twin.find(r); tw != shared_twin.end()) return tw->second;
+  std::string s = fresh("rd"), t = fresh("r");
+  emit("cvta.to.shared.u64 " + s + ", " + r + ";");
+  emit("cvt.u32.u64 " + t + ", " + s + ";");
+  return t;
+}
+
+std::string Fn::stable_twin(const std::string &key) {
+  auto it = stable_twins_.find(key);
+  if (it == stable_twins_.end()) it = stable_twins_.emplace(key, fresh("r")).first;
+  return it->second;
+}
+
 bool Fn::known_int(const Node &o, long long &k) {
   i128 lit = 0;
   if (literal_int(&o, &lit)) {
@@ -535,7 +703,16 @@ void Fn::forward_store(const Node &s) {
     return;
   }
   long long v = 0;
-  if (t.kind == "int" && !t.is_bool && !slot_taken(slot) && known_int(s.items[3], v)) slot_consts[slot] = {v, type_size(t)};
+  // a register a set gave a constant, in the set's region (scan_aliases takes the same stores)
+  auto set_const = [&](const Node &o, long long &k) {
+    if (o.kind != Node::Atom) return false;
+    auto sc = set_consts_.find(o.text);
+    if (sc == set_consts_.end() || sc->second.second != branch_id_) return false;
+    k = sc->second.first;
+    return true;
+  };
+  if (t.kind == "int" && !t.is_bool && !slot_taken(slot) && (known_int(s.items[3], v) || set_const(s.items[3], v)))
+    slot_consts[slot] = {v, type_size(t)};
   else slot_consts.erase(slot);
 }
 
@@ -550,7 +727,7 @@ void Fn::compile() {
   bool printf_in_body = false;
   for (const Node *s : body_) printf_in_body = printf_in_body || contains_printf(*s);
   // With --inline=device an inlined call takes its frame in this one (inline_call), so the frame pointer is set up for it.
-  sp_set_ = frame_ > 0 || printf_in_body || g_inline_device;
+  sp_set_ = frame_ > 0 || printf_in_body || g_inline_device || !slots.empty();
   if (sp_set_) {
     sp = fresh("rd");
     spl = fresh("rd");
@@ -590,6 +767,115 @@ void Fn::compile() {
   promote_slots(body_, slot_types_);
   for (const Node *s : body_) stmt(*s);
   if (body_.empty() || head_of(*body_.back()) != "return") emit_return();
+  if (g_addr_space && g_device_checks) drop_frame_null_checks();
+}
+
+void Fn::drop_frame_null_checks() {
+  // each 64-bit register => its definitions: 'Y' a frame or module address, 'X' anything else, or the registers it is a
+  // copy or constant offset of
+  std::unordered_map<std::string, std::vector<std::string>> from;
+  std::unordered_set<std::string> bad;
+  auto is_imm = [](const std::string &t) {
+    return !t.empty() && t.find_first_not_of("-0123456789") == std::string::npos;
+  };
+  auto scan = [&](const std::string &line) {
+    size_t i = line.find_first_not_of(" \t");
+    if (i == std::string::npos) return;
+    if (line[i] == '@') {  // a guard: the definition may happen
+      i = line.find(' ', i);
+      if (i == std::string::npos) return;
+      i = line.find_first_not_of(" \t", i);
+      if (i == std::string::npos) return;
+    }
+    if (line[i] == '/' || line[i] == '.' || line[i] == '$' || line[i] == '}' || line[i] == '{') return;
+    const size_t sp_ = line.find(' ', i);
+    if (sp_ == std::string::npos) return;
+    const std::string op = line.substr(i, sp_ - i);
+    if (op.back() == ':') return;  // a label
+    const std::string rest = line.substr(sp_ + 1);
+    // the destination: the first operand (a vector or a call's results: every register in it)
+    const char open = rest.empty() ? 0 : rest[0];
+    if (open == '{' || open == '(') {
+      const size_t close = rest.find(open == '{' ? '}' : ')');
+      const std::string grp = rest.substr(0, close);
+      for (size_t k = grp.find("%rd"); k != std::string::npos; k = grp.find("%rd", k + 1)) {
+        size_t e = k + 3;
+        while (e < grp.size() && isdigit(static_cast<unsigned char>(grp[e]))) e++;
+        bad.insert(grp.substr(k, e - k));
+      }
+      return;
+    }
+    if (rest.compare(0, 3, "%rd") != 0) return;
+    std::vector<std::string> ops;
+    std::string cur;
+    for (char c : rest) {
+      if (c == ',' || c == ';') {
+        size_t a = cur.find_first_not_of(' '), b = cur.find_last_not_of(' ');
+        ops.push_back(a == std::string::npos ? "" : cur.substr(a, b - a + 1));
+        cur.clear();
+        if (c == ';') break;
+      } else {
+        cur += c;
+      }
+    }
+    if (ops.empty()) return;
+    const std::string &d = ops[0];
+    if ((op == "mov.u64" || op == "mov.b64") && ops.size() == 2 && ops[1].compare(0, 3, "%rd") == 0) {
+      from[d].push_back(ops[1]);
+    } else if ((op == "add.u64" || op == "add.s64") && ops.size() == 3 && ops[1].compare(0, 3, "%rd") == 0 && is_imm(ops[2])) {
+      from[d].push_back(ops[1]);
+    } else if ((op == "cvta.shared.u64" || op == "cvta.global.u64" || op == "cvta.const.u64" || op == "cvta.local.u64") &&
+               ops.size() == 2 && ops[1].compare(0, 1, "%") != 0) {
+      from[d].push_back("Y");
+    } else {
+      bad.insert(d);
+    }
+  };
+  for (const std::string &l : prologue_) scan(l);
+  for (const std::string &l : lines) scan(l);
+  // the frame pointer is the generic address of the local depot (cvta.local of its local-space address)
+  std::unordered_set<std::string> ok;
+  for (const auto &[r, srcs] : from)
+    if (!bad.count(r)) ok.insert(r);
+  if (!sp.empty()) {
+    ok.insert(sp);
+    from[sp] = {"Y"};
+    bad.erase(sp);
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto it = ok.begin(); it != ok.end();) {
+      bool all = true;
+      for (const std::string &s : from[*it])
+        if (s != "Y" && !ok.count(s)) all = false;
+      if (!all) {
+        it = ok.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+  std::vector<std::string> out;
+  out.reserve(lines.size());
+  for (size_t k = 0; k < lines.size(); k++) {
+    const std::string &l = lines[k];
+    size_t i = l.find("setp.eq.u64 %p");
+    if (i != std::string::npos && k + 1 < lines.size()) {
+      const size_t c1 = l.find(", ", i), c2 = c1 == std::string::npos ? c1 : l.find(", ", c1 + 2);
+      if (c2 != std::string::npos && l.compare(c2, 5, ", 0;") == 0 && l.size() == c2 + 4) {
+        const std::string p = l.substr(i + 12, c1 - i - 12), r = l.substr(c1 + 2, c2 - c1 - 2);
+        const std::string &n = lines[k + 1];
+        const size_t j = n.find_first_not_of(" \t");
+        if (ok.count(r) && j != std::string::npos && n.compare(j, std::string::npos, "@" + p + " trap;") == 0) {
+          k++;  // the check and its trap
+          continue;
+        }
+      }
+    }
+    out.push_back(l);
+  }
+  lines = std::move(out);
 }
 
 void Fn::emit_return() {
@@ -659,6 +945,10 @@ void Fn::stmt(const Node &s) {
   std::string h = head_of(s);
   const bool unroll = std::exchange(unroll_next_, false);
   if (h == "store") forward_store(s);
+  // a store of a shared address in a pointer slot: the slot's twin register gets its shared-state address (addr_space)
+  if (h == "store" && g_addr_space && s.items.size() == 4 && s.items[2].kind == Node::Sym && s.items[2].sig == '$' &&
+      parse_type(&s.items[1]).kind == "ptr" && addr_space("$" + s.items[2].text) == 'S')
+    emit("mov.b32 " + stable_twin("$" + s.items[2].text) + ", " + shared_twin_of(s.items[3]) + ";");
   if (h == "block") {
     bool pending = unroll;  // the marker is for the first loop of this block
     for (size_t i = 1; i < s.items.size(); i++) {
@@ -676,6 +966,18 @@ void Fn::stmt(const Node &s) {
     if (head_of(v) == "bitcast" && v.items.size() == 3 && v.items[2].kind == Node::Sym && v.items[2].sig == '&')
       fn_values_[at(s, 1).text] = v.items[2].text;
     Ty ty = parse_type(&at(s, 2));
+    // the memset of a struct slot in registers (EDG's zeroing of an object before its constructor runs): its fields
+    // are zero, and the value is the object's alias (scan_aliases took it as a zero range)
+    if (const Node &c = at(s, 3); head_of(c) == "call" && c.items.size() == 6 && c.items[2].kind == Node::Sym &&
+                                  c.items[2].text == "memset") {
+      if (const std::string tok = token_value(c.items[3]); !tok.empty()) {
+        long long n = 0, v = 1;
+        if (!is_const_int(c.items[5], &n) || !is_const_int(c.items[4], &v) || v != 0) throw BadIR("memset of " + tok + " that is not a zero fill");
+        sra_zero_range(tok, n);
+        regs[at(s, 1).text] = RegInfo{tok, ty};
+        return;
+      }
+    }
     if (std::string tok = token_rhs(at(s, 3)); !tok.empty()) {
       regs[at(s, 1).text] = RegInfo{tok, ty};
       return;
@@ -685,16 +987,48 @@ void Fn::stmt(const Node &s) {
     std::string dest = ir_reg(at(s, 1).text, ty);
     const_regs.erase(dest);
     if (set_target(at(s, 1).text)) let_branch_[at(s, 1).text] = branch_id_;
+    set_consts_.erase(at(s, 1).text);
     add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
     local_regs.erase(dest);
+    shared_twin.erase(dest);
     rval(at(s, 3), dest, ty);
     canon(dest, ty);
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && shared_regs.count(regs.at(at(s, 3).text).ptx))
       shared_regs.insert(dest);
+    if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text))
+      if (auto tw = shared_twin.find(regs.at(at(s, 3).text).ptx); tw != shared_twin.end()) shared_twin[dest] = tw->second;
     if (at(s, 3).kind == Node::Atom && regs.count(at(s, 3).text) && local_regs.count(regs.at(at(s, 3).text).ptx))
       local_regs[dest] = local_regs.at(regs.at(at(s, 3).text).ptx);
-    // a register a set changes later (a merge of an if, a loop-carried value) may hold another address: generic
-    if (shared_regs.count(dest) && set_target(at(s, 1).text)) shared_regs.erase(dest);
+    // a register a set changes later (a merge of an if, a loop-carried value) may hold another address: generic, unless
+    // every definition of it has the same space (addr_space)
+    if (shared_regs.count(dest) && set_target(at(s, 1).text)) {
+      shared_regs.erase(dest);
+      shared_twin.erase(dest);
+    }
+    global_regs.erase(dest);
+    if (ty.kind == "ptr" && g_addr_space) {
+      if (const char sp_ = addr_space(at(s, 1).text); sp_ == 'S') {
+        shared_regs.insert(dest);
+        // its shared-state address: the one the value's lowering made, a slot's twin, or the generic one converted
+        std::string tw;
+        const Node &v = at(s, 3);
+        if (auto t = shared_twin.find(dest); t != shared_twin.end()) tw = t->second;
+        else if (head_of(v) == "load" && v.items.size() == 3 && v.items[2].kind == Node::Sym && v.items[2].sig == '$' &&
+                 addr_space("$" + v.items[2].text) == 'S')
+          tw = stable_twin("$" + v.items[2].text);
+        else tw = shared_twin_of(at(s, 1));
+        if (set_target(at(s, 1).text)) {
+          const std::string st = stable_twin(at(s, 1).text);
+          emit("mov.b32 " + st + ", " + tw + ";");
+          tw = st;
+        }
+        shared_twin[dest] = tw;
+      } else if (sp_ == 'G') {
+        global_regs.insert(dest);
+      }
+      if (addr_nonnull(at(s, 1).text)) nonnull_regs.insert(dest);
+      else nonnull_regs.erase(dest);
+    }
     if (local_regs.count(dest) && set_target(at(s, 1).text)) local_regs.erase(dest);
     // an integer operation on constants: its register is known constant (an index of a per-thread array, see token_rhs)
     auto const_operand = [&](const Node &o, long long &k) { return known_int(o, k); };
@@ -746,6 +1080,10 @@ void Fn::stmt(const Node &s) {
   } else if (h == "set") {
     auto it = regs.find(at(s, 1).text);
     if (it == regs.end()) throw BadIR("set of " + at(s, 1).text + " before its let");
+    if (long long v = 0; it->second.ty.kind == "int" && !it->second.ty.is_bool && known_int(at(s, 2), v))
+      set_consts_[at(s, 1).text] = {v, branch_id_};
+    else
+      set_consts_.erase(at(s, 1).text);
     // the address of a struct slot in registers: the register is its alias from here on (scan_aliases took the set only
     // where it is the register's value at each later use: on the let's own path, the ifs between them decided here too)
     if (std::string tok = token_value(at(s, 2)); !tok.empty()) {
@@ -754,6 +1092,8 @@ void Fn::stmt(const Node &s) {
       it->second.ptx = tok;
       return;
     }
+    if (g_addr_space && it->second.ty.kind == "ptr" && addr_space(at(s, 1).text) == 'S')
+      emit("mov.b32 " + stable_twin(at(s, 1).text) + ", " + shared_twin_of(at(s, 2)) + ";");
     Operand o = operand(at(s, 2));
     expect(it->second.ty, o.ty);
     // a bool register is a predicate: its value is copied as a predicate (operand gives one for a bool)
@@ -1004,6 +1344,8 @@ void Fn::stmt(const Node &s) {
     // the address of a function or of a module object is never null
     if (at(s, 1).kind == Node::Sym && (at(s, 1).sig == '&' || at(s, 1).sig == '@')) return;
     if (!g_device_checks) return;
+    // a pointer that is never null (Fn::addr_nonnull): the address of a slot or object, or computed from one
+    if (g_addr_space && at(s, 1).kind == Node::Atom && addr_nonnull(at(s, 1).text)) return;
     Operand p = operand(at(s, 1));
     if (p.ty.kind != "ptr") throw Refused("nonnull of " + form_text(at(s, 1)));
     if (p.text == "0") {
@@ -1109,6 +1451,11 @@ void Fn::call_value(const Node &x, const std::string &dest, const Ty &ty) {
     if (ty.kind != "ptr") throw Refused("intrinsic " + name + " returns " + ty.kind + ", not a pointer");
     emit(std::string("cvta.shared.u64 ") + dest + ", " + DYNSHARED_SYM + ";");
     shared_regs.insert(dest);
+    if (g_addr_space) {
+      std::string tw = fresh("r");
+      emit(std::string("mov.u32 ") + tw + ", " + DYNSHARED_SYM + ";");
+      shared_twin[dest] = tw;
+    }
     uses_dynshared = true;
     return;
   }
@@ -1699,8 +2046,33 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
       callee_regs["%" + std::to_string(k)] = RegInfo{reg_of(o.text, o.ty), callee->params[k]};
     }
   }
+  // the spaces of the pointer arguments (Fn::addr_space): the callee's parameters point where they do
+  std::map<std::string, char> callee_spaces, callee_nonnull;
+  for (size_t k = 0; k < args.size() && k < callee->params.size(); k++) {
+    const std::string pk = "%" + std::to_string(k);
+    auto r = callee_regs.find(pk);
+    if (callee->params[k].kind != "ptr" || callee->agg_params[k] || token_params.count(pk) || r == callee_regs.end()) continue;
+    if (head_of(args[k]) == "null") callee_spaces[pk] = 0;
+    else callee_spaces[pk] = shared_regs.count(r->second.ptx) ? 'S' : global_regs.count(r->second.ptx) ? 'G' : 'X';
+    const Node &a = args[k];
+    const bool nn = (a.kind == Node::Sym && (a.sig == '$' || a.sig == '@' || a.sig == '&')) ||
+                    (a.kind == Node::Atom && addr_nonnull(a.text)) || nonnull_regs.count(r->second.ptx);
+    callee_nonnull[pk] = nn ? 'N' : 'X';
+  }
+  auto caller_spaces = std::exchange(addr_spaces_, std::nullopt);
+  auto caller_nonnull = std::exchange(addr_nonnull_, {});
+  auto caller_param_spaces = std::exchange(param_spaces_, std::move(callee_spaces));
+  auto caller_param_nonnull = std::exchange(param_nonnull_, std::move(callee_nonnull));
+  auto caller_twins = std::exchange(stable_twins_, {});
   std::map<std::string, int> callee_slots;
-  for (const auto &[name, off] : callee->slots) callee_slots[name] = off + base;
+  {
+    const auto &placed = inline_slot_off_[callee];
+    for (const auto &[name, off] : callee->slots) {
+      auto p = placed.find(name);
+      callee_slots[name] = p == placed.end() ? -1 : p->second;
+    }
+  }
+  const Fn *caller_callee = std::exchange(inline_callee_, callee);
   // This function's registers, slots and labels are set aside while the body is compiled.
   std::map<std::string, RegInfo> caller_regs = std::exchange(regs, std::move(callee_regs));
   std::map<std::string, int> caller_slots = std::exchange(slots, std::move(callee_slots));
@@ -1735,6 +2107,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::vector<std::pair<std::string, std::string>> caller_loops = std::exchange(loops_, {});
   std::map<std::string, std::string> caller_fn_values = std::exchange(fn_values_, {});
   std::map<std::string, int> caller_let_branch = std::exchange(let_branch_, {});
+  auto caller_set_consts = std::exchange(set_consts_, {});
   // the callee's slots are its own (a caller's slot it reaches has its address taken, so has no constant)
   auto caller_slot_consts = std::exchange(slot_consts, {});
   std::string caller_dest = std::exchange(inline_dest_, dest);
@@ -1754,6 +2127,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   loops_ = std::move(caller_loops);
   fn_values_ = std::move(caller_fn_values);
   let_branch_ = std::move(caller_let_branch);
+  set_consts_ = std::move(caller_set_consts);
   slot_consts = std::move(caller_slot_consts);
   inline_dest_ = std::move(caller_dest);
   inline_end_ = std::move(caller_end);
@@ -1767,6 +2141,12 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   body_ = std::move(caller_body);
   sra_scope = caller_sra_scope;
   sra_fields = std::move(caller_fields);
+  addr_spaces_ = std::move(caller_spaces);
+  addr_nonnull_ = std::move(caller_nonnull);
+  param_nonnull_ = std::move(caller_param_nonnull);
+  inline_callee_ = caller_callee;
+  param_spaces_ = std::move(caller_param_spaces);
+  stable_twins_ = std::move(caller_twins);
 }
 
 void Fn::promote_slots(const std::vector<const Node *> &body, const std::map<std::string, Ty> &types) {
@@ -1950,7 +2330,8 @@ static bool is_unroll_marker(const Node &x) {
 // counts its body once per value. A budget over the copies of an outer loop then sees what its inner loops become (the
 // flash attention tile kernel's `for (k_KQ_0 ...)`, whose inlined body unrolls loops of its own, grows past 6M PTX lines
 // when only the body as written is counted). pending is the marker state Fn::stmt keeps in unroll_next_.
-std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p);
+using SlotValue = std::function<bool(const std::string &, long long &)>;
+std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const SlotValue &slot_value = nullptr);
 static size_t expanded_count(const Node &x, bool &pending) {
   const bool marked = std::exchange(pending, false);
   if (is_unroll_marker(x)) {
@@ -1992,7 +2373,7 @@ static bool contains_loop(const Node &x) {
   return false;
 }
 
-std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
+std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const SlotValue &slot_value) {
   // init: store T $name START; loop: body (the test: let c = load $name; let t = CMP T c N (or N c); if t (then) (else
   // (break)), then the body) and step (let c = load; let n = OP T c K; store $name n), as the front end lowers a for
   // statement. CMP is lt, le (signed or unsigned) or ne; OP is wadd, wsub, wmul, cshl or cshr by a constant. The counter's
@@ -2013,7 +2394,17 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   const Node &b = *body_f, &st = *step_f;
   if (b.items.size() < 4) return "body is too short";
   if (st.items.size() != 4) return "step is not three statements";
-  const Node &l1 = b.items[1], &l2 = b.items[2], &iff = b.items[3];
+  // The bound may be a load of a slot whose value slot_value knows (a const local: flash attention's
+  // `k_KQ_0 < k0_stop`, with k0_stop a ?: of constants): (let B (load T $slot)) between the counter's load and the test.
+  size_t bi = 0;  // the index of the bound's load in the body, or 0
+  long long slot_bound = 0;
+  if (slot_value && b.items.size() >= 5 && head_of(b.items[2]) == "let" && b.items[2].items.size() == 4 &&
+      head_of(b.items[2].items[3]) == "load" && b.items[2].items[3].items.size() == 3 &&
+      b.items[2].items[3].items[2].kind == Node::Sym && b.items[2].items[3].items[2].sig == '$' &&
+      b.items[2].items[3].items[2].text != name && slot_value(b.items[2].items[3].items[2].text, slot_bound))
+    bi = 2;
+  const size_t ci = bi ? 3 : 2;  // the test's let
+  const Node &l1 = b.items[1], &l2 = b.items[ci], &iff = b.items[ci + 1];
   if (!(head_of(l1) == "let" && l1.items.size() == 4 && is_load_of(l1.items[3], name))) return "test does not load the counter";
   const Node &cmp = l2.items.size() == 4 ? l2.items[3] : l2;
   const std::string ch = head_of(cmp);
@@ -2023,8 +2414,15 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   const std::string &c = l1.items[1].text;
   bool counter_left;
   long long bound = 0;
-  if (cmp.items[2].kind == Node::Atom && cmp.items[2].text == c && is_const_int(cmp.items[3], &bound)) counter_left = true;
-  else if (cmp.items[3].kind == Node::Atom && cmp.items[3].text == c && is_const_int(cmp.items[2], &bound)) counter_left = false;
+  auto bound_of = [&](const Node &x, long long *v) {
+    if (bi && x.kind == Node::Atom && x.text == b.items[bi].items[1].text) {
+      *v = slot_bound;
+      return true;
+    }
+    return is_const_int(x, v);
+  };
+  if (cmp.items[2].kind == Node::Atom && cmp.items[2].text == c && bound_of(cmp.items[3], &bound)) counter_left = true;
+  else if (cmp.items[3].kind == Node::Atom && cmp.items[3].text == c && bound_of(cmp.items[2], &bound)) counter_left = false;
   else return "test does not compare the loaded counter with a constant";
   if (!(head_of(iff) == "if" && iff.items.size() == 4 && iff.items[1].kind == Node::Atom &&
         iff.items[1].text == l2.items[1].text && head_of(iff.items[3]) == "else" && iff.items[3].items.size() == 2 &&
@@ -2044,10 +2442,11 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
         sto.items[2].text == name && sto.items[3].kind == Node::Atom && sto.items[3].text == add.items[1].text))
     return "step does not store the new value in the counter";
   // the copies run the body's statements after the test: the test's registers are not used there
-  const std::vector<std::string> atoms = {l1.items[1].text, l2.items[1].text};
+  std::vector<std::string> atoms = {l1.items[1].text, l2.items[1].text};
+  if (bi) atoms.push_back(b.items[bi].items[1].text);
   p.body.clear();
   p.exits = false;
-  for (size_t i = 4; i < b.items.size(); i++) {
+  for (size_t i = ci + 2; i < b.items.size(); i++) {
     if (!unroll_safe(b.items[i], name, atoms, 0, &p.exits)) return "body statement is not unrolling-safe";
     p.body.push_back(&b.items[i]);
   }
@@ -2113,9 +2512,22 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   return "";
 }
 
+// A loop bound read from a slot: its constant where the loop starts, when the loop does not store the slot (a 4- or
+// 8-byte value, the counter's width is checked by unroll_plan's test).
+SlotValue loop_slot_value(const std::map<std::string, std::pair<long long, long long>> &known, const Node &loop) {
+  auto kept = std::make_shared<std::map<std::string, std::pair<long long, long long>>>(unstored(known, loop));
+  return [kept](const std::string &slot, long long &v) {
+    auto it = kept->find(slot);
+    if (it == kept->end() || (it->second.second != 4 && it->second.second != 8)) return false;
+    v = it->second.first;
+    return true;
+  };
+}
+
 bool Fn::unroll_loop(const Node &init, const Node &loop) {
   UnrollPlan p;
-  if (std::string why = unroll_plan(init, loop, p); !why.empty()) return unroll_reject(why.c_str(), init);
+  if (std::string why = unroll_plan(init, loop, p, loop_slot_value(slot_consts, loop)); !why.empty())
+    return unroll_reject(why.c_str(), init);
   // nothing is emitted before the checks above: the loop is either unrolled here or left for the caller
   // (store T $counter (const T v)): the counter's value in memory
   auto counter_store = [&](long long v) {
@@ -2232,6 +2644,9 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   // Fn::forward_store's constants of the slots whose address is not taken, with the same joins as Fn::stmt
   const std::unordered_set<std::string> &taken = facts ? facts->taken : own.taken;
   std::map<std::string, std::pair<long long, long long>> slot_known;
+  // Fn::set_consts_: the constant a set put in a register, and the set's region; a store of it in that region is the
+  // slot's constant (Fn::forward_store)
+  std::map<std::string, std::pair<long long, int>> set_const;
   auto alias_of = [&](const Node &x, long long &off) {
     if (x.kind == Node::Sym && x.sig == '$' && seed_slots.count(x.text)) {
       off = 0;
@@ -2313,8 +2728,33 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     if (std::getenv("NFCXX_SRA_LOG") && type_size(t) == 8) std::fprintf(stderr, "sra:   8-byte field %lld %s\n", off, form_text(type_node).c_str());
     add_field_entry(off, t);
   };
+  std::map<std::string, std::string> fn_vals;  // a register let to a function's address => the function
   std::function<void(const Node &)> call_uses;
   call_uses = [&](const Node &c) {
+    // __cxa_vec_ctor of an alias (an array of class objects, `tile<16, 8, half2> Q_B[4]` when the class's member
+    // initializers make its default constructor do something): one call of the constructor per element, at the
+    // element's offset, as Fn::vec_ctor makes them
+    if (at(c, 2).kind == Node::Sym && at(c, 2).text == "__cxa_vec_ctor" && c.items.size() == 8) {
+      long long ao = 0, count = 0, size = 0;
+      if (!alias_of(c.items[3], ao)) {
+        for (size_t i = 3; i < c.items.size(); i++)
+          if (mentions(c.items[i])) sra_fail(out, __LINE__);
+        return;
+      }
+      const std::string ctor = vec_ctor_fn(c, fn_vals);
+      if (ctor.empty() || !is_const_int(c.items[4], &count) || !is_const_int(c.items[5], &size) || count < 0 ||
+          count > 4096 || head_of(c.items[7]) != "null") {
+        sra_fail(out, __LINE__);
+        return;
+      }
+      for (long long i = 0; i < count && out.ok; i++) {
+        const std::string atom = "%vc.scan";
+        reg_off[atom] = ao + i * size;
+        call_uses(vec_ctor_call(ctor, atom));
+        reg_off.erase(atom);
+      }
+      return;
+    }
     std::vector<std::pair<size_t, long long>> aliased;  // the argument index, the offset of the alias
     std::set<size_t> byval;  // the arguments among them that are (byval T ALIAS): a copy the callee only reads
     for (size_t i = 3; i < c.items.size(); i++) {
@@ -2337,12 +2777,16 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     auto found = module_fns->find(sym.text);
     if (found == module_fns->end()) {
+      if (out.ok && std::getenv("NFCXX_SRA_LOG")) std::fprintf(stderr, "sra: callee %s not in the module\n", sym.text.substr(0, 160).c_str());
       sra_fail(out, __LINE__);
       return;
     }
     Fn *cf = found->second;
     cf->setup();
     if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf) || keep_big_call(cf)) {
+      if (out.ok && std::getenv("NFCXX_SRA_LOG"))
+        std::fprintf(stderr, "sra: callee %s not inlined (inline_ok %d, big %d)\n", sym.text.substr(0, 120).c_str(),
+                     (int)inline_ok(cf), (int)keep_big_call(cf));
       sra_fail(out, __LINE__);
       return;
     }
@@ -2392,7 +2836,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         if (pending && head_of(x.items[i]) == "store" && i + 1 < x.items.size() && head_of(x.items[i + 1]) == "loop") {
           visit(x.items[i]);
           UnrollPlan p;
-          if (unroll_plan(x.items[i], x.items[i + 1], p).empty()) {
+          if (unroll_plan(x.items[i], x.items[i + 1], p, loop_slot_value(slot_known, x.items[i + 1])).empty()) {
             // the copies: the counter is a constant in each, so its element indexes are constants too (a body that
             // breaks or continues: Fn::unroll_loop's regions and joins)
             const auto entry = p.exits ? unstored(slot_known, x.items[i + 1]) : decltype(slot_known){};
@@ -2426,12 +2870,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       const Node &rhs = x.items[3];
       std::string rh = head_of(rhs);
       long long k = 0;
+      if (rh == "bitcast" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '&')
+        fn_vals[x.items[1].text] = rhs.items[2].text;
       // a register a set changes has this let's value from here (an unrolled copy runs the let again, after the set of
       // the copy before)
       if (!set_targets.empty() && set_targets.count(x.items[1].text)) {
         reg_off.erase(x.items[1].text);
         let_region[x.items[1].text] = region;
       }
+      set_const.erase(x.items[1].text);
       if (rh == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '$' &&
           const_slot.count(rhs.items[2].text)) {
         const_reg[x.items[1].text] = const_slot[rhs.items[2].text];
@@ -2473,6 +2920,16 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       } else if (rh == "index" && rhs.items.size() == 4 && alias_of(rhs.items[1], o) && index_const(rhs.items[2], k)) {
         // an element of the object, at a constant index
         reg_off[x.items[1].text] = o + k * static_cast<long long>(as_int(&rhs.items[3]));
+      } else if (rh == "call" && rhs.items.size() == 6 && rhs.items[2].kind == Node::Sym && rhs.items[2].text == "memset" &&
+                 alias_of(rhs.items[3], o)) {
+        // a zero fill of the object (Fn::stmt's let of a memset): its value is the alias
+        long long n = 0, v = 1;
+        if (!is_const_int(rhs.items[5], &n) || !is_const_int(rhs.items[4], &v) || v != 0 || n <= 0) {
+          sra_fail(out, __LINE__);
+          return;
+        }
+        out.zero_ranges.insert({o, n});
+        reg_off[x.items[1].text] = o;
       } else if (rh == "call") {
         call_uses(rhs);
       } else if (mentions(rhs)) {
@@ -2493,7 +2950,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         } catch (const Refused &) {
           st = Ty{};
         }
-        if (st.kind == "int" && !st.is_bool && !taken.count(addr.text) && !seed_slots.count(addr.text) && index_const(val, v))
+        auto set_known = [&](const Node &o, long long &k) {
+          if (o.kind != Node::Atom) return false;
+          auto sc = set_const.find(o.text);
+          if (sc == set_const.end() || sc->second.second != region) return false;
+          k = sc->second.first;
+          return true;
+        };
+        if (st.kind == "int" && !st.is_bool && !taken.count(addr.text) && !seed_slots.count(addr.text) &&
+            (index_const(val, v) || set_known(val, v)))
           slot_known[addr.text] = {v, type_size(st)};
         else
           slot_known.erase(addr.text);
@@ -2601,6 +3066,13 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       slot_known.clear();
       return;
     }
+    if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom) {
+      long long v = 0;
+      // (an integer: a set of a float literal is not one)
+      const bool int_value = head_of(x.items[2]) == "const" ? int_literal_of(x.items[2], v) : index_const(x.items[2], v);
+      if (int_value) set_const[x.items[1].text] = {v, region};
+      else set_const.erase(x.items[1].text);
+    }
     // a set of a register to an alias in its let's region (a merge of a ?: of two struct lvalues, after its if folded):
     // the register is the alias from here on
     if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom && alias_of(x.items[2], o)) {
@@ -2610,6 +3082,37 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         return;
       }
       reg_off[x.items[1].text] = o;
+      return;
+    }
+    // an inline asm output (out or inout) through an alias: a 4-byte word of the object, which the asm reads and writes
+    // in its field register (FnCtx::asm_stmt), as a copy moves it (llama.cpp's mma accumulators, "+r"(Dxi[k]) over a
+    // tile's floats). An input is a value.
+    if (h == "ptx-asm") {
+      for (size_t i = 2; i < x.items.size(); i++) {
+        const Node &op = x.items[i];
+        if (head_of(op) != "opnd" || op.items.size() < 4) {
+          if (mentions(op)) sra_fail(out, __LINE__);
+          continue;
+        }
+        const std::string kind = op.items[1].text;
+        long long ao = 0;
+        if (kind != "in" && alias_of(op.items[2], ao)) {
+          Ty t;
+          try {
+            t = parse_type(&op.items[3]);
+          } catch (const Refused &) {
+            t = Ty{};
+          }
+          if (!((t.kind == "int" && !t.is_bool && t.size == 4) || (t.kind == "float" && t.size == 4))) {
+            sra_fail(out, __LINE__);
+            return;
+          }
+          out.word_offs.insert({ao, 4});
+        } else if (mentions(op)) {
+          sra_fail(out, __LINE__);
+          return;
+        }
+      }
       return;
     }
     if (h == "nonnull" && x.items.size() == 2) return;
@@ -2666,8 +3169,11 @@ void Fn::plan_struct_slots() {
   std::map<std::string, AliasFields> found;
   std::set<std::string> all_carriers;
   const BodyFacts facts = body_facts(body_);
+  // (NFCXX_SRA_MAX: the largest slot taken, in bytes; 256 by default, which holds flash attention's per-thread mma
+  // tiles: VKQ_C, Q_B and KQ_C of tile<16, 8, ...>[4] are 64 bytes for a head size of 64, 256 for 256)
+  static const long long max_sra = std::getenv("NFCXX_SRA_MAX") ? std::atoll(std::getenv("NFCXX_SRA_MAX")) : 256;
   for (const auto &[name, size] : slot_sizes_) {
-    if (slot_types_.count(name) || size <= 0 || size > 32) continue;
+    if (slot_types_.count(name) || size <= 0 || size > max_sra) continue;
     // a slot the body never names has no use to scan (an inlined body's slot of a part it does not reach)
     if (!facts.named.count(name)) continue;
     AliasFields res;
@@ -2884,6 +3390,19 @@ void Fn::vec_ctor(const Node &x) {
   callee->setup();
   if (callee->params.size() != 1 || callee->params[0].kind != "ptr" || callee->ret)
     throw Refused("__cxa_vec_ctor: constructor " + ctor + " does not take (this)");
+  // an array that is a struct slot in registers (scan_aliases took the construction as one call per element): each
+  // element's constructor is a call of it with the element's alias, which call_site inlines
+  if (const std::string tok = token_value(at(x, 3)); !tok.empty()) {
+    const size_t plus = tok.rfind('+');
+    const long long off = std::stoll(tok.substr(plus + 1));
+    for (long long i = 0; i < count; i++) {
+      const std::string atom = "%vc." + std::to_string(++ncall_);
+      regs[atom] = RegInfo{tok.substr(0, plus + 1) + std::to_string(off + i * size), callee->params[0]};
+      call_site(vec_ctor_call(ctor, atom), "", nullptr);
+      regs.erase(atom);
+    }
+    return;
+  }
   Operand arr = operand(at(x, 3));
   if (arr.ty.kind != "ptr") throw Refused("__cxa_vec_ctor of a non-pointer");
   const std::string base = reg_of(arr.text, arr.ty);

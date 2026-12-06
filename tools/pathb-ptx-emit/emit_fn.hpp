@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -100,6 +101,11 @@ class Fn : public FnCtx {
   void printf_call(const Node &x, const std::string &dest, const Ty &ty);
   AggShape aggregate(const Node &t) const;
   long long alloc_frame(long long size, long long align);
+  int alloc_slot(const std::string &name) override;
+  // The frame offsets of the slots of the callees inlined in this function, placed at their first use (alloc_slot): the
+  // later calls of a callee use the same ones (inline_call's one region per callee)
+  std::map<const Fn *, std::map<std::string, int>> inline_slot_off_;
+  const Fn *inline_callee_ = nullptr;  // the callee whose body is being compiled (inline_call), null for this function's
   std::string param_name(size_t k) const;
   // Whether parameter k is a PTX .param of the function: not the sret result and not an empty object.
   bool is_ptx_param(size_t k) const;
@@ -158,12 +164,39 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
   int branch_id_ = 0, branch_seq_ = 0;
   std::map<std::string, int> let_branch_;
+  // The integer constant a set put in a register (a ?: merge whose if folded: flash attention's k0_stop), and the region
+  // of the set: known_int takes it only in that region (scan_aliases' set_const, the same rule). A let forgets it.
+  std::map<std::string, std::pair<long long, int>> set_consts_;
   // Store-to-load forwarding of integer constants through the slots whose address is not taken (FnCtx::slot_consts):
   // forward_store records or forgets what a store puts in its slot; known_int is an operand's constant (a literal, or a
   // register known constant that no set changes).
   void forward_store(const Node &s);
   bool known_int(const Node &o, long long &k);
   bool slot_taken(const std::string &slot);
+  // The state space a pointer register of the body points into: 'S' shared, 'G' global, or 0 when it is not known (see
+  // Fn::addr_space in emit_fn.cpp). A load or store through a register of a known space names it (FnCtx::space_of).
+  char addr_space(const std::string &atom);
+  bool addr_nonnull(const std::string &atom);
+  // Drops the null checks (setp.eq.u64 P, R, 0; @P trap;) of the registers that every definition in the function's text
+  // makes a frame or module address (or a constant offset or copy of one): the IR's (nonnull) of a slot's address that
+  // reached the check through a struct's field registers (a lambda's by-reference captures), where addr_nonnull cannot
+  // follow it.
+  void drop_frame_null_checks();
+  void addr_facts();  // computes addr_spaces_ and addr_nonnull_ for the body
+  std::unordered_map<std::string, char> addr_nonnull_;
+  std::map<std::string, char> param_nonnull_;  // an inlined callee's parameters: 'N' when the argument is never null
+  std::set<std::string> nonnull_regs;          // the PTX registers of the lets addr_nonnull says are never null
+  // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
+  // and the spaces of its parameters (a callee's: those of the arguments of the call it is inlined at).
+  std::optional<std::unordered_map<std::string, char>> addr_spaces_;
+  std::map<std::string, char> param_spaces_;
+  // The shared-state address (32 bits) of a value addr_space says is shared: its register's twin (FnCtx::shared_twin),
+  // or else its generic address converted.
+  std::string shared_twin_of(const Node &v);
+  // The register that holds the shared-state address of a shared set target ("%N") or pointer slot ("$name") of the body:
+  // each set or store writes it beside the value, so a later read of the register or the slot has it.
+  std::string stable_twin(const std::string &key);
+  std::map<std::string, std::string> stable_twins_;
   std::map<const void *, std::pair<size_t, std::unordered_set<std::string>>> taken_slots_;  // body => (its size, taken slots)
   // --struct-slots: the struct slots of this function whose fields live in registers (sra_slots, sra_fields), and the
   // pointer slots that carry their addresses (carrier_slots).

@@ -67,6 +67,7 @@ extern bool g_unroll_loops;
 // LOCAL_TRACE=1 (attribution only, off by default): each frame load and store is marked in the PTX as a comment with the slot
 // its address came from.
 extern bool g_local_trace;
+extern bool g_addr_space;  // --addr-space: pointers derived from shared or global objects are accessed in their state space (emit_fn.cpp)
 
 // --struct-slots (default; --struct-slots=off turns it off): a struct slot whose every use is a field access, possibly
 // through the address of the slot handed to an inlined function, has a register per field (Fn::plan_struct_slots).
@@ -81,7 +82,12 @@ class FnCtx {
   std::map<std::string, RegInfo> regs;          // IR register "%N" => its PTX register and type
   std::map<std::string, int> count = {{"p", 0}, {"r", 0}, {"rd", 0}, {"f", 0}, {"fd", 0}, {"h", 0}};
   int nlab = 0;
-  std::map<std::string, int> slots;             // slot name => byte offset in the frame
+  // slot name => byte offset in the frame, or -1 until its address is first taken (alloc_slot places it then)
+  std::map<std::string, int> slots;
+  // The frame offset of a slot whose address is needed for the first time: a slot that lives in registers (promoted,
+  // its fields scalarized) never asks, so it takes no frame bytes. The frame grows only in Fn (emit_fn.cpp).
+  virtual int alloc_slot(const std::string &name) { throw BadIR("slot " + name + " has no frame offset"); }
+  virtual ~FnCtx() = default;
   std::map<std::string, RegInfo> promoted;      // slot name => the register its scalar lives in (--promote=slots)
   std::map<std::string, long long> const_slots; // slot name => its value in an unrolled copy of a loop (Fn::unroll_loop)
   // slot name => (the integer constant the last store on this straight-line path put in it, the store's size): a load of
@@ -94,6 +100,13 @@ class FnCtx {
   // the registers that hold a generic address of shared memory (a __shared__ object, the dynamic shared memory, and
   // offsets and casts of them): a load or store through one is ld.shared or st.shared of the converted address
   std::set<std::string> shared_regs;
+  // a register of shared_regs => the register of the same address in the shared state space (32 bits), computed beside
+  // it: a load or store through it is ld.shared or st.shared of that address, as nvcc's (LDS and STS with the offset in
+  // the instruction, no generic address); the generic chain is left to ptxas to drop
+  std::map<std::string, std::string> shared_twin;
+  // the registers that hold a generic address of global memory (a kernel's pointer parameter, offsets of it; see
+  // Fn::addr_space): a load or store through one is ld.global or st.global of the converted address
+  std::set<std::string> global_regs;
   // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
   std::string shared_access(const std::string &areg);
   // the registers that hold a generic address of the frame (a slot, and offsets and casts of it) => the register of the
@@ -129,6 +142,7 @@ class FnCtx {
   // The field register that an access of type ty through addr reaches, or null when addr is not an alias token.
   const RegInfo *sra_field(const Node &addr, const Ty &ty) const;
   const RegInfo *sra_zero_store(const Node &addr, const Ty &ty, const Node &val);
+  const RegInfo *sra_zero_range(const std::string &tok, long long n);
   // The 4-byte field register at byte off of an alias token (a copy moves a struct word by word through these).
   const RegInfo *sra_word(const std::string &tok, long long off, long long w) const;
   // The 16-bit register of the 2-byte integer field at byte off of an alias token, or null when there is none. A 4-byte

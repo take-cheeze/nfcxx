@@ -142,7 +142,13 @@ placeholders, and each device module is registered with the runtime.
 - **Device checks** (`NFCXX_CUDA_CHECKS=0`, `pathb-ptx-emit --checks=off`): no traps for the IR's `nonnull` and `bounds`
   checks in device code, as nvcc has none. On by default. Each check is a compare and a branch, and a load after it cannot
   be moved above it; in llama.cpp's mat-vec kernels they are most of the branches of the inner loop. The address of a
-  function or of a module object is never null, and is not checked in either mode.
+  function or of a module object is never null, and is not checked in either mode. Nor is a pointer the emitter proves
+  never null (`Fn::addr_nonnull`, with `--addr-space`): a slot's or a module object's address and the offsets, element
+  addresses and casts of one, followed through lets, sets and the slots whose address is not taken as for the address
+  spaces, and the arguments of an inlined call. A check that reaches a slot's address through a struct's field
+  registers (a lambda's by-reference captures, which the IR checks at each use) is dropped from the function's PTX when
+  every definition of its register is a frame or module address, a copy of one or a constant offset of one
+  (`Fn::drop_frame_null_checks`). All 72 checks of flash_attn_tile<256,256,2,1,1> were of that kind.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a
@@ -161,6 +167,11 @@ placeholders, and each device module is registered with the runtime.
   `switch` (its labels) is unrolled with labels of its own per copy. A body that breaks out of the loop or continues it
   (flash attention's `for (jc0 ...) { ... if (j >= ne01) break; ... }`) is unrolled too: a break branches to the end, a
   continue to the next copy, and each copy first stores its counter value (what the slot holds where a break leaves).
+  The bound may be a load of a slot whose constant is known where the loop starts (and that the loop does not store):
+  flash attention's mma kernel runs `for (k_KQ_0 = k0_start; k_KQ_0 < k0_stop; ...)` and
+  `for (i_VKQ_0 = ...; i_VKQ_0 < i0_stop; ...)` with `const int k0_stop = a < b ? a : b`, whose `?:` the front end
+  lowers to an `if` that sets a register; the `if` folds, and the constant the set gives in its region is the slot's.
+  Without the unroll `Q_B[k_KQ_0/16]` and `VKQ_C[i_VKQ_0/8]` were dynamically indexed, in local memory.
   `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
 - **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
   (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
@@ -179,7 +190,14 @@ placeholders, and each device module is registered with the runtime.
   slot under it (the merge of a `?:` of two struct lvalues) makes the register that slot's alias, when the set and the
   register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
   between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
-  slot stays in memory.
+  slot stays in memory. A slot of up to 256 bytes is a candidate (`NFCXX_SRA_MAX` changes the limit; it was 32): flash
+  attention's mma kernel keeps its per-thread tiles `Q_B`, `KQ_C` and `VKQ_C` (64 bytes each for a head size of 64,
+  256 for 256) in registers, as nvcc does. Three forms that kernel uses are taken: the `__cxa_vec_ctor` of an array of
+  tiles (their member initializers give them a constructor) is one inlined call of the constructor per element; the
+  `memset` that zeroes an object before its constructor sets its fields to zero; and an inline asm output (`"+r"(Dxi[0])`
+  of the mma accumulator, an `int` view of a tile's floats) is the 4-byte field register of the word, moved in and out
+  as bits. For `flash_attn_ext_f16<64,64,4,8>` (sm_120a) the stack frame went from 1904 to 544 bytes and the
+  `nb=4` case of test-backend-ops from about 650 to 116 us (nvcc: 56 us, the GPU shared).
 - **Constants through local scalars**: the integer constant a store puts in a slot whose address is never taken (the
   slot is only loaded and stored) is what a load of the same size reads, up to the next store, on a straight-line path:
   at an `if`'s join only what both branches agree on is kept, a loop's head, step and end keep the entry's constants of
@@ -192,6 +210,27 @@ placeholders, and each device module is registered with the runtime.
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
   nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+  A slot takes frame bytes only when its address is first computed (`Fn::alloc_slot`): one that lives in registers
+  (promoted, or its fields scalarized) has none, and an inlined callee's slots are placed one by one in the caller's
+  frame (the callee's later calls reuse them). ptxas reports the whole `__local_depot` as the kernel's stack, so the
+  frame of flash_attn_tile<256,256,2,1,1> was 8944 bytes for about 200 that it uses. (With the small frame ptxas may keep
+  a dynamically indexed local array in registers behind compare-and-select chains: mul_mat_vec_f's half kernels with
+  6 to 8 columns lose all their `LDL`/`STL` but grow from 760 to 1464 SASS instructions.)
+- **Shared and global accesses name their space** (`pathb-ptx-emit --addr-space=off` turns it off): before a body is
+  compiled, `Fn::addr_space` follows its pointers through lets, sets, offsets, element addresses, casts and the pointer
+  slots whose address is not taken (an inlined callee's by-value pointer parameters, its locals), optimistically, so a
+  loop-carried pointer or an if's merge keeps a space when every definition has it (a null agrees with any). A pointer
+  made from a `__shared__` object or the dynamic shared memory is shared; one made from a kernel's pointer parameter
+  (global memory, as nvcc assumes) or a `__device__` global is global. A callee the emitter inlines gets the spaces of
+  the call's arguments. Beside each shared register the emitter computes its 32-bit shared-state address (`mov.u32` of
+  the symbol, `add.s32` of an offset, `mad.lo.s32` of an index; a set target or slot has one register its sets and
+  stores write), and a load or store through it is `ld.shared`/`st.shared` of that address: `LDS`/`STS`, as nvcc's, and
+  the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global` (not
+  `.nc`: the IR does not say the memory is read-only for the kernel). A pointer that may be either stays generic
+  (`tests/cuda/launch/shared_ptr_arg.cu`). flash_attn_tile's `Q_tmp`, `KV_tmp` and `KQ` reads were all generic `LD.E`.
+  A 1- or 2-byte integer's register holds its value extended to 32 bits (`FnCtx::canon`); right after an `ld.s16` (or
+  `.u16`, `.s8`, `.u8`) of the same signedness into it, the extension is already done and is not repeated: the
+  repeated `shl`/`shr` kept ptxas from merging `KQ`'s 2-byte `LDS.S16` reads into the `LDS.64` beside them.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
