@@ -1,0 +1,23 @@
+into '': registration failures: 0
+funcdefs: phys::int fn_int_Point(geo::Point)
+script: point: 2,2 manhattan=7
+script: rect: area=20 kind=box
+script: body: 1,4 bounds=1,4-3,7
+script: ship: 0,2 crew=4
+script: sum_with: 14
+script: person: hi Ada / hello Ada age=39 id=8 18
+script: bases: Ada id=21 back=Ada age=39
+script: root: 6,15 east hidden=5
+host: live bodies=0 counted=0
+into 'app': registration failures: 0
+funcdefs: app::phys::int fn_int_Point(app::geo::Point)
+script: point: 2,2 manhattan=7
+script: rect: area=20 kind=box
+script: body: 1,4 bounds=1,4-3,7
+script: ship: 0,2 crew=4
+script: sum_with: 14
+script: person: hi Ada / hello Ada age=39 id=8 18
+script: bases: Ada id=21 back=Ada age=39
+script: root: 6,15 east hidden=5
+host: live bodies=0 counted=0
+OK
