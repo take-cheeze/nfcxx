@@ -1102,3 +1102,57 @@ class SplTempFileObject extends SplFileObject {
         parent::__construct('php://memory', 'w+');
     }
 }
+
+// ---- sessions' handler interfaces (session_set_save_handler's)
+interface SessionHandlerInterface {
+    public function close(): bool;
+    public function destroy(string $id): bool;
+    public function gc(int $max_lifetime): int|false;
+    public function open(string $path, string $name): bool;
+    public function read(string $id): string|false;
+    public function write(string $id, string $data): bool;
+}
+interface SessionIdInterface {
+    public function create_sid(): string;
+}
+interface SessionUpdateTimestampHandlerInterface {
+    public function validateId(string $id): bool;
+    public function updateTimestamp(string $id, string $data): bool;
+}
+
+// ---- Fiber: the code is never in a fiber (getCurrent() is null); a fiber's function runs to its end when started,
+// and Fiber::suspend() inside it is an error.
+final class FiberError extends Error {}
+final class Fiber {
+    private $fn;
+    private bool $started = false;
+    private bool $done = false;
+    private $ret = null;
+    private static ?Fiber $current = null;
+    public function __construct(callable $callback) { $this->fn = $callback; }
+    public function start(mixed ...$args): mixed {
+        if ($this->started) throw new FiberError('Cannot start a fiber that has already been started');
+        $this->started = true;
+        $prev = self::$current;
+        self::$current = $this;
+        try {
+            $this->ret = ($this->fn)(...$args);
+        } finally {
+            self::$current = $prev;
+            $this->done = true;
+        }
+        return null;
+    }
+    public function resume(mixed $value = null): mixed { throw new FiberError('Cannot resume a fiber that is not suspended'); }
+    public function throw(Throwable $exception): mixed { throw new FiberError('Cannot resume a fiber that is not suspended'); }
+    public function getReturn(): mixed {
+        if (!$this->done) throw new FiberError($this->started ? 'Cannot get fiber return value: The fiber has not returned' : 'Cannot get fiber return value: The fiber has not been started');
+        return $this->ret;
+    }
+    public function isStarted(): bool { return $this->started; }
+    public function isSuspended(): bool { return false; }
+    public function isRunning(): bool { return $this->started && !$this->done; }
+    public function isTerminated(): bool { return $this->done; }
+    public static function suspend(mixed $value = null): mixed { throw new FiberError('Fiber::suspend() is not available in compiled code'); }
+    public static function getCurrent(): ?Fiber { return self::$current; }
+}

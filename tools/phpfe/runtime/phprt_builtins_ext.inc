@@ -882,6 +882,37 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       set_long(r, in->len == 0 ? -1 : assigned);
       return 1;
     }
+    case B_STREAM_SET_CHUNK_SIZE: {
+      stream_arg(&args[0], "stream_set_chunk_size");
+      int64_t n = get_long(deref(&args[1]));
+      if (n <= 0) fatalf("ValueError", "stream_set_chunk_size(): Argument #2 ($size) must be greater than 0");
+      set_long(r, 8192);
+      return 1;
+    }
+    case B_STREAM_SET_READ_BUFFER:
+    case B_STREAM_SET_WRITE_BUFFER: {
+      PRes *s = stream_arg(&args[0], id == B_STREAM_SET_READ_BUFFER ? "stream_set_read_buffer" : "stream_set_write_buffer");
+      int64_t n = get_long(deref(&args[1]));
+      if (id == B_STREAM_SET_WRITE_BUFFER && s->fp && s->fp != stdout) setvbuf(s->fp, NULL, n ? _IOFBF : _IONBF, n ? (size_t)n : 0);
+      set_long(r, 0);
+      return 1;
+    }
+    case B_STREAM_RESOLVE_INCLUDE_PATH: {
+      PStr *p = to_str(deref(&args[0]));
+      char buf[PATH_MAX];
+      if (p->len && realpath(p->s, buf)) set_pstr(r, cstr(buf));
+      else set_bool(r, 0);
+      return 1;
+    }
+    case B_STREAM_CONTEXT_SET_OPTION: set_bool(r, 1); return 1;
+    case B_STREAM_CONTEXT_GET_OPTIONS: set_parr(r, new_arr(1)); return 1;
+    case B_STREAM_GET_WRAPPERS: {
+      PArr *a = new_arr(4);
+      static const char *w[] = {"php", "file"};
+      for (int i = 0; i < 2; i++) set_pstr(arr_append(a), cstr(w[i]));
+      set_parr(r, a);
+      return 1;
+    }
     case B_GET_CFG_VAR: set_bool(r, 0); return 1;
     case B_CONNECTION_ABORTED: set_long(r, 0); return 1;
     case B_CONNECTION_STATUS: set_long(r, 0); return 1;

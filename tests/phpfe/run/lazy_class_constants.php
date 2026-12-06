@@ -31,3 +31,14 @@ $o = new Impl;
 foreach (["view", "HasC", "Impl", "PolyBase"] as $t) var_dump($o instanceof $t);
 $k = new Impl;
 var_dump($o instanceof $k);
+// defined() and constant() with class constants and enum cases (the class autoloaded)
+var_dump(defined("Suit::Hearts"), defined("\\Suit::Wild"), defined("Suit::Nope"), defined("Nope::X"), defined("Stub::FORM_C"));
+var_dump(constant("Suit::Hearts") === Suit::Hearts, constant("\\Stub::FORM_C"));
+// method_exists and kin autoload a class named by a string
+function load_ctl($c) {
+    echo "loading $c\n";
+    if ($c === 'Ctl') { class Ctl { function __invoke() {} } }
+    if ($c === 'Ctl2') { class Ctl2 extends ArrayObject { public $p; } }
+}
+spl_autoload_register('load_ctl');
+var_dump(method_exists('Ctl', '__invoke'), property_exists('\\Ctl2', 'p'), method_exists('Missing', 'x'), get_parent_class('Ctl2'));

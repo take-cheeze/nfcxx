@@ -134,7 +134,13 @@ static PStr *str_replace_one(PStr *s, const PV *search, const PV *replace, int64
 static PClass *class_arg(const PV *v0, int allow_string) {
   const PV *v = deref(v0);
   if (v->tag == PHP_OBJECT) return obj(v)->cls;
-  if (v->tag == PHP_STRING && allow_string) return find_class(str(v)->s, str(v)->len);
+  if (v->tag == PHP_STRING && allow_string) {
+    /* a class name: autoloaded (method_exists, property_exists, is_a, get_parent_class, class_implements...) */
+    const char *n = str(v)->s;
+    int64_t len = str(v)->len;
+    if (len && n[0] == '\\') { n++; len--; }
+    return len ? load_class(n, len) : NULL;
+  }
   return NULL;
 }
 
@@ -463,9 +469,17 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     case B_CONSTANT: {
       PStr *n = to_str(&args[0]);
       const char *dc = strstr(n->s, "::");
+      if (dc && id == B_DEFINED) {
+        /* a class constant or an enum case (the class is autoloaded) */
+        const char *cn = n->s[0] == '\\' ? n->s + 1 : n->s;
+        PClass *c = load_class(cn, dc - cn);
+        set_bool(r, c && (arr_find_cstr(c->consts, dc + 2) >= 0 || arr_find_cstr(c->cases, dc + 2) >= 0));
+        return 1;
+      }
       if (dc && id == B_CONSTANT) {
-        PClass *c = find_class(n->s, dc - n->s);
-        if (!c) fatalf("Error", "Class \"%.*s\" not found", (int)(dc - n->s), n->s);
+        const char *cn = n->s[0] == '\\' ? n->s + 1 : n->s;
+        PClass *c = load_class(cn, dc - cn);
+        if (!c) fatalf("Error", "Class \"%.*s\" not found", (int)(dc - cn), cn);
         phprt_cconst(r, c, dc + 2, phprt_scope);
         return 1;
       }
