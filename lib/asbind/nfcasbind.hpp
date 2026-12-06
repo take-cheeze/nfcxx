@@ -14,19 +14,30 @@
 //   [[=nfcasbind::nocount]]        (a class) a reference type the host owns: no factories, no counting
 // Other classes are value types (asOBJ_VALUE) with native calling conventions; the asOBJ_APP_CLASS_* traits, asOBJ_POD and the
 // all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
-// `T@+` for a counted one, so the C++ side never counts). Members whose types have no script spelling (other pointers, char,
-// containers other than std::string) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the
+// `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
+// std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), through generated wrappers. Members
+// whose types have no script spelling (other pointers, char, other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the
 // EDG gaps the code below works around.
 #pragma once
 
 #include <angelscript.h>
 
 #include <compare>
+#include <concepts>
 #include <meta>
 #include <new>
 #include <string>
+#include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+// std::vector<T> is the array add-on's array<T> when it is on the include path (the engine must have it registered:
+// RegisterScriptArray)
+#if __has_include(<scriptarray.h>)
+#include <scriptarray.h>
+#define NFCASBIND_ARRAY 1
+#endif
 
 namespace nfcasbind {
 
@@ -97,21 +108,35 @@ consteval std::string script_name(info r)
   auto names = annotations_of_with_type(r, ^^rename);
   if (!names.empty()) return extract<rename>(names[0]).name;
   if (is_operator_function(r)) return operator_name(r);
+  if (is_conversion_function(r)) {
+    // to a handle: opImplCast / opCast; to a value: opImplConv / opConv (an explicit one is only for explicit conversions)
+    if (is_pointer_type(return_type_of(r))) return is_explicit(r) ? "opCast" : "opImplCast";
+    return is_explicit(r) ? "opConv" : "opImplConv";
+  }
   return std::string(identifier_of(r));
 }
 
-// the script name of a class or enum as a declaration refers to it: an enum in a class is Class::Enum. A class in a class is
-// not registered (""); neither is an unnamed one.
+// the script name of a class or enum as a declaration refers to it: one declared in a class is Class::Name (registered in
+// the namespace named after the class). A private or protected one is not registered (""); neither is an unnamed one.
 consteval std::string type_name(info t)
 {
   if (!has_identifier(t)) return "";
   if (has_parent(t) && is_type(parent_of(t)) && is_class_type(parent_of(t))) {
-    if (!is_enum_type(t)) return "";
+    if (!is_public(t)) return "";
     std::string p = type_name(parent_of(t));
     if (p.empty()) return "";
     return p + "::" + script_name(t);
   }
   return script_name(t);
+}
+
+// a declaration of the standard library (std, or an inline namespace of it): no script type but the mapped ones
+consteval bool in_std(info t)
+{
+  for (info p = t;; p = parent_of(p)) {
+    if (p == ^^std) return true;
+    if (!has_parent(p)) return false; // (EDG: also for std itself, hence the test before)
+  }
 }
 
 // the script spelling of a type without reference or cv ("" when there is none)
@@ -133,7 +158,7 @@ consteval std::string base_type(info t)
   if (t == ^^float) return "float";
   if (t == ^^double) return "double";
   if (t == dealias(^^std::string)) return "string";
-  if ((is_class_type(t) || is_enum_type(t)) && !skipped(t)) return type_name(t);
+  if ((is_class_type(t) || is_enum_type(t)) && !skipped(t) && !in_std(t)) return type_name(t);
   return "";
 }
 
@@ -149,9 +174,53 @@ consteval std::string handle_type(info t)
   return h;
 }
 
-// a parameter type: const T & is "const T &in", T & is "T &out", a reference to a reference type is &inout ("" when unmapped)
+// const char * (a string the function reads, or returns): the script's string, through a wrapper (conv_call)
+consteval bool is_cstring(info t)
+{
+  t = dealias(t);
+  return is_pointer_type(t) && is_same_type(dealias(remove_pointer(t)), ^^const char);
+}
+
+// std::string_view, by value or reference
+consteval bool is_string_view(info t) { return is_same_type(dealias(remove_cv(remove_reference(t))), dealias(^^std::string_view)); }
+
+// the T of std::vector<T> (cv and reference removed), or a null reflection (also without the array add-on)
+consteval info vector_element(info t)
+{
+#ifdef NFCASBIND_ARRAY
+  t = dealias(remove_cv(remove_reference(t)));
+  if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) return template_arguments_of(t)[0];
+#endif
+  return info{};
+}
+
+// "array<T>" for a std::vector<T> whose T is a script value type (a vector of reference types is not mapped), or ""
+consteval std::string array_type(info t)
+{
+  info el = vector_element(t);
+  if (el == info{} || type_kind(el) != 0 || is_pointer_type(el)) return "";
+  std::string b = base_type(el);
+  if (b.empty()) return "";
+  return "array<" + b + ">";
+}
+
+// a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector
+consteval bool converted(info t) { return is_cstring(t) || is_string_view(t) || vector_element(t) != info{}; }
+
+consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
+
+// a parameter type: const T & is "const T &in", T & is "T &out", a reference to a reference type is &inout ("" when unmapped).
+// const char * and std::string_view are "const string &in"; std::vector<T> is "const array<T> &in", or "array<T> &inout" for
+// a non-const reference (written back after the call).
 consteval std::string param_type(info t)
 {
+  if (is_cstring(t) || (is_string_view(t) && !is_mutable_ref(t))) return "const string &in";
+  if (vector_element(t) != info{}) {
+    std::string a = array_type(t);
+    if (a.empty()) return "";
+    if (is_mutable_ref(t)) return a + " &inout";
+    return "const " + a + " &in";
+  }
   if (is_lvalue_reference_type(t) || is_rvalue_reference_type(t)) {
     info u = remove_reference(t);
     std::string b = base_type(u);
@@ -170,6 +239,12 @@ consteval std::string param_type(info t)
 
 consteval std::string return_type(info t)
 {
+  if (is_cstring(t) || (is_string_view(t) && !is_mutable_ref(t))) return "string";
+  if (vector_element(t) != info{}) {
+    std::string a = array_type(t);
+    if (a.empty() || is_mutable_ref(t)) return "";
+    return a + "@"; // a new array, counted once: the engine takes it over
+  }
   if (is_lvalue_reference_type(t)) {
     info u = remove_reference(t);
     std::string b = base_type(u);
@@ -346,8 +421,140 @@ consteval std::vector<info> params_after(info first, info f)
   return v;
 }
 
-template <class T, class... A> void construct(void *mem, A... a) { new (mem) T(static_cast<A>(a)...); }
-template <class T, class... A> T *make(A... a) { return new T(static_cast<A>(a)...); }
+// a function that has a converted type (converted()): whether its declaration needs conv_call
+consteval bool needs_conversion(info f)
+{
+  if (!is_constructor(f) && converted(return_type_of(f))) return true;
+  for (info p : parameters_of(f))
+    if (converted(type_of(p))) return true;
+  return false;
+}
+
+// a C++ parameter type A as the native side of its script type gets it (script), and back (from); identity but for the
+// converted types
+template <class A> struct arg_conv {
+  using script = A;
+  static A from(A a) { return static_cast<A>(a); }
+};
+template <> struct arg_conv<const char *> {
+  using script = const std::string &;
+  static const char *from(const std::string &s) { return s.c_str(); }
+};
+template <> struct arg_conv<std::string_view> {
+  using script = const std::string &;
+  static std::string_view from(const std::string &s) { return s; }
+};
+template <> struct arg_conv<const std::string_view &> : arg_conv<std::string_view> {};
+template <> struct arg_conv<const std::string_view> : arg_conv<std::string_view> {};
+template <class R> struct ret_conv {
+  using script = R;
+  static R to(R r) { return static_cast<R>(r); }
+};
+template <> struct ret_conv<void> { using script = void; };
+template <> struct ret_conv<const char *> {
+  using script = std::string;
+  static std::string to(const char *s) { return s ? s : ""; }
+};
+template <> struct ret_conv<std::string_view> {
+  using script = std::string;
+  static std::string to(std::string_view s) { return std::string(s); }
+};
+template <> struct ret_conv<const std::string_view &> : ret_conv<std::string_view> {};
+
+#ifdef NFCASBIND_ARRAY
+template <class T> consteval const char *array_decl() { return cstr(array_type(^^std::vector<T>)); }
+
+template <class T> std::vector<T> from_array(const CScriptArray &a)
+{
+  std::vector<T> v;
+  v.reserve(a.GetSize());
+  for (asUINT i = 0; i < a.GetSize(); i++) v.push_back(*static_cast<const T *>(a.At(i)));
+  return v;
+}
+
+template <class T> void to_array(CScriptArray &a, const std::vector<T> &v)
+{
+  a.Resize((asUINT)v.size());
+  for (asUINT i = 0; i < v.size(); i++) {
+    T x = v[i]; // (a copy: std::vector<bool> has no element objects)
+    a.SetValue(i, &x);
+  }
+}
+
+// a std::vector<T> & parameter: the function works on a vector, which is written back to the script's array after the call
+template <class T> struct vector_out {
+  CScriptArray &a;
+  std::vector<T> v;
+  operator std::vector<T> &() { return v; }
+  ~vector_out() { to_array(a, v); }
+};
+
+template <class T> struct arg_conv<const std::vector<T> &> {
+  using script = const CScriptArray &;
+  static std::vector<T> from(const CScriptArray &a) { return from_array<T>(a); }
+};
+template <class T> struct arg_conv<std::vector<T>> : arg_conv<const std::vector<T> &> {};
+template <class T> struct arg_conv<std::vector<T> &&> : arg_conv<const std::vector<T> &> {};
+template <class T> struct arg_conv<std::vector<T> &> {
+  using script = CScriptArray &;
+  static vector_out<T> from(CScriptArray &a) { return {a, from_array<T>(a)}; }
+};
+template <class T> struct ret_conv<std::vector<T>> {
+  using script = CScriptArray *;
+  static CScriptArray *to(const std::vector<T> &v)
+  {
+    asIScriptEngine *e = asGetActiveContext()->GetEngine();
+    CScriptArray *a = CScriptArray::Create(e->GetTypeInfoByDecl(array_decl<T>()));
+    to_array(*a, v);
+    return a;
+  }
+};
+template <class T> struct ret_conv<const std::vector<T> &> : ret_conv<std::vector<T>> {};
+#endif
+
+template <class A> using script_arg = typename arg_conv<A>::script;
+template <class R> using script_ret = typename ret_conv<R>::script;
+
+// F (a function pointer, or a member function pointer called with the object first: asCALL_CDECL_OBJFIRST) with its
+// converted types converted
+template <auto F, class P = std::remove_const_t<decltype(F)>> struct conv_call;
+template <auto F, class R, class... A> struct conv_call<F, R (*)(A...)> {
+  static script_ret<R> call(script_arg<A>... a)
+  {
+    if constexpr (std::is_void_v<R>) F(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+    else return ret_conv<R>::to(F(arg_conv<A>::from(std::forward<script_arg<A>>(a))...));
+  }
+};
+template <auto F, class R, class... A> struct conv_call<F, R (*)(A...) noexcept> : conv_call<F, R (*)(A...)> {};
+template <auto F, class C, class R, class... A> struct conv_call<F, R (C::*)(A...)> {
+  static script_ret<R> call(C *s, script_arg<A>... a)
+  {
+    if constexpr (std::is_void_v<R>) (s->*F)(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+    else return ret_conv<R>::to((s->*F)(arg_conv<A>::from(std::forward<script_arg<A>>(a))...));
+  }
+};
+template <auto F, class C, class R, class... A> struct conv_call<F, R (C::*)(A...) const> {
+  static script_ret<R> call(const C *s, script_arg<A>... a)
+  {
+    if constexpr (std::is_void_v<R>) (s->*F)(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+    else return ret_conv<R>::to((s->*F)(arg_conv<A>::from(std::forward<script_arg<A>>(a))...));
+  }
+};
+template <auto F, class C, class R, class... A> struct conv_call<F, R (C::*)(A...) noexcept> : conv_call<F, R (C::*)(A...)> {};
+template <auto F, class C, class R, class... A>
+struct conv_call<F, R (C::*)(A...) const noexcept> : conv_call<F, R (C::*)(A...) const> {};
+
+// a postfix ++ or -- (whose int parameter the script form has not), called with the object first
+template <auto F, class P = std::remove_const_t<decltype(F)>> struct postfix;
+template <auto F, class C, class R> struct postfix<F, R (C::*)(int)> {
+  static R call(C *s) { return (s->*F)(0); }
+};
+
+template <class T, class... A> void construct(void *mem, script_arg<A>... a)
+{
+  new (mem) T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+}
+template <class T, class... A> T *make(script_arg<A>... a) { return new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...); }
 template <class T> void copy_construct(void *mem, const T &o) { new (mem) T(o); }
 template <class T> void destruct(void *mem) { static_cast<T *>(mem)->~T(); }
 
@@ -380,6 +587,8 @@ template <class T> int compare(const T &a, const T &b)
   auto r = a <=> b;
   return r < 0 ? -1 : r > 0 ? 1 : 0;
 }
+// opCmp from < alone (a class without <=>)
+template <class T> int compare_less(const T &a, const T &b) { return a < b ? -1 : b < a ? 1 : 0; }
 
 template <class D, class B> B *upcast(D *d) { return d; }
 template <class B, class D> D *downcast(B *b) { return dynamic_cast<D *>(b); }
@@ -403,7 +612,8 @@ struct in_namespace {
 template <info F> void bind_function(asIScriptEngine *e, counter &c)
 {
   constexpr const char *d = cstr(declaration(F, script_name(F), false, 0));
-  if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(d, asFUNCTION(&[:F:]), asCALL_CDECL));
+  if constexpr (d[0] != '\0' && needs_conversion(F)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:F:]>::call), asCALL_CDECL));
+  else if constexpr (d[0] != '\0') c(e->RegisterGlobalFunction(d, asFUNCTION(&[:F:]), asCALL_CDECL));
 }
 
 // the class a free operator's parameter is (nothing for a type no script has)
@@ -446,6 +656,13 @@ template <info V> void bind_variable(asIScriptEngine *e, counter &c)
     c(e->RegisterGlobalProperty(d, const_cast<void *>(static_cast<const void *>(&[:V:]))));
   }
 }
+// a public enum or class declared in the class T (not T's injected name): registered in the namespace named after T
+consteval bool nested_type(info t, info m)
+{
+  return is_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m) && is_public(m) && dealias(m) != t &&
+         (is_enum_type(m) || (is_class_type(m) && is_complete_type(m)));
+}
+
 } // namespace detail
 
 template <class E> int bind_enum(asIScriptEngine *e)
@@ -464,8 +681,9 @@ template <class E> int bind_enum(asIScriptEngine *e)
   return c.failed;
 }
 
-// registers the type T, a counted type's AddRef and Release behaviours, and the enums declared in it (in the namespace named
-// after it: Door::State), only, so that classes can refer to each other before their members are bound
+// registers the type T, a counted type's AddRef and Release behaviours, and the enums and classes declared in it (in the
+// namespace named after it: Door::State, Map::Tile), only, so that classes can refer to each other before their members are
+// bound
 template <class T> int bind_type_name(asIScriptEngine *e)
 {
   using namespace std::meta;
@@ -487,9 +705,10 @@ template <class T> int bind_type_name(asIScriptEngine *e)
     }
   }
   [:expand(members_of(self<T>(), all())):] >> [&]<info m> {
-    if constexpr (is_type(m) && is_enum_type(m) && !is_type_alias(m) && has_identifier(m) && !skipped(m) && is_public(m)) {
+    if constexpr (nested_type(self<T>(), m)) {
       in_namespace ns(e, n);
-      c.failed += bind_enum<typename[:m:]>(e);
+      if constexpr (is_enum_type(m)) c.failed += bind_enum<typename[:m:]>(e);
+      else c.failed += bind_type_name<typename[:m:]>(e);
     }
   };
   return c.failed;
@@ -518,7 +737,18 @@ template <class T> int bind_members(asIScriptEngine *e)
   if constexpr (kind == 0 && std::three_way_comparable<T>) {
     static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
     c(e->RegisterObjectMethod(tname, d, asFUNCTION(&compare<T>), asCALL_CDECL_OBJFIRST));
+  } else if constexpr (kind == 0 && requires(const T &a) { { a < a } -> std::convertible_to<bool>; }) {
+    static constexpr const char *d = cstr("int opCmp(const " + std::string(tname) + " &in) const");
+    c(e->RegisterObjectMethod(tname, d, asFUNCTION(&compare_less<T>), asCALL_CDECL_OBJFIRST));
   }
+
+  // the classes declared in T: their members, in T's namespace
+  [:expand(members_of(self<T>(), all())):] >> [&]<info m> {
+    if constexpr (nested_type(self<T>(), m) && is_class_type(m)) {
+      in_namespace ns(e, tname);
+      c.failed += bind_members<typename[:m:]>(e);
+    }
+  };
 
   [:expand(all_fields(self<T>())):] >> [&]<info m> {
     if constexpr (is_public(m) && !skipped(m) && !is_bit_field(m) && !property_type(type_of(m)).empty()) {
@@ -545,17 +775,30 @@ template <class T> int bind_members(asIScriptEngine *e)
             c(e->RegisterObjectBehaviour(tname, asBEHAVE_FACTORY, fd, asFUNCTION(wrap), asCALL_CDECL));
           }
         }
-      } else if constexpr (!is_special_member_function(m) && !is_conversion_function(m)) {
+      } else if constexpr (is_operator_function(m) && !is_static_member(m) && parameters_of(m).size() == 1 &&
+                           (operator_of(m) == op_plus_plus || operator_of(m) == op_minus_minus)) {
+        // postfix: T opPostInc(), through a wrapper passing the int
+        static constexpr const char *d =
+            cstr(return_type(return_type_of(m)) + (operator_of(m) == op_plus_plus ? " opPostInc()" : " opPostDec()"));
+        if constexpr (!return_type(return_type_of(m)).empty()) {
+          constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
+          c(e->RegisterObjectMethod(tname, d, asFUNCTION(&postfix<fp>::call), asCALL_CDECL_OBJFIRST));
+        }
+      } else if constexpr (!is_special_member_function(m)) {
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
         if constexpr (d[0] != '\0') {
           if constexpr (is_static_member(m)) {
             // a static member function is a global function in the class's namespace (Vec2::unit_x()), under the
             // engine's current default namespace
             in_namespace ns(e, tname);
-            c(e->RegisterGlobalFunction(d, asFUNCTION(&[:m:]), asCALL_CDECL));
+            if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(d, asFUNCTION(&conv_call<&[:m:]>::call), asCALL_CDECL));
+            else c(e->RegisterGlobalFunction(d, asFUNCTION(&[:m:]), asCALL_CDECL));
           } else {
             constexpr typename rebind<T, std::remove_const_t<decltype(&[:m:])>>::type fp = &[:m:];
-            c(e->RegisterObjectMethod(tname, d, asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
+            if constexpr (needs_conversion(m))
+              c(e->RegisterObjectMethod(tname, d, asFUNCTION(&conv_call<fp>::call), asCALL_CDECL_OBJFIRST));
+            else
+              c(e->RegisterObjectMethod(tname, d, asSMethodPtr<sizeof(fp)>::Convert(fp), asCALL_THISCALL));
           }
         }
       }
