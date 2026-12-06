@@ -4593,10 +4593,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1 + i) + "))");
         }
         break;
-      case mrb::OP_ARYCAT:
-        // R[a] = R[a] + splat(R[a+1]) (vm.c's ARYCAT): the splat itself when R[a] is nil (a splat of arguments, `f(*x)`)
-        c.line("(eval (call void &\"mrbbc_ary_cat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+      case mrb::OP_ARYCAT: {
+        // R[a] = R[a] + splat(R[a+1]) (vm.c's ARYCAT): the splat itself when R[a] is nil (a splat of arguments, `f(*x)`).
+        // When the next instruction is a send, __send__ or public_send of the program's own lookup with these as its
+        // splat (`send(*DISPATCH[op])`, optcarrot's CPU per instruction), the call copies the elements out before any
+        // code runs and nothing keeps the array, so an Array splatted alone is passed as it is (mrbbc_ary_cat_arg), not
+        // copied.
+        bool arg_only = false;
+        if (x[0] > 0 && idx + 1 < insns.size()) {
+          const mrb::Insn &nx = insns[idx + 1];
+          // a self call only in a method or a block, where a send of these names is the builtin (self_builtin)
+          const bool self_ok = nx.op == mrb::OP_SSEND && (kind == Kind::Method || kind == Kind::Block);
+          if ((nx.op == mrb::OP_SEND || self_ok) && nx.args.size() >= 3 && nx.args[0] + 1 == x[0] && nx.args[2] == 15) {
+            SendMode mode = SendMode::kDirect;
+            const std::string nn = method_name(nx.args[1]);
+            arg_only = send_family(nn, mode) && sh.defined.count(nn) == 0;
+          }
+        }
+        c.line("(eval (call void &\"" + std::string(arg_only ? "mrbbc_ary_cat_arg" : "mrbbc_ary_cat") + "\" " +
+               c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
         break;
+      }
       case mrb::OP_ARYSPLAT:
         // R[a] = splat(R[a]): an array as a copy, nil as [], another value as [value] (vm.c's mrb_ary_splat)
         c.line("(eval (call void &\"mrbbc_splat\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");

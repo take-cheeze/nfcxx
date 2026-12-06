@@ -14,7 +14,8 @@
 #     --names N           list the N names most refused of each kind of method (default 40 for mruby's and CRuby's, 25 others)
 #   Environment: DISCOURSE_CHECKOUT (an existing checkout of the pin, e.g. scripts/discourse-discover.sh's
 #   build/discourse-discovery/source; default build/discourse-census/upstream, fetched shallow at worlds/discourse/PIN and reused),
-#   MRBC (a C mrbc to compile with; default the Ruby emitter bc2cpp/tools/mrbc_rb in process, as the other Discourse tests compile),
+#   MRBC (a C mrbc to compile with, which reads a block's `it` as a method call; default the Ruby emitter bc2cpp/tools/mrbc_rb in
+#   process with --it-param, CRuby 3.4's implicit block parameter, as the other Discourse tests compile),
 #   BC2CPP_MRBBC_LOWER (default build/mrbbc/mrbbc_lower, built by scripts/setup-mrbbc.sh when missing).
 #
 # The world is every lib/**/*.rb at the pin, each compiled alone (no file is concatenated with another and nothing is
@@ -24,7 +25,8 @@
 #   mruby core      the pinned mruby has a method of that name (tests/mrbbc/runtime/mrbbc_builtin_names.inc, the names of its
 #                   src/, mrbgems/ and mrblib/ that the lowering and the runtime go by): a builtin mrbbc lacks
 #   CRuby core      only CRuby's core (ruby --disable-gems) has one: a builtin mruby lacks too; `it` (a block's implicit
-#                   parameter in CRuby 3.4, a method call to mruby's parser) counts here
+#                   parameter in CRuby 3.4, a method call to mruby's parser) counts here when MRBC compiles (the emitter's
+#                   --it-param makes it the block's parameter)
 #   Discourse       a `def`, attr_*, alias or delegate of that name is in another file of lib/ or app/: the closed world
 #                   would have it once the files are compiled together
 #   external        none of these: Rails, ActiveSupport and the other gems
@@ -121,7 +123,7 @@ census_one = lambda do |rel, dir|
   else
     err = StringIO.new
     status = begin
-      MrbcRb::Cli.run(['-o', rite, src], stdin: StringIO.new, stdout: StringIO.new, stderr: err, env: {}, prog: 'mrbc_rb')
+      MrbcRb::Cli.run(['--it-param', '-o', rite, src], stdin: StringIO.new, stdout: StringIO.new, stderr: err, env: {}, prog: 'mrbc_rb')
     rescue StandardError, SystemStackError => e
       err.puts("#{e.class}: #{e.message}")
       1
@@ -226,7 +228,7 @@ BUCKETS = ['own', 'mruby core', 'CRuby core', 'Discourse', 'external'].freeze
 TITLES = {
   'own' => "mrbbc's own: refusals that name no method (opcodes and forms)",
   'mruby core' => "mrbbc's own: methods of mruby core (builtins mrbbc lacks, or lacks in this form)",
-  'CRuby core' => 'methods of CRuby core only (mruby lacks them too), and the `it` block parameter mruby parses as a call',
+  'CRuby core' => 'methods of CRuby core only (mruby lacks them too), and the `it` block parameter a C mrbc (MRBC) parses as a call',
   'Discourse' => 'methods another Discourse file defines (lib/ or app/)',
   'external' => 'external: methods of Rails, ActiveSupport and the other gems'
 }.freeze
