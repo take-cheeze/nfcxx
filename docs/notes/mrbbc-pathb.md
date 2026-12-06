@@ -683,11 +683,10 @@ and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks cla
 and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
 against the pinned interpreter.
 
-Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. A method's single `rescue` or `ensure` clause is lowered as a protected region (see the rescue paragraph below); a
-`ensure` clause runs on the body's normal exit and on a return out of it, and re-raises the body's error. Catch tables
-with several handlers, and blocks or class bodies, remain refused, as do exception instances and the wider exception
-API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+Exceptions with the default initializer can be constructed with no message, a
+String, or nil. Specialized NameError and SystemCallError initializers and
+non-String message conversions remain unsupported. Class raises still refuse
+custom construction and formatting hooks.
 
 ### Native SSA tokenizer and integer Range slices
 

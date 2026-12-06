@@ -1,0 +1,1 @@
+RuntimeError.new('first', 'extra')

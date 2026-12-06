@@ -1461,6 +1461,8 @@ static void struct_init(const MV *obj, long argc, long kw) {
 
 static const char *type_text(const MV *v);
 
+static int exception_class(MClass *c);
+
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
   if (tag_of(obj) == MRBBC_STR) {
@@ -1492,6 +1494,36 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
   }
   d = find_chain(obj_of(obj)->cls, "initialize", NULL);
   if (d != NULL) return check_arity(d, argc, kw);
+  if (exception_class(obj_of(obj)->cls)) {
+    MClass *c;
+    long given = argc + (kw == 1);
+    MV roots[2];
+    MrbbcGCFrame frame;
+    for (c = obj_of(obj)->cls; c != NULL; c = c->super) {
+      if (c == builtin_cls(BC_NAME_ERROR) || c == builtin_cls(BC_SYSTEM_CALL_ERROR))
+        mrbbc_raise("NotImplementedError", "specialized exception initializer is not lowered yet");
+    }
+    if (given > 1) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    if (given == 1 && tag_of(&obj[1]) != MRBBC_STR && tag_of(&obj[1]) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    mrbbc_gc_enter(&frame, roots, 2);
+    roots[0] = *obj;
+    if (given == 0) {
+      const char *name = obj_of(obj)->cls->name;
+      mrbbc_str_new(&roots[1], name, (long)strlen(name));
+    } else if (tag_of(&obj[1]) == MRBBC_NIL) {
+      mrbbc_str_new(&roots[1], "", 0);
+    } else {
+      roots[1] = obj[1];
+    }
+    mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+    mrbbc_gc_leave(&frame);
+    return -1;
+  }
   if (obj_of(obj)->cls->is_struct) {
     struct_init(obj, argc, kw);
     return -1;
@@ -2189,7 +2221,6 @@ void mrbbc_regexp_compile_check(const MV *cls) {
   if (tag_of(cls) != MRBBC_CLS || cls_of(cls) != builtin_cls(BC_REGEXP)) mrbbc_no_method(cls, "compile");
 }
 
-/* Exception classes are available for type hierarchy and uncaught class raises only. */
 static int exception_class(MClass *c) {
   MClass *base = builtin_cls(BC_EXCEPTION);
   for (; c != NULL; c = c->super) if (c == base) return 1;
@@ -2199,8 +2230,6 @@ static int exception_class(MClass *c) {
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
-  if (exception_class(cls_of(cls)))
-    mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_ARRAY))
     mrbbc_raise("NotImplementedError", "Array.new is not lowered yet");
   /* Hash.new without a block (a default value or capacity argument) is not lowered; Hash.new { } is mrbbc_hash_new_blk */
