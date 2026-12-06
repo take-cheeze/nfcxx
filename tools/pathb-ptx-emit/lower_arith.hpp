@@ -82,7 +82,12 @@ class FnCtx {
   std::map<std::string, RegInfo> regs;          // IR register "%N" => its PTX register and type
   std::map<std::string, int> count = {{"p", 0}, {"r", 0}, {"rd", 0}, {"f", 0}, {"fd", 0}, {"h", 0}};
   int nlab = 0;
-  std::map<std::string, int> slots;             // slot name => byte offset in the frame
+  // slot name => byte offset in the frame, or -1 until its address is first taken (alloc_slot places it then)
+  std::map<std::string, int> slots;
+  // The frame offset of a slot whose address is needed for the first time: a slot that lives in registers (promoted,
+  // its fields scalarized) never asks, so it takes no frame bytes. The frame grows only in Fn (emit_fn.cpp).
+  virtual int alloc_slot(const std::string &name) { throw BadIR("slot " + name + " has no frame offset"); }
+  virtual ~FnCtx() = default;
   std::map<std::string, RegInfo> promoted;      // slot name => the register its scalar lives in (--promote=slots)
   std::map<std::string, long long> const_slots; // slot name => its value in an unrolled copy of a loop (Fn::unroll_loop)
   // slot name => (the integer constant the last store on this straight-line path put in it, the store's size): a load of

@@ -80,6 +80,7 @@ Operand FnCtx::operand(const Node &x) {
   if (x.kind == Node::Sym && x.sig == '$') {
     auto it = slots.find(x.text);
     if (it == slots.end()) throw BadIR("slot " + x.text + " is not declared");
+    if (it->second < 0) it->second = alloc_slot(x.text);
     std::string t = fresh("rd");
     emit("add.u64 " + t + ", " + sp + ", " + std::to_string(it->second) + ";");
     if (!spl.empty()) {

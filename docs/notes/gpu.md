@@ -192,6 +192,12 @@ placeholders, and each device module is registered with the runtime.
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
   nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+  A slot takes frame bytes only when its address is first computed (`Fn::alloc_slot`): one that lives in registers
+  (promoted, or its fields scalarized) has none, and an inlined callee's slots are placed one by one in the caller's
+  frame (the callee's later calls reuse them). ptxas reports the whole `__local_depot` as the kernel's stack, so the
+  frame of flash_attn_tile<256,256,2,1,1> was 8944 bytes for about 200 that it uses. (With the small frame ptxas may keep
+  a dynamically indexed local array in registers behind compare-and-select chains: mul_mat_vec_f's half kernels with
+  6 to 8 columns lose all their `LDL`/`STL` but grow from 760 to 1464 SASS instructions.)
 - **Shared and global accesses name their space** (`pathb-ptx-emit --addr-space=off` turns it off): before a body is
   compiled, `Fn::addr_space` follows its pointers through lets, sets, offsets, element addresses, casts and the pointer
   slots whose address is not taken (an inlined callee's by-value pointer parameters, its locals), optimistically, so a

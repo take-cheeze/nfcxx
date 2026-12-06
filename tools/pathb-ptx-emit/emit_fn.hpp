@@ -101,6 +101,11 @@ class Fn : public FnCtx {
   void printf_call(const Node &x, const std::string &dest, const Ty &ty);
   AggShape aggregate(const Node &t) const;
   long long alloc_frame(long long size, long long align);
+  int alloc_slot(const std::string &name) override;
+  // The frame offsets of the slots of the callees inlined in this function, placed at their first use (alloc_slot): the
+  // later calls of a callee use the same ones (inline_call's one region per callee)
+  std::map<const Fn *, std::map<std::string, int>> inline_slot_off_;
+  const Fn *inline_callee_ = nullptr;  // the callee whose body is being compiled (inline_call), null for this function's
   std::string param_name(size_t k) const;
   // Whether parameter k is a PTX .param of the function: not the sret result and not an empty object.
   bool is_ptx_param(size_t k) const;

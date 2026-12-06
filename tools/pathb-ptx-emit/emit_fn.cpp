@@ -298,6 +298,15 @@ long long Fn::alloc_frame(long long size, long long align) {
   return off;
 }
 
+int Fn::alloc_slot(const std::string &name) {
+  auto sz = slot_sizes_.find(name);
+  auto al = slot_aligns_.find(name);
+  if (sz == slot_sizes_.end() || al == slot_aligns_.end()) throw BadIR("slot " + name + " has no size");
+  const int off = static_cast<int>(alloc_frame(sz->second, al->second));
+  if (inline_callee_) inline_slot_off_[inline_callee_][name] = off;
+  return off;
+}
+
 void Fn::release() {
   body_.clear();
   form_.reset();
@@ -422,7 +431,7 @@ void Fn::setup() {
       // vector access, and CUDA code copies local arrays of smaller elements that way (ggml_cuda_memcpy_1<16> from a
       // half2[4] in flash attention's mma kernel), which nvcc keeps in registers and never reaches the frame with
       if (size >= 16) align = std::max<long long>(align, 16);
-      slots[f.items[1].text] = static_cast<int>(alloc_frame(size, align));
+      slots[f.items[1].text] = -1;  // placed in the frame when its address is first taken (alloc_slot)
       slot_sizes_[f.items[1].text] = size;
       slot_aligns_[f.items[1].text] = align;
       if (g_promote_slots) {
@@ -654,7 +663,7 @@ void Fn::compile() {
   bool printf_in_body = false;
   for (const Node *s : body_) printf_in_body = printf_in_body || contains_printf(*s);
   // With --inline=device an inlined call takes its frame in this one (inline_call), so the frame pointer is set up for it.
-  sp_set_ = frame_ > 0 || printf_in_body || g_inline_device;
+  sp_set_ = frame_ > 0 || printf_in_body || g_inline_device || !slots.empty();
   if (sp_set_) {
     sp = fresh("rd");
     spl = fresh("rd");
@@ -1856,7 +1865,14 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   auto caller_param_spaces = std::exchange(param_spaces_, std::move(callee_spaces));
   auto caller_twins = std::exchange(stable_twins_, {});
   std::map<std::string, int> callee_slots;
-  for (const auto &[name, off] : callee->slots) callee_slots[name] = off + base;
+  {
+    const auto &placed = inline_slot_off_[callee];
+    for (const auto &[name, off] : callee->slots) {
+      auto p = placed.find(name);
+      callee_slots[name] = p == placed.end() ? -1 : p->second;
+    }
+  }
+  const Fn *caller_callee = std::exchange(inline_callee_, callee);
   // This function's registers, slots and labels are set aside while the body is compiled.
   std::map<std::string, RegInfo> caller_regs = std::exchange(regs, std::move(callee_regs));
   std::map<std::string, int> caller_slots = std::exchange(slots, std::move(callee_slots));
@@ -1924,6 +1940,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   sra_scope = caller_sra_scope;
   sra_fields = std::move(caller_fields);
   addr_spaces_ = std::move(caller_spaces);
+  inline_callee_ = caller_callee;
   param_spaces_ = std::move(caller_param_spaces);
   stable_twins_ = std::move(caller_twins);
 }
