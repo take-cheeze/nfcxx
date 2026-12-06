@@ -1967,9 +1967,12 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_EXPLODE: {
       PStr *sep = to_str(&args[0]), *s = to_str(&args[1]);
       if (sep->len == 0) phprt_fatal("ValueError", "explode(): Argument #1 ($separator) cannot be empty");
+      int64_t limit = nargs > 2 ? get_long(&args[2]) : INT64_MAX;
+      if (limit == 0) limit = 1;
       PArr *a = new_arr(4);
       int64_t start = 0;
       for (int64_t i = 0; i + sep->len <= s->len;) {
+        if (limit > 0 && a->n + 1 >= limit) break; /* the last element holds the rest */
         if (memcmp(s->s + i, sep->s, (size_t)sep->len) == 0) {
           set_pstr(arr_append(a), new_str(s->s + start, i - start));
           i += sep->len;
@@ -1979,6 +1982,11 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         }
       }
       set_pstr(arr_append(a), new_str(s->s + start, s->len - start));
+      if (limit < 0) { /* all but the last -LIMIT */
+        PArr *b = new_arr(4);
+        for (int64_t e = 0; e < a->n + limit; e++) *arr_append(b) = a->vals[e];
+        a = b;
+      }
       set_parr(&r, a);
       break;
     }

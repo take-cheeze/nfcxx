@@ -91,8 +91,15 @@ module. The file's top-level code is `php_file_ID`, the one exported name, run w
   `break` and `continue` out of a `try` pop its handler and run its `finally` block on the way.
 - **goto** jumps to a label of the same function; a label inside try or catch blocks is reached only from inside them
   (php refuses the rest), and a jump out of try blocks pops their handlers and runs their finally blocks, as `break`.
-- **SPL.** The SPL classes are PHP code (`runtime/spl.php`): `scripts/php-build.sh` compiles the file once as the
-  module `php_file_spl`, links it into every program, and the driver runs it (`phprt_run_prelude`) before the entry.
+- **Reflection.** For each function, method, closure and class the front end writes an array in serialize()'s format
+  (`reflect_fn`, `reflect_class`: parameters with their types, by-reference and variadic flags and default values,
+  the return type, doc comment, attributes, file and lines), which the runtime keeps (`phprt_fn_reflect`,
+  `phprt_method_reflect`, `phprt_class_reflect`). The Reflection classes are PHP code (`runtime/reflection.php`) over
+  three builtins of the runtime's own (`__phprt_class_info`, `__phprt_fn_info`, `__phprt_new_without_ctor`). A default
+  value is the literal, or the constant it names (looked up when asked); another expression's value is not available.
+- **SPL.** The SPL classes are PHP code (`runtime/spl.php`): `scripts/php-build.sh` compiles it (and
+  `runtime/reflection.php`) once as the module `php_file_spl`, links it into every program, and the driver runs it
+  (`phprt_run_prelude`) before the entry.
 - **References.** `=&`, by-reference parameters, `foreach (... as &$v)`, `[&$x]`, `use (&$x)`, `global` and `static`
   make the two places share one reference box (`phprt_assign_ref`); reads see through it, writes go to it.
   A function declared `function &f()` returns a reference when its caller binds the call with `=&` (or passes it

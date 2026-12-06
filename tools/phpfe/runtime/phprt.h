@@ -115,6 +115,10 @@ void phprt_include(PV *dst, const PV *path, int kind, PV *symtab, PObj *self, PC
 void phprt_run_main(const char *path);
 void phprt_run_prelude(PFn fn);
 void phprt_unset_global(const PV *key);
+/* Reflection: the serialized array of a function, a method or a class (php_lower.cpp's reflect_fn, reflect_class). */
+void phprt_fn_reflect(PFn fn, const char *refl);
+void phprt_method_reflect(PClass *cls, const char *name, const char *refl);
+void phprt_class_reflect(PClass *cls, const char *refl);
 void phprt_init_globals(int argc, char **argv, const char *script);
 void phprt_autoload_register(const PV *callable, int prepend);
 void phprt_autoload_unregister(const PV *callable);
