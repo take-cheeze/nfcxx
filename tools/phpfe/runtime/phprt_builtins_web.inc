@@ -1306,9 +1306,10 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       set_parr(r, a);
       return 1;
     }
-    /* ---- headers (a CLI program sends none) */
+    /* ---- headers (a CLI program sends none; under --serve phprt_http.inc keeps them) */
     case B_HEADER:
     case B_HEADER_REMOVE:
+      if (phprt_http_mode) return http_header_builtin(id, r, args, nargs);
       if (id == B_HEADER && phprt_output_started) headers_sent_warning();
       set_null(r);
       return 1;
@@ -1319,8 +1320,12 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       }
       set_bool(r, phprt_output_started);
       return 1;
-    case B_HEADERS_LIST: set_parr(r, new_arr(1)); return 1;
+    case B_HEADERS_LIST:
+      if (phprt_http_mode) return http_header_builtin(id, r, args, nargs);
+      set_parr(r, new_arr(1));
+      return 1;
     case B_HTTP_RESPONSE_CODE: {
+      if (phprt_http_mode) return http_header_builtin(id, r, args, nargs);
       static int64_t code;
       if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) {
         if (code) set_long(r, code);
@@ -1335,6 +1340,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_SETCOOKIE:
     case B_SETRAWCOOKIE:
+      if (phprt_http_mode) return http_header_builtin(id, r, args, nargs);
       if (phprt_output_started) {
         headers_sent_warning();
         set_bool(r, 0);
@@ -1348,6 +1354,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       FILE *f = NULL;
       int out_stream = 0;
       if (!strcasecmp(fn->s, "php://stdin")) f = stdin;
+      else if (!strcasecmp(fn->s, "php://input")) f = php_input();
       else if (!strcasecmp(fn->s, "php://stdout")) f = stdout;
       else if (!strcasecmp(fn->s, "php://stderr")) f = stderr;
       else if (!strcasecmp(fn->s, "php://output")) {

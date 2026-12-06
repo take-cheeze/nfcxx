@@ -93,7 +93,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_FILE: {
       const char *fn = id == B_FILE ? "file" : "file_get_contents";
       PStr *p = arg_path(args, 0);
-      FILE *f = fopen(p->s, "rb");
+      FILE *f = !strcasecmp(p->s, "php://input") ? php_input() : fopen(p->s, "rb");
       struct stat st;
       if (!f || (fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode))) {
         if (f) {
@@ -292,7 +292,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       }
       return 1;
     }
-    case B_PHP_SAPI_NAME: set_pstr(r, cstr("cli")); return 1;
+    case B_PHP_SAPI_NAME: set_pstr(r, cstr(phprt_http_mode ? "cli-server" : "cli")); return 1;
     case B_PHPVERSION:
       if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) set_bool(r, 0);
       else set_pstr(r, cstr(PHPRT_PHP_VERSION));

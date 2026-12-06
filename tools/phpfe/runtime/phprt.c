@@ -2036,6 +2036,8 @@ void builtin_call(int id, PV *ret, PV *args, int nargs) {
 
 static int lib_builtin(int id, PV *r, PV *args, int nargs);
 static int web_builtin(int id, PV *r, PV *args, int nargs);
+static FILE *php_input(void);
+static int http_header_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_json.inc"
 #include "phprt_builtins_pcre.inc"
 #include "phprt_builtins_sys.inc"
@@ -2043,6 +2045,7 @@ static int web_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_lib.inc"
 #include "phprt_builtins_web.inc"
 #include "phprt_builtins_ext.inc"
+#include "phprt_http.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r = {0};

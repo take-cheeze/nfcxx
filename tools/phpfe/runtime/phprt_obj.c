@@ -2850,6 +2850,10 @@ static void init_constants(void) {
 #undef N
 }
 
+/* The global variable NAME (a request's superglobals) and PHP_SAPI, for the --serve mode (phprt_http.inc). */
+PV *phprt_global_slot(const char *name) { return W(symtab_entry(globals_table(), name)); }
+void phprt_set_sapi(const char *sapi) { set_pstr(arr_set_cstr(constants, "PHP_SAPI"), cstr(sapi)); }
+
 void phprt_init(void) {
   init_builtins();
   init_constants();

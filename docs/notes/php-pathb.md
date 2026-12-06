@@ -190,6 +190,19 @@ and exceptions; `phprt_int.h` what the two share.
   come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
   pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
   state is kept by object id in a static array, so `var_dump` shows what php's does.
+- **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
+  `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
+  connections and reads each request with http_parser (nodejs/http-parser); a complete request is answered by a
+  process forked from the loop after the preludes and the compiled files are registered, so every request starts from
+  the same state and nothing is freed. The path is found as php -S finds it (the file, a directory's `index.php` or
+  `index.html`, else the nearest `index.php` above with the rest as `PATH_INFO`; a missing name with a dot is a 404);
+  a `.php` file runs (it must be one of the compiled files), any other is sent as it is. The script's output goes to
+  a memory stream, and when the process ends (the script's end, `exit`, or a fatal error, which answers
+  `HTTP/1.0 500` when nothing was printed) the response is written: php -S's status line and headers, then the ones
+  `header()`, `setcookie()`, `setrawcookie()` and `http_response_code()` left (php's replace rules, the
+  `Location` 302, default_charset on a text type), then the body. `$_SERVER`, `$_GET`, `$_POST` (urlencoded and
+  multipart), `$_COOKIE`, `$_FILES` (uploads in temporary files), `$_REQUEST`, `php://input`, `php_sapi_name()` and
+  `PHP_SAPI` are php -S's (`PHP_SAPI` is not folded for that reason). Each request is logged to stderr.
 
 ## The subset
 
@@ -240,7 +253,7 @@ undefined function" error if it is missing then).
   false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
 - `Random\Randomizer` with a seeded engine (`Mt19937`, `PcgOneseq128XslRr64`, `Xoshiro256StarStar`) gives other
   numbers than php's for the same seed.
-- `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has no drivers.
+- `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has only the sqlite driver.
   `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
   Windows-1252 (as ISO-8859-1) and ASCII.
 - The `mb_*` functions take UTF-8 only; their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.

@@ -7,6 +7,7 @@
 #define NFCXX_PHPRT_H
 
 #define PHPRT_PHP_VERSION "8.3.6" /* the PHP the runtime follows (PHP_VERSION, phpversion()) */
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct PV {
@@ -120,6 +121,25 @@ void phprt_fn_reflect(PFn fn, const char *refl);
 void phprt_method_reflect(PClass *cls, const char *name, const char *refl);
 void phprt_class_reflect(PClass *cls, const char *refl);
 void phprt_init_globals(int argc, char **argv, const char *script);
+/* `prog --serve` (driver.c, phprt_http.inc): one request, in a process of its own */
+typedef struct {
+  const char *name, *value;
+} PHttpHeader;
+typedef struct {
+  const char *method, *uri, *protocol; /* GET, /a/b?x=1, HTTP/1.1 */
+  PHttpHeader *headers;
+  int nheaders;
+  const char *body;
+  int64_t body_len;
+  const char *remote_addr, *server_name;
+  int remote_port, server_port;
+  const char *docroot, *script_name, *script_filename, *path_info; /* path_info: NULL when none */
+} PHttpReq;
+extern int phprt_http_mode;
+void phprt_http_begin(const PHttpReq *q);
+int64_t phprt_http_respond(int fd, const char *body, size_t len, int status);
+PV *phprt_global_slot(const char *name);
+void phprt_set_sapi(const char *sapi);
 void phprt_autoload_register(const PV *callable, int prepend);
 void phprt_autoload_unregister(const PV *callable);
 void phprt_autoload_functions(PV *dst);

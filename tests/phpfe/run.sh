@@ -7,6 +7,7 @@
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
 #                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
+#   serve/        prog --serve against php -S: the same responses to the same HTTP requests (serve_check.sh).
 # Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
 # Exit 77 (skip) when php, or its php-ast extension, is not installed.
 set -u
@@ -79,6 +80,20 @@ for d in "$dir"/progs/*/; do
   fi
 done
 
+# serve/: the program built from it answers HTTP (prog --serve) as php -S does (serve_check.sh).
+ns=0
+if command -v curl > /dev/null; then
+  if ! "$root/scripts/php-build.sh" "$dir/serve/index.php" --root "$dir/serve" -o "$work/serve" 2> "$work/serve.err"; then
+    echo "FAIL serve: $(head -3 "$work/serve.err")"
+    fail=1
+  elif ! ns=$("$dir/serve_check.sh" "$work/serve" "$work" "$php" -n $exts -d error_reporting=22527 -d display_errors=0 \
+    -d log_errors=1); then
+    echo "$ns"
+    ns=0
+    fail=1
+  fi
+fi
+
 nr=0
 for f in "$dir"/rterr/*.php; do
   base=rterr_$(basename "$f" .php)
@@ -150,4 +165,4 @@ if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints, $nr runtime errors match, $nf refusals, $nd driver checks"
+echo "phpfe: $n programs print what php prints, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nd driver checks"

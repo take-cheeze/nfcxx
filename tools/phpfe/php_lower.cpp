@@ -147,6 +147,8 @@ const PhpConst *php_constant(const std::string &name) {
 #undef N
     return t;
   }();
+  // PHP_SAPI is "cli-server" in a program run with --serve: looked up when the program runs
+  if (name == "PHP_SAPI") return nullptr;
   auto it = table.find(name);
   return it == table.end() ? nullptr : &it->second;
 }
