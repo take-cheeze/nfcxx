@@ -385,6 +385,13 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
+/* URI (the uri library; see "URI" at the end) */
+static MClass *uri_module_cls(void);
+static int is_uri_object(const MV *v);
+static MV uri_to_s_value(const MV *u);
+static void uri_inspect(Buf *b, const MV *u);
+static int uri_eq(const MV *a, const MV *b);
+static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name);
 
 /* The class each method body is defined on, by the method's number (the TDEF's class; Object for a top-level def). A SUPER
  * looks from the superclass of that class. */
@@ -2094,6 +2101,7 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
     MClass *global = find_full(name);
     if (global != NULL) { set_obj(dst, MRBBC_CLS, global); return; }
     if (host_constant(dst, name)) return;
+    if (strcmp(name, "URI") == 0) { set_obj(dst, MRBBC_CLS, uri_module_cls()); return; }
   }
   /* the option bits of Regexp.new that CRuby and mruby-onig-regexp share (and the runtime's regex compile reads):
    * IGNORECASE, EXTENDED and MULTILINE. The other Onigmo option constants are not provided. */
@@ -2456,6 +2464,7 @@ void mrbbc_getconst(MV *dst, const char *name) {
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
   if (c == NULL) c = core_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
+  if (c == NULL && strcmp(name, "URI") == 0) c = uri_module_cls();
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
     ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
@@ -3574,6 +3583,10 @@ static void inspect_value(Buf *b, const MV *v) {
         struct_inspect(b, v);
         break;
       }
+      if (id < 0 && is_uri_object(v)) {
+        uri_inspect(b, v);
+        break;
+      }
       if (id < 0 && obj_of(v)->cls->is_data) {
         data_inspect(b, v);
         break;
@@ -3774,6 +3787,7 @@ static int value_eq(const MV *a, const MV *b) {
     int id;
     if (same_value(a, b)) return 1;
     id = user_method(a, "==", 1);
+    if (id < 0 && is_uri_object(a)) return uri_eq(a, b);
     if (id < 0 && is_set(a)) return set_eq(a, b);
     /* a Struct instance without a program == (Struct#==): the same class, and every member equal */
     if (id < 0) {
@@ -5510,6 +5524,7 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
     return;
   }
+  if (op == MRBBC_OP_ADD && uri_hook(dst, a, b, "+")) return;  /* URI::Generic#+ (merge) */
   no_method(op_method(op), a);
 }
 
@@ -6947,6 +6962,10 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             break;
           }
           id = user_method(recv, "to_s", 0);
+          if (id < 0 && is_uri_object(recv)) {
+            r = uri_to_s_value(recv);
+            break;
+          }
           if (id < 0 && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
             Buf b = BUF_INIT;
             if (obj_of(recv)->cls->is_data) data_inspect(&b, recv);
@@ -11838,6 +11857,7 @@ void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (tag_of(recv) != MRBBC_HASH && uri_hook(dst, recv, other, "merge!")) return;
   if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, "merge!");
   if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge! of a non-Hash is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 4);
@@ -12063,6 +12083,7 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (tag_of(recv) != MRBBC_HASH && uri_hook(dst, recv, other, "merge")) return;
   if (is_set(recv)) {
     /* Set#merge(enum): the values added, the Set */
     set_check_mutable(recv);
@@ -12675,6 +12696,7 @@ static void join_value(MV *dst, const MV *recv) {
 void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
   Buf buffer = BUF_INIT;
   const MStr *s = NULL;
+  if (tag_of(recv) != MRBBC_ARY && uri_hook(dst, recv, sep, "join")) return;  /* URI.join(str) */
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
     return;
@@ -15871,7 +15893,9 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
       return;
     case MRBBC_M_PATH:
-      if (tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) no_method("path", recv);
+      /* File#path, and a URI's path (its @path too) */
+      if ((tag_of(recv) != MRBBC_OBJ || strcmp(obj_of(recv)->cls->name, "File") != 0) && !is_uri_object(recv))
+        no_method("path", recv);
       mrbbc_getiv(dst, recv, "@path");
       return;
     case MRBBC_M_HASH: {
@@ -19698,6 +19722,1645 @@ void mrbbc_each_line(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
   }
   *dst = r[0];
   mrbbc_gc_leave(&frame);
+}
+
+/* ---- URI (CRuby 4.0's uri library: the RFC 3986 parser, URI::Generic, HTTP, HTTPS, WS, WSS and File) ----
+ * The module URI and its classes are made on first use (uri_init): the constant URI, the self call URI(str) and the URI
+ * builtins of the lowering (mrbbc_uri_send) make them. A URI is an object of its class with CRuby's instance variables
+ * (@scheme, @user, @password, @host, @port, @path, @query, @opaque, @fragment); its methods are here, by name. The parser is
+ * CRuby's: the patterns of URI::RFC3986_Parser (RFC3986_URI, RFC3986_relative_ref and the component patterns of its
+ * regexp Hash), compiled by Onigmo as CRuby compiles them, and the RFC 2396 pattern of URI.regexp (X_ABS_URI). The
+ * messages of URI::InvalidURIError, InvalidComponentError and BadURIError are CRuby's. A URI of the ftp, mailto, ldap and
+ * ldaps schemes (URI::FTP, MailTo, LDAP and LDAPS, whose components differ) raises NotImplementedError; the classes exist
+ * for is_a? and rescue. */
+
+/* (the group names are CRuby's with "_" for "-", which this Onigmo does not take in a name) */
+static const char uri_rx_abs[] =
+    "\\A\n"
+    "    (?<seg>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])){0}\n"
+    "    (?<URI>\n"
+    "      (?<scheme>[A-Za-z][+\\-.0-9A-Za-z]*+):\n"
+    "      (?<hier_part>//\n"
+    "        (?<authority>\n"
+    "          (?:(?<userinfo>(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)@)?\n"
+    "          (?<host>(?<IP_literal>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+))\n"
+    "          (?::(?<port>\\d*+))?\n"
+    "        )\n"
+    "        (?<path_abempty>(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_absolute>/((?!/)\\g<seg>++)?)\n"
+    "      | (?<path_rootless>(?!/)\\g<seg>++)\n"
+    "      | (?<path_empty>)\n"
+    "      )\n"
+    "      (?:\\?(?<query>[^\\#]*+))?\n"
+    "      (?:\\#(?<fragment>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/?])*+))?\n"
+    "    )\\z";
+static const char uri_rx_rel[] =
+    "\\A\n"
+    "    (?<seg>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])){0}\n"
+    "    (?<relative_ref>\n"
+    "      (?<relative_part>//\n"
+    "        (?<authority>\n"
+    "          (?:(?<userinfo>(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)@)?\n"
+    "          (?<host>(?<IP_literal>\\[(?:(?<IPv6address>(?:\\h{1,4}:){6}(?<ls32>\\h{1,4}:\\h{1,4}|(?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>))|::(?:\\h{1,4}:){5}\\g<ls32>|\\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>|(?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>|(?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>|(?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>|(?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>|(?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}|(?:(?:\\h{1,4}:){,6}\\h{1,4})?::)|(?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++))\\])|\\g<IPv4address>|(?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+)(?<!/))?\n"
+    "          (?::(?<port>\\d*+))?\n"
+    "        )\n"
+    "        (?<path_abempty>(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_absolute>/\\g<seg>*+)\n"
+    "      | (?<path_noscheme>(?:%\\h\\h|[!$&-.0-9;=@A-Z_a-z~])++(?:/\\g<seg>*+)?)\n"
+    "      | (?<path_empty>)\n"
+    "      )\n"
+    "      (?:\\?(?<query>[^#]*+))?\n"
+    "      (?:\\#(?<fragment>(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/?])*+))?\n"
+    "    )\\z";
+static const char uri_rx_scheme[] =
+    "\\A[A-Za-z][+\\-.0-9A-Za-z]*+\\z";
+static const char uri_rx_userinfo[] =
+    "\\A(?-mix:(?:%\\h\\h|[!$&-.0-9:;=A-Z_a-z~])*+)\\z";
+static const char uri_rx_host[] =
+    "\\A(?x-mi:\n"
+    "      (?<IP_literal>\\[(?:\n"
+    "          (?<IPv6address>\n"
+    "            (?:\\h{1,4}:){6}\n"
+    "            (?<ls32>\\h{1,4}:\\h{1,4}\n"
+    "            | (?<IPv4address>(?<dec_octet>[1-9]\\d|1\\d{2}|2[0-4]\\d|25[0-5]|\\d)\n"
+    "                \\.\\g<dec_octet>\\.\\g<dec_octet>\\.\\g<dec_octet>)\n"
+    "            )\n"
+    "          | ::(?:\\h{1,4}:){5}\\g<ls32>\n"
+    "          | \\h{1,4}?::(?:\\h{1,4}:){4}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:)?\\h{1,4})?::(?:\\h{1,4}:){3}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,2}\\h{1,4})?::(?:\\h{1,4}:){2}\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,3}\\h{1,4})?::\\h{1,4}:\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,4}\\h{1,4})?::\\g<ls32>\n"
+    "          | (?:(?:\\h{1,4}:){,5}\\h{1,4})?::\\h{1,4}\n"
+    "          | (?:(?:\\h{1,4}:){,6}\\h{1,4})?::\n"
+    "          )\n"
+    "        | (?<IPvFuture>v\\h++\\.[!$&-.0-9:;=A-Z_a-z~]++)\n"
+    "        )\\])\n"
+    "    | \\g<IPv4address>\n"
+    "    | (?<reg_name>(?:%\\h\\h|[!$&-.0-9;=A-Z_a-z~])*+)\n"
+    "    )\\z";
+static const char uri_rx_abs_path[] =
+    "\\A/(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])*+\\z";
+static const char uri_rx_rel_path[] =
+    "\\A(?!/)(?:%\\h\\h|[!$&-.0-9:;=@A-Z_a-z~/])++\\z";
+static const char uri_rx_opaque[] =
+    "\\A(?:[^/].*)?\\z";
+static const char uri_rx_port[] =
+    "\\A[\\x09\\x0a\\x0c\\x0d ]*+\\d*[\\x09\\x0a\\x0c\\x0d ]*\\z";
+/* RFC2396_Parser's UNSAFE (the default of DEFAULT_PARSER.escape) */
+static const char uri_rx_unsafe[] = "[^\\-_.!~*'()a-zA-Z\\d;\\/?:@&=+$,\\[\\]]";
+static const char uri_rx_2396[] =
+    "\n"
+    "        ([a-zA-Z][\\-+.a-zA-Z\\d]*):                           (?# 1: scheme)\n"
+    "        (?:\n"
+    "           ((?:[\\-_.!~*'()a-zA-Z\\d;?:@&=+$,]|%[a-fA-F\\d]{2})(?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*)                    (?# 2: opaque)\n"
+    "        |\n"
+    "           (?:(?:\n"
+    "             //(?:\n"
+    "                 (?:(?:((?:[\\-_.!~*'()a-zA-Z\\d;:&=+$,]|%[a-fA-F\\d]{2})*)@)?        (?# 3: userinfo)\n"
+    "                   (?:((?:(?:[a-zA-Z0-9\\-.]|%\\h\\h)+|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|\\[(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})|(?:(?:[a-fA-F\\d]{1,4}:)*[a-fA-F\\d]{1,4})?::(?:(?:[a-fA-F\\d]{1,4}:)*(?:[a-fA-F\\d]{1,4}|\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}))?)\\]))(?::(\\d*))?))? (?# 4: host, 5: port)\n"
+    "               |\n"
+    "                 ((?:[\\-_.!~*'()a-zA-Z\\d$,;:@&=+]|%[a-fA-F\\d]{2})+)                 (?# 6: registry)\n"
+    "               )\n"
+    "             |\n"
+    "             (?!//))                           (?# XXX: '//' is the mark for hostport)\n"
+    "             (/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*)*(?:/(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*(?:;(?:[\\-_.!~*'()a-zA-Z\\d:@&=+$,]|%[a-fA-F\\d]{2})*)*)*)?                    (?# 7: path)\n"
+    "           )(?:\\?((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*))?                 (?# 8: query)\n"
+    "        )\n"
+    "        (?:\\#((?:[\\-_.!~*'()a-zA-Z\\d;/?:@&=+$,\\[\\]]|%[a-fA-F\\d]{2})*))?                  (?# 9: fragment)\n"
+    "      ";
+
+enum { UC_URI, UC_ERROR, UC_INVALID_URI, UC_INVALID_COMPONENT, UC_BAD_URI, UC_GENERIC, UC_HTTP, UC_HTTPS, UC_WS, UC_WSS,
+       UC_FTP, UC_FILE, UC_MAILTO, UC_LDAP, UC_LDAPS, UC_PARSER, UC_COUNT };
+static MClass *uri_cls[UC_COUNT];
+static int uri_ready = 0;
+
+/* the instance variables of a URI, in CRuby's order */
+enum { UI_SCHEME, UI_USER, UI_PASSWORD, UI_HOST, UI_PORT, UI_PATH, UI_QUERY, UI_OPAQUE, UI_FRAGMENT, UI_COUNT };
+static const char *const uri_ivars[UI_COUNT] = {"@scheme", "@user",  "@password", "@host",    "@port",
+                                                "@path",   "@query", "@opaque",   "@fragment"};
+
+/* the compiled patterns (uri_rx), by the order of uri_rx_src */
+enum { URX_ABS, URX_REL, URX_SCHEME, URX_USERINFO, URX_HOST, URX_ABS_PATH, URX_REL_PATH, URX_OPAQUE, URX_PORT, URX_UNSAFE,
+       URX_COUNT };
+static OnigRegex uri_rx_cache[URX_COUNT];
+
+static OnigRegex uri_rx(int k) {
+  static const char *const srcs[URX_COUNT] = {uri_rx_abs,        uri_rx_rel,      uri_rx_scheme, uri_rx_userinfo,
+                                              uri_rx_host,       uri_rx_abs_path, uri_rx_rel_path, uri_rx_opaque,
+                                              uri_rx_port,       uri_rx_unsafe};
+  if (uri_rx_cache[k] == NULL) {
+    OnigErrorInfo einfo;
+    const char *s = srcs[k];
+    /* RFC3986_URI and RFC3986_relative_ref are /x patterns; the component patterns embed their own options */
+    OnigOptionType opt = k == URX_ABS || k == URX_REL ? ONIG_OPTION_EXTEND : ONIG_OPTION_NONE;
+    int r = onig_new(&uri_rx_cache[k], (const OnigUChar *)s, (const OnigUChar *)s + strlen(s), opt, ONIG_ENCODING_UTF8,
+                     ONIG_SYNTAX_RUBY, &einfo);
+    if (r != ONIG_NORMAL) {
+      OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
+      char msg[ONIG_MAX_ERROR_MESSAGE_LEN + 64];
+      onig_error_code_to_str(err, r, &einfo);
+      snprintf(msg, sizeof msg, "a URI pattern does not compile: %s", (const char *)err);
+      mrbbc_raise("RegexpError", msg);
+    }
+  }
+  return uri_rx_cache[k];
+}
+
+/* Whether the pattern k matches the n bytes at p (each pattern is anchored at both ends, \A and \z, or is searched) */
+static int uri_rx_match(int k, const char *p, long n) {
+  int r = onig_search(uri_rx(k), (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p,
+                      (const OnigUChar *)p + n, NULL, ONIG_OPTION_NONE);
+  return r >= 0;
+}
+
+static MClass *uri_make_class(const char *name, MClass *super, int module) {
+  MClass *c = find_full(name);
+  if (c != NULL) return c;
+  c = gc_alloc(GC_CLS, sizeof *c);
+  c->key = c->name = name;
+  c->is_module = module;
+  c->super = module ? NULL : super;
+  meth_epoch++;
+  c->next = class_registry;
+  class_registry = c;
+  return c;
+}
+
+static void uri_init(void) {
+  static const struct { const char *name; int super; int module; } defs[UC_COUNT] = {
+      {"URI", -1, 1},           {"URI::Error", -2, 0},       {"URI::InvalidURIError", UC_ERROR, 0},
+      {"URI::InvalidComponentError", UC_ERROR, 0},          {"URI::BadURIError", UC_ERROR, 0},
+      {"URI::Generic", -1, 0},  {"URI::HTTP", UC_GENERIC, 0}, {"URI::HTTPS", UC_HTTP, 0},
+      {"URI::WS", UC_GENERIC, 0}, {"URI::WSS", UC_WS, 0},     {"URI::FTP", UC_GENERIC, 0},
+      {"URI::File", UC_GENERIC, 0}, {"URI::MailTo", UC_GENERIC, 0}, {"URI::LDAP", UC_GENERIC, 0},
+      {"URI::LDAPS", UC_LDAP, 0}, {"URI::RFC3986_Parser", -1, 0}};
+  static const struct { int k; int port; } ports[] = {{UC_HTTP, 80},  {UC_HTTPS, 443}, {UC_WS, 80},     {UC_WSS, 443},
+                                                      {UC_FTP, 21},   {UC_LDAP, 389},  {UC_LDAPS, 636}};
+  MV roots[2];
+  MrbbcGCFrame frame;
+  int k;
+  size_t i;
+  if (uri_ready) return;
+  for (k = 0; k < UC_COUNT; k++) {
+    MClass *sup = defs[k].super == -2 ? builtin_cls(BC_STANDARD_ERROR) : defs[k].super >= 0 ? uri_cls[defs[k].super]
+                                                                                             : object_cls();
+    uri_cls[k] = uri_make_class(defs[k].name, sup, defs[k].module);
+  }
+  /* URI::Generic includes URI (a URI is_a? URI) */
+  if (!has_ancestor(uri_cls[UC_GENERIC], uri_cls[UC_URI]))
+    cls_list_add(&uri_cls[UC_GENERIC]->incs, &uri_cls[UC_GENERIC]->ninc, &uri_cls[UC_GENERIC]->capinc, uri_cls[UC_URI]);
+  uri_ready = 1;
+  mrbbc_gc_enter(&frame, roots, 2);
+  /* DEFAULT_PORT of each class, and URI::DEFAULT_PARSER and RFC3986_PARSER (the parser object) */
+  for (k = UC_GENERIC; k <= UC_LDAPS; k++) {
+    roots[0] = ptr_value(MRBBC_CLS, uri_cls[k]);
+    roots[1] = nil_value();
+    for (i = 0; i < sizeof ports / sizeof ports[0]; i++)
+      if (ports[i].k == k) roots[1] = int_value(ports[i].port);
+    mrbbc_setconst(&roots[0], "DEFAULT_PORT", &roots[1]);
+  }
+  {
+    MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+    o->cls = uri_cls[UC_PARSER];
+    set_obj(&roots[1], MRBBC_OBJ, o);
+    roots[0] = ptr_value(MRBBC_CLS, uri_cls[UC_URI]);
+    mrbbc_setconst(&roots[0], "DEFAULT_PARSER", &roots[1]);
+    mrbbc_setconst(&roots[0], "RFC3986_PARSER", &roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+static MClass *uri_module_cls(void) {
+  uri_init();
+  return uri_cls[UC_URI];
+}
+
+/* The URI class of c (Generic, HTTP, ...: the nearest in its superclass chain), or -1 */
+static int uri_kind_of(const MClass *c) {
+  int k;
+  if (!uri_ready) return -1;
+  for (; c != NULL; c = c->super)
+    for (k = UC_GENERIC; k <= UC_LDAPS; k++)
+      if (c == uri_cls[k]) return k;
+  return -1;
+}
+
+static int uri_kind(const MV *v) {
+  if (!uri_ready || tag_of(v) != MRBBC_OBJ) return -1;
+  return uri_kind_of(obj_of(v)->cls);
+}
+
+static int is_uri_object(const MV *v) { return uri_kind(v) >= 0; }
+
+static int uri_http(int k) { return k == UC_HTTP || k == UC_HTTPS; }
+static int uri_ws(int k) { return k == UC_WS || k == UC_WSS; }
+
+static MV uri_default_port(int k) {
+  switch (k) {
+    case UC_HTTP: case UC_WS: return int_value(80);
+    case UC_HTTPS: case UC_WSS: return int_value(443);
+    case UC_FTP: return int_value(21);
+    case UC_LDAP: return int_value(389);
+    case UC_LDAPS: return int_value(636);
+    default: return nil_value();
+  }
+}
+
+static MV uri_get(const MV *u, int i) {
+  MV v;
+  mrbbc_getiv(&v, u, uri_ivars[i]);
+  return v;
+}
+
+static void uri_put(const MV *u, int i, const MV *v) { mrbbc_setiv(u, uri_ivars[i], v); }
+
+static void uri_raise(int k, const char *prefix, const char *a, long an) __attribute__((noreturn));
+/* raises URI::InvalidURIError, InvalidComponentError or BadURIError: the message is prefix and the an bytes at a */
+static void uri_raise(int k, const char *prefix, const char *a, long an) {
+  char msg[1024];
+  size_t m = strlen(prefix);
+  if (m > 120) m = 120;
+  memcpy(msg, prefix, m);
+  if (a == NULL) an = 0;
+  if (an > (long)(sizeof msg - m - 1)) an = (long)(sizeof msg - m - 1);
+  if (an > 0) memcpy(msg + m, a, (size_t)an);
+  msg[m + (size_t)an] = '\0';
+  mrbbc_raise(uri_cls[k]->name, msg);
+}
+
+/* a String's bytes, or NULL (a URI component of nil) */
+static const char *uri_bytes(const MV *v, long *n) {
+  if (tag_of(v) != MRBBC_STR) {
+    *n = 0;
+    return NULL;
+  }
+  *n = str_of(v)->len;
+  return str_of(v)->p;
+}
+
+static int uri_str_is(const MV *v, const char *s) {
+  return tag_of(v) == MRBBC_STR && str_of(v)->len == (long)strlen(s) && memcmp(str_of(v)->p, s, strlen(s)) == 0;
+}
+
+/* a String argument of a setter (CRuby compares it with a Regexp: anything else is a TypeError there) */
+static void uri_need_str(const MV *v) {
+  char msg[160];
+  if (tag_of(v) == MRBBC_STR) return;
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into String", tag_of(v) == MRBBC_NIL ? "nil" : type_text(v));
+  mrbbc_raise("TypeError", msg);
+}
+
+static int uri_hex(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static int uri_hexval(int c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+static MV uri_downcase(const MV *v) {
+  long i, n;
+  MV r;
+  if (tag_of(v) != MRBBC_STR) return *v;
+  n = str_of(v)->len;
+  r = new_str_enc(str_of(v)->enc, str_of(v)->p, n);
+  for (i = 0; i < n; i++) {
+    char c = str_of(&r)->p[i];
+    if (c >= 'A' && c <= 'Z') str_of(&r)->p[i] = (char)(c + 32);
+  }
+  return r;
+}
+
+/* Generic#set_port of a String: nil when empty, else its to_i */
+static MV uri_port_value(const MV *v) {
+  long i = 0, n;
+  const char *p;
+  int64_t x = 0;
+  int neg = 0;
+  if (tag_of(v) != MRBBC_STR) return *v;
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  if (n == 0) return nil_value();
+  while (i < n && (p[i] == ' ' || (p[i] >= '\t' && p[i] <= '\r'))) i++;
+  if (i < n && (p[i] == '+' || p[i] == '-')) neg = p[i++] == '-';
+  for (; i < n && p[i] >= '0' && p[i] <= '9'; i++) {
+    if (x > (INT64_MAX - 9) / 10) mrbbc_raise("NotImplementedError", "a URI port past 64 bits is not lowered yet");
+    x = x * 10 + (p[i] - '0');
+  }
+  return int_value(neg ? -x : x);
+}
+
+/* Generic#query= and fragment= of a String (nil clears it): tab, CR and LF are removed, and the bytes outside the component's
+ * characters are %-escaped (a query also raises "invalid percent escape" for a % before two non-hex bytes) */
+static void uri_set_escaped(const MV *u, int which, const MV *v) {
+  Buf b = BUF_INIT;
+  MV r;
+  const char *p;
+  long n, i;
+  int mark;
+  if (tag_of(v) == MRBBC_NIL) {
+    r = nil_value();
+    uri_put(u, which, &r);
+    return;
+  }
+  if (tag_of(v) != MRBBC_STR) no_method("to_str", v);
+  if (which == UI_QUERY) {
+    MV op = uri_get(u, UI_OPAQUE);
+    if (tag_of(&op) != MRBBC_NIL) uri_raise(UC_INVALID_URI, "query conflicts with opaque", NULL, 0);
+  }
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++) {
+    if (p[i] == '\t' || p[i] == '\r' || p[i] == '\n') continue;
+    buf_char(&b, p[i]);
+  }
+  p = b.p != NULL ? b.p : "";
+  n = (long)b.n;
+  if (which == UI_QUERY) {
+    for (i = 0; i + 2 < n; i++) {
+      if (p[i] == '%' && !uri_hex((unsigned char)p[i + 1]) && !uri_hex((unsigned char)p[i + 2])) {
+        char bad[4];
+        memcpy(bad, p + i, 3);
+        bad[3] = '\0';
+        buf_release(&b);
+        uri_raise(UC_INVALID_URI, "invalid percent escape: ", bad, 3);
+      }
+    }
+  }
+  {
+    Buf o = BUF_INIT;
+    for (i = 0; i < n; i++) {
+      unsigned char c = (unsigned char)p[i];
+      int keep;
+      if (c == '%' && i + 2 < n + 0 && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2])) keep = 1;
+      else if (which == UI_QUERY)
+        keep = c == '!' || (c >= '$' && c <= '&') || (c >= '(' && c <= ';') || c == '=' || (c >= '?' && c <= '_') ||
+               (c >= 'a' && c <= '~');
+      else
+        keep = c >= '!' && c <= '~';
+      if (keep) {
+        buf_char(&o, (char)c);
+      } else {
+        char h[4];
+        snprintf(h, sizeof h, "%%%02X", c);
+        buf_str(&o, h);
+      }
+    }
+    buf_release(&b);
+    r = new_str_enc(MRBBC_ENC_USASCII, o.p != NULL ? o.p : "", (long)o.n);
+    buf_release(&o);
+  }
+  mark = gc_protect(&r);
+  uri_put(u, which, &r);
+  gc_unprotect(mark);
+}
+
+/* Generic#set_userinfo(user) of a "user:password" String (or nil): split at the first colon */
+static void uri_set_userinfo(const MV *u, const MV *ui) {
+  MV user = nil_value(), pass = nil_value();
+  int m1 = gc_protect(&user), m2 = gc_protect(&pass);
+  (void)m2;
+  if (uri_kind(u) == UC_FILE) {  /* URI::File keeps no userinfo */
+    gc_unprotect(m1);
+    return;
+  }
+  if (tag_of(ui) == MRBBC_STR) {
+    const char *p = str_of(ui)->p, *colon = memchr(p, ':', (size_t)str_of(ui)->len);
+    long n = str_of(ui)->len;
+    if (colon == NULL) {
+      user = new_str_value(p, n);
+    } else {
+      user = new_str_value(p, (long)(colon - p));
+      pass = new_str_value(colon + 1, n - (long)(colon - p) - 1);
+    }
+  }
+  uri_put(u, UI_USER, &user);
+  uri_put(u, UI_PASSWORD, &pass);
+  gc_unprotect(m1);
+}
+
+static void uri_set_host(const MV *u, const MV *v) {
+  if (uri_kind(u) == UC_FILE && (tag_of(v) == MRBBC_NIL || uri_str_is(v, "localhost"))) {
+    MV e = new_str_value("", 0);
+    int mark = gc_protect(&e);
+    uri_put(u, UI_HOST, &e);
+    gc_unprotect(mark);
+    return;
+  }
+  uri_put(u, UI_HOST, v);
+}
+
+static void uri_set_port(const MV *u, const MV *v) {
+  MV p;
+  if (uri_kind(u) == UC_FILE) return;  /* URI::File has no port */
+  p = uri_port_value(v);
+  uri_put(u, UI_PORT, &p);
+}
+
+/* A new URI of the class k with every instance variable nil (dst is a root of the caller) */
+static void uri_alloc(MV *dst, int k) {
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+  MV nil = nil_value();
+  int i;
+  o->cls = uri_cls[k];
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < UI_COUNT; i++) mrbbc_setiv(dst, uri_ivars[i], &nil);
+}
+
+/* URI.for and Generic#initialize (arg_check false): the components in c[] (scheme, userinfo, host, port, path, opaque, query,
+ * fragment; nil or Strings) */
+enum { UP_SCHEME, UP_USERINFO, UP_HOST, UP_PORT, UP_PATH, UP_OPAQUE, UP_QUERY, UP_FRAGMENT, UP_COUNT };
+static void uri_build(MV *dst, MV *c) {
+  int k = UC_GENERIC;
+  MV v;
+  if (tag_of(&c[UP_SCHEME]) == MRBBC_STR) {
+    char up[16];
+    long n = str_of(&c[UP_SCHEME])->len, i;
+    static const struct { const char *name; int k; } schemes[] = {
+        {"HTTP", UC_HTTP}, {"HTTPS", UC_HTTPS}, {"WS", UC_WS}, {"WSS", UC_WSS}, {"FILE", UC_FILE},
+        {"FTP", UC_FTP},   {"MAILTO", UC_MAILTO}, {"LDAP", UC_LDAP}, {"LDAPS", UC_LDAPS}};
+    if (n < (long)sizeof up) {
+      size_t s;
+      for (i = 0; i < n; i++) {
+        char ch = str_of(&c[UP_SCHEME])->p[i];
+        up[i] = ch >= 'a' && ch <= 'z' ? (char)(ch - 32) : ch;
+      }
+      up[n] = '\0';
+      for (s = 0; s < sizeof schemes / sizeof schemes[0]; s++)
+        if (strcmp(schemes[s].name, up) == 0) k = schemes[s].k;
+    }
+  }
+  if (k == UC_FTP || k == UC_MAILTO || k == UC_LDAP || k == UC_LDAPS) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s (a URI of its scheme) is not lowered yet", uri_cls[k]->name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  uri_alloc(dst, k);
+  v = uri_downcase(&c[UP_SCHEME]);
+  if (tag_of(&v) == MRBBC_STR) HDR(ptr_of(&v))->frozen = 1;
+  uri_put(dst, UI_SCHEME, &v);
+  uri_set_host(dst, &c[UP_HOST]);
+  uri_set_port(dst, &c[UP_PORT]);
+  uri_set_userinfo(dst, &c[UP_USERINFO]);
+  uri_put(dst, UI_PATH, &c[UP_PATH]);
+  uri_set_escaped(dst, UI_QUERY, &c[UP_QUERY]);
+  uri_put(dst, UI_OPAQUE, &c[UP_OPAQUE]);
+  uri_set_escaped(dst, UI_FRAGMENT, &c[UP_FRAGMENT]);
+  if (tag_of(&c[UP_PATH]) == MRBBC_NIL && tag_of(&c[UP_OPAQUE]) == MRBBC_NIL) {
+    v = new_str_value("", 0);
+    uri_put(dst, UI_PATH, &v);
+  }
+  v = uri_get(dst, UI_PORT);
+  if (tag_of(&v) == MRBBC_NIL) {
+    v = uri_default_port(k);
+    if (tag_of(&v) != MRBBC_NIL) uri_put(dst, UI_PORT, &v);
+  }
+}
+
+/* String#dump of a URI string for "URI must be ascii only" (UTF-8 characters as \uXXXX, other bytes as bytes_dump's) */
+static void uri_dump(Buf *b, const char *p, long n) {
+  long i = 0;
+  buf_char(b, '"');
+  while (i < n) {
+    unsigned char c = (unsigned char)p[i];
+    long len = c >= 0x80 ? utf8_span(p + i, n - i) : 1;
+    char tmp[32];
+    if (c >= 0x80 && len > 1) {
+      unsigned cp = (unsigned)utf8_codepoint(p + i, len);  /* at most U+10FFFF */
+      if (cp > 0xFFFF) snprintf(tmp, sizeof tmp, "\\u{%X}", cp);
+      else snprintf(tmp, sizeof tmp, "\\u%04X", cp);
+      buf_str(b, tmp);
+      i += len;
+      continue;
+    }
+    if (c == '#' && i + 1 < n && (p[i + 1] == '{' || p[i + 1] == '$' || p[i + 1] == '@')) {
+      buf_str(b, "\\#");
+      i++;
+      continue;
+    }
+    bytes_dump(tmp, sizeof tmp, p + i, 1);
+    buf_str(b, tmp);
+    i++;
+  }
+  buf_char(b, '"');
+}
+
+static void uri_bad(const MV *v) __attribute__((noreturn));
+static void uri_bad(const MV *v) {
+  Buf b = BUF_INIT;
+  char msg[1024];
+  inspect_value(&b, v);
+  snprintf(msg, sizeof msg, "bad URI (is not URI?): %.*s", (int)(b.n < 900 ? b.n : 900), b.p != NULL ? b.p : "");
+  buf_release(&b);
+  mrbbc_raise(uri_cls[UC_INVALID_URI]->name, msg);
+}
+
+/* the group of a named capture of the match, as a new String, or nil */
+static MV uri_group(OnigRegex re, OnigRegion *region, const char *p, const char *name) {
+  int g = onig_name_to_backref_number(re, (const OnigUChar *)name, (const OnigUChar *)name + strlen(name), region);
+  if (g < 0 || region->beg[g] < 0) return nil_value();
+  return new_str_value(p + region->beg[g], region->end[g] - region->beg[g]);
+}
+
+/* URI.parse(str) (RFC3986_Parser#split, then URI.for): dst a root of the caller */
+static void uri_parse(MV *dst, const MV *str) {
+  MV roots[UP_COUNT + 2];
+  MrbbcGCFrame frame;
+  OnigRegion *region;
+  const char *p;
+  long n, i;
+  OnigRegex re;
+  if (tag_of(str) != MRBBC_STR) uri_bad(str);
+  mrbbc_gc_enter(&frame, roots, UP_COUNT + 2);
+  roots[UP_COUNT] = *str;
+  p = str_of(str)->p;
+  n = str_of(str)->len;
+  for (i = 0; i < n; i++) {
+    if ((unsigned char)p[i] >= 0x80) {
+      Buf b = BUF_INIT;
+      char msg[1024];
+      uri_dump(&b, p, n);
+      snprintf(msg, sizeof msg, "URI must be ascii only %.*s", (int)(b.n < 900 ? b.n : 900), b.p);
+      buf_release(&b);
+      mrbbc_raise(uri_cls[UC_INVALID_URI]->name, msg);
+    }
+  }
+  region = onig_region_new();
+  re = uri_rx(URX_ABS);
+  if (onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p, (const OnigUChar *)p + n,
+                  region, ONIG_OPTION_NONE) >= 0) {
+    roots[UP_QUERY] = uri_group(re, region, p, "query");
+    roots[UP_SCHEME] = uri_group(re, region, p, "scheme");
+    roots[UP_OPAQUE] = uri_group(re, region, p, "path_rootless");
+    roots[UP_FRAGMENT] = uri_group(re, region, p, "fragment");
+    if (tag_of(&roots[UP_OPAQUE]) != MRBBC_NIL) {
+      if (tag_of(&roots[UP_QUERY]) != MRBBC_NIL) {
+        Buf b = BUF_INIT;
+        buf_put(&b, str_of(&roots[UP_OPAQUE])->p, (size_t)str_of(&roots[UP_OPAQUE])->len);
+        buf_char(&b, '?');
+        buf_put(&b, str_of(&roots[UP_QUERY])->p, (size_t)str_of(&roots[UP_QUERY])->len);
+        roots[UP_OPAQUE] = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+        roots[UP_QUERY] = nil_value();
+      }
+    } else {
+      roots[UP_USERINFO] = uri_group(re, region, p, "userinfo");
+      roots[UP_HOST] = uri_group(re, region, p, "host");
+      roots[UP_PORT] = uri_group(re, region, p, "port");
+      roots[UP_PATH] = uri_group(re, region, p, "path_abempty");
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+    }
+  } else {
+    re = uri_rx(URX_REL);
+    onig_region_free(region, 1);
+    region = onig_region_new();
+    if (onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p, (const OnigUChar *)p + n,
+                    region, ONIG_OPTION_NONE) < 0) {
+      onig_region_free(region, 1);
+      uri_bad(str);
+    }
+    roots[UP_USERINFO] = uri_group(re, region, p, "userinfo");
+    roots[UP_HOST] = uri_group(re, region, p, "host");
+    roots[UP_PORT] = uri_group(re, region, p, "port");
+    roots[UP_PATH] = uri_group(re, region, p, "path_abempty");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_noscheme");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+    roots[UP_QUERY] = uri_group(re, region, p, "query");
+    roots[UP_FRAGMENT] = uri_group(re, region, p, "fragment");
+  }
+  onig_region_free(region, 1);
+  uri_build(&roots[UP_COUNT + 1], roots);
+  *dst = roots[UP_COUNT + 1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* RFC3986_Parser#convert_to_uri (URI(), merge's and join's argument) */
+static void uri_convert(MV *dst, const MV *v) {
+  if (is_uri_object(v)) {
+    *dst = *v;
+    return;
+  }
+  if (tag_of(v) == MRBBC_STR) {
+    uri_parse(dst, v);
+    return;
+  }
+  mrbbc_raise("ArgumentError", "bad argument (expected URI object or URI string)");
+}
+
+static void uri_userinfo(MV *dst, const MV *u) {
+  MV user = uri_get(u, UI_USER), pass = uri_get(u, UI_PASSWORD);
+  Buf b = BUF_INIT;
+  if (tag_of(&user) == MRBBC_NIL || tag_of(&pass) == MRBBC_NIL) {
+    *dst = user;
+    return;
+  }
+  buf_put(&b, str_of(&user)->p, (size_t)str_of(&user)->len);
+  buf_char(&b, ':');
+  buf_put(&b, str_of(&pass)->p, (size_t)str_of(&pass)->len);
+  *dst = new_str_value(b.p, (long)b.n);
+  buf_release(&b);
+}
+
+static void uri_buf_value(Buf *b, const MV *v) {
+  if (tag_of(v) == MRBBC_STR) {
+    buf_put(b, str_of(v)->p, (size_t)str_of(v)->len);
+  } else if (tag_of(v) == MRBBC_INT) {
+    char h[32];
+    snprintf(h, sizeof h, "%lld", (long long)int_of(v));
+    buf_str(b, h);
+  } else if (tag_of(v) != MRBBC_NIL) {
+    MV s = to_s_string(v);
+    buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+  }
+}
+
+/* Generic#to_s */
+static void uri_to_s_buf(Buf *b, const MV *u) {
+  MV scheme = uri_get(u, UI_SCHEME), opaque = uri_get(u, UI_OPAQUE), host = uri_get(u, UI_HOST),
+     port = uri_get(u, UI_PORT), path = uri_get(u, UI_PATH), query = uri_get(u, UI_QUERY),
+     frag = uri_get(u, UI_FRAGMENT), user = uri_get(u, UI_USER), pass = uri_get(u, UI_PASSWORD),
+     dport = uri_default_port(uri_kind(u));
+  if (tag_of(&scheme) != MRBBC_NIL) {
+    uri_buf_value(b, &scheme);
+    buf_char(b, ':');
+  }
+  if (tag_of(&opaque) != MRBBC_NIL) {
+    uri_buf_value(b, &opaque);
+  } else {
+    if (tag_of(&host) != MRBBC_NIL || uri_str_is(&scheme, "file") || uri_str_is(&scheme, "postgres")) buf_str(b, "//");
+    if (tag_of(&user) != MRBBC_NIL) {
+      uri_buf_value(b, &user);
+      if (tag_of(&pass) != MRBBC_NIL) {
+        buf_char(b, ':');
+        uri_buf_value(b, &pass);
+      }
+      buf_char(b, '@');
+    }
+    if (tag_of(&host) != MRBBC_NIL) uri_buf_value(b, &host);
+    if (tag_of(&port) != MRBBC_NIL && !value_eq(&port, &dport)) {
+      buf_char(b, ':');
+      uri_buf_value(b, &port);
+    }
+    if (tag_of(&path) != MRBBC_STR) no_method("empty?", &path);
+    if ((tag_of(&host) != MRBBC_NIL || tag_of(&port) != MRBBC_NIL) && str_of(&path)->len > 0 && str_of(&path)->p[0] != '/')
+      buf_char(b, '/');
+    uri_buf_value(b, &path);
+    if (tag_of(&query) != MRBBC_NIL) {
+      buf_char(b, '?');
+      uri_buf_value(b, &query);
+    }
+  }
+  if (tag_of(&frag) != MRBBC_NIL) {
+    buf_char(b, '#');
+    uri_buf_value(b, &frag);
+  }
+}
+
+static MV uri_to_s_value(const MV *u) {
+  Buf b = BUF_INIT;
+  MV r;
+  uri_to_s_buf(&b, u);
+  r = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  return r;
+}
+
+/* Generic#inspect: #<URI::HTTP http://...> */
+static void uri_inspect(Buf *b, const MV *u) {
+  buf_str(b, "#<");
+  buf_str(b, obj_of(u)->cls->name);
+  buf_char(b, ' ');
+  uri_to_s_buf(b, u);
+  buf_char(b, '>');
+}
+
+/* dup: a new URI of the class with the same instance variables (dst a root) */
+static void uri_dup(MV *dst, const MV *u) {
+  int i;
+  MV src = *u, v;
+  int mark = gc_protect(&src);
+  MObj *o = gc_alloc(GC_OBJ, sizeof *o);
+  MV nil = nil_value();
+  o->cls = obj_of(&src)->cls;
+  set_obj(dst, MRBBC_OBJ, o);
+  for (i = 0; i < UI_COUNT; i++) mrbbc_setiv(dst, uri_ivars[i], &nil);
+  for (i = 0; i < UI_COUNT; i++) {
+    v = uri_get(&src, i);
+    uri_put(dst, i, &v);
+  }
+  gc_unprotect(mark);
+}
+
+/* Generic#normalize! of u */
+static void uri_normalize_bang(MV *dst, const MV *u) {
+  MV v = uri_get(u, UI_PATH), w;
+  int mark = gc_protect(&v);
+  *dst = nil_value();
+  if (tag_of(&v) == MRBBC_STR && str_of(&v)->len == 0) {
+    v = new_str_value("/", 1);
+    uri_put(u, UI_PATH, &v);
+  }
+  v = uri_get(u, UI_SCHEME);
+  if (tag_of(&v) == MRBBC_STR) {
+    w = uri_downcase(&v);
+    if (!value_eq(&v, &w)) {
+      v = w;
+      uri_put(u, UI_SCHEME, &v);
+    }
+  }
+  v = uri_get(u, UI_HOST);
+  if (tag_of(&v) == MRBBC_STR) {
+    w = uri_downcase(&v);
+    if (!value_eq(&v, &w)) {
+      v = w;
+      uri_set_host(u, &v);
+      *dst = v;
+    }
+  }
+  gc_unprotect(mark);
+}
+
+/* Generic#==: the same class, and the components (the class's COMPONENT) of the normalized URIs equal */
+static int uri_eq(const MV *a, const MV *b) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int k = uri_kind(a), eq = 1, i;
+  if (uri_kind(b) < 0 || obj_of(a)->cls != obj_of(b)->cls) return 0;
+  mrbbc_gc_enter(&frame, roots, 3);
+  uri_dup(&roots[0], a);
+  uri_normalize_bang(&roots[2], &roots[0]);
+  uri_dup(&roots[1], b);
+  uri_normalize_bang(&roots[2], &roots[1]);
+  for (i = 0; i < UI_COUNT && eq; i++) {
+    MV x, y;
+    if (i == UI_OPAQUE && (uri_http(k) || uri_ws(k) || k == UC_FILE)) continue;
+    if (i == UI_FRAGMENT && (uri_ws(k) || k == UC_FILE)) continue;
+    if ((i == UI_USER || i == UI_PASSWORD || i == UI_PORT || i == UI_QUERY) && k == UC_FILE) continue;
+    x = uri_get(&roots[0], i);
+    y = uri_get(&roots[1], i);
+    if (i == UI_USER || i == UI_PASSWORD) {
+      /* the component is userinfo: user, or user:password */
+      if (i == UI_PASSWORD) continue;
+      uri_userinfo(&roots[2], &roots[0]);
+      x = roots[2];
+      {
+        int m = gc_protect(&x);
+        uri_userinfo(&roots[2], &roots[1]);
+        gc_unprotect(m);
+      }
+      y = roots[2];
+    }
+    eq = value_eq(&x, &y);
+  }
+  mrbbc_gc_leave(&frame);
+  return eq;
+}
+
+/* split(path, "/", -1) as pieces of the path's bytes */
+typedef struct UriSeg { const char *p; long n; } UriSeg;
+typedef struct UriSegs { UriSeg *v; long n, cap; } UriSegs;
+
+static void uri_seg_push(UriSegs *s, const char *p, long n) {
+  if (s->n == s->cap) {
+    UriSeg *g = realloc(s->v, (size_t)(s->cap = s->cap ? s->cap * 2 : 8) * sizeof *g);
+    if (g == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    s->v = g;
+  }
+  s->v[s->n].p = p;
+  s->v[s->n].n = n;
+  s->n++;
+}
+
+static void uri_seg_split(UriSegs *s, const char *p, long n) {
+  long i, start = 0;
+  if (n == 0) return;  /* "".split("/", -1) is [] */
+  for (i = 0; i <= n; i++) {
+    if (i == n || p[i] == '/') {
+      uri_seg_push(s, p + start, i - start);
+      start = i + 1;
+    }
+  }
+}
+
+static int uri_seg_is(const UriSeg *g, const char *s) { return g->n == (long)strlen(s) && memcmp(g->p, s, (size_t)g->n) == 0; }
+
+static void uri_seg_remove(UriSegs *s, long at, long count) {
+  if (at < 0 || at >= s->n) return;
+  if (at + count > s->n) count = s->n - at;
+  memmove(s->v + at, s->v + at + count, (size_t)(s->n - at - count) * sizeof *s->v);
+  s->n -= count;
+}
+
+/* Generic#merge_path(base, rel) into b */
+static void uri_merge_path(Buf *b, const MStr *base, const MStr *rel) {
+  UriSegs bp = {NULL, 0, 0}, rp = {NULL, 0, 0}, tmp = {NULL, 0, 0};
+  long i, j;
+  int trailer;
+  uri_seg_split(&bp, base->p, base->len);
+  uri_seg_split(&rp, rel->p, rel->len);
+  if (bp.n > 0 && uri_seg_is(&bp.v[bp.n - 1], "..")) uri_seg_push(&bp, "", 0);
+  for (;;) {
+    for (i = 0; i < bp.n && !uri_seg_is(&bp.v[i], ".."); i++) {}
+    if (i == bp.n) break;
+    /* slice!(i - 1, 2): at i 0 the start -1 is the last element */
+    if (i == 0) uri_seg_remove(&bp, bp.n - 1, 2);
+    else uri_seg_remove(&bp, i - 1, 2);
+  }
+  if (rp.n > 0 && rp.v[0].n == 0) {
+    bp.n = 0;
+    uri_seg_remove(&rp, 0, 1);
+  }
+  if (rp.n > 0 && (uri_seg_is(&rp.v[rp.n - 1], ".") || uri_seg_is(&rp.v[rp.n - 1], ".."))) uri_seg_push(&rp, "", 0);
+  for (i = 0; i < rp.n; i++) {
+    if (uri_seg_is(&rp.v[i], ".")) continue;
+    if (uri_seg_is(&rp.v[i], "..") && !(tmp.n == 0 || uri_seg_is(&tmp.v[tmp.n - 1], ".."))) tmp.n--;
+    else uri_seg_push(&tmp, rp.v[i].p, rp.v[i].n);
+  }
+  trailer = tmp.n > 0;
+  if (bp.n == 0) uri_seg_push(&bp, "", 0);
+  else if (trailer) bp.n--;
+  for (i = 0; i < tmp.n; i++) {
+    if (uri_seg_is(&tmp.v[i], "..")) {
+      if (bp.n > 1) bp.n--;
+    } else {
+      for (j = i; j < tmp.n; j++) uri_seg_push(&bp, tmp.v[j].p, tmp.v[j].n);
+      trailer = 0;
+      break;
+    }
+  }
+  if (trailer) uri_seg_push(&bp, "", 0);
+  for (i = 0; i < bp.n; i++) {
+    if (i) buf_char(b, '/');
+    buf_put(b, bp.v[i].p, (size_t)bp.v[i].n);
+  }
+  free(bp.v);
+  free(rp.v);
+  free(tmp.v);
+}
+
+/* Generic#merge(oth) (and +): RFC 3986's resolution of oth against u (dst a root) */
+static void uri_merge(MV *dst, const MV *u, const MV *oth) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  int authority, i;
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = *u;
+  uri_convert(&r[1], oth);
+  r[2] = uri_get(&r[1], UI_SCHEME);
+  if (tag_of(&r[2]) != MRBBC_NIL) {
+    *dst = r[1];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  r[2] = uri_get(&r[0], UI_SCHEME);
+  if (tag_of(&r[2]) == MRBBC_NIL) uri_raise(UC_BAD_URI, "both URI are relative", NULL, 0);
+  uri_dup(&r[2], &r[0]);
+  authority = 0;
+  for (i = UI_USER; i <= UI_PORT; i++) {
+    r[3] = uri_get(&r[1], i);
+    if (tag_of(&r[3]) != MRBBC_NIL) authority = 1;
+  }
+  r[3] = uri_get(&r[1], UI_PATH);
+  r[4] = uri_get(&r[1], UI_QUERY);
+  if ((tag_of(&r[3]) == MRBBC_NIL || (tag_of(&r[3]) == MRBBC_STR && str_of(&r[3])->len == 0)) && !authority &&
+      tag_of(&r[4]) == MRBBC_NIL) {
+    r[3] = uri_get(&r[1], UI_FRAGMENT);
+    if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_FRAGMENT, &r[3]);
+    *dst = r[2];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  r[3] = nil_value();
+  uri_put(&r[2], UI_QUERY, &r[3]);
+  uri_put(&r[2], UI_FRAGMENT, &r[3]);
+  if (authority) {
+    /* set_authority(user, password, host, port || default_port), then the reference's path */
+    for (i = UI_USER; i <= UI_PORT; i++) {
+      r[3] = uri_get(&r[1], i);
+      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) r[3] = uri_default_port(uri_kind(&r[2]));
+      uri_put(&r[2], i, &r[3]);
+    }
+    r[3] = uri_get(&r[1], UI_PATH);
+    uri_put(&r[2], UI_PATH, &r[3]);
+  } else {
+    r[3] = uri_get(&r[2], UI_PATH);
+    r[4] = uri_get(&r[1], UI_PATH);
+    if (tag_of(&r[3]) == MRBBC_STR && tag_of(&r[4]) == MRBBC_STR) {
+      Buf b = BUF_INIT;
+      uri_merge_path(&b, str_of(&r[3]), str_of(&r[4]));
+      r[3] = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+      buf_release(&b);
+      uri_put(&r[2], UI_PATH, &r[3]);
+    }
+  }
+  r[3] = uri_get(&r[1], UI_QUERY);
+  if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_QUERY, &r[3]);
+  r[3] = uri_get(&r[1], UI_FRAGMENT);
+  if (tag_of(&r[3]) != MRBBC_NIL) uri_set_escaped(&r[2], UI_FRAGMENT, &r[3]);
+  *dst = r[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.join(*strs) and RFC3986_Parser#join: the first converted, then each merged in turn */
+static void uri_join(MV *dst, const MV *args, long n) {
+  MV r[1];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, r, 1);
+  uri_convert(&r[0], n > 0 ? &args[0] : &r[0]);
+  for (i = 1; i < n; i++) uri_merge(&r[0], &r[0], &args[i]);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* _encode_uri_component: the bytes of str.to_s, those outside [*\-.0-9A-Z_a-z] %-escaped (a space is + for www-form) */
+static void uri_encode_component(MV *dst, const MV *v, int www) {
+  MV s = to_s_string(v);
+  Buf b = BUF_INIT;
+  long i;
+  int mark = gc_protect(&s);
+  for (i = 0; i < str_of(&s)->len; i++) {
+    unsigned char c = (unsigned char)str_of(&s)->p[i];
+    if (c == '*' || c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+      buf_char(&b, (char)c);
+    } else if (c == ' ' && www) {
+      buf_char(&b, '+');
+    } else {
+      char h[4];
+      snprintf(h, sizeof h, "%%%02X", c);
+      buf_str(&b, h);
+    }
+  }
+  *dst = new_str_enc(MRBBC_ENC_USASCII, b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  gc_unprotect(mark);
+}
+
+/* the %XX escapes (and + as a space for www-form) of n bytes at p decoded into b */
+static void uri_decode_bytes(Buf *b, const char *p, long n, int www) {
+  long i;
+  for (i = 0; i < n; i++) {
+    if (www && p[i] == '+') {
+      buf_char(b, ' ');
+    } else if (p[i] == '%' && i + 2 < n + 0 && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2])) {
+      buf_char(b, (char)(uri_hexval((unsigned char)p[i + 1]) * 16 + uri_hexval((unsigned char)p[i + 2])));
+      i += 2;
+    } else {
+      buf_char(b, p[i]);
+    }
+  }
+}
+
+/* _decode_uri_component: ArgumentError for a % not before two hex digits; the String is UTF-8 */
+static void uri_decode_component(MV *dst, const MV *v, int www) {
+  const char *p;
+  long n, i;
+  Buf b = BUF_INIT;
+  uri_need_str(v);
+  p = str_of(v)->p;
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++) {
+    if (p[i] == '%' && !(i + 2 < n && uri_hex((unsigned char)p[i + 1]) && uri_hex((unsigned char)p[i + 2]))) {
+      char msg[1024];
+      snprintf(msg, sizeof msg, "invalid %%-encoding (%.*s)", (int)(n < 900 ? n : 900), p);
+      mrbbc_raise("ArgumentError", msg);
+    }
+  }
+  uri_decode_bytes(&b, p, n, www);
+  *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+}
+
+/* URI.encode_www_form(enum): a Hash's pairs, or an Array's [key, value] elements (a key alone has no =; an Array value
+ * gives one pair per element) */
+static void uri_encode_www_form(MV *dst, const MV *e) {
+  MV r[6];
+  MrbbcGCFrame frame;
+  Buf out = BUF_INIT;
+  long i, n, j;
+  int first = 1;
+  mrbbc_gc_enter(&frame, r, 6);
+  r[0] = *e;
+  if (tag_of(e) == MRBBC_HASH) n = hash_of(e)->len;
+  else if (tag_of(e) == MRBBC_ARY) n = ary_of(e)->len;
+  else {
+    no_method("map", e);
+  }
+  for (i = 0; i < n; i++) {
+    if (tag_of(&r[0]) == MRBBC_HASH) {
+      if (i >= hash_of(&r[0])->len) break;
+      r[1] = hash_of(&r[0])->keys[i];
+      r[2] = hash_of(&r[0])->vals[i];
+    } else {
+      if (i >= ary_of(&r[0])->len) break;
+      r[3] = ary_of(&r[0])->items[i];
+      if (tag_of(&r[3]) == MRBBC_ARY) {
+        r[1] = ary_of(&r[3])->len > 0 ? ary_of(&r[3])->items[0] : nil_value();
+        r[2] = ary_of(&r[3])->len > 1 ? ary_of(&r[3])->items[1] : nil_value();
+      } else {
+        r[1] = r[3];
+        r[2] = nil_value();
+      }
+    }
+    if (!first) buf_char(&out, '&');
+    first = 0;
+    uri_encode_component(&r[4], &r[1], 1);
+    if (tag_of(&r[2]) == MRBBC_NIL) {
+      buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+    } else if (tag_of(&r[2]) == MRBBC_ARY) {
+      for (j = 0; j < ary_of(&r[2])->len; j++) {
+        if (j) buf_char(&out, '&');
+        buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+        r[3] = ary_of(&r[2])->items[j];
+        if (tag_of(&r[3]) != MRBBC_NIL) {
+          buf_char(&out, '=');
+          uri_encode_component(&r[5], &r[3], 1);
+          buf_put(&out, str_of(&r[5])->p, (size_t)str_of(&r[5])->len);
+        }
+      }
+    } else {
+      buf_put(&out, str_of(&r[4])->p, (size_t)str_of(&r[4])->len);
+      buf_char(&out, '=');
+      uri_encode_component(&r[5], &r[2], 1);
+      buf_put(&out, str_of(&r[5])->p, (size_t)str_of(&r[5])->len);
+    }
+  }
+  *dst = new_str_value(out.p != NULL ? out.p : "", (long)out.n);
+  buf_release(&out);
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.decode_www_form(str): the [key, value] pairs of the &-separated fields, each decoded and scrubbed as UTF-8 */
+static void uri_decode_www_form(MV *dst, const MV *v) {
+  MV r[5];
+  MrbbcGCFrame frame;
+  long i, n, start;
+  uri_need_str(v);
+  n = str_of(v)->len;
+  for (i = 0; i < n; i++)
+    if ((unsigned char)str_of(v)->p[i] >= 0x80)
+      mrbbc_raise("ArgumentError", "the input of URI.decode_www_form must be ASCII only string");
+  mrbbc_gc_enter(&frame, r, 5);
+  r[0] = *v;
+  r[1] = new_ary_value(0);
+  start = 0;
+  while (start < n) {
+    const char *p = str_of(&r[0])->p;
+    const char *amp = memchr(p + start, '&', (size_t)(n - start));
+    long end = amp != NULL ? (long)(amp - p) : n, k;
+    const char *eq = memchr(p + start, '=', (size_t)(end - start));
+    long kend = eq != NULL ? (long)(eq - p) : end;
+    Buf b = BUF_INIT, c = BUF_INIT;
+    uri_decode_bytes(&b, p + start, kend - start, 1);
+    r[2] = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+    p = str_of(&r[0])->p;
+    if (eq != NULL) uri_decode_bytes(&c, p + kend + 1, end - kend - 1, 1);
+    r[3] = new_str_value(c.p != NULL ? c.p : "", (long)c.n);
+    buf_release(&c);
+    mrbbc_str_scrub(&r[2], &r[2], &r[2], 0);
+    mrbbc_str_scrub(&r[3], &r[3], &r[3], 0);
+    r[4] = new_ary_value(2);
+    mrbbc_ary_push(&r[4], &r[2]);
+    mrbbc_ary_push(&r[4], &r[3]);
+    mrbbc_ary_push(&r[1], &r[4]);
+    k = amp != NULL ? end + 1 : n;
+    start = k;
+  }
+  *dst = r[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* RFC2396_Parser#escape(str[, unsafe]): each match of unsafe (a Regexp, or a String's characters) as %XX of its bytes */
+static void uri_escape(MV *dst, const MV *str, const MV *unsafe) {
+  MV r[2];
+  MrbbcGCFrame frame;
+  OnigRegex re;
+  OnigRegion *region;
+  Buf b = BUF_INIT;
+  long at = 0, n;
+  const char *p;
+  uri_need_str(str);
+  mrbbc_gc_enter(&frame, r, 2);
+  r[0] = *str;
+  if (unsafe == NULL) {
+    re = uri_rx(URX_UNSAFE);
+  } else if (tag_of(unsafe) == MRBBC_REGEXP) {
+    r[1] = *unsafe;
+    re = rx_of(&r[1])->re;
+  } else if (tag_of(unsafe) == MRBBC_STR) {
+    /* Regexp.new("[#{Regexp.quote(unsafe)}]") */
+    long m;
+    char *esc = escape_literal(str_of(unsafe), &m);
+    char *src = alloc((size_t)m + 3);
+    src[0] = '[';
+    memcpy(src + 1, esc, (size_t)m);
+    src[m + 1] = ']';
+    free(esc);
+    set_obj(&r[1], MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+    regex_compile(rx_of(&r[1]), src, m + 2, 0);
+    free(src);
+    re = rx_of(&r[1])->re;
+  } else {
+    uri_need_str(unsafe);
+    re = NULL;
+  }
+  region = onig_region_new();
+  p = str_of(&r[0])->p;
+  n = str_of(&r[0])->len;
+  while (at <= n) {
+    long s = onig_search(re, (const OnigUChar *)p, (const OnigUChar *)p + n, (const OnigUChar *)p + at,
+                         (const OnigUChar *)p + n, region, ONIG_OPTION_NONE);
+    long e, k;
+    if (s < 0) break;
+    e = region->end[0];
+    buf_put(&b, p + at, (size_t)(s - at));
+    for (k = s; k < e; k++) {
+      char h[4];
+      snprintf(h, sizeof h, "%%%02X", (unsigned char)p[k]);
+      buf_str(&b, h);
+    }
+    if (e == s) {
+      if (s < n) buf_char(&b, p[s]);
+      at = s + 1;
+    } else {
+      at = e;
+    }
+  }
+  if (at < n) buf_put(&b, p + at, (size_t)(n - at));
+  onig_region_free(region, 1);
+  *dst = new_str_enc(str_of(&r[0])->enc, b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI.regexp([schemes]) and RFC3986_Parser#make_regexp: RFC 2396's X_ABS_URI (/x), after a lookahead of the schemes */
+static void uri_regexp(MV *dst, const MV *schemes) {
+  Buf b = BUF_INIT;
+  MV r[1];
+  MrbbcGCFrame frame;
+  if (schemes != NULL && tag_of(schemes) != MRBBC_NIL) {
+    long i;
+    if (tag_of(schemes) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "URI.regexp of these schemes is not lowered yet");
+    buf_str(&b, "(?=(?i:");
+    if (ary_of(schemes)->len == 0) buf_str(&b, "(?!)");
+    for (i = 0; i < ary_of(schemes)->len; i++) {
+      const MV *s = &ary_of(schemes)->items[i];
+      long m;
+      char *esc;
+      if (tag_of(s) != MRBBC_STR) mrbbc_raise("NotImplementedError", "URI.regexp of these schemes is not lowered yet");
+      if (i) buf_char(&b, '|');
+      esc = escape_literal(str_of(s), &m);
+      buf_put(&b, esc, (size_t)m);
+      free(esc);
+    }
+    buf_str(&b, "):)");
+  }
+  buf_str(&b, uri_rx_2396);
+  mrbbc_gc_enter(&frame, r, 1);
+  set_obj(&r[0], MRBBC_REGEXP, gc_alloc(GC_REGEX, sizeof(MRegex)));
+  regex_compile(rx_of(&r[0]), b.p, (long)b.n, 2 /* EXTENDED */);
+  buf_release(&b);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* URI(x) (Kernel#URI): a URI itself, a String parsed, else ArgumentError. argv[0] is self, argv[1] the argument. */
+void mrbbc_kernel_uri(MV *dst, MV *argv, long argc) {
+  MV r[1];
+  MrbbcGCFrame frame;
+  uri_init();
+  if (argc != 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", argc);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  mrbbc_gc_enter(&frame, r, 1);
+  uri_convert(&r[0], &argv[1]);
+  *dst = r[0];
+  mrbbc_gc_leave(&frame);
+}
+
+static void uri_arity(long argc, long lo, long hi) {
+  char msg[96];
+  if (argc >= lo && argc <= hi) return;
+  if (lo == hi) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, lo);
+  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, lo, hi);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+/* the methods of the module URI (URI.parse, join, the www-form codecs and regexp) and of the parser object */
+static int uri_module_send(MV *dst, const MV *args, long argc, const char *name, int parser) {
+  if (strcmp(name, "parse") == 0) {
+    uri_arity(argc, 1, 1);
+    uri_parse(dst, &args[0]);
+  } else if (strcmp(name, "join") == 0) {
+    uri_join(dst, args, argc);
+  } else if (parser ? strcmp(name, "make_regexp") == 0 : strcmp(name, "regexp") == 0) {
+    uri_arity(argc, 0, 1);
+    uri_regexp(dst, argc ? &args[0] : NULL);
+  } else if (parser && strcmp(name, "escape") == 0) {
+    uri_arity(argc, 1, 2);
+    uri_escape(dst, &args[0], argc == 2 ? &args[1] : NULL);
+  } else if (parser && strcmp(name, "unescape") == 0) {
+    Buf b = BUF_INIT;
+    uri_arity(argc, 1, 2);
+    if (argc == 2) mrbbc_raise("NotImplementedError", "unescape with a pattern is not lowered yet");
+    uri_need_str(&args[0]);
+    uri_decode_bytes(&b, str_of(&args[0])->p, str_of(&args[0])->len, 0);
+    *dst = new_str_enc(str_of(&args[0])->enc, b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (!parser && (strcmp(name, "encode_www_form_component") == 0 || strcmp(name, "encode_uri_component") == 0 ||
+                         strcmp(name, "decode_www_form_component") == 0 || strcmp(name, "decode_uri_component") == 0 ||
+                         strcmp(name, "encode_www_form") == 0 || strcmp(name, "decode_www_form") == 0)) {
+    int www = strstr(name, "www") != NULL;
+    uri_arity(argc, 1, 2);
+    if (argc == 2 && tag_of(&args[1]) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "the encoding argument of a URI codec is not lowered yet");
+    if (strcmp(name, "encode_www_form") == 0) uri_encode_www_form(dst, &args[0]);
+    else if (strcmp(name, "decode_www_form") == 0) uri_decode_www_form(dst, &args[0]);
+    else if (name[0] == 'e') uri_encode_component(dst, &args[0], www);
+    else uri_decode_component(dst, &args[0], www);
+  } else {
+    return 0;
+  }
+  return 1;
+}
+
+/* a setter of a URI (scheme=, host=, ...): CRuby's check_*, then set_* */
+static void uri_setter(MV *dst, const MV *u, const MV *v, const char *name) {
+  int k = uri_kind(u);
+  MV opaque = uri_get(u, UI_OPAQUE), user, tmp;
+  int has_opaque = tag_of(&opaque) != MRBBC_NIL, mark;
+  long n;
+  const char *p;
+  *dst = *v;
+  if (strcmp(name, "scheme=") == 0) {
+    if (tag_of(v) != MRBBC_NIL) {
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_SCHEME, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad component(expected scheme component): ", p, n);
+    }
+    tmp = uri_downcase(v);
+    mark = gc_protect(&tmp);
+    uri_put(u, UI_SCHEME, &tmp);
+    gc_unprotect(mark);
+  } else if (strcmp(name, "host=") == 0 || strcmp(name, "hostname=") == 0) {
+    MV nil = nil_value();
+    tmp = *v;
+    mark = gc_protect(&tmp);
+    if (name[4] == 'n' && tag_of(v) == MRBBC_STR) {
+      /* hostname=: an IPv6 address gets its brackets */
+      p = uri_bytes(v, &n);
+      if (!(n > 0 && p[0] == '[' && p[n - 1] == ']') && memchr(p, ':', (size_t)n) != NULL) {
+        Buf b = BUF_INIT;
+        buf_char(&b, '[');
+        buf_put(&b, p, (size_t)n);
+        buf_char(&b, ']');
+        tmp = new_str_value(b.p, (long)b.n);
+        buf_release(&b);
+      }
+    }
+    if (tag_of(&tmp) != MRBBC_NIL) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set host with registry or opaque", NULL, 0);
+      uri_need_str(&tmp);
+      p = uri_bytes(&tmp, &n);
+      if (!uri_rx_match(URX_HOST, p, n) || (uri_http(k) && n == 0))
+        uri_raise(UC_INVALID_COMPONENT, "bad component(expected host component): ", p, n);
+    }
+    uri_set_host(u, &tmp);
+    uri_set_userinfo(u, &nil);
+    gc_unprotect(mark);
+  } else if (strcmp(name, "port=") == 0) {
+    MV nil = nil_value();
+    if (tag_of(v) != MRBBC_NIL) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set port with registry or opaque", NULL, 0);
+      if (tag_of(v) != MRBBC_INT) {
+        uri_need_str(v);
+        p = uri_bytes(v, &n);
+        if (!uri_rx_match(URX_PORT, p, n)) {
+          Buf b = BUF_INIT;
+          inspect_value(&b, v);
+          tmp = new_str_value(b.p, (long)b.n);
+          buf_release(&b);
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected port component): ", str_of(&tmp)->p, str_of(&tmp)->len);
+        }
+      }
+    }
+    uri_set_port(u, v);
+    uri_set_userinfo(u, &nil);
+    *dst = uri_get(u, UI_PORT);
+  } else if (strcmp(name, "path=") == 0) {
+    MV scheme = uri_get(u, UI_SCHEME);
+    if (tag_of(v) != MRBBC_NIL && has_opaque) uri_raise(UC_INVALID_URI, "path conflicts with opaque", NULL, 0);
+    if (tag_of(v) != MRBBC_NIL) {
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (tag_of(&scheme) != MRBBC_NIL && !uri_str_is(&scheme, "ftp")) {
+        if (n > 0 && !uri_rx_match(URX_ABS_PATH, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected absolute path component): ", p, n);
+      } else if (n > 0 && !uri_rx_match(URX_ABS_PATH, p, n) && !uri_rx_match(URX_REL_PATH, p, n)) {
+        uri_raise(UC_INVALID_COMPONENT, "bad component(expected relative path component): ", p, n);
+      }
+    }
+    uri_put(u, UI_PATH, v);
+  } else if (strcmp(name, "query=") == 0) {
+    uri_set_escaped(u, UI_QUERY, v);
+  } else if (strcmp(name, "fragment=") == 0) {
+    uri_set_escaped(u, UI_FRAGMENT, v);
+  } else if (strcmp(name, "user=") == 0 || strcmp(name, "userinfo=") == 0) {
+    /* user=(v): check_user(v), then set_user (set_userinfo(v), which splits v at its first colon); userinfo=(v):
+     * check_userinfo (check_user of the user part, check_password of the password part), then set_userinfo */
+    MV uname = nil_value(), pass = nil_value();
+    int m1, info = name[4] != '=';
+    if (info && tag_of(v) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    if (k == UC_FILE)
+      uri_raise(UC_INVALID_URI, info ? "cannot set userinfo for file URI" : "cannot set user for file URI", NULL, 0);
+    m1 = gc_protect(&uname);
+    gc_protect(&pass);
+    if (!info) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set user with opaque", NULL, 0);
+      if (tag_of(v) != MRBBC_NIL) {
+        uri_need_str(v);
+        p = uri_bytes(v, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected userinfo component or user component): ", p, n);
+      }
+    }
+    if (info && tag_of(v) == MRBBC_ARY) {
+      uname = ary_of(v)->len > 0 ? ary_of(v)->items[0] : nil_value();
+      pass = ary_of(v)->len > 1 ? ary_of(v)->items[1] : nil_value();
+    } else if (tag_of(v) != MRBBC_NIL) {
+      const char *colon;
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      colon = memchr(p, ':', (size_t)n);
+      uname = new_str_value(p, colon != NULL ? (long)(colon - p) : n);
+      if (colon != NULL) {
+        p = uri_bytes(v, &n);
+        colon = memchr(p, ':', (size_t)n);
+        pass = new_str_value(colon + 1, n - (long)(colon - p) - 1);
+      }
+    }
+    if (info) {
+      if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set user with opaque", NULL, 0);
+      if (tag_of(&uname) != MRBBC_NIL) {
+        uri_need_str(&uname);
+        p = uri_bytes(&uname, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n))
+          uri_raise(UC_INVALID_COMPONENT, "bad component(expected userinfo component or user component): ", p, n);
+      }
+      if (tag_of(&pass) != MRBBC_NIL) {
+        if (tag_of(&uname) == MRBBC_NIL) uri_raise(UC_INVALID_URI, "password component depends user component", NULL, 0);
+        uri_need_str(&pass);
+        p = uri_bytes(&pass, &n);
+        if (!uri_rx_match(URX_USERINFO, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad password component", NULL, 0);
+      }
+    }
+    uri_put(u, UI_USER, &uname);
+    uri_put(u, UI_PASSWORD, &pass);
+    if (info) {
+      *dst = new_ary_value(2);
+      mrbbc_ary_push(dst, &uname);
+      mrbbc_ary_push(dst, &pass);
+    }
+    gc_unprotect(m1);
+  } else if (strcmp(name, "password=") == 0) {
+    if (k == UC_FILE) uri_raise(UC_INVALID_URI, "cannot set password for file URI", NULL, 0);
+    if (has_opaque) uri_raise(UC_INVALID_URI, "cannot set password with opaque", NULL, 0);
+    user = uri_get(u, UI_USER);
+    if (tag_of(v) != MRBBC_NIL) {
+      if (tag_of(&user) == MRBBC_NIL) uri_raise(UC_INVALID_URI, "password component depends user component", NULL, 0);
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_USERINFO, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad password component", NULL, 0);
+    }
+    uri_put(u, UI_PASSWORD, v);
+  } else if (strcmp(name, "opaque=") == 0) {
+    if (tag_of(v) != MRBBC_NIL) {
+      int i;
+      for (i = UI_USER; i <= UI_PATH; i++) {
+        MV c = uri_get(u, i);
+        if (i != UI_PASSWORD && tag_of(&c) != MRBBC_NIL)
+          uri_raise(UC_INVALID_URI, "cannot set opaque with host, port, userinfo or path", NULL, 0);
+      }
+      uri_need_str(v);
+      p = uri_bytes(v, &n);
+      if (!uri_rx_match(URX_OPAQUE, p, n)) uri_raise(UC_INVALID_COMPONENT, "bad component(expected opaque component): ", p, n);
+    }
+    uri_put(u, UI_OPAQUE, v);
+  } else {
+    no_method(name, u);
+  }
+}
+
+/* the methods of a URI object by name */
+static void uri_object_send(MV *dst, const MV *u, const MV *args, long argc, const char *name) {
+  static const struct { const char *name; int iv; } readers[] = {
+      {"scheme", UI_SCHEME}, {"host", UI_HOST},   {"port", UI_PORT},   {"path", UI_PATH},         {"query", UI_QUERY},
+      {"opaque", UI_OPAQUE}, {"user", UI_USER},   {"password", UI_PASSWORD}, {"fragment", UI_FRAGMENT}};
+  int k = uri_kind(u);
+  size_t i;
+  size_t len = strlen(name);
+  if (len > 1 && name[len - 1] == '=' && strcmp(name, "==") != 0) {
+    uri_arity(argc, 1, 1);
+    uri_setter(dst, u, &args[0], name);
+    return;
+  }
+  if (strcmp(name, "merge") == 0 || strcmp(name, "+") == 0 || strcmp(name, "join") == 0) {
+    uri_arity(argc, 1, 1);
+    if (name[0] == 'j') no_method(name, u);
+    uri_merge(dst, u, &args[0]);
+    return;
+  }
+  if (strcmp(name, "merge!") == 0) {
+    MV r[2];
+    MrbbcGCFrame frame;
+    int j;
+    uri_arity(argc, 1, 1);
+    mrbbc_gc_enter(&frame, r, 2);
+    r[0] = *u;
+    uri_merge(&r[1], &r[0], &args[0]);
+    if (uri_eq(&r[0], &r[1])) {
+      *dst = nil_value();
+    } else {
+      if (obj_of(&r[0])->cls != obj_of(&r[1])->cls) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "expected %s object", obj_of(&r[0])->cls->name);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      for (j = 0; j < UI_COUNT; j++) {
+        MV v = uri_get(&r[1], j);
+        uri_put(&r[0], j, &v);
+      }
+      *dst = r[0];
+    }
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  uri_arity(argc, 0, 0);
+  for (i = 0; i < sizeof readers / sizeof readers[0]; i++) {
+    if (strcmp(readers[i].name, name) == 0) {
+      *dst = uri_get(u, readers[i].iv);
+      return;
+    }
+  }
+  if (strcmp(name, "hostname") == 0) {
+    MV h = uri_get(u, UI_HOST);
+    if (tag_of(&h) == MRBBC_STR && str_of(&h)->len >= 2 && str_of(&h)->p[0] == '[' && str_of(&h)->p[str_of(&h)->len - 1] == ']')
+      *dst = new_str_value(str_of(&h)->p + 1, str_of(&h)->len - 2);
+    else
+      *dst = h;
+  } else if (strcmp(name, "userinfo") == 0) {
+    uri_userinfo(dst, u);
+  } else if (strcmp(name, "to_s") == 0 || strcmp(name, "to_str") == 0) {
+    *dst = uri_to_s_value(u);
+  } else if (strcmp(name, "inspect") == 0) {
+    Buf b = BUF_INIT;
+    uri_inspect(&b, u);
+    *dst = new_str_value(b.p, (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "absolute?") == 0 || strcmp(name, "absolute") == 0 || strcmp(name, "relative?") == 0) {
+    MV s = uri_get(u, UI_SCHEME);
+    *dst = bool_value((tag_of(&s) != MRBBC_NIL) == (name[0] == 'a'));
+  } else if (strcmp(name, "hierarchical?") == 0) {
+    MV s = uri_get(u, UI_PATH);
+    *dst = bool_value(tag_of(&s) != MRBBC_NIL);
+  } else if (strcmp(name, "default_port") == 0) {
+    *dst = uri_default_port(k);
+  } else if (strcmp(name, "normalize") == 0) {
+    MV r[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, r, 2);
+    uri_dup(&r[0], u);
+    uri_normalize_bang(&r[1], &r[0]);
+    *dst = r[0];
+    mrbbc_gc_leave(&frame);
+  } else if (strcmp(name, "normalize!") == 0) {
+    uri_normalize_bang(dst, u);
+  } else if (strcmp(name, "dup") == 0 || strcmp(name, "clone") == 0) {
+    uri_dup(dst, u);
+  } else if (strcmp(name, "request_uri") == 0 && (uri_http(k) || uri_ws(k))) {
+    MV path = uri_get(u, UI_PATH), query = uri_get(u, UI_QUERY);
+    Buf b = BUF_INIT;
+    if (tag_of(&path) == MRBBC_NIL) {
+      *dst = nil_value();
+      return;
+    }
+    if (!(str_of(&path)->len > 0 && str_of(&path)->p[0] == '/')) buf_char(&b, '/');
+    buf_put(&b, str_of(&path)->p, (size_t)str_of(&path)->len);
+    if (tag_of(&query) != MRBBC_NIL) {
+      buf_char(&b, '?');
+      uri_buf_value(&b, &query);
+    }
+    *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "authority") == 0 || (strcmp(name, "origin") == 0 && uri_http(k))) {
+    MV port = uri_get(u, UI_PORT), host = uri_get(u, UI_HOST), dport = uri_default_port(k);
+    Buf b = BUF_INIT;
+    if (!uri_http(k)) {
+      /* Generic#authority: [user, password, host, port], or nil */
+      MV r[1];
+      MrbbcGCFrame frame;
+      int j, any = 0;
+      for (j = UI_USER; j <= UI_PORT; j++) {
+        MV c = uri_get(u, j);
+        if (tag_of(&c) != MRBBC_NIL) any = 1;
+      }
+      if (!any) {
+        *dst = nil_value();
+        return;
+      }
+      mrbbc_gc_enter(&frame, r, 1);
+      r[0] = new_ary_value(4);
+      for (j = UI_USER; j <= UI_PORT; j++) {
+        MV c = uri_get(u, j);
+        mrbbc_ary_push(&r[0], &c);
+      }
+      *dst = r[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (name[0] == 'o') {
+      MV s = uri_get(u, UI_SCHEME);
+      uri_buf_value(&b, &s);
+      buf_str(&b, "://");
+    }
+    if (value_eq(&port, &dport) && name[0] == 'a') {
+      *dst = host;
+      buf_release(&b);
+      return;
+    }
+    uri_buf_value(&b, &host);
+    if (!value_eq(&port, &dport)) {
+      buf_char(&b, ':');
+      uri_buf_value(&b, &port);
+    }
+    *dst = new_str_value(b.p != NULL ? b.p : "", (long)b.n);
+    buf_release(&b);
+  } else if (strcmp(name, "decoded_user") == 0 || strcmp(name, "decoded_password") == 0) {
+    MV v = uri_get(u, name[8] == 'u' ? UI_USER : UI_PASSWORD);
+    if (tag_of(&v) == MRBBC_NIL) *dst = v;
+    else uri_decode_component(dst, &v, 0);
+  } else {
+    no_method(name, u);
+  }
+}
+
+/* The URI builtins of the lowering (the names uri_method lists in mrb_lower.cpp): argv[0] is the receiver, argv[1..argc] the
+ * arguments. URI.parse and the module's other methods, URI::DEFAULT_PARSER's, a URI class's default_port, and a URI's
+ * readers and setters; any other receiver is NoMethodError (a core class's: NotImplementedError, as an unknown constant's
+ * send is). */
+void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
+  const MV *recv = &argv[0];
+  int k;
+  if (tag_of(recv) == MRBBC_CLS && strncmp(cls_of(recv)->name, "URI", 3) == 0) uri_init();
+  if (tag_of(recv) == MRBBC_CLS && uri_ready && cls_of(recv) == uri_cls[UC_URI]) {
+    if (uri_module_send(dst, &argv[1], argc, name, 0)) return;
+    {
+      char msg[200];
+      snprintf(msg, sizeof msg, "URI.%s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (tag_of(recv) == MRBBC_CLS && (k = uri_kind_of(cls_of(recv))) >= 0) {
+    if (strcmp(name, "default_port") == 0) {
+      uri_arity(argc, 0, 0);
+      *dst = uri_default_port(k);
+      return;
+    }
+    {
+      char msg[200];
+      snprintf(msg, sizeof msg, "%s.%s is not lowered yet", cls_of(recv)->name, name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+  if (uri_ready && tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == uri_cls[UC_PARSER]) {
+    if (uri_module_send(dst, &argv[1], argc, name, 1)) return;
+    no_method(name, recv);
+  }
+  if (is_uri_object(recv)) {
+    uri_object_send(dst, recv, &argv[1], argc, name);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_CLS && core_name(cls_of(recv)->name)) mrbbc_send_unknown_const(recv, name);
+  no_method(name, recv);
+}
+
+/* the hooks of the generic builtins: a URI's to_s, ==, + and path (zero-argument path is File#path's builtin), merge and
+ * merge! (Hash's), and URI.join of one argument (Array#join's) */
+static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name) {
+  MV argv[2];
+  if (!uri_ready) return 0;
+  if (!(is_uri_object(recv) || (tag_of(recv) == MRBBC_CLS && cls_of(recv) == uri_cls[UC_URI]) ||
+        (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls == uri_cls[UC_PARSER])))
+    return 0;
+  argv[0] = *recv;
+  argv[1] = arg != NULL ? *arg : nil_value();
+  mrbbc_uri_send(dst, argv, arg != NULL ? 1 : 0, name);
+  return 1;
 }
 
 /* ---- Time ----

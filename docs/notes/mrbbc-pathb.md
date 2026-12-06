@@ -383,6 +383,12 @@ in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby 
 (32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
 errors).
 
+CRuby's `URI` (see "URI"): before it, 197 files without a refusal; 14732 refusals in 4974 of 15677 functions: 0 own forms,
+817 mruby core, 2358 CRuby core, 9193 Discourse, 2364 external. After it: 197 files without a refusal; 14545 refusals in
+4953 functions: 817 mruby core, 2171 CRuby core (the 38 `URI` self calls, and in the files that read `URI`: `host` 63 to
+14, `port` 30 to 8, `scheme` 26 to 4, `hostname` 17 to 3, `query` 18 to 9, `fragment` 8 to 0, `request_uri` 4 to 1,
+`query=` 6 to 0, `scheme=` 4 to 0, `parse` 9 to 4), 9193 Discourse, 2364 external. The `host` and `port` left are a
+database configuration's and a request's, in files without URI; `user` (241) stays refused (a User's).
 Then Time (see "Time"): `iso8601` 38, `day` 23, `strftime` 15, `hour` 15, `year` 6, `month` 4, `wday` 2 and `getutc`,
 `utc_offset`, `sunday?` and `saturday?` were refused; `Time.now` and the other calls on the constant Time were run-time
 refusals (the constant was not lowered). `day` and `hour` are mostly ActiveSupport's `1.day`, now a NoMethodError at run time
@@ -2122,6 +2128,54 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
   exception objects, Struct and File.open".
 
+### URI (CRuby's uri library, `mrbbc_uri_send`)
+
+Discourse parses and rewrites URLs with CRuby's `URI` (CRuby 4.0's uri 1.1.1). The runtime has it (mrbrt.c, "URI"), made
+on first use: the constant `URI` (with no `require`: a closed program's require is a no-op), the self call `URI(x)`
+(`mrbbc_kernel_uri`) and the URI builtins below make the module and its classes.
+
+- Classes: the module `URI`; `URI::Error < StandardError` and `InvalidURIError`, `InvalidComponentError`, `BadURIError`
+  under it (raised by name, so `rescue URI::Error` and `rescue URI::InvalidURIError => e` match, with CRuby's messages);
+  `URI::Generic` (which includes `URI`, so a URI `is_a?(URI)`), `HTTP < Generic`, `HTTPS < HTTP`, `WS`, `WSS < WS`, `File`,
+  and `FTP`, `MailTo`, `LDAP`, `LDAPS` for `is_a?` and `===` only; each class's `DEFAULT_PORT` (80, 443, 80, 443, nil, 21,
+  ...) and `default_port`. `URI::DEFAULT_PARSER` (and `RFC3986_PARSER`) is an object of `URI::RFC3986_Parser`.
+- A URI is an object of its class with CRuby's instance variables (`@scheme`, `@user`, `@password`, `@host`, `@port`,
+  `@path`, `@query`, `@opaque`, `@fragment`); `dup`, `is_a?`, `instance_of?` and `class` are the generic object's.
+- `URI(str)`, `URI.parse(str)` and `DEFAULT_PARSER.parse`: CRuby's RFC3986_Parser#split, by its own patterns
+  (`RFC3986_URI`, `RFC3986_relative_ref`; the group names take `_` for `-`, which the runtime's Onigmo does not take in a
+  name), then `URI.for` and `Generic#initialize`: the class by the scheme, the scheme downcased and frozen, the port's
+  `to_i` (the default port when none), a `path-rootless` URI's opaque part, the query and fragment escaped as `query=` and
+  `fragment=` escape them. `bad URI (is not URI?): <inspect>`, `URI must be ascii only <dump>` and `invalid percent
+  escape: %zz` are CRuby's. `URI(uri)` is the URI itself; any other argument is `bad argument (expected URI object or URI
+  string)` (ArgumentError). An ftp, mailto, ldap or ldaps URI raises NotImplementedError (their classes parse the path,
+  typecode and headers differently).
+- Readers: `scheme`, `host`, `hostname` (an IPv6 host without its brackets), `port`, `path`, `query`, `fragment`,
+  `opaque`, `password`, `userinfo`, `decoded_user`, `decoded_password`, `request_uri` (HTTP, HTTPS, WS, WSS), `authority`
+  and `origin`, `absolute?`/`absolute`, `relative?`, `hierarchical?`, `default_port`, `to_s`/`to_str` (Generic#to_s: the
+  port only when it is not the default, `//` for a host or a file URI), `inspect` (`#<URI::HTTP http://...>`).
+- Setters, with CRuby's `check_*` (the component patterns of `RFC3986_PARSER.regexp`) and messages: `scheme=`, `host=` and
+  `hostname=` (a host clears the userinfo, as CRuby's does; HTTP's host may not be empty), `port=` (a String's `to_i`),
+  `path=`, `query=` and `fragment=` (escaping), `user=`, `password=`, `userinfo=` (a String or [user, password]),
+  `opaque=`; URI::File's host is "" for nil and "localhost", and it has no port or userinfo.
+- `normalize`, `normalize!`, `==` (the same class, and the normalized components of the class's COMPONENT equal),
+  `merge`, `+` and `merge!` (RFC 3986 resolution: CRuby's `merge` and `merge_path`, `both URI are relative` as
+  BadURIError) and `URI.join(*strs)` (also `DEFAULT_PARSER.join`).
+- `URI.encode_www_form(enum)` (a Hash, `key: value` pairs, or an Array of pairs; a nil value gives the key alone, an Array
+  value one pair per element; each key and value by its `to_s`), `encode_www_form_component`, `encode_uri_component`,
+  `decode_www_form_component`, `decode_uri_component` (`invalid %-encoding (str)`), `decode_www_form(str)` (the &-separated
+  fields, scrubbed as UTF-8); an encoding argument other than nil, and `decode_www_form`'s keywords, are not lowered.
+- `URI.regexp([schemes])` and `DEFAULT_PARSER.make_regexp`: RFC 2396's X_ABS_URI as CRuby builds it (the schemes as a
+  case-insensitive lookahead of their escaped Strings). `DEFAULT_PARSER.escape(str[, unsafe])` (RFC 2396's UNSAFE, a Regexp,
+  or a String's characters) and `unescape(str)`.
+
+The lowering (`uri_method`): only a program that reads the constant `URI` or calls `URI(...)` lowers these names
+(`Shared::uses_uri`), with any receiver (`mrbbc_uri_send`: another receiver is a NoMethodError at run time, as every
+builtin's). A program without URI keeps them refused: Discourse's `host` and `port` of a database configuration or a request
+are no URIs. `path`, `to_s`, `==`, `+`, `merge`, `merge!` and a one-argument `join` are the generic builtins', which hand a
+URI receiver to the URI code (`uri_hook`). A URI's `user` reader is not lowered (`err/uri_user`): in Discourse's URI files
+the name is a User's far more often. Not lowered: `route_to`/`route_from`, `select`, `hash`/`eql?` (a URI as a Hash key),
+`URI::HTTP.build`, `URI.split`, `find_proxy`, `URI.decode_www_form`'s keywords. Tests: `uri_parse`, `uri_classes`,
+`uri_errors`, `uri_setters`, `uri_merge`, `uri_www_form` and `rterr/uri_*` (CRuby's values and errors).
 ### Set, Mutex and Monitor (`mrbbc_set_send`)
 
 CRuby core the Discourse census refused that a closed world on one thread can implement as CRuby 4.0 does

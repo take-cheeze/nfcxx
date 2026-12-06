@@ -245,6 +245,11 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
  * (dirname, basename with a suffix, join, split, expand_path, absolute_path, absolute_path?), and with MRBBC_LIBUV=1 the
  * file system's (File.size, delete, rename, chmod, readlines, Dir.entries, glob, mkdir, FileUtils.mkdir_p, rm_rf, ...). */
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
+/* URI (CRuby's uri library): Kernel#URI (argv[0] self, argv[1] the argument), and the URI builtins by name (argv[0] the
+ * receiver, argv[1..argc] the arguments): URI.parse and the module's methods, URI::DEFAULT_PARSER's, a URI's readers and
+ * setters */
+void mrbbc_kernel_uri(MV *dst, MV *argv, long argc);
+void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
