@@ -2040,16 +2040,29 @@ module MrbcRb
     end
 
     # codegen_dot2 and codegen_dot3: both ends are values in consecutive registers (an omitted end is nil) and RANGE_INC or
-    # RANGE_EXC builds the range in the first.
+    # RANGE_EXC builds the range in the first. codegen_dot2 does not enter a node of its own after the ends: RANGE_* takes the
+    # line of the last node the right end entered (s->lineno after codegen(right)), so a range over several lines
+    # (`a..(\n b - 1\n)`, verified with `mrbc -v`) stamps it with the right end's last line, which @line holds then.
     def range_at(node, base)
-      raise Unsupported, 'multi-line range' if node.location.start_line != node.location.end_line
-
-      @line = @zero_nodes&.key?(node) ? 0 : node.location.start_line # the node is entered before its ends (an omitted end is a nil on its line)
+      multi = node.location.start_line != node.location.end_line
+      check_multiline_range(node) if multi
+      # The node is entered before its ends (an omitted end is a nil on its line, the node's own: its end line).
+      @line = @zero_nodes&.key?(node) ? 0 : multi ? node.location.end_line : node.location.start_line
       [node.left, node.right].each_with_index do |e, i|
         e ? operand_into(unparen(e), base + i) : emit(:LOADNIL, base + i)
       end
       @nregs = [@nregs, base + 2].max
       emit(node.exclude_end? ? :RANGE_EXC : :RANGE_INC, base)
+    end
+
+    # The multi-line ranges the fork's parser reads as Prism does: the operator on the line where the left end ends and the
+    # right end starting on the operator's line. A line break right after the operator makes an endless range to the fork's
+    # parser (`(a..\n b)` is `(a..; b)`, verified), and one before it a beginless range on its own line, so those stay refused
+    # as does a beginless range (its nil's line is not checked).
+    def check_multiline_range(node)
+      op = node.operator_loc.start_line
+      ok = node.left && node.right && node.left.location.end_line == op && node.right.location.start_line == op
+      raise Unsupported, 'multi-line range' unless ok
     end
 
     # A range statement: its value as the last statement; otherwise only the ends are evaluated, for their effects.

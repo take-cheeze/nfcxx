@@ -1,0 +1,1 @@
+["#<Class:0xX>::MissingTranslation", "#<Class:0xX>::MissingTranslation", "#<Class:0xX>::MissingTranslation", "#<Class:0xX>::MissingTranslation", [:hi, 2, 4], [3, 3], true, NameError, NameError, "#<Class:0xX>::MissingTranslation::Detail", [2, 4, 3], true, true, "#<Class:0xX>::Bar", true, [:reopened, true], ["#<Class:0xX>::Bar", "bar!"], true]
