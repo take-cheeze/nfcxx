@@ -78,7 +78,10 @@ What it registers, from reflection alone:
 | nested namespaces | `bind_namespace<^^game>` binds the namespaces declared in `game` too, each into the script namespace of its name under the engine's default namespace (`game::geo::Point` is `geo::Point`, or `app::geo::Point` when bound with `app` as the default namespace); an unnamed namespace's members with those of the namespace around it; one annotated `[[=nfcasbind::skip]]` is left out. All names are registered before any member, across the namespaces. A declaration names a class or enum of a namespace under the bound one by its script namespace in full (`type_name` marks the C++ namespace, and `qualify` rewrites it at registration time, when the default namespace is known: AngelScript resolves a qualified name from the global namespace, not from the current one, and takes no leading `::`), and other ones by their plain name. In `array<T>` the name stays plain (AngelScript takes no qualified subtype there), so an array of a type of another namespace is found only from that namespace or one inside it |
 | `RegisterGlobalProperty` | the namespace's variables with a script type (`const` kept), and objects of a `nocount` class |
 | conversion wrappers | a function, method or constructor with a `const char *`, `std::string_view`, `std::vector<T>` or `std::function` parameter or result is registered through `conv_call` (or `construct`/`make`), which converts each argument and the result between the script's and the C++ type; the others are registered directly |
-| `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`, registered once), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running; a script exception is passed on to the calling script |
+| `RegisterFuncdef` | a `std::function<R(A...)>` parameter (by value or `const` reference): the funcdef `R fn_R_A...(A...)` (named after its types, `fn_int_int`; a vector is `array_T`, a handle `T_h`, a reference parameter `_in` or `_out` after its script type, so one script signature has one name; registered once per namespace), and the parameter is its handle; the script passes a function or a lambda (`apply(function(v) { return v + 1; }, 1)`). The C++ side gets a `std::function` that keeps the script function (counted) and runs it in a context from the engine's pool (`RequestContext`), nested when a script is running, with `const char *`/`std::string_view` arguments as strings and vectors as arrays (an `array<T> &inout` copied back into the vector); a script exception is passed on to the calling script |
+| `std::function` result | a function or method returning a `std::function` (by value or `const` reference) returns the funcdef's handle, `fn_int_int @` (not an auto handle: one reference goes to the script). A `std::function` holding a script function (one the script gave) returns that function, counted once more (`echo(f) is f`); one holding a native callable returns a new delegate (`CreateDelegate`) of an object of the hidden reference type `nfcasbind_native` (no factory; registered in each script namespace with such a funcdef, with a method per C++ signature having the funcdef's signature) holding a copy of the `std::function`, whose method calls it through `conv_call`. The delegate counts the object, which is deleted with the last delegate. Such a delegate given back to C++ (a parameter, a setter) is unwrapped to the `std::function` it holds (no context in between). An empty `std::function` is `null` |
+| `std::function` data member | a public non-reference data member: property accessors `fn_int_int @get_x() const property` and `void set_x(fn_int_int @) property` (none for a `const` one), through `callback_field`, the getter converting as a result does and the setter as a parameter does; the script sets it with `@obj.x = f;` (a lambda too) and calls what it reads back |
+| arrays of handles | `std::vector<T *>` of a reference type (counted or `nocount`, not a pointer to `const`) is `array<T@>`: `const array<T@> &in` for a parameter or `const` reference, `array<T@> &inout` for a non-`const` reference (copied back), `array<T@>@` for a result, a callback's parameter and result too. The C++ side does not count the handles (like `T@+`): a vector made from an array holds the array's handles uncounted, valid while the array keeps them for the call; storing the vector's pointers into an array (`SetValue`) counts each one, and replacing or removing an element releases it. A function keeping a pointer counts it itself. The new array's type is the called function's result type (`GetSystemFunction`), else found by declaration |
 | default arguments | a function, method, static member function, constructor or factory with defaulted parameters: one more registration for each, without it and the ones after it (`volume(w, h = 2, d = 3)` is also `volume(int)` and `volume(int, int)`), through a wrapper (`prefix_call`, `prefix_method`, or `construct`/`make` over the first parameter types) in which C++ supplies the default (reflection does not give its value) |
 
 Types: `bool`, the integers by size (`int8` ... `uint64`), `float`, `double`, `std::string` as `string` (the
@@ -97,11 +100,16 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 its message callback says why.
 
 Not mapped: templates (only their instances could be bound), containers but `std::vector` (and a vector as a data
-member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
-and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
-C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
-virtual base, and references the collector would have to find in other containers or in a `std::function` (a
-delegate). An inline namespace is a script namespace like any other (P2996 has no query for
+member: it is reached through methods), a vector of reference type objects (not pointers) or of pointers to `const`,
+pointer parameters to anything but a reference type and `const char`, the conversions on free operators and factories'
+handles, function pointers (a script function has no C function pointer; `std::function` is mapped), a `std::function`
+non-`const` reference parameter or result, a `std::function` of `std::function`s, a callback returning `const char *` or
+`std::string_view` (nothing would own the string), a postfix `++`/`--` of a virtual base, and references the collector
+would have to find in other containers or in a `std::function` (a script delegate, or a native callable holding handles:
+a cycle through one is not collected). The types in the declaration of `nfcasbind_native`'s method are found from its
+namespace: a type outside the bound namespace that only another namespace has makes that registration fail. Its methods
+are kept per engine and C++ signature (the last one registered): a delegate made for one namespace's funcdef can be
+returned where the same C++ signature has another namespace's funcdef (the same types bound twice). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
 The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
@@ -115,7 +123,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds six programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds seven programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -139,7 +147,13 @@ free operator, a funcdef and a base class, an unnamed namespace; a diamond of vi
 as accessors, its methods and counting through wrappers, and handle casts to and from it.
 `tests/angelscript/cycles.cpp` (`cycles.expected.txt`): garbage collected types (`gc_counted`, a derived one, one with its
 own counting and `enum_refs`) in cycles the script drops (two nodes, a node and itself, a parent and its children through a
-private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps. It reports SKIP
+private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps.
+`tests/angelscript/handles.cpp` (`handles.expected.txt`): `std::vector<Item *>` of a counted type in, changed through a
+non-`const` reference, returned and kept counted by a class, and of a `nocount` type returned, with the script's reference
+counts printed; `std::function` results the script calls (a native callable, a script function returned as itself, a
+native one given back and returned again, a composition of both), callbacks with an array of handles as parameter and
+result; `std::function` members set by the script (a lambda, a function, `null`) and by the host and read back; every object
+and every copy of the native callable freed when the engine is released. It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way
