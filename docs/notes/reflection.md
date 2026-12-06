@@ -1,7 +1,8 @@
 # C++26 static reflection (`-freflection`) and AngelScript bindings from it
 
 EDG implements P2996 (static reflection: `^^`, splices `[: :]`, `std::meta` in `<meta>`), P3394 (annotations,
-`[[=value]]`), the enumerating form of P1306 expansion statements, `define_static_string`/`define_static_array` and
+`[[=value]]`), P1306 expansion statements (enumerating, and iterating over a constant range; not destructuring),
+`define_static_string`/`define_static_array` and
 `std::meta::substitute`. The front end keeps it behind a flag (`--set_flag=reflection`); `nfcxx -freflection`, GCC 16's
 spelling, sets it. With it, `__cpp_impl_reflection` is 202603. `^^` and `<meta>` work from `-std=c++23` (the driver's
 default) too; the expansion statements (`template for`) need `-std=c++26`.
@@ -117,32 +118,39 @@ when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the 
 
 ## EDG gaps met on the way
 
-Each was met writing `nfcasbind`; the header works around them, and the commit that added it did not change EDG.
+Each was met writing `nfcasbind` (whose header still works around them, so it builds with either front end). Five are fixed
+in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers those.
 
-1. **Only enumerating expansion statements.** `template for (constexpr auto x : {a, b, c})` works; iterating over a
-   range (`template for (constexpr info m : std::define_static_array(members_of(...)))`, even over a `constexpr
-   std::array`) is refused with `expected a "{"`. `<meta>` has the alternative the header uses:
-   `[:std::meta::expand(range):] >> [&]<std::meta::info m> { ... };` (a lambda per element: no `break` or `return` out of
-   the loop).
-2. **`?:` on `std::string` prvalues at compile time.** `std::string d = b ? std::string("ab") : std::string("cd");`
-   and then growing `d` past the small-string buffer fails in a constant evaluation with "attempt to access expired
-   storage" (probably libstdc++'s small-string pointer left pointing into the temporary). Assigning in `if`/`else`
-   works, as do a plain return and `+`.
-3. **`^^T` of a type parameter set from a splice.** In `template <class T> void f()`, instantiated as
-   `f<typename[:m:]>()` from inside an `expand` lambda, `^^T` used inside a lambda of `f` is an "invalid reflection";
-   `dealias(^^T)` is valid (the header's `detail::self<T>()`). Separately, `has_identifier(^^T)` is false for a type
-   parameter even where `identifier_of(^^T)` works.
-4. **A function template found through a using-directive.** `substitute(^^construct, ...)` where `construct` is found
-   by `using namespace detail;` gives an invalid reflection; `^^detail::construct` works.
-5. **A consteval call as an argument inside an `expand` lambda.** `e->RegisterEnumValue(n, cstr(script_name(v)), ...)`
-   inside the lambda made the whole `operator>>` an immediate function ("attempt to access run-time storage" for `e`);
-   the same value in a `constexpr` local first works. Not reduced further.
-6. **An unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct game::<unnamed>`
-   with no counterpart in the source (at the line of a class with a `std::string` member); `has_identifier` filters it.
-   Not reproduced in isolation.
-7. **`has_parent(^^std)` is false.** P2996 gives every namespace but the global one a parent; EDG says `std` has none, so
-   a walk up `parent_of` that tests `has_parent` first never reaches `std` itself (`nfcasbind`'s `in_std` compares
-   before it asks).
+1. **Fixed: iterating expansion statements.** `template for` took only a brace list; over a range
+   (`template for (constexpr info m : std::define_static_array(members_of(...)))`, a `constexpr std::array`) it said
+   `expected a "{"`. `statements.c` `check_expansion_statement` now evaluates the range once at compile time
+   (`interpret.c` `interpret_expansion_range`: an array, or a class with `begin`/`end` members traversed with the same
+   iteration plan `reflect_constant_array` uses) and expands over its elements as constants. So every element must be a
+   constant (`template for (auto x : v)` over a run-time `std::vector` is refused as not constant), and a reference
+   declaration binds a copy of the element, not the element in the range. The destructuring form (a `std::tuple`, an
+   aggregate, an array of run-time values) is still refused with `expected a "{"`. `std::meta::expand` keeps working.
+2. **Open: `?:` on class prvalues in a constant evaluation.** `std::string d = b ? std::string("ab") :
+   std::string("cd");` and then growing `d` fails with "attempt to access expired storage". Reduced: a class whose
+   constructor stores `this`-relative pointers (`p = buf`), built by `S d = b ? S('a') : S('b');`, has `d.p == d.buf`,
+   but reading `*d.p` reads expired storage: the arm constructs `d` in place, but the pointer it stores carries the
+   allocation number of a temporary. Assigning in `if`/`else` works.
+3. **Fixed: `^^T` of a type argument written as a splice.** `f<typename[:m:]>()` bound `T` to the splice's typeref,
+   which `identifier_of` and its kin took for an invalid reflection (`dealias(^^T)` was valid). `strip_template_arg`
+   (`il.h`) now sees through a non-dependent splice typeref; `has_identifier(^^T)` is true where `identifier_of` works.
+4. **Fixed: names found through a using-directive or using-declaration.** `^^f` reflected the namespace projection
+   symbol rather than `f` (an invalid reflection; `substitute(^^f, ...)` failed). `scan_reflection_operator` (`expr.c`)
+   reflects the projected entity, so `^^f == ^^ns::f`, and `^^Derived::m == ^^Base::m` for `using Base::m;`.
+5. **Fixed: a consteval call as the argument of another consteval call in a lambda.** `e->reg(cstr(name_of(v)))`
+   (with `name_of` returning a `std::string`, so not a constant on its own) made the lambda an immediate function ("attempt
+   to access run-time storage" for `e`): `consteval_failure` (`exprutil.c`) escalated before it asked whether the call was
+   an argument of an enclosing call. Such a call is now left pending, as in a function that cannot escalate; it does not
+   escalate when the enclosing immediate invocation folds (P2564R3), and still does when it is left unfolded.
+6. **Open: an unnamed class in `members_of` of a namespace.** Once, `members_of(^^game, ...)` listed a `struct
+   game::<unnamed>` with no counterpart in the source (at the line of a class with a `std::string` member);
+   `has_identifier` filters it. Not reproduced in isolation.
+7. **Fixed: `has_parent` of a namespace.** `parent_of_reflection` (`interpret.c`) handled no namespaces, so
+   `has_parent(^^std)` (and of any namespace) was false. A namespace's parent is now its enclosing namespace, and a
+   namespace alias's the namespace it is declared in; the global namespace has none.
 
 And one that is not about reflection, on the gcc backend: in a function template, a lambda that uses a
 `static constexpr const char *n = "E";` of the enclosing function together with another string literal was emitted as C
