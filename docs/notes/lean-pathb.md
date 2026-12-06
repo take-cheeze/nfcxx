@@ -536,6 +536,12 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   slower: the runtime's page bookkeeping keeps allocation sequential; with a page check it was neutral), and
   switching on a comparison's 0/1 directly (more instructions after QBE).
 
+- **`String.push` inline, cleared slots known empty.** A push of an ASCII char onto a string the op owns outright
+  (the slot dies there) with room left stores the byte inline; a shared string, a full one or a wider char takes
+  `leanrt_string_push`. A slot cleared by a move or a release counts as holding nothing until its next definition,
+  so the release before a later write or at a self tail call is skipped. `eval_order_calls.ir`: 3.65G → 3.57G
+  instructions. Tried and dropped: inlining small scalar functions with branches (`isSpace`) at their call sites:
+  the join after the inlined body gave up the deferred projection counts (+0.2G instructions).
 What remains of the gap to Lean AOT on the checker (about 1.7x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).

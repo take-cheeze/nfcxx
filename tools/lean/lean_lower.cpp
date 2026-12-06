@@ -184,7 +184,8 @@ static std::string emit_is_scalar(std::ostream &out, const RegFn &reg, const std
   return b;
 }
 constexpr int kTagSmallNat = 1;
-constexpr int kLeanrtCtorKind = 4;  // LEANRT_CTOR in leanrt.h (heap kind word of a constructor)
+constexpr int kLeanrtCtorKind = 4;
+constexpr int kLeanrtStringKind = 7;  // LEANRT_STRING in leanrt.h  // LEANRT_CTOR in leanrt.h (heap kind word of a constructor)
 // A constructor cell (Ctor in leanrt.c): the count at 0, then one word at 8 holding the kind (bits 0-15), the field
 // count (bits 16-31) and the tag (bits 32-63), then the fields from 16.
 constexpr int kCtorFields = 16;
@@ -1723,7 +1724,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     std::string t = reg();
     out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
     out << "  (store long " << t << " (const long 0))\n";
-    small[(std::size_t)x] = 0;
+    small[(std::size_t)x] = 1;  // holds nothing now: a later release or overwrite has nothing to drop
   };
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
   auto release_slot = [&](long sl, bool known_bound = false) {
@@ -1747,6 +1748,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       locp(sl, p);
       out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
       out << "  (store long " << t << " (const long 0))\n";
+      small[(std::size_t)sl] = 1;
       return;
     }
     if (small[(std::size_t)sl]) return;  // known small on every path here: nothing to release
@@ -1755,7 +1757,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     emit_rc(out, p, false, reg, known_bound);
     out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
     out << "  (store long " << t << " (const long 0))\n";
-    small[(std::size_t)sl] = 0;
+    small[(std::size_t)sl] = 1;  // cleared: holds nothing (every def sets small for its dst again)
   };
   // Slots that die at the arm/op boundary: live before, not live after.
   auto release_dying = [&](const Op &prev, const SlotSet &after) {
@@ -2341,8 +2343,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // Borrowed args, fresh dst (helpers must not retain args without incing).
       // Erased positions get a small-0 dummy (same soundness reason as above).
       dec_before_write(o.dst, o.args);
-      std::string dst = reg(), argp = reg();
+      std::string dst = reg();
       locp(o.dst, dst);
+      std::vector<long> moved_ext;  // argument slots the generic path cleared (moved into the helper)
+      auto emit_generic = [&]() {
+      moved_ext.clear();
+      std::string argp = reg();
       if (o.args.empty()) {
         out << "  (let " << argp << " (ptr (struct \"LO\")) $\"s0\")\n";
       } else {
@@ -2370,12 +2376,85 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
             std::string t = reg();
             out << "  (let " << t << " (ptr long) (offset " << si << " 0))\n";
             out << "  (store long " << t << " (const long 0))\n";
+            moved_ext.push_back(o.args[i]);
           } else {
             emit_rc(out, di, true, reg);
           }
         }
       }
       out << "  (eval (call void &\"" << o.ext << "\" " << dst << " " << argp << "))\n";
+      };
+      // String.push of an ASCII char onto a string this op owns outright (the slot dies here, named once) with
+      // room left: the byte is stored inline (Str in leanrt.c: len at 16, cap at 24, bytes at 32, NUL-terminated).
+      // Anything else (shared, full, not a String, not ASCII) takes the runtime helper.
+      bool push_fast = false;
+      if (o.ext == "leanrt_string_push" && o.args.size() == 2 && o.args[0] >= 0 && o.args[0] < nloc &&
+          o.args[1] >= 0 && o.args[0] != o.args[1] && rc_live && !is_borrowed(o.args[0]) && idx + 1 < lin.size() &&
+          !lin[idx + 1].count(o.args[0]))
+        push_fast = true;
+      if (push_fast) {
+        const std::string sp = reg(), cp = reg(), ws = reg(), wc = reg(), lo = reg(), heap = reg(), nz = reg(), h2 = reg();
+        locp(o.args[0], sp);
+        locp(o.args[1], cp);
+        out << "  (let " << ws << " long (load long " << sp << "))\n";
+        out << "  (let " << wc << " long (load long " << cp << "))\n";
+        out << "  (let " << lo << " long (and long " << ws << " (const long 1)))\n";
+        out << "  (let " << heap << " bool (eq long " << lo << " (const long 0)))\n";
+        out << "  (let " << nz << " bool (ne long " << ws << " (const long 0)))\n";
+        out << "  (let " << h2 << " bool (and bool " << heap << " " << nz << "))\n";
+        out << "  (if " << h2 << " (then\n";
+        const std::string b = reg(), rc = reg(), kp = reg(), kd = reg(), kk = reg(), lp = reg(), len = reg(),
+                          cpp = reg(), cap = reg(), l2 = reg(), c1 = reg(), c2 = reg(), c3 = reg(), c4 = reg(),
+                          c5 = reg(), a1 = reg(), a2 = reg(), a3 = reg(), a4 = reg();
+        out << "  (let " << b << " (ptr long) (i2p (ptr long) " << ws << "))\n";
+        out << "  (let " << rc << " long (load long " << b << "))\n";
+        out << "  (let " << kp << " (ptr long) (offset " << b << " 8))\n";
+        out << "  (let " << kd << " long (load long " << kp << "))\n";
+        out << "  (let " << kk << " long (and long " << kd << " (const long 65535)))\n";
+        out << "  (let " << lp << " (ptr long) (offset " << b << " 16))\n";
+        out << "  (let " << len << " long (load long " << lp << "))\n";
+        out << "  (let " << cpp << " (ptr long) (offset " << b << " 24))\n";
+        out << "  (let " << cap << " long (load long " << cpp << "))\n";
+        out << "  (let " << l2 << " long (wadd long " << len << " (const long 1)))\n";
+        out << "  (let " << c1 << " bool (eq long " << rc << " (const long 1)))\n";
+        out << "  (let " << c2 << " bool (eq long " << kk << " (const long " << kLeanrtStringKind << ")))\n";
+        out << "  (let " << c3 << " bool (lt.s long " << l2 << " " << cap << "))\n";
+        // wc is 2c+1 for a scalar c: odd, and below 257 exactly when c < 128.
+        const std::string wl = reg();
+        out << "  (let " << wl << " long (and long " << wc << " (const long 1)))\n";
+        out << "  (let " << c4 << " bool (ne long " << wl << " (const long 0)))\n";
+        out << "  (let " << c5 << " bool (lt.u long " << wc << " (const long 257)))\n";
+        out << "  (let " << a1 << " bool (and bool " << c1 << " " << c2 << "))\n";
+        out << "  (let " << a2 << " bool (and bool " << c3 << " " << c4 << "))\n";
+        out << "  (let " << a3 << " bool (and bool " << a1 << " " << a2 << "))\n";
+        out << "  (let " << a4 << " bool (and bool " << a3 << " " << c5 << "))\n";
+        out << "  (if " << a4 << " (then\n";
+        const std::string cv = reg(), ch = reg(), bp = reg(), bp1 = reg(), off = reg(), off1 = reg(),
+                          ia = reg();
+        out << "  (let " << cv << " long (cshr long " << wc << " (const long 1)))\n";
+        out << "  (let " << ch << " char (iconv char " << cv << "))\n";
+        out << "  (let " << off << " long (wadd long " << len << " (const long 32)))\n";
+        out << "  (let " << ia << " long (wadd long " << ws << " " << off << "))\n";
+        out << "  (let " << bp << " (ptr char) (i2p (ptr char) " << ia << "))\n";
+        out << "  (store char " << bp << " " << ch << ")\n";
+        out << "  (let " << off1 << " long (wadd long " << ia << " (const long 1)))\n";
+        out << "  (let " << bp1 << " (ptr char) (i2p (ptr char) " << off1 << "))\n";
+        out << "  (store char " << bp1 << " (const char 0))\n";
+        out << "  (store long " << lp << " " << l2 << ")\n";
+        out << "  (store long " << sp << " (const long 0))\n";  // moved into dst (dst may be the same slot)
+        out << "  (store long " << dst << " " << ws << ")\n";
+        out << "  ) (else\n";
+        emit_generic();
+        out << "  ))\n";
+        out << "  ) (else\n";
+        emit_generic();
+        out << "  ))\n";
+      } else {
+        emit_generic();
+      }
+      // A moved argument's slot was cleared on every path (both push paths move the string): it holds nothing.
+      for (long m : moved_ext)
+        if (m >= 0 && m < nloc) small[(std::size_t)m] = 1;
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Ctor) {
       // Heap constructor: {rc, tag, nfields, fields...}; the LO holds the pointer
