@@ -127,6 +127,7 @@ typedef struct MStr {
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
   char inline_buf[MRBBC_STR_INLINE];
 } MStr;
+static void str_reserve(MStr *s, size_t need);
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
@@ -851,19 +852,26 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
   d->fast = (flags & 2) != 0;
 }
 
-static MDef *find_def(MDef *d, const char *name) {
+/* find_def with the name's interned id in *sym, looked up on the first list that needs it (-2 before that), so a walk over
+ * a chain of classes hashes the name once; an empty list needs none. */
+static MDef *find_def_sym(MDef *d, const char *name, long *sym) {
   MDef *e;
-  long sym;
   /* the same static string first (no byte compared), then interned sym id */
+  if (d == NULL) return NULL;
   for (e = d; e != NULL; e = e->next) {
     if (e->name == name) return e;
   }
-  sym = intern_lookup(name);
-  if (sym < 0) return NULL;
+  if (*sym == -2) *sym = intern_lookup(name);
+  if (*sym < 0) return NULL;
   for (; d != NULL; d = d->next) {
-    if (d->sym == sym) return d;
+    if (d->sym == *sym) return d;
   }
   return NULL;
+}
+
+static MDef *find_def(MDef *d, const char *name) {
+  long sym = -2;
+  return find_def_sym(d, name, &sym);
 }
 
 /* A count outside min..max is mruby's ArgumentError, whose message names the required count only (vm.c's ENTER gives
@@ -897,12 +905,12 @@ static MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 
 /* The method of the name in the modules c includes (mrbbc_include): the last included first, each module before the modules it
  * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...). where gets the module it is found in. */
-static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
+static MDef *find_in_incs_sym(MClass *c, const char *name, MClass **where, long *sym) {
   long i;
   for (i = c->ninc; i-- > 0;) {
     MClass *m = c->incs[i];
-    MDef *d = find_def(m->defs, name);
-    if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, &m);
+    MDef *d = find_def_sym(m->defs, name, sym);
+    if (d == NULL && m->ninc != 0) d = find_in_incs_sym(m, name, &m, sym);
     if (d != NULL) {
       if (where != NULL) *where = m;
       return d;
@@ -911,16 +919,22 @@ static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
   return NULL;
 }
 
+static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
+  long sym = -2;
+  return find_in_incs_sym(c, name, where, &sym);
+}
+
 /* The first method of the name on c, the modules it includes, or its superclasses (every chain ends at Object). where gets the
  * class (or module) it is found in. */
 static MDef *find_chain_walk(MClass *c, const char *name, MClass **where) {
+  long sym = -2;
   for (; c != NULL; c = c->super) {
-    MDef *d = find_def(c->defs, name);
+    MDef *d = find_def_sym(c->defs, name, &sym);
     if (d != NULL) {
       if (where != NULL) *where = c;
       return d;
     }
-    if (c->ninc != 0 && (d = find_in_incs(c, name, where)) != NULL) return d;
+    if (c->ninc != 0 && (d = find_in_incs_sym(c, name, where, &sym)) != NULL) return d;
   }
   return NULL;
 }
@@ -3558,10 +3572,19 @@ void mrbbc_splat(MV *dst, const MV *v) {
   *dst = out;
 }
 
-/* ARYCAT: dst is an array to which the splat of src is appended, or the splat itself when dst is nil. */
+/* ARYCAT: dst is an array to which the splat of src is appended, or the splat itself when dst is nil. An Array src is
+ * appended from its own items (its length taken first, so `a` appended to itself doubles it), not from a copy. */
 void mrbbc_ary_cat(MV *dst, const MV *src) {
   MV s;
-  long k;
+  long k, n;
+  if (tag_of(dst) != MRBBC_NIL && tag_of(src) == MRBBC_ARY) {
+    if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+    check_mutable(dst);
+    n = ary_of(src)->len;
+    ary_reserve(ary_of(dst), ary_of(dst)->len + n);
+    for (k = 0; k < n && k < ary_of(src)->len; k++) mrbbc_ary_push(dst, &ary_of(src)->items[k]);
+    return;
+  }
   mrbbc_splat(&s, src);
   if (tag_of(dst) == MRBBC_NIL) {
     *dst = s;
@@ -3570,6 +3593,16 @@ void mrbbc_ary_cat(MV *dst, const MV *src) {
   if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
   check_mutable(dst);
   for (k = 0; k < ary_of(&s)->len; k++) mrbbc_ary_push(dst, &ary_of(&s)->items[k]);
+}
+
+/* ARYCAT whose result only a send of the send family reads (mrbbc_send_splat copies the elements out before the method
+ * runs, and mrbbc_splat_shift only reads them): an Array splatted alone is the array itself, not a copy. */
+void mrbbc_ary_cat_arg(MV *dst, const MV *src) {
+  if (tag_of(dst) == MRBBC_NIL && tag_of(src) == MRBBC_ARY) {
+    *dst = *src;
+    return;
+  }
+  mrbbc_ary_cat(dst, src);
 }
 
 void mrbbc_ary_cat_array(MV *dst, const MV *src) {
@@ -8551,7 +8584,10 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
       /* include? takes one argument on each receiver that has it (a Module's too); fetch and delete on Array and Hash */
       {MRBBC_STR, "include?", 1, 1},   {MRBBC_ARY, "include?", 1, 1},   {MRBBC_HASH, "include?", 1, 1},
       {MRBBC_RANGE, "include?", 1, 1}, {MRBBC_CLS, "include?", 1, 1},   {MRBBC_ARY, "fetch", 1, 2},
-      {MRBBC_HASH, "fetch", 1, 2},     {MRBBC_ARY, "delete", 1, 1},     {MRBBC_HASH, "delete", 1, 1}};
+      {MRBBC_HASH, "fetch", 1, 2},     {MRBBC_ARY, "delete", 1, 1},     {MRBBC_HASH, "delete", 1, 1},
+      /* Hash#key takes the value, Module#ancestors nothing, and truncate at most the digits */
+      {MRBBC_HASH, "key", 1, 1},       {MRBBC_CLS, "ancestors", 0, 0},  {MRBBC_INT, "truncate", 0, 1},
+      {MRBBC_FLT, "truncate", 0, 1},   {MRBBC_BIG, "truncate", 0, 1}};
   size_t k;
   for (k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {
     char msg[96];
@@ -11702,6 +11738,7 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   o->sdefs = NULL;
   set_obj(&roots[3], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[3], "file_data", &roots[2]);
+  mrbbc_setiv(&roots[3], "file_whole", &roots[2]);  /* the whole content, which rewind reads again */
   mrbbc_setiv(&roots[3], "@path", &roots[0]);
   if (tag_of(blk) != MRBBC_BLK) {
     /* File.open(path[, "r" | "rb"]) without a block: the IO itself, open (the file is already read and closed) */
@@ -11849,8 +11886,47 @@ static int stream_append(MV *dst, const MV *recv, const MV *value) {
   return 1;
 }
 
+/* IO#close, IO#closed? and IO#rewind (no argument): a File.open's IO is closed (a read or a write after it is IOError; close
+ * again is nil, as CRuby's), or a reading one's content is all there to read again (rewind gives 0; a writing one's is not
+ * lowered); a standard stream is never closed (closing or rewinding one is not lowered), and any other receiver has none
+ * of them. */
+static void host_close(MV *dst, const MV *io, const char *name) {
+  int closing = strcmp(name, "close") == 0;
+  if (host_stream_fd(io) >= 0) {
+    if (strcmp(name, "closed?") != 0) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "%s of a standard stream is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    *dst = bool_value(0);
+    return;
+  }
+  if (tag_of(io) != MRBBC_OBJ || !ivar_defined(io, "file_data")) no_method(name, io);
+  if (strcmp(name, "rewind") == 0) {
+    MV state;
+    mrbbc_getiv(&state, io, "file_closed");
+    if (tag_of(&state) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+    if (!ivar_defined(io, "file_whole")) mrbbc_raise("NotImplementedError", "rewind of a writing File is not lowered yet");
+    mrbbc_getiv(&state, io, "file_whole");
+    mrbbc_setiv(io, "file_data", &state);
+    *dst = int_value(0);
+  } else if (closing) {
+    MV closed = bool_value(1);
+    mrbbc_setiv(io, "file_closed", &closed);
+    *dst = nil_value();
+  } else {
+    MV closed;
+    mrbbc_getiv(&closed, io, "file_closed");
+    *dst = bool_value(tag_of(&closed) == MRBBC_TRUE);
+  }
+}
+
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   int fd = host_stream_fd(&argv[0]);
+  if (argc == 0 && (strcmp(name, "close") == 0 || strcmp(name, "closed?") == 0 || strcmp(name, "rewind") == 0)) {
+    host_close(dst, &argv[0], name);
+    return;
+  }
   if (fd >= 0 && strcmp(name, "read") != 0) {
     stream_send(dst, fd, argv, argc, name);
     return;
@@ -13479,19 +13555,7 @@ void mrbbc_str_resize(MV *s, long n) {
   check_mutable(s);
   st = str_of(s);
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
-  if ((size_t)n + 1 > st->cap) {
-    char *q;
-    if (st->p == st->inline_buf) {
-      q = alloc((size_t)n + 1);
-      memcpy(q, st->inline_buf, (size_t)st->len + 1);
-    } else {
-      q = realloc(st->p, (size_t)n + 1);
-      if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    }
-    st->p = q;
-    st->cap = (size_t)n + 1;
-    gc_grow(st, st->cap);
-  }
+  str_reserve(st, (size_t)n + 1); /* doubles the capacity, and counts only the bytes added (appends are amortized) */
   if (n > st->len) memset(st->p + st->len, 0, (size_t)(n - st->len));
   st->len = n;
   st->p[n] = '\0';
@@ -14807,6 +14871,333 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     case MRBBC_X_CPX_POLAR:
     case MRBBC_X_CPX_RECT:
       cpx_class_new(dst, recv, args, nargs, which == MRBBC_X_CPX_POLAR);
+      return;
+    default:
+      mrbbc_raise("NotImplementedError", "this method is not lowered yet");
+  }
+}
+
+/* ---- the builtins of mrbbc_core_more (the Discourse census's mruby core names) ---- */
+
+/* What CRuby's failed comparison names for an operand (rb_cmperr): nil, true, false, an Integer, a Symbol or a Float by its
+ * inspect, anything else by its class. */
+static void cmp_fail(const MV *a, const MV *b) __attribute__((noreturn));
+static void cmp_fail(const MV *a, const MV *b) {
+  char msg[200];
+  Buf o = BUF_INIT;
+  if (tag_of(b) == MRBBC_NIL || tag_of(b) == MRBBC_TRUE || tag_of(b) == MRBBC_FALSE || tag_of(b) == MRBBC_INT ||
+      tag_of(b) == MRBBC_SYM || tag_of(b) == MRBBC_FLT)
+    inspect_value(&o, b);
+  else
+    buf_str(&o, class_name(b));
+  snprintf(msg, sizeof msg, "comparison of %s with %.*s failed", class_name(a), (int)(o.n < 120 ? o.n : 120), o.p ? o.p : "");
+  buf_release(&o);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+/* a <=> b for clamp's operands: Integers and Floats with each other, Strings with Strings (bytewise); any other pair, or a
+ * NaN, is CRuby's failed comparison. */
+static int clamp_cmp(const MV *a, const MV *b) {
+  if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) && (tag_of(b) == MRBBC_INT || tag_of(b) == MRBBC_FLT)) {
+    if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b);
+    {
+      double x = tag_of(a) == MRBBC_INT ? (double)int_of(a) : flt_of(a);
+      double y = tag_of(b) == MRBBC_INT ? (double)int_of(b) : flt_of(b);
+      if (isnan(x) || isnan(y)) cmp_fail(a, b);
+      return x < y ? -1 : x > y;
+    }
+  }
+  if (tag_of(a) == MRBBC_STR && tag_of(b) == MRBBC_STR) {
+    const MStr *x = str_of(a), *y = str_of(b);
+    long n = x->len < y->len ? x->len : y->len;
+    int c = n > 0 ? memcmp(x->p, y->p, (size_t)n) : 0;
+    if (c != 0) return c < 0 ? -1 : 1;
+    return x->len < y->len ? -1 : x->len > y->len;
+  }
+  cmp_fail(a, b);
+}
+
+/* Comparable#clamp(min, max) and clamp(range) of an Integer, a Float or a String (cmp_clamp in CRuby's compar.c): nil is
+ * no bound; an exclusive Range with an end is an ArgumentError. */
+static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
+  MV lo, hi;
+  int c;
+  if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "clamp of an object is not lowered yet");
+  if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT && tag_of(recv) != MRBBC_STR) no_method("clamp", recv);
+  if (nargs == 1) {
+    const MRange *r;
+    if (tag_of(&args[0]) != MRBBC_RANGE) {
+      char msg[160];
+      const char *name = tag_of(&args[0]) == MRBBC_NIL ? "nil" : tag_of(&args[0]) == MRBBC_TRUE ? "true"
+                       : tag_of(&args[0]) == MRBBC_FALSE ? "false" : class_name(&args[0]);
+      snprintf(msg, sizeof msg, "wrong argument type %s (expected Range)", name);
+      mrbbc_raise("TypeError", msg);
+    }
+    r = (const MRange *)ptr_of(&args[0]);
+    lo = r->first;
+    hi = r->last;
+    if (tag_of(&hi) != MRBBC_NIL && r->exclude) mrbbc_raise("ArgumentError", "cannot clamp with an exclusive range");
+  } else if (nargs == 2) {
+    lo = args[0];
+    hi = args[1];
+  } else {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", nargs);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (tag_of(&lo) != MRBBC_NIL && tag_of(&hi) != MRBBC_NIL && clamp_cmp(&lo, &hi) > 0)
+    mrbbc_raise("ArgumentError", "min argument must be less than or equal to max argument");
+  if (tag_of(&lo) != MRBBC_NIL) {
+    c = clamp_cmp(recv, &lo);
+    if (c == 0) {
+      *dst = *recv;
+      return;
+    }
+    if (c < 0) {
+      *dst = lo;
+      return;
+    }
+  }
+  if (tag_of(&hi) != MRBBC_NIL && clamp_cmp(recv, &hi) > 0) {
+    *dst = hi;
+    return;
+  }
+  *dst = *recv;
+}
+
+/* the digits argument of truncate (NUM2INT: an Integer, or a Float truncated), bounded so that no power overflows */
+static long digits_arg(const MV *v) {
+  int64_t d;
+  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
+  if (tag_of(v) != MRBBC_INT && tag_of(v) != MRBBC_FLT) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer",
+             tag_of(v) == MRBBC_TRUE ? "true" : tag_of(v) == MRBBC_FALSE ? "false" : class_name(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  d = int_arg(v);
+  return d > 4000 ? 4000 : d < -4000 ? -4000 : (long)d;
+}
+
+/* An Integer truncated to nd (< 0) digits: toward zero to a multiple of 10 ** -nd, 0 past 18 digits (rb_int_truncate) */
+static MV int_truncate_digits(int64_t x, long nd) {
+  uint64_t ux, y = 1;
+  int neg = x < 0, i;
+  if (-nd >= 19) return int_value(0);
+  for (i = 0; i < -nd; i++) y *= 10;
+  ux = neg ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+  ux = ux / y * y;
+  return int_value(neg ? (int64_t)((uint64_t)0 - ux) : (int64_t)ux);
+}
+
+/* Integer#truncate(ndigits) and Float#truncate(ndigits) (CRuby's int_truncate and flo_truncate: a Float's is its floor when
+ * positive and its ceil when negative, to ndigits decimal places, with rb_float_floor's and rb_float_ceil's correction of
+ * the scaled product and their checks of a precision the Float already has or cannot reach) */
+static void core_truncate(MV *dst, const MV *recv, const MV *digits) {
+  long nd = digits_arg(digits);
+  double number, f, mul, res;
+  int binexp, neg;
+  if (tag_of(recv) == MRBBC_INT) {
+    *dst = nd >= 0 ? *recv : int_truncate_digits(int_of(recv), nd);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_BIG) {
+    if (nd >= 0) {
+      *dst = *recv;
+      return;
+    }
+    mrbbc_raise("NotImplementedError", "truncate of a Bignum to negative digits is not lowered yet");
+  }
+  if (tag_of(recv) != MRBBC_FLT) no_method("truncate", recv);
+  number = flt_of(recv);
+  neg = signbit(number) != 0;
+  if (nd <= 0) {
+    MV i = flo_to_int(number);
+    *dst = nd == 0 ? i : int_truncate_digits(int_of(&i), nd);
+    return;
+  }
+  if (number == 0.0 || !isfinite(number)) {
+    *dst = *recv;
+    return;
+  }
+  frexp(number, &binexp);
+  /* float_round_overflow: the Float has no more digits than ndigits; float_round_underflow: all of them are cut */
+  if (nd >= (DBL_DIG + 2) - (binexp > 0 ? binexp / 4 : binexp / 3 - 1)) {
+    *dst = *recv;
+    return;
+  }
+  if (nd < -(binexp > 0 ? binexp / 3 + 1 : binexp / 4)) {
+    *dst = flt_value(neg ? -0.0 : 0.0);
+    return;
+  }
+  f = pow(10, (double)nd);
+  if (!neg) {
+    mul = floor(number * f);
+    res = (mul + 1) / f;
+    if (res > number) res = mul / f;
+  } else {
+    mul = ceil(number * f);
+    res = (mul - 1) / f;
+    if (res < number) res = mul / f;
+  }
+  *dst = flt_value(res);
+}
+
+/* Array#select!, keep_if and filter!, and Hash#select!, keep_if and filter! with a block: the entries the block is falsy
+ * for are removed in place; select! and filter! give nil when none was, keep_if the receiver. A break keeps the entries
+ * not visited yet. */
+static void core_keep(MV *dst, const MV *recv, const MV *blk, int which) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i, w = 0;
+  int stop = 0, hash = tag_of(recv) == MRBBC_HASH;
+  const char *name = which == MRBBC_CM_KEEP_IF ? "keep_if" : which == MRBBC_CM_FILTER_BANG ? "filter!" : "select!";
+  if (!hash && tag_of(recv) != MRBBC_ARY) no_method(name, recv);
+  iter_block_check(blk);
+  check_mutable(recv);
+  mrbbc_gc_enter(&frame, roots, 8);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[4] = nil_value(); /* argv[0] of a yield: the receiver slot; argv[1], argv[2]: roots[5], roots[6] */
+  for (i = 0; i < (hash ? hash_of(&roots[0])->len : ary_of(&roots[0])->len); i++) {
+    if (hash) {
+      MHash *h;
+      roots[5] = hash_of(&roots[0])->keys[i];
+      roots[6] = hash_of(&roots[0])->vals[i];
+      mrbbc_yield(&roots[3], &roots[1], &roots[4], 2);
+      if (mrbbc_unwinding()) {
+        stop = 1;
+        break;
+      }
+      h = hash_of(&roots[0]);
+      if (mrbbc_truthy_ptr(&roots[3])) {
+        if (w != i) {
+          hash_dirty(h);
+          h->keys[w] = h->keys[i];
+          h->vals[w] = h->vals[i];
+        }
+        w++;
+      }
+    } else {
+      roots[5] = ary_of(&roots[0])->items[i];
+      mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+      if (mrbbc_unwinding()) {
+        stop = 1;
+        break;
+      }
+      if (mrbbc_truthy_ptr(&roots[3])) ary_of(&roots[0])->items[w++] = roots[5];
+    }
+  }
+  if (hash) {
+    MHash *h = hash_of(&roots[0]);
+    long removed = i - w;
+    if (removed != 0) {
+      hash_dirty(h);
+      for (; i < h->len; i++, w++) {
+        h->keys[w] = h->keys[i];
+        h->vals[w] = h->vals[i];
+      }
+      h->len = w;
+    }
+    *dst = removed == 0 && which != MRBBC_CM_KEEP_IF && !stop ? nil_value() : roots[0];
+  } else {
+    MAry *a = ary_of(&roots[0]);
+    long removed = i - w;
+    if (removed != 0) {
+      for (; i < a->len; i++, w++) a->items[w] = a->items[i];
+      a->len = w;
+    }
+    *dst = removed == 0 && which != MRBBC_CM_KEEP_IF && !stop ? nil_value() : roots[0];
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* The census's builtins of mruby core, by code (enum mrbbc_core_more; args are R[a+1] on, nargs their count, blk the block
+ * or nil): Exception#backtrace and exception, reverse_each without a block, Comparable#clamp, Integer#truncate and
+ * Float#truncate with digits, and select!, keep_if and filter! of an Array or a Hash with a block. */
+void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
+  switch (which) {
+    case MRBBC_CM_BACKTRACE: {
+      /* Exception#backtrace: every exception object the runtime makes is a raised one (mrbbc_rescue_class; Exception.new
+       * is not lowered), and the runtime keeps no locations, so the backtrace is one String, the program's name: the
+       * stand-in for "file:line" that an uncaught error prints too */
+      MV line;
+      int mark;
+      if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("backtrace", recv);
+      line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+      mark = gc_protect(&line);
+      *dst = new_ary_value(1);
+      mrbbc_ary_push(dst, &line);
+      gc_unprotect(mark);
+      return;
+    }
+    case MRBBC_CM_EXCEPTION: {
+      /* Exception#exception: itself without an argument (or with itself); with a message, a clone whose message it is
+       * (exc_exception) */
+      if (tag_of(recv) == MRBBC_CLS && exception_class(cls_of(recv)))
+        mrbbc_raise("NotImplementedError", "exception object construction is not lowered yet");
+      if (tag_of(recv) != MRBBC_OBJ || !exception_class(obj_of(recv)->cls)) no_method("exception", recv);
+      if (nargs > 1) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
+        mrbbc_raise("ArgumentError", msg);
+      }
+      if (nargs == 0 || same_value(&args[0], recv)) {
+        *dst = *recv;
+        return;
+      }
+      if (tag_of(&args[0]) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+      {
+        MV roots[2];
+        MrbbcGCFrame frame;
+        mrbbc_gc_enter(&frame, roots, 2);
+        roots[0] = args[0];
+        mrbbc_send0(&roots[1], recv, MRBBC_M_CLONE);
+        if (!mrbbc_unwinding()) mrbbc_setiv(&roots[1], "mesg", &roots[0]);
+        *dst = roots[1];
+        mrbbc_gc_leave(&frame);
+      }
+      return;
+    }
+    case MRBBC_CM_REVERSE_EACH: {
+      /* reverse_each without a block: the elements of an Array (a Hash's [key, value] pairs) from the last to the first, as
+       * an Array (the Enumerator's to_a, as the other blockless iterators here are) */
+      MV roots[2];
+      MrbbcGCFrame frame;
+      long i, n;
+      if (tag_of(recv) == MRBBC_RANGE) mrbbc_raise("NotImplementedError", "reverse_each of a Range without a block is not lowered yet");
+      if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method("reverse_each", recv);
+      mrbbc_gc_enter(&frame, roots, 2);
+      roots[0] = *recv;
+      n = tag_of(recv) == MRBBC_ARY ? ary_of(recv)->len : hash_of(recv)->len;
+      *dst = new_ary_value(n);
+      roots[1] = *dst;
+      for (i = n - 1; i >= 0; i--) {
+        if (tag_of(&roots[0]) == MRBBC_ARY) {
+          mrbbc_ary_push(&roots[1], &ary_of(&roots[0])->items[i]);
+        } else {
+          MV pair = new_ary_value(2);
+          int mark = gc_protect(&pair);
+          mrbbc_ary_push(&pair, &hash_of(&roots[0])->keys[i]);
+          mrbbc_ary_push(&pair, &hash_of(&roots[0])->vals[i]);
+          mrbbc_ary_push(&roots[1], &pair);
+          gc_unprotect(mark);
+        }
+      }
+      *dst = roots[1];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    case MRBBC_CM_CLAMP:
+      core_clamp(dst, recv, args, nargs);
+      return;
+    case MRBBC_CM_TRUNCATE:
+      core_truncate(dst, recv, &args[0]);
+      return;
+    case MRBBC_CM_SELECT_BANG:
+    case MRBBC_CM_KEEP_IF:
+    case MRBBC_CM_FILTER_BANG:
+      core_keep(dst, recv, blk, which);
       return;
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
