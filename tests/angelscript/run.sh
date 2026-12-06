@@ -8,8 +8,10 @@
 # std::initializer_list, std::span and std::vector constructors), behaviors.cpp (script classes implementing C++
 # interfaces), containers.cpp (container data members, std::array, std::span parameters, maps as the dictionary add-on,
 # std::optional handles), pointers.cpp (pointer parameters to value types, conversions on free operators, constructors
-# and factories, a virtual base's postfix operators, wide enums, a reference type's opAssign) and kinds.cpp (scoped and
-# nohandle reference types, weak references through the weakref add-on) are built with nfcxx -std=c++26 -freflection once
+# and factories, a virtual base's postfix operators, wide enums, a reference type's opAssign), kinds.cpp (scoped and
+# nohandle reference types, weak references through the weakref add-on) and conversions.cpp (functions, operators,
+# constructors and factories not called when an argument does not convert; containers and pointers to value types in
+# callbacks) are built with nfcxx -std=c++26 -freflection once
 # per backend, run, and their output compared with expected.txt and <name>.expected.txt. Each is built twice per backend:
 # with native calls against libangelscript.a, and with -DAS_MAX_PORTABILITY (every registration through the generic
 # calling convention) against libangelscript-portable.a, which has no native calls, so a registration that is not generic
@@ -29,7 +31,7 @@ for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds; do
+  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
     addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
