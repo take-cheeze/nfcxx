@@ -2548,10 +2548,14 @@ class Fn {
       if (cn && cn->is("NAME") && !is_relative_class(cn->str("name"))) {
         // no autoload for instanceof: an undeclared class is no object's
         r = call_int("phprt_instanceof_name", {P(val), cstr_ptr(resolve_class(*cn))});
-      } else {
+      } else if (cn && cn->is("NAME")) {
         int kind;
         std::string c = class_ref(e.get("class"), kind);
         r = call_int("phprt_instanceof", {P(val), c});
+      } else {
+        // $x instanceof $name: an object's class, or a class name looked up without autoloading
+        int cv = expr(e.get("class"));
+        r = call_int("phprt_instanceof_dyn", {P(val), P(cv)});
       }
       int t = tmp();
       call("phprt_set_bool", {P(t), r});

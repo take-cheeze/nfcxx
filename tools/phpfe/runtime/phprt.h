@@ -296,6 +296,7 @@ void phprt_cconst(PV *dst, PClass *cls, const char *name, PClass *scope);
 int phprt_instanceof(const PV *v, PClass *cls);
 /* instanceof NAME with a class that may not exist (false then). */
 int phprt_instanceof_name(const PV *v, const char *name);
+int phprt_instanceof_dyn(const PV *v, const PV *cls);
 void phprt_clone(PV *dst, const PV *v, PClass *scope);
 
 /* ---------------------------------------------------------------- exceptions */

@@ -1615,6 +1615,13 @@ int phprt_instanceof(const PV *v, PClass *cls) {
   return x->tag == PHP_OBJECT && instance_of_class(obj(x)->cls, cls);
 }
 
+int phprt_instanceof_dyn(const PV *v, const PV *cls) {
+  const PV *c = deref(cls);
+  if (c->tag == PHP_OBJECT) return phprt_instanceof(v, obj(c)->cls);
+  if (c->tag != PHP_STRING) phprt_fatal("Error", "Class name must be a valid object or a string");
+  return phprt_instanceof_name(v, str(c)->s);
+}
+
 int phprt_instanceof_name(const PV *v, const char *name) {
   const PV *x = deref(v);
   if (x->tag != PHP_OBJECT) return 0;

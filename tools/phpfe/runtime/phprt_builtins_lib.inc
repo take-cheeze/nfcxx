@@ -804,6 +804,7 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       int64_t i = h->len - 1;
       while (i >= 0 && h->s[i] != c) i--;
       if (i < 0) set_bool(r, 0);
+      else if (nargs > 2 && phprt_truthy(&args[2])) set_pstr(r, new_str(h->s, i));
       else set_pstr(r, new_str(h->s + i, h->len - i));
       return 1;
     }

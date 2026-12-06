@@ -39,8 +39,8 @@ rewind($f);
 var_dump(fgetcsv($f), fgetcsv($f), fgetcsv($f));
 echo fstat($f)['size'], "\n";
 var_dump(flock($f, LOCK_EX), fnmatch("*.php", "a.php"), fnmatch("*.php", "a.txt"));
-$m = stream_get_meta_data(STDIN);
-echo $m['uri'], " ", $m['mode'], "\n";
+$m = stream_get_meta_data($f);
+echo $m['mode'], " ", var_export($m['seekable'], true), " ", $m['wrapper_type'], "\n";
 $st = stat(__FILE__);
 var_dump($st['size'] === filesize(__FILE__), $st[7] === $st['size']);
 // processes

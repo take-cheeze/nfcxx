@@ -114,7 +114,17 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       fclose(f);
       PStr *all = buf_str(&b);
       if (id == B_FILE_GET_CONTENTS) {
-        set_pstr(r, all);
+        int64_t off = nargs > 3 ? get_long(deref(&args[3])) : 0;
+        if (off < 0) off += all->len;
+        if (off < 0 || off > all->len) {
+          warnf("file_get_contents(): Failed to seek to position %lld in the stream", (long long)off);
+          set_bool(r, 0);
+          return 1;
+        }
+        int64_t len = nargs > 4 && deref(&args[4])->tag != PHP_NULL ? get_long(deref(&args[4])) : all->len - off;
+        if (len < 0) fatalf("ValueError", "file_get_contents(): Argument #5 ($length) must be greater than or equal to 0");
+        if (off + len > all->len) len = all->len - off;
+        set_pstr(r, off == 0 && len == all->len ? all : new_str(all->s + off, len));
         return 1;
       }
       int64_t flags = nargs > 1 ? get_long(deref(&args[1])) : 0;

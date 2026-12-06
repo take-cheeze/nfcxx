@@ -25,3 +25,9 @@ echo Suit::Hearts->value, " ", Suit::Wild->name, " ", Suit::Name, " ", Suit::fro
 interface HasC { const C = Later::X . "!"; }
 class Impl implements HasC {}
 echo Impl::C, "\n";
+// instanceof a class named at run time: an undeclared name is no object's class (and is not autoloaded)
+spl_autoload_register(function ($c) { echo "autoload $c\n"; });
+$o = new Impl;
+foreach (["view", "HasC", "Impl", "PolyBase"] as $t) var_dump($o instanceof $t);
+$k = new Impl;
+var_dump($o instanceof $k);

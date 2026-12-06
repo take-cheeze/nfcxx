@@ -1259,7 +1259,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       int std = s->fp == stdin || s->fp == stdout || s->fp == stderr;
       set_pstr(arr_set_cstr(a, "wrapper_type"), cstr(std ? "PHP" : "plainfile"));
       set_pstr(arr_set_cstr(a, "stream_type"), cstr("STDIO"));
-      set_pstr(arr_set_cstr(a, "mode"), cstr(s->fp == stdin ? "rb" : std ? "wb" : "r+"));
+      set_pstr(arr_set_cstr(a, "mode"), cstr(s->fp == stdin ? "rb" : std ? "wb" : "r+b"));
       set_long(arr_set_cstr(a, "unread_bytes"), 0);
       set_bool(arr_set_cstr(a, "seekable"), !std);
       set_pstr(arr_set_cstr(a, "uri"), cstr(s->fp == stdin ? "php://stdin" : s->fp == stdout ? "php://stdout" : s->fp == stderr ? "php://stderr" : ""));

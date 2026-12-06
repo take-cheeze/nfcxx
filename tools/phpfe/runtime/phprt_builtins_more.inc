@@ -323,7 +323,28 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     case B_IS_CALLABLE: {
       PCall c;
       extern int resolve_callable_quiet(PCall *c, const PV *callable, PClass *scope);
-      set_bool(r, resolve_callable_quiet(&c, &args[0], phprt_scope));
+      const PV *v = deref(&args[0]);
+      int syntax_only = nargs > 1 && phprt_truthy(&args[1]);
+      int ok = syntax_only ? (v->tag == PHP_STRING || v->tag == PHP_OBJECT ||
+                              (v->tag == PHP_ARRAY && arr(v)->n == 2))
+                           : resolve_callable_quiet(&c, &args[0], phprt_scope);
+      if (nargs > 2) {
+        PStr *nm;
+        if (v->tag == PHP_STRING) nm = str(v);
+        else if (v->tag == PHP_OBJECT) {
+          char b[512];
+          snprintf(b, sizeof b, "%s::__invoke", obj(v)->cls->name->s);
+          nm = cstr(b);
+        } else if (v->tag == PHP_ARRAY && arr(v)->n == 2) {
+          const PV *o = deref(&arr(v)->vals[0]);
+          char b[512];
+          snprintf(b, sizeof b, "%s::%s", o->tag == PHP_OBJECT ? obj(o)->cls->name->s : to_str(o)->s,
+                   to_str(deref(&arr(v)->vals[1]))->s);
+          nm = cstr(b);
+        } else nm = cstr(v->tag == PHP_ARRAY ? "Array" : to_str(v)->s);
+        set_pstr(W(&args[2]), nm);
+      }
+      set_bool(r, ok);
       return 1;
     }
     case B_FUNCTION_EXISTS: {
@@ -666,6 +687,7 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       } else {
         set_pstr(r, str_replace_one(to_str(subject), search, replace, &count));
       }
+      if (nargs > 3) set_long(W(&args[3]), count);
       return 1;
     }
     case B_UCWORDS: {
@@ -700,8 +722,16 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     case B_SUBSTR_COUNT: {
       PStr *h = to_str(&args[0]), *n = to_str(&args[1]);
       if (n->len == 0) phprt_fatal("ValueError", "substr_count(): Argument #2 ($needle) cannot be empty");
-      int64_t c = 0;
-      for (int64_t i = 0; i + n->len <= h->len;) {
+      int64_t c = 0, off = nargs > 2 ? get_long(deref(&args[2])) : 0;
+      if (off < 0) off += h->len;
+      if (off < 0 || off > h->len) phprt_fatal("ValueError", "substr_count(): Argument #3 ($offset) must be contained in argument #1 ($haystack)");
+      int64_t end = h->len;
+      if (nargs > 3 && deref(&args[3])->tag != PHP_NULL) {
+        int64_t l = get_long(deref(&args[3]));
+        end = l < 0 ? h->len + l : off + l;
+        if (end < off || end > h->len) phprt_fatal("ValueError", "substr_count(): Argument #4 ($length) must be contained in argument #1 ($haystack)");
+      }
+      for (int64_t i = off; i + n->len <= end;) {
         if (memcmp(h->s + i, n->s, (size_t)n->len) == 0) {
           c++;
           i += n->len;
@@ -714,8 +744,12 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_STRRPOS: {
       PStr *h = to_str(&args[0]), *n = to_str(&args[1]);
+      int64_t off = nargs > 2 ? get_long(deref(&args[2])) : 0, lo = 0, hi = h->len - n->len;
+      if (off > h->len || -off > h->len) phprt_fatal("ValueError", "strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)");
+      if (off >= 0) lo = off;
+      else if (h->len + off < hi + 0) hi = h->len + off < h->len - n->len ? h->len + off : h->len - n->len;
       set_bool(r, 0);
-      for (int64_t i = h->len - n->len; i >= 0; i--)
+      for (int64_t i = hi; i >= lo; i--)
         if (memcmp(h->s + i, n->s, (size_t)n->len) == 0) {
           set_long(r, i);
           break;

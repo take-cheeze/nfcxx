@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include "phprt_int.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -1781,6 +1782,30 @@ static PArr *ref_array(PV *v, const char *fn) {
   return separate(t);
 }
 
+static int natcmp(PStr *a, PStr *b, int fold);
+/* sort()'s FLAGS: SORT_REGULAR 0, SORT_NUMERIC 1, SORT_STRING 2, SORT_NATURAL 6; | SORT_FLAG_CASE 8 */
+static int sort_flags;
+
+static int flag_compare(const PV *a, const PV *b) {
+  int kind = sort_flags & ~8, fold = sort_flags & 8;
+  if (kind == 0) return compare(a, b);
+  if (kind == 1) {
+    double x = get_double(deref(a)), y = get_double(deref(b));
+    return x < y ? -1 : x > y;
+  }
+  PStr *x = to_str(deref(a)), *y = to_str(deref(b));
+  if (kind == 6) return natcmp(x, y, fold);
+  int64_t n = x->len < y->len ? x->len : y->len;
+  int c = 0;
+  for (int64_t i = 0; i < n && !c; i++) {
+    int p = (unsigned char)x->s[i], q = (unsigned char)y->s[i];
+    if (fold) { p = tolower(p); q = tolower(q); }
+    c = p - q;
+  }
+  if (!c) c = x->len < y->len ? -1 : x->len > y->len;
+  return c < 0 ? -1 : c > 0;
+}
+
 static void stable_sort(PV *v, int64_t n, int reverse) {
   if (n < 2) return;
   PV *tmp = xalloc(sizeof(PV) * (size_t)n);
@@ -1789,7 +1814,7 @@ static void stable_sort(PV *v, int64_t n, int reverse) {
       int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
       int64_t i = lo, j = mid, k = lo;
       while (i < mid && j < hi) {
-        int c = compare(&v[i], &v[j]);
+        int c = flag_compare(&v[i], &v[j]);
         if (reverse) c = -c;
         tmp[k++] = c <= 0 ? v[i++] : v[j++];
       }
@@ -1893,6 +1918,24 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       }
       if (a->tag != PHP_ARRAY)
         fatalf("TypeError", "count(): Argument #1 ($value) must be of type Countable|array, %s given", type_name(a));
+      if (nargs > 1 && get_long(&args[1]) == 1) {
+        /* COUNT_RECURSIVE: the elements of the nested arrays too */
+        PArr *stack[64];
+        int sp = 0;
+        int64_t n = 0;
+        stack[sp++] = arr(a);
+        while (sp) {
+          PArr *x = stack[--sp];
+          for (int64_t e = 0; e < x->n; e++) {
+            if (x->vals[e].tag == PHP_UNDEF) continue;
+            n++;
+            const PV *v = deref(&x->vals[e]);
+            if (v->tag == PHP_ARRAY && sp < 64) stack[sp++] = arr(v);
+          }
+        }
+        set_long(&r, n);
+        break;
+      }
       set_long(&r, arr(a)->n);
       break;
     }
@@ -1996,11 +2039,49 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_CEIL: set_double(&r, ceil(get_double(&args[0]))); break;
     case B_ROUND: {
       int places = nargs > 1 ? (int)get_long(&args[1]) : 0;
-      set_double(&r, php_round(get_double(&args[0]), places));
+      int64_t mode = nargs > 2 ? get_long(&args[2]) : 1; /* PHP_ROUND_HALF_UP */
+      double x = get_double(&args[0]);
+      if (mode == 1 || mode < 1 || mode > 4) {
+        set_double(&r, php_round(x, places));
+      } else {
+        double f = pow(10.0, places), v = x * f, fl = floor(v), diff = v - fl;
+        double res;
+        if (fabs(diff - 0.5) > 1e-9) res = round(v);
+        else if (mode == 2) res = x < 0 ? fl + 1 : fl;                        /* HALF_DOWN: toward zero */
+        else if (mode == 3) res = fmod(fl, 2.0) == 0 ? fl : fl + 1;           /* HALF_EVEN */
+        else res = fmod(fl, 2.0) != 0 ? fl : fl + 1;                          /* HALF_ODD */
+        set_double(&r, res / f);
+      }
       break;
     }
     case B_POW: phprt_binop(PHPOP_POW, &r, &args[0], &args[1]); break;
-    case B_INTVAL: phprt_unop(PHPOP_CAST_INT, &r, &args[0]); break;
+    case B_INTVAL: {
+      int64_t base = nargs > 1 ? get_long(&args[1]) : 10;
+      const PV *v = deref(&args[0]);
+      if (base == 10 || v->tag != PHP_STRING) {
+        phprt_unop(PHPOP_CAST_INT, &r, &args[0]);
+        break;
+      }
+      const char *s = str(v)->s;
+      while (isspace((unsigned char)*s)) s++;
+      int neg = 0;
+      if (*s == '-' || *s == '+') neg = *s++ == '-';
+      if (base == 0) {
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+        else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) { base = 2; s += 2; }
+        else if (s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) { base = 8; s += 2; }
+        else if (s[0] == '0') base = 8;
+        else base = 10;
+      } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+      else if (base == 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) s += 2;
+      else if (base == 8 && s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) s += 2;
+      errno = 0;
+      long long x = strtoll(s, NULL, (int)base);
+      if (errno == ERANGE) x = neg ? INT64_MIN : INT64_MAX;
+      else if (neg) x = -x;
+      set_long(&r, x);
+      break;
+    }
     case B_FLOATVAL: phprt_unop(PHPOP_CAST_DOUBLE, &r, &args[0]); break;
     case B_STRVAL: phprt_unop(PHPOP_CAST_STRING, &r, &args[0]); break;
     case B_BOOLVAL: phprt_unop(PHPOP_CAST_BOOL, &r, &args[0]); break;
@@ -2060,6 +2141,17 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_ARRAY_VALUES: {
       PArr *a = arg_array(&args[0], id == B_ARRAY_KEYS ? "array_keys" : "array_values", 1, "array");
       PArr *o = new_arr(a->n);
+      if (id == B_ARRAY_KEYS && nargs > 1) {
+        /* the keys of the values == (=== when STRICT) to the search value */
+        int strict = nargs > 2 && phprt_truthy(&args[2]);
+        for (int64_t e = 0; e < a->n; e++) {
+          PV t;
+          phprt_binop(strict ? PHPOP_IDENTICAL : PHPOP_EQ, &t, &a->vals[e], &args[1]);
+          if (phprt_truthy(&t)) phprt_assign(arr_append(o), &a->keys[e]);
+        }
+        set_parr(&r, o);
+        break;
+      }
       for (int64_t e = 0; e < a->n; e++) phprt_assign(arr_append(o), id == B_ARRAY_KEYS ? &a->keys[e] : &a->vals[e]);
       set_parr(&r, o);
       break;
@@ -2079,8 +2171,9 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_ARRAY_REVERSE: {
       PArr *a = arg_array(&args[0], "array_reverse", 1, "array");
       PArr *o = new_arr(a->n);
+      int keep = nargs > 1 && phprt_truthy(&args[1]);
       for (int64_t e = a->n - 1; e >= 0; e--) {
-        PV *slot = a->keys[e].tag == PHP_LONG ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
+        PV *slot = a->keys[e].tag == PHP_LONG && !keep ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
         phprt_assign(slot, &a->vals[e]);
       }
       set_parr(&r, o);
@@ -2116,8 +2209,9 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       if (len < 0) len = n - off + len;
       if (off + len > n) len = n - off;
       PArr *o = new_arr(len > 0 ? len : 1);
+      int keep = nargs > 3 && phprt_truthy(&args[3]);
       for (int64_t e = off; e < off + len; e++) {
-        PV *slot = a->keys[e].tag == PHP_LONG ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
+        PV *slot = a->keys[e].tag == PHP_LONG && !keep ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
         phprt_assign(slot, &a->vals[e]);
       }
       set_parr(&r, o);
@@ -2193,8 +2287,13 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_STRPOS:
     case B_STR_CONTAINS: {
       PStr *h = to_str(&args[0]), *nd = to_str(&args[1]);
-      int64_t pos = -1;
-      for (int64_t i = 0; i + nd->len <= h->len; i++)
+      int64_t pos = -1, from = 0;
+      if (id == B_STRPOS && nargs > 2) {
+        from = get_long(&args[2]);
+        if (from < 0) from += h->len;
+        if (from < 0 || from > h->len) fatalf("ValueError", "strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)");
+      }
+      for (int64_t i = from; i + nd->len <= h->len; i++)
         if (memcmp(h->s + i, nd->s, (size_t)nd->len) == 0) {
           pos = i;
           break;
@@ -2255,6 +2354,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       int dec = nargs > 1 ? (int)get_long(&args[1]) : 0;
       if (dec < 0) dec = 0;
       double d = php_round(get_double(&args[0]), dec);
+      PStr *dp = nargs > 2 ? to_str(&args[2]) : NULL, *ts = nargs > 3 ? to_str(&args[3]) : NULL;
       char tmp[400];
       snprintf(tmp, sizeof tmp, "%.*f", dec, fabs(d));
       int is_neg = d < 0 && strspn(tmp, "0.") != strlen(tmp);
@@ -2264,9 +2364,17 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       if (is_neg) buf_put(&b, "-", 1);
       for (int64_t i = 0; i < ilen; i++) {
         buf_put(&b, &tmp[i], 1);
-        if ((ilen - 1 - i) % 3 == 0 && i != ilen - 1) buf_put(&b, ",", 1);
+        if ((ilen - 1 - i) % 3 == 0 && i != ilen - 1) {
+          if (ts) buf_put(&b, ts->s, ts->len);
+          else buf_put(&b, ",", 1);
+        }
       }
-      if (dot) buf_puts(&b, dot);
+      if (dot && dp) {
+        buf_put(&b, dp->s, dp->len);
+        buf_puts(&b, dot + 1);
+      } else if (dot) {
+        buf_puts(&b, dot);
+      }
       set_pstr(&r, buf_str(&b));
       break;
     }
@@ -2280,7 +2388,9 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
     case B_SORT:
     case B_RSORT: {
       PArr *a = ref_array(&args[0], id == B_SORT ? "sort" : "rsort");
+      sort_flags = nargs > 1 ? (int)get_long(&args[1]) : 0;
       stable_sort(a->vals, a->n, id == B_RSORT);
+      sort_flags = 0;
       for (int64_t e = 0; e < a->n; e++) set_long(&a->keys[e], e);
       a->next = a->n ? a->n : INT64_MIN;
       rehash(a);
