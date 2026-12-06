@@ -66,7 +66,11 @@ class Fn : public FnCtx {
 
   // The header: the return type, the parameters and the frame slots. Idempotent.
   void setup();
-  // The body, after the prologue: the registers of the parameters and the statements.
+  // The body, after the prologue: the registers of the parameters and the statements. It changes this function's own
+  // state (its frame grows with the bodies it inlines, its slot maps are swapped while an inlined body compiles), so
+  // the module compiles a copy of each set-up function (emit_module.cpp): what a caller reads of a callee (its
+  // parameters, slots and frame as setup left them) then stays as it was, whichever function compiles first and in
+  // whichever thread.
   void compile();
   // The function's PTX text (the .entry or .func, with its declarations and body).
   std::string text() const;
@@ -108,7 +112,9 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   std::string named_label(const std::string &name);
 
   Loader load_;
-  std::unique_ptr<Node> form_;
+  // Shared, so that a copy compiles from the form its original set up (emit_module.cpp's workers): the copy's statements
+  // point into it, and the original keeps it for the callers that inline the function.
+  std::shared_ptr<Node> form_;
   size_t index_;
   std::string name_;
   bool setup_done_ = false;

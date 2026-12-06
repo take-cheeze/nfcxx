@@ -445,8 +445,14 @@ bool Fn::set_target(const std::string &atom) {
   return it->second.second.count(atom) > 0;
 }
 
+// The struct-slot scopes of the function being compiled (Fn::compile starts them again): its own and each inlined
+// body's, so a token never names another body's slots. Per thread, and counted from the compile's start, so the
+// tokens (and the order of the maps keyed by them) do not depend on what else compiled before or beside it.
+static thread_local int g_sra_scopes = 0;
+
 void Fn::compile() {
   setup();
+  g_sra_scopes = 0;
   bool printf_in_body = false;
   for (const Node *s : body_) printf_in_body = printf_in_body || contains_printf(*s);
   // With --inline=device an inlined call takes its frame in this one (inline_call), so the frame pointer is set up for it.
@@ -2136,8 +2142,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
 }
 
 void Fn::plan_struct_slots() {
-  static int scopes = 0;  // each function's compile is a scope: its tokens never name another function's slots
-  sra_scope = ++scopes;
+  sra_scope = ++g_sra_scopes;
   sra_slots.clear();
   carrier_slots.clear();
   sra_fields.clear();

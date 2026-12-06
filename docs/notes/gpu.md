@@ -176,7 +176,12 @@ placeholders, and each device module is registered with the runtime.
   runs `scripts/pathb-ir-opt-par.rb`, which loads `pathb-ir-opt.rb` and shares its scalar replacement out among forked
   workers (`NFCXX_IR_OPT_JOBS`, default 4), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
   serial, since the script-world builds (bc2cpp, mrbbc) compile it and have no fork: the IR pass of
-  `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s.
+  `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s. The PTX emitter compiles the
+  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default 4), the same text for any count: each
+  function is set up first and a copy of it is compiled, so what a caller inlines from a callee (its parameters, slots
+  and frame as setup left them) does not depend on which compiled first. The forms stay parsed until the last compile
+  (a caller inlined from a fresh parse of a callee that had been compiled and released). Its emit of that file is 105 s
+  serial, from 182 s, and 26 s on 8 threads (2.2 GB peak, now 2.7 GB serial and 3.6 GB on 8).
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
   by field instead of keeping both in memory. With `--device-module`, an object filled by a 16-byte copy of alignment 16
