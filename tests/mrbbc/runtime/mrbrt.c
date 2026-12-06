@@ -15981,7 +15981,9 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
 }
 
 /* Kernel#sleep(seconds): an Integer or a Float of seconds, slept at once (the run blocks, as mruby's does); the value is the
- * whole seconds of wall time it took, as mruby-sleep gives. A target without the POSIX clocks has no sleep. */
+ * whole seconds it took, as mruby-sleep gives, measured on the monotonic clock and rounded down: time(NULL) of the start and
+ * the end (mruby-sleep's and CRuby's) counts a second for a sleep(0) that straddles a second's boundary. A target without the
+ * POSIX clocks has no sleep. */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
   const MV *v = &argv[1];
   double secs;
@@ -15996,12 +15998,13 @@ void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
   if (secs < 0 || secs != secs) mrbbc_raise("ArgumentError", "time interval must be positive");
 #if MRBBC_HAS_CLOCK_GETTIME
   {
-    struct timespec ts;
-    time_t begin = time(NULL);
+    struct timespec ts, begin, end;
+    clock_gettime(CLOCK_MONOTONIC, &begin);
     ts.tv_sec = (time_t)secs;
     ts.tv_nsec = (long)((secs - (double)ts.tv_sec) * 1e9);
     while (nanosleep(&ts, &ts) != 0) {}
-    *dst = int_value((int64_t)(time(NULL) - begin));
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    *dst = int_value((int64_t)(end.tv_sec - begin.tv_sec - (end.tv_nsec < begin.tv_nsec ? 1 : 0)));
   }
 #else
   (void)dst;
