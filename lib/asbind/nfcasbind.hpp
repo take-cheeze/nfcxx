@@ -12,6 +12,10 @@
 //   [[=nfcasbind::ref]]            (a class) a reference type, counted by its add_ref()/release() (or AddRef()/Release())
 //                                  members; its public constructors are factories (`Entity@ e = Entity("orc")`)
 //   [[=nfcasbind::nocount]]        (a class) a reference type the host owns: no factories, no counting
+//   [[=nfcasbind::gc]]             (a class) a counted reference type the engine's garbage collector also tracks
+//                                  (asOBJ_GC), for cycles of handles: its ref_count(), set_gc_flag() and gc_flag() (or
+//                                  derive from nfcasbind::gc_counted for all five), and the references it holds found by
+//                                  reflection (fields that are pointers to counted types, or vectors of them)
 // Other classes are value types (asOBJ_VALUE). Calls are native, or all generic (asCALL_GENERIC) with NFCASBIND_GENERIC or
 // AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
 // asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
@@ -56,6 +60,34 @@ struct ref_t {};
 inline constexpr ref_t ref{};
 struct nocount_t {};
 inline constexpr nocount_t nocount{};
+struct gc_t {};
+inline constexpr gc_t gc{};
+
+// the counting of a garbage collected reference type ([[=nfcasbind::gc]]): the count, and the flag the collector sets
+// when it looks for cycles, which any add_ref or release clears. The object starts counted once (by its factory) and is
+// deleted (through the virtual destructor) when the count drops to zero.
+class gc_counted {
+public:
+  void add_ref() { flag = false; ++refs; }
+  void release()
+  {
+    flag = false;
+    if (--refs == 0) delete this;
+  }
+  int ref_count() const { return refs; }
+  void set_gc_flag() { flag = true; }
+  bool gc_flag() const { return flag; }
+
+protected:
+  gc_counted() = default;
+  gc_counted(const gc_counted &) {}
+  gc_counted &operator=(const gc_counted &) { return *this; }
+  virtual ~gc_counted() = default;
+
+private:
+  int refs = 1;
+  bool flag = false;
+};
 
 namespace detail {
 using namespace std::meta;
@@ -70,8 +102,13 @@ consteval int type_kind(info t)
   t = dealias(remove_cv(t));
   if (!is_class_type(t)) return 0;
   if (!annotations_of_with_type(t, ^^nocount_t).empty()) return 2;
-  if (!annotations_of_with_type(t, ^^ref_t).empty()) return 1;
+  if (!annotations_of_with_type(t, ^^ref_t).empty() || !annotations_of_with_type(t, ^^gc_t).empty()) return 1;
   return 0;
+}
+consteval bool is_gc(info t)
+{
+  t = dealias(remove_cv(t));
+  return is_class_type(t) && !annotations_of_with_type(t, ^^gc_t).empty();
 }
 
 consteval std::string operator_name(info r)
@@ -439,7 +476,8 @@ template <class T> consteval asQWORD class_traits()
 template <class T> consteval asQWORD type_flags()
 {
   constexpr int k = type_kind(self<T>());
-  if constexpr (k == 1) return asOBJ_REF;
+  if constexpr (k == 1 && is_gc(self<T>())) return asOBJ_REF | asOBJ_GC;
+  else if constexpr (k == 1) return asOBJ_REF;
   else if constexpr (k == 2) return asOBJ_REF | asOBJ_NOCOUNT;
   else {
     asQWORD f = asOBJ_VALUE | class_traits<T>();
@@ -521,6 +559,17 @@ consteval info method_named(info t, std::string_view a, std::string_view b)
   for (info m : all_members(t))
     if (is_function(m) && !is_static_member(m) && has_identifier(m) && (identifier_of(m) == a || identifier_of(m) == b)) return m;
   return info{};
+}
+
+// a member function that is one of a counted type's behaviours (AddRef, Release, and the garbage collector's), not a method
+consteval bool behaviour_method(info t, info m)
+{
+  if (type_kind(t) != 1) return false;
+  if (m == method_named(t, "add_ref", "AddRef") || m == method_named(t, "release", "Release")) return true;
+  if (!is_gc(t)) return false;
+  return m == method_named(t, "ref_count", "GetRefCount") || m == method_named(t, "set_gc_flag", "SetGCFlag") ||
+         m == method_named(t, "gc_flag", "GetGCFlag") || m == method_named(t, "enum_refs", "EnumReferences") ||
+         m == method_named(t, "release_refs", "ReleaseAllReferences");
 }
 
 // the parameter types of f, as a list of reflections, after `first`
@@ -782,7 +831,92 @@ template <class T, class... A> void construct(void *mem, script_arg<A>... a)
 {
   new (mem) T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
 }
-template <class T, class... A> T *make(script_arg<A>... a) { return new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...); }
+// the type info of a garbage collected T in each engine it is registered with (the last one for an engine at the same
+// address), for the factories to tell the engine's collector of a new object
+template <class T> struct gc_types {
+  inline static std::vector<std::pair<asIScriptEngine *, asITypeInfo *>> types;
+  static void set(asIScriptEngine *e, asITypeInfo *t)
+  {
+    for (auto &p : types)
+      if (p.first == e) {
+        p.second = t;
+        return;
+      }
+    types.push_back({e, t});
+  }
+  // the engine of the script calling the factory, or the engine registered last when no script is running
+  static asITypeInfo *get(asIScriptEngine *e)
+  {
+    for (auto &p : types)
+      if (p.first == e) return p.second;
+    return types.empty() || e ? nullptr : types.back().second;
+  }
+};
+template <class T> T *notify_gc(T *p)
+{
+  asIScriptContext *ctx = asGetActiveContext();
+  if (asITypeInfo *t = gc_types<T>::get(ctx ? ctx->GetEngine() : nullptr)) t->GetEngine()->NotifyGarbageCollectorOfNewObject(p, t);
+  return p;
+}
+
+template <class T, class... A> T *make(script_arg<A>... a)
+{
+  T *p = new T(arg_conv<A>::from(std::forward<script_arg<A>>(a))...);
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+
+// the fields of t (and its bases) that hold references the garbage collector follows: pointers to counted reference types,
+// and std::vectors of them
+consteval bool gc_reference(info f)
+{
+  info t = dealias(remove_cv(f));
+  if (is_pointer_type(t)) return type_kind(remove_pointer(t)) == 1;
+  if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) {
+    info el = dealias(remove_cv(template_arguments_of(t)[0]));
+    return is_pointer_type(el) && type_kind(remove_pointer(el)) == 1;
+  }
+  return false;
+}
+consteval std::vector<info> gc_fields(info t)
+{
+  std::vector<info> v;
+  for (info m : all_fields(t))
+    if (!is_bit_field(m) && gc_reference(type_of(m))) v.push_back(m);
+  return v;
+}
+// ENUMREFS: each reference to the collector (GCEnumCallback), then the class's own enum_refs(engine) if it has one
+template <class T> void gc_enum(T *s, asIScriptEngine *e)
+{
+  template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
+    if constexpr (is_pointer_type(type_of(m))) {
+      if (s->[:m:]) e->GCEnumCallback(s->[:m:]);
+    } else {
+      for (auto *p : s->[:m:])
+        if (p) e->GCEnumCallback(p);
+    }
+  }
+  if constexpr (requires { s->enum_refs(e); }) s->enum_refs(e);
+}
+// RELEASEREFS (the object is in a cycle of garbage): each reference released and cleared, then the class's own
+// release_refs(engine)
+template <class T> void gc_release(T *s, asIScriptEngine *e)
+{
+  template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
+    if constexpr (is_pointer_type(type_of(m))) {
+      if (auto *p = s->[:m:]) {
+        s->[:m:] = nullptr;
+        p->release();
+      }
+    } else {
+      auto v = std::move(s->[:m:]);
+      s->[:m:].clear();
+      for (auto *p : v)
+        if (p) p->release();
+    }
+  }
+  if constexpr (requires { s->release_refs(e); }) s->release_refs(e);
+}
 template <class T> void copy_construct(void *mem, const T &o) { new (mem) T(o); }
 template <class T> void destruct(void *mem) { static_cast<T *>(mem)->~T(); }
 
@@ -1092,7 +1226,28 @@ template <class T> int bind_type_name(asIScriptEngine *e)
   using namespace detail;
   counter c;
   static constexpr const char *n = cstr(script_name(self<T>()));
-  c(e->RegisterObjectType(n, type_kind(self<T>()) == 0 ? (int)sizeof(T) : 0, type_flags<T>()));
+  int id = e->RegisterObjectType(n, type_kind(self<T>()) == 0 ? (int)sizeof(T) : 0, type_flags<T>());
+  c(id);
+  if constexpr (is_gc(self<T>())) {
+    // the collector's behaviours: the count and flag through the class's functions (called with the object first, as a
+    // base's may be in a virtual base), the references it holds from its fields
+    if (id >= 0) gc_types<T>::set(e, e->GetTypeInfoById(id));
+    constexpr info cnt = method_named(self<T>(), "ref_count", "GetRefCount");
+    constexpr info sf = method_named(self<T>(), "set_gc_flag", "SetGCFlag");
+    constexpr info gf = method_named(self<T>(), "gc_flag", "GetGCFlag");
+    if constexpr (cnt != info{} && sf != info{} && gf != info{}) {
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_GETREFCOUNT, "int f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, cnt, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_SETGCFLAG, "void f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, sf, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_GETGCFLAG, "bool f()",
+                                   NFCASBIND_FN(objfirst, (&prefix_method<T, gf, std::index_sequence<>>::call))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_ENUMREFS, "void f(int &in)", NFCASBIND_FN(objfirst, (&gc_enum<T>))));
+      c(e->RegisterObjectBehaviour(qualify(n), asBEHAVE_RELEASEREFS, "void f(int &in)", NFCASBIND_FN(objfirst, (&gc_release<T>))));
+    } else {
+      c(-1); // a garbage collected type needs ref_count(), set_gc_flag() and gc_flag()
+    }
+  }
   // a counted type's counting, here rather than with the members: a declaration with `T &inout` needs it registered
   if constexpr (type_kind(self<T>()) == 1) {
     constexpr info add = method_named(self<T>(), "add_ref", "AddRef");
@@ -1176,8 +1331,7 @@ template <class T> int bind_members(asIScriptEngine *e)
   [:expand(all_members(self<T>())):] >> [&]<info m> {
     // (the counting functions of a reference type are its behaviours, not script methods)
     if constexpr (is_function(m) && is_public(m) && !skipped(m) && !is_deleted(m) && !is_template(m) &&
-                  !(kind == 1 && (m == method_named(self<T>(), "add_ref", "AddRef") ||
-                                  m == method_named(self<T>(), "release", "Release")))) {
+                  !behaviour_method(self<T>(), m)) {
       if constexpr (is_constructor(m)) {
         if constexpr (kind != 2 && !is_copy_constructor(m) && !is_move_constructor(m)) {
           static constexpr const char *d = cstr(declaration(m, "", true, 0));
