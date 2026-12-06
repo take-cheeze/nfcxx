@@ -79,6 +79,12 @@
   run: |
     tests/bundle/run.sh
     tests/call-abi/run.sh
+# tests/angelscript/run.sh fetches AngelScript from the Ubuntu archive (scripts/setup-angelscript.sh) and builds it with g++.
+- name: static reflection, AngelScript bindings (Path B and gcc)
+  pathb: true
+  run: |
+    NFCXX_BACKEND="pathb$([ "$GCC_BACKEND" = 1 ] && echo " gcc")" tests/reflection/run.sh
+    NFCXX_BACKEND="pathb$([ "$GCC_BACKEND" = 1 ] && echo " gcc")" tests/angelscript/run.sh
 # The system unwinder runs the cleanups of a throw (NFCXX_EH_UNWIND=1; tests/ehshim/unwind_members.cpp). gcc: gcc's
 # landing pads; tests/ehshim runs on Path B.
 - name: EH unwinder (gcc and Path B backends, NFCXX_EH_UNWIND=1)

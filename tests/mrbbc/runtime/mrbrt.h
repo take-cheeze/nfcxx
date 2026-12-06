@@ -804,4 +804,12 @@ long mrbbc_dm_kw(void);
  * to *name), then the keyword hash kw. The count is the array's length less one. */
 MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw);
 long mrbbc_splat_name_argc(const MV *ary);
+/* The mruby core builtins of the Discourse census that no other helper takes (the codes of mrb_lower.cpp's kCm*): Exception#
+ * backtrace (one String, the program's name: the runtime keeps no locations) and Exception#exception (itself, or a clone with
+ * a String message), reverse_each without a block (an Array of the elements from the last, as the other blockless
+ * iterators), Comparable#clamp(min, max) and clamp(range) of an Integer, a Float or a String, Integer#truncate and
+ * Float#truncate with digits, and select!, keep_if and filter! with a block (blk: the block, or nil; args are R[a+1] on). */
+enum mrbbc_core_more { MRBBC_CM_BACKTRACE, MRBBC_CM_EXCEPTION, MRBBC_CM_REVERSE_EACH, MRBBC_CM_CLAMP, MRBBC_CM_TRUNCATE,
+                       MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG };
+void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 #endif /* MRBBC_MRBRT_H */
