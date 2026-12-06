@@ -115,6 +115,7 @@ int main(int argc, char **argv) {
       g_struct_slots = false;
     } else if (a.rfind("--sm=", 0) == 0) {
       sm = "sm_" + a.substr(5);
+      g_sm_num = std::atoi(a.c_str() + 5);
     } else if (a.rfind("--kernel=", 0) == 0) {
       kernels.push_back(a.substr(9));
     } else if (a.rfind("--groups-dir=", 0) == 0) {

@@ -40,6 +40,9 @@ extern bool g_int_gpu;
 // --fmad=on: f32 and f64 add, sub and mul without a rounding modifier, so ptxas may contract a multiply and an add into
 // an fma, as nvcc does by default (-fmad=true). Off (the emitter's default), each is rounded (.rn) on its own.
 extern bool g_fmad;
+// --sm=N: the target's number (75 for sm_75, 120 for sm_120a), for an instruction only newer targets have
+// (cvt.rn.f16x2.f32 from sm_80)
+extern int g_sm_num;
 // --fast-math: nvcc's -use_fast_math for f32: subnormals flushed (.ftz), division and square root approximate
 // (div.approx.ftz, sqrt.approx.ftz), and the exp and log sequences flushed too. f64 is unchanged.
 extern bool g_fast_math;

@@ -171,6 +171,21 @@ placeholders, and each device module is registered with the runtime.
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
   nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+- **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
+  (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
+  `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
+  emitter makes `add.f16x2`, `sub.f16x2` and `mul.f16x2` on the b32 register (`.rn` unless `--fmad=on`, so ptxas
+  contracts `acc += v*u` into `HFMA2` as with nvcc's), `__hfma2` is `fma.rn.f16x2`, and `make_half2` and
+  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). A lane is a shift of
+  the word (`__half22float2`, `__low2half`, `__half2half2`). Every lane is rounded once, as the conversion to float, the
+  float operation and the conversion back gave (exact for add, sub and mul); the AMD emitter makes them `<2 x half>`
+  operations. The IR passes' scalar replacement then keeps each half2 as one `unsigned_int` field: with the lanes as
+  two `unsigned_short` fields (the earlier prelude converted each lane to float and back) every operation was a pack
+  and an unpack, and native scalar half operations on the lanes were slower than the emulation (29.7K SASS against
+  27.2K). llama.cpp's `flash_attn_tile` for a head size of 256 (2 columns): 23.8K SASS instructions to 10.4K (nvcc:
+  5.1K; the f16 arithmetic now matches nvcc's count, the rest is memory). A lane written in place after a packed
+  operation (`p.y = h` on a half2 that `__hmul2` made) gives the object an `unsigned_int` field and an `unsigned_short`
+  one that overlap, and the scalar replacement leaves it in memory (`tests/cuda/launch/half2_packed.cu`).
 - **Compile time.** The driver passes the kernel list to the IR passes (`pathb-ir-opt.rb --kernel-roots=<dev>.kernels`):
   the functions the kernels do not reach are dropped before the inliner and again after it, with every global and data
   object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch

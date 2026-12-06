@@ -308,6 +308,7 @@ void FnCtx::int_convert(const std::string &dest, const Ty &ty, const std::string
 bool g_f2i_convert = false;
 bool g_int_gpu = false;
 bool g_fmad = false;
+int g_sm_num = 75;
 bool g_fast_math = false;
 bool g_index_fold = true;
 bool g_device_checks = true;

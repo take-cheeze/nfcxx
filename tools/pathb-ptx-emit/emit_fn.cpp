@@ -1003,6 +1003,8 @@ void Fn::call_value(const Node &x, const std::string &dest, const Ty &ty) {
     float_to_int_builtin(name, x, dest, ty);
   } else if (find_entry(HALF_BUILTINS, HALF_BUILTINS_N, name)) {
     half_builtin(name, x, dest, ty);
+  } else if (find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name) || name == "__nfcxx_f22h2_rn") {
+    half2_builtin(name, x, dest, ty);
   } else if (name == "__nfcxx_h2f" || name == "__nfcxx_f2h_rn") {
     half_convert(name, x, dest, ty);
   } else {
@@ -1097,6 +1099,46 @@ void Fn::half_builtin(const std::string &name, const Node &x, const std::string 
   for (size_t i = 0; i < regs_.size(); i++) list += (i ? ", " : "") + regs_[i];
   emit(std::string(e->op) + " " + r + ", " + list + ";");
   emit("cvt.u32.u16 " + dest + ", " + r + ";");
+}
+
+// The device prelude's half2 operations on the packed word (a 32-bit unsigned, x in the low half): add, sub and mul are
+// add.f16x2, sub.f16x2 and mul.f16x2 on the b32 register, .rn unless --fmad=on (then ptxas may contract a multiply and
+// an add into an fma.rn.f16x2, as with nvcc's __hmul2 and __hadd2); __nfcxx_h2fma_rn is fma.rn.f16x2, and
+// __nfcxx_f22h2_rn(lo, hi) is cvt.rn.f16x2.f32 from sm_80 (two cvt.rn.f16.f32 and a mov.b32 before).
+void Fn::half2_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty) {
+  std::vector<Node> args = tail(x, 3);
+  if (dest.empty()) throw Refused(name + " has no value");
+  if (!(ty.kind == "int" && !ty.is_signed && type_size(ty) == 4))
+    throw Refused(name + " returns " + ty.kind + ", not a 32-bit unsigned integer");
+  if (name == "__nfcxx_f22h2_rn") {
+    if (args.size() != 2) throw Refused(name + " takes 2 arguments");
+    std::vector<std::string> fs;
+    for (const Node &a : args) {
+      Operand o = operand(a);
+      if (!(o.ty.kind == "float" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
+      fs.push_back(reg_of(o.text, o.ty));
+    }
+    if (g_sm_num >= 80) {
+      emit("cvt.rn.f16x2.f32 " + dest + ", " + fs[1] + ", " + fs[0] + ";");  // the first source is the high half
+    } else {
+      std::string lo = fresh("h"), hi = fresh("h");
+      emit("cvt.rn.f16.f32 " + lo + ", " + fs[0] + ";");
+      emit("cvt.rn.f16.f32 " + hi + ", " + fs[1] + ";");
+      emit("mov.b32 " + dest + ", {" + lo + ", " + hi + "};");
+    }
+    return;
+  }
+  const KvOp *e = find_entry(HALF2_BUILTINS, HALF2_BUILTINS_N, name);
+  if (static_cast<int>(args.size()) != e->n) throw Refused(name + " takes " + std::to_string(e->n) + " argument(s)");
+  std::string list;
+  for (const Node &a : args) {
+    Operand o = operand(a);
+    if (!(o.ty.kind == "int" && o.ty.size == 4)) throw Refused(name + ": argument of type " + o.ty.kind);
+    list += (list.empty() ? "" : ", ") + reg_of(o.text, o.ty);
+  }
+  std::string op = e->op;
+  if (e->n == 2 && !g_fmad) op.insert(op.find('.'), ".rn");
+  emit(op + " " + dest + ", " + list + ";");
 }
 
 // The device prelude's half conversions (the __half struct's float conversions): __nfcxx_h2f(bits) is cvt.f32.f16 and

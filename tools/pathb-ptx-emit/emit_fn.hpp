@@ -107,6 +107,7 @@ bool set_target(const std::string &atom);
 std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  // body => (its size, set targets)
   void half_convert(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   void half_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
+  void half2_builtin(const std::string &name, const Node &x, const std::string &dest, const Ty &ty);
   std::string ret_bits(const Ty &t) const;
   void label(const std::string &l);
   std::string named_label(const std::string &name);
