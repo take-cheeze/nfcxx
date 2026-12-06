@@ -70,6 +70,17 @@ if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then
   mv "$build/driver.o.tmp.$$" "$build/driver.o"
 fi
 
+# The SPL classes written in PHP (runtime/spl.php), compiled once: the driver runs them before the program.
+if stale "$build/spl.o" "$src"/runtime/spl.php "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb; then
+  [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
+  "$build/php_lower" --defer-missing --id spl "$src"/runtime/spl.php > "$build/spl.ir.tmp.$$"
+  "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$build/spl.ir.tmp.$$" > "$build/spl.ssa.tmp.$$"
+  "$root/build/qbe/qbe" -o "$build/spl.s.tmp.$$" "$build/spl.ssa.tmp.$$"
+  cc -c -x assembler -o "$build/spl.o.tmp.$$" "$build/spl.s.tmp.$$"
+  rm -f "$build/spl.ir.tmp.$$" "$build/spl.ssa.tmp.$$" "$build/spl.s.tmp.$$"
+  mv "$build/spl.o.tmp.$$" "$build/spl.o"
+fi
+
 if [ "$emit_ir" -eq 1 ]; then
   exec "$build/php_lower" $lower_flags --id 0 "$in"
 fi
@@ -142,4 +153,4 @@ entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
 # the declarations before their use
 { head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
 cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
-cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/driver.o" -lpcre2-8 -lm
+cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/driver.o" -lpcre2-8 -lm

@@ -448,6 +448,21 @@ void phprt_run_main(const char *path) {
   phprt_include(&r, &p, PHPRT_REQUIRE, NULL, NULL, NULL);
 }
 
+/* Runs a prelude file (runtime/spl.php) for its declarations, in a scope of its own. */
+void phprt_run_prelude(PFn fn) {
+  PArr *save_tab = cur_symtab;
+  const char *save_file = phprt_file;
+  int save_line = phprt_line, save_strict = phprt_strict;
+  cur_symtab = new_arr(4);
+  PV r;
+  memset(&r, 0, sizeof r);
+  fn(&r, NULL, 0, NULL, NULL);
+  cur_symtab = save_tab;
+  phprt_file = save_file;
+  phprt_line = save_line;
+  phprt_strict = save_strict;
+}
+
 int phprt_static_fresh(PV *storage) { return storage->tag == PHP_UNDEF; }
 
 static uint64_t get_u64(const unsigned char **p) {
