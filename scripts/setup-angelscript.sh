@@ -35,7 +35,7 @@ sdk=$src/sdk
 
 obj=$dest/obj
 rm -rf "$obj" "$obj-portable" "$dest/include" "$dest/libangelscript.a" "$dest/libangelscript-portable.a" "$dest/scriptstdstring.o" \
-  "$dest/scriptarray.o" "$dest/scriptdictionary.o"; mkdir -p "$obj" "$obj-portable" "$dest/include"
+  "$dest/scriptarray.o" "$dest/scriptdictionary.o" "$dest/weakref.o"; mkdir -p "$obj" "$obj-portable" "$dest/include"
 jobs=$(nproc 2>/dev/null || echo 4)
 # -fPIC: also linkable into a shared object (nfcxx -shared)
 printf '%s\n' "$sdk"/angelscript/source/*.cpp | xargs -P "$jobs" -I{} sh -c \
@@ -54,8 +54,11 @@ ar rcs "$dest/libangelscript-portable.a" "$obj-portable"/*.o
 # the dictionary add-on (it uses the array add-on): nfcasbind maps std::map / std::unordered_map<std::string, V> to dictionary
 # when <scriptdictionary.h> is on the include path
 "$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptdictionary/scriptdictionary.cpp" -o "$dest/scriptdictionary.o"
+# the weak reference add-on (weakref<T>, const_weakref<T>): tests/angelscript/kinds.cpp
+"$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/weakref/weakref.cpp" -o "$dest/weakref.o"
 cp "$sdk/angelscript/include/angelscript.h" "$sdk/add_on/scriptstdstring/scriptstdstring.h" \
-  "$sdk/add_on/scriptarray/scriptarray.h" "$sdk/add_on/scriptdictionary/scriptdictionary.h" "$dest/include/"
+  "$sdk/add_on/scriptarray/scriptarray.h" "$sdk/add_on/scriptdictionary/scriptdictionary.h" "$sdk/add_on/weakref/weakref.h" \
+  "$dest/include/"
 cat > "$dest/MANIFEST" <<MANIFEST
 name: angelscript
 version: $version
@@ -63,6 +66,6 @@ compiler: $("$cxx" --version | head -1)
 source: $url
 source-sha256: $sha256
 license: zlib (sdk/angelscript/include/angelscript.h)
-files: libangelscript.a libangelscript-portable.a scriptstdstring.o scriptarray.o scriptdictionary.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h include/scriptdictionary.h MANIFEST
+files: libangelscript.a libangelscript-portable.a scriptstdstring.o scriptarray.o scriptdictionary.o weakref.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h include/scriptdictionary.h include/weakref.h MANIFEST
 MANIFEST
 echo "built $dest/libangelscript.a (AngelScript $(sed -n 's/^#define ANGELSCRIPT_VERSION_STRING *"\(.*\)"/\1/p' "$dest/include/angelscript.h"))"
