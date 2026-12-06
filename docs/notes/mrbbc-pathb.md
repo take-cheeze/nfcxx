@@ -226,20 +226,6 @@ refused ("a rescue across the regions of an ensure").
 Both together (one census run on the merged tree): 182 files without a refusal; 15291 refusals in 5201 functions: 20 own
 forms, 1126 mruby core, 2580 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146).
 
-Lowered next, from the mruby core names (see "Mruby core builtins of the Discourse census"): `Exception#backtrace` (33 SEND0)
-and `exception` (12), `reverse_each` without a block (12), `clamp` (10), `truncate` (26: of one argument, most of them
-ActiveSupport's String#truncate, which is a NoMethodError at run time, as any builtin's other receivers; of two,
-Onebox's helper, an arity error below), `select!`, `keep_if` and `filter!` with a block (10), `merge!` with keyword pairs
-(8), IO's `close`, `closed?` and `rewind` (47), and the counts outside an arity of one class's builtin
-(`mrbbc_arity_fail`): `key` without an argument (25, a record's or a gem's key; Hash#key takes one) and `ancestors` with
-one (9, Nokogiri's selector form). Before them: 182 files without a refusal; 15291 refusals in 5201 functions (mruby core 1126, mrbbc's own 1146).
-After them: 185 files without a refusal; 15099 refusals in 5158 functions: 20 own forms, 935 mruby core, 2579 CRuby core,
-9197 Discourse, 2368 external (mrbbc's own: 955). Left of those names: `truncate` and `key` with keyword arguments (9 and 1:
-ActiveSupport's `truncate(n, separator:)` and a gem's `key(builder:)`, which no mruby builtin takes), the self calls
-(`fetch` 8, `backtrace` 1, `key` 1: the program's own methods of those names, defined in other files), a `def backtrace`
-in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby or CRuby), and `select` with arguments
-(32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
-errors).
 Then the own forms left (refusals that name no method; see "Blocks", "Classes" and "Methods" for each): a return from a
 block of a class body (9, all in `define_method` blocks of `lib/html_to_markdown.rb`: the defined method's return), HASHCAT
 of a program that defines to_hash (3, `lib/service/contract_base.rb`: `**obj` converts an object with to_hash, CRuby's
@@ -272,6 +258,22 @@ ActiveSupport::Concern in `lib/json_api_kit/`) and a `def` in a method or a bloc
 
 With the own forms (one census run on the merged tree): 183 files without a refusal; 15156 refusals in 5153 of 15662
 functions: 2 own forms, 1024 mruby core, 2569 CRuby core, 9194 Discourse, 2367 external (mrbbc's own: 1026).
+
+
+Lowered next, from the mruby core names (see "Mruby core builtins of the Discourse census"): `Exception#backtrace` (33 SEND0)
+and `exception` (12), `reverse_each` without a block (12), `clamp` (10), `truncate` (26: of one argument, most of them
+ActiveSupport's String#truncate, which is a NoMethodError at run time, as any builtin's other receivers; of two,
+Onebox's helper, an arity error below), `select!`, `keep_if` and `filter!` with a block (10), `merge!` with keyword pairs
+(8), IO's `close`, `closed?` and `rewind` (47), and the counts outside an arity of one class's builtin
+(`mrbbc_arity_fail`): `key` without an argument (25, a record's or a gem's key; Hash#key takes one) and `ancestors` with
+one (9, Nokogiri's selector form). Before them: 182 files without a refusal; 15291 refusals in 5201 functions (mruby core 1126, mrbbc's own 1146).
+After them: 185 files without a refusal; 15099 refusals in 5158 functions: 20 own forms, 935 mruby core, 2579 CRuby core,
+9197 Discourse, 2368 external (mrbbc's own: 955). Left of those names: `truncate` and `key` with keyword arguments (9 and 1:
+ActiveSupport's `truncate(n, separator:)` and a gem's `key(builder:)`, which no mruby builtin takes), the self calls
+(`fetch` 8, `backtrace` 1, `key` 1: the program's own methods of those names, defined in other files), a `def backtrace`
+in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby or CRuby), and `select` with arguments
+(32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
+errors).
 
 ### Discourse boot discovery
 
