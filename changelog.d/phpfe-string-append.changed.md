@@ -1,0 +1,1 @@
+- phpfe: `.=` appends in place into a growable buffer while no other value holds the string, so building a string in a loop is linear instead of quadratic (it ran out of memory on a few million appends).

@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
   if (LEANRT_IS_SCALAR(result)) {
     printf("%lld\n", (long long)LEANRT_UNBOX(result));
 #ifdef LEANRT_HAVE_GMP
-  } else if (LEANRT_IS_HEAP(result) && ((const int64_t *)(uintptr_t)result)[1] == LEANRT_BIGNUM) {
+  } else if (LEANRT_IS_HEAP(result) && ((const uint16_t *)(uintptr_t)result)[4] == LEANRT_BIGNUM) {
     const void *z = leanrt_bignum_mpz(&result);
     if (!z) {
       printf("<bad bignum>\n");

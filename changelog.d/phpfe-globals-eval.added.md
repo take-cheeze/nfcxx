@@ -1,0 +1,1 @@
+PHP front end: `unset($GLOBALS['x'])`; `$a[]` as an argument whose parameter is found by reference at run time; with `--defer-missing`, a file using eval() is compiled and eval() throws an Error when it runs; feof() is true only once a read met the end, as in php.

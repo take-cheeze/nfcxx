@@ -2732,6 +2732,38 @@ def switch_markers(xs, out)
   out
 end
 
+SWITCH_LINEAR_MAX = 6
+
+def switch_linear(fn, v, cases)
+  cases.each do |cv, lab|
+    c = fn.tmp
+    fn.emit("#{c} =w ceq#{v.cls} #{v.t}, #{cv.t}")
+    nxt = fn.newlab
+    fn.jnz(c, lab, nxt)
+    fn.label(nxt)
+  end
+end
+
+# keyed: [signed key, constant, label], sorted by key. Splits at the middle key: below it, the left half; else the
+# right half (which starts with it).
+def switch_search(fn, v, keyed, miss)
+  if keyed.length <= SWITCH_LINEAR_MAX
+    switch_linear(fn, v, keyed.map { |_, cv, lab| [cv, lab] })
+    fn.jmp(miss)
+    return
+  end
+  mid = keyed.length / 2
+  c = fn.tmp
+  fn.emit("#{c} =w cslt#{v.cls} #{v.t}, #{keyed[mid][1].t}")
+  lleft = fn.newlab
+  lright = fn.newlab
+  fn.jnz(c, lleft, lright)
+  fn.label(lleft)
+  switch_search(fn, v, keyed[0...mid], miss)
+  fn.label(lright)
+  switch_search(fn, v, keyed[mid..], miss)
+end
+
 def s_switch(fn, x)
   v = fn.opnd(x[1])
   raise Refused, "switch on a non-integer value" if v.cls != "w" && v.cls != "l"
@@ -2755,15 +2787,21 @@ def s_switch(fn, x)
       cases << [cv, lab]
     end
   end
-  # Dispatch: one compare per case, in order; then the default (or the exit).
-  cases.each do |cv, lab|
-    c = fn.tmp
-    fn.emit("#{c} =w ceq#{v.cls} #{v.t}, #{cv.t}")
-    nxt = fn.newlab
-    fn.jnz(c, lab, nxt)
-    fn.label(nxt)
+  # Dispatch: up to SWITCH_LINEAR_MAX cases, one compare per case in order; more, a binary search on the case values
+  # (signed, at the scrutinee's width) down to runs of that size. Then the default (or the exit).
+  miss = ldefault.nil? ? lexit : ldefault
+  if cases.length <= SWITCH_LINEAR_MAX
+    switch_linear(fn, v, cases)
+    fn.jmp(miss)
+  else
+    bits = v.cls == "w" ? 32 : 64
+    keyed = cases.map do |cv, lab|
+      k = cv.t.to_i & ((1 << bits) - 1)
+      k -= 1 << bits if k >= 1 << (bits - 1)
+      [k, cv, lab]
+    end
+    switch_search(fn, v, keyed.sort_by(&:first), miss)
   end
-  fn.jmp(ldefault.nil? ? lexit : ldefault)
   fn.breaks << lexit
   fn.stmts(x[2].drop(1))
   fn.breaks.pop
