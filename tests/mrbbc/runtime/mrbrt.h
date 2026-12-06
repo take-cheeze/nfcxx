@@ -535,6 +535,10 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+/* The methods only Ruby 4.0's core Set has (add, add?, delete?, subset?, superset?, disjoint?, union, ...), to_set, eql?,
+ * Array#union/difference/intersection, and Mutex's and Monitor's (synchronize, lock, unlock, mon_initialize, ...), by name:
+ * argv[0] is the receiver and argv[1..argc] the arguments, blk the block (nil for none). dst may alias argv[0]. */
+void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
@@ -712,9 +716,10 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk);
 /* dst = recv.key?(key) for a Hash (NoMethodError for any other receiver). */
 void mrbbc_hash_has_key(MV *dst, const MV *recv, const MV *key);
-/* dst = Hash.new { block }: a new Hash whose default proc is blk (the receiver must be the builtin Hash class), or
- * Fiber.new { block }: a new fiber whose body is blk (the receiver the builtin Fiber class). */
+/* Hash.new with a default block or Fiber.new with a body. */
 void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk);
+/* Zero-argument new with a block. Hash and Fiber retain it directly, while Ruby classes pass it to initialize. */
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk);
 /* Fiber (mrbrt.c, "Fiber"): recv.resume(args), recv.transfer(args) and Fiber.yield(args), argv[0] the receiver and
  * argv[1..argc] the arguments; dst = recv.alive? (Fiber.current is the zero-argument send MRBBC_M_CURRENT) */
 void mrbbc_fiber_resume(MV *dst, MV *argv, long argc);

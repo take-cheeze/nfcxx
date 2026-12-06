@@ -81,6 +81,9 @@
 # errors: the pinned mruby has no catch, no Exception#cause, no mruby-metaprog, no caller, another generator than CRuby's
 # MT19937 (random_seeded compares CRuby's seeded numbers; random_props only properties of unseeded ones) and no lazy;
 # exception_cause and caller_locations print only properties that hold for CRuby's locations and the runtime's stand-in.
+# set_core, set_enum, mutex_monitor, eql_hash_keys, rterr/set_* and rterr/mutex_* are CRuby 4.0's run and errors (the
+# pinned mruby has no Set, Mutex or Monitor, and its uniq and intersect? compare with ==); send0_more_preds is CRuby's
+# value ([1].intersect?([1.0]) is false: CRuby compares by hash and eql?, the pinned mruby's by ==).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

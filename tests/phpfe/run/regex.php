@@ -1,0 +1,30 @@
+<?php
+var_dump(preg_match('/(\d+)-(\d+)/', 'tel 555-1234 x', $m), $m);
+var_dump(preg_match('/(?<year>\d{4})-(?<mon>\d\d)(-(\d\d))?/', 'on 2024-05 ok', $m), $m);
+var_dump(preg_match('/(a)(b)?(c)/', 'ac', $m, PREG_UNMATCHED_AS_NULL), $m);
+var_dump(preg_match('/b/', 'abc', $m, PREG_OFFSET_CAPTURE), $m);
+var_dump(preg_match('/x/', 'abc', $m), $m);
+var_dump(preg_match('~^[a-z]+$~i', 'HeLLo'), preg_match('{a.c}s', "a\nc"), preg_match('/é/u', 'café'));
+echo preg_match_all('/a*/', 'baaca', $m), " ", json_encode_like($m), "\n";
+echo preg_match_all('/(\w)(\d)?/', 'a1 b c3', $m, PREG_SET_ORDER), "\n";
+var_dump($m);
+echo preg_match_all('/(?<k>\w+)=(?<v>\w+)/', 'a=1, b=2', $m), "\n";
+var_dump($m);
+echo preg_replace('/(\w+) (\w+)/', '$2 ${1}! \2\\\\ \$1', 'hello world'), "\n";
+echo preg_replace('/x*/', '-', 'abc'), "\n";
+echo preg_replace(['/a/', '/b/'], ['b', 'c'], 'ab'), "\n";
+echo preg_replace(['/a/', '/b/'], 'z', 'abab', 1, $count), " $count\n";
+var_dump(preg_replace('/o/', '0', ['k1' => 'foo', 'k2' => 'bar']));
+echo preg_replace_callback('/\d+/', fn($m) => $m[0] * 2, 'a1 b22 c333'), "\n";
+echo preg_replace_callback('/(?<w>[a-z])/', function ($m) { return strtoupper($m['w']); }, 'abc', 2, $n), " $n\n";
+var_dump(preg_split('/[\s,]+/', "a, b  c,d"));
+var_dump(preg_split('//', 'abc', -1, PREG_SPLIT_NO_EMPTY));
+var_dump(preg_split('//', 'ab'));
+var_dump(preg_split('/(-)/', 'a-b-c', 2, PREG_SPLIT_DELIM_CAPTURE));
+var_dump(preg_split('/ /', 'a b', -1, PREG_SPLIT_OFFSET_CAPTURE));
+echo preg_quote('Hello.World?(1+1=2) #/'), " ", preg_quote('a/b', '/'), "\n";
+var_dump(preg_grep('/^\d+$/', ['1', 'a', 'x' => '22']));
+var_dump(preg_grep('/^\d+$/', ['1', 'a'], PREG_GREP_INVERT));
+var_dump(@preg_match('/(/', 'x'), preg_last_error(), preg_last_error_msg());
+var_dump(@preg_match('abc', 'x'));
+function json_encode_like($a) { return str_replace("\n", "", var_export($a, true)); }

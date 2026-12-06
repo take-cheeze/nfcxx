@@ -158,14 +158,55 @@ placeholders, and each device module is registered with the runtime.
   array (as before), when it is short (8 iterations or fewer) with no loop inside, or when its copies stay within 262144
   IR nodes, counting the body with its own marked loops unrolled (flash attention's tile kernel for a head size of 512
   inlines a helper with unrolled loops into its `k_KQ_0` loop: counting the body as written gave 6M PTX lines); the counter may count down or shift (`for (offset = 16; offset > 0; offset >>= 1)`), and a body with a
-  `switch` (its labels) is unrolled with labels of its own per copy. `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
+  `switch` (its labels) is unrolled with labels of its own per copy. A body that breaks out of the loop or continues it
+  (flash attention's `for (jc0 ...) { ... if (j >= ne01) break; ... }`) is unrolled too: a break branches to the end, a
+  continue to the next copy, and each copy first stores its counter value (what the slot holds where a break leaves).
+  `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
 - **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
   (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
   an aggregate initializer (8-byte integer stores) sets the fields it covers. A copy between such an array and memory
   moves 4-byte words four or two at a time (`ld.v4.b32`, `st.v2.b32`) when the memory side's alignment allows it, and
   a copy of a 16-byte aligned type (`int4`) between memory is `ld.v2.u64`. Frame slots of 16 bytes or more are 16-byte
   aligned for it: `ggml_cuda_memcpy_1<16>` copies a local `half2[4]` as an `int4`, which nvcc keeps in registers.
-  `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+  A copy of an object of 2-byte alignment (a `half`, or the temporaries of the device prelude's half arithmetic) moves
+  16-bit words through its field registers. A 2-byte integer field (a half's bits) is a 16-bit register, and a 4-byte
+  integer field over two of them (a `half2` that a copy or `ggml_cuda_mad`'s `u32` load reads whole and its operators
+  read by halves) is the pair `{%hLO, %hHI}`, packed and unpacked by `mov.b32` as nvcc's `half2` (ptxas then makes
+  `F2FP` of two conversions). A slot that only copies move (the `half2` temporaries between an element of `K_k` and a
+  by-value argument) has registers for the words they move, and a struct passed by value to an inlined callee that only
+  reads it is read in the caller's registers. An `if` on a comparison of constants (`if constexpr` that the front end
+  left as a branch, or a template's `add ? x : y`) compiles the branch it takes, and a `set` of a register to a struct
+  slot under it (the merge of a `?:` of two struct lvalues) makes the register that slot's alias, when the set and the
+  register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
+  between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
+  slot stays in memory.
+- **Constants through local scalars**: the integer constant a store puts in a slot whose address is never taken (the
+  slot is only loaded and stored) is what a load of the same size reads, up to the next store, on a straight-line path:
+  at an `if`'s join only what both branches agree on is kept, a loop's head, step and end keep the entry's constants of
+  the slots the loop does not store (a switch's arms the same), a label (a goto's target) forgets them all, and an
+  inlined body has its own. The loaded register is a constant for the folds above, so flash attention's
+  `jc = jc0 + jc1` (the counters of unrolled loops, stored in slots by the front end) indexes `VKQ`, `KQ_max`, `KQ_sum`
+  and `KQ_acc` at constants and they live in registers. The struct-slot analysis forwards the same way, with the same
+  joins, so the two agree on which index is a constant.
+- **Frame accesses are `.local`**: the frame pointer is generic (`cvta.local` of `__local_depot`, for the addresses that
+  are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
+  computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
+  nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+- **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
+  (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
+  `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the
+  emitter makes `add.f16x2`, `sub.f16x2` and `mul.f16x2` on the b32 register (`.rn` unless `--fmad=on`, so ptxas
+  contracts `acc += v*u` into `HFMA2` as with nvcc's), `__hfma2` is `fma.rn.f16x2`, and `make_half2` and
+  `__float22half2_rn` are `cvt.rn.f16x2.f32` (two `cvt.rn.f16.f32` and a `mov.b32` before sm_80). A lane is a shift of
+  the word (`__half22float2`, `__low2half`, `__half2half2`). Every lane is rounded once, as the conversion to float, the
+  float operation and the conversion back gave (exact for add, sub and mul); the AMD emitter makes them `<2 x half>`
+  operations. The IR passes' scalar replacement then keeps each half2 as one `unsigned_int` field: with the lanes as
+  two `unsigned_short` fields (the earlier prelude converted each lane to float and back) every operation was a pack
+  and an unpack, and native scalar half operations on the lanes were slower than the emulation (29.7K SASS against
+  27.2K). llama.cpp's `flash_attn_tile` for a head size of 256 (2 columns): 23.8K SASS instructions to 10.4K (nvcc:
+  5.1K; the f16 arithmetic now matches nvcc's count, the rest is memory). A lane written in place after a packed
+  operation (`p.y = h` on a half2 that `__hmul2` made) gives the object an `unsigned_int` field and an `unsigned_short`
+  one that overlap, and the scalar replacement leaves it in memory (`tests/cuda/launch/half2_packed.cu`).
 - **Compile time.** The driver passes the kernel list to the IR passes (`pathb-ir-opt.rb --kernel-roots=<dev>.kernels`):
   the functions the kernels do not reach are dropped before the inliner and again after it, with every global and data
   object kept. Most of a llama.cpp mmq instance's device unit is other types' template instances that only a dispatch
@@ -176,7 +217,12 @@ placeholders, and each device module is registered with the runtime.
   runs `scripts/pathb-ir-opt-par.rb`, which loads `pathb-ir-opt.rb` and shares its scalar replacement out among forked
   workers (`NFCXX_IR_OPT_JOBS`, default 4), with the serial pass's output byte for byte; `pathb-ir-opt.rb` itself stays
   serial, since the script-world builds (bc2cpp, mrbbc) compile it and have no fork: the IR pass of
-  `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s.
+  `fattn-tile-instance-dkq256-dv256.cu` (86 kernels, all reachable) is 240 s, from 871 s. The PTX emitter compiles the
+  functions on threads (`pathb-ptx-emit --jobs=N`, `NFCXX_EMIT_JOBS`, default 4), the same text for any count: each
+  function is set up first and a copy of it is compiled, so what a caller inlines from a callee (its parameters, slots
+  and frame as setup left them) does not depend on which compiled first. The forms stay parsed until the last compile
+  (a caller inlined from a fresh parse of a callee that had been compiled and released). Its emit of that file is 105 s
+  serial, from 182 s, and 26 s on 8 threads (2.2 GB peak, now 2.7 GB serial and 3.6 GB on 8).
 - **IR passes** (`scripts/pathb-ir-opt.rb --sroa`): a reference to a local (`const int64_t &i00 = i0;`) is forwarded, so
   the local is a register, and a copy of a part of a struct into another (`h2.x` of a half2 into a half) is moved field
   by field instead of keeping both in memory. With `--device-module`, an object filled by a 16-byte copy of alignment 16
@@ -223,7 +269,11 @@ placeholders, and each device module is registered with the runtime.
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
   A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not
   emitted (a helper of external linkage is, as nvcc keeps it), and a static helper of more than 32768 IR forms that a
-  function calls at two places or more stays a call there. Flash attention's tile kernel for a head size of 256 was 2.66M
+  function calls at two places or more stays a call there (a call in the branch an `if` on a comparison of two literals
+  never takes does not count: the emitter does not compile it). Flash attention's tile kernel for a head size of 256
+  calls `flash_attn_tile_iter` in both branches of `if (ncols2 == 1)`, which the front end leaves as `(ne int 1 0)`, so
+  the one live call is inlined and the per-thread arrays it is handed (`VKQ`, `KQ_max`, `KQ_sum`) can
+  be the kernel's registers. Flash attention's tile kernel for a head size of 256 was 2.66M
   PTX lines, over the 2M budget the llama.cpp build uses: `flash_attn_tile_iter` (658K lines once unrolled) inlined twice
   beside its unused `.func`. It is 1.34M lines now (ptxas: 24 s, 3.4 GB).
 
