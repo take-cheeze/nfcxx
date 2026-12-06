@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build AngelScript 2.38.0 (the script library, https://www.angelcode.com/angelscript/) into build/angelscript: libangelscript.a,
-# the scriptstdstring add-on (the script's `string`, std::string on the host) as scriptstdstring.o, and include/ with
-# angelscript.h and scriptstdstring.h. lib/asbind (nfcasbind, docs/notes/reflection.md) and tests/angelscript use it.
+# the scriptstdstring add-on (the script's `string`, std::string on the host) as scriptstdstring.o, the scriptarray and
+# scriptdictionary add-ons as scriptarray.o and scriptdictionary.o, and include/ with angelscript.h and the add-ons' headers. lib/asbind (nfcasbind, docs/notes/reflection.md) and tests/angelscript use it.
 #
 # The library is built by the host C++ compiler ($CXX, default g++), not by nfcxx: what nfcxx compiles is the program that
 # registers its classes with the engine (through nfcasbind), which then calls the g++-built library and is called back by
@@ -35,7 +35,7 @@ sdk=$src/sdk
 
 obj=$dest/obj
 rm -rf "$obj" "$obj-portable" "$dest/include" "$dest/libangelscript.a" "$dest/libangelscript-portable.a" "$dest/scriptstdstring.o" \
-  "$dest/scriptarray.o"; mkdir -p "$obj" "$obj-portable" "$dest/include"
+  "$dest/scriptarray.o" "$dest/scriptdictionary.o"; mkdir -p "$obj" "$obj-portable" "$dest/include"
 jobs=$(nproc 2>/dev/null || echo 4)
 # -fPIC: also linkable into a shared object (nfcxx -shared)
 printf '%s\n' "$sdk"/angelscript/source/*.cpp | xargs -P "$jobs" -I{} sh -c \
@@ -51,8 +51,11 @@ ar rcs "$dest/libangelscript-portable.a" "$obj-portable"/*.o
 "$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptstdstring/scriptstdstring.cpp" -o "$dest/scriptstdstring.o"
 # the array add-on: nfcasbind maps std::vector<T> to array<T> when <scriptarray.h> is on the include path
 "$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptarray/scriptarray.cpp" -o "$dest/scriptarray.o"
+# the dictionary add-on (it uses the array add-on): nfcasbind maps std::map / std::unordered_map<std::string, V> to dictionary
+# when <scriptdictionary.h> is on the include path
+"$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptdictionary/scriptdictionary.cpp" -o "$dest/scriptdictionary.o"
 cp "$sdk/angelscript/include/angelscript.h" "$sdk/add_on/scriptstdstring/scriptstdstring.h" \
-  "$sdk/add_on/scriptarray/scriptarray.h" "$dest/include/"
+  "$sdk/add_on/scriptarray/scriptarray.h" "$sdk/add_on/scriptdictionary/scriptdictionary.h" "$dest/include/"
 cat > "$dest/MANIFEST" <<MANIFEST
 name: angelscript
 version: $version
@@ -60,6 +63,6 @@ compiler: $("$cxx" --version | head -1)
 source: $url
 source-sha256: $sha256
 license: zlib (sdk/angelscript/include/angelscript.h)
-files: libangelscript.a libangelscript-portable.a scriptstdstring.o scriptarray.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h MANIFEST
+files: libangelscript.a libangelscript-portable.a scriptstdstring.o scriptarray.o scriptdictionary.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h include/scriptdictionary.h MANIFEST
 MANIFEST
 echo "built $dest/libangelscript.a (AngelScript $(sed -n 's/^#define ANGELSCRIPT_VERSION_STRING *"\(.*\)"/\1/p' "$dest/include/angelscript.h"))"
