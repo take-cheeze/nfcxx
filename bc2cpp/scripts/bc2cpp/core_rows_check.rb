@@ -25,6 +25,7 @@ require_relative '../../tools/bc2cpp/core_native_candidates'
 require_relative '../../tools/bc2cpp/static_dispatch_lists'
 require_relative '../../tools/bc2cpp/symbol_cache'
 require_relative '../../tools/bc2cpp/static_dispatch_registrations'
+require_relative '../../tools/bc2cpp/bc2cpp'
 require 'fileutils'
 require 'tmpdir'
 
@@ -84,8 +85,9 @@ hash_gen = <<~CPP
 CPP
 suite.check("ARRAY_FIXNUM_HASH's `hash` (a recursion guard's compare) is no lookup",
             !CoreRows.generated_lookups(hash_gen).include?('hash'))
-spec_gen = <<~'CPP'
-  static const char* const bc2cpp_proc_spec_7_names[] = { "\x6b\x65\x79", "", nullptr };
+# The names table as proc_spec_registration emits it, so PROC_SPEC_NAMES cannot drift from the emitter.
+spec_block = Struct.new(:enter, :lv, :nlocals).new(nil, [:key, nil], 3)
+spec_gen = CodeGen.allocate.proc_spec_registration({ block_irep: spec_block }, 'f') + <<~'CPP'
   mrb_value v = mrb_funcall(M, x, "kept_literal", 0);
   mrb_value w = bc2cpp_pool_str(M, "\x6b\x65\x79\x32");
 CPP
