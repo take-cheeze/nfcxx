@@ -211,6 +211,9 @@ struct Shared {
   bool dyn_names = false;
   // a send of the family with keyword arguments and a name known at run time calls the module's mrbbc_user_call_kw
   bool user_call_kw = false;
+  // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
+  // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
+  bool param_shapes = false;
 };
 
 // The state of one function's lowering: the fresh IR register numbers, the body, and the MV slots beyond the frame (their
@@ -2632,7 +2635,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
   const bool aref_any = !has_blk && k == 0 && name == "[]" && (n == 0 || (n >= 3 && n <= 14));
   const int method_query = (!has_blk && n == 0 && k == 0)
-      ? (name == "arity" ? 0 : name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
+      ? (name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
+  // Proc#arity, parameters and lambda?, and Method#arity and parameters (mrbbc_proc_query, from the program's parameter
+  // lists: param_shapes_data)
+  const int proc_query = (!has_blk && n == 0 && k == 0)
+      ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
   // and flush (a splat of arguments too: `@io.write(*args)`); a stream's << is mrbbc_append's
   const bool host = !has_blk && k == 0 &&
@@ -2651,7 +2658,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
   {
     if (sh.unknown_const_recv == in.pc) {
@@ -2727,6 +2734,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
   } else if (method_query >= 0) {
     c.line("(eval (call void &\"mrbbc_method_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(method_query) + ")))");
+  } else if (proc_query >= 0) {
+    sh.param_shapes = true;
+    c.line("(eval (call void &\"mrbbc_proc_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(proc_query) +
+           ") @\"mrbbc_blk_shapes\" @\"mrbbc_meth_shapes\"))");
   } else if (join_sep) {
     // Array#join with the separator in R[a+1] (mrbbc_join): a block is passed and not used, as mruby's ignores one
     // given. The element to_s calls may run the program, so the unwind check follows it, as the zero-argument join's
@@ -6372,6 +6383,87 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
   }
 }
 
+// The parameter list of a block or a method body, for Proc#arity, parameters and lambda? and Method#arity and parameters
+// (mrbbc_proc_query): "L" (a lambda's or a method's), "P" (a proc's) or "U" (a form it does not describe: `&nil`, `**nil`), then
+// " kind" or " kind:name" per parameter in order, the kinds and names of CRuby's Method#parameters (req, opt, rest, keyreq,
+// key, keyrest, block; a destructured parameter has no name). The keywords are the body's KARGs in order, a keyword
+// without a KEY_P test of its name being required.
+std::string param_shape(const mrb::Irep *body, bool lambda) {
+  if (body == nullptr) return "U";
+  std::string out = lambda ? "L" : "P";
+  Params p;
+  if (!body_params(*body, p)) {
+    // no ENTER: a block with no parameters (one with any has an ENTER first)
+    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+      if (in.op == mrb::OP_ENTER) return "U";
+    }
+    return out;
+  }
+  if (p.noblock) return "U";
+  auto name_of = [&](long reg) -> std::string {
+    const std::size_t i = static_cast<std::size_t>(reg - 1);
+    if (i >= body->lv.size() || body->lv[i].empty()) return "";
+    const std::string &s = body->lv[i];
+    for (char ch : s) {
+      if (ch == ' ' || ch == '\n' || ch == ':') return "";
+    }
+    return ":" + s;
+  };
+  long reg = 1;
+  for (long i = 0; i < p.req; ++i) out += " req" + name_of(reg++);
+  for (long i = 0; i < p.opt; ++i) out += " opt" + name_of(reg++);
+  if (p.rest != 0) out += " rest" + name_of(reg++);
+  for (long i = 0; i < p.post; ++i) out += " req" + name_of(reg++);
+  if (p.kd != 0) {
+    std::set<std::string> optional;
+    std::vector<std::pair<std::uint32_t, std::string>> kargs;
+    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+      if (in.op == mrb::OP_KEY_P) optional.insert(sym_at(*body, in.args[1], in.pc));
+      if (in.op == mrb::OP_KARG) kargs.emplace_back(in.args[0], sym_at(*body, in.args[1], in.pc));
+    }
+    // the required keywords first, then the optional ones (CRuby's order)
+    for (const auto &ka : kargs) {
+      if (optional.count(ka.second) == 0) out += " keyreq:" + ka.second;
+    }
+    for (const auto &ka : kargs) {
+      if (optional.count(ka.second) != 0) out += " key:" + ka.second;
+    }
+    if (p.kdict) {
+      const std::string nm = name_of(reg);
+      out += " keyrest" + (nm.empty() ? std::string(":**") : nm);
+    }
+  }
+  if (p.blk) {
+    // the block's register, or the local a MOVE copies it to (where keyword parameters come between)
+    std::string nm = name_of(p.block_slot());
+    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+      if (!nm.empty()) break;
+      if (in.op == mrb::OP_MOVE && in.args[1] == static_cast<std::uint32_t>(p.block_slot())) nm = name_of(in.args[0]);
+    }
+    out += " block" + (nm.empty() ? std::string(":&") : nm);
+  }
+  return out;
+}
+
+// The data items of the parameter lists (param_shape): mrbbc_blk_shapes, a line per block by its number, and
+// mrbbc_meth_shapes, a line per method by its number (U for an accessor or a body the lowering makes itself).
+void param_shapes_data(Shared &sh) {
+  std::string blocks, methods;
+  for (const mrb::Irep *b : sh.blocks) {
+    const auto lit = sh.literal_block_of.find(b);
+    const bool lambda = (sh.lambda_bodies.count(b) != 0) ||
+                        (lit != sh.literal_block_of.end() && lit->second == "lambda" && sh.defined.count("lambda") == 0);
+    blocks += param_shape(b, lambda) + "\n";
+  }
+  for (std::size_t m = 0; m < sh.methods.size(); ++m) {
+    const bool special = static_cast<int>(m) == sh.dm_id || static_cast<int>(m) == sh.dyn_reader ||
+                         static_cast<int>(m) == sh.dyn_writer;
+    methods += (special ? std::string("U") : param_shape(sh.methods[m], true)) + "\n";
+  }
+  add_data(sh, "mrbbc_blk_shapes", blocks);
+  add_data(sh, "mrbbc_meth_shapes", methods);
+}
+
 void collect_define_methods(Shared &sh) {
   // define_method and define_singleton_method of a program that defines no method of that name (Shared::dm_id): their literal
   // blocks are method bodies (a return leaves the block, as a lambda's does), and their literal names are names the program
@@ -6574,6 +6666,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     for (const std::string &s : sh.shadow) names += s + "\n";
     add_data(sh, "mrbbc_dyn_shadow", names);
   }
+  if (sh.param_shapes) param_shapes_data(sh);
   emit_i64_exports(sh, options);
   std::ostringstream out;
   out << "(ir-module \"" << source_name
