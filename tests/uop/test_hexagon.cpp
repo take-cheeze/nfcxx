@@ -204,6 +204,81 @@ static void matmuls() {
   batches.push_back(nb);
 }
 
+// Int8 (quantized) data: values over the whole range, or only the extremes.
+static Array int8s(const Shape& shape, Rng& rnd, bool edges) {
+  Array a;
+  a.dtype = DType::Int8;
+  a.shape = shape;
+  const int64_t special[] = {-128, 127, -127, -1, 0, 1};
+  for (int64_t k = 0; k < numel(shape); k++)
+    a.data.push_back(Scalar::from_int(DType::Int8, edges && rnd(2) == 0 ? special[rnd(6)] : static_cast<int64_t>(rnd(256)) - 128));
+  return a;
+}
+
+// Int8 matmuls (int8 operands, int32 products and sums: what a quantized model's MatMulInteger lowers to), and int8 arithmetic.
+// render_hexagon keeps the int8 parts scalar; scripts/uopgen renders the matmuls whose B rows are contiguous with vrmpy
+// (docs/notes/uop-hexagon-measure.md). Both run against the interpreter like the other batches; the script's programs join them
+// in script_runs.
+static const DType i8 = DType::Int8;
+static std::vector<Batch> int8_batches;
+
+static void int8_graphs() {
+  static Graph g;
+  Rng rnd{8};
+  auto mm = [&](const UOp* a, const UOp* b, bool cast_first) {   // cast, then the numpy matmul; or the movements on int8, then cast
+    const int64_t m = a->shape[0], k = a->shape[1], n = b->shape[1];
+    if (cast_first) return matmul(g, g.cast(a, i32), g.cast(b, i32));
+    const UOp* p = g.mul(g.cast(g.expand(g.reshape(a, {m, k, 1}), {m, k, n}), i32), g.cast(g.expand(g.reshape(b, {1, k, n}), {m, k, n}), i32));
+    return g.reshape(g.reduce_sum(p, {1}), {m, n});
+  };
+  {
+    const UOp* a = g.var("qa", i8, {6, 64});
+    const UOp* b = g.var("qb", i8, {64, 100});   // 3 vectors of 32 and a tail of 4
+    const UOp* w = g.var("qw", i8, {40, 64});    // a weight stored [N, K]: B = w^T, its rows are not contiguous (no vrmpy)
+    const UOp* c = g.var("qc", i8, {6, 30});
+    const UOp* d = g.var("qd", i8, {30, 64});    // K = 30 is not a multiple of 4 (no vrmpy)
+    Batch batch{"int8 matmuls", {}, {}, {}};
+    batch.roots = {mm(a, b, true), mm(a, b, false), g.max(mm(a, g.permute(w, {1, 0}), true), g.iconst(i32, 0, {6, 40})), mm(c, d, true),
+                   g.add(mm(a, b, true), g.cast(g.expand(g.reshape(g.var("qbias", i8, {100}), {1, 100}), {6, 100}), i32))};
+    for (int t = 0; t < 4; t++)
+      batch.envs.push_back(Env{{"qa", int8s({6, 64}, rnd, t >= 2)}, {"qb", int8s({64, 100}, rnd, t >= 2)}, {"qw", int8s({40, 64}, rnd, t >= 2)},
+                               {"qc", int8s({6, 30}, rnd, t >= 2)}, {"qd", int8s({30, 64}, rnd, t >= 2)}, {"qbias", int8s({100}, rnd, t >= 2)}});
+    batch.prog = render_hexagon(batch.roots);
+    int8_batches.push_back(batch);
+    batches.push_back(batch);
+  }
+  {
+    // int8 arithmetic: wrapping, division, shifts, conversions from float (saturating) and from int32 (wrapping)
+    const UOp* x = g.var("x8", i8, {4, 40});
+    const UOp* y = g.var("y8", i8, {4, 40});
+    const UOp* f = g.var("f8", f32, {4, 40});
+    const UOp* n = g.var("n8", i32, {4, 40});
+    const UOp* nz = g.where(g.cmpne(y, g.iconst(i8, 0, {4, 40})), y, g.iconst(i8, 3, {4, 40}));
+    const UOp* sh = g.cast(g.band(g.cast(y, i32), g.iconst(i32, 15, {4, 40})), i8);
+    Batch batch{"int8 arithmetic", {}, {}, {}};
+    batch.roots = {g.add(x, y), g.mul(x, y), g.neg(x), g.sub(x, y), g.max(x, y), g.idiv(x, nz), g.mod(x, nz), g.shl(x, sh), g.shr(x, sh),
+                   g.cast(f, i8), g.cast(n, i8), g.cast(x, f32), g.reduce_sum(x, {1}), g.cmplt(x, y), g.bxor(x, y)};
+    for (int t = 0; t < 3; t++) {
+      Array fa;
+      fa.dtype = f32;
+      fa.shape = {4, 40};
+      for (int k = 0; k < 160; k++) fa.data.push_back(Scalar::from_double(f32, (static_cast<double>(rnd(2001)) - 1000.0) / 3.0));
+      batch.envs.push_back(Env{{"x8", int8s({4, 40}, rnd, t >= 1)}, {"y8", int8s({4, 40}, rnd, t >= 1)}, {"f8", fa}, {"n8", ints({4, 40}, rnd, t >= 1)}});
+    }
+    batch.prog = render_hexagon(batch.roots);
+    int8_batches.push_back(batch);
+    batches.push_back(batch);
+  }
+  // the interpreter's int8: wrapping and numpy's shift rule at width 8
+  CHECK(eval_op(Op::Add, i8, {Scalar::from_int(i8, 100), Scalar::from_int(i8, 100)}).i == -56);
+  CHECK(eval_op(Op::IDiv, i8, {Scalar::from_int(i8, -128), Scalar::from_int(i8, -1)}).i == -128);
+  CHECK(eval_op(Op::Shl, i8, {Scalar::from_int(i8, 1), Scalar::from_int(i8, 7)}).i == -128);
+  CHECK(eval_op(Op::Shl, i8, {Scalar::from_int(i8, 1), Scalar::from_int(i8, 8)}).i == 0);
+  CHECK(eval_op(Op::Shr, i8, {Scalar::from_int(i8, -100), Scalar::from_int(i8, 9)}).i == -1);
+  CHECK(Scalar::from_double(i8, 300.5).i == 127 && Scalar::from_double(i8, -1e9).i == -128 && Scalar::from_double(i8, -3.9).i == -3);
+  CHECK(Scalar::from_int(i8, 255).i == -1 && std::string(name(i8)) == "int8");
+}
+
 // The scalar code of the other dtypes: on Hexagon these need the division and square root helpers of rt.s.
 static void scalar_dtypes() {
   static Graph g;
@@ -278,6 +353,7 @@ static void script_runs() {
   for (size_t k = 0; k < n; k++) {
     const Batch b = batches[k];
     const CProgram ph = render_script(b.roots, script, ScriptOptions{"hexagon", {}});
+    if (ph.source.find("nfc_vrmpy_acc(vacc") != std::string::npos) continue;   // int8 matmuls: the script has vrmpy (below)
     CHECK(after_first_line(ph.source) == after_first_line(b.prog.source));
     CHECK(ph.kernel_names == b.prog.kernel_names && ph.kernels == b.prog.kernels && ph.vector_kernels == b.prog.vector_kernels);
     CHECK(ph.arena_bytes == b.prog.arena_bytes && ph.temporaries == b.prog.temporaries && ph.target == "hexagon");
@@ -303,24 +379,38 @@ static void script_runs() {
     }
   }
   CHECK(tiled >= 6);   // the matmuls at each tile
-  // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value): run like the rest
-  int prefetched = 0;
+  // int8: the script's matmuls in vrmpy (the B rows contiguous, K a multiple of 4); the rest is render_hexagon's code
+  int vrmpy = 0;
+  for (const Batch& b : int8_batches) {
+    Batch t = b;
+    t.label = b.label + ", uopgen";
+    t.prog = render_script(b.roots, script, ScriptOptions{"hexagon", {}});
+    for (const std::string& k : t.prog.kernel_names) vrmpy += k.find("[hvx vrmpy]") != std::string::npos;
+    batches.push_back(t);
+  }
+  CHECK(vrmpy == 2);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30
+  // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
+  // streamed rows, the vector loads reading the copies. Both run like the rest
+  int prefetched = 0, overlapped = 0;
   for (size_t k = 0; k < n; k++) {
-    for (const char* opt : {"--prefetch", "--prefetch --tile=2"}) {
+    for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch"}) {
       Batch t = batches[k];
       t.label = batches[k].label + ", uopgen " + opt;
       std::vector<std::string> a;
       std::istringstream in(opt);
       for (std::string w; in >> w;) a.push_back(w);
       t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
-      if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos) continue;
+      const bool dma = t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
+      if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos && !dma) continue;
       prefetched++;
+      overlapped += dma;
       batches.push_back(t);
     }
   }
-  CHECK(prefetched >= 4);
+  CHECK(prefetched >= 8 && overlapped >= 4);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches\n", n, tiled, prefetched);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA), %d int8 matmuls in vrmpy\n", n, tiled,
+              prefetched, overlapped, vrmpy);
 }
 
 static bool clang_has_hexagon(const std::string& clang);
@@ -471,6 +561,7 @@ int main() {
     structure();
     random_int_graphs();
     matmuls();
+    int8_graphs();
     scalar_dtypes();
     script_runs();
     target_forms();

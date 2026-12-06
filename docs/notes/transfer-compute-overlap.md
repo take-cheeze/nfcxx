@@ -99,6 +99,9 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
      lifetimes are known.
    - A shim `nfc_dma_start` / `nfc_dma_wait` is a `memcpy` on the host and under qemu, and `dmstart` / `dmlink` / `dmwait` on a device.
      The schedule is then checked bit for bit everywhere, and only the DMA itself needs a device.
+   - **Done** as `--overlap=dma`, with the copy shim: two copies per streamed buffer, the copy of iteration `i + 1` started right after
+     the wait for `i` (`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap"). The tile is one outer iteration (at most 64 KB),
+     not chosen by a cost model. The device side (descriptors, `dmstart`/`dmwait`, VTCM) is not written.
 3. **Prefetch across kernels**, XLA-style, once a model has several kernels and device timings give a cost model.
 
 The measurements in `docs/notes/uop-hexagon-measure.md` show which of these is worth doing first. The int32 matmul is bound by the

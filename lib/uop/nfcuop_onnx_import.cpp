@@ -152,7 +152,7 @@ TensorMsg read_tensor(const Bytes& b) {
   std::vector<Scalar> v;
   v.reserve(static_cast<size_t>(n));
   if (has_raw) {
-    const size_t w = d == DType::Bool ? 1 : d == DType::Int32 || d == DType::Float32 ? 4 : 8;
+    const size_t w = d == DType::Bool || d == DType::Int8 ? 1 : d == DType::Int32 || d == DType::Float32 ? 4 : 8;
     if (raw.size() != static_cast<size_t>(n) * w) throw Error("onnx import: " + what + " has " + std::to_string(raw.size()) + " bytes of raw_data, expected " + std::to_string(n * static_cast<int64_t>(w)));
     for (int64_t k = 0; k < n; k++) {
       const char* p = raw.data() + static_cast<size_t>(k) * w;
@@ -160,6 +160,7 @@ TensorMsg read_tensor(const Bytes& b) {
         case DType::Bool: v.push_back(Scalar::from_int(d, p[0] != 0)); break;
         case DType::Int32: { int32_t x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_int(d, x)); break; }
         case DType::Int64: { int64_t x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_int(d, x)); break; }
+        case DType::Int8: { int8_t x; std::memcpy(&x, p, 1); v.push_back(Scalar::from_int(d, x)); break; }
         case DType::Float32: { float x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_double(d, x)); break; }
         case DType::Float64: { double x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_double(d, x)); break; }
       }

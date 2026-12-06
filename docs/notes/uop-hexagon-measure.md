@@ -20,7 +20,9 @@ qemu-hexagon has no timing model, so this counts **packets executed**: every VLI
 - **hvx**: `render_hexagon`;
 - **tile 2 / tile 4**: `scripts/uopgen --tile=2|4`, where tiling applies;
 - **prefetch**: `scripts/uopgen --prefetch` (`l2fetch` one outer iteration ahead; `docs/notes/uop-kernel-script.md`). qemu has no
-  cache, so this row shows only what the prefetches cost in packets.
+  cache, so this row shows only what the prefetches cost in packets;
+- **dma**: `scripts/uopgen --overlap=dma` (double-buffered copies). Under qemu the copies run on the core and are counted;
+- **vrmpy**: `scripts/uopgen` on an int8 matmul (`render_hexagon` keeps int8 scalar).
 
 It runs each variant under qemu, compares the output with the interpreter bit for bit, then runs it again with logging and counts.
 
@@ -40,14 +42,20 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | tile 2 | 35,397 | 0.068 / MAC | 17.1× |
 | | tile 4 | 39,478 | 0.075 / MAC | 15.3× |
 | | prefetch | 35,647 | 0.068 / MAC | 17.0× |
+| | dma | 50,971 | 0.097 / MAC | 11.9× |
+| int8 matmul, same sizes (int8 `a`, `b`; int32 products and sums) | scalar | 604,547 | 1.153 / MAC | 1.00× |
+| | hvx (`render_hexagon`: scalar for int8) | 602,470 | 1.149 / MAC | 1.00× |
+| | vrmpy | **9,033** | 0.017 / MAC | **66.9×** |
 | numpy `relu(x @ w + bias)`, same sizes | scalar | 608,907 | 1.161 / MAC | 1.00× |
 | | hvx | 52,862 | 0.101 / MAC | 11.5× |
 | | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
 | | tile 4 | 38,743 | 0.074 / MAC | 15.7× |
 | | prefetch | 49,096 | 0.094 / MAC | 12.4× |
+| | dma | 49,460 | 0.094 / MAC | 12.3× |
 | `relu(p*q + r)`, `[64,1000]` (31 vectors and a tail of 8 per row) | scalar | 144,233 | 2.254 / element | 1.00× |
 | | hvx | 17,708 | 0.277 / element | 8.1× |
 | | prefetch | 18,089 | 0.283 / element | 8.0× |
+| | dma | 22,634 | 0.354 / element | 6.4× |
 | column sums `[128,512] -> [512]` | scalar | 56,632 | 0.864 / input element | 1.00× |
 | | hvx | 2,163 | 0.033 / input element | 26.2× |
 | | prefetch | 2,183 | 0.033 / input element | 25.9× |
@@ -75,6 +83,37 @@ So for an int32 matmul:
 - **It does help the numpy layer's matmul** (52.9k → 38.0k packets with `--tile=2`). The two programs reduce the same product, but
   the numpy graph's reduction loop came out less well scheduled untiled. Why was not investigated.
 
+The int8, dma and vrmpy rows were measured with clang-19. The int32 rows are the same with clang-19, except tile 4 (37,619 and
+36,887).
+
+## int8 in `vrmpy`
+
+**9,033 packets: 3.9× fewer than the same matmul in int32 HVX, 67× fewer than scalar.** The profile:
+
+- **The reduction loop** is unrolled 8×: 8 `vrmpy` in 14 packets.
+- **Each `vrmpy`** has one vector load of packed `B`, one word load of `A`, and one `vsplat`. The `vsplat`s are now the limit
+  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy", for the way around them).
+- **Packing `B`** (32 KB, `vshuff`) is a small part. It was the largest part while it was a byte loop (16.2k packets in all), and so
+  was the `A` word while clang built it from 4 byte loads.
+
+So the gain from int8 that this note predicted is real in packets. It is smaller than the 8× the instruction counts suggest because of
+the splats.
+
+## What double buffering costs under qemu
+
+qemu cannot show the overlap: its copies run on the core, one after the other with the compute, and it has no memory timing. What it
+shows is the overhead:
+
+- **elementwise `[64,1000]`: +28%.** The copies of `p` and `q` (8 KB per row) are a large part of a kernel that does one multiply-add
+  per element.
+- **The int32 matmul: +43%.** Here the copies are small (16 rows of `A`, 512 bytes each). The cost is the compute loop: with the
+  remapped `A`, clang loads the `B` rows with `valign` pairs instead of aligned `vmem` (seen in the profile). That is a code-generation
+  side effect to fix (alignment hints on `B`), not a cost of overlapping.
+- **The numpy layer's matmul: 6% fewer** (the same scheduling effect as the prefetch row).
+
+On a device the copies would run on the DMA engine beside the compute, and the compute would read VTCM. The device side is not written
+(`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap").
+
 ## What prefetching costs
 
 The prefetch rows were measured on the same day with clang-18 and clang-19, with the same counts.
@@ -90,9 +129,8 @@ larger layers, or several layers in a row, which miss in L2.
 
 ## What follows
 
-- **int8 / int16 first.** Quantized models use `vrmpy`: one instruction computes 32 lanes × 4 byte products, accumulated into int32.
-  That is 128 multiply-adds per instruction, against 32 per two instructions here. That needs 8- and 16-bit dtypes in nfcuop and the
-  quantization operators (`docs/notes/uop-hexagon.md`).
+- **int8: done for the matmul** (above). Next: no `vsplat` per `vrmpy` (the unsigned-times-signed form with an offset); the
+  quantization operators in `hir`, so models produce int8 nodes; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
   data no longer fits in cache. Packet counts cannot show it; a device can.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.

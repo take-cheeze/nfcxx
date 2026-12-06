@@ -33,10 +33,10 @@ struct Error : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class DType : uint8_t { Bool, Int32, Int64, Float32, Float64 };
+enum class DType : uint8_t { Bool, Int32, Int64, Float32, Float64, Int8 };   // Int8: quantized data (wraps like the others)
 const char* name(DType d);
 bool is_float(DType d);
-bool is_int(DType d);  // Int32 or Int64 (Bool is neither)
+bool is_int(DType d);  // Int8, Int32 or Int64 (Bool is neither)
 
 enum class Op : uint8_t {
   Const, Var,                                          // leaves

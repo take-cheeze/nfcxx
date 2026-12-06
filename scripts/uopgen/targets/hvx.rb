@@ -78,6 +78,68 @@ module UopGen
       #endif
     C
 
+    # Transfer/compute overlap (render.rb --overlap=dma): a copy started now and waited for later. Here the copy happens at the start
+    # and the wait does nothing, so a program computes the same values everywhere; the overlap itself needs the user DMA engine
+    # (dmstart / dmwait, v68+) and VTCM on a device.
+    DMA = <<~'C'
+      static inline void nfc_dma_start(void* dst, const void* src, uint32_t bytes) {
+        uint8_t* d = (uint8_t*)dst;
+        const uint8_t* s = (const uint8_t*)src;
+        uint32_t k = 0;
+        for (; k + 128 <= bytes; k += 128) nfc_vst((int32_t*)(d + k), nfc_vld((const int32_t*)(s + k)));   /* dst is 128-byte aligned */
+        for (; k < bytes; k++) d[k] = s[k];
+      }
+      static inline void nfc_dma_wait(void) {}
+    C
+
+    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes, the packing of 4 rows of B, and vrmpy with accumulation.
+    VRMPY = <<~'C'
+      static inline int32_t nfc_ld4(const int8_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
+      /* p is 4-byte aligned: a buffer's start is (the arena, the harness's inputs: 128 bytes) and its offset is a multiple of 4 */
+      static inline int32_t nfc_ld4a(const int8_t* p) { int32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 4); return v; }
+      /* dst[c * 4 + q] = src[q * stride + c] for c < n, q < 4: 4 rows of bytes interleaved. With HVX, 128 columns at a time in
+         two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two results); vshuff(u, v, -1) puts v's
+         elements first (checked under qemu-hexagon). */
+      #if defined(__HVX__) && __HVX_LENGTH__ == 128
+      typedef int32_t nfc_vp32 __attribute__((vector_size(256)));
+      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        int32_t c = 0;
+        for (; c + 128 <= n; c += 128) {
+          nfc_vi32 r0, r1, r2, r3;
+          __builtin_memcpy(&r0, src + c, 128);
+          __builtin_memcpy(&r1, src + stride + c, 128);
+          __builtin_memcpy(&r2, src + 2 * stride + c, 128);
+          __builtin_memcpy(&r3, src + 3 * stride + c, 128);
+          nfc_vp32 p01 = __builtin_HEXAGON_V6_vshuffvdd_128B(r1, r0, -1);
+          nfc_vp32 p23 = __builtin_HEXAGON_V6_vshuffvdd_128B(r3, r2, -1);
+          nfc_vp32 lo = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_lo_128B(p23), __builtin_HEXAGON_V6_lo_128B(p01), -2);
+          nfc_vp32 hi = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_hi_128B(p23), __builtin_HEXAGON_V6_hi_128B(p01), -2);
+          __builtin_memcpy(dst + c * 4, &lo, 256);
+          __builtin_memcpy(dst + c * 4 + 256, &hi, 256);
+        }
+        for (; c < n; c++)
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+      }
+      #else
+      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        for (int32_t c = 0; c < n; c++)
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+      }
+      #endif
+      #if defined(__HVX__) && __HVX_LENGTH__ == 128
+      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) { return __builtin_HEXAGON_V6_vrmpybv_acc_128B(acc, u, v); }
+      #else
+      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) {
+        int8_t a[128], b[128];
+        nfc_vi32 s;
+        __builtin_memcpy(a, &u, sizeof a);
+        __builtin_memcpy(b, &v, sizeof b);
+        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * b[4 * i] + a[4 * i + 1] * b[4 * i + 1] + a[4 * i + 2] * b[4 * i + 2] + a[4 * i + 3] * b[4 * i + 3];
+        return nfc_vadd(acc, s);
+      }
+      #endif
+    C
+
     EDGES = [0, 1, -1, 2, -2, 31, 32, 33, 0x7fff, 0x8000, -0x8000, 0xffff, 0x10000, 0x7ffffffe, 0x7fffffff, -0x80000000, -0x7fffffff].freeze
 
     # Operand lanes for the checks: for an int32 operand, the edge values against each other and random values; for a mask, -1 and 0.
