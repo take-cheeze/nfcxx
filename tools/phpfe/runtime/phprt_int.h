@@ -20,6 +20,7 @@ typedef struct PArr {
   int64_t next;       /* nNextFreeElement; INT64_MIN when no integer key was used */
   int64_t *hash;      /* open addressing: entry index, or -1 */
   int64_t hcap;       /* a power of two, at least 2 * cap */
+  int64_t ipos;       /* the internal pointer (current, next, reset, end): an entry index */
 } PArr;
 
 typedef struct PRef {
@@ -185,12 +186,17 @@ PStr *buf_str(Buf *b);
 PObj *new_obj(PClass *cls);
 PClass *find_class(const char *name, int64_t len);
 PClass *load_class(const char *name, int64_t len);
+void phprt_class_alias(PClass *c, const char *alias);
+PArr *phprt_all_classes(void);
 PArr *phprt_cur_symtab(void);
 int instance_of_class(const PClass *c, const PClass *of);
 PStr *obj_to_str(PObj *o);
 /* The visible properties of O from SCOPE in order, as an array (foreach, (array), get_object_vars); MANGLE: PHP's
  * "\0*\0name" keys of an (array) cast. */
 PArr *obj_props_array(PObj *o, PClass *scope, int mangle);
+/* set_error_handler / set_exception_handler: 1 when the error is still to be printed; 1 when the handler ran */
+int phprt_user_error(int level, const char *msg);
+int phprt_user_exception(PObj *o);
 /* The flags of property NAME of O (PHPM_*; 0 for a dynamic one) and its declared type, for printing. */
 const PProp *obj_prop_info(PObj *o, const PStr *name);
 int compare_objects(PObj *a, PObj *b);

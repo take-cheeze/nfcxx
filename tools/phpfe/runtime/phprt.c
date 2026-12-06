@@ -31,26 +31,27 @@ int phprt_silence;
 int phprt_silence_begin(void) { return phprt_silence++; }
 void phprt_silence_end(int saved) { phprt_silence = saved; }
 
+/* A warning, notice or deprecation: the user's error handler first (even under @, as php), then stderr. */
+static void report(int level, const char *kind, const char *fmt, va_list ap) {
+  char buf[2048];
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  if (!phprt_user_error(level, buf) || phprt_silence) return;
+  fflush(stdout);
+  fprintf(stderr, "PHP %s:  %s\n", kind, buf);
+}
+
 void warnf(const char *fmt, ...) {
   va_list ap;
-  if (phprt_silence) return;
-  fflush(stdout);
-  fputs("PHP Warning:  ", stderr);
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  report(2, "Warning", fmt, ap);
   va_end(ap);
-  fputc('\n', stderr);
 }
 
 void deprecatedf(const char *fmt, ...) {
   va_list ap;
-  if (phprt_silence) return;
-  fflush(stdout);
-  fputs("PHP Deprecated:  ", stderr);
   va_start(ap, fmt);
-  vfprintf(stderr, fmt, ap);
+  report(8192, "Deprecated", fmt, ap);
   va_end(ap);
-  fputc('\n', stderr);
 }
 
 void *xalloc(size_t n) {
@@ -146,6 +147,7 @@ PArr *new_arr(int64_t cap) {
   a->keys = xalloc(sizeof(PV) * (size_t)cap);
   a->vals = xalloc(sizeof(PV) * (size_t)cap);
   a->next = INT64_MIN;
+  a->ipos = 0;
   a->hcap = 8;
   while (a->hcap < 2 * cap) a->hcap *= 2;
   a->hash = xalloc(sizeof(int64_t) * (size_t)a->hcap);
@@ -230,6 +232,7 @@ PArr *arr_copy(const PArr *s) {
     }
   }
   a->next = s->next;
+  a->ipos = s->ipos;
   return a;
 }
 
@@ -1801,9 +1804,12 @@ void builtin_call(int id, PV *ret, PV *args, int nargs) {
   phprt_builtin(id, ret, args, nargs);
 }
 
+static int lib_builtin(int id, PV *r, PV *args, int nargs);
+#include "phprt_builtins_json.inc"
 #include "phprt_builtins_pcre.inc"
 #include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
+#include "phprt_builtins_lib.inc"
 
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r;
