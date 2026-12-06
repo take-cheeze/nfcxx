@@ -299,6 +299,8 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
+/* HASHCAT of a program that defines to_hash: an object with a program to_hash is converted with it (CRuby's `**obj`). */
+void mrbbc_hash_cat_conv(MV *hash, const MV *src);
 long mrbbc_kw_flag(const MV *h);
 /* OP_AREF (`a, b = x`): an array's element i, or for a value that is not an array, the value at 0 and nil otherwise. */
 void mrbbc_aref(MV *dst, const MV *v, long i);
@@ -323,12 +325,20 @@ long mrbbc_blk_id(const MV *blk);
 MV *mrbbc_blk_frame(const MV *blk);
 MV *mrbbc_blk_home(const MV *blk);
 void mrbbc_lambda_returns(MV *dst, const MV *blk);
+/* A block's &b parameter (its prologue): the block the yield that runs it was handed (mrbbc_call_any_blk), else nil. */
+void mrbbc_blk_param(MV *dst);
+/* recv.call(args) { ... } for a name the program does not define: the block value recv is yielded and handed blk (its &b). */
+void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *blk);
+/* A `->` lambda made as a block (it reads its creator's frame): the lambda's arity, as mrbbc_lambda's (max -1 for a rest). */
+void mrbbc_lambda_arity(const MV *blk, long min, long max);
 void mrbbc_blk_args(MV *argv, const MV *blk);
 void mrbbc_blk_load(MV *dst, const MV *blk);
 void mrbbc_blk_given(MV *dst, const MV *blk);
 /* `&nil` in a parameter list: a block given to the method raises ArgumentError "no block accepted". */
 void mrbbc_noblock(const MV *blk);
 void mrbbc_return_block(const MV *value, MV *home);
+/* A return in a block whose home is a class body (not in a lambda { }): CRuby's LocalJumpError "unexpected return". */
+void mrbbc_return_unexpected(void);
 void mrbbc_break(const MV *value, MV *home);
 int mrbbc_unwinding(void);
 void mrbbc_unwind_take(MV *ret, MV *frame);
@@ -783,4 +793,18 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
 /* File.open of a path (and mode) with a block: the block gets an IO of the file's content (mrbbc_file_open). Without a block
  * (blk nil; a reading mode only) the value is that IO, open. */
 void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *blk);
+/* define_method(name) { } and define_singleton_method (flags bit 0) on self (a class, the main object, or an object for the
+ * singleton form): an entry with the lowering's define_method body (id) and the block, arity min..max (min -1: a block value
+ * the lowering does not see; a lambda's arity, else any count), keyword parameters (flags bit 1), visibility from mode (NULL:
+ * public), and shadow the names the lowering calls as builtins (see mrbbc_attr_dyn). dst is the name's Symbol. mrbbc_dm_call
+ * is that body: it runs the block of the entry the lookup found with self argv[0]; mrbbc_dm_kw gives a block of keyword
+ * parameters the call's keyword flag (its prologue's). See mrbrt.c. */
+void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body, int id, long min, long max, int flags,
+                         const MV *mode, const char *shadow);
+void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw);
+long mrbbc_dm_kw(void);
+/* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written
+ * to *name), then the keyword hash kw. The count is the array's length less one. */
+MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw);
+long mrbbc_splat_name_argc(const MV *ary);
 #endif /* MRBBC_MRBRT_H */
