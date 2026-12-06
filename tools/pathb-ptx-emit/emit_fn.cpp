@@ -14,6 +14,8 @@
 #include "tables.inc"
 
 static bool fold_int_op(const Node &rhs, const std::function<bool(const Node &, long long &)> &val, long long &out);
+static bool fold_int_cmp(const Node &rhs, const std::function<bool(const Node &, long long &)> &val, long long &out);
+static bool int_literal_of(const Node &rhs, long long &out);
 
 namespace {
 
@@ -33,6 +35,15 @@ const Node &at(const Node &x, size_t i) {
 bool atom_is(const Node &x, size_t i, const std::string &text) {
   const Node &a = at(x, i);
   return a.kind == Node::Atom && a.text == text;
+}
+
+// Whether the statements under x (null: none) define a label (a goto may reach them).
+bool defines_label(const Node *x) {
+  if (!x) return false;
+  if (head_of(*x) == "label") return true;
+  for (const Node &c : x->items)
+    if (defines_label(&c)) return true;
+  return false;
 }
 
 // The forms of x from index i on (the Ruby's x[i..-1] or []).
@@ -585,7 +596,11 @@ void Fn::stmt(const Node &s) {
       regs[at(s, 1).text] = RegInfo{tok, ty};
       return;
     }
+    // the register held an alias token (a set of a struct slot in registers, below): this let gives it a value again
+    if (auto r = regs.find(at(s, 1).text); r != regs.end() && !r->second.ptx.empty() && r->second.ptx[0] == '@') regs.erase(r);
     std::string dest = ir_reg(at(s, 1).text, ty);
+    const_regs.erase(dest);
+    if (set_target(at(s, 1).text)) let_branch_[at(s, 1).text] = branch_id_;
     add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
     local_regs.erase(dest);
     rval(at(s, 3), dest, ty);
@@ -604,13 +619,18 @@ void Fn::stmt(const Node &s) {
         k = static_cast<long long>(lit);
         return true;
       }
-      if (o.kind != Node::Atom || !regs.count(o.text)) return false;
+      // (a register a set changes holds its let's value only until the set)
+      if (o.kind != Node::Atom || !regs.count(o.text) || set_target(o.text)) return false;
       auto c = const_regs.find(regs.at(o.text).ptx);
       if (c == const_regs.end()) return false;
       k = c->second;
       return true;
     };
-    if (long long v = 0; fold_int_op(at(s, 3), const_operand, v)) const_regs[dest] = v;
+    if (long long v = 0; !set_target(at(s, 1).text) && (fold_int_op(at(s, 3), const_operand, v) || int_literal_of(at(s, 3), v)))
+      const_regs[dest] = v;
+    // a comparison of constants: an if on it compiles the branch it takes (see h == "if")
+    if (long long v = 0; ty.kind == "int" && ty.is_bool && !set_target(at(s, 1).text) && fold_int_cmp(at(s, 3), const_operand, v))
+      const_regs[dest] = v;
     // an int that is a value plus a constant (wadd or wsub; the constant a literal or a counter of an unrolled copy): an
     // element address through it is the value's moved by the constant times the element size (lower_mem's index), so
     // the load takes the constant as its offset, as nvcc's code does (llama.cpp's get_int_b2 reads x16[2*i + 1] beside
@@ -654,6 +674,14 @@ void Fn::stmt(const Node &s) {
   } else if (h == "set") {
     auto it = regs.find(at(s, 1).text);
     if (it == regs.end()) throw BadIR("set of " + at(s, 1).text + " before its let");
+    // the address of a struct slot in registers: the register is its alias from here on (scan_aliases took the set only
+    // where it is the register's value at each later use: on the let's own path, the ifs between them decided here too)
+    if (std::string tok = token_value(at(s, 2)); !tok.empty()) {
+      auto lb = let_branch_.find(at(s, 1).text);
+      if (lb == let_branch_.end() || lb->second != branch_id_) throw BadIR("set of " + at(s, 1).text + " to a struct slot in registers under a branch");
+      it->second.ptx = tok;
+      return;
+    }
     Operand o = operand(at(s, 2));
     expect(it->second.ty, o.ty);
     // a bool register is a predicate: its value is copied as a predicate (operand gives one for a bool)
@@ -724,14 +752,27 @@ void Fn::stmt(const Node &s) {
       if (!else_f && head_of(s.items[i]) == "else") else_f = &s.items[i];
     }
     if (!then_f) throw BadIR("if without then");
+    // a condition known here (a comparison of constants): the branch it takes is the code, as scan_aliases sees it
+    // (not when the other branch defines a label: a goto may reach it)
+    if (auto k = const_regs.find(c.text);
+        k != const_regs.end() && !set_target(at(s, 1).text) && !defines_label(k->second ? else_f : then_f)) {
+      const Node *taken = k->second ? then_f : else_f;
+      if (taken)
+        for (size_t i = 1; i < taken->items.size(); i++) stmt(taken->items[i]);
+      return;
+    }
     std::string lab_else = new_label();
     std::string lab_end = new_label();
     emit("@!" + c.text + " bra " + lab_else + ";");
+    const int outer = branch_id_;
+    branch_id_ = ++branch_seq_;
     for (size_t i = 1; i < then_f->items.size(); i++) stmt(then_f->items[i]);
     emit("bra " + lab_end + ";");
     label(lab_else);
+    branch_id_ = ++branch_seq_;
     if (else_f)
       for (size_t i = 1; i < else_f->items.size(); i++) stmt(else_f->items[i]);
+    branch_id_ = outer;
     label(lab_end);
   } else if (h == "loop") {
     // repeat { body; L_cont: step }: break leaves to L_end, continue goes to L_cont (the step), as pathb-stage2 says
@@ -746,9 +787,12 @@ void Fn::stmt(const Node &s) {
     std::string lab_end = new_label();
     label(top);
     loops_.push_back({lab_cont, lab_end});
+    const int outer = branch_id_;
+    branch_id_ = ++branch_seq_;
     for (size_t i = 1; i < body_f->items.size(); i++) stmt(body_f->items[i]);
     label(lab_cont);
     for (size_t i = 1; i < step_f->items.size(); i++) stmt(step_f->items[i]);
+    branch_id_ = outer;
     loops_.pop_back();
     emit("bra " + top + ";");
     label(lab_end);
@@ -811,19 +855,25 @@ void Fn::stmt(const Node &s) {
     }
     emit("bra " + (default_lab.empty() ? lab_end : default_lab) + ";");
     loops_.push_back({"", lab_end});
+    const int outer = branch_id_;
+    branch_id_ = ++branch_seq_;
     for (size_t idx = 0; idx < items.size(); idx++) {
       const Arm *hit = nullptr;
       for (const Arm &a : arms)
         if (a.idx == idx) hit = &a;
       if (hit) {
         label(hit->lab);
+        branch_id_ = ++branch_seq_;
       } else {
         stmt(*items[idx]);
       }
     }
+    branch_id_ = outer;
     loops_.pop_back();
     label(lab_end);
   } else if (h == "label") {
+    // code a goto reaches: a set before it is not a register's value on each path to what follows
+    branch_id_ = ++branch_seq_;
     label(named_label(at(s, 1).text));
   } else if (h == "goto") {
     emit("bra " + named_label(at(s, 1).text) + ";");
@@ -1384,12 +1434,27 @@ static size_t form_count(const Node &x) {
   return n;
 }
 
-static size_t calls_of(const Node &x, const std::string &name) {
+// The calls of name in x, but not those in the branch an if on a comparison of two literals never takes (Fn::stmt does
+// not compile it): known holds those conditions' values.
+static size_t calls_of(const Node &x, const std::string &name, const std::map<std::string, long long> &known) {
   size_t n = 0;
   if (x.kind == Node::List && x.items.size() > 2 && x.items[0].kind == Node::Atom && x.items[0].text == "call" &&
       x.items[2].kind == Node::Sym && x.items[2].sig == '&' && x.items[2].text == name)
     n++;
-  for (const Node &c : x.items) n += calls_of(c, name);
+  if (head_of(x) == "if" && x.items.size() >= 3 && x.items[1].kind == Node::Atom) {
+    if (auto k = known.find(x.items[1].text); k != known.end()) {
+      const Node *then_f = nullptr, *else_f = nullptr;
+      for (size_t i = 2; i < x.items.size(); i++) {
+        if (!then_f && head_of(x.items[i]) == "then") then_f = &x.items[i];
+        if (!else_f && head_of(x.items[i]) == "else") else_f = &x.items[i];
+      }
+      if (then_f && !defines_label(k->second ? else_f : then_f)) {
+        const Node *taken = k->second ? then_f : else_f;
+        return taken ? calls_of(*taken, name, known) : 0;
+      }
+    }
+  }
+  for (const Node &c : x.items) n += calls_of(c, name, known);
   return n;
 }
 
@@ -1397,8 +1462,25 @@ bool Fn::keep_big_call(const Fn *callee) const {
   auto it = big_call_.find(callee);
   if (it != big_call_.end()) return it->second;
   bool keep = false;
+  // the bools that are a comparison of two literals (an `if constexpr` the front end left as an if), not changed by a set
+  std::map<std::string, long long> known;
+  std::set<std::string> sets;
+  std::function<void(const Node &)> find = [&](const Node &x) {
+    const std::string h = head_of(x);
+    if (h == "set" && x.items.size() >= 2 && x.items[1].kind == Node::Atom) sets.insert(x.items[1].text);
+    auto literal = [](const Node &o, long long &v) {
+      i128 lit = 0;
+      if (!literal_int(&o, &lit)) return false;
+      v = static_cast<long long>(lit);
+      return true;
+    };
+    if (long long v = 0; h == "let" && x.items.size() == 4 && fold_int_cmp(x.items[3], literal, v)) known[x.items[1].text] = v;
+    for (const Node &c : x.items) find(c);
+  };
+  for (const Node *s : body_) find(*s);
+  for (const std::string &r : sets) known.erase(r);
   size_t calls = 0;
-  for (const Node *s : body_) calls += calls_of(*s, callee->name());
+  for (const Node *s : body_) calls += calls_of(*s, callee->name(), known);
   if (calls > 1) {
     const Node *form = callee->form_.get();
     std::unique_ptr<Node> loaded;
@@ -1490,7 +1572,14 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::set<std::string> token_params;  // the parameters that are alias tokens (a struct slot's address)
   std::vector<Node> args = tail(x, 3);
   for (size_t k = 0; k < args.size(); k++) {
-    if (std::string tok = token_value(args[k]); !tok.empty()) {
+    std::string tok = token_value(args[k]);
+    // a struct slot in registers passed by value: the callee only reads it (scan_aliases checked), so its fields are read
+    if (tok.empty() && head_of(args[k]) == "byval" && args[k].items.size() == 3) {
+      tok = token_value(at(args[k], 2));
+      if (!tok.empty() && !reads_only(body, "%" + std::to_string(k)))
+        throw BadIR("inlined " + callee->name() + " writes its by-value copy of a struct slot in registers");
+    }
+    if (!tok.empty()) {
       callee_regs["%" + std::to_string(k)] = RegInfo{tok, callee->params[k]};
       token_params.insert("%" + std::to_string(k));
       continue;
@@ -1556,6 +1645,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::map<std::string, std::string> caller_labels = std::exchange(named_labels_, {});
   std::vector<std::pair<std::string, std::string>> caller_loops = std::exchange(loops_, {});
   std::map<std::string, std::string> caller_fn_values = std::exchange(fn_values_, {});
+  std::map<std::string, int> caller_let_branch = std::exchange(let_branch_, {});
   std::string caller_dest = std::exchange(inline_dest_, dest);
   std::string caller_scope = std::exchange(trace_scope, callee->name());
   std::string caller_end = std::exchange(inline_end_, new_label());
@@ -1572,6 +1662,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   named_labels_ = std::move(caller_labels);
   loops_ = std::move(caller_loops);
   fn_values_ = std::move(caller_fn_values);
+  let_branch_ = std::move(caller_let_branch);
   inline_dest_ = std::move(caller_dest);
   inline_end_ = std::move(caller_end);
   inline_ret_ = caller_ret;
@@ -1610,6 +1701,60 @@ static bool unroll_reject(const char *why, const Node &init) {
 // The unroll of a loop, shared by Fn::unroll_loop and the struct-slot analysis (which must see the same copies): the
 // counter slot, the values it takes and the statements of each copy. unroll_plan returns "" and fills p when the loop is
 // unrolled, else why it is not.
+// An integer literal (const T N) of a 1- to 8-byte integer type (not a bool): its value (a let of it is a constant the
+// way a folded operation's is; the IR optimizer's propagation leaves such lets).
+static bool int_literal_of(const Node &rhs, long long &out) {
+  if (head_of(rhs) != "const" || rhs.items.size() != 3) return false;
+  Ty t;
+  try {
+    t = parse_type(&rhs.items[1]);
+  } catch (const Refused &) {
+    return false;
+  }
+  if (t.kind != "int" || t.is_bool || !(t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) return false;
+  i128 v = 0;
+  if (!literal_int(&rhs, &v)) return false;
+  out = static_cast<long long>(v);
+  return true;
+}
+
+// An integer comparison of two known values: out is 1 or 0 (the bool). The operands are the comparison type's values
+// (fold_int_op's, sign-extended when signed); an unsigned comparison looks at the type's bits.
+static bool fold_int_cmp(const Node &rhs, const std::function<bool(const Node &, long long &)> &val, long long &out) {
+  const std::string h = head_of(rhs);
+  const std::string op = h.substr(0, h.find('.'));
+  const std::string sfx = h.find('.') == std::string::npos ? "" : h.substr(h.find('.') + 1);
+  if (rhs.items.size() != 4 || sfx == "f") return false;
+  if (op != "lt" && op != "le" && op != "gt" && op != "ge" && op != "eq" && op != "ne") return false;
+  Ty t;
+  try {
+    t = parse_type(&rhs.items[1]);
+  } catch (const Refused &) {
+    return false;
+  }
+  if (t.kind != "int" || !(t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) return false;
+  long long a = 0, b = 0;
+  if (!val(rhs.items[2], a) || !val(rhs.items[3], b)) return false;
+  const int bits = t.size * 8;
+  const unsigned long long mask = bits == 64 ? ~0ull : (1ull << bits) - 1;
+  const unsigned long long ua = static_cast<unsigned long long>(a) & mask, ub = static_cast<unsigned long long>(b) & mask;
+  auto sx = [&](unsigned long long u) -> long long {
+    if (bits < 64 && (u >> (bits - 1))) u |= ~mask;
+    return static_cast<long long>(u);
+  };
+  const bool is_unsigned = sfx == "u" || (sfx.empty() && !t.is_signed);
+  int c = 0;  // -1, 0, 1: a against b
+  if (is_unsigned) c = ua < ub ? -1 : ua > ub ? 1 : 0;
+  else c = sx(ua) < sx(ub) ? -1 : sx(ua) > sx(ub) ? 1 : 0;
+  if (op == "lt") out = c < 0;
+  else if (op == "le") out = c <= 0;
+  else if (op == "gt") out = c > 0;
+  else if (op == "ge") out = c >= 0;
+  else if (op == "eq") out = c == 0;
+  else out = c != 0;
+  return true;
+}
+
 // The value of an integer operation on constants: (OP T A B) for wadd, wsub, wmul, cdiv, crem, cshl, cshr, and, or and
 // xor, and (iconv T A), with each operand's value from val (a literal, or a register known to hold a constant). The
 // result is T's value (wrapped to its width, with its sign). Used by the struct-slot analysis and by the lowering, which
@@ -1938,6 +2083,17 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   bool unroll_pending = false;  // a __nfcxx_unroll() marker was the last statement (the next statement is its loop)
   std::map<std::string, long long> carrier_off;  // a pointer slot holding an alias => that offset
   for (const std::string &r : seed_regs) reg_off[r] = 0;
+  // The straight-line region being visited and the region of each register's let, as Fn::stmt numbers them (a branch of
+  // an if, a loop body, a switch arm, the code after a label): a set of a register to an alias is taken only in its let's
+  // region, where it is the register's value at each use that follows. The registers a set changes are not constants.
+  int region = 0, region_seq = 0;
+  std::map<std::string, int> let_region;
+  std::set<std::string> set_targets;
+  std::function<void(const Node &)> find_sets = [&](const Node &x) {
+    if (head_of(x) == "set" && x.items.size() >= 2 && x.items[1].kind == Node::Atom) set_targets.insert(x.items[1].text);
+    for (const Node &c : x.items) find_sets(c);
+  };
+  for (const Node *s : body) find_sets(*s);
   auto alias_of = [&](const Node &x, long long &off) {
     if (x.kind == Node::Sym && x.sig == '$' && seed_slots.count(x.text)) {
       off = 0;
@@ -1957,7 +2113,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       k = static_cast<long long>(v);
       return true;
     }
-    if (x.kind == Node::Atom && const_reg.count(x.text)) {
+    if (x.kind == Node::Atom && const_reg.count(x.text) && !set_targets.count(x.text)) {
       k = const_reg[x.text];
       return true;
     }
@@ -1975,6 +2131,28 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   // any access that overlaps a field it is not exactly equal to keeps the struct in memory.
   auto add_field_entry = [&](long long off, const Ty &t) {
     const long long sz = type_size(t);
+    // a 2-byte integer (a half's bits) may be a half of a 4-byte word: plan_struct_slots places it. The only field that
+    // may overlap a half is a 4-byte integer that covers it.
+    auto covers = [](long long wo, const Ty &wt, long long h) {
+      return wt.kind == "int" && type_size(wt) == 4 && wo <= h && h + 2 <= wo + 4;
+    };
+    const bool half = t.kind == "int" && sz == 2 && off % 2 == 0;
+    for (const auto &[h, hty] : out.halves) {
+      if (half || !(h < off + sz && off < h + 2) || covers(off, t, h)) continue;
+      if (out.ok && std::getenv("NFCXX_SRA_LOG")) std::fprintf(stderr, "sra: field %lld+%lld overlaps half %lld\n", off, sz, h);
+      sra_fail(out, __LINE__);
+      return;
+    }
+    if (half) {
+      for (const auto &[key, ety] : out.fields) {
+        if (!(key.first < off + 2 && off < key.first + type_size(ety)) || covers(key.first, ety, off)) continue;
+        if (out.ok && std::getenv("NFCXX_SRA_LOG")) std::fprintf(stderr, "sra: half %lld overlaps %lld\n", off, key.first);
+        sra_fail(out, __LINE__);
+        return;
+      }
+      out.halves[off] = t;
+      return;
+    }
     for (const auto &[key, ety] : out.fields) {
       const long long eo = key.first, es = type_size(ety);
       if (eo < off + sz && off < eo + es && !(eo == off && es == sz)) {
@@ -2000,10 +2178,14 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   std::function<void(const Node &)> call_uses;
   call_uses = [&](const Node &c) {
     std::vector<std::pair<size_t, long long>> aliased;  // the argument index, the offset of the alias
+    std::set<size_t> byval;  // the arguments among them that are (byval T ALIAS): a copy the callee only reads
     for (size_t i = 3; i < c.items.size(); i++) {
       long long o = 0;
       if (alias_of(c.items[i], o)) {
         aliased.push_back({i - 3, o});
+      } else if (head_of(c.items[i]) == "byval" && c.items[i].items.size() == 3 && alias_of(c.items[i].items[2], o)) {
+        aliased.push_back({i - 3, o});
+        byval.insert(i - 3);
       } else if (mentions(c.items[i])) {
         sra_fail(out, __LINE__);
         return;
@@ -2026,9 +2208,19 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       sra_fail(out, __LINE__);
       return;
     }
+    // a struct passed by value is the callee's copy: the alias stands for it only when the callee reads it and no
+    // other argument reaches the same object (a write through that one would show in the copy)
+    if (!byval.empty() && aliased.size() > byval.size()) {
+      sra_fail(out, __LINE__);
+      return;
+    }
     for (const auto &[i, o] : aliased) {
       std::unique_ptr<Node> holder;
       std::vector<const Node *> cbody = body_forms(cf, holder);
+      if (byval.count(i) && (!cf->agg_params[i] || !reads_only(cbody, "%" + std::to_string(i)))) {
+        sra_fail(out, __LINE__);
+        return;
+      }
       AliasFields sub;
       scan_aliases(cbody, {}, {"%" + std::to_string(i)}, depth + 1, sub);
       if (!sub.ok) {
@@ -2039,6 +2231,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         for (const auto &[key, ty] : sub.fields)
           std::fprintf(stderr, "sra:   callee %s field %lld %s\n", sym.text.substr(0, 90).c_str(), key.first + o, key.second.c_str());
       for (const auto &[key, ty] : sub.fields) add_field_entry(key.first + o, ty);
+      for (const auto &[h, ty] : sub.halves) add_field_entry(h + o, ty);
       for (const auto &[a, w] : sub.word_offs) out.word_offs.insert({a + o, w});
       for (const auto &[a, w] : sub.zero_ranges) out.zero_ranges.insert({a + o, w});
     }
@@ -2083,16 +2276,29 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       const Node &rhs = x.items[3];
       std::string rh = head_of(rhs);
       long long k = 0;
+      // a register a set changes has this let's value from here (an unrolled copy runs the let again, after the set of
+      // the copy before)
+      if (!set_targets.empty() && set_targets.count(x.items[1].text)) {
+        reg_off.erase(x.items[1].text);
+        let_region[x.items[1].text] = region;
+      }
       if (rh == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '$' &&
           const_slot.count(rhs.items[2].text)) {
         const_reg[x.items[1].text] = const_slot[rhs.items[2].text];
         return;
       }
-      if (long long v = 0; fold_int_op(rhs, index_const, v)) {
+      if (long long v = 0; !set_targets.count(x.items[1].text) && (fold_int_op(rhs, index_const, v) || int_literal_of(rhs, v))) {
         const_reg[x.items[1].text] = v;
         return;
       }
-      if (rh == "bitcast" && rhs.items.size() == 3 && alias_of(rhs.items[2], o)) {
+      // a comparison of constants (the bool an if folds on, as Fn::stmt does); not a register a set changes
+      if (long long v = 0; !set_targets.count(x.items[1].text) && fold_int_cmp(rhs, index_const, v)) {
+        const_reg[x.items[1].text] = v;
+        return;
+      }
+      if (rhs.kind == Node::Atom && alias_of(rhs, o)) {
+        reg_off[x.items[1].text] = o;  // a copy of an alias register (a returned reference)
+      } else if (rh == "bitcast" && rhs.items.size() == 3 && alias_of(rhs.items[2], o)) {
         reg_off[x.items[1].text] = o;
       } else if (rh == "offset" && rhs.items.size() == 3 && alias_of(rhs.items[1], o)) {
         reg_off[x.items[1].text] = o + static_cast<long long>(as_int(&rhs.items[2]));
@@ -2147,6 +2353,71 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     if (h == "eval" && x.items.size() == 2 && head_of(x.items[1]) == "call") {
       call_uses(x.items[1]);
+      return;
+    }
+    // the control flow, with Fn::stmt's regions; an if on a known condition is the branch it takes, as Fn::stmt compiles it
+    if (h == "if" && x.items.size() >= 3) {
+      const Node *then_f = nullptr, *else_f = nullptr;
+      for (size_t i = 2; i < x.items.size(); i++) {
+        if (!then_f && head_of(x.items[i]) == "then") then_f = &x.items[i];
+        if (!else_f && head_of(x.items[i]) == "else") else_f = &x.items[i];
+      }
+      if (mentions(x.items[1])) sra_fail(out, __LINE__);
+      long long cv = 0;
+      if (then_f && x.items[1].kind == Node::Atom && index_const(x.items[1], cv) && !defines_label(cv ? else_f : then_f)) {
+        if (const Node *taken = cv ? then_f : else_f)
+          for (size_t i = 1; i < taken->items.size(); i++) visit(taken->items[i]);
+        return;
+      }
+      const int outer = region;
+      for (const Node *b : {then_f, else_f}) {
+        region = ++region_seq;
+        if (b)
+          for (size_t i = 1; i < b->items.size(); i++) visit(b->items[i]);
+      }
+      region = outer;
+      return;
+    }
+    if (h == "loop") {
+      const int outer = region;
+      region = ++region_seq;
+      for (const Node &c : x.items) visit(c);
+      region = outer;
+      return;
+    }
+    if (h == "switch") {
+      if (x.items.size() > 1 && mentions(x.items[1])) sra_fail(out, __LINE__);
+      const int outer = region;
+      region = ++region_seq;
+      std::function<void(const Node &)> arms = [&](const Node &f) {
+        const std::string fh = head_of(f);
+        if (fh == "block") {
+          for (size_t i = 1; i < f.items.size(); i++) arms(f.items[i]);
+        } else if (fh == "case" || fh == "default") {
+          region = ++region_seq;
+        } else {
+          visit(f);
+        }
+      };
+      for (size_t i = 2; i < x.items.size(); i++)
+        if (head_of(x.items[i]) == "body")
+          for (size_t j = 1; j < x.items[i].items.size(); j++) arms(x.items[i].items[j]);
+      region = outer;
+      return;
+    }
+    if (h == "label") {
+      region = ++region_seq;
+      return;
+    }
+    // a set of a register to an alias in its let's region (a merge of a ?: of two struct lvalues, after its if folded):
+    // the register is the alias from here on
+    if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom && alias_of(x.items[2], o)) {
+      auto lr = let_region.find(x.items[1].text);
+      if (lr == let_region.end() || lr->second != region) {
+        sra_fail(out, __LINE__);
+        return;
+      }
+      reg_off[x.items[1].text] = o;
       return;
     }
     if (h == "nonnull" && x.items.size() == 2) return;
@@ -2207,7 +2478,8 @@ void Fn::plan_struct_slots() {
     AliasFields res;
     if (std::getenv("NFCXX_SRA_LOG")) std::fprintf(stderr, "sra: slot %s\n", name.c_str());
     scan_aliases(body_, {name}, {}, inline_depth_, res);
-    if (!res.ok || res.fields.empty()) continue;
+    // a slot that only copies move (a temporary between two copies, or an array of copied words) has their words
+    if (!res.ok || (res.fields.empty() && res.word_offs.empty() && res.halves.empty())) continue;
     found[name] = res;
     all_carriers.insert(res.carriers.begin(), res.carriers.end());
   }
@@ -2215,31 +2487,60 @@ void Fn::plan_struct_slots() {
     AliasFields res = found_res;
     // a pointer slot that holds an address is not a struct slot itself
     if (all_carriers.count(name)) continue;
-    long long end = 0;
     bool fits = true;
+    // a word that only a copy moves gets a register of its own, unless a field overlaps it (4-byte words first: they
+    // may hold the 2-byte fields inside them)
+    auto add_words = [&](long long width) {
+      for (const auto &[a, w] : res.word_offs) {
+        if (w != width) continue;
+        bool have = false, overlap = false;
+        for (const auto &[key, ty] : res.fields) {
+          if (key.first == a && type_size(ty) == w) have = true;
+          else if (key.first < a + w && key.first + type_size(ty) > a) overlap = true;
+        }
+        if (!have && !overlap) res.fields[{a, "u32"}] = Ty{"int", w, false, false};
+      }
+    };
+    add_words(4);
+    // a 2-byte field inside a 4-byte integer field is that register's low or high half (bfe and bfi); otherwise it is
+    // a field of its own, as is a 2-byte copy word outside one
+    auto container = [&](long long h) -> long long {
+      for (long long c : {h, h - 2}) {
+        auto u = res.fields.find({c, "u32"});
+        if (u != res.fields.end() && u->second.kind == "int" && type_size(u->second) == 4) return c;
+        auto s = res.fields.find({c, "s32"});
+        if (s != res.fields.end() && s->second.kind == "int" && type_size(s->second) == 4) return c;
+      }
+      return -1;
+    };
+    std::map<long long, long long> subs;  // a 2-byte field's offset => the offset of the 4-byte register holding it
+    // (a half with no 4-byte register is the low half of one of its own: each read extends it as its type says, so a
+    // u16 and an s16 access of the same bytes agree)
+    for (const auto &[h, ty] : res.halves) {
+      long long c = container(h);
+      if (c < 0) res.fields[{c = h, "u32"}] = Ty{"int", 2, false, false};
+      subs[h] = c;
+    }
+    for (const auto &[a, w] : res.word_offs)
+      if (long long c = w == 2 ? container(a) : -1; c >= 0) subs[a] = c;
+    add_words(2);
+    long long end = 0;
     for (const auto &[key, ty] : res.fields) {
       long long off = key.first, sz = type_size(ty);
       if (off < end || off + sz > slot_sizes_.at(name)) fits = false;
-      end = off + sz;
+      end = std::max(end, off + sz);
     }
-    // a word that only a copy moves gets a register of its own, unless a field overlaps it
+    // each word a copy moves is a field register the accesses already make: a field of the word's width (or a half of one)
     for (const auto &[a, w] : res.word_offs) {
-      bool have = false, overlap = false;
-      for (const auto &[key, ty] : res.fields) {
-        if (key.first == a && type_size(ty) == w) have = true;
-        else if (key.first < a + w && key.first + type_size(ty) > a) overlap = true;
-      }
-      if (!have && !overlap) res.fields[{a, "u32"}] = Ty{"int", w, false, false};
-    }
-    // each word a copy moves is a field register the accesses already make: a field of the word's width
-    for (const auto &[a, w] : res.word_offs) {
-      bool have = false;
+      bool have = w == 2 && subs.count(a);
       for (const auto &[key, ty] : res.fields) have = have || (key.first == a && type_size(ty) == w);
       fits = fits && have;
     }
-    // a zero store sets the fields and words inside its range: none may cross the range's edge, or leave the object
+    // a zero store sets the fields and words inside its range: none may cross the range's edge, or leave the object (a
+    // 2-byte zero store of a half is a bfi of that half)
     for (const auto &[zo, zn] : res.zero_ranges) {
       if (zo < 0 || zo + zn > slot_sizes_.at(name)) fits = false;
+      if (zn == 2 && subs.count(zo)) continue;
       for (const auto &[key, ty] : res.fields) {
         const long long fo = key.first, fz = type_size(ty);
         if (fo < zo + zn && fo + fz > zo && !(fo >= zo && fo + fz <= zo + zn)) fits = false;
@@ -2249,8 +2550,26 @@ void Fn::plan_struct_slots() {
     sra_slots.insert(name);
     carrier_slots.insert(res.carriers.begin(), res.carriers.end());
     std::string base = "@" + std::to_string(sra_scope) + ":" + name;
-    for (const auto &[key, ty] : res.fields)
-      sra_fields[base + "|" + std::to_string(key.first) + "|" + key.second] = RegInfo{fresh(reg_class(ty)), ty};
+    // each 2-byte field is a 16-bit register (FnCtx::sra_half); a 4-byte register over halves is the pair of them
+    std::map<long long, std::string> half_reg;
+    for (const auto &[h, c] : subs) half_reg[h] = fresh("h");
+    std::set<long long> pairs;
+    for (const auto &[h, c] : subs)
+      if (c != h || type_size(res.fields.count({c, "u32"}) ? res.fields.at({c, "u32"}) : res.fields.at({c, "s32"})) == 4)
+        pairs.insert(c);
+    for (const auto &[key, ty] : res.fields) {
+      const std::string fk = base + "|" + std::to_string(key.first) + "|" + key.second;
+      if (subs.count(key.first) && subs.at(key.first) == key.first && !pairs.count(key.first)) continue;  // a lone half
+      if (pairs.count(key.first) && ty.kind == "int" && type_size(ty) == 4) {
+        auto half = [&](long long o) { return half_reg.count(o) ? half_reg.at(o) : half_reg[o] = fresh("h"); };
+        const std::string lo = half(key.first), hi = half(key.first + 2);
+        sra_fields[fk] = RegInfo{"{" + lo + ", " + hi + "}", ty};
+        continue;
+      }
+      sra_fields[fk] = RegInfo{fresh(reg_class(ty)), ty};
+    }
+    // (both halves of a pair have keys: a zero fill of the pair sets them)
+    for (const auto &[h, r] : half_reg) sra_fields[base + "|" + std::to_string(h) + "|h16"] = RegInfo{r, Ty{"int", 2, false, false}};
   }
 }
 
@@ -2272,12 +2591,19 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
   if (td.empty()) {
     Operand d = operand(dst);
     dmem = reg_of(d.text, d.ty);
-
   }
   if (ts.empty()) {
     Operand s = operand(src);
     smem = reg_of(s.text, s.ty);
-
+  }
+  // the memory side's state space: a frame slot's address is .local, a shared array's .shared (as loads and stores
+  // say it, FnCtx::space_of), else generic
+  std::string mem_sp, mem_at;
+  const std::string &mreg = td.empty() ? dmem : smem;
+  if (!mreg.empty()) {
+    if (g_local_trace && frame_origin.count(mreg)) emit("// frame " + frame_origin[mreg] + (td.empty() ? " store" : " load"));
+    mem_sp = space_of(mreg, mem_at);
+    mem_at = mem_at.substr(1, mem_at.size() - 2);
   }
   const long long w = copy_word(n, typed);
   // the memory side's alignment: 4-byte words move four (or two) at a time through one vector access, as nvcc's
@@ -2295,29 +2621,43 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
       for (long long i = 0; i < vn; i++) t.push_back(fresh("r"));
       std::string list;
       for (long long i = 0; i < vn; i++) list += (i ? ", " : "") + t[i];
-      const std::string v = ".v" + std::to_string(vn) + ".b32 ";
+      const std::string v = mem_sp + ".v" + std::to_string(vn) + ".b32 ";
       if (!td.empty()) {
-        emit("ld" + v + "{" + list + "}, [" + smem + "+" + off + "];");
+        emit("ld" + v + "{" + list + "}, [" + mem_at + "+" + off + "];");
         for (long long i = 0; i < vn; i++) emit("mov.b32 " + sra_word(td, k + 4 * i, 4)->ptx + ", " + t[i] + ";");
       } else {
         for (long long i = 0; i < vn; i++) emit("mov.b32 " + t[i] + ", " + sra_word(ts, k + 4 * i, 4)->ptx + ";");
-        emit("st" + v + "[" + dmem + "+" + off + "], {" + list + "};");
+        emit("st" + v + "[" + mem_at + "+" + off + "], {" + list + "};");
       }
       k += 4 * vn;
       continue;
     }
     // a word of 2 bytes is a 16-bit access; the register holds it zero-extended (the fields keep canonical values)
-    const std::string ld = w == 4 ? "ld.b32 " : "ld.u16 ", st = w == 4 ? "st.b32 " : "st.u16 ";
+    const std::string ld = "ld" + mem_sp + (w == 4 ? ".b32 " : ".u16 "), st = "st" + mem_sp + (w == 4 ? ".b32 " : ".u16 ");
+    // a 2-byte word in a 16-bit register is zero-extended to 32 bits and truncated back; a pair of halves is packed and
+    // unpacked
+    auto get = [&](const std::string &tok) -> std::string {
+      if (const RegInfo *c = w == 2 ? sra_half(tok, k) : nullptr) {
+        std::string t = fresh("r");
+        emit("cvt.u32.u16 " + t + ", " + c->ptx + ";");
+        return t;
+      }
+      return field_get32(*sra_word(tok, k, w));
+    };
+    auto put = [&](const std::string &tok, const std::string &v) {
+      if (const RegInfo *c = w == 2 ? sra_half(tok, k) : nullptr) emit("cvt.u16.u32 " + c->ptx + ", " + v + ";");
+      else field_put32(*sra_word(tok, k, w), v);
+    };
     if (!td.empty() && !ts.empty()) {
-      emit("mov.b32 " + sra_word(td, k, w)->ptx + ", " + sra_word(ts, k, w)->ptx + ";");
+      put(td, get(ts));
     } else if (!td.empty()) {
       std::string t = fresh("r");
-      emit(ld + t + ", [" + smem + "+" + off + "];");
-      emit("mov.b32 " + sra_word(td, k, w)->ptx + ", " + t + ";");
+      emit(ld + t + ", [" + mem_at + "+" + off + "];");
+      put(td, t);
     } else {
       std::string t = fresh("r");
-      emit("mov.b32 " + t + ", " + sra_word(ts, k, w)->ptx + ";");
-      emit(st + "[" + dmem + "+" + off + "], " + t + ";");
+      emit("mov.b32 " + t + ", " + get(ts) + ";");
+      emit(st + "[" + mem_at + "+" + off + "], " + t + ";");
     }
     k += w;
   }

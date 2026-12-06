@@ -61,6 +61,7 @@ std::string FnCtx::token_value(const Node &x) const {
 }
 
 std::string FnCtx::token_rhs(const Node &v) const {
+  if (v.kind == Node::Atom) return token_value(v);  // a copy of an alias register (a returned reference)
   if (v.kind != Node::List || v.items.empty() || v.items[0].kind != Node::Atom) return "";
   const std::string &h = v.items[0].text;
   if (h == "bitcast" && v.items.size() == 3) return token_value(v.items[2]);
@@ -121,15 +122,40 @@ const RegInfo *FnCtx::sra_zero_store(const Node &addr, const Ty &ty, const Node 
   const std::string prefix = base + "|";
   for (auto it = sra_fields.lower_bound(prefix); it != sra_fields.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {
     const std::string rest = it->first.substr(prefix.size());
+    // a pair of halves is set by its halves' keys
+    if (!it->second.ptx.empty() && it->second.ptx[0] == '{') continue;
     const long long fo = std::stoll(rest.substr(0, rest.find('|')));
     if (fo < off || fo + type_size(it->second.ty) > off + n) continue;
     const Ty &fty = it->second.ty;
+    if (rest.size() > 4 && rest.compare(rest.size() - 4, 4, "|h16") == 0) {
+      emit("mov.b16 " + it->second.ptx + ", 0;");
+      if (!first) first = &it->second;
+      continue;
+    }
     emit((reg_class(fty) == "r" ? std::string("mov.u32") : "mov." + ptx_type(fty)) + " " + it->second.ptx + ", " +
          (fty.kind == "float" ? (fty.size == 4 ? std::string("0f00000000") : std::string("0d0000000000000000")) : std::string("0")) + ";");
     if (!first) first = &it->second;
   }
   static const RegInfo none{"", Ty{"int", 4, false, false}};
   return first ? first : &none;
+}
+
+const RegInfo *FnCtx::sra_half(const std::string &tok, long long off) const {
+  size_t plus = tok.rfind('+');
+  if (plus == std::string::npos) return nullptr;
+  auto it = sra_fields.find(tok.substr(0, plus) + "|" + std::to_string(std::stoll(tok.substr(plus + 1)) + off) + "|h16");
+  return it == sra_fields.end() ? nullptr : &it->second;
+}
+
+std::string FnCtx::field_get32(const RegInfo &f) {
+  if (f.ptx.empty() || f.ptx[0] != '{') return f.ptx;
+  std::string t = fresh("r");
+  emit("mov.b32 " + t + ", " + f.ptx + ";");
+  return t;
+}
+
+void FnCtx::field_put32(const RegInfo &f, const std::string &v) {
+  emit("mov.b32 " + f.ptx + ", " + v + ";");
 }
 
 const RegInfo *FnCtx::sra_word(const std::string &tok, long long off, long long w) const {
@@ -152,8 +178,17 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       const_regs[dest] = const_slots.at(at(x, 2).text);
       return true;
     }
+    if (ty.kind == "int" && type_size(ty) == 2) {
+      // a 2-byte field's 16-bit register, extended as the type says (the canonical value)
+      if (const std::string t = token_value(at(x, 2)); !t.empty())
+        if (const RegInfo *c = sra_half(t, 0)) {
+          emit(std::string(ty.is_signed ? "cvt.s32.s16 " : "cvt.u32.u16 ") + dest + ", " + c->ptx + ";");
+          return true;
+        }
+    }
     if (const RegInfo *f = sra_field(at(x, 2), ty)) {
-      emit(field_mov(ty) + " " + dest + ", " + f->ptx + ";");
+      // (a pair of halves is packed)
+      emit((f->ptx[0] == '{' ? std::string("mov.b32") : field_mov(ty)) + " " + dest + ", " + f->ptx + ";");
       return true;
     }
     if (const RegInfo *p = promoted_slot(at(x, 2))) {
@@ -291,6 +326,16 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
       carrier_val[at(s, 2).text] = v;
       return true;
     }
+    if (ty.kind == "int" && type_size(ty) == 2) {
+      // a 2-byte field's 16-bit register: the value's low bits
+      if (const std::string t = token_value(at(s, 2)); !t.empty())
+        if (const RegInfo *c = sra_half(t, 0)) {
+          Operand val = operand(at(s, 3));
+          expect(ty, val.ty);
+          emit("cvt.u16.u32 " + c->ptx + ", " + reg_of(val.text, ty) + ";");
+          return true;
+        }
+    }
     if (const RegInfo *f = sra_zero_store(at(s, 2), ty, at(s, 3))) {
       (void)f;
       return true;
@@ -298,7 +343,8 @@ bool FnCtx::store_stmt(const std::string &h, const Node &s) {
     if (const RegInfo *f = sra_field(at(s, 2), ty)) {
       Operand val = operand(at(s, 3));
       expect(ty, val.ty);
-      emit(field_mov(ty) + " " + f->ptx + ", " + reg_of(val.text, ty) + ";");
+      // (a pair of halves is unpacked)
+      emit((f->ptx[0] == '{' ? std::string("mov.b32") : field_mov(ty)) + " " + f->ptx + ", " + reg_of(val.text, ty) + ";");
       return true;
     }
     if (const RegInfo *p = promoted_slot(at(s, 2))) {

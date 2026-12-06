@@ -36,6 +36,9 @@ struct AliasFields {
   // The (offset, width) of the integer zero stores (an aggregate initializer's zero fill, eight bytes at a time): they
   // set the fields inside the range to zero, and a field that crosses the range's edge keeps the struct in memory
   std::set<std::pair<long long, long long>> zero_ranges;
+  // The 2-byte integer fields (offset => type): each is a field of its own, or the low or high half of a 4-byte word
+  // register when one covers it (a half2 read whole by a copy and by halves by its operators)
+  std::map<long long, Ty> halves;
 };
 
 class Fn : public FnCtx {
@@ -149,6 +152,11 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void copy_words(long long n, const Node &dst, const Node &src, long long typed);
   bool unroll_loop(const Node &init, const Node &loop);
   bool unroll_next_ = false;  // the statement that follows a __nfcxx_unroll() marker (--unroll=loops)
+  // The straight-line region being compiled (a branch of an if, a loop body, a switch arm, the code after a label), and
+  // the region each IR register's let was compiled in: a set of a register to a struct slot in registers makes the
+  // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
+  int branch_id_ = 0, branch_seq_ = 0;
+  std::map<std::string, int> let_branch_;
   // --struct-slots: the struct slots of this function whose fields live in registers (sra_slots, sra_fields), and the
   // pointer slots that carry their addresses (carrier_slots).
   void plan_struct_slots();

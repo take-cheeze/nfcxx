@@ -166,7 +166,17 @@ placeholders, and each device module is registered with the runtime.
   a copy of a 16-byte aligned type (`int4`) between memory is `ld.v2.u64`. Frame slots of 16 bytes or more are 16-byte
   aligned for it: `ggml_cuda_memcpy_1<16>` copies a local `half2[4]` as an `int4`, which nvcc keeps in registers.
   A copy of an object of 2-byte alignment (a `half`, or the temporaries of the device prelude's half arithmetic) moves
-  16-bit words through its field registers. `NFCXX_SRA_LOG=1` prints why a slot stays in memory.
+  16-bit words through its field registers. A 2-byte integer field (a half's bits) is a 16-bit register, and a 4-byte
+  integer field over two of them (a `half2` that a copy or `ggml_cuda_mad`'s `u32` load reads whole and its operators
+  read by halves) is the pair `{%hLO, %hHI}`, packed and unpacked by `mov.b32` as nvcc's `half2` (ptxas then makes
+  `F2FP` of two conversions). A slot that only copies move (the `half2` temporaries between an element of `K_k` and a
+  by-value argument) has registers for the words they move, and a struct passed by value to an inlined callee that only
+  reads it is read in the caller's registers. An `if` on a comparison of constants (`if constexpr` that the front end
+  left as a branch, or a template's `add ? x : y`) compiles the branch it takes, and a `set` of a register to a struct
+  slot under it (the merge of a `?:` of two struct lvalues) makes the register that slot's alias, when the set and the
+  register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
+  between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
+  slot stays in memory.
 - **Frame accesses are `.local`**: the frame pointer is generic (`cvta.local` of `__local_depot`, for the addresses that
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
@@ -248,7 +258,11 @@ placeholders, and each device module is registered with the runtime.
   holds it. A file that fits one module has one group. `tests/cuda/groups/run.sh` forces a split and checks the results.
   A function's closure is what its PTX still calls: a static or weak helper whose every call the emitter inlined is not
   emitted (a helper of external linkage is, as nvcc keeps it), and a static helper of more than 32768 IR forms that a
-  function calls at two places or more stays a call there. Flash attention's tile kernel for a head size of 256 was 2.66M
+  function calls at two places or more stays a call there (a call in the branch an `if` on a comparison of two literals
+  never takes does not count: the emitter does not compile it). Flash attention's tile kernel for a head size of 256
+  calls `flash_attn_tile_iter` in both branches of `if (ncols2 == 1)`, which the front end leaves as `(ne int 1 0)`, so
+  the one live call is inlined and the per-thread arrays it is handed (`VKQ`, `KQ_max`, `KQ_sum`) can
+  be the kernel's registers. Flash attention's tile kernel for a head size of 256 was 2.66M
   PTX lines, over the 2M budget the llama.cpp build uses: `flash_attn_tile_iter` (658K lines once unrolled) inlined twice
   beside its unused `.func`. It is 1.34M lines now (ptxas: 24 s, 3.4 GB).
 

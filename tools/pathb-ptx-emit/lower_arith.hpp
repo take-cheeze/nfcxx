@@ -128,6 +128,13 @@ class FnCtx {
   const RegInfo *sra_zero_store(const Node &addr, const Ty &ty, const Node &val);
   // The 4-byte field register at byte off of an alias token (a copy moves a struct word by word through these).
   const RegInfo *sra_word(const std::string &tok, long long off, long long w) const;
+  // The 16-bit register of the 2-byte integer field at byte off of an alias token, or null when there is none. A 4-byte
+  // integer field over two of them has the ptx "{%hLO, %hHI}" (Fn::plan_struct_slots): it is read and written by mov.b32's
+  // packing and unpacking, as nvcc's half2 is.
+  const RegInfo *sra_half(const std::string &tok, long long off) const;
+  // The code that reads or writes a field register as a 32-bit word (a packed pair of halves, or a register).
+  std::string field_get32(const RegInfo &f);
+  void field_put32(const RegInfo &f, const std::string &v);
   std::string sp = "%sp";                       // the PTX register holding the frame's generic address
   const ModuleSymbols *mod = nullptr;           // the module's data symbols (the @name operands), null when none
   // The module's functions by PTX name: true for a kernel (the `&name` operands are the functions' addresses), null when none.
