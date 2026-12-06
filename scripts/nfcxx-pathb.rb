@@ -448,6 +448,10 @@ class Plan
         @files << x
       elsif x == "-Wno-narrowing"
         @diag << "--diag_warning=narrowing_conversion"
+      elsif x == "-freflection" # C++26 static reflection in EDG (docs/notes/reflection.md), as scripts/nfcxx-loop.rb
+        @diag << "--set_flag=reflection" unless @diag.include?("--set_flag=reflection")
+      elsif x == "-fno-reflection"
+        @diag.delete("--set_flag=reflection")
       elsif x.match?(/\A-g(gdb)?[0-3]?\z/)
         @files << x
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)

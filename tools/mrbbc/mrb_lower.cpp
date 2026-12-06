@@ -83,6 +83,10 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
               kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38;
+// The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
+// a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
+constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
+              kCmKeepIf = 6, kCmFilterBang = 7;
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
 constexpr int kWiMap = 0, kWiEach = 1, kWiSelect = 2, kWiReject = 3, kWiFilterMap = 4, kWiFlatMap = 5;
 // The match globals of mrbbc_match_global ($1..$9 and $& are the group numbers; enum mrbbc_match_global).
@@ -1131,7 +1135,7 @@ bool builtin_arity_out(const std::string &name, long n) {
   static const Arity table[] = {
       {"hash", 0, 0}, {"bytesize", 0, 0}, {"byteslice", 1, 2}, {"chomp", 0, 1}, {"ord", 0, 0}, {"rpartition", 1, 1},
       {"setbyte", 2, 2},  {"split", 0, 2},     {"strip", 0, 0}, {"join", 0, 1}, {"pop", 0, 1},
-      {"include?", 1, 1}, {"fetch", 1, 2},     {"delete", 1, 1}};
+      {"include?", 1, 1}, {"fetch", 1, 2},     {"delete", 1, 1}, {"key", 1, 1}, {"ancestors", 0, 0}, {"truncate", 0, 1}};
   for (const Arity &a : table) {
     if (name == a.name) return n < a.lo || (a.hi >= 0 && n > a.hi);
   }
@@ -2886,6 +2890,18 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
          n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
+  // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
+  // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
+  // blockless ones is ignored, as mruby's do
+  const int core_more = (k == 0 && !dispatch)
+      ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 1 && name == "exception" ? kCmException :
+         !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
+         !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
+         has_blk && n == 0 && name == "select!" ? kCmSelectBang : has_blk && n == 0 && name == "keep_if" ? kCmKeepIf :
+         has_blk && n == 0 && name == "filter!" ? kCmFilterBang : -1)
+      : -1;
+  // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
+  const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && name == "merge!";
   // Float#floor and Integer#floor with no argument (mrbbc_floor)
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
@@ -2932,12 +2948,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int method_query = (!has_blk && n == 0 && k == 0)
       ? (name == "arity" ? 0 : name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
-  // and flush (a splat of arguments too: `@io.write(*args)`); a stream's << is mrbbc_append's
+  // and flush (a splat of arguments too: `@io.write(*args)`), and an IO's close, closed? and rewind; a stream's << is
+  // mrbbc_append's
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       name == "puts" || name == "print" || (name == "flush" && n == 0));
+       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n)) {
@@ -2949,7 +2966,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0)
   {
     if (sh.unknown_const_recv == in.pc) {
@@ -2966,7 +2983,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !round_half && !each_line) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call)
@@ -3088,6 +3105,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (merge_kw && k == 15) {
     // merge(**h): R[a+1] is already the keyword Hash (built by HASH and HASHCAT), so it is the other Hash
     c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (merge_bang_kw) {
+    // merge!(**pairs) of R[a]: the other Hash is R[a+1] (k 15), or built from the k keyword pairs at R[a+1] in a slot of its
+    // own, as merge's (mrbbc_hash_merge_bang)
+    std::string other = c.reg(a + 1);
+    if (k != 15) {
+      other = "$\"mrgbkw" + std::to_string(c.pc) + "\"";
+      c.add_slot("mrgbkw" + std::to_string(c.pc), kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" " + other + " (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" " + other + " " + c.reg(a + 1 + 2 * i) + " " +
+               c.reg(a + 1 + 2 * i + 1) + "))");
+      }
+    }
+    c.line("(eval (call void &\"mrbbc_hash_merge_bang\" " + c.reg(a) + " " + c.reg(a) + " " + other + "))");
   } else if (merge_kw) {
     // merge(**pairs) of R[a] with the k keyword pairs at R[a+1]: the other Hash is built in a slot of its own
     const std::string h = "mrgkw" + std::to_string(c.pc);
@@ -3197,6 +3228,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const long " + num(nargs) + ") (const int " + num(send_more) + ")))");
     // inject(:sym) may call the program's operator method, and dig and values_at a Hash's default proc
     if (send_more == kXInject || send_more == kXReduce || send_more == kXDig || send_more == kXValuesAt) emit_unwind_check(c);
+  } else if (core_more >= 0) {
+    // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); the block, when the call has
+    // one, is after them
+    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "cmnil" + pc);
+    c.line("(eval (call void &\"mrbbc_core_more\" " + c.reg(a) + " " + c.reg(a) + " " + blk + " " + c.reg(n ? a + 1 : a) +
+           " (const long " + num(n) + ") (const int " + num(core_more) + ")))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    // exception(message) clones the receiver, which runs the program's initialize_copy when it defines one
+    else if (core_more == kCmException) emit_unwind_check(c);
   } else if (blk_misc >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read)
     c.line("(eval (call void &\"mrbbc_blk_misc\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
@@ -4841,10 +4881,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1 + i) + "))");
         }
         break;
-      case mrb::OP_ARYCAT:
-        // R[a] = R[a] + splat(R[a+1]) (vm.c's ARYCAT): the splat itself when R[a] is nil (a splat of arguments, `f(*x)`)
-        c.line("(eval (call void &\"mrbbc_ary_cat\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+      case mrb::OP_ARYCAT: {
+        // R[a] = R[a] + splat(R[a+1]) (vm.c's ARYCAT): the splat itself when R[a] is nil (a splat of arguments, `f(*x)`).
+        // When the next instruction is a send, __send__ or public_send of the program's own lookup with these as its
+        // splat (`send(*DISPATCH[op])`, optcarrot's CPU per instruction), the call copies the elements out before any
+        // code runs and nothing keeps the array, so an Array splatted alone is passed as it is (mrbbc_ary_cat_arg), not
+        // copied.
+        bool arg_only = false;
+        if (x[0] > 0 && idx + 1 < insns.size()) {
+          const mrb::Insn &nx = insns[idx + 1];
+          // a self call only in a method or a block, where a send of these names is the builtin (self_builtin)
+          const bool self_ok = nx.op == mrb::OP_SSEND && (kind == Kind::Method || kind == Kind::Block);
+          if ((nx.op == mrb::OP_SEND || self_ok) && nx.args.size() >= 3 && nx.args[0] + 1 == x[0] && nx.args[2] == 15) {
+            SendMode mode = SendMode::kDirect;
+            const std::string nn = method_name(nx.args[1]);
+            arg_only = send_family(nn, mode) && sh.defined.count(nn) == 0;
+          }
+        }
+        c.line("(eval (call void &\"" + std::string(arg_only ? "mrbbc_ary_cat_arg" : "mrbbc_ary_cat") + "\" " +
+               c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
         break;
+      }
       case mrb::OP_ARYSPLAT:
         // R[a] = splat(R[a]): an array as a copy, nil as [], another value as [value] (vm.c's mrb_ary_splat)
         c.line("(eval (call void &\"mrbbc_splat\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");

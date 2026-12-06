@@ -62,6 +62,9 @@
 # differs on block_given? and yield in a define_method body made in a method, and ignores a bare private in a Class.new block.
 # data_define, module_new_block and class_eval_block are CRuby's run: the pinned mruby has no Data, ignores a bare private or
 # module_function in a block, and has no class_exec.
+# clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
+# keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
+# select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

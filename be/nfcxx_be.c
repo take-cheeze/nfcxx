@@ -172,6 +172,11 @@ void nf_put_unqualified_type(a_type_ptr type)
     case tk_nullptr:
       fputs("nullptr_t", nf_out);
       break;
+    case tk_reflection:
+      /* std::meta::info (-freflection): consteval-only, so a value of it has no meaning at run time; EDG's own lowering
+         makes it a void * (lower_il.c, lower_type), and so does the IR (docs/notes/reflection.md) */
+      fputs("(ptr void)", nf_out);
+      break;
     default:
       fprintf(nf_out, "(unsupported-type %d)", (int)type->kind);
       break;
@@ -264,6 +269,11 @@ void nf_put_constant(a_constant_ptr constant)
       fputc(')', nf_out);
       break;
     }
+    case ck_reflection:
+      /* a std::meta::info value kept in an object at run time (a constexpr local): a null pointer, as EDG's lowering
+         makes it (lower_init.c: "Reflection values are meaningless at run time") */
+      fputs("0", nf_out);
+      break;
     default: {
       a_const_char *name = nfcxx_ck_name(constant->kind);
       fprintf(nf_out, "(unsupported-const %s)", name != NULL ? name : "?");

@@ -339,6 +339,9 @@ def run_loop(args, state, ld_available)
     elsif starts_with?(a, "-Wl,") then state.files << a
     elsif starts_with?(a, "-l") && a.length > 2 then state.files << a
     elsif a == "-Wno-narrowing" then state.diag_opts << "--diag_warning=narrowing_conversion"
+    # -freflection: C++26 static reflection (P2996, P3394 annotations) in EDG (docs/notes/reflection.md); GCC 16's spelling
+    elsif a == "-freflection" then state.diag_opts << "--set_flag=reflection" unless state.diag_opts.include?("--set_flag=reflection")
+    elsif a == "-fno-reflection" then state.diag_opts.delete("--set_flag=reflection")
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
       # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)

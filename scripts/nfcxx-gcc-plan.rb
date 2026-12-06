@@ -639,6 +639,9 @@ class Plan
       elsif a.start_with?("-l") && a.length > 2
         @files << a
       elsif a == "-Wno-narrowing" then @diag_opts << "--diag_warning=narrowing_conversion"
+      # -freflection: C++26 static reflection in EDG (docs/notes/reflection.md), as scripts/nfcxx-loop.rb
+      elsif a == "-freflection" then @diag_opts << "--set_flag=reflection" unless @diag_opts.include?("--set_flag=reflection")
+      elsif a == "-fno-reflection" then @diag_opts.delete("--set_flag=reflection")
       elsif a.start_with?("-W") || a == "-w" then nil
       elsif a.start_with?("-m") then @isa_opts << a
       elsif a == "-MD" || a == "-MMD" then @depmode = a

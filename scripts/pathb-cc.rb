@@ -108,6 +108,7 @@ while !args.empty?
   when /\A--sanitize=/ then dump_opts << x
   when /\A--dialect=/ then opts << x
   when /\A--diag_/ then opts << x
+  when "--set_flag=reflection" then opts << x   # nfcxx -freflection (docs/notes/reflection.md), for pathb-dump
   when /\A--gnu[-_]version=/ then opts << x
   when /\A--ir-opt=/ then passes = x.delete_prefix("--ir-opt="); passes_given = 1
   when /\A--ir-opt-max=/ then ir_opt_max = x.delete_prefix("--ir-opt-max=")

@@ -168,11 +168,12 @@ a time with `mrbbc_lower --report-all`. The checkout is a shallow fetch of the p
 it, kept in `build/discourse-census/upstream` and reused (no overlay); `DISCOURSE_CHECKOUT` points at another one (such as
 the discovery's `source`). Without a checkout and without the network it skips (exit 0), or fails with
 `--require-checkout`. Each file is compiled alone by the Ruby emitter (bc2cpp/tools/mrbc_rb, in process, as the other
-Discourse tests compile; `MRBC` names a C mrbc instead); a file the compiler does not take counts as "not compiled", not as
-a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
+Discourse tests compile, with `--it-param`: a block's `it` is CRuby 3.4's implicit parameter; `MRBC` names a C mrbc
+instead); a file the compiler does not take counts as "not compiled", not as a refusal. There is no native method list (Discourse has no native gems in the closed world), so every call of a method the
 file does not define is refused, and the report sorts those by the method's name, first match wins: `mruby core` (a name in
 `tests/mrbbc/runtime/mrbbc_builtin_names.inc`, the pinned mruby's methods: a builtin mrbbc lacks, or lacks in that form),
-`CRuby core` (a name only `ruby --disable-gems` has, and the `it` block parameter, which mruby's parser makes a call),
+`CRuby core` (a name only `ruby --disable-gems` has, and, with `MRBC`, the `it` block parameter, which mruby's parser makes a
+call),
 `Discourse` (a `def`, attr_*, alias, `alias_method`, `define_method` or `delegate` of the name somewhere in `lib/` or
 `app/`) and `external` (Rails, ActiveSupport and the other gems). mrbbc's own refusals are those that name no method
 (opcodes and forms) and the mruby core ones; `--max-own N` fails above N of them, `--max-refusals N` above N in all. A
@@ -271,6 +272,33 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
+compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
+option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
+block `{ _1 }`; the lowering needed nothing new. The default emitter output, verified against the fork's mrbc, is unchanged.
+`tests/bc2cpp/mrbbc_it_param.rb` compares `it` programs with CRuby (a map, nested blocks, a local or a method named it,
+several yielded values, lambdas). After it: 193 files without a refusal; 15082 refusals in 5082 functions: 20 own forms,
+1126 mruby core, 2371 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146); no refusal is new and none is about
+`it`.
+
+With the own forms and the metaprogramming self calls above, before the builtins below (one census run on the merged tree): 194 files without a
+refusal; 14947 refusals in 5034 of 15662 functions: 2 own forms, 1024 mruby core, 2360 CRuby core, 9194 Discourse, 2367
+external (mrbbc's own: 1026).
+
+Lowered next, from the mruby core names (see "Mruby core builtins of the Discourse census"): `Exception#backtrace` (33 SEND0)
+and `exception` (12), `reverse_each` without a block (12), `clamp` (10), `truncate` (26: of one argument, most of them
+ActiveSupport's String#truncate, which is a NoMethodError at run time, as any builtin's other receivers; of two,
+Onebox's helper, an arity error below), `select!`, `keep_if` and `filter!` with a block (10), `merge!` with keyword pairs
+(8), IO's `close`, `closed?` and `rewind` (47), and the counts outside an arity of one class's builtin
+(`mrbbc_arity_fail`): `key` without an argument (25, a record's or a gem's key; Hash#key takes one) and `ancestors` with
+one (9, Nokogiri's selector form). Before them: 182 files without a refusal; 15291 refusals in 5201 functions (mruby core 1126, mrbbc's own 1146).
+After them: 185 files without a refusal; 15099 refusals in 5158 functions: 20 own forms, 935 mruby core, 2579 CRuby core,
+9197 Discourse, 2368 external (mrbbc's own: 955). Left of those names: `truncate` and `key` with keyword arguments (9 and 1:
+ActiveSupport's `truncate(n, separator:)` and a gem's `key(builder:)`, which no mruby builtin takes), the self calls
+(`fetch` 8, `backtrace` 1, `key` 1: the program's own methods of those names, defined in other files), a `def backtrace`
+in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby or CRuby), and `select` with arguments
+(32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
+errors).
 
 With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
 run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
@@ -774,7 +802,10 @@ to_h, members and subclassing are lowered since; see "Class.new and Struct.new b
 `File#path` returns the original path before and after close; `::File` resolves the hosted class. Without a block,
 `File.open(path[, "r" | "rb"])` is that File itself, open: `read` gives the rest of the content, and `read(length)` at most
 length bytes (a binary String; nil at the end for a positive length). A writing mode without a block raises
-NotImplementedError, and other modes are refused. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
+NotImplementedError, and other modes are refused. `close` closes such an IO (a read, a write or a rewind after it is
+IOError; a second close is nil), `closed?` tells, and `rewind` (0) makes a reading IO's whole content readable again (a
+writing one's raises NotImplementedError); a standard stream's `closed?` is false, and its `close` and `rewind` raise
+NotImplementedError. `tests/bc2cpp/mrbbc_uv.rb` compares them with CRuby.
 
 `tests/bc2cpp/mrbbc_rescue_forms.rb` compares the rescue forms with CRuby 4.0.6 (tests/mrbbc/rescue_forms/program.rb, 3 layouts,
 default/stress GC). Working: the bare `rescue => e` (e.message and e.class, for the encoding errors and for StandardError
@@ -825,7 +856,8 @@ target). CRuby 4.0.6 gave the same text for the targets UTF-16LE, EUC-JP and US-
 `tests/bc2cpp/mrbbc_rescue.rb` compares rescue, nested and re-raised handlers, loops with break, GC stress and the three
 layouts with CRuby. The response-file and driver-options worlds run natively (their run scripts' `SCRIPT_WORLD_BACKEND=mrbbc`
 branch, 16 and 54 cases), and both are in `worlds-mrbbc.list`. Not done: ensure, retry inside a block, exception `inspect`,
-backtraces, the `Exception` API beyond `message`, and Struct beyond the above.
+backtraces beyond `Exception#backtrace`'s stand-in (see "Mruby core builtins of the Discourse census"), the `Exception` API
+beyond `message`, `backtrace` and `exception`, and Struct beyond the above.
 
 ## The RITE 04.00 format (as mruby 4.0.0 writes and reads it)
 
@@ -1860,6 +1892,42 @@ The builtins optcarrot's ROM loading, PPU and option parsing use (`optcarrot_bui
 - `File.extname` and `File.basename` of one path. `File` is a constant without the libuv runtime too (its I/O still raises
   NotImplementedError there).
 
+### Mruby core builtins of the Discourse census (`mrbbc_core_more`)
+
+Builtins the Discourse census named most among the refused mruby core methods, on the receivers they have in mruby (any
+other receiver is NoMethodError at run time, as with every builtin here; a name the program defines dispatches first):
+
+- `Exception#backtrace`: an Array of Strings. Every exception object the runtime makes is a raised one (`mrbbc_rescue_class`;
+  `Exception.new` is not lowered), and the runtime keeps no source locations, so the Array has one String, the program's
+  name: the stand-in for "file:line" that an uncaught error prints too (a deviation, below).
+- `Exception#exception`: the exception itself without an argument or with itself; with a String message, a clone of it
+  (its instance variables, and so its backtrace) with that message, as CRuby's `exc_exception` (the pinned mruby's clone has
+  no backtrace). A class receiver (`ArgumentError.exception`) is the construction that is not lowered (NotImplementedError).
+- `reverse_each` without a block, of an Array or a Hash: an Array of the elements (a Hash's `[key, value]` pairs) from the
+  last to the first, which the chained call takes (`versions.reverse_each.detect { ... }`), as the other blockless
+  iterators here give the Enumerator's `to_a`; a Range's raises NotImplementedError.
+- `Comparable#clamp(min, max)` and `clamp(range)` of an Integer, a Float or a String (CRuby's `cmp_clamp`: nil is no bound,
+  `min argument must be less than or equal to max argument`, `cannot clamp with an exclusive range`, `wrong argument type
+  X (expected Range)`, and `comparison of X with Y failed`, with Y by its inspect for nil, true, false, an Integer, a
+  Symbol or a Float, as `rb_cmperr`); the pinned mruby has no clamp, so `clamp_values.want` and `rterr/clamp_*.want` are
+  CRuby's. An object's clamp (its `<=>`) raises NotImplementedError.
+- `Integer#truncate(ndigits)` and `Float#truncate(ndigits)`: an Integer is itself for ndigits >= 0, and is cut toward zero to
+  a multiple of `10 ** -ndigits` (0 past 18 digits) otherwise; a Float is truncated to an Integer and then so for ndigits
+  <= 0, and for ndigits > 0 it is CRuby's `rb_float_floor` (positive) or `rb_float_ceil` (negative): the Float itself when it
+  has no more digits than ndigits, 0.0 when ndigits cuts them all, else the scaled product's floor (ceil), corrected by one
+  unit when the product rounded across it (`0.29.truncate(2)` is 0.29; the pinned mruby's is 0.28, so
+  `truncate_digits.want` is CRuby's). A Bignum's to negative digits raises NotImplementedError. truncate takes 0..1
+  arguments: more is mruby's ArgumentError (`mrbbc_arity_fail`), as `Hash#key` without its argument and
+  `Module#ancestors` with one are.
+- `select!`, `keep_if` and `filter!` of an Array or a Hash with a block: the entries the block is falsy for are removed in
+  place (a Hash's block gets the key and the value); `select!` and `filter!` give nil when none was removed, `keep_if` the
+  receiver. A frozen receiver is FrozenError before the block runs, and a `break` keeps the entries not visited yet, as
+  CRuby's (the pinned mruby's select! replaces the receiver only at the end; `keep_if_select_bang.want` is CRuby's).
+- `Hash#merge!` with keyword pairs and no positional argument (`h.merge!(db: 1)`, and `merge!(**h)`): the pairs are set into
+  the receiver, as `merge` with keyword pairs builds its other Hash.
+- `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
+  exception objects, Struct and File.open".
+
 ### Optcarrot's native route
 
 `tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
@@ -1943,6 +2011,46 @@ paths make it about ten times faster (CRuby with its JIT off runs about 60):
 - A send with a splat of fewer than eight arguments (`f(*args)`) copies them into a GC-rooted array on the C stack
   instead of a new Array, `*a` of an Array copies its items in one `memcpy`, and `a[i, n] = b` with an Array `b` (other
   than `a`) and `i` within `a` moves the tail and copies `b`'s items in place.
+- The splat of `send(*a)`, `__send__(*a)` and `public_send(*a)` (the ARYCAT right before a SEND, or before an SSEND in a
+  method or a block, of one of those names the program does not define, with the splat as its only argument) is the
+  Array `a` itself, not a copy (`mrbbc_ary_cat_arg`): `mrbbc_send_splat` copies the elements out before the method runs,
+  and `mrbbc_splat_shift` only reads them, so nothing keeps or changes the Array. Any other ARYCAT appends an Array's items
+  from the Array itself rather than from a copy of it. `send_splat_alias.rb`.
+- `String#<<` and the other appends that go through `mrbbc_str_resize` double the String's capacity (`str_reserve`) and
+  count only the bytes added towards the collector's threshold. They grew it to the exact length and counted the whole
+  capacity each time, so `pixels.pack("C*")` (optcarrot's checksum, 61,440 one-byte appends) counted 1.9 GB and forced a
+  collection.
+- A method lookup that misses on a pointer comparison hashes the name for its interned id once per walk of a class
+  chain, on the first non-empty method list, not once per class.
+
+#### The hot-path figure and the collector
+
+The hot-path figure is optcarrot's own fps over the last 10 of the 180 frames, so one collection in frames 170-179 moves
+it by a quarter. The native figure fell from about 63 (bf4140b11, eb89a70e0 and a56fcccea: 60-66) to about 44-46 at
+de406a45c, whose runtime raised the collector's threshold (16 MiB at least, 3 times the live bytes, was 4 MiB and 2
+times). The CPU time hardly changed (a 600-frame run takes the same within the noise, and the steady frames run at 60-64
+on both). What moved is where the collections fall: optcarrot's CPU made about 9,900 Arrays a frame, a copy of
+`DISPATCH[@opcode]` for each `send(*DISPATCH[@opcode])`, and the collection that sweeps them (about 1.3 million dead
+Arrays: mark 8 ms, sweep 40 ms, `free` per object) now fell around frame 170. The last collection (1.9 GB counted of
+39 MB live) was the checksum's `pack("C*")` above, after the figure is taken.
+
+With the splat passed as it is no collection runs after start-up (two, both before the first frame; 120 MB counted in
+all, was 2.1 GB), and the figure is the steady rate. `tests/bc2cpp/run_optcarrot.sh` on a shared 4-core machine (load
+4-8), the same bundle, the executables of the main before the change and after it alternated:
+
+| run | native before | CRuby | native after | CRuby |
+| --- | --- | --- | --- | --- |
+| 1 | 46.49 | 61.35 | 66.29 | 58.55 |
+| 2 | 44.52 | 60.52 | 65.12 | 58.61 |
+| 3 | 42.46 | 59.88 | 65.80 | 59.36 |
+| 4 | 42.32 | 42.66 | 64.77 | 47.72 |
+
+Before, five more runs of the executable alone gave 41.8, 46.3, 46.3, 46.3 and 46.7; after, 50.2 to 63.7 while the test
+suites ran beside it (the dips are the machine's load: they move from run to run, and the per-frame history has no
+collection in them). CRuby's figure follows the load (42.66 and 47.72 in run 4). So the native route is about 1.1 times
+CRuby's interpreter again (0.71-0.76 before). The profile of the run (perf) has no single hot spot left: the lowered
+CPU loop and `mrbbc_getidx`, `mrbbc_user_yield`, `mrbbc_bind`, `mrbbc_find_ic` and the frame clearing of
+`mrbbc_gc_enter` (memset) are 4-8% each.
 
 `String#unpack` and `Array#pack` take the String directives `a`, `A` and `Z` too (a width, or `*`), so a header template such
 as `"a4v5V3v2"` unpacks; a counted directive past the end gives nil and leaves the bytes left for the next directive.
@@ -2496,6 +2604,10 @@ core's.
   arguments give nil and `alias_method` the new name's Symbol, where the pinned mruby gives the singleton class. A
   constant set in a `class << self` body is read as CRuby reads it (the body and its methods, not `Outer::X` or a class
   method defined outside the body, which mruby's lookup also reaches).
+- **Backtraces and blockless reverse_each.** `Exception#backtrace` is an Array of one String, the program's name, where
+  mruby and CRuby list the raising method's caller frames as `file:line` entries; a program can count on an Array of
+  Strings, not on its entries. `reverse_each` without a block is an Array (the elements from the last), not an Enumerator,
+  so its inspect and class differ.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 
