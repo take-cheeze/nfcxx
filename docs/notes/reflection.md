@@ -23,6 +23,10 @@ repeated `-freflection` is kept once. `tests/reflection/run.sh` checks the defau
 builds and runs with it, `^^` is refused without it and after `-fno-reflection`, the macro follows the option, `-c` then
 the link, and `-fsyntax-only`.
 
+On macOS (libc++), EDG's `<meta>` needed two front end fixes: `std::string_view` is `std::__1::basic_string_view` there,
+which `il.c` `check_consistent_string_view_type` now accepts (an inline namespace of `std`), and `meta.stdh` no longer
+names a member `__unused`, a macro of `<sys/cdefs.h>`.
+
 Not covered: `-E` hands `-std=c++26` to the host compiler, which the host's g++ 13 refuses whether or not reflection is
 on; `scripts/pathb-dump-wasm.cjs` (the browser front end) does not know the option, and the k1om and cosmo routes were not
 tried with it.
@@ -107,7 +111,9 @@ Each was met writing `nfcasbind`; the header works around them, and the commit t
    with no counterpart in the source (at the line of a class with a `std::string` member); `has_identifier` filters it.
    Not reproduced in isolation.
 
-And one that is not about reflection, on the gcc backend only: in a function template, a lambda that uses a
-`static constexpr const char *n = "E";` of the enclosing function together with another string literal is emitted as C
-with two local string objects of the same name (`redefinition of '_ZZZ1f...Es'`). Path B builds it. `nfcasbind` uses
-`define_static_string`, which does not make those objects.
+And one that is not about reflection, on the gcc backend: in a function template, a lambda that uses a
+`static constexpr const char *n = "E";` of the enclosing function together with another string literal was emitted as C
+with two local string objects of the same name (`redefinition of '_ZZZ1f...Es'`): EDG numbers a literal in the function
+that scans it, and the folded `"E"` kept the enclosing function's number inside the lambda. EDG's lowering now gives such
+a literal a number of its own (`lower_il.c` `get_variable_for_string_constant`);
+`tests/cases/string_literal_folded_into_lambda.cpp` covers it.
