@@ -215,6 +215,7 @@ struct FnDecl {
   bool is_static = false;          // a static method or closure: no $this
   bool is_ctor = false;
   bool generator = false;          // its body has yield: a call makes a Generator, which runs the body
+  bool returns_ref = false;        // function &f(): a reference to what it returns, when the caller binds one
   struct Use {
     std::string name;
     bool byref;
@@ -764,6 +765,18 @@ class Fn {
   const ClassDecl *cls_override_ = nullptr;
   const NsCtx *cur_ns_;
   bool needs_symtab_ = false;  // include, extract, compact, get_defined_vars, $$name: the variables by name
+  std::string keep_ref_;                  // function &f(): the register of phprt_keep_ref read at its start
+  const Node *keep_ref_node_ = nullptr;   // $x = &CALL: that call asks for a reference
+  bool keep_now_ = false;                 // the next call emitted is that call (args_into clears it first)
+  // A call's start: whether it is the one $x = &... asks a reference of
+  bool take_keep(const Node &e) {
+    bool k = keep_ref_node_ == &e;
+    if (k) keep_ref_node_ = nullptr;
+    return k;
+  }
+  void store_keep(bool k) {
+    if (k) line("(store int @\"phprt_keep_ref\" (const int 1))");
+  }
   int symtab_ = -1;            // the frame value holding the function's symbol table
   std::string trait_scope_;    // a trait method's class (phprt_method_scope), computed at its start
   // A ?-> chain being lowered: where a null short-circuits to, and the value of the whole chain.
@@ -966,6 +979,12 @@ class Fn {
     if (d_->kind == FnDecl::Method && d_->in_trait)
       trait_scope_ = call_ret(kPtr, "phprt_method_scope", {"%4", "%3", cstr_ptr(lower_ascii(d_->fname)), "&\"" + d_->ir + "\""});
     if (d_->kind == FnDecl::Main) return;
+    // $x = &f() asks the callee for a reference (phprt_keep_ref, set just before the call); any other callee clears it
+    if (d_->returns_ref) {
+      keep_ref_ = reg();
+      line("(let " + keep_ref_ + " int (load int @\"phprt_keep_ref\"))");
+    }
+    line("(store int @\"phprt_keep_ref\" (const int 0))");
     struct SymtabAtEnd {
       Fn &f;
       ~SymtabAtEnd() { f.bind_symtab(); }
@@ -1230,6 +1249,30 @@ class Fn {
       const Loop &l = loops_[loops_.size() - static_cast<std::size_t>(depth)];
       unwind_to(l.tries);
       jump(brk ? l.brk : l.cont);
+    } else if (s.is("RETURN") && !keep_ref_.empty() && is_place(s.get("expr")) &&
+               !(is_kind(s.get("expr"), "VAR") && N(s.get("expr"))->get("name").k == Value::Str &&
+                 N(s.get("expr"))->str("name") == "this")) {
+      // function &f(): a reference to the place when the caller binds one, else its value
+      const Value &e = s.get("expr");
+      std::string lval = label(), lend = label();
+      branch(keep_ref_, true, lval);
+      {
+        int save = ntmp_cur_;
+        Target t = target(e);
+        call("phprt_make_ref", {"%0", ptr(t)});
+        ntmp_cur_ = save;
+      }
+      jump(lend);
+      put_label(lval);
+      {
+        int save = ntmp_cur_;
+        int v = expr(e);
+        call("phprt_copy", {"%0", P(v)});
+        ntmp_cur_ = save;
+      }
+      put_label(lend);
+      unwind_to(0);
+      epilogue();
     } else if (s.is("RETURN")) {
       const Value &e = s.get("expr");
       if (e.is_null()) {
@@ -1898,6 +1941,19 @@ class Fn {
     if (k == "ASSIGN_REF") {
       const Value &lhs = e.get("var");
       const Value &rhs = e.get("expr");
+      if (is_kind(rhs, "CALL") || is_kind(rhs, "METHOD_CALL") || is_kind(rhs, "STATIC_CALL")) {
+        // $x = &f(): the reference a function &f() returns (a value from any other function)
+        keep_ref_node_ = N(rhs);
+        int v = expr(rhs);
+        keep_ref_node_ = nullptr;
+        Target dst = target(lhs);
+        call("phprt_assign_ref_or_value", {ptr(dst), P(v)});
+        // the call's slot must not keep the reference (a later write of the temporary would go through it)
+        int r = tmp();
+        call("phprt_copy", {P(r), P(v)});
+        call("phprt_release", {P(v)});
+        return is_cv(lhs) ? var(*N(lhs)) : r;
+      }
       if (!is_place(rhs)) refuse("assignment by reference of this expression", e.line);
       // the source becomes a reference first (a later write of the target may move its array)
       Target src = target(rhs);
@@ -2406,7 +2462,6 @@ class Fn {
   // function (...) use (...) { } and fn (...) => ...: the body is a function of its own (queued in the module); here,
   // the closure object with its bound variables.
   int closure(const Node &e) {
-    if (e.flag("FUNC_RETURNS_REF")) refuse("closures returning by reference", e.line);
     mod_.closures.emplace_back();
     FnDecl &c = mod_.closures.back();
     c.kind = FnDecl::Closure;
@@ -2419,6 +2474,7 @@ class Fn {
     c.cls = lex_class();
     c.is_static = e.flag("MODIFIER_STATIC");  // one written outside a class can still be bound to an object
     c.generator = e.flag("FUNC_GENERATOR");
+    c.returns_ref = e.flag("FUNC_RETURNS_REF");
     if (e.is("ARROW_FUNC")) {
       c.stmts = e.get("stmts");
       std::vector<std::string> free;
@@ -2509,6 +2565,8 @@ class Fn {
 
   // A call with ...$xs among its arguments: the arguments into one array, then phprt_call_spread (values only).
   int spread_call(int cs, const std::vector<const Value *> &args) {
+    bool keep = keep_now_;
+    keep_now_ = false;
     int list = tmp();
     call("phprt_new_array", {P(list)});
     for (const Value *a : args) {
@@ -2527,6 +2585,7 @@ class Fn {
       ntmp_cur_ = save;
     }
     int ret = tmp();
+    store_keep(keep);
     call("phprt_call_spread", {P(cs), P(ret), P(list)});
     after_call();
     return ret;
@@ -2535,7 +2594,10 @@ class Fn {
   // A call through a PCall resolved into CS: the arguments, the call, the result.
   int dynamic_call(int cs, const std::vector<const Value *> &args, int base, int ret) {
     if (has_unpack(args)) return spread_call(cs, args);
+    bool keep = keep_now_;
+    keep_now_ = false;
     args_into(args, base, 0, cs);
+    store_keep(keep);
     call("phprt_call", {P(cs), P(ret), P(base), c_int(static_cast<long long>(args.size()))});
     after_call();
     release_args(args, base, 0, true);
@@ -2543,6 +2605,7 @@ class Fn {
   }
 
   int call_expr(const Node &e) {
+    bool keep = take_keep(e);
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
@@ -2559,7 +2622,7 @@ class Fn {
       }
       int base = tmp_n(n ? n : 1);
       int ret = tmp();
-      return dynamic_call(cs, args, base, ret);
+      return keep_now_ = keep, dynamic_call(cs, args, base, ret);
     }
     auto qn = resolve_fn_name(cur_ns_, callee->str("name"), callee, false);
     std::string name = lower_ascii(qn.second.empty() ? qn.first : qn.second);  // the builtin it may be
@@ -2608,7 +2671,7 @@ class Fn {
       }
       int base = tmp_n(n ? n : 1);
       int ret = tmp();
-      return dynamic_call(cs, args, base, ret);
+      return keep_now_ = keep, dynamic_call(cs, args, base, ret);
     }
     if (cc) {
       // strlen(...): a Closure of the function
@@ -2623,7 +2686,7 @@ class Fn {
       int cs = tmp_n(PHPRT_CALL_SLOTS);
       int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
       call("phprt_resolve_callable", {P(cs), P(nm)});
-      return spread_call(cs, args);
+      return keep_now_ = keep, spread_call(cs, args);
     }
     // The arguments: N consecutive values of the frame.
     int base = tmp_n(n ? n : 1);
@@ -2631,6 +2694,7 @@ class Fn {
     if (fit != mod_.fns.end()) {
       const FnDecl &f = *fit->second;
       args_into(args, base, f.byref, -1);
+      store_keep(keep);
       call(f.ir, {P(ret), P(base), c_int(n), kNullPtr, kNullPtr});
       after_call();
       release_args(args, base, f.byref, false);
@@ -2642,7 +2706,7 @@ class Fn {
       int cs = tmp_n(PHPRT_CALL_SLOTS);
       int nm = str(name);
       call("phprt_resolve_callable", {P(cs), P(nm)});
-      return dynamic_call(cs, args, base, ret);
+      return keep_now_ = keep, dynamic_call(cs, args, base, ret);
     }
     static const std::set<std::string> scoped = {"usort",  "uasort", "uksort", "array_map", "array_filter",
                                                  "array_reduce", "array_walk", "call_user_func",
@@ -2657,6 +2721,7 @@ class Fn {
   }
 
   int method_call(const Node &e) {
+    bool keep = take_keep(e);
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
@@ -2672,10 +2737,11 @@ class Fn {
     }
     int base = tmp_n(n ? n : 1);
     int ret = tmp();
-    return dynamic_call(cs, args, base, ret);
+    return keep_now_ = keep, dynamic_call(cs, args, base, ret);
   }
 
   int static_call(const Node &e) {
+    bool keep = take_keep(e);
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
@@ -2692,7 +2758,7 @@ class Fn {
     }
     int base = tmp_n(n ? n : 1);
     int ret = tmp();
-    return dynamic_call(cs, args, base, ret);
+    return keep_now_ = keep, dynamic_call(cs, args, base, ret);
   }
 
   int new_expr(const Node &e) {
@@ -2747,9 +2813,7 @@ int64_t byref_mask(const Node *params) {
   return m;
 }
 
-void check_fn_flags(const Node &s) {
-  if (s.flag("FUNC_RETURNS_REF")) refuse("functions returning by reference", s.line);
-}
+void check_fn_flags(const Node &) {}
 
 // The runtime's own classes and interfaces (phprt_obj.c init_builtins): a class extending one is declared when the file
 // starts.
@@ -2850,6 +2914,7 @@ class Collector {
     if (!f.params) refuse("this function declaration", s.line);
     f.byref = byref_mask(f.params);
     f.generator = s.flag("FUNC_GENERATOR");
+    f.returns_ref = s.flag("FUNC_RETURNS_REF");
     mod_.fn_of_node[&s] = &f;
   }
 
@@ -2928,6 +2993,7 @@ class Collector {
       if (f->abstract) f->flags |= PHPM_ABSTRACT;
       f->byref = byref_mask(f->params);
       f->generator = m->flag("FUNC_GENERATOR");
+      f->returns_ref = m->flag("FUNC_RETURNS_REF");
       c.methods.push_back(f);
     }
   }

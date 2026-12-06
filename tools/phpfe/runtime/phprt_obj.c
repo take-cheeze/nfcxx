@@ -15,6 +15,7 @@
 #include "phprt_int.h"
 
 int phprt_line;
+int phprt_keep_ref; /* $x = &f(): set just before the call; a function &f() returns a reference when it reads 1 */
 int phprt_caller_line;
 const char *phprt_file = "";
 int phprt_strict;
@@ -67,6 +68,23 @@ void phprt_assign_ref(PV *dst, PV *src) {
   dst->tag = PHP_REFERENCE;
   dst->pad = 0;
   dst->v = (int64_t)(intptr_t)r;
+}
+
+/* A raw copy (a reference stays one) */
+void phprt_copy_ref(PV *dst, const PV *src) {
+  if (src->tag == PHP_REFERENCE) {
+    ref_of(src)->rc++;
+    *dst = *src;
+  } else {
+    *dst = pv_copy(src);
+  }
+}
+
+/* $x = &f(): bound to the reference a function &f() returned, else assigned its value (php's notice "Only variables
+ * should be assigned by reference" is not printed) */
+void phprt_assign_ref_or_value(PV *dst, PV *src) {
+  if (src->tag == PHP_REFERENCE) phprt_assign_ref(dst, src);
+  else phprt_assign(dst, src);
 }
 
 void phprt_make_ref(PV *slot, PV *target) {
