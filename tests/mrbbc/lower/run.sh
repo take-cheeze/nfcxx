@@ -70,6 +70,12 @@
 # clamp_values and rterr/clamp_* are CRuby's run and errors (the pinned mruby has no clamp); truncate_digits,
 # keep_if_select_bang and exception_backtrace are CRuby's value (the pinned mruby's Float#truncate(2) of 0.29 is 0.28, its
 # select! keeps the rejected elements when the block breaks, and its Exception#exception clone has no backtrace).
+# catch_throw, exception_cause, reflect_cvar_methods, caller_locations, random_seeded, random_props, lazy_chains and
+# rterr/throw_uncaught, rterr/raise_cause_*, rterr/cvar_get_*, rterr/const_set_name, rterr/remove_ivar_missing,
+# rterr/caller_negative, rterr/random_rand_zero, rterr/sample_negative and rterr/lazy_take_negative are CRuby's run and
+# errors: the pinned mruby has no catch, no Exception#cause, no mruby-metaprog, no caller, another generator than CRuby's
+# MT19937 (random_seeded compares CRuby's seeded numbers; random_props only properties of unseeded ones) and no lazy;
+# exception_cause and caller_locations print only properties that hold for CRuby's locations and the runtime's stand-in.
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

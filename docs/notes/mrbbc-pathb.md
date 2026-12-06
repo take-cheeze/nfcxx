@@ -318,6 +318,17 @@ in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby 
 (32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
 errors).
 
+Then CRuby core methods the census refused (see "CRuby core builtins of the Discourse census"): `throw` 12 and `catch` 5,
+`cause` 10, `set_backtrace` 2, `backtrace_locations` 2, `full_message` 2, `caller` 2 and `caller_locations` 4,
+`class_variable_get` 5, `_set` 5 and `_defined?` 4, `const_set` 4, `remove_instance_variable` 2, `instance_methods` 3,
+`rand` 8, `sample` 12, `shuffle` 1 and `lazy` 5 (one census run each, the tree before and after): 197 files without a
+refusal either way; 14732 refusals in 4974 of 15677 functions before (mruby core 817, CRuby core 2358, Discourse 9193,
+external 2364; mrbbc's own 817), 14639 in 4947 after (mruby core 758, CRuby core 2324, Discourse 9193, external 2364;
+mrbbc's own 758); no refusal is new. Two of those names are left: the self call `lazy` of
+`json_api_kit/.../order/segments.rb` (a program object's, which includes Enumerable) and the self call `backtrace` of
+`service/base/try_step.rb` (the program's own method, defined in another file); `methods` (3) is route_matcher.rb's own
+attr_reader, refused as a self call of an Object method name.
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -1899,6 +1910,70 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
   exception objects, Struct and File.open".
 
+### CRuby core builtins of the Discourse census (`mrbbc_core_extra`, `mrbbc_random`, catch and throw)
+
+Methods the Discourse census named among the refused CRuby core ones, with CRuby 4.0's semantics (the pinned mruby lacks
+them, so their tests have CRuby `.want` files):
+
+- `catch(tag) { }`, `catch { |tag| }` and `throw(tag[, value])` (self calls of a program that defines neither;
+  `mrbbc_catch`, `mrbbc_throw`). The catch runs its block in a protected region (`mrbbc_protect`) with a record of its tag
+  on the running context's catch chain (each fiber has its own, as CRuby's catch does not take another fiber's throw). A
+  throw finds the innermost catch of the same tag object (identity, as CRuby compares tags) and raises an error of the
+  internal kind `#<throw>`, which has no exception object: no rescue clause matches it (`rescue Exception` included), each
+  ensure clause on the way runs, and the catch takes it and gives the thrown value (nil without one). A tag no catch has is
+  `UncaughtThrowError` (an ArgumentError, "uncaught throw :tag", the tag's inspect); its `tag` and `value` readers are not
+  lowered. A break, next or return out of the catch's block passes through as out of any block.
+- `Exception#cause`: a raise of a new error (`mrbbc_raise`, which every runtime error takes, and Kernel#raise) while `$!` is
+  an exception (a rescue clause, an ensure clause during an error, a method either calls) makes its exception object at
+  once and records `$!` in its hidden ivar "cause", as CRuby's raise; a raised exception object keeps a cause it has, and
+  is never its own cause. `raise X, msg, cause: e` gives the cause (`cause: nil` none; `mrbbc_raise_cause`); a cause with
+  no other argument and a cause that is not an exception are CRuby's ArgumentError and TypeError. A re-raise (an unmatched
+  rescue, an ensure's RAISEIF, a bare raise) and a throw change no cause; an uncaught error does not print its cause.
+- `Exception#set_backtrace` (an Array of Strings, a String as an Array of it, or nil; anything else is CRuby's TypeError)
+  sets what `backtrace` gives. `backtrace_locations` is an Array of one Thread::Backtrace::Location, the stand-in that
+  `backtrace`'s one String is: path and absolute_path the program's name, lineno 0, label and base_label `"<main>"` (and
+  set_backtrace does not change it, as CRuby's does not for Strings). `full_message` (no keywords) is CRuby's text without
+  highlighting: `LOCATION: MESSAGE (CLASS)` (the message's first line, the class, then its other lines), `unhandled
+  exception` for an empty message, then a `\tfrom LINE` line for each further backtrace entry, each line ending in a
+  newline; LOCATION is the backtrace's first entry.
+- `caller(start = 1, length = nil)` and `caller_locations` (self calls): the runtime keeps no call frames, so each is an
+  Array of the one stand-in frame (a String of the program's name, or the Location above) for any start, and empty for a
+  length of 0; a negative level or size is CRuby's ArgumentError, and a Range argument raises NotImplementedError. A program
+  can count on the types (`caller_locations(1, 1).first.lineno` is an Integer), not on the entries.
+- `class_variable_get`, `class_variable_set` and `class_variable_defined?` of a class or module (and of self in its
+  methods), with the class variables GETCV and SETCV use (the class's and its superclasses'); a name that is not `@@` and
+  an identifier is CRuby's NameError, neither a Symbol nor a String its TypeError, and a missing one "uninitialized class
+  variable @@x in A". `class_variables(inherit = true)`: the names, the class's own first, each in the order it was set.
+- `const_set(name, value)` of a class or module: a constant name (CRuby's "wrong constant name" otherwise), set as SETCONST
+  sets it (a class value is named by a top-level constant). `remove_instance_variable(name)`: the removed value, or CRuby's
+  NameError "instance variable @x not defined" (and a bad name's NameError, as instance_variable_get's).
+- `instance_methods(inherit = true)` and `public_instance_methods` of the program's classes and modules: the names of the
+  public and protected (public only) methods an instance answers, the class's own first in the order they were defined,
+  then its ancestors' up to Object, each once; a private method hides its name. Object's and Kernel's builtin methods are
+  not listed (the runtime has no list of them), so with inherit the list is the program's methods only; Object and the
+  core classes raise NotImplementedError. `Object#methods` is not lowered (route_matcher.rb's `methods` is its own
+  attr_reader, which a self call of an Object method name refuses, see "Methods").
+- `Kernel#rand` and `srand`, `Random.new(seed)`, `Random.rand`, `Random.srand`, `Random#rand` and `seed`, and
+  `Array#shuffle`, `shuffle!` and `sample` with an optional `random:` (`mrbbc_random`): CRuby's MT19937, seeded as CRuby's
+  rand_init (a seed of one 32-bit word, its absolute value, by init_genrand; a longer one by init_by_array of its words
+  without a top word of 1), so a seeded generator gives CRuby's numbers (`random_seeded.rb` compares them): an Integer
+  bound is limited_rand's masked retry, a Float genrand_res53, an Integer Range its start plus a limited value, and
+  shuffle and sample draw as array.c does (sample's one, two and three by their formulas, up to ten into a sorted list,
+  more by a partial Fisher-Yates). Kernel#rand takes a bound's absolute value and a Float's Integer part, and gives a Float
+  for 0 or nil; Random#rand's 0 or negative bound is CRuby's ArgumentError "invalid argument - 0". The default generator
+  is seeded from the clock when first used (CRuby reads the system's entropy), so an unseeded program can count only on the
+  numbers' ranges (`random_props.rb`). A Random keeps its state in a hidden String ivar. A Bignum seed or bound raises
+  NotImplementedError, and a Float Range is the runtime's (it makes no Range of Floats).
+- `lazy` of an Array, a Hash or a Range of Integers (an endless one too): an Enumerator::Lazy whose stages are `map`,
+  `select`/`filter`, `reject`, `filter_map`, `take_while`, `take(n)` and `each_slice(n)` (each a new Lazy), run by `first`,
+  `first(n)`, `to_a`, `force`, `each { }` and `find`/`detect` one element at a time through the stages, as CRuby's: a block
+  runs only for the elements that reach it, and the run stops once a take has its count, a take_while's block is falsy, or
+  first has what it needs (an each_slice passes its last, shorter slice on at the source's end). A break or a return out of
+  a stage's block while first, to_a or force runs it is a LocalJumpError (CRuby's return would leave the block's method).
+  `eager`, `next`, `with_index`, `uniq` and the other Lazy methods, and a program object's lazy, are not lowered.
+- `Symbol =~ Regexp` matches the Symbol's name (`instance_methods.find_all { |m| m =~ /\Acheck_/ }`), and `sort` of
+  Symbols compares their names.
+
 ### Optcarrot's native route
 
 `tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
@@ -2616,6 +2691,10 @@ core's.
   mruby and CRuby list the raising method's caller frames as `file:line` entries; a program can count on an Array of
   Strings, not on its entries. `reverse_each` without a block is an Array (the elements from the last), not an Enumerator,
   so its inspect and class differ.
+- **Call frames.** The runtime keeps no call frames or source lines: `caller`, `caller_locations` and
+  `Exception#backtrace_locations` give one stand-in frame (the program's name, line 0, `<main>`) whatever the depth, and
+  `instance_methods` lists the program's methods only (see "CRuby core builtins of the Discourse census"). The default
+  random generator is seeded from the clock, not from the system's entropy.
 - **Recursion.** An array that contains itself inspects as `[...]`, as mruby does. Comparing two such arrays with `==`
   is not guarded and can overflow the C stack.
 

@@ -431,6 +431,10 @@ void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_then(MV *dst, const MV *recv, const MV *blk);
 /* loop (lower_send's loop): yields forever; a break takes its value, any other pending exit passes through. */
 void mrbbc_loop(MV *dst, const MV *blk);
+/* catch(tag) { |tag| } (n arguments: 0 or 1; without a tag the block gets a new Object) and throw(tag[, value]) (n is the
+ * count): the thrown value is the catch's, a throw with no catch of its tag (by identity) is UncaughtThrowError. */
+void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk);
+void mrbbc_throw(const MV *tag, long n, const MV *value);
 /* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
 enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS };
 void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
@@ -836,4 +840,22 @@ long mrbbc_splat_name_argc(const MV *ary);
 enum mrbbc_core_more { MRBBC_CM_BACKTRACE, MRBBC_CM_EXCEPTION, MRBBC_CM_REVERSE_EACH, MRBBC_CM_CLAMP, MRBBC_CM_TRUNCATE,
                        MRBBC_CM_SELECT_BANG, MRBBC_CM_KEEP_IF, MRBBC_CM_FILTER_BANG };
 void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* The CRuby core builtins of the Discourse census (mrbbc_core_extra; the codes of mrb_lower.cpp's kCx*, append only):
+ * Exception#cause, set_backtrace, backtrace_locations and full_message, Thread::Backtrace::Location's lineno, label,
+ * base_label and absolute_path, Kernel#caller and caller_locations, class_variable_get, _set and _defined?,
+ * class_variables, const_set, remove_instance_variable, instance_methods and public_instance_methods, and lazy, and a Lazy's
+ * force. */
+enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRACE_LOCATIONS, MRBBC_CX_FULL_MESSAGE,
+                        MRBBC_CX_LINENO, MRBBC_CX_LABEL, MRBBC_CX_BASE_LABEL, MRBBC_CX_ABSOLUTE_PATH, MRBBC_CX_CALLER,
+                        MRBBC_CX_CALLER_LOCATIONS, MRBBC_CX_CVAR_GET, MRBBC_CX_CVAR_SET, MRBBC_CX_CVAR_DEFINED,
+                        MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
+                        MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE };
+void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* Kernel#rand (recv not read), rand of a Random, the Random class or Kernel, Kernel#srand (the self call, recv not read) and Random.srand, Random#seed, and Array#shuffle, shuffle! and sample (key and val: the random: keyword pair, key nil without
+ * one): mrbbc_random, with CRuby's MT19937 (enum mrbbc_random; mrb_lower.cpp's kRnd*, append only). */
+enum mrbbc_random { MRBBC_RND_KERNEL_RAND, MRBBC_RND_RAND, MRBBC_RND_SRAND, MRBBC_RND_SEED, MRBBC_RND_SHUFFLE,
+                    MRBBC_RND_SHUFFLE_BANG, MRBBC_RND_SAMPLE, MRBBC_RND_KERNEL_SRAND };
+void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val, int which);
+/* raise(first[, second], cause: value): the raise with that cause (see mrbbc_raise_call) */
+void mrbbc_raise_cause(const MV *first, long n, const MV *second, const MV *key, const MV *value);
 #endif /* MRBBC_MRBRT_H */
