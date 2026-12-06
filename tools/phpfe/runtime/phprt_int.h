@@ -47,6 +47,7 @@ typedef struct PMethod {
   int flags;
   int64_t byref;
   PClass *decl;
+  const char *refl;     /* its Reflection array (phprt_method_reflect), or NULL */
 } PMethod;
 
 struct PClass {
@@ -67,6 +68,7 @@ struct PClass {
   int linked;
   int native;           /* a builtin class: 1 Closure, 2 Throwable kin */
   struct PTraitUse *uses; /* `use T` until the class is linked */
+  const char *refl;     /* its Reflection array (phprt_class_reflect), or NULL: a builtin class */
 };
 
 /* A class's `use T { ... }`: the traits, and the insteadof / as adaptations (applied by phprt_class_end). */
@@ -227,6 +229,7 @@ int builtin_lookup(const char *lname);
 int64_t builtin_byref(int id);
 void builtin_call(int id, PV *ret, PV *args, int nargs);
 const char *builtin_name(int id);
+int phprt_reflect_builtin(int id, PV *r, PV *args, int nargs);
 extern const PClass *phprt_closure_class;
 
 #endif /* NFCXX_PHPRT_INT_H */

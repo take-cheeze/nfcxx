@@ -757,30 +757,62 @@ static PMethod *find_method(const PClass *c, const char *lname) {
   return e < 0 ? NULL : ptr_of(&c->methods->vals[e]);
 }
 
-/* The parameter text of each PHP function (phprt_closure_new's INFO without bound variables), for the closures made of
- * them. */
-static struct {
+/* Of each PHP function: its parameter text (phprt_closure_new's INFO without bound variables), for the closures made of
+ * it, and its Reflection array (phprt_fn_reflect). A hash table by the function's address. */
+typedef struct {
   PFn fn;
-  const char *info;
-} *infos;
-static int ninfos, cap_infos;
+  const char *info, *refl;
+} FnMeta;
+static FnMeta *metas;
+static size_t cap_metas, nmetas;
+
+static FnMeta *fn_meta(PFn fn, int create) {
+  if (!cap_metas) {
+    if (!create) return NULL;
+    cap_metas = 1024;
+    metas = calloc(cap_metas, sizeof *metas);
+    if (!metas) exit(255);
+  }
+  if (create && 2 * (nmetas + 1) > cap_metas) {
+    FnMeta *old = metas;
+    size_t oc = cap_metas;
+    cap_metas *= 2;
+    metas = calloc(cap_metas, sizeof *metas);
+    if (!metas) exit(255);
+    nmetas = 0;
+    for (size_t i = 0; i < oc; i++)
+      if (old[i].fn) *fn_meta(old[i].fn, 1) = old[i];
+    free(old);
+  }
+  size_t h = (size_t)(((uintptr_t)fn >> 4) * 0x9E3779B97F4A7C15ull) & (cap_metas - 1);
+  for (;; h = (h + 1) & (cap_metas - 1)) {
+    if (metas[h].fn == fn) return &metas[h];
+    if (!metas[h].fn) {
+      if (!create) return NULL;
+      metas[h].fn = fn;
+      nmetas++;
+      return &metas[h];
+    }
+  }
+}
 
 static void add_info(PFn fn, const char *info) {
   if (!fn || !info) return;
-  if (ninfos == cap_infos) {
-    cap_infos = cap_infos ? 2 * cap_infos : 64;
-    infos = realloc(infos, (size_t)cap_infos * sizeof *infos);
-    if (!infos) exit(255);
-  }
-  infos[ninfos].fn = fn;
-  infos[ninfos].info = info;
-  ninfos++;
+  fn_meta(fn, 1)->info = info;
 }
 
 const char *fn_info(PFn fn) {
-  for (int i = 0; i < ninfos; i++)
-    if (infos[i].fn == fn) return infos[i].info;
-  return NULL;
+  FnMeta *m = fn ? fn_meta(fn, 0) : NULL;
+  return m ? m->info : NULL;
+}
+
+void phprt_fn_reflect(PFn fn, const char *refl) {
+  if (fn) fn_meta(fn, 1)->refl = refl;
+}
+
+static const char *fn_refl(PFn fn) {
+  FnMeta *m = fn ? fn_meta(fn, 0) : NULL;
+  return m ? m->refl : NULL;
 }
 
 void phprt_class_method(PClass *c, const char *name, PFn fn, int flags, int64_t byref, const char *info) {
@@ -791,9 +823,18 @@ void phprt_class_method(PClass *c, const char *name, PFn fn, int flags, int64_t 
   m->flags = flags;
   m->byref = byref;
   m->decl = c;
+  m->refl = NULL;
   PStr *ln = lower_str(name, (int64_t)strlen(name));
   set_ptr(arr_set_cstr(c->methods, ln->s), m);
 }
+
+void phprt_method_reflect(PClass *c, const char *name, const char *refl) {
+  PStr *ln = lower_str(name, (int64_t)strlen(name));
+  int64_t e = arr_find_cstr(c->methods, ln->s);
+  if (e >= 0) ((PMethod *)ptr_of(&c->methods->vals[e]))->refl = refl;
+}
+
+void phprt_class_reflect(PClass *c, const char *refl) { c->refl = refl; }
 
 static PProp *new_prop(PClass *c, const char *name, int flags, const char *type) {
   PProp *p = xalloc(sizeof *p);
@@ -2751,3 +2792,4 @@ void phprt_init(void) {
 }
 
 #include "phprt_gen.inc"
+#include "phprt_reflect.inc"

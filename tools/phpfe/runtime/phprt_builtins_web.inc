@@ -263,6 +263,12 @@ static int unser_long(Unser *u, char end, int64_t *out) {
 }
 
 static int unser(Unser *u, PV *out);
+/* unserialize() of S (Reflection's arrays) */
+int phprt_unserialize(const char *s, int64_t len, PV *out) {
+  Unser u = {s, s, s + len, 0};
+  set_null(out);
+  return unser(&u, out);
+}
 
 static int unser_props(Unser *u, PArr *a, int64_t n) {
   for (int64_t i = 0; i < n; i++) {
@@ -2106,6 +2112,6 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_IGNORE_USER_ABORT: set_long(r, 0); return 1;
     case B_SESSION_STATUS: set_long(r, 1); return 1; /* PHP_SESSION_NONE */
-    default: return 0;
+    default: return phprt_reflect_builtin(id, r, args, nargs);
   }
 }

@@ -81,6 +81,8 @@ function emit($v, array $flag_names, bool $pretty, int $depth): string {
         foreach ($v->children as $key => $child) {
             $parts[] = $key . ' ' . emit($child, $flag_names, $pretty, $depth + 1);
         }
+        // a declaration's last line (functions, closures, methods, classes), for Reflection's getEndLine()
+        if (isset($v->endLineno)) $parts[] = 'endLineno ' . emit($v->endLineno, $flag_names, $pretty, $depth + 1);
         if (!$parts) return $head . ')';
         if ($pretty) {
             $pad = "\n" . str_repeat('  ', $depth + 1);

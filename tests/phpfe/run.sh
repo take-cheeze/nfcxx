@@ -110,8 +110,8 @@ for f in "$dir"/refused/*.php; do
 done
 
 # Every builtin the front end knows is a function of the reference (with its usual extensions: -n loses ctype and
-# mbstring, which are shared modules).
-names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z0-9_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc")
+# mbstring, which are shared modules); the runtime's own (__phprt_*, for runtime/reflection.php) are not php's.
+names=$(sed -n 's/^BUILTIN([A-Z_]*, "\([a-z0-9_]*\)".*/\1/p' "$root/tools/phpfe/php_builtins.inc" | grep -v '^__phprt_')
 for name in $names; do
   if [ "$("$php" -r "echo function_exists('$name') ? 1 : 0;")" != 1 ]; then
     echo "FAIL builtin $name is not a function of $php"

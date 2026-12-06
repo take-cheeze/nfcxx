@@ -546,6 +546,290 @@ std::string fn_info(const FnDecl &f) {
   return out;
 }
 
+// ---------------------------------------------------------------- Reflection
+// What Reflection needs of a function, a method or a class (runtime/reflection.php reads it): a PHP array in
+// serialize()'s format, kept with the function (phprt_fn_reflect), the method (phprt_method_reflect) or the class
+// (phprt_class_reflect). A default value or an attribute argument that is a literal is the value; a constant is named
+// ('dc'), for the runtime to look up; anything else is not available.
+struct Ser {
+  std::string s;
+  int n = 0;  // the entries of the array being written
+  void null() { s += "N;"; }
+  void b(bool v) { s += v ? "b:1;" : "b:0;"; }
+  void i(long long v) { s += "i:" + std::to_string(v) + ";"; }
+  void d(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.17g", v);
+    std::string t = buf;
+    if (t == "inf") t = "INF";
+    else if (t == "-inf") t = "-INF";
+    else if (t == "nan" || t == "-nan") t = "NAN";
+    s += "d:" + t + ";";
+  }
+  void str(const std::string &v) { s += "s:" + std::to_string(v.size()) + ":\"" + v + "\";"; }
+  void key(const std::string &k) { str(k); }
+};
+
+// A literal (a scalar, true/false/null, -number, an array of literals) as serialize() writes it.
+bool ser_literal(const Value &v, std::string &out) {
+  Ser w;
+  switch (v.k) {
+    case Value::Null: return false;
+    case Value::Int: w.i(v.i); out += w.s; return true;
+    case Value::Float: w.d(v.d); out += w.s; return true;
+    case Value::Str: w.str(v.s); out += w.s; return true;
+    default: break;
+  }
+  const Node *n = N(v);
+  if (n->is("CONST")) {
+    std::string nm = lower_ascii(N(n->get("name"))->str("name"));
+    if (!nm.empty() && nm[0] == '\\') nm = nm.substr(1);
+    if (nm == "null") w.null();
+    else if (nm == "true") w.b(true);
+    else if (nm == "false") w.b(false);
+    else return false;
+    out += w.s;
+    return true;
+  }
+  if (n->is("UNARY_OP") && n->flag("UNARY_MINUS")) {
+    const Value &e = n->get("expr");
+    if (e.k == Value::Int) { w.i(-e.i); out += w.s; return true; }
+    if (e.k == Value::Float) { w.d(-e.d); out += w.s; return true; }
+    return false;
+  }
+  if (n->is("ARRAY")) {
+    std::string body;
+    long long next = 0;
+    int count = 0;
+    for (const Value *ev : n->list()) {
+      const Node *el = N(*ev);
+      if (!el || !el->is("ARRAY_ELEM") || el->flag("ARRAY_ELEM_REF")) return false;
+      const Value &k = el->get("key");
+      Ser kw;
+      if (k.is_null()) kw.i(next++);
+      else if (k.k == Value::Int) { kw.i(k.i); if (k.i >= next) next = k.i + 1; }
+      else if (k.k == Value::Str) {
+        // "5" is the integer key 5, as php's
+        bool digits = !k.s.empty() && k.s.size() < 19 && (k.s == "0" || k.s[0] != '0');
+        for (char c : k.s) if (c < '0' || c > '9') digits = false;
+        if (digits) { long long x = std::stoll(k.s); kw.i(x); if (x >= next) next = x + 1; }
+        else kw.str(k.s);
+      } else return false;
+      body += kw.s;
+      if (!ser_literal(el->get("value"), body)) return false;
+      ++count;
+    }
+    out += "a:" + std::to_string(count) + ":{" + body + "}";
+    return true;
+  }
+  return false;
+}
+
+// A constant's name for the runtime: "C" (global), "ns\C|C" (namespaced, then global), "Class::C".
+std::string const_ref(const Value &v, const NsCtx *ns, const ClassDecl *cls) {
+  const Node *n = N(v);
+  if (!n) return "";
+  if (n->is("CONST")) {
+    const Node *nm = n->node("name");
+    std::string name = nm->str("name");
+    if (!name.empty() && name[0] == '\\') return name.substr(1);
+    if (name.find('\\') != std::string::npos || (ns && !ns->ns.empty())) {
+      auto r = resolve_fn_name(ns, name, nm, true);
+      return r.second.empty() ? r.first : r.first + "|" + r.second;
+    }
+    return name;
+  }
+  if (n->is("CLASS_CONST") && N(n->get("class")) && N(n->get("class"))->is("NAME") && n->get("const").k == Value::Str) {
+    std::string c = N(n->get("class"))->str("name"), lc = lower_ascii(c);
+    if (lc == "self" || lc == "static") {
+      if (!cls) return "";
+      c = cls->name;
+    } else if (lc == "parent") {
+      if (!cls || cls->parent.empty()) return "";
+      c = cls->parent;
+    } else {
+      c = resolve_class_name(ns, c, N(n->get("class")));
+    }
+    return c + "::" + n->str("const");
+  }
+  return "";
+}
+
+// A value for Reflection: 'k' 1 the literal 'v', 2 the constant 'dc', 3 not available. Returns the entries written.
+int ser_value(Ser &w, const Value &v, const NsCtx *ns, const ClassDecl *cls) {
+  std::string lit;
+  if (ser_literal(v, lit)) {
+    w.key("k"); w.i(1); w.key("v"); w.s += lit;
+    return 2;
+  }
+  std::string c = const_ref(v, ns, cls);
+  if (!c.empty()) {
+    w.key("k"); w.i(2); w.key("dc"); w.str(c);
+    return 2;
+  }
+  w.key("k"); w.i(3);
+  return 1;
+}
+
+// #[A(1, x: 2)] ...: a list of ['name' => 'A', 'args' => [['n' => null|'x', 'k' => ..., ...], ...]]
+void ser_attrs(Ser &w, const Value &attrs, const NsCtx *ns, const ClassDecl *cls) {
+  std::string body;
+  int count = 0;
+  if (const Node *list = N(attrs))
+    for (const Value *gv : list->list())
+      for (const Value *av : N(*gv)->list()) {
+        const Node &a = *N(*av);
+        Ser e;
+        e.key("name");
+        e.str(resolve_class_name(ns, N(a.get("class"))->str("name"), N(a.get("class"))));
+        e.key("args");
+        std::string args;
+        int nargs = 0;
+        if (const Node *al = a.node("args"))
+          for (const Value *xv : al->list()) {
+            Ser x;
+            const Node *xn = N(*xv);
+            bool named = xn && xn->is("NAMED_ARG");
+            x.key("n");
+            if (named) x.str(xn->str("name"));
+            else x.null();
+            int m = 1 + ser_value(x, named ? xn->get("expr") : *xv, ns, cls);
+            args += "i:" + std::to_string(nargs++) + ";a:" + std::to_string(m) + ":{" + x.s + "}";
+          }
+        e.s += "a:" + std::to_string(nargs) + ":{" + args + "}";
+        body += "i:" + std::to_string(count++) + ";a:2:{" + e.s + "}";
+      }
+  w.s += "a:" + std::to_string(count) + ":{" + body + "}";
+}
+
+std::string doc_of(const Node *n) {
+  if (!n) return "";
+  const Value &d = n->get("docComment");
+  return d.k == Value::Str ? d.s : "";
+}
+
+// The array of a function, a method or a closure.
+std::string reflect_fn(const FnDecl &f, const std::string &file) {
+  const NsCtx *save = current_ns;
+  current_ns = f.ns;
+  Ser w;
+  int n = 0;
+  auto kv = [&](const char *k) { w.key(k); ++n; };
+  kv("file"); w.str(file);
+  kv("line"); w.i(f.line);
+  const Node *node = f.node;
+  kv("end");
+  if (node && node->get("endLineno").k == Value::Int) w.i(node->get("endLineno").i);
+  else w.i(f.line);
+  kv("doc");
+  std::string doc = doc_of(node);
+  if (doc.empty()) w.b(false);
+  else w.str(doc);
+  kv("ret");
+  if (f.ret_type.is_null()) w.null();
+  else w.str(type_text(f.ret_type, f.cls, f.line));
+  kv("ref"); w.b(f.returns_ref);
+  kv("gen"); w.b(f.generator);
+  kv("static"); w.b(f.is_static);
+  kv("attrs");
+  if (node) ser_attrs(w, node->get("attributes"), f.ns, f.cls);
+  else w.s += "a:0:{}";
+  kv("params");
+  std::string ps;
+  int np = 0;
+  if (f.params)
+    for (const Value *pv : f.params->list()) {
+      const Node &p = *N(*pv);
+      Ser x;
+      int m = 0;
+      auto pk = [&](const char *k) { x.key(k); ++m; };
+      pk("name"); x.str(p.str("name"));
+      pk("type");
+      if (p.get("type").is_null()) x.null();
+      else x.str(type_text(p.get("type"), f.cls, p.line));
+      pk("ref"); x.b(p.flag("PARAM_REF"));
+      pk("variadic"); x.b(p.flag("PARAM_VARIADIC"));
+      pk("promoted");
+      x.b(p.flag("PARAM_MODIFIER_PUBLIC") || p.flag("PARAM_MODIFIER_PROTECTED") || p.flag("PARAM_MODIFIER_PRIVATE") ||
+          p.flag("PARAM_MODIFIER_READONLY"));
+      pk("attrs"); ser_attrs(x, p.get("attributes"), f.ns, f.cls);
+      pk("default");
+      {
+        Ser dv;
+        int nd = 1;
+        if (p.get("default").is_null()) { dv.key("k"); dv.i(0); }
+        else nd = ser_value(dv, p.get("default"), f.ns, f.cls);
+        x.s += "a:" + std::to_string(nd) + ":{" + dv.s + "}";
+      }
+      ps += "i:" + std::to_string(np++) + ";a:" + std::to_string(m) + ":{" + x.s + "}";
+    }
+  w.s += "a:" + std::to_string(np) + ":{" + ps + "}";
+  current_ns = save;
+  return "a:" + std::to_string(n) + ":{" + w.s + "}";
+}
+
+// The array of a class: where it is, its doc comment and attributes, its traits, and its properties' and constants'
+// doc comments and attributes.
+std::string reflect_class(const ClassDecl &c, const std::string &file) {
+  const NsCtx *save = current_ns;
+  current_ns = c.ns;
+  Ser w;
+  int n = 0;
+  auto kv = [&](const char *k) { w.key(k); ++n; };
+  kv("file"); w.str(file);
+  kv("line"); w.i(c.node->line);
+  kv("end");
+  if (c.node->get("endLineno").k == Value::Int) w.i(c.node->get("endLineno").i);
+  else w.i(c.node->line);
+  kv("doc");
+  std::string doc = doc_of(c.node);
+  if (doc.empty()) w.b(false);
+  else w.str(doc);
+  kv("attrs"); ser_attrs(w, c.node->get("attributes"), c.ns, &c);
+  kv("traits");
+  {
+    std::string body;
+    int k = 0;
+    for (const Node *u : c.uses)
+      for (const Value *tv : N(u->get("traits"))->list()) {
+        Ser t;
+        t.str(resolve_class_name(c.ns, N(*tv)->str("name"), N(*tv)));
+        body += "i:" + std::to_string(k++) + ";" + t.s;
+      }
+    w.s += "a:" + std::to_string(k) + ":{" + body + "}";
+  }
+  kv("members");  // name => ['doc' => ..., 'attrs' => [...]] for properties ($name) and constants (name)
+  {
+    std::string body;
+    int k = 0;
+    auto member = [&](const std::string &name, const Node *el, const Value &attrs) {
+      Ser m;
+      m.key(name);
+      m.s += "a:2:{";
+      m.key("doc");
+      std::string d = doc_of(el);
+      if (d.empty()) m.b(false);
+      else m.str(d);
+      m.key("attrs");
+      ser_attrs(m, attrs, c.ns, &c);
+      m.s += "}";
+      body += m.s;
+      ++k;
+    };
+    for (const Node *mn : c.members) {
+      if (mn->is("PROP_GROUP"))
+        for (const Value *e : N(mn->get("props"))->list()) member("$" + N(*e)->str("name"), N(*e), mn->get("attributes"));
+      else if (mn->is("CLASS_CONST_GROUP"))
+        for (const Value *e : N(mn->get("const"))->list()) member(N(*e)->str("name"), N(*e), mn->get("attributes"));
+      else if (mn->is("ENUM_CASE"))
+        member(mn->str("name"), mn, mn->get("attributes"));
+    }
+    w.s += "a:" + std::to_string(k) + ":{" + body + "}";
+  }
+  current_ns = save;
+  return "a:" + std::to_string(n) + ":{" + w.s + "}";
+}
+
 class Fn {
  public:
   Fn(Module &mod, const FnDecl *d) : mod_(mod), d_(d), cur_ns_(d->ns) { current_ns = cur_ns_; }
@@ -626,11 +910,13 @@ class Fn {
     }
     for (const FnDecl &f : mod_.decls)
       if (f.hoist) declare_fn(f);
+    call(mod_.ir_name("reflect"), {});  // the closures' Reflection arrays (lower_module writes it last)
     for (const ClassDecl *c : mod_.hoisted_classes) emit_class(*c);
   }
 
   void declare_fn(const FnDecl &f) {
     call("phprt_reg_fn", {cstr_ptr(f.name), "&\"" + f.ir + "\"", c_long(f.byref), cstr_ptr(fn_info(f))});
+    call("phprt_fn_reflect", {"&\"" + f.ir + "\"", cstr_ptr(reflect_fn(f, mod_.file))});
   }
 
   // The declaration of class C: phprt_class_begin ... phprt_class_end, then its constant expressions.
@@ -686,7 +972,9 @@ class Fn {
         }
       std::string fn = f->abstract ? kNullPtr : "&\"" + f->ir + "\"";
       call("phprt_class_method", {r, cstr_ptr(f->fname), fn, c_int(f->flags), c_long(f->byref), cstr_ptr(fn_info(*f))});
+      call("phprt_method_reflect", {r, cstr_ptr(f->fname), cstr_ptr(reflect_fn(*f, mod_.file))});
     }
+    call("phprt_class_reflect", {r, cstr_ptr(reflect_class(c, mod_.file))});
     if (c.flags & PHPCLASS_ENUM) call("phprt_enum_methods", {r, c_int(c.backed)});
     call("phprt_class_end", {r});
     // the constant expressions, in the class's scope
@@ -3195,6 +3483,13 @@ std::string lower_module(const Node &file, const std::string &source_name, const
     else body.push_back(&c.stmts);
     fns << "\n" << g.lower(body);
   }
+
+  // the closures' Reflection arrays, registered when the file starts (file_prologue)
+  fns << "\n(function \"" << mod.ir_name("reflect") << "\" (ret void) (params) (static)\n";
+  for (const FnDecl &c : mod.closures)
+    fns << "  (eval (call void &\"phprt_fn_reflect\" &\"" << c.ir << "\" @\"" << mod.str_name(reflect_fn(c, mod.file))
+        << "\"))\n";
+  fns << "  (return))\n";
 
   std::ostringstream out;
   out << "(ir-module \"" << source_name << "\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4)"
