@@ -9,3 +9,4 @@
   Then: scalar facts kept through copies and join points, one-word comparisons against a known scalar, moves into
   constructors and self tail calls, known-constructor projections, inlined cell pools, string capacity, and shared
   string literals (`thread_local_init.ir`: 693 → 597 ms).
+  Projections from an exclusive constructor take its fields over without an inc (Lean's expanded reset).

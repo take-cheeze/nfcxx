@@ -156,5 +156,6 @@ LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e);
 LO leanrt_cfield_v(LO src, long i);
 LO leanrt_ctag_v(LO src);
 void leanrt_free_heap_v(LO v);
+void leanrt_ctor_free_keep_v(LO v, long keep);
 
 #endif /* NFCXX_LEAN_LEANRT_H */

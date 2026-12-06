@@ -500,6 +500,16 @@ Then, per character of the lexer (`lexAtom`, `lexString`, `tokenize`: almost hal
 `vla.ir`: 238M → 196M instructions. `thread_local_init.ir` best of 5: 693 → 597 ms (lake 215 ms), 319 MB. The bench:
 tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
 
-What remains of the gap to Lean AOT on the checker (about 2.8x): freeing (`free_obj`, 15%: the `String.toList` cells,
+- **Deferred projection counts (Lean's expanded reset).** Matching a list cell projected its head and tail with an
+  inc each, and dropping the cell then decremented both again inside `free_obj`. Now a projection from an owned,
+  non-pending constructor slot X leaves the field uncounted ("pending") while it is only read (compared, tested,
+  copied, passed to a borrowed position, a non-owning extern). Anything else that would consume the field or change X
+  first emits the deferred inc, as do gotos, labels, returns, loops, self tail calls and branches that fall through.
+  Released with fields still pending, X is split: exclusive, its cell is freed without touching them
+  (`leanrt_ctor_free_keep_v`, which decs only the other fields); shared, they are inc'd and X is dec'd. A pending
+  field released first drops nothing. Each branch arm starts from the pending set before the branch.
+  `thread_local_init.ir`: 6.70G → 5.79G instructions; the tree bench 96 → 83 ms (Lean AOT 83 ms).
+
+What remains of the gap to Lean AOT on the checker (about 2.6x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).

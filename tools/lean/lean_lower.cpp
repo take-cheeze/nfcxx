@@ -1591,10 +1591,98 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (!is_borrowed(a)) return false;
     return true;
   };
+  // Deferred projection counts (Lean's expanded reset): a projection from an owned constructor slot X does not inc
+  // the field at once. The field's slot D is "pending": it shares X's reference while X is alive and D is only read
+  // (compared, tested, passed to a borrowed position, copied). Anything else that would consume D or change X first
+  // emits the deferred inc (materialize). When X is released with fields still pending, an exclusive X is freed
+  // without touching those fields (their references move to the D slots) and a shared X incs them and is dec'd; a
+  // pending D released first drops nothing (its reference was never counted, X's field still holds it).
+  std::map<long, std::vector<std::pair<long, long>>> pend;  // X -> (field index, D)
+  std::map<long, long> pend_of;                              // D -> X
+  auto materialize_d = [&](long d) {
+    auto it = pend_of.find(d);
+    if (it == pend_of.end()) return;
+    auto &v = pend[it->second];
+    for (std::size_t i = 0; i < v.size(); ++i)
+      if (v[i].second == d) {
+        v.erase(v.begin() + (long)i);
+        break;
+      }
+    if (v.empty()) pend.erase(it->second);
+    pend_of.erase(it);
+    std::string p = reg();
+    locp(d, p);
+    emit_rc(out, p, true, reg);
+  };
+  auto materialize_x = [&](long x) {
+    auto it = pend.find(x);
+    if (it == pend.end()) return;
+    std::vector<long> ds;
+    for (const auto &fd : it->second) ds.push_back(fd.second);
+    for (long d : ds) materialize_d(d);
+  };
+  auto materialize_all = [&]() {
+    std::vector<long> ds;
+    for (const auto &kv : pend_of) ds.push_back(kv.first);
+    for (long d : ds) materialize_d(d);
+  };
+  // Release X with pending fields: the split described above.
+  auto release_split = [&](long x) {
+    auto it = pend.find(x);
+    std::vector<std::pair<long, long>> fds = it->second;
+    pend.erase(it);
+    long keep = 0;
+    for (const auto &fd : fds) {
+      pend_of.erase(fd.second);
+      keep |= 1L << fd.first;
+    }
+    std::string p = reg(), w = reg(), cp = reg(), rc = reg(), ex = reg();
+    locp(x, p);
+    out << "  (let " << w << " long (load long " << p << "))\n";
+    out << "  (let " << cp << " (ptr long) (i2p (ptr long) " << w << "))\n";
+    out << "  (let " << rc << " long (load long " << cp << "))\n";
+    out << "  (let " << ex << " bool (eq long " << rc << " (const long 1)))\n";
+    out << "  (if " << ex << " (then (eval (call void &\"leanrt_ctor_free_keep_v\" " << w << " (const long " << keep
+        << ")))) (else\n";
+    for (const auto &fd : fds) {
+      std::string fp = reg(), fw = reg();
+      out << "  (let " << fp << " (ptr long) (offset " << cp << " " << 32 + 8 * fd.first << "))\n";
+      out << "  (let " << fw << " long (load long " << fp << "))\n";
+      emit_rc_val(out, fw, true, reg, true);
+    }
+    std::string r2 = reg();
+    out << "  (let " << r2 << " long (wsub long " << rc << " (const long 1)))\n";
+    out << "  (store long " << cp << " " << r2 << ")\n";
+    out << "  ))\n";
+    std::string t = reg();
+    out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
+    out << "  (store long " << t << " (const long 0))\n";
+    small[(std::size_t)x] = 0;
+  };
   // Release a slot's value now (dec) and clear its tag, so no later overwrite or exit releases it again.
   auto release_slot = [&](long sl, bool known_bound = false) {
     if (sl < 0 || sl >= nloc) return;
     if (is_borrowed(sl)) return;  // the caller owns this value for the whole call
+    if (pend.count(sl)) {
+      release_split(sl);
+      return;
+    }
+    if (pend_of.count(sl)) {  // its reference is X's: nothing to drop
+      long x = pend_of[sl];
+      auto &v = pend[x];
+      for (std::size_t i = 0; i < v.size(); ++i)
+        if (v[i].second == sl) {
+          v.erase(v.begin() + (long)i);
+          break;
+        }
+      if (v.empty()) pend.erase(x);
+      pend_of.erase(sl);
+      std::string p = reg(), t = reg();
+      locp(sl, p);
+      out << "  (let " << t << " (ptr long) (offset " << p << " 0))\n";
+      out << "  (store long " << t << " (const long 0))\n";
+      return;
+    }
     if (small[(std::size_t)sl]) return;  // known small on every path here: nothing to release
     std::string p = reg(), t = reg();
     locp(sl, p);
@@ -1651,6 +1739,47 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // reached by its gotos (the op before it is a terminator), so nothing is released in front of it.
   if (rc_live && idx > 0 && o.kind != Op::Kind::Label && !self_tail_call(ops[idx - 1], ops)) {
     release_dying(ops[idx - 1], lin[idx]);
+  }
+  if (!pend_of.empty()) {
+    // Pending projections (see pend): emit the deferred incs this op needs first.
+    const bool flush = o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto || o.kind == Op::Kind::Return ||
+                       o.kind == Op::Kind::Loop || o.kind == Op::Kind::Break || o.kind == Op::Kind::Continue ||
+                       ((o.kind == Op::Kind::If || o.kind == Op::Kind::Switch) && !terminal_op(o)) ||
+                       (o.kind == Op::Kind::Call && self_tail_call(o, ops)) || o.kind == Op::Kind::Inc ||
+                       o.kind == Op::Kind::Dec;
+    if (flush) {
+      materialize_all();
+    } else {
+      SlotSet defs, uses;
+      op_defs(o, defs);
+      op_uses(o, uses);
+      // A use that only reads the value (it stays where it is, uncounted by the op).
+      auto reads_only = [&](long sl) {
+        switch (o.kind) {
+          case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Add: case Op::Kind::Sub: case Op::Kind::Mul:
+          case Op::Kind::Div: case Op::Kind::Mod: case Op::Kind::Ctag: case Op::Kind::Tagof: case Op::Kind::Proj:
+          case Op::Kind::Copy: case Op::Kind::If: case Op::Kind::Switch:
+            return true;
+          case Op::Kind::Extern:
+            return !extern_owns_args(o.ext);
+          case Op::Kind::Call:
+            for (std::size_t i = 0; i < o.args.size(); ++i)
+              if (o.args[i] == sl && !param_is_borrowed(o.a, i)) return false;
+            return true;
+          default:
+            return false;
+        }
+      };
+      for (long sl : defs) {
+        materialize_d(sl);
+        materialize_x(sl);
+      }
+      for (long sl : uses) {
+        if (reads_only(sl)) continue;
+        materialize_d(sl);
+        materialize_x(sl);
+      }
+    }
   }
     if (o.kind == Op::Kind::Const) {
       dec_before_write(o.dst, {});
@@ -2288,7 +2417,19 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         inl << "  (let " << fp << " (ptr long) (offset " << pp << " " << 32 + 8 * o.b << "))\n";
         inl << "  (let " << fw << " long (load long " << fp << "))\n";
         inl << "  (store long " << dst << " " << fw << ")\n";
-        emit_rc_val(inl, fw, true, reg, true);
+        // Deferred (see pend) when X is an owned slot of this frame and the field is not pending already.
+        bool defer = rc_live && o.a >= 0 && o.a < nloc && o.dst >= 0 && o.dst < nloc && o.dst != o.a &&
+                     !is_borrowed(o.a) && o.b >= 0 && o.b < 63 &&
+                     !pend_of.count(o.a);  // X must own its reference (a pending X's count is its parent's)
+        if (defer && pend.count(o.a))
+          for (const auto &fd : pend[o.a])
+            if (fd.first == o.b) defer = false;
+        if (defer) {
+          pend[o.a].push_back({o.b, o.dst});
+          pend_of[o.dst] = o.a;
+        } else {
+          emit_rc_val(inl, fw, true, reg, true);
+        }
         // The helper call is emitted in both fall-back branches, each with its own register names.
         auto callText = [&]() {
           std::ostringstream c;
@@ -2421,15 +2562,21 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // Each arm starts from what is known before the branch: one arm's writes (a slot the coloring reuses there)
       // say nothing about the other's.
       const std::vector<char> small_in = small, isctor_in = isctor;
+      const auto pend_in = pend;
+      const auto pend_of_in = pend_of;
       out << "  (if " << cb << " (then";
       if (rc_live) arm_releases(lin[idx], o.then_ops, lin[idx + 1]);
       emit_ops(o.then_ops, lin[idx + 1]);
       out << ") (else";
       small = small_in;
-        isctor = isctor_in;
+      isctor = isctor_in;
+      pend = pend_in;
+      pend_of = pend_of_in;
       if (rc_live) arm_releases(lin[idx], o.else_ops, lin[idx + 1]);
       emit_ops(o.else_ops, lin[idx + 1]);
       out << "))\n";
+      pend.clear();  // a non-terminal branch had nothing pending before it, and each arm flushed its own at its end
+      pend_of.clear();
       if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
       // Re-learn consts? No: arms may have overwritten them. Stay invalidated.
     } else if (o.kind == Op::Kind::Switch) {
@@ -2443,10 +2590,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       std::string av = emit_unbox(out, reg, wv);
       out << "  (switch " << av << " (body";
       const std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
+      const auto pend_in = pend;
+      const auto pend_of_in = pend_of;
       for (const auto &c : o.cases) {
         out << " (case (const long " << c.first << "))";
         small = small_in;
         isctor = isctor_in;
+        pend = pend_in;
+        pend_of = pend_of_in;
         if (rc_live) arm_releases(lin[idx], c.second, lin[idx + 1]);
         emit_ops(c.second, lin[idx + 1]);
         // C fallthrough: no break emitted, matching the dump's C semantics.
@@ -2455,10 +2606,14 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << " (default)";
         small = small_in;
         isctor = isctor_in;
+        pend = pend_in;
+        pend_of = pend_of_in;
         if (rc_live) arm_releases(lin[idx], o.default_ops, lin[idx + 1]);
         emit_ops(o.default_ops, lin[idx + 1]);
       }
       out << "))\n";
+      pend.clear();
+      pend_of.clear();
       if (nloc > 0) { std::fill(small.begin(), small.end(), 0); std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Loop) {
       if (nloc > 0) std::fill(isctor.begin(), isctor.end(), 0);  // the body runs again after writing its slots
@@ -2529,6 +2684,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       emit_rc(out, dp, false, reg);
     }
   }
+  if (!pend_of.empty() && !terminal_block(ops)) materialize_all();  // falls through: nothing stays pending
   };  // emit_ops
   if (rc_live) {
     for (std::size_t i = 0; i < f.params.size(); ++i)

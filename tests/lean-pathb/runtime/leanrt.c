@@ -3153,5 +3153,22 @@ LO leanrt_ctor4_v(long tag, LO a, LO b, LO c, LO e) { LO d; leanrt_ctor4(&d, tag
 LO leanrt_cfield_v(LO src, long i) { LO d; leanrt_cfield(&d, &src, i); return d; }
 LO leanrt_ctag_v(LO src) { LO d; leanrt_ctag(&d, &src); return d; }
 void leanrt_free_heap_v(LO v) { free_obj(v); }
+/* An exclusive constructor dropped after projections (lean_lower's deferred projection counts): the fields in keep
+ * (bit i for field i) were projected without an inc, so their references move to the projections; the others are
+ * released, and the cell goes back to its pool. */
+void leanrt_ctor_free_keep_v(LO v, long keep) {
+  Ctor *c = (Ctor *)(uintptr_t)v;
+  long nf = c->nfields;
+  if (nf > 62 || (keep & ((1L << nf) - 1)) != (1L << nf) - 1) {  /* usually every field was projected */
+    for (long i = 0; i < nf; i++) {
+      if (i < 63 && (keep >> i) & 1) continue;
+      LO f = c->fields[i];
+      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
+    }
+  }
+  size_t sl = nf > 0 ? (size_t)nf : 1;
+  if (sl <= CELL_MAX_SLOTS) cell_free_in(&leanrt_pool_ctor[sl], &g_class_ctor[sl], c);
+  else free(c);
+}
 void leanrt_inc_v(LO v) { leanrt_inc(&v); }
 void leanrt_dec_v(LO v) { leanrt_dec(&v); }
