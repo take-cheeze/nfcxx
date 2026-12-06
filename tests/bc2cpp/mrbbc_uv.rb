@@ -115,6 +115,23 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     $stdout.write([io.path == ARGV[0], head.bytes, head.encoding.to_s, rb.read(0), rb.read(3).bytes, rb.read(1 << 20).bytesize,
                    rb.read(1), rb.read(0), rb.read, rb.read(nil), io.read.bytesize, io.read, io.read(2)].inspect)
   RUBY
+  # IO#close, IO#closed? and IO#rewind of a File.open's IO (with and without a block) and closed? of a standard stream: a
+  # second close is nil, rewind reads the content again, and a read or a rewind after close is IOError (the cases below)
+  close_io = fixture.call('close_io', <<~'RUBY')
+    io = File.open(ARGV[0])
+    before = io.closed?
+    head = io.read(3)
+    first = io.close
+    after = io.closed?
+    again = io.close
+    inside = File.open(ARGV[0]) { |file| [file.closed?, file.close, file.closed?] }
+    rw = File.open(ARGV[0], "rb")
+    part = rw.read(3)
+    rest = rw.read.bytesize
+    wound = [rw.rewind, rw.read(4), rw.rewind, rw.read.bytesize]
+    lines = File.open(ARGV[0]) { |file| [file.read(2), file.rewind, file.read(3)] }
+    $stdout.write([before, head, first, after, again, inside, part, rest, wound, lines, $stdout.closed?, STDERR.closed?].inspect)
+  RUBY
   path_mutation = fixture.call('path_mutation', <<~'RUBY')
     original = String.new(ARGV[0])
     path = String.new(original)
@@ -172,7 +189,12 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'missing_open' => ['File.open(ARGV[0])', 'Errno::ENOENT'],
     'open_write' => ['File.open(ARGV[0], "w")', 'NotImplementedError'],
     'read_negative' => ['File.open(ARGV[0]).read(-1)', 'ArgumentError'],
-    'path_receiver' => ['Object.new.path', 'NoMethodError']
+    'path_receiver' => ['Object.new.path', 'NoMethodError'],
+    'close_receiver' => ['Object.new.closed?', 'NoMethodError'],
+    'close_stdout' => ['$stdout.close', 'NotImplementedError'],
+    'read_closed' => ['io = File.open(ARGV[0]); io.close; io.read', 'IOError'],
+    'rewind_closed' => ['io = File.open(ARGV[0]); io.close; io.rewind', 'IOError'],
+    'rewind_stdout' => ['$stdout.rewind', 'NotImplementedError']
   }
   %w[8 4 16].each do |value|
     exe = build.call(value, "state#{value}", [state, harness])
@@ -191,7 +213,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
-     [open_io, "open_io#{value}", [rom_file]],
+     [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
      [file_lines, "file_lines#{value}", [lines_file]]].each do |src, name, args2|
       exe = build.call(value, name, [src])

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Build AngelScript 2.38.0 (the script library, https://www.angelcode.com/angelscript/) into build/angelscript: libangelscript.a,
+# the scriptstdstring add-on (the script's `string`, std::string on the host) as scriptstdstring.o, and include/ with
+# angelscript.h and scriptstdstring.h. lib/asbind (nfcasbind, docs/notes/reflection.md) and tests/angelscript use it.
+#
+# The library is built by the host C++ compiler ($CXX, default g++), not by nfcxx: what nfcxx compiles is the program that
+# registers its classes with the engine (through nfcasbind), which then calls the g++-built library and is called back by
+# it through AngelScript's native x64 calling conventions.
+#
+# The source is the upstream SDK as Debian and Ubuntu package it ("+ds": the upstream zip without its prebuilt files), from
+# the Ubuntu archive, which reaches more networks than angelcode.com. The SHA-256 below is the one in that package's
+# angelscript_2.38.0+ds-2.dsc; a mismatch stops the build. AngelScript is under the zlib license (angelscript.h).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=2.38.0
+url=http://archive.ubuntu.com/ubuntu/pool/universe/a/angelscript/angelscript_${version}+ds.orig.tar.xz
+sha256=8db7b8c0b3f7af978b4097abcecf2153a878c4885d48c8058139731a5d6acdca
+dest=$root/build/angelscript
+src=$dest/src
+cxx=${CXX:-g++}
+
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+if [ ! -f "$src/.sha256" ] || [ "$(cat "$src/.sha256")" != "$sha256" ]; then
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL "$url" -o "$tmp/angelscript.tar.xz"
+  got=$(sha256_of "$tmp/angelscript.tar.xz")
+  [ "$got" = "$sha256" ] || { echo "setup-angelscript: $url has sha256 $got, expected $sha256" >&2; exit 1; }
+  rm -rf "$src"; mkdir -p "$src"
+  tar -xJf "$tmp/angelscript.tar.xz" -C "$src"
+  echo "$sha256" > "$src/.sha256"
+fi
+sdk=$src/sdk
+[ -f "$sdk/angelscript/include/angelscript.h" ] || { echo "setup-angelscript: no sdk/angelscript/include/angelscript.h in $src" >&2; exit 1; }
+
+obj=$dest/obj
+rm -rf "$obj" "$dest/include" "$dest/libangelscript.a" "$dest/scriptstdstring.o"; mkdir -p "$obj" "$dest/include"
+jobs=$(nproc 2>/dev/null || echo 4)
+# -fPIC: also linkable into a shared object (nfcxx -shared)
+printf '%s\n' "$sdk"/angelscript/source/*.cpp | xargs -P "$jobs" -I{} sh -c \
+  'f=$1; "$2" -O2 -fPIC -c "$f" -o "$3/$(basename "$f" .cpp).o"' _ {} "$cxx" "$obj"
+ar rcs "$dest/libangelscript.a" "$obj"/*.o
+"$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptstdstring/scriptstdstring.cpp" -o "$dest/scriptstdstring.o"
+cp "$sdk/angelscript/include/angelscript.h" "$sdk/add_on/scriptstdstring/scriptstdstring.h" "$dest/include/"
+cat > "$dest/MANIFEST" <<MANIFEST
+name: angelscript
+version: $version
+compiler: $("$cxx" --version | head -1)
+source: $url
+source-sha256: $sha256
+license: zlib (sdk/angelscript/include/angelscript.h)
+files: libangelscript.a scriptstdstring.o include/angelscript.h include/scriptstdstring.h MANIFEST
+MANIFEST
+echo "built $dest/libangelscript.a (AngelScript $(sed -n 's/^#define ANGELSCRIPT_VERSION_STRING *"\(.*\)"/\1/p' "$dest/include/angelscript.h"))"

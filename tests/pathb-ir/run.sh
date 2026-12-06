@@ -45,7 +45,10 @@ probes="$probes tests/pathb-qbe/cases/builtin_objsize_global.cpp tests/pathb-qbe
 for f in tests/cases/*.cpp $probes; do
   case $(basename "$f") in qbe_*) continue ;; esac   # production-path only (system headers, GNU forms): outside Path B
   n=$(basename "$f" .cpp)
-  if ! NFCXX_PATHB_STATS=1 scripts/pathb-dump.rb --ir "$f" > "$tmp/$n.ir" 2> "$tmp/$n.err"; then
+  # the case's own driver flags (tests/run.sh's // NFCXX-FLAGS:), which pathb-dump.rb takes too (-std=, -freflection, ...)
+  flags=$(sed -n 's,^// NFCXX-FLAGS: *,,p' "$f" | head -1)
+  # shellcheck disable=SC2086
+  if ! NFCXX_PATHB_STATS=1 scripts/pathb-dump.rb --ir $flags "$f" > "$tmp/$n.ir" 2> "$tmp/$n.err"; then
     echo "FAIL (front end) $f"; grep -v '^ir-stat' "$tmp/$n.err" | head -5; fail=1; continue
   fi
   if ! head -1 "$tmp/$n.ir" | grep -q '^(ir-module '; then
