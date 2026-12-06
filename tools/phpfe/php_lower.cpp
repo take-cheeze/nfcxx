@@ -103,8 +103,6 @@ std::string kind_text(const std::string &kind) {
       {"GROUP_USE", "namespaces (use)"},
       {"SHELL_EXEC", "shell execution (backticks)"},
       {"INCLUDE_OR_EVAL", "include, require and eval"},
-      {"YIELD", "generators (yield)"},
-      {"YIELD_FROM", "generators (yield from)"},
       {"GOTO", "goto"},
       {"LABEL", "goto labels"},
       {"CONST_DECL", "const declarations"},
@@ -216,6 +214,7 @@ struct FnDecl {
   const ClassDecl *cls = nullptr;  // the class of the code (methods, and closures written in them)
   bool is_static = false;          // a static method or closure: no $this
   bool is_ctor = false;
+  bool generator = false;          // its body has yield: a call makes a Generator, which runs the body
   struct Use {
     std::string name;
     bool byref;
@@ -240,6 +239,7 @@ struct ClassDecl {
   int flags = 0;  // PHPCLASS_*
   bool backed = false;
   bool hoist = false;                 // declared when the file starts (else when its statement runs)
+  bool anonymous = false;             // new class {...}: declared the first time the new runs
   std::vector<const Node *> members;  // METHOD, PROP_GROUP, CLASS_CONST_GROUP, ENUM_CASE
   std::vector<FnDecl *> methods;
   const NsCtx *ns = nullptr;
@@ -568,6 +568,16 @@ class Fn {
     at_file();
     if (main_prologue) main_prologue(*this);
     prologue();
+    if (d_->generator) {
+      // a call (the arguments checked and bound) makes the Generator; the runtime calls again to run the body, on the
+      // generator's own stack, where phprt_gen_starting is true. Its return value is getReturn()'s: no return type.
+      std::string lbody = label();
+      branch(call_int("phprt_gen_starting", {"%1"}), false, lbody);
+      call("phprt_gen_new", {"%0", "&\"" + d_->ir + "\"", "%1", "%2", "%3", "%4"});
+      epilogue();
+      put_label(lbody);
+      ret_ = TypeDecl();
+    }
     for (const Value *s : body) stmt(*s);
     // Falling off the end returns null (a void function, or the top-level code).
     if (d_->kind != FnDecl::Main && ret_.type != 0 && ret_.type != PHPTYPE_VOID && !ret_.nullable &&
@@ -2094,6 +2104,25 @@ class Fn {
     if (k == "METHOD_CALL" || k == "NULLSAFE_METHOD_CALL") return method_call(e);
     if (k == "STATIC_CALL") return static_call(e);
     if (k == "NEW") return new_expr(e);
+    if (k == "YIELD") {
+      int save = ntmp_cur_;
+      int kv = e.get("key").is_null() ? -1 : expr(e.get("key"));
+      int vv = e.get("value").is_null() ? -1 : expr(e.get("value"));
+      (void)save;
+      int t = tmp();
+      at_line(e.line);
+      call("phprt_yield", {P(t), kv < 0 ? kNullPV : P(kv), vv < 0 ? kNullPV : P(vv)});
+      return t;
+    }
+    if (k == "YIELD_FROM") {
+      int save = ntmp_cur_;
+      int v = expr(e.get("expr"));
+      (void)save;
+      int t = tmp();
+      at_line(e.line);
+      call("phprt_yield_from", {P(t), P(v)});
+      return t;
+    }
     refuse_node(e);
   }
 
@@ -2365,7 +2394,6 @@ class Fn {
   // the closure object with its bound variables.
   int closure(const Node &e) {
     if (e.flag("FUNC_RETURNS_REF")) refuse("closures returning by reference", e.line);
-    if (e.flag("FUNC_GENERATOR")) refuse("generators (yield)", e.line);
     mod_.closures.emplace_back();
     FnDecl &c = mod_.closures.back();
     c.kind = FnDecl::Closure;
@@ -2377,6 +2405,7 @@ class Fn {
     c.line = e.line;
     c.cls = lex_class();
     c.is_static = e.flag("MODIFIER_STATIC");  // one written outside a class can still be bound to an object
+    c.generator = e.flag("FUNC_GENERATOR");
     if (e.is("ARROW_FUNC")) {
       c.stmts = e.get("stmts");
       std::vector<std::string> free;
@@ -2631,7 +2660,14 @@ class Fn {
 
   int new_expr(const Node &e) {
     const Node *cn = e.node("class");
-    if (cn && cn->is("CLASS")) refuse("anonymous classes", e.line);
+    const ClassDecl *anon = cn && cn->is("CLASS") ? mod_.class_of_node.at(cn) : nullptr;
+    if (anon) {
+      // declared once, the first time
+      std::string ldone = label();
+      branch(call_int("phprt_class_ready", {"@\"" + mod_.class_slot(anon->name) + "\""}), false, ldone);
+      emit_class(*anon);
+      put_label(ldone);
+    }
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     if (cc) refuse("new with (...)", e.line);
@@ -2639,7 +2675,7 @@ class Fn {
     int obj = tmp();
     int cs = tmp_n(PHPRT_CALL_SLOTS);
     int kind;
-    std::string c = class_ref(e.get("class"), kind);
+    std::string c = anon ? class_by_name(anon->name) : class_ref(e.get("class"), kind);
     line("(store int @\"phprt_line\" " + c_int(e.line) + ")");
     call("phprt_resolve_new", {P(cs), P(obj), c, scope_cls()});
     int base = tmp_n(n ? n : 1);
@@ -2676,7 +2712,6 @@ int64_t byref_mask(const Node *params) {
 
 void check_fn_flags(const Node &s) {
   if (s.flag("FUNC_RETURNS_REF")) refuse("functions returning by reference", s.line);
-  if (s.flag("FUNC_GENERATOR")) refuse("generators (yield)", s.line);
 }
 
 // The runtime's own classes and interfaces (phprt_obj.c init_builtins): a class extending one is declared when the file
@@ -2755,7 +2790,7 @@ class Collector {
     const Node *n = N(v);
     if (!n) return;
     if (n->is("FUNC_DECL")) function(*n, ns, top);
-    else if (n->is("CLASS") && !n->flag("CLASS_ANONYMOUS")) klass(*n, ns, top);
+    else if (n->is("CLASS")) klass(*n, ns, top && !n->flag("CLASS_ANONYMOUS"));
     for (const auto &kv : n->kids) walk(kv.second, ns, false);
   }
 
@@ -2777,14 +2812,29 @@ class Collector {
     f.ns = ns;
     if (!f.params) refuse("this function declaration", s.line);
     f.byref = byref_mask(f.params);
+    f.generator = s.flag("FUNC_GENERATOR");
     mod_.fn_of_node[&s] = &f;
   }
 
   void klass(const Node &s, const NsCtx *ns, bool top) {
     mod_.classes.emplace_back();
     ClassDecl &c = mod_.classes.back();
-    c.name = s.str("name");
-    if (ns && !ns->ns.empty()) c.name = ns->ns + "\\" + c.name;
+    auto rn = [&](const Value &v) { return resolve_class_name(ns, N(v)->str("name"), N(v)); };
+    if (s.flag("CLASS_ANONYMOUS")) {
+      // PHP's name, less the NUL byte after "@anonymous": the parent's or first interface's name (else "class"), the
+      // file, the line and a counter
+      const Node *ext = s.node("extends"), *impl = s.node("implements");
+      std::string base = ext && ext->is("NAME") ? rn(s.get("extends"))
+                         : impl && !impl->list().empty() ? rn(*impl->list()[0])
+                                                         : "class";
+      char hex[32];
+      snprintf(hex, sizeof hex, "%x", static_cast<unsigned>(mod_.classes.size() - 1));
+      c.name = base + "@anonymous" + mod_.file + ":" + std::to_string(s.line) + "$" + hex;
+      c.anonymous = true;
+    } else {
+      c.name = s.str("name");
+      if (ns && !ns->ns.empty()) c.name = ns->ns + "\\" + c.name;
+    }
     c.lname = lower_ascii(c.name);
     c.idx = static_cast<int>(mod_.classes.size() - 1);
     c.node = &s;
@@ -2797,7 +2847,6 @@ class Collector {
     if (s.flag("CLASS_ENUM")) c.flags |= PHPCLASS_ENUM | PHPCLASS_FINAL;
     if (s.flag("CLASS_READONLY")) c.flags |= PHPCLASS_READONLY;
     c.backed = !s.get("type").is_null();
-    auto rn = [&](const Value &v) { return resolve_class_name(ns, N(v)->str("name"), N(v)); };
     const Node *ext = s.node("extends");
     if (ext && ext->is("NAME")) {
       c.parent = rn(s.get("extends"));
@@ -2842,6 +2891,7 @@ class Collector {
       f->abstract = m->get("stmts").is_null();
       if (f->abstract) f->flags |= PHPM_ABSTRACT;
       f->byref = byref_mask(f->params);
+      f->generator = m->flag("FUNC_GENERATOR");
       c.methods.push_back(f);
     }
   }

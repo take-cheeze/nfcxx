@@ -29,6 +29,7 @@ static PArr *cur_symtab; /* the variables of the code being included: name -> RE
 static int64_t next_obj_id;
 
 static PClass *builtin_class(const char *name, const char *parent, int flags);
+static void init_generator_class(void);
 static int resolve_callable_x(PCall *c, const PV *v0, PClass *scope, int err);
 int resolve_callable_quiet(PCall *c, const PV *v0, PClass *scope);
 static void init_builtins(void);
@@ -505,6 +506,9 @@ PClass *load_class(const char *name, int64_t len) {
   nloading--;
   return c;
 }
+
+/* An anonymous class: declared (its slot set) already? */
+int phprt_class_ready(PClass **slot) { return *slot != NULL; }
 
 /* A class named in the code: cached in the module's SLOT once found. */
 PClass *phprt_class_cached(PClass **slot, const char *name) {
@@ -2470,6 +2474,7 @@ static void init_builtins(void) {
   phprt_class_method(clo, "__invoke", m_closure_invoke, PHPM_PUBLIC, 0, NULL);
   phprt_class_end(clo);
   phprt_closure_class = clo;
+  init_generator_class();
   static const char *tree[][2] = {
       {"Exception", NULL},
       {"Error", NULL},
@@ -2524,3 +2529,5 @@ void phprt_init(void) {
   init_builtins();
   init_constants();
 }
+
+#include "phprt_gen.inc"

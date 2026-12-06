@@ -250,6 +250,13 @@ void phprt_enum_methods(PClass *cls, int backed);
 /* The class NAME (Error "Class "NAME" not found" when there is none); the parent of CLS. */
 PClass *phprt_class(const char *name);
 PClass *phprt_class_cached(PClass **slot, const char *name);
+int phprt_class_ready(PClass **slot);
+/* generators: a generator function's call makes the Generator (phprt_gen_new) unless phprt_gen_starting(args) says
+ * the runtime is starting its body; yield and yield from give the value sent back. */
+int phprt_gen_starting(PV *args);
+void phprt_gen_new(PV *ret, PFn fn, PV *args, int nargs, PObj *self, PClass *called);
+void phprt_yield(PV *dst, const PV *key, const PV *value);
+void phprt_yield_from(PV *dst, const PV *src);
 PClass *phprt_class_parent(PClass *cls);
 /* The class of the object in V (static::class, $obj::CONST); its name as a string. */
 PClass *phprt_class_of(const PV *v);

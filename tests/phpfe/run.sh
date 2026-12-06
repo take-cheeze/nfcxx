@@ -133,7 +133,7 @@ done
 "$root/nfcxx" "$dir/run/arith.php" "$dir/run/logic.php" -o "$work/bad" 2> /dev/null; st=$?
 [ "$st" -eq 2 ] || { echo "FAIL driver: two .php inputs: status $st, expected 2"; fail=1; }
 drv
-"$root/nfcxx" "$dir/refused/generator.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
+"$root/nfcxx" "$dir/refused/destructor.php" -o "$work/bad" 2> "$work/drv.err"; st=$?
 { [ "$st" -eq 3 ] && grep -q '^refused: ' "$work/drv.err"; } || { echo "FAIL driver: a refused construct: status $st"; fail=1; }
 drv
 
