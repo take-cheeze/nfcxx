@@ -531,6 +531,10 @@ void mrbbc_strcat(MV *dst, const MV *src);
 
 /* dst = recv.m() for the methods of enum mrbbc_method (SEND0). dst may alias recv. */
 void mrbbc_send0(MV *dst, const MV *recv, int m);
+/* The methods only Ruby 4.0's core Set has (add, add?, delete?, subset?, superset?, disjoint?, union, ...), to_set, eql?,
+ * Array#union/difference/intersection, and Mutex's and Monitor's (synchronize, lock, unlock, mon_initialize, ...), by name:
+ * argv[0] is the receiver and argv[1..argc] the arguments, blk the block (nil for none). dst may alias argv[0]. */
+void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name);
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
