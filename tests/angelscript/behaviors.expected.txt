@@ -1,0 +1,28 @@
+registration failures: 0
+interface: Behavior, int think(int), string name() const, Point aim(const Point&in, int), void hit(int)
+interface: ai::Planner, Point next(const Point&in) const
+proxies registered: no
+function: int run(Behavior@, int)
+function: string describe(const Behavior&inout)
+function: Point aim_at(Behavior&inout, const Point&in)
+function: bool is_null(Behavior@)
+function: string once(Behavior@)
+function: void keep(Behavior@)
+function: Point ai::walk(const ai::Planner&inout, int)
+script: run: 12 203
+script: describe: <wander> <guard b hp=10>
+script: aim: 11,2 1,-8
+script: null: true false
+script: once: guard c hp=10:200
+script: kept: 3
+script: caught: Divide by zero
+script: handle: guard d hp=10 101
+script: walk: 3,6
+host: kept 3, live proxies 3
+host: wander thinks 12
+host: guard c hp=10 thinks 306
+host: broken failed: Divide by zero
+host: after hit guard c hp=6, think 101, aim 5,3
+host: hit failed: Index out of bounds
+host: live proxies 0
+OK
