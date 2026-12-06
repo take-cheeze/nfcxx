@@ -85,7 +85,8 @@ expect_of() { sed -n 's,^// EXPECT: *\(-*[0-9]*\).*,\1,p' "$1" | head -1; }
 # `// STD: c++14` in a probe selects the language standard (default c++23), for pathb-dump and for the gcc backend.
 # C++ exceptions: dynamic exception specifications exist only before C++17.
 std_of() { sed -n 's,^// STD: *\(c++[0-9]*\).*,-std=\1,p' "$1" | head -1; }
-# `// NFCXX-FLAGS: --gnu-version=140000` (bit_generic: GCC 14 builtins) is passed on to pathb-dump, as nfcxx gets it.
+# `// NFCXX-FLAGS: --gnu-version=140000` (bit_generic: GCC 14 builtins) is passed on to pathb-dump, as nfcxx gets it,
+# and to the gcc backend build compared with it (tests/cases/reflection_members.cpp: -std=c++26 -freflection).
 flags_of() { sed -n 's,^// NFCXX-FLAGS: *,,p' "$1" | head -1; }
 
 # check_asm <source> <asm>: the "// ASM-COUNT: FUNCTION PREFIX N" lines of a probe. The assembly of FUNCTION must
@@ -185,7 +186,7 @@ run_one() {
     skipa=$(sed -n 's,^// TRAP-SKIP-AARCH64: *,,p' "$f" | head -1)
     if [ -n "$skipa" ] && [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ]; then
       gcc_rc=compile-error
-      if NFCXX_BACKEND=gcc ./nfcxx $std "$f" -o "$tmp/$n.gcc" > /dev/null 2> "$tmp/$n.gccerr"; then
+      if NFCXX_BACKEND=gcc ./nfcxx $std $flags "$f" -o "$tmp/$n.gcc" > /dev/null 2> "$tmp/$n.gccerr"; then
         sh -c "${tmo}"'"$0" > /dev/null 2>&1; exit $?' "$tmp/$n.gcc"; gcc_rc=$?
       fi
       if [ "$got" = "$gcc_rc" ]; then na=$((na + 1)); lines+=("n/a      $name: exit $got on aarch64, as the gcc backend ($skipa)")
@@ -229,7 +230,7 @@ run_one() {
     else lines+=("ok       $name: exit $got = EXPECT $want (gcc not compared: undefined in C++)"); fi
     return
   fi
-  if NFCXX_BACKEND=gcc ./nfcxx $std "$f" -o "$tmp/$n.gcc" > /dev/null 2> "$tmp/$n.gccerr"; then
+  if NFCXX_BACKEND=gcc ./nfcxx $std $flags "$f" -o "$tmp/$n.gcc" > /dev/null 2> "$tmp/$n.gccerr"; then
     sh -c "${tmo}"'"$0" > "$1" 2>/dev/null; exit $?' "$tmp/$n.gcc" "$tmp/$n.gcc.stdout"; gcc_rc=$?
   else
     gcc_rc=compile-error

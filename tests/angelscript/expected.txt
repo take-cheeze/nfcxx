@@ -1,0 +1,9 @@
+registration failures: 0
+types: Vec2 Player; Player properties: 4, methods: 5; left out: yes
+script: a.length2 = 25
+script: b = 4,10
+script: dot = 52 neg.x = -3 eq = true
+script: unit_x = 1 distance2 = 37 twice = 42
+script: hero@4,10 hp=70 alive=true team=5 moved=4 green=6
+host: name=hero pos=4,10 team=5 hp=70 level=3 xp=1234567890123
+OK

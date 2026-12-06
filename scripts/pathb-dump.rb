@@ -85,6 +85,8 @@ while i < args.size
                    "-D__WCHAR_MIN__=0", "-D__WCHAR_WIDTH__=16", "-D__SIZEOF_WCHAR_T__=2")
   when "-ffreestanding" then user_opts.push("--diag_suppress=predef_macro_redefined", "-D__STDC_HOSTED__=0")
   when /\A--diag_/ then user_opts << arg
+  # C++26 static reflection in EDG (docs/notes/reflection.md): nfcxx -freflection reaches here as --set_flag=reflection
+  when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"
     v = need.("-include needs a file")
     user_opts.push("--preinclude", HostSys.abs_path(v))
