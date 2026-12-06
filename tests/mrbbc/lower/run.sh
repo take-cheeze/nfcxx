@@ -49,6 +49,8 @@
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
 # FrozenError text.
+# time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
+# errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);

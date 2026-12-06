@@ -311,6 +311,14 @@ in a method, `sample` and `rand` (12 and 8: no deterministic test against mruby 
 (32: ActiveRecord's column list, where mruby's Array#select, Hash#select and Enumerable#select differ in their arity
 errors).
 
+Then Time (see "Time"): `iso8601` 38, `day` 23, `strftime` 15, `hour` 15, `year` 6, `month` 4, `wday` 2 and `getutc`,
+`utc_offset`, `sunday?` and `saturday?` were refused; `Time.now` and the other calls on the constant Time were run-time
+refusals (the constant was not lowered). `day` and `hour` are mostly ActiveSupport's `1.day`, now a NoMethodError at run time
+for an Integer. Before (one census run): 197 files without a refusal; 14739 refusals in 4975 of 15677 functions: 824 mruby
+core, 2358 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 824). After: 200 files without a refusal; 14632 refusals
+in 4956 functions: 772 mruby core, 2303 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 772). Of Time's names only
+ActiveSupport's are left (`ago` 55, `from_now` 4, `to_time` 2, `beginning_of_day`).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -2088,6 +2096,50 @@ gives the same 1536 Floats before rounding as CRuby):
   `conjugate`, `arg`, `abs2`, `rect`, `polar` and `real?` as Numeric does.
 - Not lowered: Rational parts, `**`, `Complex("1+2i")`, `fdiv`, `quo`, `finite?`/`infinite?`, and `<`, `%` and the other
   operators Complex does not have (NoMethodError). `complex_ops.rb`, `rterr/complex_not_real.rb`.
+
+### Time
+
+Time values are a runtime type (tag `MRBBC_TIME`, the class `Time`) following CRuby 4.0's `time.c` and `strftime.c`. A Time
+is its instant and its zone mode. The instant is whole seconds since the Epoch (floored, 64-bit) and a fraction: an exact
+count of nanoseconds (Integer seconds and subseconds), a Float's exact fraction when it is not a whole number of nanoseconds
+(the double is a dyadic rational, so `Time.at(1.1).inspect` prints CRuby's `225179981368525/2251799813685248`), or an
+approximation where CRuby's exact Rational is neither (a Float's fraction added to nanoseconds: `inspect` and the digits past
+the ninth are NotImplementedError there, the rest uses the floored nanoseconds). The zone mode is UTC, a fixed offset (no
+zone name, as CRuby's), or local: the C library's `localtime_r` and `mktime` in the process's `TZ`, with the offset and the
+abbreviation (`strftime("%Z")` of the C library) read for each instant. UTC and fixed-offset fields are proleptic Gregorian
+over 64-bit days. The lowering calls `mrbbc_time_send` with the name for the methods no other builtin lowers
+(`time_method`): the runtime answers by the receiver (the class Time, a Time, or Process) and raises NoMethodError for any
+other receiver (so ActiveSupport's `1.day` compiles and fails at run time, as any builtin's other receivers).
+
+- Construction: `Time.now(in:)`, `Time.at(time[, subsec[, unit]], in:)` (`:millisecond`, `:usec`/`:microsecond`,
+  `:nsec`/`:nanosecond`; a Time copies its zone), `Time.utc`/`gm` and `Time.local`/`mktime` of 1 to 8 arguments (the seventh
+  is usec, the eighth ignored) or Time#to_a's 10, and `Time.new` (now, or year to sec with a zone positional or `in:`; both is
+  CRuby's ArgumentError; `precision:` is accepted and ignored). Fields take Integers, Strings (`"3"`, month names `"jan"`) and
+  a Float second; CRuby's validation (`mon out of range`, `argument out of range` of a field past its bits, `hour 24` as the
+  next day, `sec 60` as the next minute, the 30th of February as March) and zone arguments (`"UTC"`, `"Z"`, `"-00:00"` are
+  UTC; `"+HH"`, `"+HHMM"`, `"+HH:MM"`, `"+HH:MM:SS"`, military letters and Integer seconds are fixed offsets; anything else is
+  CRuby's message). `Time.at(Time.at(0), 1)` and other values are `can't convert X into an exact number`.
+- Accessors: `year`, `month`/`mon`, `day`/`mday`, `hour`, `min`, `sec`, `usec`/`tv_usec`, `nsec`/`tv_nsec`, `wday`, `yday`,
+  `zone`, `utc_offset`/`gmt_offset`/`gmtoff`, `utc?`/`gmt?`, `dst?`/`isdst`, `sunday?` .. `saturday?`, `to_i`/`tv_sec`,
+  `to_f` (CRuby's nanoseconds over 1e9), `to_a`, `hash`, `subsec` (0 only: a Rational otherwise), `ctime`/`asctime`.
+- Conversion: `utc`/`gmtime` and `localtime([zone])` (in place; FrozenError on a frozen Time), `getutc`/`getgm`,
+  `getlocal([zone])`, `iso8601`/`xmlschema([digits])`, `to_s`, `inspect` (CRuby 4.0's subseconds), `strftime` (every
+  directive of CRuby's strftime.c, with its flags `-`, `_`, `0`, `^`, `#`, widths, `%:z`, `%::z`, `%:::z`, `%E`/`%O`, an
+  unknown directive copied as is and CRuby's `invalid format: ...` for a format ending inside one). `to_s`, `inspect` and
+  `iso8601` are US-ASCII, `strftime` the format's encoding.
+- Arithmetic and order: `+` and `-` of an Integer or a Float (TypeError `time + time?` and `can't convert ...`), `Time - Time`
+  (a Float), `<=>` (nil for another class), `==`, `!=`, `<`, `<=`, `>`, `>=` (CRuby's `comparison of Time with 1 failed`),
+  `eql?`, `between?`, Hash keys, `sort`, `max` and `min`, `round`, `floor` and `ceil` of digits (a half rounds up; `negative
+  ndigits given`), `dup`/`clone`, `respond_to?` of its methods. `eql?` is lowered for the other builtin values too (Hash
+  keys' eql?).
+- `Process.clock_gettime(id, unit)`: `:float_second`, `:float_millisecond`, `:float_microsecond`, `:second`,
+  `:millisecond`, `:microsecond`, `:nanosecond`.
+- Not lowered: Rational values (`to_r`, a non-zero `subsec`, a Rational argument or offset), `Time.new` of a String,
+  timezone objects and `:dst`/`:std` zones, `Comparable` as a constant, the `time` library (`Time.parse`, `Time.iso8601`,
+  `httpdate`) and ActiveSupport's (`Time.current`, `Time.zone`, `ago`, `to_time`). Tests: `time_utc_fields.rb`,
+  `time_strftime.rb`, `time_arith.rb` and `time_errors.rb` (CRuby's values: UTC and fixed offsets only),
+  `time_local_invariants.rb` (local time prints only what holds in every TZ: tested with several), and
+  `rterr/time_*.rb` (CRuby's errors).
 
 ### Main-program rescue, exception objects, Struct and File.open
 

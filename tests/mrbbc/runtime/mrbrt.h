@@ -46,7 +46,8 @@ enum mrbbc_tag {
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
   MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
   MRBBC_BIG = 16, /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
-  MRBBC_CPX = 17 /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_CPX = 17, /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_TIME = 18 /* a Time: its instant and its zone mode, collected */
 };
 
 #ifndef MRBBC_VALUE
@@ -768,6 +769,10 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+/* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
+ * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
+ * a NoMethodError. */
+void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
