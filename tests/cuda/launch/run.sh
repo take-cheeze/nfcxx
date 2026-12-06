@@ -92,6 +92,7 @@ pass local_targs.cu "local targs: no error, 43 43"
 pass macro_targs.cu "macro targs: no error, 64 64"
 pass using_namespace.cu "using namespace: no error, 28 28"
 pass shared_align.cu "shared align launch: no error, 0 mismatches"
+pass shared_ptr_arg.cu "shared ptr arg: no error, 0 mismatches"
 pass vec4_alignas.cu "vec4 alignas: no error, 0 mismatches"
 # Mutant: the sum drops its last element, so the check must see mismatches.
 if "$root/nfcxx" -c -I"$cuda/include" vec4_alignas_mutant.cu -o "$out/vm.o" > "$out/vm.log" 2>&1 \

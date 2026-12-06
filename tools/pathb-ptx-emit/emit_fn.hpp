@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -164,6 +165,20 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void forward_store(const Node &s);
   bool known_int(const Node &o, long long &k);
   bool slot_taken(const std::string &slot);
+  // The state space a pointer register of the body points into: 'S' shared, 'G' global, or 0 when it is not known (see
+  // Fn::addr_space in emit_fn.cpp). A load or store through a register of a known space names it (FnCtx::space_of).
+  char addr_space(const std::string &atom);
+  // The spaces of the body being compiled (computed at its first question; inline_call sets them aside for a callee's),
+  // and the spaces of its parameters (a callee's: those of the arguments of the call it is inlined at).
+  std::optional<std::unordered_map<std::string, char>> addr_spaces_;
+  std::map<std::string, char> param_spaces_;
+  // The shared-state address (32 bits) of a value addr_space says is shared: its register's twin (FnCtx::shared_twin),
+  // or else its generic address converted.
+  std::string shared_twin_of(const Node &v);
+  // The register that holds the shared-state address of a shared set target ("%N") or pointer slot ("$name") of the body:
+  // each set or store writes it beside the value, so a later read of the register or the slot has it.
+  std::string stable_twin(const std::string &key);
+  std::map<std::string, std::string> stable_twins_;
   std::map<const void *, std::pair<size_t, std::unordered_set<std::string>>> taken_slots_;  // body => (its size, taken slots)
   // --struct-slots: the struct slots of this function whose fields live in registers (sra_slots, sra_fields), and the
   // pointer slots that carry their addresses (carrier_slots).

@@ -192,6 +192,18 @@ placeholders, and each device module is registered with the runtime.
   are passed on), and beside each register that holds a slot's address (and its offsets, casts and elements) the emitter
   computes the same address from the local-space frame pointer: a load or store through it is `ld.local`/`st.local`, as
   nvcc's accesses of a local array, so ptxas emits `LDL`/`STL` with an immediate offset rather than generic `LD`/`ST`.
+- **Shared and global accesses name their space** (`pathb-ptx-emit --addr-space=off` turns it off): before a body is
+  compiled, `Fn::addr_space` follows its pointers through lets, sets, offsets, element addresses, casts and the pointer
+  slots whose address is not taken (an inlined callee's by-value pointer parameters, its locals), optimistically, so a
+  loop-carried pointer or an if's merge keeps a space when every definition has it (a null agrees with any). A pointer
+  made from a `__shared__` object or the dynamic shared memory is shared; one made from a kernel's pointer parameter
+  (global memory, as nvcc assumes) or a `__device__` global is global. A callee the emitter inlines gets the spaces of
+  the call's arguments. Beside each shared register the emitter computes its 32-bit shared-state address (`mov.u32` of
+  the symbol, `add.s32` of an offset, `mad.lo.s32` of an index; a set target or slot has one register its sets and
+  stores write), and a load or store through it is `ld.shared`/`st.shared` of that address: `LDS`/`STS`, as nvcc's, and
+  the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global` (not
+  `.nc`: the IR does not say the memory is read-only for the kernel). A pointer that may be either stays generic
+  (`tests/cuda/launch/shared_ptr_arg.cu`). flash_attn_tile's `Q_tmp`, `KV_tmp` and `KQ` reads were all generic `LD.E`.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the

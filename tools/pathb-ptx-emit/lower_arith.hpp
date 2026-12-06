@@ -67,6 +67,7 @@ extern bool g_unroll_loops;
 // LOCAL_TRACE=1 (attribution only, off by default): each frame load and store is marked in the PTX as a comment with the slot
 // its address came from.
 extern bool g_local_trace;
+extern bool g_addr_space;  // --addr-space: pointers derived from shared or global objects are accessed in their state space (emit_fn.cpp)
 
 // --struct-slots (default; --struct-slots=off turns it off): a struct slot whose every use is a field access, possibly
 // through the address of the slot handed to an inlined function, has a register per field (Fn::plan_struct_slots).
@@ -94,6 +95,13 @@ class FnCtx {
   // the registers that hold a generic address of shared memory (a __shared__ object, the dynamic shared memory, and
   // offsets and casts of them): a load or store through one is ld.shared or st.shared of the converted address
   std::set<std::string> shared_regs;
+  // a register of shared_regs => the register of the same address in the shared state space (32 bits), computed beside
+  // it: a load or store through it is ld.shared or st.shared of that address, as nvcc's (LDS and STS with the offset in
+  // the instruction, no generic address); the generic chain is left to ptxas to drop
+  std::map<std::string, std::string> shared_twin;
+  // the registers that hold a generic address of global memory (a kernel's pointer parameter, offsets of it; see
+  // Fn::addr_space): a load or store through one is ld.global or st.global of the converted address
+  std::set<std::string> global_regs;
   // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
   std::string shared_access(const std::string &areg);
   // the registers that hold a generic address of the frame (a slot, and offsets and casts of it) => the register of the

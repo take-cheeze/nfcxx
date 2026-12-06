@@ -16,6 +16,7 @@ const Node &at(const Node &x, size_t i) {
 
 std::string FnCtx::shared_access(const std::string &areg) {
   if (!shared_regs.count(areg)) return "";
+  if (auto tw = shared_twin.find(areg); tw != shared_twin.end()) return "[" + tw->second + "]";
   // the generic address converted back: ptxas folds the pair with the cvta.shared that made it
   std::string s = fresh("rd");
   emit("cvta.to.shared.u64 " + s + ", " + areg + ";");
@@ -35,6 +36,13 @@ std::string FnCtx::space_of(const std::string &areg, std::string &at) {
   if (std::string lo = local_access(areg); !lo.empty()) {
     at = lo;
     return ".local";
+  }
+  if (global_regs.count(areg)) {
+    // cvta.to.global of a generic address is the same bits: ptxas drops it
+    std::string g = fresh("rd");
+    emit("cvta.to.global.u64 " + g + ", " + areg + ";");
+    at = "[" + g + "]";
+    return ".global";
   }
   at = "[" + areg + "]";
   return "";
@@ -253,6 +261,8 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     emit("mov.u64 " + dest + ", " + reg_of(v.text, v.ty) + ";");
     if (auto pa = param_addr.find(reg_of(v.text, v.ty)); pa != param_addr.end()) param_addr[dest] = pa->second;
     if (shared_regs.count(reg_of(v.text, v.ty))) shared_regs.insert(dest);
+    if (auto tw = shared_twin.find(reg_of(v.text, v.ty)); tw != shared_twin.end()) shared_twin[dest] = tw->second;
+    if (global_regs.count(reg_of(v.text, v.ty))) global_regs.insert(dest);
     if (auto lt = local_regs.find(reg_of(v.text, v.ty)); lt != local_regs.end()) local_regs[dest] = lt->second;
     return true;
   }
@@ -268,6 +278,12 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (auto pa = param_addr.find(breg0); pa != param_addr.end())
       param_addr[dest] = {pa->second.first, pa->second.second + static_cast<long long>(n)};
     if (shared_regs.count(breg0)) shared_regs.insert(dest);
+    if (auto tw = shared_twin.find(breg0); tw != shared_twin.end()) {
+      std::string t = fresh("r");
+      emit("add.s32 " + t + ", " + tw->second + ", " + std::to_string(static_cast<int>(static_cast<long long>(n))) + ";");
+      shared_twin[dest] = t;
+    }
+    if (global_regs.count(breg0)) global_regs.insert(dest);
     if (auto lt = local_regs.find(breg0); lt != local_regs.end()) {
       std::string tl = fresh("rd");
       emit("add.s64 " + tl + ", " + lt->second + ", " + i128_text(n) + ";");
@@ -298,6 +314,24 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     }
     if (g_local_trace && frame_origin.count(breg)) frame_origin[dest] = frame_origin[breg];
     if (shared_regs.count(breg)) shared_regs.insert(dest);
+    if (auto tw = shared_twin.find(breg); tw != shared_twin.end()) {
+      // the element's shared-state address: the index times the size, in 32 bits (a shared address is below 2^32)
+      const std::string sz = std::to_string(static_cast<int>(static_cast<long long>(size)));
+      std::string t = fresh("r");
+      if (auto a = add_regs.find(ireg); a != add_regs.end() && idx.ty.kind == "int" && idx.ty.is_signed && idx.ty.size == 4) {
+        std::string u = fresh("r");
+        emit("mad.lo.s32 " + u + ", " + a->second.first + ", " + sz + ", " + tw->second + ";");
+        emit("add.s32 " + t + ", " + u + ", " + std::to_string(static_cast<int>(static_cast<long long>(size * a->second.second))) + ";");
+      } else if (reg_class(idx.ty) == "r") {
+        emit("mad.lo.s32 " + t + ", " + ireg + ", " + sz + ", " + tw->second + ";");
+      } else {
+        std::string i32 = fresh("r");
+        emit("cvt.u32.u64 " + i32 + ", " + ireg + ";");
+        emit("mad.lo.s32 " + t + ", " + i32 + ", " + sz + ", " + tw->second + ";");
+      }
+      shared_twin[dest] = t;
+    }
+    if (global_regs.count(breg)) global_regs.insert(dest);
     if (auto lt = local_regs.find(breg); lt != local_regs.end()) {
       // the same element of the local address: dest - breg is the byte offset the lines above computed
       std::string d = fresh("rd"), tl = fresh("rd");

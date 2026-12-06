@@ -109,6 +109,11 @@ Operand FnCtx::module_operand(const Node &x) {
   if (in(&ModuleSymbols::shared)) {
     emit("cvta.shared.u64 " + t + ", " + ptx_sym(name) + ";");
     shared_regs.insert(t);
+    if (g_addr_space) {
+      std::string tw = fresh("r");
+      emit("mov.u32 " + tw + ", " + ptx_sym(name) + ";");
+      shared_twin[t] = tw;
+    }
   } else if (in(&ModuleSymbols::globals)) {
     emit("cvta.global.u64 " + t + ", " + ptx_sym(name) + ";");
   } else if (in(&ModuleSymbols::consts)) {
@@ -311,6 +316,7 @@ bool g_fmad = false;
 int g_sm_num = 75;
 bool g_fast_math = false;
 bool g_index_fold = true;
+bool g_addr_space = true;
 bool g_device_checks = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
