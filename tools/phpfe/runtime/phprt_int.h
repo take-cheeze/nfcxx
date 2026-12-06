@@ -62,7 +62,7 @@ struct PClass {
   PArr *sprops;         /* name -> PHP_REFERENCE (a child shares its parent's box unless it declares its own) */
   PArr *sprop_flags;    /* name -> PHP_PTR to the declaring PProp */
   PArr *cases;          /* enum cases: name -> the case object */
-  PMethod *ctor, *tostring, *invoke, *get, *set, *isset, *unset, *call, *callstatic;
+  PMethod *ctor, *tostring, *invoke, *get, *set, *isset, *unset, *call, *callstatic, *dtor;
   int linked;
   int native;           /* a builtin class: 1 Closure, 2 Throwable kin */
   struct PTraitUse *uses; /* `use T` until the class is linked */
@@ -87,6 +87,7 @@ struct PObj {
   int64_t id;
   PArr *props;          /* name -> value, declared properties first; UNDEF: uninitialized */
   void *native;         /* Closure: PClosure */
+  int destructed;       /* its __destruct has run */
 };
 
 typedef struct PClosure {
@@ -189,6 +190,8 @@ PClass *load_class(const char *name, int64_t len);
 void phprt_class_alias(PClass *c, const char *alias);
 PArr *phprt_all_classes(void);
 void phprt_gen_traverse(PObj *o);
+void phprt_register_shutdown(const PV *fn, PV *args, int nargs);
+void phprt_shutdown_functions(void);
 PArr *phprt_cur_symtab(void);
 int instance_of_class(const PClass *c, const PClass *of);
 PStr *obj_to_str(PObj *o);

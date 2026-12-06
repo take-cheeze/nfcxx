@@ -1537,6 +1537,16 @@ class Fn {
       t.name = name_op(n->get("prop"));
       return t;
     }
+    if (n && (n->is("CALL") || n->is("METHOD_CALL") || n->is("STATIC_CALL") || n->is("NULLSAFE_METHOD_CALL"))) {
+      // f()[k] = v: the write goes to the value the call returns (an object's offsetSet, or a copy of an array, as
+      // php's temporary)
+      Target t;
+      t.base = Target::Temp;
+      int x = expr(v);
+      t.temp = tmp();
+      call("phprt_copy", {P(t.temp), P(x)});
+      return t;
+    }
     refuse_target(v);
   }
 
@@ -2870,7 +2880,6 @@ class Collector {
       if (!m->is("METHOD")) continue;
       std::string ln = lower_ascii(m->str("name"));
       if (!done.insert(ln).second) refuse("redeclaring the method " + c.name + "::" + m->str("name"), m->line);
-      if (ln == "__destruct") refuse("destructors (__destruct): the runtime never frees an object", m->line);
       check_fn_flags(*m);
       mod_.methods.emplace_back();
       FnDecl *f = &mod_.methods.back();

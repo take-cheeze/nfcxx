@@ -14,6 +14,7 @@ int main(int argc, char **argv) {
   phprt_files_init();
   phprt_init_globals(argc, argv, argv[0]);
   phprt_run_main(phprt_entry);
+  phprt_shutdown();
   fflush(stdout);
   return 0;
 }

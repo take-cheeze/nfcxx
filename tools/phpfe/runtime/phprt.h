@@ -166,6 +166,8 @@ void phprt_coerce_t(PV *v, const char *types, int strict, const char *fname, int
 void phprt_builtin(int id, PV *ret, PV *args, int nargs);
 /* exit/die: STATUS NULL is exit with no argument; a string is printed, an integer is the status. */
 void phprt_exit(const PV *status);
+/* the end of the program: the shutdown functions, then the destructors of the objects (all still alive) */
+void phprt_shutdown(void);
 /* A runtime error: throws a new exception of class KIND (Error, TypeError, ...) with MESSAGE. Uncaught, it prints
  * `PHP Fatal error:  Uncaught KIND: MESSAGE in FILE:LINE` and the trace lines on stderr, status 255 (as the CLI with
  * display_errors off). */

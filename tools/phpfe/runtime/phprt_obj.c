@@ -958,6 +958,7 @@ void phprt_class_end(PClass *c) {
   }
   c->ctor = find_method(c, "__construct");
   c->tostring = find_method(c, "__tostring");
+  c->dtor = find_method(c, "__destruct");
   c->invoke = find_method(c, "__invoke");
   c->get = find_method(c, "__get");
   c->set = find_method(c, "__set");
@@ -1019,6 +1020,11 @@ const PProp *obj_prop_info(PObj *o, const PStr *key) {
   return i < 0 ? NULL : ((PProp **)o->cls->props)[i];
 }
 
+/* The objects with a __destruct, in creation order: objects are never freed, so their destructors run when the
+ * program ends (php's shutdown pass over the objects still alive). */
+static PObj **dtor_objs;
+static int64_t ndtor_objs, capdtor_objs;
+
 PObj *new_obj(PClass *cls) {
   PObj *o = xalloc(sizeof *o);
   o->cls = cls;
@@ -1035,6 +1041,13 @@ PObj *new_obj(PClass *cls) {
   if (cls->native == 2) {
     set_pstr(arr_set_cstr(o->props, "file"), cstr(phprt_file));
     set_long(arr_set_cstr(o->props, "line"), phprt_line);
+  }
+  if (cls->dtor) {
+    if (ndtor_objs == capdtor_objs) {
+      capdtor_objs = capdtor_objs ? capdtor_objs * 2 : 64;
+      dtor_objs = realloc(dtor_objs, sizeof(PObj *) * (size_t)capdtor_objs);
+    }
+    dtor_objs[ndtor_objs++] = o;
   }
   return o;
 }
@@ -2195,12 +2208,69 @@ static PStr *exception_string(PObj *o) {
   return acc;
 }
 
-void phprt_shutdown(void) {}
+/* register_shutdown_function's callables, with their arguments */
+typedef struct {
+  PV fn;
+  PV *args;
+  int nargs;
+} ShutdownFn;
+static ShutdownFn *shutdown_fns;
+static int nshutdown_fns, capshutdown_fns;
+
+void phprt_register_shutdown(const PV *fn, PV *args, int nargs) {
+  if (nshutdown_fns == capshutdown_fns) {
+    capshutdown_fns = capshutdown_fns ? capshutdown_fns * 2 : 8;
+    shutdown_fns = realloc(shutdown_fns, sizeof(ShutdownFn) * (size_t)capshutdown_fns);
+  }
+  ShutdownFn *s = &shutdown_fns[nshutdown_fns++];
+  s->fn = pv_copy(fn);
+  s->nargs = nargs;
+  s->args = xalloc(sizeof(PV) * (size_t)(nargs ? nargs : 1));
+  for (int i = 0; i < nargs; i++) s->args[i] = pv_copy(&args[i]);
+}
+
+/* The shutdown functions, in order (one registered by another runs too), each once. */
+void phprt_shutdown_functions(void) {
+  static int next;
+  while (next < nshutdown_fns) {
+    ShutdownFn *s = &shutdown_fns[next++];
+    PCall c;
+    PV r;
+    phprt_resolve_callable(&c, &s->fn);
+    phprt_call(&c, &r, s->args, s->nargs);
+  }
+}
+
+/* The end of the program (the entry file's end, or exit): the shutdown functions, then the destructors. */
+static void destruct(PObj *o) {
+  if (o->destructed) return;
+  o->destructed = 1;
+  PV r;
+  call_method(o->cls->dtor, o, o->cls, &r, NULL, 0);
+}
+
+void phprt_shutdown(void) {
+  static int64_t next;
+  static int globals_done;
+  phprt_shutdown_functions();
+  if (!globals_done && ndtor_objs) {
+    /* php destroys the global variables first, the last one first */
+    globals_done = 1;
+    PArr *g = globals_table();
+    for (int64_t e = g->n; e-- > 0;) {
+      if (g->vals[e].tag == PHP_UNDEF) continue;
+      const PV *v = deref(&g->vals[e]);
+      if (v->tag == PHP_OBJECT && obj(v)->cls->dtor) destruct(obj(v));
+    }
+  }
+  while (next < ndtor_objs) destruct(dtor_objs[next++]);
+}
 
 static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
 
 static void uncaught(PObj *o) {
   if (phprt_user_exception(o)) {
+    phprt_shutdown_functions();
     fflush(stdout);
     exit(255);
   }
@@ -2215,6 +2285,9 @@ static void uncaught(PObj *o) {
   PV file = exc_prop(o, "file"), line = exc_prop(o, "line");
   fprintf(stderr, "PHP Fatal error:  Uncaught %s\n  thrown in %s on line %lld\n", s->s, to_str(&file)->s,
           (long long)get_long(&line));
+  /* php runs the shutdown functions after a fatal error, but no destructor */
+  phprt_shutdown_functions();
+  fflush(stdout);
   exit(255);
 }
 
