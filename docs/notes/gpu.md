@@ -269,6 +269,21 @@ placeholders, and each device module is registered with the runtime.
   one `ld.v4`. Another copy into a scalar-replaced object loads each aligned word of its integer fields once and shifts
   the fields out of it, where each field was a load of its own (flash_attn_ext_vec, head size 64: 216 two-byte loads to
   27 `LD.E.128`, 7.12 to 5.77 us per launch on an RTX 5050).
+  A pointer local stored at several places with the same scalar local's address (`get_int_b4(x, k0 + 0)` in each copy of
+  an unrolled loop: the argument's temporary is the same slot each time) is read as that address too
+  (`promote_same_address_slots`, which took only struct targets). With `--device-module`, a call that passes the address
+  of one of the caller's slots may inline a callee of up to 4x `--max-callee` (`LOCAL_ARG_CALLEE_FACTOR`), past
+  `--max-growth` too (mmvq.cu's 455 kernel instances use the budget up before the last ones): mmvq's
+  `vec_dot_*_q8_1(..., const int &kbx, const int &iqs)` cost more than 150 after their helpers are inlined, so the
+  emitter inlined them after the scalar replacement, and `kbx`, `iqs` and the helpers' `const int &` temporaries stayed in
+  the frame, read with generic `LD` from the local window. Such a kernel's speed swung with ptxas's schedule: the
+  address-space change (generic loads of x and y became `LDG`, the frame reads stayed `LD`) took
+  `mul_mat_vec_q<IQ2_XXS, 3>` (m=4096, k=14336) from 527 to 966 us with nearly the same SASS, and moving `iq2xxs_grid`
+  from `.const` to `.global` alone moved the old build from 528 to 1047 us. Inlined here, with the word-wide `__vsub4`
+  and `__vcmpne4` of the prelude, the kernel is 1464 SASS instructions (3752) with no frame reads left but the bytes of
+  `q2` (`aux8[k0/2]`), and runs in 183 us. In the whole unit, 52 `mul_mat_vec_q` instances (13 types, 2 to 8 columns)
+  take 24.7 ms together, from 52.0 ms; its SASS is 3.62M instructions, from 5.04M; its IR pass is 316 s, from 158 s,
+  and its ptxas 181 s, from 285 s.
 - **Partial aggregate initialization** of a local with constructors (`half2 s[8] = {{0.0f, 0.0f}}`): IL lowering
   makes only the constructor calls of the first element, and Path B zeroes the variable at its declaration first, as
   EDG's C back end does (`tests/pathb-qbe/cases/partial_init_ctor.cpp`).

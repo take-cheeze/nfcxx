@@ -408,8 +408,19 @@ def without_eh_state(x)
   x.reject { |y| y.is_a?(Array) && head(y) == "eh-state" }.map { |y| without_eh_state(y) }
 end
 
-def refusal(fn, name)
-  return "callee over --max-callee" if $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
+# --device-module: a call that passes the address of one of the caller's slots (a C++ reference to a local: llama.cpp's
+# vec_dot_*_q8_1(..., const int &kbx, const int &iqs) and the get_int_b4(x, const int &i32) it calls) may inline a callee
+# up to this many times --max-callee. Out of line, or inlined only by the PTX emitter after the scalar replacement, the
+# local stays in the frame and each read of it is a load from local memory; inlined here, sroa_function keeps it in a
+# register. (A GPU's local memory is far slower than a CPU's stack, so the cap is raised for the device only.)
+LOCAL_ARG_CALLEE_FACTOR = 4
+
+def local_address_argument?(call)
+  call.drop(3).any? { |a| a.is_a?(String) && a.start_with?("$\"") }
+end
+
+def refusal(fn, name, cap_factor = 1)
+  return "callee over --max-callee" if $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
   return "ctor/dtor" if fn.any? { |f| head(f) == "constructor" || head(f) == "destructor" }
   # Zero-cost exception tables (docs/notes/pathb-zero-cost-eh.md): a callee with landing pads is inlined with them
   # (eh_inline); a callee with a dynamic exception specification when spec_copyable? (spec_inlinable?: its filter is dropped).
@@ -569,6 +580,11 @@ def expand_call(s, fns, st)
   return nil unless fn
   # The reason depends only on the callee's form, so it is computed once per callee (inline_pass clears it when the callee changes).
   reason = st[:rc].fetch(cname) { st[:rc][cname] = refusal(fn, cname) }
+  local_arg = $device_module && local_address_argument?(call)
+  if reason == "callee over --max-callee" && local_arg
+    key = "#{cname}\0local-arg"   # inline_pass drops it with the callee's own entry when the callee changes
+    reason = st[:rc].fetch(key) { st[:rc][key] = refusal(fn, cname, LOCAL_ARG_CALLEE_FACTOR) }
+  end
   if reason
     st[:refused][reason] = (st[:refused][reason] || 0) + 1
     return nil
@@ -585,8 +601,10 @@ def expand_call(s, fns, st)
     return nil
   end
   st[:caller_size] += node_cost(fn)
-  # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does).
-  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn)
+  # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
+  # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
+  # 455, uses the budget up before the last ones are reached.
+  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
   end
@@ -917,6 +935,7 @@ def inline_pass(forms, max_depth, report)
       total += node_count(forms[i]) - before - (st[:once_nodes] || 0)
       fns[name] = forms[i]
       reasons.delete(name)
+      reasons.delete("#{name}\0local-arg")
       infos.delete(name)
       unless st[:attr_from].empty? || attrs.key?(name)
         src = attrs[st[:attr_from].first]
@@ -1149,7 +1168,9 @@ def promote_same_address_slots(children)
     t = f[2]
     t = t[1] while head(t) == "const"
     ptr_slots[unq(f[1])] = true if head(t) == "ptr"
-    struct_slots[unq(f[1])] = true if %w[struct array].include?(head(unqualified(f[2])))
+    # a scalar slot too, as in promote_address_slots: the temporary of a `const int &` argument in each copy of an
+    # unrolled loop (llama.cpp's get_int_b4(x, k0 + 0)) is one slot whose address each copy stores in the same pointer slot
+    struct_slots[unq(f[1])] = true if %w[struct array].include?(head(unqualified(f[2]))) || scalar_size_of(f[2])
   end
   return children if ptr_slots.empty?
   counts = Hash.new(0)
