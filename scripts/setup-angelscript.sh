@@ -34,12 +34,20 @@ sdk=$src/sdk
 [ -f "$sdk/angelscript/include/angelscript.h" ] || { echo "setup-angelscript: no sdk/angelscript/include/angelscript.h in $src" >&2; exit 1; }
 
 obj=$dest/obj
-rm -rf "$obj" "$dest/include" "$dest/libangelscript.a" "$dest/scriptstdstring.o" "$dest/scriptarray.o"; mkdir -p "$obj" "$dest/include"
+rm -rf "$obj" "$obj-portable" "$dest/include" "$dest/libangelscript.a" "$dest/libangelscript-portable.a" "$dest/scriptstdstring.o" \
+  "$dest/scriptarray.o"; mkdir -p "$obj" "$obj-portable" "$dest/include"
 jobs=$(nproc 2>/dev/null || echo 4)
 # -fPIC: also linkable into a shared object (nfcxx -shared)
 printf '%s\n' "$sdk"/angelscript/source/*.cpp | xargs -P "$jobs" -I{} sh -c \
   'f=$1; "$2" -O2 -fPIC -c "$f" -o "$3/$(basename "$f" .cpp).o"' _ {} "$cxx" "$obj"
 ar rcs "$dest/libangelscript.a" "$obj"/*.o
+# the same library built with AS_MAX_PORTABILITY: no native calls at all, only the generic calling convention (as on a
+# target AngelScript has no native calls for); tests/angelscript/run.sh links the NFCASBIND_GENERIC builds with it, so a
+# registration that is not generic fails. The add-ons choose their generic registrations at run time
+# (asGetLibraryOptions), so one build of them serves both.
+printf '%s\n' "$sdk"/angelscript/source/*.cpp | xargs -P "$jobs" -I{} sh -c \
+  'f=$1; "$2" -O2 -fPIC -DAS_MAX_PORTABILITY -c "$f" -o "$3/$(basename "$f" .cpp).o"' _ {} "$cxx" "$obj-portable"
+ar rcs "$dest/libangelscript-portable.a" "$obj-portable"/*.o
 "$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptstdstring/scriptstdstring.cpp" -o "$dest/scriptstdstring.o"
 # the array add-on: nfcasbind maps std::vector<T> to array<T> when <scriptarray.h> is on the include path
 "$cxx" -O2 -fPIC -I"$sdk/angelscript/include" -c "$sdk/add_on/scriptarray/scriptarray.cpp" -o "$dest/scriptarray.o"
@@ -52,6 +60,6 @@ compiler: $("$cxx" --version | head -1)
 source: $url
 source-sha256: $sha256
 license: zlib (sdk/angelscript/include/angelscript.h)
-files: libangelscript.a scriptstdstring.o scriptarray.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h MANIFEST
+files: libangelscript.a libangelscript-portable.a scriptstdstring.o scriptarray.o include/angelscript.h include/scriptstdstring.h include/scriptarray.h MANIFEST
 MANIFEST
 echo "built $dest/libangelscript.a (AngelScript $(sed -n 's/^#define ANGELSCRIPT_VERSION_STRING *"\(.*\)"/\1/p' "$dest/include/angelscript.h"))"
