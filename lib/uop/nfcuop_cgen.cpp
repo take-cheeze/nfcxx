@@ -1392,7 +1392,10 @@ CProgram render_script(const std::vector<const UOp*>& roots, const std::string& 
   if (!mkdtemp(dir.data())) throw Error("render_script: cannot create a temporary directory");
   const std::string d = dir.data(), in = d + "/graph.json", out = d + "/prog.txt", err = d + "/err.txt";
   { std::ofstream f(in); f << graph_json(roots); }
-  std::string cmd = env_or("NFCUOP_PYTHON", "python3") + " " + shell_quote(script) + " --target=" + opt.target;
+  // the interpreter by the script's extension: .rb ruby ($NFCUOP_RUBY), .py python3 ($NFCUOP_PYTHON), else the script runs itself
+  auto ends = [&](const char* ext) { const size_t n = std::strlen(ext); return script.size() > n && script.compare(script.size() - n, n, ext) == 0; };
+  const std::string interp = ends(".rb") ? env_or("NFCUOP_RUBY", "ruby") + " " : ends(".py") ? env_or("NFCUOP_PYTHON", "python3") + " " : "";
+  std::string cmd = interp + shell_quote(script) + " --target=" + opt.target;
   for (const std::string& a : opt.args) cmd += " " + shell_quote(a);
   cmd += " < " + shell_quote(in) + " > " + shell_quote(out) + " 2> " + shell_quote(err);
   const int st = std::system(cmd.c_str());

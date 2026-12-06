@@ -113,12 +113,13 @@ CProgram render_hexagon(const std::vector<const UOp*>& roots);
 // the decimal integer, or the float in C's %a form ("inf", "-inf", "nan" for those), exact either way.
 std::string graph_json(const std::vector<const UOp*>& roots);
 
-// Renders the graph with a script instead of render_c: `python script --target <target> [args...]` reads graph_json on stdin
+// Renders the graph with a script instead of render_c: `<interpreter> script --target=<target> [args...]` reads graph_json on stdin
 // and writes the program in a line protocol (docs/notes/uop-kernel-script.md): `key value` lines
 // (kernels, vector_kernels, arena_bytes, temporaries, kernel <name>), then a line `source`, then the C source to the end. The
 // source defines nfcuop_run with render_c's static ABI, so CModule and HexagonModule run it. Editing the script changes the
-// generated code with no rebuild of the library. The interpreter is $NFCUOP_PYTHON, else python3. A script that refuses a graph
-// exits with a non-zero status, and its stderr is the Error's message.
+// generated code with no rebuild of the library (scripts/uopgen/uopgen.rb is render_c and render_hexagon in Ruby). The interpreter
+// follows the extension: a .rb script runs with $NFCUOP_RUBY (default ruby), a .py one with $NFCUOP_PYTHON (default python3), any
+// other is run as a command. A script that refuses a graph exits with a non-zero status, and its stderr is the Error's message.
 struct ScriptOptions {
   std::string target = "host";      // "host" or "hexagon"
   std::vector<std::string> args;    // more arguments for the script (e.g. "--tile=4")

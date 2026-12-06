@@ -264,13 +264,14 @@ static std::string after_first_line(const std::string& s) {
   return nl == std::string::npos ? std::string() : s.substr(nl + 1);
 }
 
-// scripts/uopgen/uopgen.py writes what the library writes (but for its first line, a comment), for both targets; its register tiling
+// scripts/uopgen/uopgen.rb writes what the library writes (but for its first line, a comment), for both targets; its register tiling
 // (--tile) gives new programs, which join the batches, so the host and Hexagon runs below check them against the interpreter too.
 static void script_runs() {
   const char* root = std::getenv("NFCXX_ROOT");
-  const std::string script = std::string(root && *root ? root : ".") + "/scripts/uopgen/uopgen.py";
+  const std::string script = std::string(root && *root ? root : ".") + "/scripts/uopgen/uopgen.rb";
   if (!std::ifstream(script)) { std::printf("SKIP uopgen: no %s\n", script.c_str()); return; }
-  if (std::system("python3 -c 1 > /dev/null 2>&1") != 0) { std::printf("SKIP uopgen: no python3\n"); return; }
+  const char* ruby = std::getenv("NFCUOP_RUBY");
+  if (std::system((std::string(ruby && *ruby ? ruby : "ruby") + " -e 1 > /dev/null 2>&1").c_str()) != 0) { std::printf("SKIP uopgen: no ruby\n"); return; }
   const size_t n = batches.size();
   int tiled = 0;
   for (size_t k = 0; k < n; k++) {
