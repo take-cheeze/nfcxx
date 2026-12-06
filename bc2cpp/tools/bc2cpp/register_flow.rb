@@ -191,7 +191,7 @@ class RegisterFlow
     return 'unresolved' unless @program.resolved?
     return 'handlers' if @program.handlers? && !self.class.handlers_enabled?
     return 'empty' if @insns.empty?
-    return 'alias' if @texts.any? { |text| text.match?(/mrb_value\s*&|\[\s*&/) }
+    return 'alias' if @texts.any? { |text| text.match?(/mrb_value\s*&/) || !self.class.lambdas_called_in_place?(text) }
 
     @transparent = @texts.each_index.map { |i| transparent?(i) }
     # Window mode (experimental) keeps refusing handler methods: the handler model widens
@@ -247,7 +247,10 @@ class RegisterFlow
     count.times do |i|
       @normal_succ[i] = @normal_succ[i].dup << (i + 1) if @transparent[i] && i + 1 < count && !@normal_succ[i].include?(i + 1)
     end
-    add_dispatch_edges if self.class.goto_model?
+    if self.class.goto_model?
+      add_dispatch_edges
+      add_tail_label_edges
+    end
     # A method without handlers shares one empty list.
     @handler_succ = Array.new(count, NO_EDGES)
     if @program.handlers?
@@ -291,6 +294,59 @@ class RegisterFlow
     @normal_succ[first] = (@normal_succ[first] + target_indexes).uniq
   end
 
+  # SEND_SKIP: an inlined block (codegen_guarded_block_inline.rb's guarded_inline_glue, codegen_loop_inline.rb's
+  # range_each_end_label) jumps over its send to a label codegen places before the instruction after it. The label
+  # names the send's address, so such a goto is a normal edge to that instruction.
+  SEND_SKIP_LABEL = /\ALbc2cpp_(?:guarded_end|range_after)_(\d+)\z/
+
+  def add_tail_label_edges
+    @tail_labels = {}
+    @texts.each_with_index do |text, i|
+      next unless text.include?('goto')
+
+      text.scan(/\bgoto\s+(\w+)\s*;/) do |(name)|
+        addr = SEND_SKIP_LABEL.match(name)&.[](1)
+        send = addr && @program.address_to_index[addr.to_i]
+        next unless send && send >= i && send + 1 < @texts.length
+
+        (@tail_labels[i] ||= Set.new) << name
+        @normal_succ[i] = (@normal_succ[i] + [send + 1]).uniq
+      end
+    end
+  end
+
+  # A by-reference lambda reads and writes the registers it names where it runs. One called where it is written
+  # runs inside its own text, which the flow already reads as a whole (no clean definition, every mention a read); one
+  # kept to run later would move those effects to another instruction, so its method is refused.
+  LAMBDA_CAPTURE = /\[\s*&[^\]]*\]/
+
+  def self.lambdas_called_in_place?(text)
+    !without_lambdas(text).nil?
+  end
+
+  # +text+ with each in-place lambda's capture, parameters and body cut out, or nil when one is not called in place.
+  def self.without_lambdas(text)
+    return text unless text.match?(LAMBDA_CAPTURE)
+
+    out = String.new
+    sc = StringScanner.new(text)
+    while (skipped = sc.scan_until(LAMBDA_CAPTURE))
+      out << skipped.delete_suffix(sc.matched)
+      sc.skip(/\s*(?:\([^()]*\))?[^{;]*/)
+      return nil unless sc.peek(1) == '{'
+
+      depth = 0
+      until sc.eos?
+        tok = sc.scan(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[{}]|[^{}"']+/) or return nil
+        depth += 1 if tok == '{'
+        depth -= 1 if tok == '}'
+        break if depth.zero?
+      end
+      return nil unless depth.zero? && sc.match?(/\s*\(/)
+    end
+    out << sc.rest
+  end
+
   # Goto targets are judged on normal flow: the glue's `goto` to a shared exit
   # is a normal-flow edge, and a handler edge is not a jump the text makes.
   def allowed_goto_addrs(index)
@@ -316,7 +372,7 @@ class RegisterFlow
 
       allowed = nil
       targets.all? do |name|
-        next true if text.match?(/^\s*#{Regexp.escape(name)}\s*:/)
+        next true if text.match?(/^\s*#{Regexp.escape(name)}\s*:/) || @tail_labels&.dig(i)&.include?(name)
 
         match = /\AL(\d+)\z/.match(name)
         match && (allowed ||= allowed_goto_addrs(i)).include?(match[1].to_i)
@@ -329,7 +385,8 @@ class RegisterFlow
     @insns.each_index.all? do |i|
       next true if @transparent[i] || !BytecodeIR::NO_FALLTHROUGH_SET.include?(@insns[i].op)
 
-      @texts[i].match?(/\b(?:goto|return|throw)\b|mrb_raise|bc2cpp_raise/)
+      # A lambda's `return` leaves only the lambda.
+      self.class.without_lambdas(@texts[i]).to_s.match?(/\b(?:goto|return|throw)\b|mrb_raise|bc2cpp_raise/)
     end
   end
 

@@ -59,6 +59,23 @@ guarded = "static inline mrb_value X_impl_unguarded(mrb_value self) {\n  return 
 suite.check("a declared-return guard's X_impl gives its body's arena entries back (CALLEE_ARENA)",
             CalleeArena.wrap_code(guarded, 'X_impl').to_s.include?(CalleeArena::CLOSE))
 
+# RegisterFlow: a send an inlined block skips is a normal edge (SEND_SKIP_LABEL names it the way both emitters spell
+# their end label), and a by-reference lambda is read in place only when it is called where it is written.
+require_relative '../../tools/bc2cpp/register_flow'
+require_relative '../../tools/bc2cpp/codegen_guarded_block_inline'
+require_relative '../../tools/bc2cpp/codegen_loop_inline'
+skip_region = { sendb_addr: 42 }
+suite.check('both inlined-block end labels name their send for RegisterFlow (SEND_SKIP)',
+            [CodeGen.allocate.guarded_inline_end_label(skip_region), CodeGen.allocate.range_each_end_label(skip_region)]
+              .map { |label| RegisterFlow::SEND_SKIP_LABEL.match(label)&.[](1) } == %w[42 42])
+suite.check('a by-reference lambda called in place is read in place; one kept to run later is not',
+            RegisterFlow.lambdas_called_in_place?('r4 = [&](struct RArray *p) { return ARY_PTR(p)[0]; }(mrb_ary_ptr(r4));') &&
+            RegisterFlow.lambdas_called_in_place?('r5 = f(M, [&]() { mrb_value a[] = { r6 }; return g(M, a); }(), r5);') &&
+            !RegisterFlow.lambdas_called_in_place?('auto f = [&]() { r4 = r5; }; f();') &&
+            !RegisterFlow.lambdas_called_in_place?('auto f = [&]() { return "}"; };'))
+suite.check("a lambda's return does not leave the method",
+            RegisterFlow.without_lambdas('r4 = [&](struct RArray *p) { return 1; }(x);') == 'r4 = (x);')
+
 SOURCE = <<~RUBY
   class GcRoot
     KEEP = []
