@@ -333,6 +333,15 @@ for an Integer. Before (one census run): 197 files without a refusal; 14739 refu
 core, 2358 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 824). After: 200 files without a refusal; 14632 refusals
 in 4956 functions: 772 mruby core, 2303 CRuby core, 9193 Discourse, 2364 external (mrbbc's own: 772). Of Time's names only
 ActiveSupport's are left (`ago` 55, `from_now` 4, `to_time` 2, `beginning_of_day`).
+Then Ruby 4.0's core Set, Mutex and Monitor (see "Set, Mutex and Monitor"; one census run each, before on the merged
+tree): before, 197 files without a refusal; 14739 refusals in 4975 of 15677 functions: 824 mruby core, 2358 CRuby core,
+9193 Discourse, 2364 external (mrbbc's own: 824), of which `to_set` 34 (SEND0), `synchronize` 55 (51 SENDB, 4 self calls
+of a MonitorMixin class), `add` 147, `add?` 2, `subset?` 2, `locked?` 2, `lock` 1, `unlock` 1 and `mon_initialize` 1.
+After: 198 files without a refusal; 14625 refusals in 4907 of 15677 functions: 824 mruby core, 2244 CRuby core, 9193
+Discourse, 2364 external (mrbbc's own: 824). None of `to_set`, `synchronize`, `add?`, `subset?`, `lock`, `unlock`,
+`locked?` or `mon_initialize` is left; `add` keeps 133, of two arguments (ActiveModel's `errors.add(:base, message)`,
+which no Set method takes). The `Set` and `Mutex` constants were no refusals (an unknown constant is a NameError at run
+time), and are the builtin classes now.
 With `Data.define`, `Module.new` blocks and class_eval blocks (see "Data.define" and "class_eval blocks"; one census
 run): 187 files without a refusal; 15012 refusals in 5100 of 15748 functions (each
 Data member's reader is one more function): 2 own forms, 1003 mruby core, 2535 CRuby core, 9113 Discourse, 2359
@@ -2040,6 +2049,45 @@ other receiver is NoMethodError at run time, as with every builtin here; a name 
 - `IO#close`, `IO#closed?` and `IO#rewind` of a File.open's IO and the standard streams (`mrbbc_host_send`): see "Rescue,
   exception objects, Struct and File.open".
 
+### Set, Mutex and Monitor (`mrbbc_set_send`)
+
+CRuby core the Discourse census refused that a closed world on one thread can implement as CRuby 4.0 does
+(`set_core.rb`, `set_enum.rb`, `mutex_monitor.rb`, `eql_hash_keys.rb` and `rterr/set_*`, `rterr/mutex_*`: CRuby's runs, as
+the pinned mruby has none of them):
+
+- `Set` (core in Ruby 4.0): an instance of the builtin class `Set` (a subclass too) whose hidden ivar is a Hash of its
+  elements, so its order is the insertion order and its members compare by `hash` and `eql?` (1 and 1.0 are two). `Set.new`,
+  `Set.new(enum)` (nil, an Array, a Hash's pairs, a Range, a Set; another value is `value must be enumerable`),
+  `Set.new(enum) { |x| }` with a closed block, `Set[...]`, and `to_set` of an Array, a Hash, a Range or a Set (with a block,
+  each value mapped). The methods only Set has go through `mrbbc_set_send` by name: `add`, `add?`, `delete?`, `subset?`,
+  `superset?`, `proper_subset?`, `proper_superset?` (another argument than a Set is `value must be a set`), `disjoint?`,
+  `union`, `intersection`, `difference`, `subtract` and `merge` of several. The shared builtins take a Set receiver:
+  `size`/`length`/`count`, `empty?`, `<<`, `delete`, `include?`/`member?`/`===` (so a `when` of a Set), `intersect?`,
+  `merge`, `clear`, `|`/`+`, `&`, `-`, `^` (CRuby's order: `&` walks the smaller Set, else the argument; `^` is the receiver's
+  values not in the argument, then the argument's not in the receiver), `<=`, `<`, `>=`, `>`, `<=>`, `==`, `eql?` and
+  `hash` (a Set is a Hash key and a Set member), `dup`/`clone`, `freeze` (a change of a frozen Set is CRuby's
+  `can't modify frozen Set: Set[1, 2]`), `inspect`/`to_s`/`puts` (`Set[1, 2]`, `Set[...]` for a Set in itself), `class`
+  and `is_a?`. Enumerable's methods (each, map, select, reject, find, any?, all?, none?, count, sort, sort_by, min, max,
+  sum, first, group_by, partition, each_slice, each_with_index, each_with_object, inject, flat_map, filter_map, to_h,
+  zip, grep, join, take, tally, ...) run on the elements as an Array (as a Range's do), and `each` gives the Set; the
+  mutating ones (`select!`, `filter!`, `reject!` (nil when nothing goes), `keep_if`, `delete_if`, `map!`) run on that
+  Array and make the Set again. Not lowered: a Set of a non-closed block's `Set.new`, `classify`, `divide`, `flatten`,
+  `compare_by_identity`, `add` of more than one argument, and `Set#each` without a block.
+- `Mutex` (`Thread::Mutex`): `lock` (ThreadError `deadlock; recursive locking` when it is held: the one thread would wait
+  for itself), `unlock` (`Attempt to unlock a mutex which is not locked`), `try_lock`, `locked?`, `owned?` and
+  `synchronize { }`, which holds the lock while the block runs and releases it however the block ends (its value, a
+  `next`, a `break` or a `return` out of it, a raise: `mrbbc_protect` around the yield). `Monitor` and an object of a class
+  that includes MonitorMixin (`mon_initialize` as a self call, `require "monitor"` is a no-op) count their entries, so
+  `synchronize`/`mon_synchronize` re-enter; `mon_enter`, `mon_exit`, `mon_try_enter`, `mon_locked?` and `mon_owned?`.
+  `ThreadError` is a core class (rescued by name). Not lowered: `new_cond` and its waits (a wait on one thread never
+  ends), `Thread.new`, `Queue` and `ConditionVariable`.
+- `eql?` of any value, and `hash` of any value (a String's is mruby's byte hash, another's a value consistent with `eql?`;
+  CRuby's differ from run to run, so only their equality is compared). A Hash key, `Array#uniq` (with and without a
+  block), `uniq!`, `|`, `&`, `-`, `union`, `difference`, `intersection` (of any number of Arrays) and `intersect?` compare
+  by `hash` and `eql?`, as CRuby's: `[1, 1.0].uniq` is `[1, 1.0]` (`uniq` used `==`, and `intersect?` `==`), and a program
+  class's `eql?` and `hash` run (both must agree: an `eql?` without a `hash` of its own leaves every instance its own key).
+  `|`, `&` and `-` use a Hash of the keys (linear) instead of comparing each pair.
+
 ### Optcarrot's native route
 
 `tests/bc2cpp/run_optcarrot.sh` with `SCRIPT_WORLD_BACKEND=mrbbc` compiles optcarrot natively
@@ -2179,8 +2227,9 @@ CRuby's where the pinned mruby differs or has no such method):
   (clamped to 0), a nil start is 0 and a nil length runs to the end, a span past the end grows the Array (nil-padded), a
   negative length fills nothing, and a Range starting before the first element is `a..b out of range` (RangeError).
   `ary_fill.rb`, `rterr/fill_range.rb`.
-- `Array#uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the element),
-  keys compared as Hash keys (`eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was removed. `uniq_block.rb`.
+- `Array#uniq`, `uniq { |x| }`, `uniq!` and `uniq! { |x| }`: the first element of each key (the block's value, or the
+  element), keys compared as Hash keys (`hash` and `eql?`, so `1` and `1.0` differ); `uniq!` is nil when nothing was
+  removed. `uniq_block.rb`, `eql_hash_keys.rb`.
 - `Hash#invert` (a later key wins for a repeated value), and `Hash#sort` (the sort of its pairs); `Array#sort` compares
   Arrays element by element (`<=>`), as optcarrot's `clauses.invert.sort` needs. `hash_invert.rb`.
 - Integer shifts. `Integer#<<` and `Integer#>>` of an Integer or a Bignum receiver, as mruby 4.0's `int_lshift` and

@@ -28,14 +28,16 @@
 // AS_MAX_PORTABILITY defined; NFCASBIND_FN(cdecl_, (&f)) gives the same for one's own registrations. The
 // asOBJ_APP_CLASS_* traits, asOBJ_POD and the all-floats / all-ints flags of the x64 ABI come from the class's reflection. A pointer to a reference type is a handle (`T@`;
 // `T@+` for a counted one, so the C++ side never counts). const char * and std::string_view are the script's string, and
-// std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path), std::function<R(A...)> a funcdef (a
-// script function or lambda, called back through a context), through generated wrappers. A parameter with a default argument
-// gives an overload without it. A constructor taking a std::initializer_list<E>, std::span<const E> or std::vector<E> is
-// the type's list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an
-// initializer_list). Namespaces in the bound one are script namespaces of their names; a virtual base's members go
-// through wrappers (its fields as property accessors). Members whose types have no script spelling (other pointers, char,
-// other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for the EDG gaps the
-// code below works around.
+// std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path; std::vector<T *> of a reference type
+// array<T@>, the C++ side not counting the handles), std::function<R(A...)> a funcdef (a script function or lambda, called
+// back through a context; as a result or a data member's property accessors, the script function it holds, or a delegate
+// of a hidden nfcasbind_native object calling a native callable), through generated wrappers. A parameter with a default
+// argument gives an overload without it. A constructor taking a std::initializer_list<E>, std::span<const E> or
+// std::vector<E> is the type's list initialization (`Poly p = {1, 2, 3};`, `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX
+// values for an initializer_list). Namespaces in the bound one are script namespaces of their names; a virtual base's
+// members go through wrappers (its fields as property accessors). Members whose types have no script spelling (other
+// pointers, char, other containers) are left out. See docs/notes/reflection.md for what is mapped and what is not, and for
+// the EDG gaps the code below works around.
 #pragma once
 
 #include <angelscript.h>
@@ -335,11 +337,21 @@ consteval info vector_element(info t)
   return info{};
 }
 
-// "array<T>" for a std::vector<T> whose T is a script value type (a vector of reference types is not mapped), or ""
+// "array<T>" for a std::vector<T> whose T is a script value type, "array<T@>" for a std::vector<T *> whose T is a reference
+// type (counted or not; not a pointer to const), or "" (a vector of reference type objects is not mapped)
 consteval std::string array_type(info t)
 {
   info el = vector_element(t);
-  if (el == info{} || type_kind(el) != 0 || is_pointer_type(el)) return "";
+  if (el == info{}) return "";
+  el = dealias(el);
+  if (is_pointer_type(el)) {
+    info u = remove_pointer(el);
+    if (type_kind(u) == 0 || is_const_type(u) || is_volatile_type(u)) return "";
+    std::string b = base_type(u);
+    if (b.empty()) return "";
+    return "array<" + b + "@>";
+  }
+  if (type_kind(el) != 0) return "";
   std::string b = base_type(el);
   if (b.empty()) return "";
   return "array<" + b + ">";
@@ -372,27 +384,48 @@ consteval std::string param_type(info t);
 consteval std::string return_type(info t);
 consteval bool is_mutable_ref(info t);
 
+// a type's part of a funcdef name: its base type (unqualified), array_T for a vector, T_h for a handle, string for const
+// char * and std::string_view; "" for another type
+consteval std::string type_word(info ty)
+{
+  info u = dealias(remove_cv(remove_reference(ty)));
+  if (is_cstring(u) || is_string_view(u)) return "string";
+  if (vector_element(u) != info{}) {
+    std::string w = type_word(vector_element(u));
+    return w.empty() ? "" : "array_" + w;
+  }
+  if (is_pointer_type(u)) {
+    std::string w = type_word(remove_pointer(u));
+    if (w.empty()) return "";
+    return (is_const_type(remove_pointer(u)) ? "const_" : "") + w + "_h";
+  }
+  return unqualified(base_type(u));
+}
+
 // the funcdef of a callback type: "int fn_int_int(int)" (name 1, its declaration 0), or "" when a type has no script spelling
-// (a callback of callbacks included)
+// (a callback of callbacks included, and one returning const char * or std::string_view: nothing would own the string)
 consteval std::string funcdef(info t, bool name)
 {
-  std::string r = return_type(callback_ret(t)), n = "fn_", ps;
-  if (r.empty() || is_callback(callback_ret(t)) || iface_of(callback_ret(t)) != info{}) return "";
-  // a part of the name for each type: its base type, with _in or _out for a reference (int, const int &in and int &out are
-  // different signatures to the script); a namespace or class qualifier's :: becomes _
-  auto word = [](info ty, std::string spelled) {
-    std::string b = unqualified(base_type(dealias(remove_cv(remove_reference(ty))))), o;
+  info rt = callback_ret(t);
+  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{}) return "";
+  std::string r = return_type(rt), n = "fn_", ps;
+  if (r.empty()) return "";
+  // a part of the name for each type (type_word), with _in or _out for a reference (int, const int &in and int &out are
+  // different signatures to the script; a parameter's from its script type, so that the C++ types of one script signature
+  // give one name); a namespace or class qualifier's :: becomes _
+  auto word = [](info ty, std::string spelled, std::string suffix) {
+    std::string b = type_word(ty), o;
     if (b.empty()) b = spelled;
     for (char ch : b) o += (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ? ch : '_';
-    if (is_lvalue_reference_type(ty) || is_rvalue_reference_type(ty)) o += is_mutable_ref(ty) ? "_out" : "_in";
-    return o;
+    return o + suffix;
   };
-  n += word(callback_ret(t), r);
+  n += word(rt, r, is_lvalue_reference_type(rt) || is_rvalue_reference_type(rt) ? (is_mutable_ref(rt) ? "_out" : "_in") : "");
   bool first = true;
   for (info a : callback_params(t)) {
     std::string pt = is_callback(a) || iface_of(a) != info{} ? "" : param_type(a); // (no proxy the other way)
     if (pt.empty()) return "";
-    n += "_" + word(a, pt);
+    std::string_view sv = pt;
+    n += "_" + word(a, pt, sv.ends_with("&in") ? "_in" : sv.ends_with("&out") || sv.ends_with("&inout") ? "_out" : "");
     if (!first) ps += ", ";
     first = false;
     ps += pt;
@@ -412,8 +445,8 @@ consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !i
 
 // a parameter type: const T & is "const T &in", T & is "T &out", a reference to a reference type is &inout ("" when unmapped).
 // const char * and std::string_view are "const string &in"; std::vector<T> is "const array<T> &in", or "array<T> &inout" for
-// a non-const reference (written back after the call). A script interface with a proxy: I * and a std::shared_ptr<I> or
-// std::unique_ptr<I> are "I@", I & is "I &inout".
+// a non-const reference (written back after the call), array<T@> for a std::vector<T *>. A script interface with a proxy:
+// I * and a std::shared_ptr<I> or std::unique_ptr<I> are "I@", I & is "I &inout".
 consteval std::string param_type(info t)
 {
   if (info i = iface_of(t); i != info{}) {
@@ -457,6 +490,13 @@ consteval std::string return_type(info t)
 {
   if (iface_of(t) != info{}) return ""; // (a script object is given to the host, not taken from it)
   if (is_cstring(t) || (is_string_view(t) && !is_mutable_ref(t))) return "string";
+  if (is_callback(t)) {
+    // the script gets a handle it owns: the script function the std::function holds, or a delegate calling a native callable
+    // (ret_conv)
+    std::string n = funcdef(t, true);
+    if (n.empty() || is_mutable_ref(t)) return "";
+    return n + " @";
+  }
   if (vector_element(t) != info{}) {
     std::string a = array_type(t);
     if (a.empty() || is_mutable_ref(t)) return "";
@@ -794,9 +834,26 @@ template <> struct ret_conv<std::string_view> {
 };
 template <> struct ret_conv<const std::string_view &> : ret_conv<std::string_view> {};
 
-#ifdef NFCASBIND_ARRAY
-template <class T> consteval const char *array_decl() { return cstr(array_type(^^std::vector<T>)); }
+// std::vector<E>: its E
+template <class T> struct vector_of : std::false_type {};
+template <class E> struct vector_of<std::vector<E>> : std::true_type { using elem = E; };
 
+#ifdef NFCASBIND_ARRAY
+// (the declaration as the engine takes it, the subtype unqualified: qualify leaves names in <> plain)
+template <class T> consteval const char *array_decl() { return cstr(unqualified(array_type(^^std::vector<T>))); }
+
+// the array type of a new array<T> for the function being called (its result type, when it is one), else by declaration
+// (from the engine's default namespace)
+template <class T> asITypeInfo *array_info(asIScriptContext *c, asIScriptEngine *e)
+{
+  if (asIScriptFunction *f = c ? c->GetSystemFunction() : nullptr)
+    if (asITypeInfo *t = e->GetTypeInfoById(f->GetReturnTypeId()); t && t->GetFlags() & asOBJ_TEMPLATE) return t;
+  return e->GetTypeInfoByDecl(array_decl<T>());
+}
+
+// for a T * (an array of handles) these copy the handles: from the array, the C++ side does not count them (like a `T@+`
+// parameter; the array keeps its references for the call); into it, SetValue counts each handle the array stores (and
+// releases the one it replaces), as for a `T@+` result
 template <class T> std::vector<T> from_array(const CScriptArray &a)
 {
   std::vector<T> v;
@@ -836,8 +893,10 @@ template <class T> struct ret_conv<std::vector<T>> {
   using script = CScriptArray *;
   static CScriptArray *to(const std::vector<T> &v)
   {
-    asIScriptEngine *e = asGetActiveContext()->GetEngine();
-    CScriptArray *a = CScriptArray::Create(e->GetTypeInfoByDecl(array_decl<T>()));
+    asIScriptContext *c = asGetActiveContext();
+    asITypeInfo *t = c ? array_info<T>(c, c->GetEngine()) : nullptr;
+    if (!t) return nullptr;
+    CScriptArray *a = CScriptArray::Create(t);
     to_array(*a, v);
     return a;
   }
@@ -863,9 +922,48 @@ template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
   else c->SetArgObject(i, const_cast<U *>(&a)); // a value type (a string too), by value or reference
 }
 
+// an argument of a converted type: a std::string for const char * and std::string_view, an array<T> made of a vector (of the
+// parameter's array type), copied back into the vector after the call for a non-const reference (array<T> &inout); after
+// runs once the call is done
+template <class A> void set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, asUINT i, std::remove_reference_t<A> &a,
+                                   std::vector<std::function<void()>> &after)
+{
+  using U = std::remove_cvref_t<A>;
+  if constexpr (std::is_same_v<U, std::string_view> || std::is_same_v<U, const char *>) {
+    std::string *s;
+    if constexpr (std::is_same_v<U, std::string_view>) s = new std::string(a);
+    else s = new std::string(a ? a : "");
+    c->SetArgObject(i, s);
+    after.push_back([s] { delete s; });
+  }
+#ifdef NFCASBIND_ARRAY
+  else if constexpr (vector_of<U>::value) {
+    using E = typename vector_of<U>::elem;
+    int tid = 0;
+    sig->GetParam(i, &tid);
+    asITypeInfo *t = sig->GetEngine()->GetTypeInfoById(tid);
+    CScriptArray *arr = t ? CScriptArray::Create(t) : nullptr;
+    if (arr) to_array(*arr, a);
+    c->SetArgObject(i, arr); // (a reference: the address)
+    after.push_back([arr, &a] {
+      if (!arr) return;
+      if constexpr (std::is_lvalue_reference_v<A> && !std::is_const_v<std::remove_reference_t<A>>) a = from_array<E>(*arr);
+      arr->Release();
+    });
+  }
+#endif
+  else set_arg<A>(c, i, static_cast<A>(a));
+}
+
 template <class R> R get_ret(asIScriptContext *c)
 {
   if constexpr (std::is_same_v<R, bool>) return c->GetReturnByte() != 0;
+#ifdef NFCASBIND_ARRAY
+  else if constexpr (vector_of<R>::value) {
+    auto *arr = static_cast<CScriptArray *>(c->GetReturnObject()); // array<T>@: the context's until it is reused
+    return arr ? from_array<typename vector_of<R>::elem>(*arr) : R{};
+  }
+#endif
   else if constexpr (std::is_integral_v<R> && sizeof(R) == 1) return (R)c->GetReturnByte();
   else if constexpr (std::is_integral_v<R> && sizeof(R) == 2) return (R)c->GetReturnWord();
   else if constexpr ((std::is_integral_v<R> || std::is_enum_v<R>) && sizeof(R) == 4) return (R)c->GetReturnDWord();
@@ -885,22 +983,64 @@ template <class R, class... A> struct script_function {
     asIScriptContext *c = e->RequestContext();
     c->Prepare(fn.get());
     if (fn->GetFuncType() == asFUNC_DELEGATE) c->SetObject(fn->GetDelegateObject());
+    asIScriptFunction *sig = fn->GetFuncType() == asFUNC_DELEGATE ? fn->GetDelegateFunction() : fn.get();
+    std::vector<std::function<void()>> after;
     asUINT i = 0;
-    (set_arg<A>(c, i++, static_cast<A>(a)), ...);
+    (set_cb_arg<A>(c, sig, i++, a, after), ...);
     int r = c->Execute();
     if constexpr (std::is_void_v<R>) {
       if (r != asEXECUTION_FINISHED && outer) outer->SetException(c->GetExceptionString() ? c->GetExceptionString() : "callback failed");
       e->ReturnContext(c);
+      for (auto &f : after) f();
     } else {
       R v{};
       if (r == asEXECUTION_FINISHED) v = get_ret<R>(c);
       else if (outer) outer->SetException(c->GetExceptionString() ? c->GetExceptionString() : "callback failed");
       e->ReturnContext(c);
+      for (auto &f : after) f();
       return v;
     }
   }
 };
 
+// A std::function the script gets (a result, a data member): the script function it holds if it came from the script, else a
+// delegate (asIScriptEngine::CreateDelegate) binding a native_fn that holds a copy of it, an object of the hidden reference
+// type nfcasbind_native (registered, with no factory, in each script namespace that has such a funcdef), to a method of that
+// type with the funcdef's signature, which calls the std::function (through conv_call, converting as for any registered
+// function). The delegate counts the object; the object is deleted with the last delegate.
+struct native_callable {
+  int refs = 1;
+  virtual ~native_callable() = default;
+};
+inline void native_add_ref(native_callable *s) { s->refs++; }
+inline void native_release(native_callable *s)
+{
+  if (--s->refs == 0) delete s;
+}
+template <class R, class... A> struct native_fn : native_callable {
+  std::function<R(A...)> f;
+  explicit native_fn(std::function<R(A...)> f) : f(std::move(f)) {}
+  R invoke(A... a) { return f(std::forward<A>(a)...); }
+};
+// the method of nfcasbind_native that calls a native_fn<R, A...>, in each engine (the one registered last for an engine)
+template <class R, class... A> struct native_method {
+  inline static std::vector<std::pair<asIScriptEngine *, asIScriptFunction *>> fns;
+  static void set(asIScriptEngine *e, asIScriptFunction *f)
+  {
+    for (auto &p : fns)
+      if (p.first == e) {
+        p.second = f;
+        return;
+      }
+    fns.push_back({e, f});
+  }
+  static asIScriptFunction *get(asIScriptEngine *e)
+  {
+    for (auto &p : fns)
+      if (p.first == e) return p.second;
+    return nullptr;
+  }
+};
 // a script interface's method m (its function in each engine it is registered with, the last one for an engine at the same
 // address), called on a script object through a context of the object's engine like script_function: a script exception is
 // passed on to the script running (the method returns a value-initialized R), or thrown as script_error when none is
@@ -1018,12 +1158,42 @@ template <class R, class... A> struct arg_conv<std::function<R(A...)>> {
   static std::function<R(A...)> from(asIScriptFunction *f)
   {
     if (!f) return {};
+    // a delegate of a native callable the script got from C++: that callable again (no context in between)
+    if (f->GetFuncType() == asFUNC_DELEGATE && f->GetDelegateFunction() &&
+        f->GetDelegateFunction() == native_method<R, A...>::get(f->GetEngine())) {
+      std::function<R(A...)> g = static_cast<native_fn<R, A...> *>(static_cast<native_callable *>(f->GetDelegateObject()))->f;
+      f->Release();
+      return g;
+    }
     // the engine handed the reference over with the handle (the parameter is `@`, not `@+`): the std::function owns it
     return script_function<R, A...>{std::shared_ptr<asIScriptFunction>(f, [](asIScriptFunction *g) { g->Release(); })};
   }
 };
 template <class R, class... A> struct arg_conv<const std::function<R(A...)> &> : arg_conv<std::function<R(A...)>> {};
 template <class R, class... A> struct arg_conv<std::function<R(A...)> &&> : arg_conv<std::function<R(A...)>> {};
+
+// a std::function result (`fn @`, not an auto handle: the handle returned is counted once for the script): its script
+// function, counted once more, or a new delegate of a native_fn copy of it (null for an empty std::function, or when no
+// script is running or the engine has no method for its type)
+template <class R, class... A> struct ret_conv<std::function<R(A...)>> {
+  using script = asIScriptFunction *;
+  static asIScriptFunction *to(const std::function<R(A...)> &f)
+  {
+    if (!f) return nullptr;
+    if (auto *s = f.template target<script_function<R, A...>>()) {
+      s->fn->AddRef();
+      return s->fn.get();
+    }
+    asIScriptContext *c = asGetActiveContext();
+    asIScriptFunction *m = c ? native_method<R, A...>::get(c->GetEngine()) : nullptr;
+    if (!m) return nullptr;
+    native_callable *o = new native_fn<R, A...>(f);
+    asIScriptFunction *d = c->GetEngine()->CreateDelegate(m, o); // counts o
+    native_release(o);
+    return d;
+  }
+};
+template <class R, class... A> struct ret_conv<const std::function<R(A...)> &> : ret_conv<std::function<R(A...)>> {};
 
 template <class A> using script_arg = typename arg_conv<A>::script;
 template <class R> using script_ret = typename ret_conv<R>::script;
@@ -1085,6 +1255,13 @@ template <class T, info M> struct field_access {
   using F = typename[:remove_cv(type_of(M)):];
   static F get(T *s) { return s->[:M:]; }
   static void set(T *s, F v) { s->[:M:] = v; }
+};
+// a std::function field M of T (or of a base) as property accessors called with the object first: get_x returns the funcdef
+// handle (as a std::function result does), set_x takes one (as a std::function parameter does)
+template <class T, info M> struct callback_field {
+  using F = typename[:remove_cv(type_of(M)):];
+  static asIScriptFunction *get(const T *s) { return ret_conv<F>::to(s->[:M:]); }
+  static void set(T *s, asIScriptFunction *f) { s->[:M:] = arg_conv<F>::from(f); }
 };
 
 // a postfix ++ or -- (whose int parameter the script form has not), called with the object first
@@ -1504,16 +1681,60 @@ inline bool has_funcdef(asIScriptEngine *e, const char *n)
   return false;
 }
 
-// the funcdefs of F's callback parameters, in the engine's current default namespace, each once
+// the hidden reference type nfcasbind_native in the engine's current default namespace, registered (with its counting) the
+// first time; null when the engine refused it
+inline asITypeInfo *native_type(asIScriptEngine *e, counter &c)
+{
+  std::string_view ns = e->GetDefaultNamespace();
+  for (asUINT i = 0; i < e->GetObjectTypeCount(); i++) {
+    asITypeInfo *t = e->GetObjectTypeByIndex(i);
+    if (std::string_view(t->GetName()) == "nfcasbind_native" && std::string_view(t->GetNamespace()) == ns) return t;
+  }
+  int id = e->RegisterObjectType("nfcasbind_native", 0, asOBJ_REF);
+  c(id);
+  if (id < 0) return nullptr;
+  c(e->RegisterObjectBehaviour("nfcasbind_native", asBEHAVE_ADDREF, "void f()", NFCASBIND_FN(objfirst, (&native_add_ref))));
+  c(e->RegisterObjectBehaviour("nfcasbind_native", asBEHAVE_RELEASE, "void f()", NFCASBIND_FN(objfirst, (&native_release))));
+  return e->GetTypeInfoById(id);
+}
+
+// the method of nfcasbind_native (in the current default namespace, where the funcdef is: its types are found from there)
+// that a delegate of a native std::function<R(A...)> calls: the funcdef's declaration d named n_<k> (k making the name new:
+// two C++ signatures can have one script signature)
+template <class Fn> struct native_binding;
+template <class R, class... A> struct native_binding<std::function<R(A...)>> {
+  static void bind(asIScriptEngine *e, counter &c, const char *n, const char *d)
+  {
+    asITypeInfo *t = native_type(e, c);
+    if (!t) return;
+    if (asIScriptFunction *m = native_method<R, A...>::get(e); m && m->GetObjectType() == t) return;
+    std::string q = qualify(d).s, name = std::string(" ") + n + "(";
+    std::size_t at = q.find(name);
+    if (at == std::string::npos) return c(-1);
+    q.insert(at + name.size() - 1, "_" + std::to_string(t->GetMethodCount()));
+    int id = e->RegisterObjectMethod("nfcasbind_native", q.c_str(), NFCASBIND_FN(objfirst, (&conv_call<&native_fn<R, A...>::invoke>::call)));
+    c(id);
+    if (id >= 0) native_method<R, A...>::set(e, e->GetFunctionById(id));
+  }
+};
+
+// the funcdef of the callback type T (a std::function, by value or reference) in the engine's current default namespace,
+// once, and with Native (a std::function the script gets) the method a delegate of a native callable calls
+template <info T, bool Native> void bind_callback(asIScriptEngine *e, counter &c)
+{
+  if constexpr (is_callback(T) && !funcdef(T, true).empty()) {
+    static constexpr const char *n = cstr(funcdef(T, true));
+    static constexpr const char *d = cstr(funcdef(T, false));
+    if (!has_funcdef(e, n)) c(e->RegisterFuncdef(qualify(d)));
+    if constexpr (Native) native_binding<typename[:dealias(remove_cv(remove_reference(T))):]>::bind(e, c, n, d);
+  }
+}
+
+// the funcdefs of F's callback parameters and result
 template <info F> void bind_funcdefs(asIScriptEngine *e, counter &c)
 {
-  template for (constexpr info p : std::define_static_array(parameters_of(F))) {
-    if constexpr (is_callback(type_of(p)) && !funcdef(type_of(p), true).empty()) {
-      static constexpr const char *n = cstr(funcdef(type_of(p), true));
-      static constexpr const char *d = cstr(funcdef(type_of(p), false));
-      if (!has_funcdef(e, n)) c(e->RegisterFuncdef(qualify(d)));
-    }
-  }
+  template for (constexpr info p : std::define_static_array(parameters_of(F))) bind_callback<type_of(p), false>(e, c);
+  if constexpr (!is_constructor(F)) bind_callback<return_type_of(F), true>(e, c);
 }
 
 template <info F> void bind_function(asIScriptEngine *e, counter &c)
@@ -1790,6 +2011,16 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
           static constexpr const char *st = cstr("void set_" + script_name(m) + "(" + property_type(type_of(m)) + ") property");
           c(e->RegisterObjectMethod(qualify(tname), qualify(st), NFCASBIND_FN(objfirst, (&field_access<T, m>::set))));
         }
+      }
+    } else if constexpr (is_public(m) && !skipped(m) && !is_reference_type(type_of(m)) && is_callback(type_of(m)) &&
+                         !funcdef(type_of(m), true).empty()) {
+      // a std::function: property accessors taking and giving the funcdef's handle (callback_field)
+      bind_callback<type_of(m), true>(e, c);
+      static constexpr const char *g = cstr(funcdef(type_of(m), true) + " @get_" + script_name(m) + "() const property");
+      c(e->RegisterObjectMethod(qualify(tname), qualify(g), NFCASBIND_FN(objfirst, (&callback_field<T, m>::get))));
+      if constexpr (!is_const_type(type_of(m))) {
+        static constexpr const char *st = cstr("void set_" + script_name(m) + "(" + funcdef(type_of(m), true) + " @) property");
+        c(e->RegisterObjectMethod(qualify(tname), qualify(st), NFCASBIND_FN(objfirst, (&callback_field<T, m>::set))));
       }
     }
   };
