@@ -224,6 +224,7 @@ struct Shared {
   std::set<std::string> defined;                 // the names a TDEF of the program defines
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
+  std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils) the send's receiver is, or ""
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -2573,6 +2574,66 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
   return false;
 }
 
+// The host constant (File, Dir, IO or FileUtils) that R[reg] holds at insns[idx], or "": the instruction that last wrote
+// R[reg], found back in the same straight-line code as unknown_const_value finds it, is a GETCONST of that name (which the
+// program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
+// (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
+std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
+                            std::uint32_t reg) {
+  std::size_t j = idx;
+  while (j > 0) {
+    const mrb::Insn &w = insns[--j];
+    if (is_jump_op(w.op)) return "";
+    if (ext_prefix(w) || w.args.empty()) continue;
+    if (w.args[0] > reg) continue;
+    if (w.args[0] != reg) return "";
+    for (const mrb::Insn &in : insns) {
+      if (!is_jump_op(in.op)) continue;
+      const std::uint32_t off = (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) ? in.args.at(0) : in.args.at(1);
+      const std::size_t t = jump_target(in, s16(off));
+      if (t > w.pc && t <= insns[idx].pc) return "";
+    }
+    if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
+    const std::string name = sym_at(irep, w.args.at(1), w.pc);
+    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils") return "";
+    if (sh.const_names.count(name) != 0) return "";
+    if (w.op == mrb::OP_GETMCNST) {
+      // `::File`: the OCLASS right before it put Object in the same register
+      if (j == 0 || insns[j - 1].op != mrb::OP_OCLASS || insns[j - 1].args.empty() || insns[j - 1].args[0] != reg) return "";
+    }
+    return name;
+  }
+  return "";
+}
+
+// The class methods of File, Dir and FileUtils that the host's call (mrbbc_host_const_send) runs, by the argument count
+// (15: a splat). The other forms of these names (File.basename of one argument, File.read, exist?, ...) are lowered
+// elsewhere, and a name not here is a run-time refusal (mrbbc_send_unknown_const, NoMethodError for a name CRuby's class
+// does not have either).
+bool host_class_method(const std::string &cls, const std::string &name, unsigned n) {
+  const bool any = n >= 1;  // one or more paths, or a splat
+  if (cls == "File") {
+    return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
+           (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
+           ((name == "absolute_path?" || name == "size" || name == "size?" || name == "zero?" || name == "empty?" ||
+             name == "symlink?" || name == "readlines") && n == 1) ||
+           ((name == "delete" || name == "unlink") && n != 0) || (name == "rename" && n == 2) || (name == "chmod" && any && n != 1);
+  }
+  if (cls == "Dir") {
+    return ((name == "entries" || name == "children" || name == "rmdir" || name == "delete" || name == "unlink" ||
+             name == "empty?" || name == "glob") && n == 1) ||
+           (name == "mkdir" && (n == 1 || n == 2)) || ((name == "pwd" || name == "getwd") && n == 0) || (name == "[]" && any);
+  }
+  if (cls == "FileUtils") {
+    return ((name == "mkdir_p" || name == "makedirs" || name == "mkpath" || name == "rm_rf" || name == "rm_r" ||
+             name == "rmtree" || name == "rm_f" || name == "rm" || name == "remove" || name == "touch" || name == "mkdir") &&
+            n == 1) ||
+           ((name == "mv" || name == "move" || name == "cp" || name == "copy") && n == 2) ||
+           ((name == "pwd" || name == "getwd") && n == 0);
+  }
+  return false;
+}
+
 bool unknown_const_recv(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx) {
   const mrb::Insn &in = insns[idx];
   if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB) return false;
@@ -2813,6 +2874,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
+  // arguments' conversions run no program code (a path is a String), so there is no unwind check.
+  if (!dispatch && !has_blk && k == 0 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
+      host_class_method(sh.host_const_recv, name, n)) {
+    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    sh.shadow.insert(name);
+    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    return;
+  }
   if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
@@ -3186,9 +3257,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool ivar_set = !has_blk && n == 2 && k == 0 && name == "instance_variable_set";
   const bool ivar_def = !has_blk && n == 1 && k == 0 && name == "instance_variable_defined?";
   const bool const_get = !has_blk && n == 1 && k == 0 && name == "const_get";
-  // File.open of one or two arguments (mrbbc_file_open): the block gets an IO of the file's content; without a block the IO
-  // is the value
-  const bool file_open = k == 0 && (n == 1 || n == 2) && name == "open";
+  // File.open of one to three arguments (mrbbc_file_open): a reading block gets an IO of the file's content, a writing one
+  // (a "w" or "a" mode, or open(2) flags) an IO of the open file; without a block the IO is the value
+  const bool file_open = k == 0 && n >= 1 && n <= 3 && name == "open";
   // recv.method(name) (mrbbc_method_new), and Method#arity, owner, receiver and to_proc (mrbbc_method_query)
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
   // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
@@ -3200,13 +3271,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int proc_query = (!has_blk && n == 0 && k == 0)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
-  // and flush (a splat of arguments too: `@io.write(*args)`), and an IO's close, closed? and rewind; a stream's << is
-  // mrbbc_append's
+  // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
+  // flock, fsync, fileno, chmod and readline; a stream's << is mrbbc_append's
   const bool host = !has_blk && k == 0 &&
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")));
+       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
+       // an open File's flock(op), fsync, fileno and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
+       (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno")) || (name == "chmod" && n == 1) ||
+       (name == "readline" && n == 0 && mode != SendMode::kSelf));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
   if (!dispatch && !has_blk && k == 0 && n != 15 && builtin_arity_out(name, n) && !uri) {
@@ -5015,6 +5089,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
+    sh.host_const_recv = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB)
+                             ? host_const_name(sh, irep, insns, idx, in.args.at(0)) : std::string();
     // (with a host the check is in the host, right after the clause's RAISEIF: the exit may be past the host's end)
     const bool pend_check_here = host == nullptr && pend_leave != 0 && in.pc == pend_leave &&
                                  (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
