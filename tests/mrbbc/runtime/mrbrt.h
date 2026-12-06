@@ -46,7 +46,8 @@ enum mrbbc_tag {
   MRBBC_MATCH = 14, /* a MatchData: a copy of the subject and the byte range of each group */
   MRBBC_RANGE = 15, /* an integer/nil bounded Range; endpoints are traced values */
   MRBBC_BIG = 16, /* an Integer past 64 bits: its MBig (the sign and the limbs), collected */
-  MRBBC_CPX = 17 /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_CPX = 17, /* a Complex: its real and imaginary parts (Integers or Floats), collected */
+  MRBBC_TIME = 18 /* a Time: its instant and its zone mode, collected */
 };
 
 #ifndef MRBBC_VALUE
@@ -240,6 +241,11 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
+/* URI (CRuby's uri library): Kernel#URI (argv[0] self, argv[1] the argument), and the URI builtins by name (argv[0] the
+ * receiver, argv[1..argc] the arguments): URI.parse and the module's methods, URI::DEFAULT_PARSER's, a URI's readers and
+ * setters */
+void mrbbc_kernel_uri(MV *dst, MV *argv, long argc);
+void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name);
 
 /* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
  * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
@@ -784,6 +790,10 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 /* Math.name(x) for the one-argument functions of Math (sqrt, cbrt, exp, log, log2, log10, the trigonometric ones) */
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+/* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
+ * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
+ * a NoMethodError. */
+void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);

@@ -50,6 +50,8 @@
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
 # FrozenError text.
+# time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
+# errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # private_constant and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
@@ -81,9 +83,13 @@
 # errors: the pinned mruby has no catch, no Exception#cause, no mruby-metaprog, no caller, another generator than CRuby's
 # MT19937 (random_seeded compares CRuby's seeded numbers; random_props only properties of unseeded ones) and no lazy;
 # exception_cause and caller_locations print only properties that hold for CRuby's locations and the runtime's stand-in.
+# uri_parse, uri_classes, uri_errors, uri_setters, uri_merge, uri_www_form and rterr/uri_invalid, rterr/uri_component and
+# rterr/uri_relative_merge are CRuby's run and errors (CRuby's uri library; the pinned mruby has no URI); rterr/uri_ftp is
+# the closed world's NotImplementedError for a URI of the ftp scheme.
 # set_core, set_enum, mutex_monitor, eql_hash_keys, rterr/set_* and rterr/mutex_* are CRuby 4.0's run and errors (the
 # pinned mruby has no Set, Mutex or Monitor, and its uniq and intersect? compare with ==); send0_more_preds is CRuby's
 # value ([1].intersect?([1.0]) is false: CRuby compares by hash and eql?, the pinned mruby's by ==).
+# set_time is CRuby's run (Times in a Set, uniq and Hash keys: equal instants hash and compare alike).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)

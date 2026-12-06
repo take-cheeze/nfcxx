@@ -79,7 +79,8 @@ module KeepSummary
   # above the callee's entry index and keeps the store roots there (callee_arena.rb), so a store under it still counts.
   AUDITED_HELPERS = Set['bc2cpp_sym', 'bc2cpp_fixnum_add', 'bc2cpp_fixnum_sub', 'bc2cpp_fixnum_mul',
                         'bc2cpp_cconst_get', 'bc2cpp_owner_class_at', 'bc2cpp_owner_ref', 'bc2cpp_arena_exit',
-                        'bc2cpp_root_kept', 'bc2cpp_stores_itself', 'bc2cpp_arena_back', 'bc2cpp_loop_root'].freeze
+                        'bc2cpp_root_kept', 'bc2cpp_stores_itself', 'bc2cpp_arena_back', 'bc2cpp_loop_root',
+                        'bc2cpp_equal_literal'].freeze
   # Calls that run code only on the way to a raise: the raise helpers, and the frozen check, which returns normally
   # having run nothing. mrb_exc_get_id names the raised class (an argument of the raise).
   RAISES = Set['mrb_raise', 'mrb_raisef', 'mrb_exc_raise', 'mrb_no_method_error', 'mrb_argnum_error',

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <time.h>
 #include <limits>
+#include <sstream>
 
 namespace nfcuop {
 namespace ut {
@@ -682,7 +683,17 @@ std::vector<Array> Session::eval_all(const std::vector<Tensor>& ts, const std::m
   }
   const char* trace_env = std::getenv("NFCUOP_TRACE");
   const bool trace = trace_env && *trace_env;   // the kernels are timed only when asked (render_c profile)
+  // NFCUOP_KERNEL_SCRIPT names a kernel generator script (render_script, e.g. scripts/uopgen/uopgen.rb; docs/notes/uop-kernel-script.md) used instead of render_c
+  // for static programs, with the words of NFCUOP_KERNEL_SCRIPT_ARGS as more arguments. A program with run-time sizes keeps render_c.
   CProgram prog = render_c(roots, trace);
+  const char* script = std::getenv("NFCUOP_KERNEL_SCRIPT");
+  if (script && *script && !trace && !prog.dynamic) {
+    ScriptOptions opt;
+    const char* args = std::getenv("NFCUOP_KERNEL_SCRIPT_ARGS");
+    std::istringstream words(args ? args : "");
+    for (std::string w; words >> w;) opt.args.push_back(w);
+    prog = render_script(roots, script, opt);
+  }
   std::string key = cc + "\n" + prog.source;
   auto it = modules_.find(key);
   if (it == modules_.end()) it = modules_.emplace(key, CModule::compile(prog, cc)).first;
