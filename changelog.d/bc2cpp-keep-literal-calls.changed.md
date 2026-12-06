@@ -1,0 +1,1 @@
+- bc2cpp: an element read held across a Hash literal with literal keys, or across `===` on an Integer or String literal (when `==` has only its native bodies), is no longer rooted: neither call runs Ruby code. This saves 1.4 KB on rpg-maker-clone's Wio build.
