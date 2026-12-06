@@ -41,3 +41,6 @@ run is fuel-bounded, and so is the nesting of calls.
     nfcxx_ir run FILE FUNCTION   # run a function without parameters: value, trap or stuck
                                  # (FUNCTION may be main; the functions of FILE are available to its calls)
     tests/lean/run.sh            # also runs the IR functions in lean/tests/sem with their known outcomes
+
+The checker also builds with nfcxx itself (LeanPathB -> Path B -> QBE) and must agree with the lake build on every
+golden and command: `tests/lean-pathb/selfhost/run.sh` (docs/notes/lean-pathb.md, "Self-hosting the IR checker").
