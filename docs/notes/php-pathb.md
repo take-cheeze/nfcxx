@@ -200,6 +200,9 @@ and exceptions; `phprt_int.h` what the two share.
 - **openssl and xxh** (`phprt_builtins_openssl.inc`, libcrypto): `openssl_encrypt`/`openssl_decrypt` with the AEAD
   modes, php's IV and key padding and warnings, the cipher lengths, `openssl_digest`, `openssl_random_pseudo_bytes`,
   `openssl_error_string`; `hash()` knows `xxh32`, `xxh64`, `xxh3` and `xxh128` (libxxhash, header only).
+- **Passwords** (`phprt_builtins_password.inc`): `password_hash`, `password_verify`, `password_get_info`,
+  `password_needs_rehash`, `password_algos` and `crypt`, bcrypt and the other crypt(3) schemes through libxcrypt's
+  `crypt_rn`, argon2i and argon2id through libargon2, with php's defaults, option checks and messages.
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
   connections and reads each request with http_parser (nodejs/http-parser); a complete request is answered by a

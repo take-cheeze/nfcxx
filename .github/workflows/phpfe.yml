@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
           sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 ruby rake \
-            libpcre2-dev libsqlite3-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev curl
+            libpcre2-dev libsqlite3-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl
 
       - name: Build QBE and the mruby tool
         run: |

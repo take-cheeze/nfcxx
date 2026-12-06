@@ -6,6 +6,7 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
+require 'fileutils'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -187,7 +188,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'read_length' => ['$stdin.read(1)', 'NotImplementedError'],
     'host_new' => ['File.new', 'NotImplementedError'],
     'missing_open' => ['File.open(ARGV[0])', 'Errno::ENOENT'],
-    'open_write' => ['File.open(ARGV[0], "w")', 'NotImplementedError'],
+    'open_mode' => ['File.open(ARGV[0], "q")', 'ArgumentError'],
     'read_negative' => ['File.open(ARGV[0]).read(-1)', 'ArgumentError'],
     'path_receiver' => ['Object.new.path', 'NoMethodError'],
     'close_receiver' => ['Object.new.closed?', 'NoMethodError'],
@@ -196,6 +197,70 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'rewind_closed' => ['io = File.open(ARGV[0]); io.close; io.rewind', 'IOError'],
     'rewind_stdout' => ['$stdout.rewind', 'NotImplementedError']
   }
+  # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
+  # flags, permission bits: write, puts, read, flock, fsync, fileno, chmod, closed when its block returns, breaks or raises),
+  # each run in a working directory of its own (the program removes what it makes: the directory must be empty after)
+  host_fs = fixture.call('host_fs', <<~'RUBY')
+    require "fileutils"
+    r = []
+    r << [File.dirname("/"), File.dirname("a/"), File.dirname("//a"), File.dirname("a//b//"), File.dirname("/a"), File.dirname(""), File.dirname("a"), File.dirname("/a/b/c", 2), File.dirname("/a/b/c", 0), File.dirname("a/b", 5), File.dirname("///")]
+    r << [File.basename("/", ".rb"), File.basename("a/b.rb", ".rb"), File.basename("a/b.rb", ".*"), File.basename(".rb", ".rb"), File.basename("b.rb/", ".rb"), File.basename("a.tar.gz", ".gz"), File.basename("a.tar.gz", "*"), File.basename("x", ""), File.basename("", ".rb"), File.basename(".bashrc", ".*"), File.basename("a.", ".*"), File.basename("//", "")]
+    r << [File.join, File.join("a"), File.join("a/", "/b"), File.join("a//", "b"), File.join("a", "//b"), File.join("", "b"), File.join("a", ""), File.join("a", ["b", ["c"]]), File.join("/", "x"), File.join("", ""), File.join([])]
+    r << [File.expand_path("/a/../b/./c/"), File.expand_path("x", "/y"), File.expand_path("../x", "/y/z"), File.expand_path("//a"), File.expand_path("/.."), File.expand_path("a//b", "/"), File.expand_path("/a/b/.."), File.expand_path("", "/q"), File.expand_path("..", "/")]
+    r << [File.absolute_path("~", "/r"), File.absolute_path("x/..", "/r"), File.absolute_path?("/x"), File.absolute_path?("x"), File.split("/a/b"), File.split("a"), File.split("/")]
+    cwd = Dir.pwd
+    r << [File.expand_path("x") == File.join(cwd, "x"), Dir.getwd == cwd, FileUtils.pwd == cwd]
+    File.write("f.txt", "one\ntwo\nthree")
+    r << [File.size("f.txt"), File.size?("f.txt"), File.size?("nope"), File.zero?("f.txt"), File.empty?("nope"), File.readlines("f.txt")]
+    r << [FileUtils.mkdir_p("d/e/f"), FileUtils.mkdir_p(["d/e", "g"]), Dir.exist?("d/e/f"), Dir.children("d").sort, Dir.entries("d/e").sort, Dir.empty?("d/e/f"), Dir.empty?("d"), Dir.empty?("f.txt")]
+    r << [FileUtils.touch("d/e/f/t.rb"), FileUtils.touch(["d/x.rb", "d/.hidden.rb"]), File.rename("f.txt", "d/f.txt"), FileUtils.cp("d/f.txt", "g"), FileUtils.mv("g/f.txt", "g/h.txt")]
+    r << [Dir.glob("**/*"), Dir.glob("**/*.rb"), Dir["d/**/*.rb"], Dir["{g,d}/*"], Dir["**/"], Dir["*/"], Dir["d/../g/*"], Dir["nope/*"], Dir["d"], Dir["d//x.rb"], Dir["./d/*"], Dir["[dg]*"], Dir["?"], Dir["*", "g/*"], Dir.glob(["g/*", "d/*"]), Dir["d/.*"], Dir["**/.hidden.rb"]]
+    r << [File.chmod(0600, "d/x.rb", "g/h.txt"), File.symlink?("d/x.rb"), File.delete("d/x.rb"), File.unlink("g/h.txt", "d/f.txt"), Dir.mkdir("m"), Dir.rmdir("m"), Dir.mkdir("m", 0700), Dir.unlink("m")]
+    r << [FileUtils.rm_f("nope"), FileUtils.rm(["d/.hidden.rb"]), FileUtils.mkdir("q"), FileUtils.rm_r("q"), FileUtils.rm_rf(["d", "g"]), Dir.children(".")]
+    File.open("lock", File::CREAT | File::RDWR, 0644) do |f|
+      r << [f.flock(File::LOCK_EX), f.write("ab", "c"), f.fsync, f.fileno.is_a?(Integer), f.chmod(0600), f.path, f.closed?]
+      f.flock(File::LOCK_UN)
+    end
+    w = File.open("w.txt", "w")
+    w.puts("x", 1)
+    w.print("y")
+    w.close
+    r << [w.closed?, w.close, File.read("w.txt"), File.read("lock")]
+    File.open("w.txt", "a") { |f| f.write("z") }
+    v = File.open("w.txt", "r+") { |f| [f.read(2), f.write("Q"), f.read] }
+    r << [v, File.read("w.txt"), File.open("w.txt") { |f| [f.readline, f.readline, (f.readline rescue $!.class)] }]
+    x = begin
+      File.open("w.txt", "w") { |f| f.write("partial"); raise "boom" }
+    rescue => e
+      e.message
+    end
+    r << [x, File.read("w.txt"), File.open("w.txt", "wb") { |f| break 42 }, File.read("w.txt"), [File::SEPARATOR, File::ALT_SEPARATOR, File::PATH_SEPARATOR, File::LOCK_EX, File::LOCK_NB, File::CREAT, File::RDWR]]
+    FileUtils.rm_rf(["lock", "w.txt"])
+    r << Dir.children(".")
+    $stdout.write(r.inspect)
+  RUBY
+  # Errno errors of the file system's calls: CRuby's message (the C function and the path) and class, in a working directory
+  # with a file f and a directory d holding a file x
+  fs_errors = {
+    'size' => 'File.size("m")', 'delete' => 'File.delete("f", "m")', 'unlink_dir' => 'File.unlink("d")',
+    'rename' => 'File.rename("m", "n")', 'readlines' => 'File.readlines("m")', 'chmod' => 'File.chmod(0o644, "m")',
+    'entries' => 'Dir.entries("m")', 'children' => 'Dir.children("m")', 'mkdir' => 'Dir.mkdir("d")',
+    'rmdir' => 'Dir.rmdir("m")', 'rmdir_full' => 'Dir.rmdir("d")', 'empty' => 'Dir.empty?("m")',
+    'mkdir_p' => 'require "fileutils"; FileUtils.mkdir_p("f/x")', 'rm' => 'require "fileutils"; FileUtils.rm("m")',
+    'fu_mkdir' => 'require "fileutils"; FileUtils.mkdir(["n", "d"])', 'mv' => 'require "fileutils"; FileUtils.mv("m", "n")',
+    'touch' => 'require "fileutils"; FileUtils.touch("m/x")', 'open_flags' => 'File.open("m", File::RDONLY)',
+    'open_dir' => 'File.open("d", "w")', 'readline_eof' => 'File.open("f") { |io| io.readline }',
+    'write_reader' => 'File.open("f") { |io| io.write("x") }', 'read_writer' => 'File.open("n", "w") { |io| io.read }',
+    'closed_write' => 'io = File.open("n", "w"); io.close; io.write("x")', 'exists' => 'File.exists?("f")',
+    'join_type' => 'File.join("a", nil)'
+  }
+  fs_tree = lambda do |path|
+    FileUtils.rm_rf(path)
+    FileUtils.mkdir_p(File.join(path, 'd'))
+    File.write(File.join(path, 'f'), '')
+    File.write(File.join(path, 'd', 'x'), 'x')
+  end
+  fs_message = ->(text) { text.lines.first.to_s.chomp.sub(/\A.*?:\d+:in '[^']*': /, '').sub(/\A[^:]*: /, '') }
   %w[8 4 16].each do |value|
     exe = build.call(value, "state#{value}", [state, harness])
     path = File.join(dir, "records#{value}")
@@ -232,6 +297,28 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
       check.call("#{name} error layout #{value}: #{err}", result.exitstatus == 1 && out.empty? && err.end_with?("(#{error_class})\n"))
       check.call('invalid write truncated its target', File.read(target) == 'preserved') if name == 'write_type'
     end
+    exe = build.call(value, "host_fs#{value}", [host_fs])
+    ref = fixture.call("reference_host_fs#{value}", byte_mode + File.read(host_fs))
+    cwd = File.join(dir, "cwd#{value}")
+    rcwd = File.join(dir, "rcwd#{value}")
+    [cwd, rcwd].each { |d| FileUtils.mkdir_p(d) }
+    expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, chdir: rcwd)
+    actual, err, result = Open3.capture3(exe, chdir: cwd)
+    check.call("host_fs differs: #{[actual, err, result.exitstatus].inspect} != #{[expected, expected_err, expected_status.exitstatus].inspect}",
+               expected_status.success? && result.success? && actual == expected && err == expected_err)
+    check.call('host_fs left files behind', Dir.children(cwd).empty? && Dir.children(rcwd).empty?)
+    fs_errors.each do |name, source|
+      src = fixture.call("fs_#{name}", source)
+      exe = build.call(value, "fs_#{name}#{value}", [src])
+      fs_tree.call(cwd)
+      fs_tree.call(rcwd)
+      _, expected_err, expected_status = Open3.capture3(RbConfig.ruby, src, chdir: rcwd)
+      out, err, result = Open3.capture3(exe, chdir: cwd)
+      check.call("fs_#{name} error layout #{value}: #{err.inspect} != #{expected_err.inspect}",
+                 result.exitstatus == 1 && expected_status.exitstatus == 1 && out.empty? &&
+                 fs_message.call(err) == fs_message.call(expected_err))
+    end
+    [cwd, rcwd].each { |d| FileUtils.rm_rf(d) }
     # without libuv the standard streams' output goes through stdio, as Kernel#puts does; their input and files need the host
     src = fixture.call('unhosted', '$stdout.write("ok")' + "\n" + '$stdin.read')
     exe = build.call(value, "unhosted#{value}", [src], false)
