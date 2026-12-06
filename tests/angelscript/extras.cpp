@@ -15,7 +15,7 @@
 
 namespace extras {
 struct Inventory {
-  std::vector<std::string> items; // no script property: a container (it is reached through the methods)
+  std::vector<std::string> items; // the property accessors get_items / set_items (copies), and the methods
 
   struct Slot {                   // Inventory::Slot in the script
     int index = 0;
