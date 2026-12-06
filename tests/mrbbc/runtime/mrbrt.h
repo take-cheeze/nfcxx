@@ -498,6 +498,9 @@ void mrbbc_ary_push(MV *ary, const MV *v);
  * is mrbbc_ary_len of the array). */
 void mrbbc_splat(MV *dst, const MV *v);
 void mrbbc_ary_cat(MV *dst, const MV *src);
+/* ARYCAT of a splat that only a send, __send__ or public_send reads (the lowering checks the next instruction): an Array
+ * splatted alone (dst nil) is passed as it is, since the send copies its elements before anything runs; else mrbbc_ary_cat. */
+void mrbbc_ary_cat_arg(MV *dst, const MV *src);
 /* ARGARY's rest (vm.c): the elements of src appended to the array dst when src is an Array, nothing otherwise. */
 void mrbbc_ary_cat_array(MV *dst, const MV *src);
 MV *mrbbc_splat_argv(const MV *self, const MV *ary);
