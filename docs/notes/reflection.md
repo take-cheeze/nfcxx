@@ -70,6 +70,7 @@ What it registers, from reflection alone:
 | `opCmp` | a value type for which `std::three_way_comparable<T>` holds: `a <=> b` as -1, 0 or 1 (the script's `<`, `<=`, `>`, `>=`); else one with `<`: from `a < b` and `b < a` |
 | free operators | an operator function of the namespace whose first operand is a bound value type: a method of it called with the object first (`asCALL_CDECL_OBJFIRST`, through a wrapper, so the function can take it by value); otherwise, whose last is: the reversed method (`opMul_r`, `asCALL_CDECL_OBJLAST`) |
 | `RegisterObjectBehaviour(asBEHAVE_CONSTRUCT)` | a value type's public constructors but copy and move: a placement-new wrapper made by `substitute(^^construct, {T, parameter types...})` |
+| `asOBJ_GC` and the collector's behaviours | a class annotated `[[=nfcasbind::gc]]` (a counted reference type): `asBEHAVE_GETREFCOUNT`, `_SETGCFLAG`, `_GETGCFLAG` from its `ref_count()`, `set_gc_flag()` and `gc_flag()` (`nfcasbind::gc_counted` is a base with them and `add_ref`/`release`; any `add_ref`/`release` clears the flag); `asBEHAVE_ENUMREFS` and `_RELEASEREFS` generated from its fields (private too, a base's too) that are pointers to counted types or `std::vector`s of them, each given to `GCEnumCallback` or released and cleared, then the class's own `enum_refs(asIScriptEngine *)` / `release_refs(asIScriptEngine *)` for references held otherwise. Its factories tell the collector of each new object (`NotifyGarbageCollectorOfNewObject`, with the type info of the calling script's engine); an object the host makes is not tracked unless the host does that |
 | `asBEHAVE_FACTORY` | a `ref` class's public constructors but copy and move: `new T(...)` (made by `substitute(^^make, ...)`), counted once by the constructor; a `nocount` class has none |
 | copy constructor, destructor, `opAssign` | for a value type that is not POD, from the type traits |
 | `opImplCast`, `opCast` | between a reference type and a public base (virtual too) of the same kind: the handle converts to the base's implicitly, and back with `cast<Monster>(e)` (a `dynamic_cast`) when the base is polymorphic |
@@ -99,7 +100,8 @@ Not mapped: templates (only their instances could be bound), containers but `std
 member: it is reached through methods), a vector of reference types, pointer parameters to anything but a reference type
 and `const char`, the conversions on free operators and factories' handles, function pointers (a script function has no
 C function pointer; `std::function` is mapped), a `std::function` result or data member, a postfix `++`/`--` of a
-virtual base, and garbage collected types (`asOBJ_GC`). An inline namespace is a script namespace like any other (P2996 has no query for
+virtual base, and references the collector would have to find in other containers or in a `std::function` (a
+delegate). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
 The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
@@ -113,7 +115,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds five programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds six programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -134,7 +136,10 @@ two functions; default arguments on a free function, a method, a static member f
 a reference type's factory. `tests/angelscript/spaces.cpp` (`spaces.expected.txt`): nested namespaces bound twice (into
 the global namespace and into `app`), types of a sibling, child and parent namespace in fields, methods, constructors, a
 free operator, a funcdef and a base class, an unnamed namespace; a diamond of virtual bases with the shared base's field
-as accessors, its methods and counting through wrappers, and handle casts to and from it. It reports SKIP
+as accessors, its methods and counting through wrappers, and handle casts to and from it.
+`tests/angelscript/cycles.cpp` (`cycles.expected.txt`): garbage collected types (`gc_counted`, a derived one, one with its
+own counting and `enum_refs`) in cycles the script drops (two nodes, a node and itself, a parent and its children through a
+private `std::vector<Node *>`), alive until a full collection frees all but what a global handle keeps. It reports SKIP
 when the source cannot be downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` add-on with the rest.
 
 ## EDG gaps met on the way
