@@ -503,7 +503,9 @@ class CudaDevicePlan
     inl << "--checks=off" if device_checks == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
-        run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--groups-dir=#{@groups_dir}",
+        # the functions are compiled by NFCXX_EMIT_JOBS threads (default 4); the text does not depend on the count
+        run_cmd(ptx_emit, "--emit", "--sm=#{@sm}", "--f2i=convert", "--int=gpu", *inl, "--jobs=#{env("NFCXX_EMIT_JOBS", "4")}",
+                "--groups-dir=#{@groups_dir}",
                 "--max-const-bytes=#{env("NFCXX_CUDA_MAX_CONST_BYTES", "65536")}",
                 "--max-ptx-lines=#{env("NFCXX_CUDA_MAX_PTX_LINES", "1000000")}", *kopts, "#{@dev}.ir")
       end

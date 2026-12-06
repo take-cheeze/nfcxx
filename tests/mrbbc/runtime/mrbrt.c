@@ -1135,6 +1135,33 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
   mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
 }
 
+/* obj.singleton_class.remove_method(names) (argv[0] obj, argv[1..argc] the names, Symbols or Strings): each name's singleton
+ * method of obj is removed (a class's or an object's own list), NameError for a name it does not have, as CRuby's. The value
+ * (CRuby's singleton class, which the lowering does not make) is not read; *dst gets obj. */
+void mrbbc_remove_singleton(MV *dst, MV *argv, long argc) {
+  long i;
+  MDef **head;
+  if (tag_of(&argv[0]) == MRBBC_CLS) head = &cls_of(&argv[0])->sdefs;
+  else if (tag_of(&argv[0]) == MRBBC_OBJ) head = &obj_of(&argv[0])->sdefs;
+  else head = NULL;
+  if (head != NULL) check_mutable(&argv[0]);
+  for (i = 1; i <= argc; i++) {
+    char buf[256];
+    const char *name = name_cstr(&argv[i], buf, sizeof buf);
+    long sym = intern_lookup(name);
+    MDef **at = head;
+    while (at != NULL && *at != NULL && (*at)->sym != sym) at = &(*at)->next;
+    if (at == NULL || *at == NULL || sym < 0) {
+      char msg[400];
+      snprintf(msg, sizeof msg, "method '%s' not defined in the singleton class of %s", name, class_name(&argv[0]));
+      mrbbc_raise("NameError", msg);
+    }
+    *at = (*at)->next;
+    meth_epoch++;
+  }
+  *dst = argv[0];
+}
+
 /* The singleton method of the name on an object: its own list, then the modules it extends (the last extended first). */
 static MDef *find_obj_sdef(const MV *recv, const char *name) {
   MDef *d;
@@ -2219,6 +2246,15 @@ static MClass *scope_class(const char *path) {
     snprintf(full, sizeof full, "%s%s", c->name, cut);
     return find_full(full);
   }
+}
+
+/* SETCONST in a block: a constant of the block's lexical scope (scope, as mrbbc_getconst_lex takes it), as CRuby's cref. */
+void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val) {
+  MClass *c = scope_class(scope);
+  MV owner;
+  if (c == NULL) mrbbc_raise("NotImplementedError", "a constant of this scope is not lowered yet");
+  owner = ptr_value(MRBBC_CLS, c);
+  mrbbc_setconst(&owner, name, val);
 }
 
 /* The lexical scopes of path, innermost first ("A::B", then "A"): a constant of each, or a class or module defined in it.
@@ -8092,6 +8128,47 @@ void mrbbc_instance_eval(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* instance_exec(args) { } (argv[0] the receiver, argv[1..argc] the arguments): the block runs with the receiver as self, as
+ * mrbbc_instance_eval's does, and gets the arguments. */
+void mrbbc_instance_exec(MV *dst, MV *argv, long argc, const MV *blk) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given (yield)");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *blk;
+  roots[1] = argv[0];
+  if (tag_of(&roots[0]) == MRBBC_BLK && !clo_of(&roots[0])->meth && !clo_of(&roots[0])->collect) {
+    Clo *copy = gc_alloc(GC_CLO, sizeof *copy);
+    *copy = *clo_of(&roots[0]);
+    copy->self = roots[1];
+    set_obj(&roots[0], MRBBC_BLK, copy);
+  }
+  mrbbc_yield(dst, &roots[0], argv, argc);
+  mrbbc_gc_leave(&frame);
+}
+
+/* class_eval, module_eval, class_exec and module_exec with a block that is not a class block (a block value): the block runs
+ * with the receiver argv[0] as self, as instance_exec's does, and gets the receiver (kind 0) or the arguments argv[1..argc]
+ * (kind 1). The receiver must be a class or a module (NoMethodError otherwise, as CRuby's); a builtin class is not lowered. */
+static int builtin_class(const MClass *c);
+void mrbbc_eval_blk_val(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name) {
+  MV args[2];
+  if (tag_of(&argv[0]) != MRBBC_CLS) no_method(name, &argv[0]);
+  if (builtin_class(cls_of(&argv[0]))) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s of the builtin class %s is not lowered yet", name, cls_of(&argv[0])->name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("ArgumentError", "no block given");
+  if (kind == 1) {
+    mrbbc_instance_exec(dst, argv, argc, blk);
+    return;
+  }
+  args[0] = argv[0];
+  args[1] = argv[0];
+  mrbbc_instance_exec(dst, args, 1, blk);
+}
+
 typedef struct LoopCall {
   MV roots[5]; /* block, self, ignored yield result, pending exit value, exception */
   long status;
@@ -9661,6 +9738,32 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   mrbbc_gc_leave(&frame);
 }
 
+/* to_enum(name = :each, *args).each { ... } and enum_for (the lowering's enum_each_site; argv[0] the receiver, argv[1..argc] the
+ * name and the arguments): the program method `name` called with the arguments and the block, so the each yields what the
+ * method yields and its value is the method's, as CRuby's Enumerator#each. A builtin method is not lowered. */
+void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
+  MV roots[1 + 16];
+  MrbbcGCFrame frame;
+  char buf[256];
+  const char *key = "each";
+  long n = argc > 0 ? argc - 1 : 0, k;
+  int id;
+  if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
+  if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  id = user_method(&argv[0], key, n);
+  if (id < 0) {
+    char msg[320];
+    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  mrbbc_gc_enter(&frame, roots, 1 + 16);
+  roots[0] = *blk;
+  roots[1] = argv[0];
+  for (k = 0; k < n; k++) roots[2 + k] = argv[k + 2];
+  mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
+  mrbbc_gc_leave(&frame);
+}
+
 /* Method objects (Kernel#method and recv.method, with a Symbol or String name). The lookup is the one a call with self (or
  * the explicit receiver) makes, private methods included: an object's singleton methods, then its class chain; a class's
  * singleton methods, then Object's; any other value: a builtin of method_builtins, else Object's (the program's top-level
@@ -10678,6 +10781,29 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   roots[0] = *blk;
   mrbbc_hash_new(&roots[1], 0);
   hash_of(&roots[1])->dflt = roots[0];
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_new_blk(MV *dst, const MV *cls, const MV *blk) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MClass *c;
+  int id;
+  if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
+  c = cls_of(cls);
+  if (c->is_module) mrbbc_no_method(cls, "new");
+  if (c == builtin_cls(BC_CLASS) || c == builtin_cls(BC_MODULE))
+    mrbbc_raise("NotImplementedError", "new with a block is not lowered for this receiver");
+  if (c == builtin_cls(BC_HASH) || c == builtin_cls(BC_FIBER)) {
+    mrbbc_hash_new_blk(dst, cls, blk);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *blk;
+  mrbbc_alloc(&roots[1], cls);
+  id = mrbbc_find_init(&roots[1], 0, 0);
+  if (id >= 0) mrbbc_user_call(id, &roots[2], &roots[1], &roots[0], 0);
   *dst = roots[1];
   mrbbc_gc_leave(&frame);
 }

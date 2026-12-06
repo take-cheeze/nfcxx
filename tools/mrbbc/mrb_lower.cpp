@@ -158,6 +158,13 @@ struct Shared {
   // a def in it defines a method of the class, and a bare private, protected or public sets its default visibility
   std::set<std::pair<const mrb::Irep *, std::size_t>> class_exec_sites;
   std::set<const mrb::Irep *> class_blocks;
+  // the literal blocks of instance_eval and instance_exec calls (a receiver's or self's), by the call's name: a def in one
+  // is a singleton method of self, the receiver (CRuby's cref there is the receiver's singleton class), when the program
+  // defines no method of the call's name
+  std::map<const mrb::Irep *, std::string> instance_blocks;
+  // to_enum(:m, args).each { ... } and enum_for (enum_each_site): the each call, by its site -> the argument vector of the
+  // to_enum call (a slot of the function, set at the to_enum) and its count
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
   // Data.define(:a, ...) of literal members (data_names), by its site: each member's name and its reader's number; its
   // literal block, if any, is a class block too
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::pair<std::string, int>>> data_sites;
@@ -173,6 +180,8 @@ struct Shared {
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
   // methods of names known at run time (mrbbc_alias_singleton_dyn), by their sites
   std::set<std::pair<const mrb::Irep *, std::size_t>> singleton_class_sites, singleton_alias_sites;
+  // the other calls on such a singleton class (singleton_alias_site's kind, kSclRemove, kSclEval, kSclDefine), by their sites
+  std::map<std::pair<const mrb::Irep *, std::size_t>, int> singleton_calls;
   bool singleton_alias_dyn = false;
   // the with_index and each_with_index calls (with a block) that a blockless map, each, select, ... is fused into, by their
   // site: the kind of the blockless call (kWiMap, ...; see the fusion at its SEND0)
@@ -1517,36 +1526,89 @@ std::vector<std::string> struct_names(const mrb::Irep &irep, const std::vector<m
 
 bool is_jump_op(int op);
 
-// singleton_class (SSEND0, or SEND0 of a receiver) at insns[i] whose value is only the receiver of an alias_method of two
-// arguments (SEND R[a] :alias_method, no keywords) after it: the instructions between them set the arguments in the registers
-// above R[a] (none names R[a] in any operand, none jumps, and no jump lands among them). The alias_method's index, or 0.
-std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+// The calls on a singleton class that the lowering takes (singleton_alias_site's kind): alias_method(new, old),
+// remove_method(names) whose value is not read, class_eval or module_eval of a literal block that does not read its self
+// (self_free_block) and define_method (a self call of the send family with the literal name too).
+constexpr int kSclAlias = 0, kSclRemove = 1, kSclEval = 2, kSclDefine = 3;
+
+// A literal block whose body only defines methods (TDEF) and loads literals, with no parameter: its self (a singleton class
+// in CRuby) is never read, so the block may run with the object as self, the defs going to its singleton (instance_blocks).
+bool self_free_block(const mrb::Irep &body) {
+  for (const mrb::Insn &p : mrb::decode_iseq(body)) {
+    switch (p.op) {
+      case mrb::OP_ENTER: if (p.args[0] != 0) return false; break;
+      case mrb::OP_TDEF: case mrb::OP_LOADNIL: case mrb::OP_LOADSYM: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+      case mrb::OP_NOP: break;
+      case mrb::OP_RETURN: if (p.args[0] == 0) return false; break;
+      default: return false;
+    }
+  }
+  return true;
+}
+
+// singleton_class (SSEND0, or SEND0 of a receiver) at insns[i] whose value is only the receiver of one call after it (SEND or
+// SENDB R[a], no keywords: alias_method of two arguments, remove_method of names whose value the next instruction does not
+// read, class_eval or module_eval of a self-free literal block, define_method of a name and a block or a body, or a send of
+// the family naming :define_method): the instructions between them set the arguments in the registers above R[a] (none names
+// R[a] in any operand, none jumps, and no jump lands among them). The call's index (its kind in *kind: kScl*), or 0.
+std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, int *kind = nullptr) {
   const mrb::Insn &in = insns[i];
   if ((in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SEND0) || sym_at(irep, in.args[1], in.pc) != "singleton_class") return 0;
   const std::uint32_t a = in.args[0];
   std::size_t j = i + 1;
+  int found = -1;
   for (; j < insns.size(); ++j) {
     const mrb::Insn &p = insns[j];
-    if (p.op == mrb::OP_SEND && p.args[0] == a && sym_at(irep, p.args[1], p.pc) == "alias_method" && p.args[2] == 2) break;
+    if ((p.op == mrb::OP_SEND || p.op == mrb::OP_SENDB) && p.args[0] == a) {
+      const std::string call = sym_at(irep, p.args[1], p.pc);
+      const unsigned n = p.args[2] & 0x0f, k = p.args[2] >> 4;
+      std::string lit;
+      if (k != 0 || n == 15) return 0;
+      if (p.op == mrb::OP_SEND && call == "alias_method" && n == 2) found = kSclAlias;
+      else if (p.op == mrb::OP_SEND && call == "remove_method" && n >= 1) found = kSclRemove;
+      else if (p.op == mrb::OP_SENDB && (call == "class_eval" || call == "module_eval") && n == 0 && insns[j - 1].op == mrb::OP_BLOCK &&
+               insns[j - 1].args[0] == a + 1 && self_free_block(child_at(irep, insns[j - 1].args[1], insns[j - 1].pc)))
+        found = kSclEval;
+      else if (call == "define_method" && ((p.op == mrb::OP_SENDB && n == 1) || (p.op == mrb::OP_SEND && n == 2)))
+        found = kSclDefine;
+      else if ((call == "send" || call == "__send__" || call == "public_send") && literal_name(irep, insns, j, a + 1, lit) &&
+               lit == "define_method" && ((p.op == mrb::OP_SENDB && n == 2) || (p.op == mrb::OP_SEND && n == 3)))
+        found = kSclDefine;
+      else return 0;
+      break;
+    }
     if (is_jump_op(p.op) || p.op == mrb::OP_RETURN || p.op == mrb::OP_RETURN_BLK || p.op == mrb::OP_BREAK) return 0;
     // an argument's instruction writes a register above R[a] (and reads none at or below it but locals, which its second
-    // operand names unless that operand is a symbol, a literal or another frame's register)
+    // operand names unless that operand is a symbol, a literal, a child or another frame's register)
     if (p.args.empty() || p.args[0] <= a) return 0;
     const bool b_free = p.op == mrb::OP_LOADSYM || p.op == mrb::OP_LOADL || p.op == mrb::OP_LOADI8 || p.op == mrb::OP_LOADINEG ||
                         p.op == mrb::OP_LOADI16 || p.op == mrb::OP_LOADI32 || p.op == mrb::OP_STRING ||
                         p.op == mrb::OP_SYMBOL || p.op == mrb::OP_GETCONST || p.op == mrb::OP_GETUPVAR || p.op == mrb::OP_GETIV ||
-                        p.op == mrb::OP_GETGV;
+                        p.op == mrb::OP_GETGV || p.op == mrb::OP_BLOCK || p.op == mrb::OP_LAMBDA;
     for (std::size_t k = 1; k < p.args.size() && !b_free; ++k) {
       if (p.args[k] == a) return 0;
     }
   }
   if (j >= insns.size()) return 0;
+  if (found == kSclRemove) {
+    // remove_method's value is the singleton class, which the lowering does not make: the next instruction must not read it
+    if (j + 1 >= insns.size()) return 0;
+    const mrb::Insn &nx = insns[j + 1];
+    const bool dead = (nx.op == mrb::OP_RAISEIF || nx.op == mrb::OP_RETURN) ? nx.args[0] != a
+                      : nx.op == mrb::OP_RETNIL || nx.op == mrb::OP_JMP || nx.op == mrb::OP_STOP ? true
+                      : !nx.args.empty() && nx.args[0] == a &&
+                        (nx.op == mrb::OP_LOADNIL || nx.op == mrb::OP_LOADSELF || nx.op == mrb::OP_LOADSYM ||
+                         nx.op == mrb::OP_LOADTRUE || nx.op == mrb::OP_LOADFALSE || nx.op == mrb::OP_LOADI8 ||
+                         nx.op == mrb::OP_STRING || nx.op == mrb::OP_GETIV || (nx.op == mrb::OP_MOVE && nx.args[1] != a));
+    if (!dead) return 0;
+  }
   for (const mrb::Insn &p : insns) {
     if (!is_jump_op(p.op)) continue;
     const std::uint32_t off = (p.op == mrb::OP_JMP || p.op == mrb::OP_JMPUW) ? p.args.at(0) : p.args.at(1);
     const std::size_t t = jump_target(p, s16(off));
     if (t > in.pc && t <= insns[j].pc) return 0;
   }
+  if (kind != nullptr) *kind = found;
   return j;
 }
 
@@ -1651,6 +1713,34 @@ int eval_block_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, 
     }
   }
   return kind;
+}
+
+// A self call to_enum(:m, args) or enum_for at insns[i] (SSEND or SSEND0 R[a], no keywords, no splat) whose value is only the
+// receiver of an each with a block (SENDB R[a] :each 0 right after it, the instructions between them setting registers past
+// R[a], no jump into them): the index of the each; 0 otherwise.
+std::size_t enum_each_site(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) return 0;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  if (name != "to_enum" && name != "enum_for") return 0;
+  if (in.op == mrb::OP_SSEND && ((in.args[2] >> 4) != 0 || (in.args[2] & 0x0f) == 15)) return 0;
+  const unsigned a = in.args[0];
+  for (std::size_t j = i + 1; j < insns.size() && j <= i + 3; ++j) {
+    const mrb::Insn &p = insns[j];
+    if (is_jump_op(p.op) || p.op == mrb::OP_RETURN || p.op == mrb::OP_RETURN_BLK || p.op == mrb::OP_BREAK) return 0;
+    if (p.op == mrb::OP_SENDB && p.args[0] == a && sym_at(irep, p.args[1], p.pc) == "each" && p.args[2] == 0) {
+      for (const mrb::Insn &q : insns) {
+        if (!is_jump_op(q.op)) continue;
+        const std::uint32_t off = (q.op == mrb::OP_JMP || q.op == mrb::OP_JMPUW) ? q.args.at(0) : q.args.at(1);
+        const std::size_t t = jump_target(q, s16(off));
+        if (t > in.pc && t <= p.pc) return 0;
+      }
+      return j;
+    }
+    if (p.op != mrb::OP_BLOCK && p.op != mrb::OP_MOVE && p.op != mrb::OP_GETUPVAR && p.op != mrb::OP_LOADNIL) return 0;
+    if (p.args.empty() || p.args[0] <= a) return 0;
+  }
+  return 0;
 }
 
 // The names of a class body's attr_reader, attr_writer or attr_accessor call at insns[i] (SSEND R[a] n): each argument
@@ -1949,10 +2039,23 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
-    if (const std::size_t j = singleton_alias_site(irep, insns, i)) {
+    int scl = -1;
+    if (const std::size_t j = singleton_alias_site(irep, insns, i, &scl)) {
       sh.singleton_class_sites.insert({&irep, in.pc});
-      sh.singleton_alias_sites.insert({&irep, insns[j].pc});
-      sh.singleton_alias_dyn = sh.dyn_names = true;
+      if (scl == kSclAlias) {
+        sh.singleton_alias_sites.insert({&irep, insns[j].pc});
+        sh.singleton_alias_dyn = sh.dyn_names = true;
+      } else {
+        sh.singleton_calls[{&irep, insns[j].pc}] = scl;
+        if (scl == kSclEval)
+          sh.instance_blocks[&child_at(irep, insns[j - 1].args[1], insns[j - 1].pc)] = sym_at(irep, insns[j].args[1], insns[j].pc);
+      }
+    }
+    if ((in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) && i > 0 && insns[i - 1].op == mrb::OP_BLOCK) {
+      const std::string &call = sym_at(irep, in.args[1], in.pc);
+      if ((call == "instance_eval" || call == "instance_exec") && (in.args[2] >> 4) == 0 &&
+          insns[i - 1].args[0] == block_reg(in.args[0], in.args[2] & 0x0f, 0))
+        sh.instance_blocks[&child_at(irep, insns[i - 1].args[1], insns[i - 1].pc)] = call;
     }
     if (const mrb::Irep *cb = class_exec_site(irep, insns, i)) {
       sh.class_exec_sites.insert({&irep, in.pc});
@@ -2663,6 +2766,27 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // obj.singleton_class.alias_method(new, old) (singleton_alias_site): singleton_class leaves obj in R[a], and alias_method
   // aliases obj's singleton method (mrbbc_alias_singleton_dyn; the value is the new name's Symbol, CRuby's)
   if (name == "singleton_class" && !dispatch && sh.singleton_class_sites.count({&c.irep, in.pc}) != 0) return;
+  // remove_method of names, class_eval of a self-free literal block and define_method on obj.singleton_class: obj's singleton
+  // methods (mrbbc_remove_singleton; the block run with obj as self, its defs singleton methods of obj; define_singleton_method)
+  {
+    auto scl = sh.singleton_calls.find({&c.irep, in.pc});
+    if (scl != sh.singleton_calls.end() && !dispatch) {
+      if (scl->second == kSclRemove) {
+        const CallArgs ca = emit_call_args(c, "rmargv" + std::to_string(in.pc), c.reg(a), a, n, 0);
+        c.line("(eval (call void &\"mrbbc_remove_singleton\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+        return;
+      }
+      if (scl->second == kSclEval && has_blk) {
+        c.line("(eval (call void &\"mrbbc_instance_eval\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(block_reg(a, 0, 0)) + "))");
+        emit_block_site(c, c.reg(a), in.pc + in.len);
+        return;
+      }
+      if (scl->second == kSclDefine && name == "define_method") {
+        lower_define_method(c, sh, in, "define_singleton_method", a, n, has_blk, true, "(const long 0)");
+        return;
+      }
+    }
+  }
   if (name == "alias_method" && !dispatch && sh.singleton_alias_sites.count({&c.irep, in.pc}) != 0) {
     c.line("(eval (call void &\"mrbbc_alias_singleton_dyn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(a + 2) + " @\"mrbbc_dyn_shadow\"))");
@@ -2733,6 +2857,27 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       emit_block_site(c, c.reg(a), in.pc + in.len);
       return;
     }
+  }
+  // class_eval, module_eval, class_exec and module_exec of any receiver with a block that is not a class block (a block value,
+  // `k.class_eval(&blk)`, or a literal block of a receiver the lowering does not know): the block runs with the receiver as
+  // self, as instance_exec's does (mrbbc_eval_blk_val: a class or module, NoMethodError otherwise); a def in it stays refused
+  if ((name == "class_eval" || name == "module_eval" || name == "class_exec" || name == "module_exec") && has_blk &&
+      k == 0 && !dispatch && ((name == "class_exec" || name == "module_exec") || n == 0)) {
+    const CallArgs ca = emit_call_args(c, "evargv" + std::to_string(in.pc), c.reg(a), a, n, 0);
+    const int ek = name == "class_exec" || name == "module_exec" ? kEvalClassExec : kEvalClass;
+    c.line("(eval (call void &\"mrbbc_eval_blk_val\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + " (const int " + num(ek) + ") @\"" + symbol_data(sh, name) + "\"))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
+  }
+  // instance_exec(args) { ... } (a block value too, a splat of arguments; no keywords): the block runs with the receiver as
+  // self and gets the arguments (mrbbc_instance_exec); its value is the call's
+  if (name == "instance_exec" && has_blk && k == 0 && !dispatch) {
+    const CallArgs ca = emit_call_args(c, "ieargv" + std::to_string(in.pc), c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_instance_exec\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+    return;
   }
   int code = 0, op = 0;
   // A regex literal is compiled to `compile` (the Regexp class's alias of new, with the same arguments): it is lowered as new
@@ -2830,9 +2975,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
-  // Hash.new with a closed block: the block is the default proc (mrbbc_hash_new_blk; the closed check is send_block_closed).
-  // Fiber.new { } is the same call (the runtime makes a fiber for the receiver Fiber).
-  const bool hash_new_blk = has_blk && n == 0 && k == 0 && name == "new";
+  // Zero-argument new with a block dispatches by class at runtime.
+  const bool zero_new_blk = has_blk && n == 0 && k == 0 && name == "new";
   // Fiber#resume(args), Fiber#transfer(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_transfer,
   // mrbbc_fiber_yield, mrbbc_fiber_alive): the runtime raises NoMethodError for another receiver. Fiber is a builtin
   // constant, so Fiber.yield is not a send on an unknown constant (unknown_const_recv). Fiber.current is the zero-argument
@@ -3011,7 +3155,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !hash_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send)
   {
@@ -3369,8 +3513,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"" + std::string(ary_max_blk ? "mrbbc_ary_max_blk" : sort_by_blk ? "mrbbc_ary_sort_by_blk" : "mrbbc_ary_index_blk") + "\" " +
            c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
     emit_unwind_check(c);
-  } else if (hash_new_blk) {
-    c.line("(eval (call void &\"mrbbc_hash_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+  } else if (zero_new_blk) {
+    c.line("(eval (call void &\"mrbbc_new_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (fiber_resume || fiber_transfer || fiber_yield) {
     // the switch runs the program on another stack and comes back here: no pending return or break crosses it
     const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
@@ -5124,6 +5269,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // in a class block (Shared::class_blocks) a def goes to the new class, self (mrbbc_def_in_block); `def obj.m` defines a
         // singleton method of obj anywhere
         const bool class_block = kind == Kind::Block && sh.class_blocks.count(&irep) != 0;
+        unsigned sdef_recv = x[0];
+        // in the literal block of instance_eval or instance_exec a def is a singleton method of self (the receiver)
+        const auto ib = sh.instance_blocks.find(&irep);
+        if (kind == Kind::Block && !singleton && !class_block && ib != sh.instance_blocks.end() &&
+            sh.defined.count(ib->second) == 0) {
+          singleton = true;
+          sdef_recv = 0;
+        }
         if (kind != Kind::Main && kind != Kind::Class && !singleton && !class_block)
           refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
@@ -5137,7 +5290,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                num(bp.req + bp.post) + ") (const long " + (bp.rest != 0 ? std::string("-1") : num(bp.len())) +
                                ") (const int " + num(flags) + ")";
         if (singleton) {
-          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(sdef_recv) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
         } else if (class_block) {
           c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id +
                  " $\"visibility\"))");
@@ -5879,6 +6032,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           lower_send(c, sh, in, name, x[0], n, k, self_blk);
           break;
         }
+        // instance_exec(args, &blk) of self: the block with self as self (mrbbc_instance_exec); class_eval(&blk) and the others
+        // of self with a block that is not a class block (mrbbc_eval_blk_val)
+        if (sh.defined.count(name) == 0 && k == 0 && self_blk &&
+            (name == "instance_exec" || ((name == "class_exec" || name == "module_exec") ||
+                                         ((name == "class_eval" || name == "module_eval") && n == 0)))) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk);
+          break;
+        }
         // a send of the family, an instance variable or const_get builtin, or a one-argument String builtin, on self:
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
@@ -5918,6 +6080,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (name == "method" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
           break;
+        }
+        // to_enum(:m, args).each { ... } (enum_each_site) of a program that defines neither: the each calls m with its block
+        // (mrbbc_enum_each), so its value is m's, as CRuby's; the to_enum keeps its arguments in a slot for it
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 && k == 0 && n <= 14) {
+          if (const std::size_t e = enum_each_site(insns, irep, idx)) {
+            const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+            sh.enum_each[{&irep, insns[e].pc}] = {ca.argv, ca.argc};
+            break;
+          }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
             k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
@@ -5991,7 +6162,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // Kernel#eval(string[, binding[, file[, line]]]) of a program that does not define eval: a closed world compiles no
         // code at run time, so the call raises NotImplementedError when it runs (TypeError for a source that is not a
         // String), as class_eval of a String does (mrbbc_eval_string). Its paths that never run compile.
-        if (name == "eval" && sh.defined.count(name) == 0 && k == 0 && n >= 1 && n <= 4 && in.op != mrb::OP_SSENDB) {
+        if (((name == "eval" && n <= 4) || ((name == "class_eval" || name == "module_eval" || name == "instance_eval") && n == 1)) &&
+            sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
                  c.reg(x[0] + 1) + "))");
           break;
@@ -6069,6 +6241,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned n = has_c ? (x[2] & 0x0f) : 0;
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
+        // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
+        {
+          auto ee = sh.enum_each.find({&irep, in.pc});
+          if (ee != sh.enum_each.end()) {
+            c.line("(eval (call void &\"mrbbc_enum_each\" " + c.reg(x[0]) + " " + ee->second.first + " " + ee->second.second +
+                   " " + c.reg(block_reg(x[0], 0, 0)) + "))");
+            emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            break;
+          }
+        }
         // b.call(args) on the block parameter (block_param_unread): a yield of the block, as BLKCALL, through mrbbc_call_block;
         // recv.call(args) for a name the program does not define: a lambda or block value is called (mrbbc_call_any), and any
         // other receiver is NoMethodError (no value of the subset has a call of its own)
@@ -6313,6 +6495,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else if (kind == Kind::Class) {
           throw Refused("refused: SETCONST in the class << body of a value other than a class body's self is not lowered yet (pc " +
                         std::to_string(in.pc) + ")");
+        } else if (kind == Kind::Block) {
+          // in a block (a Class.new or class_eval block, an each in a class body): a constant of the block's lexical scope
+          // (its cref), not of its self, as CRuby's; a block in a `class << obj` body is not lowered
+          const auto scope = sh.lexical.find(&irep);
+          if (scope == sh.lexical.end() || scope->second.empty()) {
+            c.line("(eval (call void &\"mrbbc_setconst_object\" @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " +
+                   c.reg(x[0]) + "))");
+          } else if (scope->second.find("<<") != std::string::npos) {
+            throw Refused("refused: SETCONST in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          } else {
+            c.line("(eval (call void &\"mrbbc_setconst_lex\" @\"" + symbol_data(sh, scope->second) + "\" @\"" +
+                   symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
+          }
         } else {
           throw Refused("refused: SETCONST in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
