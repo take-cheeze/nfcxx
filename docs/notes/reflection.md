@@ -24,7 +24,9 @@ builds and runs with it, `^^` is refused without it and after `-fno-reflection`,
 the link, and `-fsyntax-only`.
 
 On macOS (libc++), EDG's `<meta>` needed two front end fixes: `std::string_view` is `std::__1::basic_string_view` there,
-which `il.c` `check_consistent_string_view_type` now accepts (an inline namespace of `std`), and `meta.stdh` no longer
+and its `std::vector` (the result of `members_of` and the other queries), `source_location` and `strong_ordering`
+are `std::__1` classes: `types.c` `is_namespace_std_or_inline_in_it`, used by `is_std_class` and `il.c`
+`check_consistent_string_view_type`, accepts an inline namespace of `std`; and `meta.stdh` no longer
 names a member `__unused`, a macro of `<sys/cdefs.h>`.
 
 Not covered: `-E` hands `-std=c++26` to the host compiler, which the host's g++ 13 refuses whether or not reflection is
