@@ -1170,6 +1170,25 @@ static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m) {
   (*v)[(*n)++] = m;
 }
 
+static MClass *kernel_mod;
+
+static MClass *kernel_module(void) {
+  if (kernel_mod == NULL) {
+    MClass *object = object_cls();
+    MClass *kernel = gc_alloc(GC_CLS, sizeof *kernel);
+    kernel->key = kernel->name = "Kernel";
+    kernel->is_module = 1;
+    /* Kernel precedes all other includes in insertion order, so lookup visits it last. */
+    cls_list_add(&object->incs, &object->ninc, &object->capinc, kernel);
+    memmove(object->incs + 1, object->incs, (size_t)(object->ninc - 1) * sizeof *object->incs);
+    object->incs[0] = kernel;
+    kernel->next = class_registry;
+    class_registry = kernel;
+    kernel_mod = kernel;
+  }
+  return kernel_mod;
+}
+
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
  * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
  * included from the last to the first, so the first is the nearest after recv (Ruby's order). include puts a module in the
@@ -1639,7 +1658,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   /* the class of the name in the outer scope (its full name, A::B), not another scope's class of the plain name: optcarrot's
    * CPU::OptimizedCodeBuilder and PPU::OptimizedCodeBuilder are two classes */
   if (outer == object_cls()) {
-    c = find_full(name);
+    c = strcmp(name, "Kernel") == 0 ? kernel_module() : find_full(name);
   } else {
     char full[512];
     size_t a = strlen(outer->name), m = strlen(name);
@@ -1769,6 +1788,7 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
 static MClass *core_class(const char *name) {
+  if (strcmp(name, "Kernel") == 0) return kernel_module();
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
@@ -6318,7 +6338,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
  * and rooted by the collector (mark_roots). core_class exposes only the supported subset as constants.
  * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
-static MClass *basic_cls, *kernel_mod;
+static MClass *basic_cls;
 
 static MClass *basic_object_cls(void) {
   if (basic_cls == NULL) {
@@ -6329,35 +6349,25 @@ static MClass *basic_object_cls(void) {
   return basic_cls;
 }
 
-/* Module#ancestors of a class or module (Ruby's method resolution order, mro_of): Object is followed by Kernel (a module
- * value only ancestors gives) and BasicObject, as in mruby. The builtin classes that include Comparable or Enumerable in
- * mruby are not lowered. */
+/* BasicObject is exposed in ancestors without changing Object's method lookup. */
 static MV ancestors_of(const MV *recv) {
   MClass **mro, *c;
   long n = 0, i;
+  int has_object = 0;
   MV out;
   if (tag_of(recv) != MRBBC_CLS) no_method("ancestors", recv);
   for (c = cls_of(recv); c != NULL; c = c->super) {
     if (c == builtin_cls(BC_NUMERIC) || c == builtin_cls(BC_STRING) || c == builtin_cls(BC_ARRAY) ||
         c == builtin_cls(BC_HASH) || c == builtin_cls(BC_RANGE) || c == builtin_cls(BC_STRUCT))
       mrbbc_raise("NotImplementedError", "ancestors of this builtin class is not lowered yet");
+    if (c == object_cls()) has_object = 1;
   }
-  if (kernel_mod == NULL) {
-    c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = "Kernel";
-    c->is_module = 1;
-    kernel_mod = c;
-  }
+  if (has_object) (void)kernel_module();
   (void)basic_object_cls();
   mro = mro_of(cls_of(recv), &n);
-  out = new_ary_value(n + 2);
-  for (i = 0; i < n; i++) {
-    set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, mro[i]);
-    if (mro[i] == object_cls()) {
-      set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, kernel_mod);
-      set_obj(&ary_of(&out)->items[ary_of(&out)->len++], MRBBC_CLS, basic_cls);
-    }
-  }
+  out = new_ary_value(n + has_object);
+  for (i = 0; i < n; i++) ary_of(&out)->items[ary_of(&out)->len++] = ptr_value(MRBBC_CLS, mro[i]);
+  if (has_object) ary_of(&out)->items[ary_of(&out)->len++] = ptr_value(MRBBC_CLS, basic_cls);
   free(mro);
   return out;
 }
@@ -12993,7 +13003,6 @@ static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
   mark_obj(basic_cls);
-  mark_obj(kernel_mod);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);

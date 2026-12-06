@@ -1,0 +1,1 @@
+- mrbbc forwards positional splats together with keywords to Ruby and native initializers.
