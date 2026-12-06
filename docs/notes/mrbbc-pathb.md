@@ -408,6 +408,8 @@ CRuby in three layouts with default/stress GC. It needed of the closed world:
 - `Process.clock_gettime` with `Process::CLOCK_REALTIME`, `CLOCK_MONOTONIC` and `CLOCK_PROCESS_CPUTIME_ID` (a Float of seconds).
 - `GC.stat`: a Hash of `count`, `heap_live_slots` and `total_allocated_objects` (the collector's own counts).
   These three are the classes only when the program defines no class of the name.
+- Block-form `instance_eval` runs the block with the receiver as self and as its
+  argument. Captured locals and nonlocal exits retain their original scope.
 - `class_eval`, `module_eval` and `instance_eval` of a String lower to a run-time NotImplementedError (a closed world has no
   eval): the SQL, Redis and HTTP patches a production build never installs compile, and a call stops the program. The test
   checks that natively; the runtime's NotImplementedError is never rescued.
