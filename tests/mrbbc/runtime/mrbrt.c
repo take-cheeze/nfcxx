@@ -242,8 +242,22 @@ typedef struct MDef {
    * which the lowering's define_method body (mrbbc_dm_call) runs with the receiver as self */
   int has_proc;
   MV proc;
+  /* the class define_method defined it on, the name it defined and the owner's kind (OWNER_*: dm_owner is NULL for an object's
+   * singleton method): the super of the body (mrbbc_dm_super) starts there, whatever name an alias calls it by */
+  struct MClass *dm_owner;
+  long dm_sym;
+  int dm_kind;
   struct MDef *next;
 } MDef;
+
+/* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
+static void dm_copy(MDef *dst, const MDef *src) {
+  dst->has_proc = src->has_proc;
+  dst->proc = src->proc;
+  dst->dm_owner = src->dm_owner;
+  dst->dm_sym = src->dm_sym;
+  dst->dm_kind = src->dm_kind;
+}
 
 typedef struct MIvar {
   const char *name;
@@ -326,6 +340,10 @@ static const char *pending_dyn_ivar = NULL;
 /* the block of the define_method entry (MDef.proc) a lookup has just found, for mrbbc_dm_call; NULL for any other entry */
 static const MV *pending_dm_proc = NULL;
 static int pending_dm_kd = 0;
+/* and its super's start (MDef.dm_owner, dm_sym, dm_kind) */
+static struct MClass *pending_dm_owner = NULL;
+static long pending_dm_sym = -1;
+static int pending_dm_kind = 0;
 /* the keyword flag mrbbc_dm_call hands to a define_method block of keyword parameters (its prologue reads it, mrbbc_dm_kw) */
 static long dm_entry_kw = 0;
 static MClass **owners = NULL;
@@ -844,6 +862,9 @@ static void add_def(MDef **head, const char *name, int id, long min, long max, i
   d->alias_owner = NULL;
   d->ivar = NULL;
   d->has_proc = 0;
+  d->dm_owner = NULL;
+  d->dm_sym = -1;
+  d->dm_kind = 0;
   d->id = id;
   d->min = min;
   d->max = max;
@@ -889,6 +910,9 @@ static int check_arity(const MDef *d, long argc, long kw) {
   pending_dyn_ivar = d->ivar;
   pending_dm_proc = d->has_proc ? &d->proc : NULL;
   pending_dm_kd = d->kd;
+  pending_dm_owner = d->dm_owner;
+  pending_dm_sym = d->dm_sym;
+  pending_dm_kind = d->dm_kind;
   return d->id;
 }
 
@@ -1016,13 +1040,11 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
     int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
     long min = d->min, max = d->max;
     const char *ivar = d->ivar;
-    int has_proc = d->has_proc;
-    MV proc = d->proc;
+    MDef from = *d;
     add_def(&c->defs, name, id, min, max, flags);
     find_def(c->defs, name)->alias_owner = c;
     find_def(c->defs, name)->ivar = ivar;
-    find_def(c->defs, name)->has_proc = has_proc;
-    find_def(c->defs, name)->proc = proc;
+    dm_copy(find_def(c->defs, name), &from);
     if (find_def(c->defs, name)->visibility == 0) find_def(c->defs, name)->visibility = visibility;
   }
 }
@@ -1239,14 +1261,31 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
     int id = d->id, flags = d->kd | (d->fast ? 2 : 0), visibility = d->visibility;
     long min = d->min, max = d->max;
     const char *ivar = d->ivar;
-    int has_proc = d->has_proc;
-    MV proc = d->proc;
+    MDef from = *d;
     add_def(list, name, id, min, max, flags);
     find_def(*list, name)->ivar = ivar;
-    find_def(*list, name)->has_proc = has_proc;
-    find_def(*list, name)->proc = proc;
+    dm_copy(find_def(*list, name), &from);
     if (find_def(*list, name)->visibility == 0) find_def(*list, name)->visibility = visibility;
   }
+}
+
+/* obj.singleton_class.alias_method(name, old) of names known at run time (Symbols or Strings): mrbbc_alias_singleton of
+ * target, and dst the new name's Symbol (CRuby's). shadow lists the names the lowering calls as builtins without a lookup (see
+ * mrbbc_define_method): an alias of one of those is refused, as those calls would not reach it. */
+static const char *persist_name(const char *s);
+void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow) {
+  char buf[256], buf_old[256], key[262];
+  const char *fresh, *from;
+  fresh = persist_name(name_cstr(name, buf, sizeof buf));
+  from = persist_name(name_cstr(old, buf_old, sizeof buf_old));
+  snprintf(key, sizeof key, "\n%s\n", fresh);
+  if (shadow != NULL && strstr(shadow, key) != NULL) {
+    char msg[400];
+    snprintf(msg, sizeof msg, "alias_method of '%s', a name the lowering calls as a builtin, is not lowered yet", fresh);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  mrbbc_alias_singleton(target, fresh, from);
+  *dst = sym_value(intern(fresh));
 }
 
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
@@ -1313,10 +1352,11 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   return d == NULL ? -1 : visible_arity(d, recv, name, argc, kw);
 }
 
+static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw);
+
 int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home) {
   int kind;
   MClass *owner = owner_of(method, &kind);
-  MDef *d = NULL;
   MrbbcGCFrame *frame;
   for (frame = gc_top; frame != NULL; frame = frame->prev) {
     if (frame->base == home) {
@@ -1324,6 +1364,13 @@ int mrbbc_find_super(const MV *self, int method, const char *name, long argc, lo
       break;
     }
   }
+  return super_lookup(self, owner, kind, name, argc, kw);
+}
+
+/* The superclass method of name for a method of owner (of the kind, OWNER_*) called on self: its number (check_arity), or -1
+ * for the builtin initialize (nil); NoMethodError when there is none. */
+static int super_lookup(const MV *self, MClass *owner, int kind, const char *name, long argc, long kw) {
+  MDef *d = NULL;
   if (kind == OWNER_OBJECT_SINGLETON) {
     /* a singleton method of an object: its superclass is the object's class, so the method of the class and its superclasses */
     if (tag_of(self) == MRBBC_OBJ) d = find_chain(obj_of(self)->cls, name, NULL);
@@ -1443,10 +1490,12 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
   return -1;
 }
 
+/* (a class Class.new or Struct.new made that no constant names yet is not found by its placeholder name: GETCONST Class is
+ * still the builtin, after `k = Class.new`) */
 static MClass *find_class(const char *key) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (strcmp(c->key, key) == 0) return c;
+    if (!c->anon && strcmp(c->key, key) == 0) return c;
   }
   return NULL;
 }
@@ -1455,7 +1504,7 @@ static MClass *find_class(const char *key) {
 static MClass *find_full(const char *name) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (strcmp(c->name, name) == 0) return c;
+    if (!c->anon && strcmp(c->name, name) == 0) return c;
   }
   return NULL;
 }
@@ -2247,6 +2296,9 @@ typedef struct Clo {
   /* the block of a Method of a define_method entry (MDef.proc; mhas_proc set), which its call hands to mrbbc_dm_call */
   int mhas_proc;
   MV mproc;
+  struct MClass *mdm_owner; /* and the entry's MDef.dm_owner, dm_sym and dm_kind */
+  long mdm_sym;
+  int mdm_kind;
   /* A collector (mrbbc_to_enum): self is an Array, and a yield appends its argument (an Array of them for any other count) */
   long collect;
 } Clo;
@@ -2615,8 +2667,7 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
       saved = *d;
       add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
       d = find_def(c->defs, name);
-      d->has_proc = saved.has_proc;
-      d->proc = saved.proc;
+      dm_copy(d, &saved);
       d->visibility = visibility;
       d->alias_owner = where == c ? saved.alias_owner : c;
     }
@@ -7671,12 +7722,10 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       {
         int id = d->id, flags = d->kd | (d->fast ? 2 : 0);
         const char *ivar = d->ivar;
-        int has_proc = d->has_proc;
-        MV proc = d->proc;
-        add_def(&c->sdefs, name, id, d->min, d->max, flags);
+        MDef from = *d;
+        add_def(&c->sdefs, name, id, from.min, from.max, flags);
         find_def(c->sdefs, name)->ivar = ivar;
-        find_def(c->sdefs, name)->has_proc = has_proc;
-        find_def(c->sdefs, name)->proc = proc;
+        dm_copy(find_def(c->sdefs, name), &from);
       }
       continue;
     }
@@ -7706,8 +7755,7 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
         saved = *d;
         add_def(&c->sdefs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
         d = find_def(c->sdefs, name);
-        d->has_proc = saved.has_proc;
-        d->proc = saved.proc;
+        dm_copy(d, &saved);
         d->alias_owner = where == c ? saved.alias_owner : c;
       }
       d->visibility = 1;
@@ -8643,6 +8691,14 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   d = find_def(*list, s);
   d->has_proc = 1;
   d->proc = roots[1];
+  d->dm_sym = intern(s);
+  if (tag_of(&roots[0]) == MRBBC_CLS) {
+    d->dm_owner = cls_of(&roots[0]);
+    d->dm_kind = singleton ? OWNER_CLASS_SINGLETON : OWNER_INSTANCE;
+  } else {
+    d->dm_owner = singleton ? NULL : object_cls();
+    d->dm_kind = singleton ? OWNER_OBJECT_SINGLETON : OWNER_INSTANCE;
+  }
   if (mode != NULL) set_def_mode(d, mode);
   *dst = sym_value(intern(s));
   mrbbc_gc_leave(&frame);
@@ -8650,33 +8706,91 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
 
 /* The body of a method define_method made (mrbbc_define_method): the lookup that chose it (check_arity) left its block in
  * pending_dm_proc. The block runs with self argv[0] (the receiver) and the arguments argv[1..argc], and the keyword hash of
- * the call (kw 1) as one more (the lowering refuses a literal block with keyword parameters). The block's value is the
- * method's; a `return` in a block within it (pending for the block's home, which the define_method block shares) ends it with
- * its value, as a return in a lambda does. The call's block is not passed on (a block's own block parameter is refused). */
-/* blk is the block the defined method's call gave: a body with a &b parameter is refused by the lowering, so it is not
- * read yet (it is the block that body's &b would take) */
+ * the call (kw 1) as one more unless the block takes keywords (mrbbc_dm_kw). The block's value is the method's; a `return` in
+ * a block within it (pending for the block's home, which the define_method block shares) ends it with its value, as a return
+ * in a lambda does, and so does a `break` out of the block itself (one the lowering did not make a lambda body's: a block
+ * value, `define_method(:m, &b)`; CRuby's). blk, the block the defined method's call gave, is the block's &b parameter
+ * (block_param_next, which its prologue takes: mrbbc_blk_param).
+ *
+ * The call's record (a frame of DM_ROOTS values: the block, the marker dm_marker, the class the entry was defined on, the
+ * name it defined and the owner's kind) is the frame just below the body's own (with the home's frame between them):
+ * mrbbc_dm_super finds it from the body's frame. */
+enum { DM_ROOTS = 5 };
+static MV block_param_next;
+static long dm_marker_sym = -1;
+static MV dm_marker(void) {
+  if (dm_marker_sym < 0) dm_marker_sym = intern("\001mrbbc define_method call");
+  return sym_value(dm_marker_sym);
+}
+static int is_dm_record(const MrbbcGCFrame *f) {
+  MV m;
+  if (f == NULL || f->n != DM_ROOTS || dm_marker_sym < 0) return 0;
+  m = dm_marker();
+  return tag_of(&f->base[1]) == MRBBC_SYM && sym_of(&f->base[1]) == sym_of(&m);
+}
+
 void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
-  MV roots[1];
+  MV roots[DM_ROOTS];
   MrbbcGCFrame frame, live;
-  MV *home;
-  (void)blk;
+  MV *home, *made;
   if (pending_dm_proc == NULL) mrbbc_raise("NotImplementedError", "a define_method body was called without its lookup");
-  mrbbc_gc_enter(&frame, roots, 1);
+  mrbbc_gc_enter(&frame, roots, DM_ROOTS);
   roots[0] = *pending_dm_proc;
   pending_dm_proc = NULL;
+  roots[1] = dm_marker();
+  roots[2] = pending_dm_owner != NULL ? ptr_value(MRBBC_CLS, pending_dm_owner) : nil_value();
+  roots[3] = pending_dm_sym >= 0 ? sym_value(pending_dm_sym) : nil_value();
+  roots[4] = int_value(pending_dm_kind);
   /* the keyword hash is a positional argument of a block without keyword parameters, else the block's prologue takes it */
   if (pending_dm_kd) dm_entry_kw = kw;
   else if (kw == 1) argc += 1;
   home = clo_of(&roots[0])->home;
+  made = clo_of(&roots[0])->frame;
   /* the home is live while the method runs (frame_live: a return out of a block in the body is not a LocalJumpError, even
    * when the body that made the define_method block has returned): a frame of no roots whose base is the home */
   if (home != NULL) mrbbc_gc_enter(&live, home, 0);
+  block_param_next = *blk;
   mrbbc_user_yield(ret, &roots[0], argv, argc);
+  block_param_next = nil_value();
   if (unwind_pending && !unwind_break && home != NULL && unwind_home == home) {
     *ret = unwind_value;
     unwind_pending = 0;
+  } else if (unwind_pending && unwind_break && made != NULL && unwind_home == made) {
+    *ret = unwind_value;
+    unwind_pending = 0;
+    unwind_break = 0;
   }
   mrbbc_gc_leave(&frame);
+}
+
+/* The record of the define_method call (mrbbc_dm_call) whose body runs in frame body, or NULL. A region of the body (a rescue)
+ * may register the same frame again, so each record of it is tried. */
+static MrbbcGCFrame *dm_record(const MV *body) {
+  MrbbcGCFrame *f, *p;
+  for (f = gc_top; f != NULL; f = f->prev) {
+    if (f->base != body) continue;
+    p = f->prev;
+    if (p != NULL && p->n == 0 && !is_dm_record(p)) p = p->prev;
+    if (is_dm_record(p)) return p;
+  }
+  return NULL;
+}
+
+/* super(args) in a define_method body whose frame is body (or a block in it): the superclass method of the name define_method
+ * defined, from the class it defined it on (an alias of it still looks up the defined name, as CRuby's does). Its number,
+ * or -1 for the builtin initialize, as mrbbc_find_super's. */
+int mrbbc_dm_super(const MV *self, const MV *body, long argc, long kw) {
+  MrbbcGCFrame *r = dm_record(body);
+  if (r == NULL || tag_of(&r->base[3]) != MRBBC_SYM)
+    mrbbc_raise("NotImplementedError", "super in a define_method block called outside its method is not lowered yet");
+  return super_lookup(self, tag_of(&r->base[2]) == MRBBC_CLS ? cls_of(&r->base[2]) : NULL, (int)int_of(&r->base[4]),
+                      sym_of(&r->base[3]), argc, kw);
+}
+
+/* a zsuper in a define_method body: CRuby's RuntimeError */
+void mrbbc_dm_zsuper(void) {
+  mrbbc_raise("RuntimeError", "implicit argument passing of super from method defined by define_method() is not supported."
+                              " Specify all arguments explicitly.");
 }
 
 long mrbbc_dm_kw(void) {
@@ -9107,6 +9221,9 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name) {
        * else a singleton method's (owner_of has the one define_method number of every such method) */
       c->mhas_proc = 1;
       c->mproc = d->proc;
+      c->mdm_owner = d->dm_owner;
+      c->mdm_sym = d->dm_sym;
+      c->mdm_kind = d->dm_kind;
       c->mowner = where;
       c->mowner_kind = where != NULL ? OWNER_INSTANCE : OWNER_OBJECT_SINGLETON;
     }
@@ -9131,6 +9248,9 @@ static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) {
     d.alias_owner = c->malias;
     d.has_proc = c->mhas_proc;
     d.proc = c->mproc;
+    d.dm_owner = c->mdm_owner;
+    d.dm_sym = c->mdm_sym;
+    d.dm_kind = c->mdm_kind;
     mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &blk, argc);
     return;
   }
@@ -10465,6 +10585,38 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c->next = class_registry;
   class_registry = c;
   set_obj(dst, MRBBC_CLS, c);
+}
+
+/* The block of Class.new { } or Struct.new(:a) { } (the lowering's class blocks) run with the new class cls as self and as its
+ * argument, as CRuby's class_eval of the block (module_exec) does; its value is dropped. A pending break or return is left
+ * for the call's site. */
+void mrbbc_class_exec(const MV *cls, const MV *blk) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->meth || clo_of(blk)->collect || clo_of(blk)->lambda)
+    mrbbc_raise("NotImplementedError", "a class's block of this kind is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *blk;
+  roots[1] = *cls;
+  roots[2] = *cls;
+  block_param_next = nil_value();
+  mrbbc_user_yield(&roots[3], &roots[0], &roots[1], 1);
+  mrbbc_gc_leave(&frame);
+}
+
+/* Class.new { } and Class.new(superclass) { } (argc 0 or 1): the new class (mrbbc_class_new), then its block
+ * (mrbbc_class_exec). Another receiver than the builtin Class is not lowered. */
+void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk) {
+  if (mrbbc_new_kind(recv, argc) != 1) mrbbc_raise("NotImplementedError", "new with a block is not lowered yet");
+  mrbbc_class_new(dst, recv, argc, superclass);
+  mrbbc_class_exec(dst, blk);
+}
+
+/* A def in a class block: a method of self, the class the block runs for (mrbbc_class_exec), with the block's default
+ * visibility. A self that is not a class (the block run some other way) is not lowered. */
+void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long max, int flags, const MV *mode) {
+  if (tag_of(self) != MRBBC_CLS) mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
+  mrbbc_def_in_mode(self, name, id, min, max, flags, mode);
 }
 
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other) {
@@ -12176,6 +12328,7 @@ static void traverse(const void *p) {
     }
     case GC_DEF:
       if (((const MDef *)p)->has_proc) mark_value(&((const MDef *)p)->proc);
+      mark_obj(((const MDef *)p)->dm_owner);
       mark_obj(((const MDef *)p)->next);
       break;
     case GC_CLS: {
@@ -12203,6 +12356,7 @@ static void traverse(const void *p) {
       mark_obj(c->malias);
       mark_obj(c->mowner);
       if (c->mhas_proc) mark_value(&c->mproc);
+      mark_obj(c->mdm_owner);
       break;
     }
     case GC_FOREIGN: {
