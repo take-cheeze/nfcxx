@@ -150,6 +150,8 @@ int phprt_fe_fetch(PV *iter, PV *pos, PV *key, PV *val);
  * function NAME. phprt_builtin runs builtin ID of tools/phpfe/php_builtins.inc. phprt_variadic collects the arguments
  * from FIRST on into an array (a variadic parameter). */
 void phprt_check_args(const char *name, int nargs, int required, int total);
+/* whether argument I was given (a named call can skip one) */
+int phprt_arg_given(const PV *args, int nargs, int i);
 void phprt_variadic(PV *dst, PV *args, int nargs, int first);
 /* The user functions, for callables ('name', call_user_func, ...): registered by php_main before the code runs. BYREF has
  * bit I set when parameter I is by reference. */

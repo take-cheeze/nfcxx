@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
@@ -1073,8 +1074,9 @@ PArr *obj_props_array(PObj *o, PClass *scope, int mangle) {
         const char *e = p;
         while (*e && *e != ' ') e++;
         int opt = e > p && e[-1] == '?';
+        const char *q = strncmp(p, "...", 3) == 0 ? p + 3 : p;
         PV key;
-        set_pstr(&key, new_str(p, (e - p) - opt));
+        set_pstr(&key, new_str(q, (e - q) - opt));
         set_pstr(arr_lookup_w(pa, &key), cstr(opt ? "<optional>" : "<required>"));
         p = *e ? e + 1 : e;
       }
@@ -1690,16 +1692,171 @@ void phprt_func_get_args(PV *dst, PV *args, int nargs, const PV *i) {
   set_parr(W(dst), a);
 }
 
+/* ---------------------------------------------------------------- named arguments */
+
+static const char *builtin_params(int id) {
+  static const struct {
+    const char *name, *params;
+  } table[] = {
+#define PARAMS(n, p) {n, p},
+#include "../php_builtin_params.inc"
+#undef PARAMS
+  };
+  const char *name = builtin_name(id);
+  for (size_t i = 0; i < sizeof table / sizeof table[0]; i++)
+    if (strcmp(table[i].name, name) == 0) return table[i].params;
+  return NULL;
+}
+
+typedef struct Param {
+  const char *name; /* after $ */
+  int len, optional, variadic;
+  const char *dflt; /* a builtin's =DEFAULT, or NULL */
+} Param;
+
+/* The parameters of the function C calls (its info text: "$a &$b? ...$c?"); -1 if unknown. */
+static int call_params(const PCall *c, Param *out, int max) {
+  const char *info = NULL;
+  if (c->fn && c->self && c->self->cls == phprt_closure_class && ((PClosure *)c->self->native)->fn == c->fn) {
+    info = ((PClosure *)c->self->native)->info;
+    if (info && strchr(info, '|')) info = strchr(info, '|') + 1;
+  } else if (c->fn) {
+    info = fn_info(c->fn);
+    if (info && strchr(info, '|')) info = strchr(info, '|') + 1;
+  } else if (c->builtin >= 0) {
+    info = builtin_params(c->builtin);
+  }
+  if (!info) return -1;
+  int n = 0;
+  const char *p = info;
+  while (*p && n < max) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    Param *q = &out[n++];
+    memset(q, 0, sizeof *q);
+    if (*p == '&') p++;
+    if (!strncmp(p, "...", 3)) {
+      q->variadic = 1;
+      p += 3;
+    }
+    if (*p == '$') p++;
+    q->name = p;
+    while (*p && *p != ' ' && *p != '?') p++;
+    q->len = (int)(p - q->name);
+    if (*p == '?') {
+      q->optional = 1;
+      p++;
+      if (*p == '=') q->dflt = ++p;
+    }
+    while (*p && *p != ' ') p++;
+  }
+  return n;
+}
+
+/* A builtin's default (php_builtin_params.inc's =DEFAULT); 0 if there is none to give. */
+static int builtin_default(const char *d, PV *v) {
+  memset(v, 0, sizeof *v);
+  switch (*d) {
+    case 'N': set_null(v); return 1;
+    case 'T': set_bool(v, 1); return 1;
+    case 'F': set_bool(v, 0); return 1;
+    case 'i': set_long(v, strtoll(d + 1, NULL, 10)); return 1;
+    case 'd': set_double(v, strtod(d + 1, NULL)); return 1;
+    case 'a': set_parr(v, new_arr(1)); return 1;
+    case 's': {
+      Buf b = {0};
+      for (const char *h = d + 1; isxdigit((unsigned char)h[0]) && isxdigit((unsigned char)h[1]); h += 2) {
+        char c = (char)strtol((char[]){h[0], h[1], 0}, NULL, 16);
+        buf_put(&b, &c, 1);
+      }
+      set_pstr(v, buf_str(&b));
+      return 1;
+    }
+    default: return 0;
+  }
+}
+
+/* The named arguments a variadic parameter collects (phprt_variadic of the function called next takes them). */
+static PArr *named_extra;
+
+int phprt_arg_given(const PV *args, int nargs, int i) { return i < nargs && args[i].tag != PHP_UNDEF; }
+
 void phprt_call_spread(PCall *c, PV *ret, const PV *list) {
   PArr *a = arr(deref(list));
-  PV *args = xalloc(sizeof(PV) * (size_t)(a->n + 1));
+  int64_t total = a->n;
+  int nnamed = 0;
+  for (int64_t e = 0; e < a->n; e++)
+    if (a->vals[e].tag != PHP_UNDEF && a->keys[e].tag == PHP_STRING) nnamed++;
+  PV *args = xalloc(sizeof(PV) * (size_t)(total + 64));
   int n = 0;
   for (int64_t e = 0; e < a->n; e++) {
     if (a->vals[e].tag == PHP_UNDEF) continue;
-    if (a->keys[e].tag == PHP_STRING) phprt_fatal("Error", "named arguments are not supported by the PHP front end");
+    if (a->keys[e].tag == PHP_STRING) continue;
     args[n++] = pv_copy(deref(&a->vals[e]));
   }
-  phprt_call(c, ret, args, n);
+  if (!nnamed) {
+    phprt_call(c, ret, args, n);
+    free(args);
+    return;
+  }
+  if (c->flags & CALL_MAGIC) {
+    /* __call and __callStatic get the named arguments under their names */
+    PV margs[2];
+    set_pstr(&margs[0], cstr(c->name));
+    PArr *m = new_arr(a->n + 1);
+    for (int i = 0; i < n; i++) *arr_append(m) = args[i];
+    for (int64_t e = 0; e < a->n; e++)
+      if (a->vals[e].tag != PHP_UNDEF && a->keys[e].tag == PHP_STRING)
+        *arr_lookup_w(m, &a->keys[e]) = pv_copy(deref(&a->vals[e]));
+    set_parr(&margs[1], m);
+    PV r;
+    memset(&r, 0, sizeof r);
+    c->fn(&r, margs, 2, c->self, c->called);
+    *ret = r;
+    free(args);
+    return;
+  }
+  Param ps[64];
+  int np = call_params(c, ps, 64);
+  if (np < 0) fatalf("Error", "Unknown named parameter $%s", str(&a->keys[0])->s);
+  int variadic = np > 0 && ps[np - 1].variadic;
+  int top = n;
+  PArr *extra = NULL;
+  for (int i = n; i < 64 + total; i++) memset(&args[i], 0, sizeof args[i]);
+  for (int64_t e = 0; e < a->n; e++) {
+    if (a->vals[e].tag == PHP_UNDEF || a->keys[e].tag != PHP_STRING) continue;
+    const char *k = str(&a->keys[e])->s;
+    int idx = -1;
+    for (int i = 0; i < np; i++)
+      if (!ps[i].variadic && (int)strlen(k) == ps[i].len && !strncmp(ps[i].name, k, (size_t)ps[i].len)) idx = i;
+    if (idx < 0) {
+      if (!variadic) fatalf("Error", "Unknown named parameter $%s", k);
+      if (!extra) extra = new_arr(4);
+      *arr_lookup_w(extra, &a->keys[e]) = pv_copy(deref(&a->vals[e]));
+      continue;
+    }
+    if (idx < n || args[idx].tag != PHP_UNDEF) fatalf("Error", "Named parameter $%s overwrites previous argument", k);
+    args[idx] = pv_copy(deref(&a->vals[e]));
+    if (idx + 1 > top) top = idx + 1;
+  }
+  /* the skipped parameters: a required one is an error; a builtin gets its default, a PHP function evaluates its own */
+  for (int i = n; i < top; i++) {
+    if (args[i].tag != PHP_UNDEF) continue;
+    if (!ps[i].optional)
+      fatalf("ArgumentCountError", "%s(): Argument #%d ($%.*s) not passed", c->name ? c->name : "{closure}", i + 1,
+             ps[i].len, ps[i].name);
+    if (!c->fn && !(ps[i].dflt && builtin_default(ps[i].dflt, &args[i])))
+      fatalf("ArgumentCountError", "%s(): Argument #%d ($%.*s) must be passed explicitly, because the default value is not known",
+             c->name, i + 1, ps[i].len, ps[i].name);
+  }
+  /* a required parameter after the last given one */
+  for (int i = top; i < np; i++)
+    if (!ps[i].optional && !ps[i].variadic)
+      fatalf("ArgumentCountError", "%s(): Argument #%d ($%.*s) not passed", c->name ? c->name : "{closure}", i + 1,
+             ps[i].len, ps[i].name);
+  named_extra = extra;
+  phprt_call(c, ret, args, top);
+  named_extra = NULL;
   free(args);
 }
 
@@ -1809,6 +1966,8 @@ int resolve_callable_quiet(PCall *c, const PV *v, PClass *scope) { return resolv
 
 void phprt_variadic(PV *dst, PV *args, int nargs, int first) {
   PArr *a = new_arr(nargs > first ? nargs - first : 1);
+  PArr *extra = named_extra;
+  named_extra = NULL;
   for (int i = first; i < nargs; i++) {
     PV *slot = arr_append(a);
     if (args[i].tag == PHP_REFERENCE) {
@@ -1818,6 +1977,8 @@ void phprt_variadic(PV *dst, PV *args, int nargs, int first) {
       *slot = pv_copy(&args[i]);
     }
   }
+  if (extra)
+    for (int64_t e = 0; e < extra->n; e++) *arr_lookup_w(a, &extra->keys[e]) = extra->vals[e];
   set_parr(W(dst), a);
 }
 

@@ -538,6 +538,7 @@ std::string fn_info(const FnDecl &f) {
       if (!first) out += " ";
       first = false;
       if (p.flag("PARAM_REF")) out += "&";
+      if (p.flag("PARAM_VARIADIC")) out += "...";
       out += "$" + p.str("name");
       if (!p.get("default").is_null() || p.flag("PARAM_VARIADIC")) out += "?";
     }
@@ -994,9 +995,9 @@ class Fn {
       if (static_cast<int>(i) < required) {
         call(bind, {P(slot), arg});
       } else {
-        std::string has = reg(), lskip = label(), lend = label();
-        line("(let " + has + " bool (lt.s int " + c_int(static_cast<long long>(i)) + " %2))");
-        line("(if " + has + " (then (goto \"" + lskip + "\")))");
+        std::string lskip = label(), lend = label();
+        // given, unless a named call skipped it
+        branch(call_int("phprt_arg_given", {"%1", "%2", c_int(static_cast<long long>(i))}), false, lskip);
         int save = ntmp_cur_;
         int v = expr(p.get("default"));
         call("phprt_assign", {P(slot), P(v)});
@@ -2447,15 +2448,13 @@ class Fn {
     const Node *argl = e.node("args");
     callable_convert = argl && argl->is("CALLABLE_CONVERT");
     if (!argl || callable_convert) return {};
-    std::vector<const Value *> args = argl->list();
-    for (const Value *a : args)
-      if (is_kind(*a, "NAMED_ARG")) refuse_node(*N(*a));
-    return args;
+    return argl->list();
   }
 
+  // ...$xs or name: among the arguments: the call goes through phprt_call_spread (by value).
   static bool has_unpack(const std::vector<const Value *> &args) {
     for (const Value *a : args)
-      if (is_kind(*a, "UNPACK")) return true;
+      if (is_kind(*a, "UNPACK") || is_kind(*a, "NAMED_ARG")) return true;
     return false;
   }
 
@@ -2468,6 +2467,10 @@ class Fn {
       if (is_kind(*a, "UNPACK")) {
         int v = fresh(N(*a)->get("expr"));
         call("phprt_array_spread", {P(list), P(v)});
+      } else if (is_kind(*a, "NAMED_ARG")) {
+        int v = fresh(N(*a)->get("expr"));
+        int k = str(N(*a)->str("name"));
+        call("phprt_array_add", {P(list), P(k), P(v)});
       } else {
         int v = fresh(*a);
         call("phprt_array_add", {P(list), kNullPV, P(v)});

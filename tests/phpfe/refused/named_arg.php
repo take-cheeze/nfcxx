@@ -1,3 +1,0 @@
-<?php
-function f($a) {}
-f(a: 1);
