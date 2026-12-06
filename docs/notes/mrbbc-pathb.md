@@ -242,6 +242,23 @@ of the singleton class named `#<Class:I18n>::MissingTranslation`, which the lowe
 class registry entry or lexical scope for). Most of these still stop at a method mrbbc refuses by name (`define_method`,
 `IO.popen`, `catch`, `define_singleton_method`), which the census counts apart.
 
+Alongside them (measured on their own from the same run), the metaprogramming self calls (see "define_method and proc"): `define_method` 32 and
+`define_singleton_method` 29 (with a literal block or a block value, in class bodies, blocks of them, `class << self`
+bodies and methods; their default visibility; keyword parameters), `proc { }` 12, `block_given?` in a block 10,
+`public_send` with a computed name or with arguments 12 (keyword arguments of the send family, and a run-time lookup of
+names the program makes with `define_method` or `alias_method`), and `alias_method` in blocks and methods 10. Before them:
+182 files without a refusal; 15291 refusals in 5201 of 15644 functions: 20 own forms, 1126 mruby core, 2580 CRuby core,
+9197 Discourse, 2368 external (mrbbc's own: 1146). After them: 183 files without a refusal; 15165 refusals in 5157 of 15662
+functions (each `define_method` body is one more function): 11 own forms, 1024 mruby core, 2569 CRuby core, 9194
+Discourse, 2367 external (mrbbc's own: 1035). Of those names one `define_singleton_method` is left (a body with a `&block`
+parameter, `lib/scheduler/defer.rb`) and two `alias_method` on another receiver (`lib/discourse_plugin_registry.rb`,
+`lib/plugin/instance.rb`); `private` with no names in a block (8, the `class_methods do ... private ... end` blocks of
+ActiveSupport::Concern in `lib/json_api_kit/`) and a `def` in a method or a block (TDEF 9, SDEF 1: the `Class.new do def
+... end end` and `instance_eval`/`class_eval` forms, whose self the lowering would have to rebind) are not lowered yet.
+
+With the own forms (one census run on the merged tree): 183 files without a refusal; 15156 refusals in 5153 of 15662
+functions: 2 own forms, 1024 mruby core, 2569 CRuby core, 9194 Discourse, 2367 external (mrbbc's own: 1026).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
@@ -949,12 +966,13 @@ Enumerator has no lowering yet), `loop` (no arguments with a block; without one 
 `object_id` (no arguments; the identity word, stable for the same object), `method_defined?` and `const_defined?` (one argument, or two for the latter with the inherit flag; the name must be a Symbol or a String, and a
 constant name must start uppercase, as mruby checks them), and the metaprogramming declarations `alias_method` (exactly
 two names), `module_function` (any number, copying each named instance method to a singleton one; none is a no-op, as mruby
-leaves the mode unimplemented) and `private_class_method` (at least one name), in the main program or a class body. The
+leaves the mode unimplemented) and `private_class_method` (at least one name), in the main program, a class body, a method
+or a block (only a bare `module_function`, which sets a body's mode, is refused outside the main program and class bodies). The
 declarations use the runtime's method tables directly (`alias_method` copies the visible definition, `module_function` only
 runs on a module and copies each named instance method to a singleton one, `private_class_method` privatizes each named
 class method in place; the rest of the lookup stays the program's). The one- and two-argument String builtins, the no-argument ones and `method_defined?`/`const_defined?` also
-answer dynamic `send` calls of a literal name; `define_method`, `instance_method` and `singleton_class` are refused
-(blocks as values and singleton objects are not lowered yet).
+answer dynamic `send` calls of a literal name; `instance_method` and `singleton_class` are refused (singleton objects are
+not lowered yet). `define_method`, `define_singleton_method` and `proc` are in "define_method and proc" below.
 
 `private_constant(*names)` as a self call of a class or module body (not a `class << obj` one; no block, keywords or splat)
 is CRuby's (the pinned mruby has none): `mrbbc_private_constant` marks each named constant of self private (`MConst.priv`;
@@ -1020,8 +1038,9 @@ including its arity and keyword handling. Later redefinitions of the source leav
 inherited methods, accessors and operator names are supported. Dispatch includes every body an alias can copy, while
 runtime lookup selects the actual definition. As in mruby, an inherited alias starts `super` at the installing class,
 using the original method name; the invocation's root frame records that context, including for `super` inside blocks.
-A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias_method` calls and aliases
-outside the main program or a class/module body remain unsupported. `alias_*.rb` covers these construction steps.
+A missing source raises NameError; aliasing a builtin raises NotImplementedError. `alias` (the ALIAS opcode) outside the
+main program or a class/module body remains unsupported; `alias_method` of two literal names is lowered in methods and blocks
+too (`alias_method_block.rb`), and one of a computed name lets the send family look up names the program does not define. `alias_*.rb` covers these construction steps.
 
 A method is a child irep that a `TDEF` names. Each such body is a function of its own,
 `mrb_m<N>(MV *ret, MV *argv, MV *blk, long argc)`, numbered over the module in the order the TDEFs are found (the main
@@ -1108,6 +1127,42 @@ Messages (checked against mruby 4.0.0 by the `rterr/` programs): a self call bef
 Deviation: a self call to an Object or Kernel method that the program also defines (`to_s`, `inspect`, `p`, ...) is
 refused, because before the TDEF runs mruby calls the inherited one. The list of those names is `object_method` in
 `mrb_lower.cpp`; a name missing from it would be a miscompile, so the list is conservative.
+
+### define_method and proc
+
+`define_method(name) { |params| body }`, `define_method(name, a_lambda_or_proc)` and `define_singleton_method` of either
+form (as a self call, on another receiver, or through a literal-name send) are lowered when the block's body is a literal
+BLOCK of the call or a value at run time. Each such body is one more program method, `mrb_m<dm_id>`
+(`lower_dm_body`, one id for the whole module, in every method dispatch): the TDEF of a def is replaced by
+`mrbbc_define_method(dst, self, name, body, dm_id, min, max, flags, mode, shadow)`, which checks the receiver (a class or
+module, or main, which defines on Object; `define_singleton_method` on any object takes its singleton class), the body (nil
+is ArgumentError `tried to create Proc object without a block`; a Method object or a builtin's collect closure is
+NotImplementedError), the shadow names and frozen classes, then adds an entry that carries the closure (`MDef.proc`, marked
+by the collector) and gives the name's Symbol. A call of it is an ordinary program call: `check_arity` checks the count
+against the block's parameters with a lambda's strictness (CRuby's: `wrong number of arguments (given 1, expected 0)`; a
+lambda body keeps its own arity), and `mrb_m<dm_id>` calls `mrbbc_dm_call`, which runs the closure through
+`mrbbc_user_yield` with argv[0] = the receiver, so self, instance variables and self calls in the body are the receiver's
+while the outer locals stay the creator's. Keyword parameters of the block take the call's keyword hash (`mrbbc_dm_kw`). A
+`return` in the body returns from the defined method (the body is a lambda body; `mrbbc_dm_call` pushes a frame whose base
+is the closure's home so a `return` from a nested block finds it live). `alias_method`, `method`, `instance_method`,
+visibility changes and `module_function` copy the closure with the entry. `mrbbc_dm_call` also takes the block the defined method's call gave
+(`%2`), for the body's `&b` parameter once a block's own block parameter is set up (it is refused until then).
+
+The defined method takes the default visibility of the body it is called in, as CRuby's does: in a class body the current
+`private`/`protected`/`public`/`module_function` mode; in a block of a class body (`%i[a b].each { |n| define_method(n) {
+... } }`) the mode of the last bare visibility call before the class body made the block, when the body has no jump before
+that and no backward jump (otherwise a bare non-public visibility call refuses it: `err/define_method_private_block.rb`). In a
+`class << obj` body `define_method` defines singleton methods; `define_singleton_method` is always public.
+
+Refused in a define_method body: `super` and zsuper (the defined method's owner and name are not in the block's frame),
+`block_given?` and a yield of the defined method's block, a block parameter (`&blk`) of the body, a `break` in the body
+itself, and BLKPUSH/ARGARY. A name made at run time (`define_method("#{n}?")`) is defined, but self calls of it are not
+lowered (the closed world needs the name); `__send__`, `send` and `public_send` reach it.
+
+`proc { ... }` (a self call with a literal block, the program not defining `proc`) is the block itself, as `Proc.new` is in
+mruby; a `break` in its body is refused. `define_method_*.rb` (`define_method_return.rb`: `return x * 2 if x > 0` in the body and a return
+from a block within it), `define_singleton_method_forms.rb`, `proc_literal.rb` and the
+`rterr/define_method_*.rb` programs cover these.
 
 ### Classes
 
@@ -1202,6 +1257,14 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   the lowering does not run (the names of `mrbbc_builtin_names.inc`, from mruby's sources) is NotImplementedError. A dynamic
   name may forward a block to program/native methods; builtin fallback with a block and
   keyword arguments remain unsupported. `send` also reaches top-level defs (`mrbbc_find_any`).
+- Keyword arguments (`public_send(name, x, k: 1)`, `send(:m, **opts)`, also of a splat of the positional ones:
+  `lower_send_family_kw`) build the keyword hash as a direct call does and run the program method the run-time lookup
+  finds (`mrbbc_find_dyn`, else `mrbbc_send_fail_dyn`) through `mrbbc_user_call_kw`, a branch per method of the module that
+  passes the hash as `argv[argc+1]` with `kw` = 1; a splat's argument vector is `mrbbc_splat_argv_name`
+  (`send_family_kwargs.rb`). A builtin is not tried with keywords.
+- When the program makes method names at run time (`define_method` or `alias_method` of a name that is not a literal),
+  a send-family call of a literal name the program does not define, and that is not an mruby builtin, takes the dynamic
+  path (the run-time lookup) instead of being refused.
 - A splat (`send(*DISPATCH[op])`, `__send__(name, *args)`, `public_send(*a)`: R[a+1] is the Array [name, args...]) runs
   the program method of the name on the receiver (`mrbbc_send_splat`: the lookup of send or public_send, then
   `mrbbc_user_call` with the other elements as the arguments and the call's block); with none, a builtin of no argument or of
@@ -1331,9 +1394,12 @@ Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was 
   `unexpected yield (LocalJumpError)`, as vm.c does). In a block made directly by a method (level 1) or by a block of one
   (level 2, or any depth n at level n), it reads the method's block slot in the method's frame (`%3`, or the home `%4`), when
   the operand's parameter fields name that slot (`blk_yield_in_block.rb`, `blk_yield_deep.rb`: a yield three and four blocks
-  deep, as `lib/final_destination.rb`'s `yield` in the blocks of `safe_session`, `request` and `read_body`). `block_given?`, a self call to the Kernel method with no arguments
-  that the program does not define, is `false` at the top level, `block_given?` of the method's own block in a method,
-  and refused in a block.
+  deep, as `lib/final_destination.rb`'s `yield` in the blocks of `safe_session`, `request` and `read_body`). `block_given?`,
+  a self call to the Kernel method with no arguments that the program does not define, is `false` at the top level and in a
+  class body, `block_given?` of the method's own block in a method, and in a block of a method (any level) that method's
+  block (its block slot in the method's frame, as a yield from the block reads it; `block_given_in_block.rb`); in a block
+  with no method it is false. It is refused in a `define_method` body (CRuby answers for the block the defined method was
+  called with, which the body's frame does not carry) and in a lambda that must be strict.
 - `BLKCALL a b` (yield with b arguments in R[a+1..a+b]): argv[0] is the closure's self and the arguments follow; the
   block number picks the function, as the method number does for a self call.
 - The block's prologue takes its required and optional parameters from the arguments the yield gave (`mrbbc_block_arg`:
@@ -1390,12 +1456,13 @@ Method of an earlier `method(:peek)`. A Proc is now `==` only to itself (it was 
   from a method). The pinned mruby ends the class body there instead, so the tests carry CRuby's output
   (`class_block_return.rb` and `rterr/class_block_return.rb`, `.want`). A block that is, or is in, the block of `lambda { }`
   returns from the lambda (the pending return of the home, which the lambda's yield takes, `mrbbc_lambda_returns`). A return
-  in a block within the body of `define_method` or of a `->` lambda in a class body is refused.
+  in a block within a `define_method` body leaves the defined method (see "define_method and proc"); one in a block within
+  the body of a `->` lambda in a class body is refused.
 - The block of `define_method(name) { }` and `define_singleton_method(name) { }` (the literal block of the call, when the
   program does not define that name; `Shared::literal_block_of`) is the body of the method it defines: its RETURN_BLK is a
-  return from the block's function, as a lambda's, at any home (vm.c's RETURN_BLK of a strict proc). define_method itself is
-  not lowered yet (a self call mrbbc refuses by name), so this only takes the refusal off the block (the nine of
-  `lib/html_to_markdown.rb`'s `visit_*` bodies); `err/define_method_return.rb` and its `.report` check both.
+  return from the block's function, as a lambda's, at any home (vm.c's RETURN_BLK of a strict proc): the nine of
+  `lib/html_to_markdown.rb`'s `visit_*` bodies. `define_method_return.rb` checks it, with a return in a block nested in a
+  body, against CRuby.
 - LocalJumpError is a class of the runtime (a StandardError, `BC_LOCAL_JUMP_ERROR`): `rescue LocalJumpError` and
   `rescue => e` take the runtime's own raises of it (`local_jump_error_rescue.rb`); it had no class object, so no rescue
   matched it.
