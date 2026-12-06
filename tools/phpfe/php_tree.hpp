@@ -56,6 +56,8 @@ struct Node {
 
 // Reads the text of php_ast_dump.php.
 std::shared_ptr<Node> read_tree(const std::string &text);
+// Reads every value of TEXT, in order (php_ast_dump.php --check).
+std::vector<Value> read_values(const std::string &text);
 
 }  // namespace php
 

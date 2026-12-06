@@ -63,8 +63,11 @@ What it registers, from reflection alone:
 | --- | --- |
 | `RegisterEnum`, `RegisterEnumValue` | `enumerators_of`, the value by splicing the enumerator; an enum declared in a class is registered in the class's namespace (`Door::Open`). AngelScript 2.38's enum values are `int` (`RegisterEnumValue(type, name, int)`; no underlying type): an enum of an unsigned type of `int`'s size is registered with each value as the `int` of the same bits (`0x80000000u` is `-2147483648` to the script and the same value again to C++); one of a type wider than `int` is not registered (one refusal counted, and an error given to the message callback: "enum 'Wide' not registered: its type is wider than int") and has no script type, so what uses it is left out, rather than its values truncated and its objects read and written as 4 bytes |
 | a class declared in a class | registered, with its members, in the outer class's namespace (`Inventory::Slot`) when it is public |
-| `RegisterObjectType(name, sizeof, flags)` | a value type: `asOBJ_VALUE`; the `asOBJ_APP_CLASS_*` traits as `asGetTypeTraits<T>()` computes them (not constexpr in `angelscript.h`, so computed again); `asOBJ_POD` for a trivially copyable and destructible class; `asOBJ_APP_CLASS_ALLFLOATS` or `_ALLINTS` from the leaf members (bases and member classes flattened), which the x64 native calls need to pass and return a small class in registers as g++ does. A class annotated `[[=nfcasbind::ref]]`: `asOBJ_REF`; `[[=nfcasbind::nocount]]`: `asOBJ_REF \| asOBJ_NOCOUNT` |
+| `RegisterObjectType(name, sizeof, flags)` | a value type: `asOBJ_VALUE`; the `asOBJ_APP_CLASS_*` traits as `asGetTypeTraits<T>()` computes them (not constexpr in `angelscript.h`, so computed again); `asOBJ_POD` for a trivially copyable and destructible class; `asOBJ_APP_CLASS_ALLFLOATS` or `_ALLINTS` from the leaf members (bases and member classes flattened), which the x64 native calls need to pass and return a small class in registers as g++ does. A class annotated `[[=nfcasbind::ref]]`: `asOBJ_REF`; `[[=nfcasbind::nocount]]`: `asOBJ_REF \| asOBJ_NOCOUNT`; `[[=nfcasbind::scoped]]`: `asOBJ_REF \| asOBJ_SCOPED`; `[[=nfcasbind::nohandle]]`: `asOBJ_REF \| asOBJ_NOHANDLE` |
 | `asBEHAVE_ADDREF`, `asBEHAVE_RELEASE` | a `ref` class's `add_ref()`/`release()` (or `AddRef()`/`Release()`, its own or a base's), registered with the type name so that any declaration can take `T &inout` |
+| scoped reference types | a class annotated `[[=nfcasbind::scoped]]` (`asOBJ_SCOPED`): the script owns each object it makes (its constructors are factories, `Buffer b("a", 1);`, a list factory too) and the engine deletes it at the end of its scope or with the script object holding it, through `asBEHAVE_RELEASE` (`delete`; no `asBEHAVE_ADDREF`). There are no handles: a pointer to it is not mapped, a `const T &` parameter is `const T &in` and a `T &` one `T &out` (as for a value type: the engine may pass a copy, or an object it made and assigns back after the call; AngelScript takes no `&inout` without handles), a parameter by value is `const T &in` copied into the C++ parameter (`arg_conv`), a result by value a new object the script owns, `T@` (the one handle a scoped type has: `ret_conv`, `new T(std::move(r))`), a `T &` result `T &`. Its copy assignment is `opAssign(const T &in)` (`a = b;`). A callback or interface method with a scoped type by value is not mapped |
+| nohandle reference types | a class annotated `[[=nfcasbind::nohandle]]` (`asOBJ_NOHANDLE`): objects the host owns and the script reaches only as global properties (a namespace variable of it: `Clock clock;` the script's `clock.tick()`) or a `T &` result; no factories, no counting, no handles, and no parameters of it (the engine takes neither `&inout` nor, workably, `&in`/`&out`: it would make or free an object) |
+| `asBEHAVE_GET_WEAKREF_FLAG` | a counted reference type with a `weakref_flag()` (or `GetWeakRefFlag()`) member returning the `asILockableSharedBool *` it owns: `int &f()`, so that scripts can hold `weakref<T>` and `const_weakref<T>` (the weakref add-on, `RegisterScriptWeakRef`), which give `null` once the object is gone. `nfcasbind::weakref_counted` is a base with `add_ref`/`release` and the flag (made on first use with `asCreateLockableSharedBool`, set when the last reference is released, before the delete, released by the destructor); `nfcasbind::gc_counted` has the same flag, so a garbage collected type takes weak references too (set when the collector frees it) |
 | `RegisterObjectProperty` | public non-static data members with a script type, at `offset_of`, those of public non-virtual bases too (at the base's offset plus the member's); a pointer to a `nocount` class is a handle property. A member of a virtual base has no fixed offset: it is a pair of property accessors (`int get_id() const property`, `void set_id(int) property`, by value, no setter for a `const` one) through a wrapper (`field_access`) |
 | `RegisterObjectMethod` | public member functions, a base's too unless the class declares one of the same name (as C++ hides it), each overload through `&[:m:]` converted to a member pointer of the class (the conversion adds a base's offset; a virtual function still dispatches), or, for a member of a virtual base (which has no such conversion), through a wrapper called with the object first (`prefix_method`), the counting behaviours too; a virtual base shared by several bases (a diamond) gives its members once; `const` kept; `get_x()`/`set_x()` as the accessors of the property `x`; operators as `opAdd`, `opSub`, `opNeg`, `opMul`, `opDiv`, `opMod`, `opAnd`, `opOr`, `opXor`, `opShl`, `opShr`, `opCom`, `opPreInc`, `opPreDec`, `opEquals`, the compound assignments (`opAddAssign` ... `opShrAssign`), `opIndex`, `opCall`; postfix `++`/`--` as `opPostInc`/`opPostDec` (through a wrapper passing the `int`, a virtual base's too); conversion functions as `opImplConv` (`opConv` when `explicit`), to a pointer as `opImplCast`/`opCast` |
 | `opCmp` | a value type for which `std::three_way_comparable<T>` holds: `a <=> b` as -1, 0 or 1 (the script's `<`, `<=`, `>`, `>=`); else one with `<`: from `a < b` and `b < a` |
@@ -104,7 +107,7 @@ library's). For a value type, `const T &` and `T &&` parameters are
 `&in` and `T &` is `&out`; a reference to a reference type is `&inout`. A pointer to a reference type is a handle: `T@+`
 for a counted one (the engine counts on the way in and out, so the C++ function does not), `T@` for a `nocount` one. A
 pointer parameter to a value type is a reference: `T &inout` (with `asEP_ALLOW_UNSAFE_REFERENCES`), `const T &in` for a
-pointer to `const`. A reference type is never passed or returned by value. Parameter names are not passed (a C++ name can be a script keyword
+pointer to `const`. A reference type is never passed or returned by value but a scoped one (above). Parameter names are not passed (a C++ name can be a script keyword
 such as `out`). A member whose type has no script spelling (other pointers, `char`, unmapped containers) is left out, as are
 private and protected members, a class in a class, and anything annotated `[[=nfcasbind::skip]]`;
 `[[=nfcasbind::rename{"dot"}]]` gives a script name. Each call returns the number of registrations the engine refused;
@@ -140,7 +143,11 @@ of an interface method, overloaded interface methods in `call<^^T::f>` (the refl
 converted types, a non-pure virtual function (not a method of the script interface; a proxy may override it in C++), a
 data member of the interface, interfaces deriving from interfaces in the script (a base's pure virtual functions are
 flattened into the derived interface instead), and the same script object's identity across calls (each conversion
-makes a new proxy). An inline namespace is a script namespace like any other (P2996 has no query for
+makes a new proxy). Of the other kinds: a pointer to a scoped or nohandle type, a scoped type by value in a callback or
+an interface method, a `T &&` parameter of a scoped type (the engine's object would be moved from), any parameter of a
+nohandle type, a value property of a scoped type, weak references to a `nocount` type, and `asOBJ_ASHANDLE` value types
+(`opHndlAssign`: C++ has no natural counterpart short of a hand-written smart pointer; the weakref add-on is one, written
+for the engine). An inline namespace is a script namespace like any other (P2996 has no query for
 it).
 
 The generic calling convention: with `NFCASBIND_GENERIC` defined, or AngelScript's `AS_MAX_PORTABILITY` (a target its
@@ -154,7 +161,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds eleven programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds twelve programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -202,6 +209,13 @@ references; a pointer result and an enum wider than `int` absent (one refusal), 
 free operators with `std::string_view`, `const char *`, `std::vector<int>` and `std::function` operands (one reversed);
 constructors and factories from `const char *`, `std::string_view` and a vector, a vector of handles, a handle and a
 `std::function`; postfix `++`/`--` of a virtual base; a reference type's copy assignment as `opAssign`; every object freed.
+`tests/angelscript/kinds.cpp` (`kinds.expected.txt`, linked with the
+`weakref` add-on): a scoped type made by its factories and a list, in nested scopes and in a script class's field,
+by value into and out of free functions and `opAdd`, by `const &` and `&out`, assigned, a method returning `*this`, its
+pointer method left out, the live count back to its start at each scope's end; weak references (`weakref<T>`,
+`const_weakref<T>`) to a `weakref_counted` type, to one with its own counting and flag, and to a garbage collected cycle,
+`null` once the last handle is dropped or the collector has run; a nohandle object as a global property and through a
+`T &` result.
 `tests/angelscript/containers.cpp` (`containers.expected.txt`): container data members as property accessors (a value type's
 `std::vector<int>`, `std::array<float, 3>`, `std::map<std::string, int>` and a `const` vector; a counted type's vector of
 strings, `std::array`, a vector of handles and a `std::optional<Item *>`, both getter only; a virtual base's vector), a copy
@@ -212,9 +226,9 @@ handles; maps as dictionaries (lengths returned and summed, a mixed dictionary o
 and as `double` from a `std::unordered_map`, an empty one, one written back, string values, `bool`s, a value class out and
 in, handles in and out with the script's reference counts, a value of another type caught); `std::optional<Item *>` returned
 (set and `nullopt`) and given (a handle and `null`); every object freed. It reports SKIP when the source cannot be
-downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray` and `scriptdictionary` add-ons with the rest (one build
-of each serves both libraries: an add-on chooses its generic registrations at run time), and `run.sh` links both into every
-program.
+downloaded. `scripts/setup-angelscript.sh` builds the `scriptarray`, `scriptdictionary` and `weakref` add-ons with the rest
+(one build of each serves both libraries: an add-on chooses its generic registrations at run time), and `run.sh` links the
+array and dictionary add-ons into every program and `weakref` into `kinds`.
 
 ## EDG gaps met on the way
 

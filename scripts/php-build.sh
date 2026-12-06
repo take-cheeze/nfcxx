@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Compile a PHP program to a native executable through the PHP front end and Path B (docs/notes/php-pathb.md):
 #
-#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [-j N] -o prog [--emit-ir] [--keep DIR]
+#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [-j N] -o prog [--emit-ir] [--keep DIR]
 #
 # The first file is the entry; the other files (and every *.php under each --root DIR) are compiled into the program too,
 # for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
 # "Whole programs"). --skip-refused leaves out the files the front end refuses or cannot read (including one fails at run time). -j N
 # compiles N files at a time. --defer-missing: a call of a PHP library function the runtime does not have is resolved
 # when it runs (php's "Call to undefined function" if nothing defines it), not refused, and eval() is an Error when
-# it runs.
+# it runs. --php-strict-types: the program's types are checked first, over all its files (tools/phpfe/php_check.cpp, "Strict
+# types" in docs/notes/php-pathb.md): a value that can only be of a type PHP rejects where it goes fails the build with
+# status 4, the type errors on stderr.
 #
 # prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
@@ -21,7 +23,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/tools/phpfe
 build=$root/build/phpfe
 
-in= out= emit_ir=0 keep= skip_refused=0 lower_flags= jobs=$(nproc 2>/dev/null || echo 4)
+in= out= emit_ir=0 keep= skip_refused=0 lower_flags= strict_types=0 jobs=$(nproc 2>/dev/null || echo 4)
 extra=() roots=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,13 +33,14 @@ while [ $# -gt 0 ]; do
     --root) roots+=("$2"); shift 2 ;;
     --skip-refused) skip_refused=1; shift ;;
     --defer-missing) lower_flags=--defer-missing; shift ;;
+    --php-strict-types) strict_types=1; shift ;;
     -j) jobs=$2; shift 2 ;;
     -*) echo "php-build: unknown option $1" >&2; exit 2 ;;
     *) if [ -z "$in" ]; then in=$1; else extra+=("$1"); fi; shift ;;
   esac
 done
 if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
-  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
+  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
   exit 2
 fi
 
@@ -56,6 +59,12 @@ if stale "$build/php_lower" "${fe_srcs[@]}"; then
   c++ -std=c++17 -O2 -DPHPFE_AST_DUMP="\"$src/php_ast_dump.php\"" -o "$build/php_lower.tmp.$$" "$src"/php_tree.cpp \
     "$src"/php_lower.cpp "$src"/php_lower_main.cpp
   mv "$build/php_lower.tmp.$$" "$build/php_lower"
+fi
+if [ "$strict_types" -eq 1 ] && stale "$build/php_check" "$src"/php_tree.cpp "$src"/php_check.cpp "$src"/php_tree.hpp \
+  "$src"/php_types.inc "$src"/php_constants.inc; then
+  c++ -std=c++17 -O2 -DPHPFE_AST_DUMP="\"$src/php_ast_dump.php\"" -o "$build/php_check.tmp.$$" "$src"/php_tree.cpp \
+    "$src"/php_check.cpp
+  mv "$build/php_check.tmp.$$" "$build/php_check"
 fi
 rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
   "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/runtime/phprt_http.inc "$src"/runtime/phprt_builtins_openssl.inc "$src"/runtime/phprt_builtins_password.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
@@ -87,6 +96,7 @@ for p in "${preludes[@]}"; do
 done
 
 if [ "$emit_ir" -eq 1 ]; then
+  if [ "$strict_types" -eq 1 ]; then "$build/php_check" "$in" || exit $?; fi
   exec "$build/php_lower" $lower_flags --id 0 "$in"
 fi
 
@@ -107,6 +117,9 @@ list=$work/files.txt
   for d in "${roots[@]+"${roots[@]}"}"; do find "$(realpath "$d")" -name '*.php' -type f | sort; done
 } | awk '!seen[$0]++' > "$list"
 entry=$(head -n 1 "$list")
+if [ "$strict_types" -eq 1 ]; then
+  "$build/php_check" --files "$list" || exit $?
+fi
 
 # One file: php_lower --> IR --> QBE IL --> assembly, in $work/N.*; its status in $work/N.status.
 compile_one() {

@@ -85,6 +85,10 @@ class Reader {
     }
     bad(std::string("unexpected '") + c + "'");
   }
+  bool at_end() {
+    skip();
+    return p_ >= t_.size();
+  }
 
  private:
   const std::string &t_;
@@ -135,6 +139,13 @@ std::shared_ptr<Node> read_tree(const std::string &text) {
   Value v = r.value();
   if (!v.is_node()) throw std::runtime_error("the tree is not a node");
   return v.n;
+}
+
+std::vector<Value> read_values(const std::string &text) {
+  Reader r(text);
+  std::vector<Value> out;
+  while (!r.at_end()) out.push_back(r.value());
+  return out;
 }
 
 }  // namespace php
