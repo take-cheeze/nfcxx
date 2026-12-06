@@ -1,0 +1,741 @@
+# The C renderer of nfcuop (render_c, render_hexagon in lib/uop/nfcuop_cgen.cpp) in Ruby, for the static programs.
+#
+# With no options it writes what the library writes, line for line but for the first line, a comment (script_runs in
+# tests/uop/test_hexagon.cpp checks that), so it is a place to try code-generation changes without rebuilding the library: edit this
+# file and rerun. The options are the experiments:
+#
+#   tile    Hexagon: a vector reduction (a matmul) computes `tile` rows of its output at once, one vector accumulator per row, so the
+#           loads of the operand the rows share are read once for all of them (register tiling, unroll-and-jam of the row loop). 1: none.
+#   vector  Hexagon: false keeps every loop nest scalar.
+#
+# Every program computes what the interpreter computes, bit for bit (docs/notes/uop.md, "C rendering"; docs/notes/uop-kernel-script.md).
+require_relative "graph"
+
+module UopGen
+  K_ALIGN = 16
+  K_LANES = 32
+
+  CTYPE = { "bool" => "uint8_t", "int32" => "int32_t", "int64" => "int64_t", "float32" => "float", "float64" => "double" }.freeze
+  SFX = { "bool" => "u8", "int32" => "i32", "int64" => "i64", "float32" => "f32", "float64" => "f64" }.freeze
+  BYTES = { "bool" => 1, "int32" => 4, "int64" => 8, "float32" => 4, "float64" => 8 }.freeze
+  LIBM = { "SQRT" => "sqrt", "EXP2" => "exp2", "LOG2" => "log2", "SIN" => "sin", "ACOS" => "acos", "ACOSH" => "acosh",
+           "ASIN" => "asin", "ASINH" => "asinh", "ATAN" => "atan", "ATANH" => "atanh", "COSH" => "cosh", "SINH" => "sinh",
+           "TAN" => "tan", "EXPM1" => "expm1", "LOG1P" => "log1p", "LOG10" => "log10", "ROUND" => "nearbyint" }.freeze
+  BITOP = { "AND" => "&", "OR" => "|", "XOR" => "^" }.freeze
+
+  class RenderError < StandardError; end
+  class NoVector < StandardError; end
+
+  module_function
+
+  def float?(dt) = dt == "float32" || dt == "float64"
+
+  def utype(dt) = dt == "int64" ? "uint64_t" : "uint32_t"
+
+  # C's printf("%a", v) for a finite double, as glibc writes it: 0x1.8p+1, 0x0p+0, 0x0.0000000000001p-1022.
+  def hexfloat(v)
+    bits = [v].pack("G").unpack1("Q>")
+    sign = bits >> 63 == 1 ? "-" : ""
+    exp = (bits >> 52) & 0x7ff
+    mant = bits & ((1 << 52) - 1)
+    return "#{sign}0x0p+0" if exp.zero? && mant.zero?
+    lead, e = exp.zero? ? [0, -1022] : [1, exp - 1023]
+    frac = format("%013x", mant).sub(/0+\z/, "")
+    "#{sign}0x#{lead}#{frac.empty? ? "" : "." + frac}p#{e.negative? ? "-" : "+"}#{e.abs}"
+  end
+
+  def lit(dt, v)
+    case dt
+    when "bool" then v != 0 ? "((uint8_t)1)" : "((uint8_t)0)"
+    when "int32" then v == -2**31 ? "(-2147483647 - 1)" : "((int32_t)#{v})"
+    when "int64" then v == -2**63 ? "(-9223372036854775807LL - 1)" : "((int64_t)#{v}LL)"
+    else
+      t = dt == "float32" ? "float" : "double"
+      v = v.to_f
+      return "((#{t})NAN)" if v.nan?
+      return "((#{t})#{v.negative? ? "-INFINITY" : "INFINITY"})" if v.infinite?
+      "((#{t})#{hexfloat(v)})"
+    end
+  end
+
+  def zero(dt) = lit(dt, float?(dt) ? 0.0 : 0)
+
+  def atomic(e) = !e.empty? && e.match?(/\A\w+\z/)
+
+  def strides(dims)
+    st = Array.new(dims.size, 1)
+    (dims.size - 1).downto(1) { |k| st[k - 1] = st[k] * dims[k] }
+    st
+  end
+
+  def flat(idx, dims)
+    st = strides(dims)
+    out = []
+    dims.each_with_index do |d, k|
+      next if d == 1 || idx[k] == "0"
+      out << (st[k] == 1 ? idx[k] : "(#{idx[k]}) * #{st[k]}")
+    end
+    out.empty? ? "0" : out.join(" + ")
+  end
+
+  def alu2(op, dt, a, b)
+    t = CTYPE[dt]
+    case op
+    when "ADD", "SUB", "MUL"
+      sym = { "ADD" => "+", "SUB" => "-", "MUL" => "*" }[op]
+      return "((#{t})(#{a} #{sym} #{b}))" if float?(dt)
+      u = utype(dt)
+      "((#{t})((#{u})(#{a}) #{sym} (#{u})(#{b})))"
+    when "MAX" then "nfc_max_#{SFX[dt]}(#{a}, #{b})"
+    when "FDIV" then "((#{t})(#{a} / #{b}))"
+    when "IDIV", "MOD", "SHL", "SHR" then "nfc_#{op.downcase}_#{SFX[dt]}(#{a}, #{b})"
+    when "ATAN2" then "((#{t})atan2((double)(#{a}), (double)(#{b})))"
+    when "AND", "OR", "XOR" then "((#{t})((#{a}) #{BITOP[op]} (#{b})))"
+    else raise RenderError, "render_c: no C for #{op}"
+    end
+  end
+
+  # nfcuop_arena.cpp: largest first (ties by name), into the smallest gap among the placed buffers whose intervals overlap it, else after
+  # them. tensors: [name, size, start, end]. Returns [offsets by name, arena bytes].
+  def plan_arena(tensors, align)
+    ts = tensors.map { |n, size, s, e| [(size + align - 1) / align * align, n, s, e] }.sort_by { |size, n, _, _| [-size, n] }
+    placed = []
+    offsets = {}
+    arena = 0
+    ts.each do |size, name, start, fin|
+      blocking = placed.reject { |s, e, _, _| fin < s || e < start }.map { |_, _, lo, hi| [lo, hi] }.sort
+      best = best_gap = -1
+      cursor = 0
+      blocking.each do |lo, hi|
+        gap = lo - cursor
+        best, best_gap = cursor, gap if gap >= size && (best_gap.negative? || gap < best_gap)
+        cursor = [cursor, hi].max
+      end
+      best = cursor if best.negative?
+      offsets[name] = best
+      placed << [start, fin, best, best + size]
+      arena = [arena, best + size].max
+    end
+    [offsets, arena]
+  end
+
+  # The statements a loop body needs before its store (index temporaries).
+  class KGen
+    attr_reader :stmts
+
+    def initialize(ix)
+      @stmts = []
+      @tmp = 0
+      @ix = ix
+    end
+
+    def bind(e)
+      return e if UopGen.atomic(e)
+      n = "t#{@tmp}"
+      @tmp += 1
+      @stmts << "const #{@ix} #{n} = #{e};"
+      n
+    end
+  end
+
+  class Renderer
+    attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
+
+    def initialize(graph, target: "host", tile: 1, vector: true)
+      @g = graph
+      @hex = target == "hexagon"
+      @ix = @hex ? "int32_t" : "int64_t"
+      @tile = [1, tile].max
+      @vector = vector
+      @real = {}.compare_by_identity
+      @buf = {}.compare_by_identity
+      @in_index = graph.inputs.each_with_index.to_h
+      @body = +""
+      @kernels = @vector_kernels = @tiled_kernels = 0
+      @kernel_names = []
+      @cur = 0
+      @defs = {}.compare_by_identity
+      @last_read = {}.compare_by_identity
+    end
+
+    # ---- scalar expressions ----
+
+    def kgen = KGen.new(@ix)
+
+    def elem(n, idx, g)
+      if @real[n]
+        @last_read[n] = @cur
+        return "#{@buf[n]}[#{UopGen.flat(idx, n.shape)}]"
+      end
+      elem_op(n, idx, g)
+    end
+
+    # The index of n's source at index idx of n, and for PAD the condition that it is inside the source.
+    def src_index(n, idx, g)
+      src = n.src[0]
+      r = src.shape.size
+      s = Array.new(r, "0")
+      cond = ""
+      case n.op
+      when "RESHAPE"
+        a = n.shape.each_with_index.select { |d, _| d > 1 }
+        b = src.shape.each_with_index.select { |d, _| d > 1 }
+        if a.size == b.size && a.zip(b).all? { |x, y| x[0] == y[0] }
+          a.zip(b) { |x, y| s[y[1]] = idx[x[1]] }
+        else
+          f = g.bind(UopGen.flat(idx, n.shape))
+          st = UopGen.strides(src.shape)
+          r.times do |k|
+            next if src.shape[k] == 1
+            e = "(#{f} / #{st[k]})"
+            e = "(#{e} % #{src.shape[k]})" if k.positive?
+            s[k] = g.bind(e)
+          end
+        end
+      when "PERMUTE"
+        r.times { |k| s[n.arg[k]] = idx[k] }
+      when "EXPAND"
+        r.times { |k| s[k] = src.shape[k] == 1 ? "0" : idx[k] }
+      when "SHRINK"
+        r.times { |k| s[k] = n.arg[k].zero? ? idx[k] : g.bind("(#{idx[k]} + #{n.arg[k]})") }
+      when "FLIP"
+        s = idx.dup
+        n.arg.each do |ax|
+          d = src.shape[ax]
+          s[ax] = g.bind("(#{d - 1} - #{idx[ax]})") if d > 1
+        end
+      when "PAD"
+        conds = []
+        r.times do |k|
+          before, after = n.arg[k], n.arg[r + k]
+          if before.zero? && after.zero?
+            s[k] = idx[k]
+            next
+          end
+          conds << "(#{idx[k]} >= #{before} && #{idx[k]} < #{before + src.shape[k]})"
+          s[k] = before.zero? ? idx[k] : g.bind("(#{idx[k]} - #{before})")
+        end
+        cond = conds.join(" && ")
+      end
+      [s, cond]
+    end
+
+    def cast(n, a)
+      to = n.dtype
+      from = n.src[0].dtype
+      t = CTYPE[to]
+      return a if to == from
+      return "((uint8_t)((#{a}) != 0))" if to == "bool"
+      if UopGen.float?(from)
+        return "nfc_f2i32((double)(#{a}))" if to == "int32"
+        return "nfc_f2i64((double)(#{a}))" if to == "int64"
+        return "((#{t})(#{a}))"
+      end
+      return "nfc_wrap32(#{a})" if to == "int32" && from == "int64"
+      "((#{t})(#{a}))"
+    end
+
+    def elem_op(n, idx, g)
+      dt = n.dtype
+      op = n.op
+      t = CTYPE[dt]
+      return UopGen.lit(dt, n.value) if op == "CONST"
+      return "in_#{@in_index.fetch(n.name)}[#{UopGen.flat(idx, n.shape)}]" if op == "VAR"
+      if MOVEMENT.include?(op)
+        s, cond = src_index(n, idx, g)
+        v = elem(n.src[0], s, g)
+        return op == "PAD" ? "((#{cond}) ? #{v} : #{UopGen.zero(dt)})" : v
+      end
+      raise RenderError, "render_c: a reduction must be materialized" if REDUCE.include?(op)
+      sub = ->(k) { elem(n.src[k], idx, g) }   # the operands are rendered in order: the index temporaries are numbered that way
+      case op
+      when "NEG"
+        return "((#{t})(-#{sub[0]}))" if UopGen.float?(dt)
+        u = UopGen.utype(dt)
+        "((#{t})((#{u})0 - (#{u})(#{sub[0]})))"
+      when *LIBM.keys
+        return "((#{t})nfc_sqrt((double)(#{sub[0]})))" if @hex && op == "SQRT"
+        raise RenderError, "render_hexagon: #{op} needs libm, which a freestanding Hexagon program does not have" if @hex
+        "((#{t})#{LIBM[op]}((double)(#{sub[0]})))"
+      when "CMPLT", "CMPNE"
+        a = sub[0]
+        b = sub[1]
+        "((uint8_t)((#{a}) #{op == "CMPLT" ? "<" : "!="} (#{b})))"
+      when "WHERE"
+        c = sub[0]
+        a = sub[1]
+        b = sub[2]
+        "((#{c}) ? (#{a}) : (#{b}))"
+      when "CAST" then cast(n, sub[0])
+      else
+        raise RenderError, "render_hexagon: Atan2 needs libm, which a freestanding Hexagon program does not have" if @hex && op == "ATAN2"
+        a = sub[0]
+        b = sub[1]
+        UopGen.alu2(op, n.src[0].dtype, a, b)
+      end
+    end
+
+    # ---- Hexagon vectors (lib/uop/nfcuop_cgen.cpp, "Hexagon vectors") ----
+    #
+    # `coef` says, for each dimension of the node being rendered, whether its index advances with the lane (1) or not (0). A load
+    # whose flat offset advances one element per lane is a vector load; one that does not move is a splat; anything else is NoVector.
+
+    def src_coef(n, coef)
+      src = n.src[0]
+      r = src.shape.size
+      c = Array.new(r, 0)
+      return c if coef.none?(&:positive?)
+      case n.op
+      when "RESHAPE"
+        a = n.shape.each_with_index.select { |d, _| d > 1 }
+        b = src.shape.each_with_index.select { |d, _| d > 1 }
+        if a.size == b.size && a.zip(b).all? { |x, y| x[0] == y[0] }
+          a.zip(b) { |x, y| c[y[1]] = coef[x[1]] }
+          return c
+        end
+        last = n.shape.size - 1
+        raise NoVector if (0...last).any? { |k| coef[k].positive? } || r.zero? || src.shape[r - 1] != n.shape[last]
+        c[r - 1] = 1
+        c
+      when "PERMUTE"
+        r.times { |k| c[n.arg[k]] = coef[k] }
+        c
+      when "EXPAND" then (0...r).map { |k| src.shape[k] == 1 ? 0 : coef[k] }
+      when "SHRINK" then coef.dup
+      when "FLIP"
+        raise NoVector if n.arg.any? { |ax| coef[ax].positive? && src.shape[ax] > 1 }
+        coef.dup
+      when "PAD"
+        raise NoVector if (0...r).any? { |k| (n.arg[k] != 0 || n.arg[r + k] != 0) && coef[k].positive? }
+        coef.dup
+      else raise NoVector
+      end
+    end
+
+    # A load at `at` of a buffer of `shape`: a vector load (one element per lane) or a splat (the same element in every lane).
+    def vload(at, shape, coef)
+      st = UopGen.strides(shape)
+      step = (0...shape.size).sum { |k| coef[k].positive? && shape[k] != 1 ? st[k] : 0 }
+      raise NoVector unless step.zero? || step == 1
+      step == 1 ? "nfc_vld(&#{at})" : "nfc_vsplat(#{at})"
+    end
+
+    # [C expression, mask?] of n's 32 lanes at idx.
+    def vexpr(n, idx, coef, g)
+      return vexpr_op(n, idx, coef, g) unless @real[n]
+      raise NoVector unless n.dtype == "int32"
+      v = vload("#{@buf[n]}[#{UopGen.flat(idx, n.shape)}]", n.shape, coef)
+      @last_read[n] = @cur
+      [v, false]
+    end
+
+    def vexpr_op(n, idx, coef, g)
+      dt = n.dtype
+      op = n.op
+      if op == "CONST"
+        return ["nfc_vsplat(#{UopGen.lit(dt, n.value)})", false] if dt == "int32"
+        return [n.value != 0 ? "nfc_vsplat(-1)" : "nfc_vsplat(0)", true] if dt == "bool"
+        raise NoVector
+      end
+      if op == "VAR"
+        raise NoVector unless dt == "int32"
+        return [vload("in_#{@in_index.fetch(n.name)}[#{UopGen.flat(idx, n.shape)}]", n.shape, coef), false]
+      end
+      if MOVEMENT.include?(op)
+        sc = src_coef(n, coef)
+        s, cond = src_index(n, idx, g)
+        e, m = vexpr(n.src[0], s, sc, g)
+        e = "((#{cond}) ? #{e} : nfc_vsplat(0))" if op == "PAD"   # the condition does not change along the lanes
+        return [e, m]
+      end
+      raise NoVector if REDUCE.include?(op)
+      operand = lambda do |k, want_mask|
+        raise NoVector unless n.src[k].dtype == (want_mask ? "bool" : "int32")
+        e, m = vexpr(n.src[k], idx, coef, g)
+        raise NoVector unless m == want_mask
+        e
+      end
+      ints = ->(k) { operand[k, false] }
+      mask = ->(k) { operand[k, true] }
+      case dt
+      when "int32"
+        case op
+        when "NEG" then ["nfc_vneg(#{ints[0]})", false]
+        when "ADD", "SUB", "MUL", "MAX"
+          a = ints[0]
+          b = ints[1]
+          ["nfc_v#{op.downcase}(#{a}, #{b})", false]
+        when "AND", "OR", "XOR"
+          a = ints[0]
+          b = ints[1]
+          ["(#{a} #{BITOP[op]} #{b})", false]
+        when "WHERE"
+          c = mask[0]
+          a = ints[1]
+          b = ints[2]
+          ["nfc_vsel(#{c}, #{a}, #{b})", false]
+        when "CAST"
+          return [ints[0], false] if n.src[0].dtype == "int32"
+          return ["nfc_vneg(#{mask[0]})", false] if n.src[0].dtype == "bool"   # -1/0 -> 1/0
+          raise NoVector
+        else raise NoVector
+        end
+      when "bool"
+        case op
+        when "CMPLT", "CMPNE"
+          a = ints[0]
+          b = ints[1]
+          ["nfc_v#{op == "CMPLT" ? "lt" : "ne"}(#{a}, #{b})", true]
+        when "AND", "OR", "XOR"
+          a = mask[0]
+          b = mask[1]
+          ["(#{a} #{BITOP[op]} #{b})", true]
+        when "WHERE"
+          c = mask[0]
+          a = mask[1]
+          b = mask[2]
+          ["nfc_vsel(#{c}, #{a}, #{b})", true]
+        when "CAST"
+          raise NoVector unless n.src[0].dtype == "int32"
+          ["nfc_vne(#{ints[0]}, nfc_vsplat(0))", true]
+        else raise NoVector
+        end
+      else raise NoVector
+      end
+    end
+
+    # ---- loop nests ----
+
+    # The index of a reduction's source at idx: each reduced axis is its loop variable r<axis>, or 0 where the source has size 1.
+    def reduce_index(n, idx, ds)
+      sidx = idx.dup
+      loops = []
+      n.arg.each do |a|
+        one = ds[a] <= 1
+        sidx[a] = one ? "0" : "r#{a}"
+        loops << a unless one
+      end
+      [sidx, loops]
+    end
+
+    def pad(d) = "  " * d
+
+    def emit(d, line) = @body << pad(d) << line << "\n"
+
+    # The code of one element of n at idx (inside the loops of its kernel).
+    def point(n, out, idx, depth)
+      store = "#{out}[#{UopGen.flat(idx, n.shape)}]"
+      unless REDUCE.include?(n.op)
+        g = kgen
+        v = elem_op(n, idx, g)
+        g.stmts.each { |s| emit(depth, s) }
+        emit(depth, "#{store} = #{v};")
+        return
+      end
+      src = n.src[0]
+      t = CTYPE[n.dtype]
+      sidx, loops = reduce_index(n, idx, src.shape)
+      g = kgen
+      v = elem(src, sidx, g)
+      emit(depth, "{ #{t} acc = 0; int first = 1;")
+      d2 = depth + 1
+      loops.each do |ax|
+        emit(d2, "for (#{@ix} r#{ax} = 0; r#{ax} < #{src.shape[ax]}; r#{ax}++) {")
+        d2 += 1
+      end
+      g.stmts.each { |s| emit(d2, s) }
+      emit(d2, "#{t} v = #{v};")
+      emit(d2, "if (first) { acc = v; first = 0; } else acc = #{UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, "acc", "v")};")
+      loops.each do
+        d2 -= 1
+        emit(d2, "}")
+      end
+      emit(depth, "#{store} = acc; }")
+    end
+
+    def lane_coef(n) = Array.new(n.shape.size, 0).tap { |c| c[-1] = 1 }
+
+    # The vector loop body at vidx (the lane dimension's index is "j"): [depth, line] pairs, or NoVector.
+    def vector_body(n, out, vidx, depth)
+      g = kgen
+      unless REDUCE.include?(n.op)
+        e, m = vexpr_op(n, vidx, lane_coef(n), g)
+        raise NoVector if m
+        return g.stmts.map { |s| [depth, s] } + [[depth, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], #{e});"]]
+      end
+      sidx, loops = reduce_index(n, vidx, n.src[0].shape)
+      e, m = vexpr(n.src[0], sidx, lane_coef(n), g)
+      raise NoVector if m
+      vreduce(n, out, [vidx], [e], g, loops, depth)
+    end
+
+    # A vector reduction with one accumulator per output index of vidxs. Int32 sums wrap and maxima do not depend on the order, so
+    # starting from 0 (or INT32_MIN) and accumulating lane-wise is the interpreter's value bit for bit.
+    def vreduce(n, out, vidxs, exprs, g, loops, depth)
+      ds = n.src[0].shape
+      start = n.op == "REDUCE_SUM" ? "0" : "INT32_MIN"
+      f = n.op == "REDUCE_SUM" ? "nfc_vadd" : "nfc_vmax"
+      acc = exprs.size == 1 ? ["vacc"] : (0...exprs.size).map { |t| "vacc#{t}" }
+      lines = acc.map { |a| [depth, "nfc_vi32 #{a} = nfc_vsplat(#{start});"] }
+      d2 = depth
+      loops.each do |ax|
+        lines << [d2, "for (#{@ix} r#{ax} = 0; r#{ax} < #{ds[ax]}; r#{ax}++) {"]
+        d2 += 1
+      end
+      lines.concat(g.stmts.map { |s| [d2, s] })
+      acc.zip(exprs) { |a, e| lines << [d2, "#{a} = #{f}(#{a}, #{e});"] }
+      loops.each do
+        d2 -= 1
+        lines << [d2, "}"]
+      end
+      acc.zip(vidxs) { |a, v| lines << [depth, "nfc_vst(&#{out}[#{UopGen.flat(v, n.shape)}], #{a});"] }
+      lines
+    end
+
+    # Row t of a tile: the index with dimension m at idx[m] + t.
+    def tile_row(idx, m, t) = idx.dup.tap { |v| v[m] = "(#{idx[m]} + #{t})" if t.positive? }
+
+    # A vector reduction over @tile rows of dimension m: one accumulator per row, in one reduction loop.
+    def tiled_body(n, out, vidx, m, depth)
+      g = kgen
+      vidxs = []
+      exprs = []
+      loops = nil
+      @tile.times do |t|
+        v = tile_row(vidx, m, t)
+        sidx, loops = reduce_index(n, v, n.src[0].shape)
+        e, mk = vexpr(n.src[0], sidx, lane_coef(n), g)
+        raise NoVector if mk
+        vidxs << v
+        exprs << e
+      end
+      vreduce(n, out, vidxs, exprs, g, loops, depth)
+    end
+
+    # The vector loop over the lane dimension and its scalar tail, at idx.
+    def vector_loop(n, out, idx, depth)
+      l = n.shape.size - 1
+      vidx = idx.dup
+      vidx[l] = "j"
+      lines = vector_body(n, out, vidx, depth + 1)
+      emit(depth, "#{@ix} j = 0;")
+      emit(depth, "for (; j + #{K_LANES} <= #{n.shape[l]}; j += #{K_LANES}) {")
+      lines.each { |d, s| emit(d, s) }
+      emit(depth, "}")
+      emit(depth, "for (; j < #{n.shape[l]}; j++) {")
+      point(n, out, vidx, depth + 1)
+      emit(depth, "}")
+    end
+
+    def kernel(n, out)
+      shape = n.shape
+      r = shape.size
+      @cur = @kernels
+      @defs[n] = @cur
+      kname = "#{n.op} #{n.dtype}[#{shape.join(",")}]"
+      idx = shape.each_with_index.map { |d, k| d == 1 ? "0" : "i#{k}" }
+      l = r.positive? ? r - 1 : 0
+      vidx = idx.dup
+      vidx[l] = "j" if r.positive?
+      # Hexagon: the innermost dimension in vectors, when every part of the loop nest has a vector form (tried here, then rendered)
+      vec = @hex && @vector && r.positive? && n.dtype == "int32" && shape[l] >= K_LANES && !(REDUCE.include?(n.op) && n.arg.include?(l))
+      if vec
+        begin
+          vector_body(n, out, vidx, 0)
+        rescue NoVector
+          vec = false
+        end
+      end
+      # register tiling: the innermost output dimension above the lanes with more than one element (a reduced one has one)
+      m = (0...l).select { |k| shape[k] > 1 }.max || -1
+      tiled = vec && @tile > 1 && REDUCE.include?(n.op) && m >= 0 && shape[m] >= @tile
+      if tiled
+        begin
+          tiled_body(n, out, vidx, m, 0)
+        rescue NoVector
+          tiled = false
+        end
+      end
+      kname += " [hvx]" if vec
+      kname += " [tile #{@tile}]" if tiled
+      @kernel_names << kname
+      @body << "  { /* #{kname} */\n"
+      depth = 2
+      looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
+      looped.each do |k|
+        emit(depth, "for (#{@ix} #{idx[k]} = 0; #{idx[k]} < #{shape[k]}; #{idx[k]}++) {")
+        depth += 1
+      end
+      if tiled
+        @vector_kernels += 1
+        @tiled_kernels += 1
+        im = idx[m]
+        emit(depth, "#{@ix} #{im} = 0;")
+        emit(depth, "for (; #{im} + #{@tile} <= #{shape[m]}; #{im} += #{@tile}) {")
+        body = tiled_body(n, out, vidx, m, depth + 2)
+        emit(depth + 1, "#{@ix} j = 0;")
+        emit(depth + 1, "for (; j + #{K_LANES} <= #{shape[l]}; j += #{K_LANES}) {")
+        body.each { |d, s| emit(d, s) }
+        emit(depth + 1, "}")
+        emit(depth + 1, "for (; j < #{shape[l]}; j++) {")
+        @tile.times { |t| point(n, out, tile_row(vidx, m, t), depth + 2) }
+        emit(depth + 1, "}")
+        emit(depth, "}")
+        emit(depth, "for (; #{im} < #{shape[m]}; #{im}++) {")   # the rows left over
+        vector_loop(n, out, idx, depth + 1)
+        emit(depth, "}")
+      elsif vec
+        @vector_kernels += 1
+        vector_loop(n, out, idx, depth)
+      else
+        point(n, out, idx, depth)
+      end
+      looped.each do
+        depth -= 1
+        emit(depth, "}")
+      end
+      @body << "  }\n"
+      @kernels += 1
+    end
+
+    def cheap?(n)
+      return true if n.op == "CONST" || n.op == "VAR"
+      return @real[n.src[0]] || cheap?(n.src[0]) if MOVEMENT.include?(n.op)
+      false
+    end
+
+    def run
+      order = @g.nodes
+      roots = @g.roots
+      raise RenderError, "render_c: no outputs" if roots.empty?
+      uses = Hash.new(0).compare_by_identity
+      order.each { |u| u.src.each { |s| uses[s] += 1 } }
+      roots.each { |r| uses[r] += 1 }
+      if @hex
+        order.each do |u|
+          raise RenderError, "render_hexagon: [#{u.shape.join(",")}] has more than 2^31 - 1 elements" if UopGen.numel(u.shape) > 2**31 - 1
+        end
+      end
+      is_root = roots.to_h { |r| [r, true] }.compare_by_identity
+      # what is stored in a buffer: an output, a reduction, or a node used twice that is more than an index change of a stored one
+      order.each do |u|
+        if u.op == "CONST" || u.op == "VAR"
+          @real[u] = true if is_root[u]   # an output that is a leaf is copied into its output buffer
+          next
+        end
+        @real[u] = true if is_root[u] || REDUCE.include?(u.op) || (uses[u] > 1 && !cheap?(u))
+      end
+      # buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
+      out_slot = {}.compare_by_identity
+      dup = []
+      roots.each_with_index { |r, k| out_slot.key?(r) ? dup << [r, k] : out_slot[r] = k }
+      temps = []
+      order.each do |u|
+        next unless @real[u]
+        if out_slot.key?(u)
+          @buf[u] = "o#{out_slot[u]}"
+        else
+          @buf[u] = "tmp#{temps.size}"
+          temps << u
+        end
+      end
+      order.each { |u| kernel(u, @buf[u]) if @real[u] }
+      dup.each do |r, k|
+        @body << "  #{@hex ? "__builtin_memcpy" : "memcpy"}(o#{k}, #{@buf[r]}, sizeof(#{CTYPE[r.dtype]}) * #{UopGen.numel(r.shape)});\n"
+      end
+      # placement: each intermediate is live from the kernel that writes it to the last that reads it, and shares the one arena
+      tensors = temps.each_with_index.map do |u, t|
+        size = (UopGen.numel(u.shape) * BYTES[u.dtype] + K_ALIGN - 1) / K_ALIGN * K_ALIGN
+        start = @defs[u]
+        [format("%08d", t), size, start, [start, @last_read.fetch(u, start)].max]
+      end
+      offsets, arena = UopGen.plan_arena(tensors, K_ALIGN)
+      @temporaries = temps.size
+      @arena_bytes = arena
+      decl = +""
+      release = +""
+      if @hex && arena.positive?
+        decl << "  uint8_t* arena = nfc_arena;\n"
+      elsif arena.positive?
+        decl << "  uint8_t* arena = (uint8_t*)malloc(#{arena});\n  if (!arena) rc = 1;\n"
+        release << "  free(arena);\n"
+      end
+      decl << "  if (rc) goto done;\n"
+      temps.each_with_index do |u, t|
+        ct = CTYPE[u.dtype]
+        decl << "  #{ct}* tmp#{t} = (#{ct}*)(arena + #{offsets[format("%08d", t)]});\n"
+      end
+      src = +""
+      if @hex
+        src << "/* generated by scripts/uopgen (render_hexagon): #{@kernels} loop nest(s), #{@vector_kernels} in HVX vectors, " \
+               "#{temps.size} intermediate buffer(s) (#{arena} static arena byte(s)) */\n"
+        src << HEX_PRELUDE
+        src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
+        src << "\n"
+      else
+        src << "/* generated by scripts/uopgen (render_c): #{@kernels} loop nest(s), #{temps.size} intermediate buffer(s) " \
+               "(#{arena} arena byte(s), 0 malloc'd) */\n"
+        src << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n"
+      end
+      src << HELPERS
+      src << "int nfcuop_run(const void* const* in, void* const* out) {\n  int rc = 0;\n"
+      vars = order.select { |u| u.op == "VAR" }.to_h { |u| [u.name, u] }
+      @g.inputs.each_with_index do |name, k|
+        ct = CTYPE[vars.fetch(name).dtype]
+        src << "  const #{ct}* in_#{k} = (const #{ct}*)in[#{k}];  /* #{name} */\n"
+      end
+      roots.each_with_index { |r, k| src << "  #{CTYPE[r.dtype]}* o#{k} = (#{CTYPE[r.dtype]}*)out[#{k}];\n" }
+      src << decl << @body << "done:\n" << release << "  return rc;\n}\n"
+      @source = src
+      self
+    end
+  end
+
+  HEX_PRELUDE = <<~'C'
+    #include <stdint.h>
+    #define NAN __builtin_nan("")
+    #define INFINITY __builtin_inf()
+    #if defined(__hexagon__)
+    double __hexagon_sqrt(double);   /* build/hexagon/rt.s (compiler-rt) */
+    #define nfc_sqrt __hexagon_sqrt
+    #else
+    #define nfc_sqrt __builtin_sqrt
+    #endif
+    typedef int32_t nfc_vi32 __attribute__((vector_size(128)));
+    typedef uint32_t nfc_vu32 __attribute__((vector_size(128)));
+    static inline nfc_vi32 nfc_vld(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, p, sizeof v); return v; }
+    static inline void nfc_vst(int32_t* p, nfc_vi32 v) { __builtin_memcpy(p, &v, sizeof v); }
+    static inline nfc_vi32 nfc_vsplat(int32_t x) { nfc_vi32 v = {0}; return v + x; }
+    static inline nfc_vi32 nfc_vadd(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a + (nfc_vu32)b); }
+    static inline nfc_vi32 nfc_vsub(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a - (nfc_vu32)b); }
+    static inline nfc_vi32 nfc_vmul(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a * (nfc_vu32)b); }
+    static inline nfc_vi32 nfc_vneg(nfc_vi32 a) { return (nfc_vi32)(-(nfc_vu32)a); }
+    static inline nfc_vi32 nfc_vsel(nfc_vi32 m, nfc_vi32 a, nfc_vi32 b) { return (a & m) | (b & ~m); }
+    static inline nfc_vi32 nfc_vlt(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a < b); }
+    static inline nfc_vi32 nfc_vne(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a != b); }
+    #if defined(__HVX__) && __HVX_LENGTH__ == 128
+    static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vmaxw_128B(a, b); }
+    #else
+    static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return nfc_vsel(nfc_vlt(b, a), a, b); }
+    #endif
+  C
+
+  HELPERS = <<~'C' + "\n"
+    static inline int32_t nfc_max_i32(int32_t a, int32_t b) { return a > b ? a : b; }
+    static inline int64_t nfc_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
+    static inline float nfc_max_f32(float a, float b) { return a != a ? b : b != b ? a : a > b ? a : b; }
+    static inline double nfc_max_f64(double a, double b) { return a != a ? b : b != b ? a : a > b ? a : b; }
+    static inline uint8_t nfc_max_u8(uint8_t a, uint8_t b) { return a > b ? a : b; }
+    static inline int32_t nfc_idiv_i32(int32_t a, int32_t b) { return b == 0 ? 0 : b == -1 ? (int32_t)((uint32_t)0 - (uint32_t)a) : a / b; }
+    static inline int64_t nfc_idiv_i64(int64_t a, int64_t b) { return b == 0 ? 0 : b == -1 ? (int64_t)((uint64_t)0 - (uint64_t)a) : a / b; }
+    static inline int32_t nfc_shl_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? 0 : (int32_t)((uint32_t)a << c); }
+    static inline int32_t nfc_shr_i32(int32_t a, int32_t c) { return (c < 0 || c >= 32) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }
+    static inline int64_t nfc_shl_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? 0 : (int64_t)((uint64_t)a << c); }
+    static inline int64_t nfc_shr_i64(int64_t a, int64_t c) { return (c < 0 || c >= 64) ? (a < 0 ? -1 : 0) : (a < 0 ? ~(~a >> c) : a >> c); }
+    static inline int32_t nfc_mod_i32(int32_t a, int32_t b) { return (b == 0 || b == -1) ? 0 : a % b; }
+    static inline int64_t nfc_mod_i64(int64_t a, int64_t b) { return (b == 0 || b == -1) ? 0 : a % b; }
+    static inline int32_t nfc_wrap32(int64_t v) { return (int32_t)(uint32_t)(uint64_t)v; }
+    static inline int32_t nfc_f2i32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return INT32_MAX; if (v <= -2147483648.0) return INT32_MIN; return (int32_t)v; }
+    static inline int64_t nfc_f2i64(double v) { if (v != v) return 0; if (v >= 9223372036854775808.0) return INT64_MAX; if (v <= -9223372036854775808.0) return INT64_MIN; return (int64_t)v; }
+  C
+end
