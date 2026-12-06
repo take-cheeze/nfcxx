@@ -25,6 +25,9 @@
 #                                defaults to "-" (standard output), as in mrbc
 #   -S without -B                implemented: mrbc ignores it (the binary is written)
 #   --help                       an addition: the switches handled here and the fallback (HELP), exit 0
+#   --it-param                   an addition: CRuby 3.4's implicit block parameter `it` (MrbcRb.it_param; the fork's parser
+#                                reads a method call), for the mrbbc routes that compile CRuby programs. Nothing is handed
+#                                to the real mrbc then (it would compile the call): what needs the fallback fails (exit 1)
 #   -v, --verbose                not implemented here (only the exits that need no compile print what mrbc prints first: the version
 #                                line of -v with no input, an unreadable input or a usage error): mrbc prints the C parser's AST dump (parser_dump of the fork's own node types,
 #                                with the line numbers its lexer reached) and then the disassembly with `irep 0x<address of the irep
@@ -100,6 +103,9 @@ module MrbcRb
                                      usage and exit 1
         --help                       this text (an addition; exit 0)
         --disasm                     an addition: the instruction listing `mrbc -v` prints (codedump.rb), without the AST dump
+        --it-param                   an addition: a block's `it` is CRuby 3.4's implicit parameter (the block `{ _1 }`), not
+                                     a call of the method `it` as in mrbc; never handed to the real mrbc (it would compile
+                                     the call): what needs the fallback fails (exit 1)
       Not reproducible here, so handed to the real mrbc named by MRBC_FALLBACK, run with the original arguments (its output
       and status are passed on):
         -v, --verbose                the C parser's AST dump and `irep 0x<address>` lines (the address changes from run to run)
@@ -126,7 +132,7 @@ module MrbcRb
       @prog = prog
       @outfile = nil
       @initname = nil
-      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = false
+      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = false
       @verbose = @version_shown = false
       @verbose_flag = nil
       @stdin_data = nil
@@ -161,6 +167,11 @@ module MrbcRb
 
     # Runs the real mrbc (MRBC_FALLBACK, or the one on PATH) with the original arguments; its output and status are this command's.
     def fallback(reason)
+      if @it_param
+        log('error', reason)
+        @err.puts "#{@prog}: not handled by the Ruby emitter (#{reason}); with --it-param there is no fallback (mrbc compiles `it` as a method call)"
+        finish 1
+      end
       real = fallback_mrbc
       if real.empty?
         log('error', reason)
@@ -245,6 +256,7 @@ module MrbcRb
             finish 0
           when '--no-ext-ops' then @no_ext_ops = true
           when '--no-optimize' then @no_optimize = true
+          when '--it-param' then @it_param = true
           when '--verbose' then @verbose = true
           when '--help' then help
           else usage_error(nil)
@@ -317,7 +329,7 @@ module MrbcRb
 
       sources = inputs.each_with_index.map { |f, i| [i.zero? && stdin_first ? read_stdin : File.binread(f), f] }
       compiled = begin
-        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize) { MrbcRb.compile_files_result(sources) }
+        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param) { MrbcRb.compile_files_result(sources) }
       rescue MrbcRb::Error => e
         fallback("#{e.class.name.split('::').last}(#{e.message})")
       rescue StandardError => e
