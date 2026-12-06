@@ -814,6 +814,12 @@ class Fn {
 
   std::string fname_ptr() { return cstr_ptr(d_->name); }
   std::string cstr_ptr(const std::string &s) { return "@\"" + mod_.str_name(s) + "\""; }
+  // A member name: a literal, or the string value of an expression ($o->$name, $o->{'a b'}, Cls::$m()).
+  std::string name_op(const Value &v) {
+    if (v.k == Value::Str) return cstr_ptr(v.s);
+    int x = fresh(v);
+    return call_ret(kPtr, "phprt_name", {P(x)});
+  }
 
   int tmp() {
     int i = ncv_ + ntmp_cur_++;
@@ -1422,9 +1428,10 @@ class Fn {
       Target base = target(t->get("expr"));
       int k = expr(t->get("dim"));
       call("phprt_unset_dim", {ptr(base), P(k)});
-    } else if (t && t->is("PROP") && t->get("prop").k == Value::Str) {
+    } else if (t && t->is("PROP")) {
       Target base = target_obj(t->get("expr"));
-      call("phprt_unset_prop", {ptr(base), cstr_ptr(t->str("prop")), scope_cls()});
+      std::string nm = name_op(t->get("prop"));
+      call("phprt_unset_prop", {ptr(base), nm, scope_cls()});
     } else {
       refuse("unset() of this expression", ln);
     }
@@ -1507,18 +1514,16 @@ class Fn {
       return t;
     }
     if (n && n->is("PROP")) {
-      if (n->get("prop").k != Value::Str) refuse("dynamic property names", n->line);
       Target t = target_obj(n->get("expr"));
-      t.steps.push_back({true, 0, n->str("prop")});
+      t.steps.push_back({true, 0, name_op(n->get("prop"))});
       return t;
     }
     if (n && n->is("STATIC_PROP")) {
-      if (n->get("prop").k != Value::Str) refuse("dynamic property names", n->line);
       int kind;
       Target t;
       t.base = Target::SProp;
       t.cls = class_ref(n->get("class"), kind);
-      t.name = n->str("prop");
+      t.name = name_op(n->get("prop"));
       return t;
     }
     refuse_target(v);
@@ -1540,7 +1545,7 @@ class Fn {
     if (t.base == Target::Temp) return P(t.temp);
     if (t.base == Target::VarVar) return call_ptr("phprt_symtab_place", {symtab_ptr(), P(t.temp)});
     if (t.base == Target::Global) return call_ptr("phprt_global_place", {P(t.temp)});
-    if (t.base == Target::SProp) return call_ptr("phprt_sprop", {t.cls, cstr_ptr(t.name), scope_cls()});
+    if (t.base == Target::SProp) return call_ptr("phprt_sprop", {t.cls, t.name, scope_cls()});
     return P(var(*t.var));
   }
 
@@ -1548,7 +1553,7 @@ class Fn {
     std::string p = base_ptr(t);
     for (std::size_t i = 0; i < t.steps.size() && i < nsteps; ++i) {
       const Step &s = t.steps[i];
-      if (s.prop) p = call_ptr("phprt_prop_w", {p, cstr_ptr(s.name), scope_cls()});
+      if (s.prop) p = call_ptr("phprt_prop_w", {p, s.name, scope_cls()});
       else p = call_ptr("phprt_dim_w", {p, s.key < 0 ? kNullPV : P(s.key)});
     }
     return p;
@@ -1559,7 +1564,7 @@ class Fn {
     if (!t.steps.empty() && t.steps.back().prop) {
       std::string obj = ptr(t, t.steps.size() - 1);
       int r = tmp();
-      call("phprt_prop_assign", {P(r), obj, cstr_ptr(t.steps.back().name), P(v), scope_cls()});
+      call("phprt_prop_assign", {P(r), obj, t.steps.back().name, P(v), scope_cls()});
       return r;
     }
     if (!t.steps.empty()) {
@@ -1805,18 +1810,17 @@ class Fn {
       return t;
     }
     if (k == "PROP" || k == "NULLSAFE_PROP") {
-      if (e.get("prop").k != Value::Str) refuse("dynamic property names", e.line);
       int o = expr(e.get("expr"));
       if (k == "NULLSAFE_PROP") nullsafe_check(o);
+      std::string nm = name_op(e.get("prop"));
       int t = tmp();
-      call("phprt_prop_r", {P(t), P(o), cstr_ptr(e.str("prop")), scope_cls(), c_int(0)});
+      call("phprt_prop_r", {P(t), P(o), nm, scope_cls(), c_int(0)});
       return t;
     }
     if (k == "STATIC_PROP") {
-      if (e.get("prop").k != Value::Str) refuse("dynamic property names", e.line);
       int kind;
       std::string c = class_ref(e.get("class"), kind);
-      std::string p = call_ptr("phprt_sprop", {c, cstr_ptr(e.str("prop")), scope_cls()});
+      std::string p = call_ptr("phprt_sprop", {c, name_op(e.get("prop")), scope_cls()});
       int t = tmp();
       call("phprt_copy", {P(t), p});
       return t;
@@ -2021,9 +2025,10 @@ class Fn {
         int b = quiet(n->get("expr"));
         int off = expr(n->get("dim"));
         r = call_int("phprt_isset_dim", {P(b), P(off)});
-      } else if (n && (n->is("PROP") || n->is("NULLSAFE_PROP")) && n->get("prop").k == Value::Str) {
+      } else if (n && (n->is("PROP") || n->is("NULLSAFE_PROP"))) {
         int b = quiet(n->get("expr"));
-        r = call_int("phprt_isset_prop", {P(b), cstr_ptr(n->str("prop")), scope_cls()});
+        std::string nm = name_op(n->get("prop"));
+        r = call_int("phprt_isset_prop", {P(b), nm, scope_cls()});
       } else if (n && (n->is("STATIC_PROP") || n->is("CLASS_CONST"))) {
         int x = expr(tv);
         r = call_int("phprt_isset", {P(x)});
@@ -2289,10 +2294,11 @@ class Fn {
       call("phprt_dim_r", {P(t), P(b), P(kk), c_int(1)});
       return t;
     }
-    if (n && (n->is("PROP") || n->is("NULLSAFE_PROP")) && n->get("prop").k == Value::Str) {
+    if (n && (n->is("PROP") || n->is("NULLSAFE_PROP"))) {
       int b = quiet(n->get("expr"));
+      std::string nm = name_op(n->get("prop"));
       int t = tmp();
-      call("phprt_prop_r", {P(t), P(b), cstr_ptr(n->str("prop")), scope_cls(), c_int(1)});
+      call("phprt_prop_r", {P(t), P(b), nm, scope_cls(), c_int(1)});
       return t;
     }
     return expr(v);
@@ -2582,14 +2588,14 @@ class Fn {
   }
 
   int method_call(const Node &e) {
-    if (e.get("method").k != Value::Str) refuse("dynamic method names", e.line);
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
     int o = expr(e.get("expr"));
     if (e.is("NULLSAFE_METHOD_CALL")) nullsafe_check(o);
+    std::string nm = name_op(e.get("method"));
     int cs = tmp_n(PHPRT_CALL_SLOTS);
-    call("phprt_resolve_method", {P(cs), P(o), cstr_ptr(e.str("method")), scope_cls()});
+    call("phprt_resolve_method", {P(cs), P(o), nm, scope_cls()});
     if (cc) {
       int t = tmp();
       call("phprt_closure_from_call", {P(t), P(cs)});
@@ -2601,14 +2607,14 @@ class Fn {
   }
 
   int static_call(const Node &e) {
-    if (e.get("method").k != Value::Str) refuse("dynamic method names", e.line);
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
     int cs = tmp_n(PHPRT_CALL_SLOTS);
     int kind;
     std::string c = class_ref(e.get("class"), kind);
-    call("phprt_resolve_static", {P(cs), c, cstr_ptr(e.str("method")), this_obj(), called_cls(), scope_cls(),
+    std::string nm = name_op(e.get("method"));
+    call("phprt_resolve_static", {P(cs), c, nm, this_obj(), called_cls(), scope_cls(),
                                   c_int(kind)});
     if (cc) {
       int t = tmp();

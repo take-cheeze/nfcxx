@@ -288,6 +288,8 @@ void phprt_rethrow(const PV *v);
 void phprt_match_error(const PV *v);
 /* Constants: define() and const NAME = ...; phprt_constant reads one (Error "Undefined constant" when missing). */
 /* A literal array of literals: decoded from DATA (php_lower's const_array bytes) into CACHE once, then copied. */
+/* A member name computed at run time ($o->$name): its string, NUL-terminated (never freed). */
+const char *phprt_name(const PV *v);
 void phprt_array_const(PV *dst, PV *cache, const char *data, long len);
 void phprt_define(const char *name, const PV *v);
 void phprt_constant(PV *dst, const char *name);
