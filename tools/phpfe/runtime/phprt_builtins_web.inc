@@ -581,8 +581,56 @@ static int unit_of(const char *w, size_t n, int *field, int *mult) {
   return 0;
 }
 
-/* strtotime: absolute dates (YYYY-MM-DD[ T]HH:MM[:SS][Z|+hh:mm], @ts), now/today/midnight/tomorrow/yesterday, and
- * relative parts ("+1 day", "2 weeks ago", "next month"). Anything else is false. */
+/* A word of LEN letters at W from TABLE (each name, or its first three letters, or a longer prefix): its index or -1. */
+static int word_in(const char *w, size_t len, const char *const *table, int n) {
+  if (len < 3) return -1;
+  for (int i = 0; i < n; i++) {
+    size_t tl = strlen(table[i]);
+    if (len == tl && !strncmp(w, table[i], len)) return i;
+    if (len == 3 && !strncmp(w, table[i], 3)) return i;
+  }
+  return -1;
+}
+static const char *const tm_months[] = {"january", "february", "march", "april", "may", "june", "july", "august",
+                                        "september", "october", "november", "december"};
+static const char *const tm_days[] = {"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
+static int month_word(const char *w, size_t len) {
+  if (len == 4 && !strncmp(w, "sept", 4)) return 8;
+  return word_in(w, len, tm_months, 12);
+}
+static int day_word(const char *w, size_t len) {
+  if (len == 5 && !strncmp(w, "wednes", 5)) return 3;
+  if (len == 4 && !strncmp(w, "thur", 4)) return 4;
+  if (len == 5 && !strncmp(w, "thurs", 5)) return 4;
+  return word_in(w, len, tm_days, 7);
+}
+/* first .. twelfth, next, last, previous, this: the number, or 0 with *OK 0 */
+static int ordinal_word(const char *w, size_t len, int *ok) {
+  static const char *const words[] = {"first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+                                      "ninth", "tenth", "eleventh", "twelfth"};
+  *ok = 1;
+  for (int i = 0; i < 12; i++)
+    if (strlen(words[i]) == len && !strncmp(w, words[i], len)) return i + 1;
+  if (len == 4 && !strncmp(w, "next", 4)) return 1;
+  if ((len == 4 && !strncmp(w, "last", 4)) || (len == 8 && !strncmp(w, "previous", 8))) return -1;
+  if (len == 4 && !strncmp(w, "this", 4)) return 0;
+  *ok = 0;
+  return 0;
+}
+static void tm_norm(struct tm *tm) {
+  time_t w = timegm(tm);
+  gmtime_r(&w, tm);
+}
+static int tm_days_in_month(int year, int mon) {
+  static const int dm[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  int y = year + 1900;
+  return dm[mon] + (mon == 1 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0));
+}
+
+/* strtotime: absolute dates (YYYY-MM-DD[ T]HH:MM[:SS][Z|+hh:mm], @ts, month names with a day and a year), times,
+ * now/today/midnight/noon/tomorrow/yesterday, weekday names (next/last/this), relative parts ("+1 day", "2 weeks
+ * ago", "next month", "this week" on its Monday), "first/last day of ...", "third friday of ...". Anything else is
+ * false. The wall clock is worked in UTC fields, then made a moment in the zone. */
 static int parse_time(const char *s0, int64_t base, int64_t *out) {
   char *s = xalloc(strlen(s0) + 1);
   size_t n = 0;
@@ -605,6 +653,12 @@ static int parse_time(const char *s0, int64_t base, int64_t *out) {
   int gmt = 0, have_off = 0;
   long off = 0;
   int rel[6] = {0};
+  int wd = -1, wd_mode = 0;           /* a weekday: 0 this or the next, 1 strictly after, -1 strictly before */
+  int week_monday = 0;                /* this/next/last week: its Monday */
+  int day_of = 0;                     /* first (1) or last (-1) day of */
+  int nth = 0, nth_wd = -1;           /* the NTH (-1 last) weekday NTH_WD of the month */
+#define FAIL() do { free(s); return 0; } while (0)
+#define WORD_END(q) while (isalpha((unsigned char)*(q))) (q)++
   while (*p) {
     while (isspace((unsigned char)*p) || *p == ',') p++;
     if (!*p) break;
@@ -652,67 +706,225 @@ static int parse_time(const char *s0, int64_t base, int64_t *out) {
       if (sscanf(p, ":%2d%n", &sec, &k) == 1) {
         tm.tm_sec = sec;
         p += k;
+        if (*p == '.')
+          for (p++; isdigit((unsigned char)*p); p++);
+      }
+      while (isspace((unsigned char)*p)) p++;
+      if ((p[0] == 'a' || p[0] == 'p') && p[1] == 'm' && !isalpha((unsigned char)p[2])) {
+        tm.tm_hour = tm.tm_hour % 12 + (p[0] == 'p' ? 12 : 0);
+        p += 2;
+      }
+      if ((*p == '+' || *p == '-') && isdigit((unsigned char)p[1])) {
+        int oh, om = 0;
+        if (sscanf(p + 1, "%2d:%2d%n", &oh, &om, &k) == 2 || sscanf(p + 1, "%2d%2d%n", &oh, &om, &k) == 2) {
+          off = (oh * 3600 + om * 60) * (*p == '-' ? -1 : 1);
+          have_off = 1;
+          p += 1 + k;
+        }
       }
       continue;
     }
-    if (!strncmp(p, "now", 3)) { p += 3; continue; }
-    if (!strncmp(p, "today", 5) || !strncmp(p, "midnight", 8)) {
-      tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
-      p += p[0] == 't' ? 5 : 8;
-      continue;
+    if (isalpha((unsigned char)*p)) {
+      const char *q = p;
+      WORD_END(q);
+      size_t len = (size_t)(q - p);
+      if (len == 3 && !strncmp(p, "now", 3)) { p = q; continue; }
+      if ((len == 5 && !strncmp(p, "today", 5)) || (len == 8 && !strncmp(p, "midnight", 8))) {
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        p = q;
+        continue;
+      }
+      if (len == 4 && !strncmp(p, "noon", 4)) {
+        tm.tm_hour = 12;
+        tm.tm_min = tm.tm_sec = 0;
+        p = q;
+        continue;
+      }
+      if ((len == 8 && !strncmp(p, "tomorrow", 8)) || (len == 9 && !strncmp(p, "yesterday", 9))) {
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        tm.tm_mday += p[0] == 't' ? 1 : -1;
+        p = q;
+        continue;
+      }
+      if (len == 3 && (!strncmp(p, "utc", 3) || !strncmp(p, "gmt", 3))) {
+        gmt = 1;
+        p = q;
+        continue;
+      }
+      int m = month_word(p, len);
+      if (m >= 0) {
+        /* MONTH [DAY[st]] [,] [YEAR] */
+        tm.tm_mon = m;
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        p = q;
+        while (*p == ' ' || *p == '.') p++;
+        int got_day = 0;
+        if (isdigit((unsigned char)*p)) {
+          char *end;
+          long v = strtol(p, &end, 10);
+          if (end - p == 4) {
+            tm.tm_year = (int)v - 1900;
+            tm.tm_mday = 1;
+            p = end;
+            continue;
+          }
+          tm.tm_mday = (int)v;
+          got_day = 1;
+          p = end;
+          if (isalpha((unsigned char)*p) && isalpha((unsigned char)p[1]) && !isalpha((unsigned char)p[2])) p += 2;
+          while (*p == ' ' || *p == ',') p++;
+          if (isdigit((unsigned char)*p)) {
+            const char *r = p;
+            long yv = strtol(p, &end, 10);
+            if (end - r == 4 && *end != ':') {
+              tm.tm_year = (int)yv - 1900;
+              p = end;
+            }
+          }
+        }
+        (void)got_day;
+        continue;
+      }
+      int dw = day_word(p, len);
+      if (dw >= 0) {
+        wd = dw;
+        wd_mode = 0;
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        p = q;
+        continue;
+      }
+      int ok;
+      int ord = ordinal_word(p, len, &ok);
+      if (ok) {
+        const char *r = q;
+        while (isspace((unsigned char)*r)) r++;
+        const char *w = r;
+        WORD_END(r);
+        size_t wl = (size_t)(r - w);
+        const char *after = r;
+        while (isspace((unsigned char)*after)) after++;
+        int has_of = !strncmp(after, "of", 2) && !isalpha((unsigned char)after[2]);
+        if (wl == 3 && !strncmp(w, "day", 3) && has_of && (ord == 1 || ord == -1)) {
+          day_of = ord;
+          p = after + 2;
+          continue;
+        }
+        int dw2 = day_word(w, wl);
+        if (dw2 >= 0 && has_of) {
+          nth = ord;
+          nth_wd = dw2;
+          p = after + 2;
+          continue;
+        }
+        if (dw2 >= 0) {
+          wd = dw2;
+          wd_mode = ord > 0 ? 1 : ord < 0 ? -1 : 0;
+          tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+          p = r;
+          continue;
+        }
+        int field, mult;
+        if (!unit_of(w, wl, &field, &mult)) FAIL();
+        if (mult == 7 && (len == 4) && (!strncmp(p, "this", 4) || !strncmp(p, "next", 4) || !strncmp(p, "last", 4)))
+          week_monday = 1;
+        rel[field] += ord * mult;
+        p = r;
+        continue;
+      }
+      if (len == 3 && !strncmp(p, "ago", 3)) {
+        for (int i = 0; i < 6; i++) rel[i] = -rel[i];
+        p = q;
+        continue;
+      }
+      FAIL();
     }
-    if (!strncmp(p, "tomorrow", 8) || !strncmp(p, "yesterday", 9)) {
-      tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
-      tm.tm_mday += p[0] == 't' ? 1 : -1;
-      p += p[0] == 't' ? 8 : 9;
-      continue;
-    }
-    if (!strncmp(p, "utc", 3) || !strncmp(p, "gmt", 3)) {
-      gmt = 1;
-      p += 3;
-      continue;
-    }
-    /* [+-]N unit, next/last unit, then an optional "ago" */
-    long amount;
-    const char *q = p;
-    if (!strncmp(q, "next", 4) && isspace((unsigned char)q[4])) {
-      amount = 1;
-      q += 4;
-    } else if (!strncmp(q, "last", 4) && isspace((unsigned char)q[4])) {
-      amount = -1;
-      q += 4;
-    } else {
+    /* a number: [+-]N unit [ago], or DAY[st] MONTH [YEAR] */
+    {
       char *end;
-      amount = strtol(q, &end, 10);
-      if (end == q) {
-        free(s);
-        return 0;
-      }
+      const char *q = p;
+      long amount = strtol(q, &end, 10);
+      if (end == q) FAIL();
+      int signed_num = *q == '+' || *q == '-';
       q = end;
+      if (!signed_num && isalpha((unsigned char)q[0]) && isalpha((unsigned char)q[1]) && !isalpha((unsigned char)q[2]) &&
+          (!strncmp(q, "st", 2) || !strncmp(q, "nd", 2) || !strncmp(q, "rd", 2) || !strncmp(q, "th", 2)))
+        q += 2;
+      while (isspace((unsigned char)*q)) q++;
+      const char *w = q;
+      WORD_END(q);
+      int m = signed_num ? -1 : month_word(w, (size_t)(q - w));
+      if (m >= 0) {
+        tm.tm_mday = (int)amount;
+        tm.tm_mon = m;
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        while (*q == ' ' || *q == ',' || *q == '.') q++;
+        if (isdigit((unsigned char)*q)) {
+          long yv = strtol(q, &end, 10);
+          if (end - q == 4 && *end != ':') {
+            tm.tm_year = (int)yv - 1900;
+            q = end;
+          }
+        }
+        p = q;
+        continue;
+      }
+      int field, mult;
+      if (!unit_of(w, (size_t)(q - w), &field, &mult)) {
+        if (!signed_num && end - p == 4 && q == w) { /* a year alone */
+          tm.tm_year = (int)amount - 1900;
+          p = end;
+          continue;
+        }
+        FAIL();
+      }
+      rel[field] += (int)(amount * mult);
+      p = q;
     }
-    while (isspace((unsigned char)*q)) q++;
-    const char *w = q;
-    while (isalpha((unsigned char)*q)) q++;
-    int field, mult;
-    if (!unit_of(w, (size_t)(q - w), &field, &mult)) {
-      free(s);
-      return 0;
-    }
-    while (isspace((unsigned char)*q)) q++;
-    if (!strncmp(q, "ago", 3)) {
-      amount = -amount;
-      q += 3;
-    }
-    rel[field] += (int)(amount * mult);
-    p = q;
   }
+#undef FAIL
+#undef WORD_END
   free(s);
+  /* the relative parts, then the week's Monday, the weekday, the day of the month */
   tm.tm_sec += rel[0];
   tm.tm_min += rel[1];
   tm.tm_hour += rel[2];
   tm.tm_mday += rel[3];
   tm.tm_mon += rel[4];
   tm.tm_year += rel[5];
+  tm_norm(&tm);
+  if (week_monday) {
+    tm.tm_mday -= (tm.tm_wday + 6) % 7;
+    tm_norm(&tm);
+  }
+  if (wd >= 0) {
+    int delta;
+    if (week_monday) delta = (wd + 6) % 7; /* saturday this week: from that Monday */
+    else if (wd_mode < 0) {
+      delta = -((tm.tm_wday - wd + 7) % 7);
+      if (delta == 0) delta = -7;
+    } else {
+      delta = (wd - tm.tm_wday + 7) % 7;
+      if (delta == 0 && wd_mode > 0) delta = 7;
+    }
+    tm.tm_mday += delta;
+    tm_norm(&tm);
+  }
+  if (day_of) {
+    tm.tm_mday = day_of > 0 ? 1 : tm_days_in_month(tm.tm_year, tm.tm_mon);
+  }
+  if (nth_wd >= 0) {
+    tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+    if (nth > 0) {
+      tm.tm_mday = 1;
+      tm_norm(&tm);
+      tm.tm_mday += (nth_wd - tm.tm_wday + 7) % 7 + (nth - 1) * 7;
+    } else {
+      tm.tm_mday = tm_days_in_month(tm.tm_year, tm.tm_mon);
+      tm_norm(&tm);
+      tm.tm_mday -= (tm.tm_wday - nth_wd + 7) % 7;
+    }
+    tm_norm(&tm);
+  }
   if (have_off) {
     *out = make_time(&tm, 1) - off;
     return 1;

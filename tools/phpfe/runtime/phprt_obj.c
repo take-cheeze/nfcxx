@@ -418,6 +418,14 @@ void phprt_include(PV *dst, const PV *pathv, int kind, PV *symtab, PObj *self, P
 void phprt_init_globals(int argc, char **argv, const char *script) {
   extern char **environ;
   PArr *g = globals_table();
+  {
+    /* PHP_BINARY: the program itself, which stands in for the php that would run it */
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    PV b;
+    set_pstr(&b, n > 0 ? new_str(exe, n) : cstr(""));
+    phprt_define("PHP_BINARY", &b);
+  }
   PArr *av = new_arr(argc + 1);
   set_pstr(arr_append(av), cstr(script));
   for (int i = 1; i < argc; i++) set_pstr(arr_append(av), cstr(argv[i]));

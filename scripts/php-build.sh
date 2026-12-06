@@ -71,9 +71,9 @@ if stale "$build/driver.o" "$src"/runtime/driver.c "$src"/runtime/phprt.h; then
   mv "$build/driver.o.tmp.$$" "$build/driver.o"
 fi
 
-# The classes written in PHP (runtime/spl.php, runtime/reflection.php), each compiled once to $build/NAME.o: the
+# The classes written in PHP (runtime/spl.php, runtime/reflection.php, runtime/date.php), each compiled once to $build/NAME.o: the
 # driver runs them before the program.
-preludes=(spl reflection)
+preludes=(spl reflection date)
 for p in "${preludes[@]}"; do
   if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb; then
     [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
@@ -158,4 +158,4 @@ entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
 # the declarations before their use
 { head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
 cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
-cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/driver.o" -lpcre2-8 -lm
+cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/driver.o" -lpcre2-8 -lm

@@ -1,0 +1,1 @@
+PHP front end: DateTime, DateTimeImmutable, DateTimeZone (UTC, offsets and the tz database), DateInterval and DatePeriod, written in PHP in `tools/phpfe/runtime/date.php`, with date_create() and its kin; strtotime() reads weekday and month names, `next monday`, `this week`, `first day of next month`, `third friday of ...`, `noon`, ordinals and am/pm; PHP_SAPI and PHP_BINARY.

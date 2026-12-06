@@ -512,7 +512,11 @@ bool is_php_internal(const std::string &lname) {
   static const std::set<std::string> names = {
 #include "php_internal_functions.inc"
   };
-  return names.count(lname) != 0;
+  // the functions runtime/date.php defines in PHP are there
+  static const std::set<std::string> prelude = {"date_create", "date_create_immutable", "date_create_from_format",
+      "date_create_immutable_from_format", "date_diff", "date_format", "date_timestamp_get", "date_interval_format",
+      "timezone_open", "timezone_identifiers_list"};
+  return names.count(lname) != 0 && !prelude.count(lname);
 }
 
 // declare(...) with strict_types only.
