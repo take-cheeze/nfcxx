@@ -1795,6 +1795,9 @@ class Fn {
     call("phprt_try_pop", {});
     jump(lnormal);
     put_label(lcatch);
+    // a throw from another file's code lands here: this file again, and the next statement stores its line
+    cur_line_ = -1;
+    at_file();
     std::vector<const Value *> catches = exprs_of(s.get("catches"));
     std::vector<std::string> clause_labels;
     for (const Value *cv : catches) {
@@ -1830,6 +1833,8 @@ class Fn {
       jump(lnormal);
     }
     put_label(lfin_exc);
+    cur_line_ = -1;
+    at_file();
     {
       int save = ntmp_cur_;
       int t = tmp();

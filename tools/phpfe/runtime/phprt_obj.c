@@ -648,6 +648,9 @@ PClass *load_class(const char *name, int64_t len) {
   PV arg;
   set_pstr(&arg, new_str(name, len));
   if (nloading < 64) loading[nloading++] = str(&arg)->s;
+  /* the loaders run other files: the code that named the class is still where it was */
+  const char *file = phprt_file;
+  int line = phprt_line, strict = phprt_strict;
   for (int i = 0; i < nautoloaders && !c; i++) {
     PCall call;
     PV r, a = arg;
@@ -656,6 +659,9 @@ PClass *load_class(const char *name, int64_t len) {
     phprt_call(&call, &r, &a, 1);
     c = lookup_class(name, len);
   }
+  phprt_file = file;
+  phprt_line = line;
+  phprt_strict = strict;
   nloading--;
   return c;
 }

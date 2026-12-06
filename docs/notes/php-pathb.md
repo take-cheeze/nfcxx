@@ -134,10 +134,10 @@ warning (`include`) or error (`require`). `--skip-refused` leaves out the files 
   names in the front end, as PHP's compiler does; `__NAMESPACE__`, `::class` and `__FUNCTION__` give qualified names.
 
 Two real programs are the yardstick, built with `--skip-refused --defer-missing --root` over their whole tree:
-a Laravel 13 application (about 11000 files; vendor included) whose `artisan --version`, `artisan list` and
-`artisan help migrate` print what php prints, and WordPress, whose `index.php` prints the same "Requirements Not
+a Laravel 13 application (about 11000 files; vendor included) whose `artisan --version`, `list`, `env`,
+`route:list`, `config:show app` and `help migrate` print what php prints, and WordPress, whose `index.php` prints the same "Requirements Not
 Met" page as `php -n index.php` (no mysqli). Each failure on the way pointed at a missing piece: the language
-features (goto, lazy class constants, `instanceof $name`), the preludes (SPL, Reflection, DateTime), and builtins
+features (goto, lazy class constants, `instanceof $name`), the preludes (SPL, Reflection, DateTime, DOM), and builtins
 whose optional parameters were missing.
 
 ## Runtime (tools/phpfe/runtime)
