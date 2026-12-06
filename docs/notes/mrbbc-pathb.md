@@ -272,6 +272,18 @@ set (`Data.define`, `Module.new`, ActiveSupport's `included` and `class_methods`
 `class_eval` of a gem's class: the call that runs the block is not in the closed world, or not lowered), and the 8 bare
 `private` of the `class_methods do ... end` blocks: their default visibility belongs to the scope ActiveSupport's
 `module_eval` makes, which the lowering cannot see from the block, so a lowering would have to guess it.
+
+Then the last two own forms and the one file the emitter did not compile: a rescue around a `begin ... ensure`
+(`lib/backup_restore/creator.rb`'s add_path_to_archive; the ensure's host, see "Ensure with rescues"), a class opened in a
+`class << self` body (`lib/freedom_patches/translate_accelerator.rb`'s `I18n::MissingTranslation`; see "Classes"), and a
+Range whose right end spans lines (`lib/discourse_webauthn/registration_service.rb`, `auth_data[a..(\n b - 1\n)]`: the
+emitter's RANGE_INC takes the line of the last node its right end entered, as the fork's codegen_dot2 does; golden snippets
+and snapshot entries checked against the fork's mrbc). Before (one census run, same tree without them): 1059 of 1060 files
+compiled, 183 without a refusal; 15156 refusals in 5153 of 15662 functions: 2 own forms, 1024 mruby core, 2569 CRuby core,
+9194 Discourse, 2367 external (mrbbc's own: 1026). After: all 1060 files compiled, 183 without a refusal; 15167 refusals in
+5153 of 15669 functions (registration_service.rb's 7, with 13 refusals of Discourse's, CRuby's and the gems' methods): 0 own
+forms, 1024 mruby core, 2570 CRuby core, 9203 Discourse, 2370 external (mrbbc's own: 1024). add_path_to_archive now stops
+at the archive's `add_directory`, `add_file` and Set#add; translate_accelerator.rb has no refusal of mrbbc's own.
 Then the implicit block parameter `it`, the largest single refusal (209 `SSEND0 of method 'it'`): the census, and every
 compile of bc2cpp's `--backend=mrbbc` (so `mrbbc_build.rb` and the Discourse tests), now ask the emitter for its `it_param`
 option (docs/notes/mrbc-rb-rpg-maker-clone.md, "CRuby's implicit block parameter"), which compiles an `it` block as the
@@ -682,11 +694,10 @@ and traces user superclass chains. `tests/bc2cpp/mrbbc_exceptions.rb` checks cla
 and refusal cases in all layouts with normal/stress GC; its nine positive message expectations were verified
 against the pinned interpreter.
 
-Exception object construction, custom initialize/exception/new/message/to_s hooks and non-String message
-coercion are explicitly refused. A method's single `rescue` or `ensure` clause is lowered as a protected region (see the rescue paragraph below); a
-`ensure` clause runs on the body's normal exit and on a return out of it, and re-raises the body's error. Catch tables
-with several handlers, and blocks or class bodies, remain refused, as do exception instances and the wider exception
-API. This increment enables the actual SSA parser's uncaught `BadSSA` errors.
+Exceptions with the default initializer can be constructed with no message, a
+String, or nil. Specialized NameError and SystemCallError initializers and
+non-String message conversions remain unsupported. Class raises still refuse
+custom construction and formatting hooks.
 
 ### Native SSA tokenizer and integer Range slices
 
@@ -1386,9 +1397,21 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   body: literals, calls on other receivers, constant reads, and blocks that do not use self. What acts on self is refused
   in the body and in the blocks it makes (`sclass_self_op`): a self call other than those above (named in the refusal:
   `include`, `delegate`, `define_method`, `private :name`, ...), `self` itself, instance and class variables (the
-  singleton class's own), a class or module opened in it, a nested `class <<`, `undef`, `super`, and a constant of the
+  singleton class's own), a nested `class <<`, `undef`, `super`, and a constant, a class or a module of the
   `class << obj` of an object. `sclass_body_more.rb`, `sclass_alias_redefine.rb`, `rterr/sclass_*` and `err/sclass_*`
   check it.
+- A class or module opened in a `class << self` body of a class or module (`CLASS`/`MODULE`, then the `EXEC` of its body
+  unless it is empty; translate_accelerator.rb's `class MissingTranslation` in `I18n`'s) belongs to the singleton class
+  (`mrbbc_class_singleton`): a constant of it (`MClass.sconsts`), named as CRuby 4.0 names it, `#<Class:0x...>::Name` (the
+  singleton class is anonymous to `name`; the address here is the outer class's, CRuby's is the singleton class's), which
+  `name`, `inspect`, `to_s` and an error's class give, and a class nested in it is `#<Class:0x...>::Name::Inner`. It is
+  registered under that full name only, so a plain read of `Name` outside the body's lexical scope (another method of the
+  outer class, the top level) is CRuby's NameError, while the body, the methods and blocks defined in it and the class's
+  own body and methods read it: their lexical scopes are `Outer::<<` and `Outer::<<::Name`, which `getconst_lex_walk` resolves
+  through the outer class's sconsts (`scope_class`): the class's constants and nested classes, then the singleton class's
+  constants, then Outer's scopes, then the innermost class's ancestors. Opening it again in another `class << self` body
+  reopens it (a class of the name that is a module, or another superclass, is the TypeError). A `class A::B` with a cbase
+  there is any class body's. `sclass_class.rb` checks it, `err/sclass_object_class.rb` the object's `class << obj`.
 - A self call of `new` the program does not define is `self.new(...)`: Class#new of a class method's self, keywords and a
   splat included (an instance's self gives NoMethodError).
   `METHOD` and `DEF` in any other sequence, and an `SCLASS` followed by neither this nor the `EXEC` of a `class << obj`
@@ -2151,8 +2174,8 @@ closed default proc are lowered here too. A block call's fall-through out of a p
 exit trampoline, as every other exit does.
 
 Nested rescue regions are lowered (see "Nested rescue" below), and so are an `ensure` with further rescues ("Ensure with
-rescues"). Still refused: a `retry` out of a rescue clause inside an ensure, a rescue whose body holds an ensure, and catch
-tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
+rescues"; a rescue whose body holds an ensure is the ensure's host there). Still refused: a `retry` out of a rescue clause
+inside an ensure, two ensures in one catch table, and catch tables with several handlers that are neither nested nor disjoint. A `break` or `next` out of an
 `ensure` alone is lowered (see "Ensure jumps"). `tests/bc2cpp/mrbbc_rescue_regions.rb` covers what is lowered.
 
 ### Ensure jumps
@@ -2193,9 +2216,32 @@ the frame roots both records. A jump out of an extra region inside a base one go
 checked as the base region's own exits are (held jumps included); the ensure clause's exit check runs before a region that
 starts right after the clause is entered. Covered by tests/mrbbc/lower/ensure_mixed_rescue.rb (a rescue in an ensure's body,
 one in its clause, rescues in the body and in the clause of a rescue inside an ensure, rescues before and after, `return`,
-`next` and `break` across them, in methods and blocks) and rterr/ensure_mixed_uncaught.rb. Refused: a rescue whose body holds
-an ensure ("a rescue across the regions of an ensure" or "around the clauses of an ensure"), a rescue whose clause end is not
-known, and a bare `raise` in the rescue clause of a rescue inside an ensure with another rescue in that clause.
+`next` and `break` across them, in methods and blocks) and rterr/ensure_mixed_uncaught.rb.
+
+A rescue around the whole ensure (`begin; begin b ensure e end; rescue; h; end`, a method's or a block's own rescue around a
+`begin ... ensure`, or the main program's) is the ensure's host: the smallest extra rescue whose region holds every base
+region and the ensure clause up to the end of its RAISEIF. The base regions become the host's children, so the ensure's
+machinery runs in the host's region function instead of the function's own code: the base regions' protect calls and their
+dispatch (retpend set on a return, a held break or next, or a block's pending return or break), the ensure clause with its
+EXCEPT, RAISEIF and pending-exit checks, and the held jumps (`pend_leave_check`, which with a host runs right after the
+clause's RAISEIF, as the clause's exit may be the host's end, in its parent's code). The host and the extra regions around it
+(the carriers) reach the function's records through their own record, 120 bytes instead of 96: retpend, rdata and rerr at
+96, 104 and 112, and retval and rethome at 72 and 80 as before, which replace the `$"..."` tokens of the region function's
+code; the function's frame still roots the error records. A raise in the ensure's body runs the clause in the host, whose
+RAISEIF raises out of the host to the outer rescue's handler; a raise in the clause itself does the same; a return leaves the
+host with status 1 after the clause (the value already in ret), and a held break or next whose target is outside the host
+leaves through the host's trampolines; the outer rescue's `retry` enters the host again (and so the base regions, retpend
+cleared). With a host every jump is nested mode's, and a jump out of a base region is still checked by `base_exit_ok`. `$!` in
+the clause of an extra rescue of a block's ensure (whose own clause does not track `$!`) is lowered, as that clause pushes and
+pops its exception. Covered by tests/mrbbc/lower/rescue_around_ensure.rb (methods and the main program: a raise in the body
+caught after the ensure ran once, a raise in the clause, return, break and next through the clause with the rescue around,
+held jumps leaving the rescue's region in a loop, retry, an else clause, a rescue inside the ensure with one around both, an
+unmatched outer rescue, two rescues around) and rescue_around_ensure_block.rb (the same in blocks, a return from the block
+through both, and an ensure inside a rescue inside a block run by a method's ensure). Refused: a rescue that crosses the base
+regions without holding them ("a rescue across the regions of an ensure") or that holds only part of the ensure's clauses
+("around the clauses of an ensure"), a rescue whose clause end is not known, a bare `raise` in the rescue clause of a rescue
+inside an ensure with another rescue in that clause, and two ensures in one catch table (an ensure inside a rescue inside an
+ensure in one method, err/ensure_rescue_ensure.rb: the ensure's records, regions and exit checks are one set per function).
 
 ### Nested rescue
 

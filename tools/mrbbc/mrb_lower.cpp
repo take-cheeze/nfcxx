@@ -3415,6 +3415,12 @@ void lower_send_family_kw(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Ir
       kw = "$\"" + h + "\"";
     }
     ca.kw = kw_flag(c, k, a + 2);
+    if (k == 15) {
+      // The splatted-name send drops an empty keyword hash before calling the target.
+      const std::string empty = c.fresh();
+      c.line("(let " + empty + " bool (eq long " + ca.kw + " (const long 2)))");
+      c.line("(if " + empty + " (then (set " + ca.kw + " (const long 0))))");
+    }
     ca.argv = c.fresh();
     c.line("(let " + ca.argv + " (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_splat_argv_name\" $\"" + slot + "\" " +
            c.reg(a) + " " + c.reg(a + 1) + " " + kw + "))");
@@ -3986,6 +3992,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         continue;
       if (kind == Kind::Class && in.op == mrb::OP_ALIAS) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
+      // body is empty): one of the singleton class (mrbbc_class_singleton)
+      if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+        auto opens = [](const mrb::Insn &o) { return o.op == mrb::OP_CLASS || o.op == mrb::OP_MODULE; };
+        if (opens(in)) continue;
+        if (in.op == mrb::OP_EXEC && i > 0 && opens(insns[i - 1]) && insns[i - 1].args[0] == in.args[0]) continue;
+      }
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
         // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
         refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
@@ -4290,6 +4303,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // region comes before that of an extra region that starts at the same pc. A base region gets an error pointer too (errp): the
   // record of its extra regions' errors, which is nerr, not the ensure's rerr.
   std::vector<Region *> base_regions(regions.begin(), regions.end());
+  // A rescue around the whole ensure (`begin; begin b ensure e end; rescue; h; end`, or a method's rescue around it): the
+  // smallest extra region that holds every base region and the ensure clause up to its exit is the ensure's host. The base
+  // regions are its children: their protect calls, their dispatch, the ensure clause and its exit checks are in the host's
+  // function, which reaches the function's records (retpend, rdata, rerr, retval, rethome) through words 96 to 112 of its
+  // record and 72, 80 (carriers below). A raise out of the ensure clause leaves the host to its handler; a held exit (a return,
+  // a break or next past the clause) leaves the host through its trampolines (a return is the host's status 1).
+  Region *host = nullptr;
+  std::set<const Region *> carriers;  // the host and the extra regions around it: their records carry the function's records
   if (mixed) {
     for (Region *b : base_regions) b->errp = "%" + std::to_string(80000 + b->begin);
     std::vector<Region *> xs;
@@ -4311,7 +4332,26 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // the base handlers' own instructions (EXCEPT, RAISEIF) are in no extra region
     std::vector<std::size_t> base_handler_pcs{rt, ens, ensure_raise};
     if (two) base_handler_pcs.push_back(two_pcs.nomatch);
+    // the construct's extent: its first pc to the end of the ensure clause's RAISEIF
+    std::size_t lo = SIZE_MAX, hi = 0;
+    for (Region *b : base_regions) lo = std::min(lo, b->begin), hi = std::max(hi, b->end);
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == ensure_raise) hi = std::max(hi, in.pc + in.len);
+    }
     for (Region *r : xs) {
+      // a block's ensure clause leaves with a held exit at its RAISEIF, which a host does as a method's (emit_pending_exit)
+      if (r->begin <= lo && hi <= r->end && xclause_at(lo) == nullptr && xclause_at(ensure_raise) == nullptr &&
+          (host == nullptr || r->end - r->begin < host->end - host->begin)) {
+        host = r;
+      }
+    }
+    if (host != nullptr) {
+      for (Region *r : xs) {
+        if (r->begin <= host->begin && host->end <= r->end) carriers.insert(r);
+      }
+    }
+    for (Region *r : xs) {
+      if (carriers.count(r) != 0) continue;
       for (Region *b : base_regions) {
         const bool inside = b->begin <= r->begin && r->end <= b->end, disjoint = r->end <= b->begin || b->end <= r->begin;
         if (!inside && !disjoint) {
@@ -4335,11 +4375,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p;
       }
     }
+    if (host != nullptr) {
+      // the base regions are the host's children (an extra region inside a base one already has the base as its parent)
+      for (Region *b : base_regions) b->parent = host;
+      for (Region *b : base_regions) {
+        for (const Region *q = b->parent; q != nullptr; q = q->parent) ++b->depth;
+      }
+    }
     for (Region *r : xs) {
       for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
       regions.push_back(r);
     }
   }
+  // the code the ensure's machinery is in: the host's function, or the function's own
+  Ctx &hc = host != nullptr ? *host->ctx : oc;
   // The region holding pc, or nullptr for the code of the function (oc).
   auto region_at = [&](std::size_t pc) -> Region * {
     Region *best = nullptr;
@@ -4428,7 +4477,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 
   // The protect call of a region (in oc): the data record gets the status (0) and the function's frame, ret, argv, blk, argc
   // and kw, then mrbbc_protect runs the region. A raise goes to r.fail; otherwise dispatch (r.dispatch, after the loop).
-  auto emit_protect = [&](const Region &r) {
+  auto emit_protect = [&](const Region &r, Ctx &oc) {
     auto at = [&](std::size_t off) {
       const std::string q = oc.fresh();
       oc.line("(let " + q + " (ptr unsigned_char) (offset $\"rdata\" " + num(off) + "))");
@@ -4542,6 +4591,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       pc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
       pc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
     }
+    if (carriers.count(&r) != 0) {
+      // the ensure's host or a region around it: the addresses of the function's retpend, rdata and rerr (in a carrier's
+      // parent that is a carrier itself, the tokens are its own words, see the region functions)
+      for (const auto &[tok, off] : std::vector<std::pair<std::string, std::size_t>>{{"retpend", 96}, {"rdata", 104}, {"rerr", 112}}) {
+        const std::string v = pc.fresh();
+        pc.line("(let " + v + " (ptr unsigned_char) (offset $\"" + tok + "\" 0))");
+        pc.line("(store (ptr unsigned_char) " + at(off) + " " + v + ")");
+      }
+    }
     const std::string errsrc = in_fn ? ntok : r.parent->errp;
     const std::string pd = pc.fresh(), pe = pc.fresh(), ps = pc.fresh(), okf = pc.fresh(), eword = pc.fresh();
     pc.line("(let " + pd + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
@@ -4558,7 +4616,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // takes it). In the ensure clause it is the clause's own return, which clears retpend, unless it is the trailing RETURN,
   // which keeps the value already in ret when a return out of the body is pending. Elsewhere it is the copy.
   auto emit_return = [&](Ctx &c, std::size_t pc, const std::string &val) {
-    if (!ensure || &c != &oc) {
+    if (!ensure || &c != &hc) {
       emit_pops(c, pops(pc, SIZE_MAX));
       c.line("(copy " + vsize() + " %0 " + val + ")");
       c.line("(return)");
@@ -4601,6 +4659,20 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   };
   // the held jumps of pend_targets, taken at the ensure clause's exit (pend_leave): a jump whose retpend is target + 2 goes there
+  // The label of pc in the host's function: its own code, the entry of a region it holds, or an exit through its trampolines
+  // (finish_region; the host's dispatch in its parent takes it).
+  auto host_go = [&](std::size_t pc) -> std::string {
+    const Region *t = region_at(pc);
+    if (t == host) return lbl(pc);
+    for (const Region *x : regions) {
+      if (x->begin == pc && x->parent == host) return "\"p" + std::to_string(pc) + "\"";
+    }
+    if (t != nullptr && region_inside(t, host)) {
+      throw Refused("refused: a jump held by an ensure into a protected region (to pc " + std::to_string(pc) + ")");
+    }
+    host->exits.insert(pc);
+    return "\"x" + std::to_string(pc) + "\"";
+  };
   auto pend_leave_check = [&](Ctx &c) {
     const std::string rp = c.fresh(), v = c.fresh();
     c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
@@ -4611,11 +4683,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       const std::string ret = c.fresh();
       c.line("(let " + ret + " bool (eq long " + v + " (const long 1)))");
       // (a RETURN in a region, mixed mode, is the region's: the value is in ret already, and the function returns)
-      c.line("(if " + ret + " (then " + (region_at(ensure_end) == nullptr ? "(goto " + lbl(ensure_end) + ")" : std::string("(return)")) + "))");
+      c.line("(if " + ret + " (then " + (region_at(ensure_end) == host ? "(goto " + lbl(ensure_end) + ")" : std::string("(return)")) + "))");
     }
     for (std::size_t t : pend_targets) {
       const std::string hit = c.fresh();
       c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
+      if (host != nullptr) {
+        c.line("(if " + hit + " (then (goto " + host_go(t) + ")))");
+        continue;
+      }
       // a target in the function's code, or the first pc of a region there (mixed mode: before its protect call)
       std::string to = lbl(t);
       if (const Region *tr = region_at(t); tr != nullptr) {
@@ -4646,18 +4722,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
-    const bool pend_check_here =
-        pend_leave != 0 && in.pc == pend_leave && (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
+    // (with a host the check is in the host, right after the clause's RAISEIF: the exit may be past the host's end)
+    const bool pend_check_here = host == nullptr && pend_leave != 0 && in.pc == pend_leave &&
+                                 (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
     for (Region *r : regions) {
       if (in.pc == r->begin) {
         // a jump from outside to the region's first instruction lands here, before the protect call (jump_to)
-        Ctx &pc = !r->rec.empty() && r->parent != nullptr ? *r->parent->ctx : oc;
+        Ctx &pc = r->parent != nullptr ? *r->parent->ctx : oc;
         pc.body << "  (label \"p" << r->begin << "\")\n";
         // mixed mode: the ensure clause's exit (pend_leave) at the start of a region of the function's code takes its held
         // jumps before the region is entered (the check is in the function, not in the region)
         if (&pc == &oc && in.pc == pend_leave && pend_leave != 0 && r == region_at(in.pc) && pend_check_here) pend_leave_check(oc);
         if (!r->rec.empty()) emit_protect_nested(*r);
-        else emit_protect(*r);
+        else emit_protect(*r, pc);
       }
     }
     Region *here = region_at(in.pc);
@@ -4678,11 +4755,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       Region *to = region_at(target);
       // mixed mode: a jump from or into an extra region is nested mode's, the others are the ensure's
-      if (nest || (mixed && ((here != nullptr && !here->rec.empty()) || (to != nullptr && !to->rec.empty())))) {
+      // (with a host, every jump is nested mode's: the base regions are the host's children)
+      if (nest || host != nullptr || (mixed && ((here != nullptr && !here->rec.empty()) || (to != nullptr && !to->rec.empty())))) {
         // a jump inside the region of this instruction, or out of a region to its parent's code (an exit, through the
         // trampolines of finish_region), or into a nested region at its first instruction (its protect call is in this
         // function); anything else is refused
         if (to == here) return lbl(target);
+        // a base region (the ensure's) leaves only where base_exit_ok says (a held jump runs the ensure clause first)
+        if (here != nullptr && here->rec.empty() && (to == nullptr || !region_inside(to, here)) && !base_exit_ok(here, target)) {
+          throw Refused("refused: a jump out of an ensure-protected body (pc " + std::to_string(in.pc) + " to " +
+                        std::to_string(target) + ")");
+        }
         if (here != nullptr && to != nullptr && to->parent == here && target == to->begin) {
           return std::string("\"p") + std::to_string(to->begin) + "\"";
         }
@@ -4735,7 +4818,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // The ensure clause's exit (pend_leave, the instruction after its RAISEIF): a jump held in retpend (its target + 2) is taken
     // here, otherwise the clause falls through to the instruction. A JMP there and a fall-through into the code after the clause
     // do the same.
-    if (pend_check_here && &c == &oc) pend_leave_check(c);
+    if (pend_check_here && &c == &oc && host == nullptr) pend_leave_check(c);
     switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
@@ -6104,8 +6187,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string name = sym_at(irep, x[1], in.pc);
         if (name == "$!") {
           // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
-          // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused
-          if (!single && !ensure_pops && (rescue || ensure) && in.pc >= rt) {
+          // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused; the clause of an extra
+          // rescue (mixed mode) pushes and pops its own
+          if (!single && !ensure_pops && (rescue || ensure) && in.pc >= rt && xclause_at(in.pc) == nullptr) {
             throw Refused("refused: $! in a rescue clause of a rescue inside an ensure, or in a block's ensure clause, is not lowered yet (pc " +
                           std::to_string(in.pc) + ")");
           }
@@ -6189,6 +6273,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw Refused("refused: MODULE in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         const std::string target = kind == Kind::Class ? c.reg(0) : c.reg(x[0]);
+        if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+          // in a `class << self` body: a module of the singleton class (its self, R(0), is the class)
+          const std::string nil = nil_block(c, "nilsup" + std::to_string(in.pc));
+          c.line("(eval (call void &\"mrbbc_class_singleton\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + nil + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 1)))");
+          break;
+        }
         c.line("(eval (call void &\"mrbbc_module\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
         break;
@@ -6200,6 +6291,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           throw Refused("refused: CLASS in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         const std::string target = kind == Kind::Class ? c.reg(0) : c.reg(x[0]);
+        if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+          // in a `class << self` body: a class of the singleton class (its self, R(0), is the class)
+          c.line("(eval (call void &\"mrbbc_class_singleton\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
+                 " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 0)))");
+          break;
+        }
         c.line("(eval (call void &\"mrbbc_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
         break;
@@ -6249,7 +6346,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         // in the ensure clause (past the region), the break overrides a pending exit, which is not held any more
-        if (ensure && in.pc >= ens && &c == &oc) {
+        if (ensure && in.pc >= ens && &c == &hc) {
           const std::string rq = c.fresh();
           c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
           c.line("(store long " + rq + " (const long 0))");
@@ -6341,7 +6438,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           }
         }
         // in the ensure clause (past the region), the return overrides a pending exit, which is not held any more
-        if (ensure && in.pc >= ens && &c == &oc) {
+        if (ensure && in.pc >= ens && &c == &hc) {
           const std::string rq = c.fresh();
           c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
           c.line("(store long " + rq + " (const long 0))");
@@ -6397,7 +6494,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(eval (call void &\"mrbbc_reraise\" " + ntok + "))");
           }
         } else if (ensure && in.pc >= ens) {
-          if (in.op == mrb::OP_RESCUE || here != nullptr) {
+          if (in.op == mrb::OP_RESCUE || here != host) {
             throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
           }
           if (in.op == mrb::OP_EXCEPT && ensure_pops)
@@ -6416,7 +6513,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           } else {
             c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
           }
-        } else if (here != nullptr) {
+        } else if (here != host) {
           if (!nest && !(two && here == &reg2 && in.op == mrb::OP_RESCUE)) {
             throw Refused("refused: " + std::string(in.name) + " outside a method's rescue handler (pc " + std::to_string(in.pc) + ")");
           }
@@ -6439,7 +6536,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         } else {
           c.line("(eval (call void &\"mrbbc_reraise\" $\"rerr\"))");
         }
-        if (ensure && in.op == mrb::OP_RAISEIF && in.pc == ensure_raise) emit_pending_exit(c);
+        if (ensure && in.op == mrb::OP_RAISEIF && in.pc == ensure_raise) {
+          emit_pending_exit(c);
+          // with a host, the held jumps are taken here (the clause's exit may be the host's end, in its parent's code)
+          if (host != nullptr && pend_leave != 0) pend_leave_check(c);
+        }
         break;
       default:
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
@@ -6482,20 +6583,70 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // The dispatch after a protect call (emit_protect): a return left status 1 with ret written, which runs the ensure clause
   // (with retpend set) or returns; -1 goes to the region's end; each exit pc is taken from its status. A status that no exit
   // set falls to the region's end.
+  // The dispatch of a base region (the ensure's, or a single rescue's): in the function's code, or in its host's function.
+  std::set<const Region *> terminated;  // the parents whose body already ends (before their first nested dispatch)
+  // a region's body must not fall through into a dispatch: its end is a fall-out (status -1, as finish_region's tail)
+  auto terminate = [&](Region *par) {
+    if (par == nullptr || !terminated.insert(par).second) return;
+    Ctx &dc = *par->ctx;
+    const std::string sp = dc.fresh();
+    dc.line("(let " + sp + " (ptr unsigned_char) (offset " + kData + " 0))");
+    dc.line("(store long " + sp + " (const long -1))");
+    dc.line("(return)");
+  };
+  auto emit_dispatch_base = [&](Region *r) {
+    Ctx &dc = r->parent != nullptr ? *r->parent->ctx : oc;
+    terminate(r->parent);
+    auto go = [&](std::size_t pc) { return host != nullptr ? host_go(pc) : lbl(pc); };
+    dc.body << "  (label " << r->dispatch << ")\n";
+    const std::string sp = dc.fresh(), st = dc.fresh(), back = dc.fresh(), fell = dc.fresh();
+    dc.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
+    dc.line("(let " + st + " long (load long " + sp + "))");
+    dc.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
+    {
+      // A region leaves with status 2 (a return) or 3 (a break) when it held a pending exit (the region's epilogue, and
+      // the value and home are in retval and rethome). Without an ensure clause the exit goes on at once; with one, it is
+      // held (retpend 2 or 3) while the clause runs, and the clause's RAISEIF puts it back (emit_pending_exit).
+      const std::string h2 = dc.fresh(), h3 = dc.fresh();
+      dc.line("(let " + h2 + " bool (eq long " + st + " (const long 2)))");
+      dc.line("(let " + h3 + " bool (eq long " + st + " (const long 3)))");
+      if (ensure) {
+        const std::string rp = dc.fresh();
+        dc.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+        dc.line("(if " + back + " (then (store long " + rp + " (const long 1)) (goto " + go(ens) + ")))");
+        dc.line("(if " + h2 + " (then (store long " + rp + " (const long 2)) (goto " + go(ens) + ")))");
+        dc.line("(if " + h3 + " (then (store long " + rp + " (const long 3)) (goto " + go(ens) + ")))");
+      } else {
+        dc.line("(if " + back + " (then (return)))");
+        dc.line("(if " + h2 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 2) $\"retval\" $\"rethome\"))");
+        dc.line("  (return)))");
+        dc.line("(if " + h3 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 3) $\"retval\" $\"rethome\"))");
+        dc.line("  (return)))");
+      }
+    }
+    dc.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
+    dc.line("(if " + fell + " (then (goto " + go(r->end) + ")))");
+    for (std::size_t k : r->exits) {
+      if (k == r->end) continue;
+      const std::string hit = dc.fresh();
+      dc.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
+      if (pend_targets.count(k) != 0) {
+        const std::string rp = dc.fresh();
+        dc.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+        dc.line("(if " + hit + " (then (store long " + rp + " (const long " + std::to_string(k + 2) + ")) (goto " + go(ens) + ")))");
+        continue;
+      }
+      dc.line("(if " + hit + " (then (goto " + go(k) + ")))");
+    }
+    dc.line("(goto " + go(r->end) + ")");
+  };
   if (nest || mixed) {
     // nested mode: a region's dispatch is in its parent's function. The deepest regions go first: a dispatch can add an exit
     // to its parent, whose trampolines are written last.
-    std::set<const Region *> terminated;  // the parents whose body already ends (before their first nested dispatch)
     auto emit_dispatch_nested = [&](Region &r) {
       Region *par = r.parent;
       Ctx &dc = par != nullptr ? *par->ctx : oc;
-      if (par != nullptr && terminated.insert(par).second) {
-        // a region's body must not fall through into a dispatch: its end is a fall-out (status -1, as finish_region's tail)
-        const std::string sp = dc.fresh();
-        dc.line("(let " + sp + " (ptr unsigned_char) (offset " + kData + " 0))");
-        dc.line("(store long " + sp + " (const long -1))");
-        dc.line("(return)");
-      }
+      terminate(par);
       // the label of a target pc, valid in the parent's function: its own code, a nested region's entry, or an exit
       auto go = [&](std::size_t pc) -> std::string {
         Region *t = region_at(pc);
@@ -6556,54 +6707,18 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     };
     std::vector<Region *> order;
     for (Region *r : regions) {
-      if (!r->rec.empty()) order.push_back(r);  // nested mode's regions (in mixed mode, the extra ones)
+      // nested mode's regions (in mixed mode, the extra ones), and with a host the base regions, its children
+      if (!r->rec.empty() || host != nullptr) order.push_back(r);
     }
     std::stable_sort(order.begin(), order.end(), [](const Region *a, const Region *b) { return a->depth > b->depth; });
-    for (Region *r : order) emit_dispatch_nested(*r);
+    for (Region *r : order) {
+      if (r->rec.empty()) emit_dispatch_base(r);
+      else emit_dispatch_nested(*r);
+    }
     for (Region *r : regions) finish_region(*r);
   }
-  for (Region *r : nest ? std::vector<Region *>() : base_regions) {
-    c.body << "  (label " << r->dispatch << ")\n";
-    const std::string sp = c.fresh(), st = c.fresh(), back = c.fresh(), fell = c.fresh();
-    c.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");
-    c.line("(let " + st + " long (load long " + sp + "))");
-    c.line("(let " + back + " bool (eq long " + st + " (const long 1)))");
-    {
-      // A region leaves with status 2 (a return) or 3 (a break) when it held a pending exit (the region's epilogue, and
-      // the value and home are in retval and rethome). Without an ensure clause the exit goes on at once; with one, it is
-      // held (retpend 2 or 3) while the clause runs, and the clause's RAISEIF puts it back (emit_pending_exit).
-      const std::string h2 = c.fresh(), h3 = c.fresh();
-      c.line("(let " + h2 + " bool (eq long " + st + " (const long 2)))");
-      c.line("(let " + h3 + " bool (eq long " + st + " (const long 3)))");
-      if (ensure) {
-        const std::string rp = c.fresh();
-        c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-        c.line("(if " + back + " (then (store long " + rp + " (const long 1)) (goto " + lbl(ens) + ")))");
-        c.line("(if " + h2 + " (then (store long " + rp + " (const long 2)) (goto " + lbl(ens) + ")))");
-        c.line("(if " + h3 + " (then (store long " + rp + " (const long 3)) (goto " + lbl(ens) + ")))");
-      } else {
-        c.line("(if " + back + " (then (return)))");
-        c.line("(if " + h2 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 2) $\"retval\" $\"rethome\"))");
-        c.line("  (return)))");
-        c.line("(if " + h3 + " (then (eval (call void &\"mrbbc_unwind_release\" (const long 3) $\"retval\" $\"rethome\"))");
-        c.line("  (return)))");
-      }
-    }
-    c.line("(let " + fell + " bool (eq long " + st + " (const long -1)))");
-    c.line("(if " + fell + " (then (goto " + lbl(r->end) + ")))");
-    for (std::size_t k : r->exits) {
-      if (k == r->end) continue;
-      const std::string hit = c.fresh();
-      c.line("(let " + hit + " bool (eq long " + st + " (const long " + std::to_string(k + 2) + ")))");
-      if (pend_targets.count(k) != 0) {
-        const std::string rp = c.fresh();
-        c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-        c.line("(if " + hit + " (then (store long " + rp + " (const long " + std::to_string(k + 2) + ")) (goto " + lbl(ens) + ")))");
-        continue;
-      }
-      c.line("(if " + hit + " (then (goto " + lbl(k) + ")))");
-    }
-    c.line("(goto " + lbl(r->end) + ")");
+  if (host == nullptr) {
+    for (Region *r : nest ? std::vector<Region *>() : base_regions) emit_dispatch_base(r);
   }
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
@@ -6639,7 +6754,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (mixed && !two) fn << "  (slot \"nerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
   if (nest || mixed) {
     for (const Region *ch : regions) {
-      if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
+      if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
     }
   }
   fn << body << ")\n";
@@ -6690,7 +6805,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
-        if (ch->parent == r) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") 96 8)\n";
+        if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
       }
     }
     rfn << pre.str();
@@ -6719,6 +6834,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       // the error record of nested mode's regions (ntok: rerr, or mixed mode's nerr or rsave) is the record's errp
       for (std::size_t at = rbody.find(ntok); at != std::string::npos; at = rbody.find(ntok, at + r->errp.size())) {
         rbody.replace(at, ntok.size(), r->errp);
+      }
+    }
+    if (carriers.count(r) != 0) {
+      // the ensure's host and the regions around it: the function's records are words of the record (emit_protect_nested)
+      for (const auto &[tok, off] : std::vector<std::pair<std::string, int>>{
+               {"$\"retval\"", 72}, {"$\"rethome\"", 80}, {"$\"retpend\"", 96}, {"$\"rdata\"", 104}, {"$\"rerr\"", 112}}) {
+        const std::string v = rc.fresh();
+        rfn << "  (let " << v << " (ptr unsigned_char) (load (ptr unsigned_char) (offset " << kData << " " << off << ")))\n";
+        for (std::size_t at = rbody.find(tok); at != std::string::npos; at = rbody.find(tok, at + v.size())) {
+          rbody.replace(at, tok.size(), v);
+        }
       }
     }
     rfn << expand_copies(rc, root_frame(rc, 0, rbody, kData)) << ")\n";
