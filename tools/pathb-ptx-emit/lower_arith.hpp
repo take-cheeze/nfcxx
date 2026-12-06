@@ -142,6 +142,7 @@ class FnCtx {
   // The field register that an access of type ty through addr reaches, or null when addr is not an alias token.
   const RegInfo *sra_field(const Node &addr, const Ty &ty) const;
   const RegInfo *sra_zero_store(const Node &addr, const Ty &ty, const Node &val);
+  const RegInfo *sra_zero_range(const std::string &tok, long long n);
   // The 4-byte field register at byte off of an alias token (a copy moves a struct word by word through these).
   const RegInfo *sra_word(const std::string &tok, long long off, long long w) const;
   // The 16-bit register of the 2-byte integer field at byte off of an alias token, or null when there is none. A 4-byte

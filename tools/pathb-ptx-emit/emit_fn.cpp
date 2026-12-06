@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 
@@ -144,6 +145,32 @@ bool is_const_int(const Node &x, long long *v) {
   if (head_of(x) != "const" || x.items.size() != 3 || x.items[1].kind != Node::Atom) return false;
   *v = static_cast<long long>(as_int(&x.items[2]));
   return true;
+}
+
+// (call void &CTOR ATOM): the call of an array element's constructor that __cxa_vec_ctor stands for, with the element's
+// address in ATOM (Fn::vec_ctor and scan_aliases make the same calls)
+Node vec_ctor_call(const std::string &ctor, const std::string &atom) {
+  Node call, sym, arg, ty;
+  call.kind = Node::List;
+  Node head;
+  head.text = "call";
+  ty.text = "void";
+  sym.kind = Node::Sym;
+  sym.sig = '&';
+  sym.text = ctor;
+  arg.text = atom;
+  call.items = {head, ty, sym, arg};
+  return call;
+}
+
+// The constructor function of a __cxa_vec_ctor call: its fourth argument, a function symbol or a register holding one
+// (fn_values: the registers let to a function's address), or "" when it is neither.
+std::string vec_ctor_fn(const Node &x, const std::map<std::string, std::string> &fn_values) {
+  if (x.items.size() != 8) return "";
+  const Node &cn = x.items[6];
+  if (cn.kind == Node::Sym && cn.sig == '&') return cn.text;
+  auto it = fn_values.find(cn.text);
+  return it == fn_values.end() ? "" : it->second;
 }
 
 // Whether an unrolled body x leaves the copies as they are: no return; the counter is only read (a load), never stored
@@ -676,7 +703,16 @@ void Fn::forward_store(const Node &s) {
     return;
   }
   long long v = 0;
-  if (t.kind == "int" && !t.is_bool && !slot_taken(slot) && known_int(s.items[3], v)) slot_consts[slot] = {v, type_size(t)};
+  // a register a set gave a constant, in the set's region (scan_aliases takes the same stores)
+  auto set_const = [&](const Node &o, long long &k) {
+    if (o.kind != Node::Atom) return false;
+    auto sc = set_consts_.find(o.text);
+    if (sc == set_consts_.end() || sc->second.second != branch_id_) return false;
+    k = sc->second.first;
+    return true;
+  };
+  if (t.kind == "int" && !t.is_bool && !slot_taken(slot) && (known_int(s.items[3], v) || set_const(s.items[3], v)))
+    slot_consts[slot] = {v, type_size(t)};
   else slot_consts.erase(slot);
 }
 
@@ -930,6 +966,18 @@ void Fn::stmt(const Node &s) {
     if (head_of(v) == "bitcast" && v.items.size() == 3 && v.items[2].kind == Node::Sym && v.items[2].sig == '&')
       fn_values_[at(s, 1).text] = v.items[2].text;
     Ty ty = parse_type(&at(s, 2));
+    // the memset of a struct slot in registers (EDG's zeroing of an object before its constructor runs): its fields
+    // are zero, and the value is the object's alias (scan_aliases took it as a zero range)
+    if (const Node &c = at(s, 3); head_of(c) == "call" && c.items.size() == 6 && c.items[2].kind == Node::Sym &&
+                                  c.items[2].text == "memset") {
+      if (const std::string tok = token_value(c.items[3]); !tok.empty()) {
+        long long n = 0, v = 1;
+        if (!is_const_int(c.items[5], &n) || !is_const_int(c.items[4], &v) || v != 0) throw BadIR("memset of " + tok + " that is not a zero fill");
+        sra_zero_range(tok, n);
+        regs[at(s, 1).text] = RegInfo{tok, ty};
+        return;
+      }
+    }
     if (std::string tok = token_rhs(at(s, 3)); !tok.empty()) {
       regs[at(s, 1).text] = RegInfo{tok, ty};
       return;
@@ -939,6 +987,7 @@ void Fn::stmt(const Node &s) {
     std::string dest = ir_reg(at(s, 1).text, ty);
     const_regs.erase(dest);
     if (set_target(at(s, 1).text)) let_branch_[at(s, 1).text] = branch_id_;
+    set_consts_.erase(at(s, 1).text);
     add_regs.erase(dest);  // what the register held before this let (rval and the fold below say what it holds now)
     local_regs.erase(dest);
     shared_twin.erase(dest);
@@ -1031,6 +1080,10 @@ void Fn::stmt(const Node &s) {
   } else if (h == "set") {
     auto it = regs.find(at(s, 1).text);
     if (it == regs.end()) throw BadIR("set of " + at(s, 1).text + " before its let");
+    if (long long v = 0; it->second.ty.kind == "int" && !it->second.ty.is_bool && known_int(at(s, 2), v))
+      set_consts_[at(s, 1).text] = {v, branch_id_};
+    else
+      set_consts_.erase(at(s, 1).text);
     // the address of a struct slot in registers: the register is its alias from here on (scan_aliases took the set only
     // where it is the register's value at each later use: on the let's own path, the ifs between them decided here too)
     if (std::string tok = token_value(at(s, 2)); !tok.empty()) {
@@ -2054,6 +2107,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   std::vector<std::pair<std::string, std::string>> caller_loops = std::exchange(loops_, {});
   std::map<std::string, std::string> caller_fn_values = std::exchange(fn_values_, {});
   std::map<std::string, int> caller_let_branch = std::exchange(let_branch_, {});
+  auto caller_set_consts = std::exchange(set_consts_, {});
   // the callee's slots are its own (a caller's slot it reaches has its address taken, so has no constant)
   auto caller_slot_consts = std::exchange(slot_consts, {});
   std::string caller_dest = std::exchange(inline_dest_, dest);
@@ -2073,6 +2127,7 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
   loops_ = std::move(caller_loops);
   fn_values_ = std::move(caller_fn_values);
   let_branch_ = std::move(caller_let_branch);
+  set_consts_ = std::move(caller_set_consts);
   slot_consts = std::move(caller_slot_consts);
   inline_dest_ = std::move(caller_dest);
   inline_end_ = std::move(caller_end);
@@ -2275,7 +2330,8 @@ static bool is_unroll_marker(const Node &x) {
 // counts its body once per value. A budget over the copies of an outer loop then sees what its inner loops become (the
 // flash attention tile kernel's `for (k_KQ_0 ...)`, whose inlined body unrolls loops of its own, grows past 6M PTX lines
 // when only the body as written is counted). pending is the marker state Fn::stmt keeps in unroll_next_.
-std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p);
+using SlotValue = std::function<bool(const std::string &, long long &)>;
+std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const SlotValue &slot_value = nullptr);
 static size_t expanded_count(const Node &x, bool &pending) {
   const bool marked = std::exchange(pending, false);
   if (is_unroll_marker(x)) {
@@ -2317,7 +2373,7 @@ static bool contains_loop(const Node &x) {
   return false;
 }
 
-std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
+std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p, const SlotValue &slot_value) {
   // init: store T $name START; loop: body (the test: let c = load $name; let t = CMP T c N (or N c); if t (then) (else
   // (break)), then the body) and step (let c = load; let n = OP T c K; store $name n), as the front end lowers a for
   // statement. CMP is lt, le (signed or unsigned) or ne; OP is wadd, wsub, wmul, cshl or cshr by a constant. The counter's
@@ -2338,7 +2394,17 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   const Node &b = *body_f, &st = *step_f;
   if (b.items.size() < 4) return "body is too short";
   if (st.items.size() != 4) return "step is not three statements";
-  const Node &l1 = b.items[1], &l2 = b.items[2], &iff = b.items[3];
+  // The bound may be a load of a slot whose value slot_value knows (a const local: flash attention's
+  // `k_KQ_0 < k0_stop`, with k0_stop a ?: of constants): (let B (load T $slot)) between the counter's load and the test.
+  size_t bi = 0;  // the index of the bound's load in the body, or 0
+  long long slot_bound = 0;
+  if (slot_value && b.items.size() >= 5 && head_of(b.items[2]) == "let" && b.items[2].items.size() == 4 &&
+      head_of(b.items[2].items[3]) == "load" && b.items[2].items[3].items.size() == 3 &&
+      b.items[2].items[3].items[2].kind == Node::Sym && b.items[2].items[3].items[2].sig == '$' &&
+      b.items[2].items[3].items[2].text != name && slot_value(b.items[2].items[3].items[2].text, slot_bound))
+    bi = 2;
+  const size_t ci = bi ? 3 : 2;  // the test's let
+  const Node &l1 = b.items[1], &l2 = b.items[ci], &iff = b.items[ci + 1];
   if (!(head_of(l1) == "let" && l1.items.size() == 4 && is_load_of(l1.items[3], name))) return "test does not load the counter";
   const Node &cmp = l2.items.size() == 4 ? l2.items[3] : l2;
   const std::string ch = head_of(cmp);
@@ -2348,8 +2414,15 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   const std::string &c = l1.items[1].text;
   bool counter_left;
   long long bound = 0;
-  if (cmp.items[2].kind == Node::Atom && cmp.items[2].text == c && is_const_int(cmp.items[3], &bound)) counter_left = true;
-  else if (cmp.items[3].kind == Node::Atom && cmp.items[3].text == c && is_const_int(cmp.items[2], &bound)) counter_left = false;
+  auto bound_of = [&](const Node &x, long long *v) {
+    if (bi && x.kind == Node::Atom && x.text == b.items[bi].items[1].text) {
+      *v = slot_bound;
+      return true;
+    }
+    return is_const_int(x, v);
+  };
+  if (cmp.items[2].kind == Node::Atom && cmp.items[2].text == c && bound_of(cmp.items[3], &bound)) counter_left = true;
+  else if (cmp.items[3].kind == Node::Atom && cmp.items[3].text == c && bound_of(cmp.items[2], &bound)) counter_left = false;
   else return "test does not compare the loaded counter with a constant";
   if (!(head_of(iff) == "if" && iff.items.size() == 4 && iff.items[1].kind == Node::Atom &&
         iff.items[1].text == l2.items[1].text && head_of(iff.items[3]) == "else" && iff.items[3].items.size() == 2 &&
@@ -2369,10 +2442,11 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
         sto.items[2].text == name && sto.items[3].kind == Node::Atom && sto.items[3].text == add.items[1].text))
     return "step does not store the new value in the counter";
   // the copies run the body's statements after the test: the test's registers are not used there
-  const std::vector<std::string> atoms = {l1.items[1].text, l2.items[1].text};
+  std::vector<std::string> atoms = {l1.items[1].text, l2.items[1].text};
+  if (bi) atoms.push_back(b.items[bi].items[1].text);
   p.body.clear();
   p.exits = false;
-  for (size_t i = 4; i < b.items.size(); i++) {
+  for (size_t i = ci + 2; i < b.items.size(); i++) {
     if (!unroll_safe(b.items[i], name, atoms, 0, &p.exits)) return "body statement is not unrolling-safe";
     p.body.push_back(&b.items[i]);
   }
@@ -2438,9 +2512,22 @@ std::string unroll_plan(const Node &init, const Node &loop, UnrollPlan &p) {
   return "";
 }
 
+// A loop bound read from a slot: its constant where the loop starts, when the loop does not store the slot (a 4- or
+// 8-byte value, the counter's width is checked by unroll_plan's test).
+SlotValue loop_slot_value(const std::map<std::string, std::pair<long long, long long>> &known, const Node &loop) {
+  auto kept = std::make_shared<std::map<std::string, std::pair<long long, long long>>>(unstored(known, loop));
+  return [kept](const std::string &slot, long long &v) {
+    auto it = kept->find(slot);
+    if (it == kept->end() || (it->second.second != 4 && it->second.second != 8)) return false;
+    v = it->second.first;
+    return true;
+  };
+}
+
 bool Fn::unroll_loop(const Node &init, const Node &loop) {
   UnrollPlan p;
-  if (std::string why = unroll_plan(init, loop, p); !why.empty()) return unroll_reject(why.c_str(), init);
+  if (std::string why = unroll_plan(init, loop, p, loop_slot_value(slot_consts, loop)); !why.empty())
+    return unroll_reject(why.c_str(), init);
   // nothing is emitted before the checks above: the loop is either unrolled here or left for the caller
   // (store T $counter (const T v)): the counter's value in memory
   auto counter_store = [&](long long v) {
@@ -2557,6 +2644,9 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
   // Fn::forward_store's constants of the slots whose address is not taken, with the same joins as Fn::stmt
   const std::unordered_set<std::string> &taken = facts ? facts->taken : own.taken;
   std::map<std::string, std::pair<long long, long long>> slot_known;
+  // Fn::set_consts_: the constant a set put in a register, and the set's region; a store of it in that region is the
+  // slot's constant (Fn::forward_store)
+  std::map<std::string, std::pair<long long, int>> set_const;
   auto alias_of = [&](const Node &x, long long &off) {
     if (x.kind == Node::Sym && x.sig == '$' && seed_slots.count(x.text)) {
       off = 0;
@@ -2638,8 +2728,33 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     if (std::getenv("NFCXX_SRA_LOG") && type_size(t) == 8) std::fprintf(stderr, "sra:   8-byte field %lld %s\n", off, form_text(type_node).c_str());
     add_field_entry(off, t);
   };
+  std::map<std::string, std::string> fn_vals;  // a register let to a function's address => the function
   std::function<void(const Node &)> call_uses;
   call_uses = [&](const Node &c) {
+    // __cxa_vec_ctor of an alias (an array of class objects, `tile<16, 8, half2> Q_B[4]` when the class's member
+    // initializers make its default constructor do something): one call of the constructor per element, at the
+    // element's offset, as Fn::vec_ctor makes them
+    if (at(c, 2).kind == Node::Sym && at(c, 2).text == "__cxa_vec_ctor" && c.items.size() == 8) {
+      long long ao = 0, count = 0, size = 0;
+      if (!alias_of(c.items[3], ao)) {
+        for (size_t i = 3; i < c.items.size(); i++)
+          if (mentions(c.items[i])) sra_fail(out, __LINE__);
+        return;
+      }
+      const std::string ctor = vec_ctor_fn(c, fn_vals);
+      if (ctor.empty() || !is_const_int(c.items[4], &count) || !is_const_int(c.items[5], &size) || count < 0 ||
+          count > 4096 || head_of(c.items[7]) != "null") {
+        sra_fail(out, __LINE__);
+        return;
+      }
+      for (long long i = 0; i < count && out.ok; i++) {
+        const std::string atom = "%vc.scan";
+        reg_off[atom] = ao + i * size;
+        call_uses(vec_ctor_call(ctor, atom));
+        reg_off.erase(atom);
+      }
+      return;
+    }
     std::vector<std::pair<size_t, long long>> aliased;  // the argument index, the offset of the alias
     std::set<size_t> byval;  // the arguments among them that are (byval T ALIAS): a copy the callee only reads
     for (size_t i = 3; i < c.items.size(); i++) {
@@ -2662,12 +2777,16 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
     }
     auto found = module_fns->find(sym.text);
     if (found == module_fns->end()) {
+      if (out.ok && std::getenv("NFCXX_SRA_LOG")) std::fprintf(stderr, "sra: callee %s not in the module\n", sym.text.substr(0, 160).c_str());
       sra_fail(out, __LINE__);
       return;
     }
     Fn *cf = found->second;
     cf->setup();
     if (cf->kernel || cf->params.size() != c.items.size() - 3 || !inline_ok(cf) || keep_big_call(cf)) {
+      if (out.ok && std::getenv("NFCXX_SRA_LOG"))
+        std::fprintf(stderr, "sra: callee %s not inlined (inline_ok %d, big %d)\n", sym.text.substr(0, 120).c_str(),
+                     (int)inline_ok(cf), (int)keep_big_call(cf));
       sra_fail(out, __LINE__);
       return;
     }
@@ -2717,7 +2836,7 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         if (pending && head_of(x.items[i]) == "store" && i + 1 < x.items.size() && head_of(x.items[i + 1]) == "loop") {
           visit(x.items[i]);
           UnrollPlan p;
-          if (unroll_plan(x.items[i], x.items[i + 1], p).empty()) {
+          if (unroll_plan(x.items[i], x.items[i + 1], p, loop_slot_value(slot_known, x.items[i + 1])).empty()) {
             // the copies: the counter is a constant in each, so its element indexes are constants too (a body that
             // breaks or continues: Fn::unroll_loop's regions and joins)
             const auto entry = p.exits ? unstored(slot_known, x.items[i + 1]) : decltype(slot_known){};
@@ -2751,12 +2870,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       const Node &rhs = x.items[3];
       std::string rh = head_of(rhs);
       long long k = 0;
+      if (rh == "bitcast" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '&')
+        fn_vals[x.items[1].text] = rhs.items[2].text;
       // a register a set changes has this let's value from here (an unrolled copy runs the let again, after the set of
       // the copy before)
       if (!set_targets.empty() && set_targets.count(x.items[1].text)) {
         reg_off.erase(x.items[1].text);
         let_region[x.items[1].text] = region;
       }
+      set_const.erase(x.items[1].text);
       if (rh == "load" && rhs.items.size() == 3 && rhs.items[2].kind == Node::Sym && rhs.items[2].sig == '$' &&
           const_slot.count(rhs.items[2].text)) {
         const_reg[x.items[1].text] = const_slot[rhs.items[2].text];
@@ -2798,6 +2920,16 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       } else if (rh == "index" && rhs.items.size() == 4 && alias_of(rhs.items[1], o) && index_const(rhs.items[2], k)) {
         // an element of the object, at a constant index
         reg_off[x.items[1].text] = o + k * static_cast<long long>(as_int(&rhs.items[3]));
+      } else if (rh == "call" && rhs.items.size() == 6 && rhs.items[2].kind == Node::Sym && rhs.items[2].text == "memset" &&
+                 alias_of(rhs.items[3], o)) {
+        // a zero fill of the object (Fn::stmt's let of a memset): its value is the alias
+        long long n = 0, v = 1;
+        if (!is_const_int(rhs.items[5], &n) || !is_const_int(rhs.items[4], &v) || v != 0 || n <= 0) {
+          sra_fail(out, __LINE__);
+          return;
+        }
+        out.zero_ranges.insert({o, n});
+        reg_off[x.items[1].text] = o;
       } else if (rh == "call") {
         call_uses(rhs);
       } else if (mentions(rhs)) {
@@ -2818,7 +2950,15 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         } catch (const Refused &) {
           st = Ty{};
         }
-        if (st.kind == "int" && !st.is_bool && !taken.count(addr.text) && !seed_slots.count(addr.text) && index_const(val, v))
+        auto set_known = [&](const Node &o, long long &k) {
+          if (o.kind != Node::Atom) return false;
+          auto sc = set_const.find(o.text);
+          if (sc == set_const.end() || sc->second.second != region) return false;
+          k = sc->second.first;
+          return true;
+        };
+        if (st.kind == "int" && !st.is_bool && !taken.count(addr.text) && !seed_slots.count(addr.text) &&
+            (index_const(val, v) || set_known(val, v)))
           slot_known[addr.text] = {v, type_size(st)};
         else
           slot_known.erase(addr.text);
@@ -2926,6 +3066,13 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
       slot_known.clear();
       return;
     }
+    if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom) {
+      long long v = 0;
+      // (an integer: a set of a float literal is not one)
+      const bool int_value = head_of(x.items[2]) == "const" ? int_literal_of(x.items[2], v) : index_const(x.items[2], v);
+      if (int_value) set_const[x.items[1].text] = {v, region};
+      else set_const.erase(x.items[1].text);
+    }
     // a set of a register to an alias in its let's region (a merge of a ?: of two struct lvalues, after its if folded):
     // the register is the alias from here on
     if (h == "set" && x.items.size() == 3 && x.items[1].kind == Node::Atom && alias_of(x.items[2], o)) {
@@ -2935,6 +3082,37 @@ void Fn::scan_aliases(const std::vector<const Node *> &body, const std::set<std:
         return;
       }
       reg_off[x.items[1].text] = o;
+      return;
+    }
+    // an inline asm output (out or inout) through an alias: a 4-byte word of the object, which the asm reads and writes
+    // in its field register (FnCtx::asm_stmt), as a copy moves it (llama.cpp's mma accumulators, "+r"(Dxi[k]) over a
+    // tile's floats). An input is a value.
+    if (h == "ptx-asm") {
+      for (size_t i = 2; i < x.items.size(); i++) {
+        const Node &op = x.items[i];
+        if (head_of(op) != "opnd" || op.items.size() < 4) {
+          if (mentions(op)) sra_fail(out, __LINE__);
+          continue;
+        }
+        const std::string kind = op.items[1].text;
+        long long ao = 0;
+        if (kind != "in" && alias_of(op.items[2], ao)) {
+          Ty t;
+          try {
+            t = parse_type(&op.items[3]);
+          } catch (const Refused &) {
+            t = Ty{};
+          }
+          if (!((t.kind == "int" && !t.is_bool && t.size == 4) || (t.kind == "float" && t.size == 4))) {
+            sra_fail(out, __LINE__);
+            return;
+          }
+          out.word_offs.insert({ao, 4});
+        } else if (mentions(op)) {
+          sra_fail(out, __LINE__);
+          return;
+        }
+      }
       return;
     }
     if (h == "nonnull" && x.items.size() == 2) return;
@@ -2991,8 +3169,11 @@ void Fn::plan_struct_slots() {
   std::map<std::string, AliasFields> found;
   std::set<std::string> all_carriers;
   const BodyFacts facts = body_facts(body_);
+  // (NFCXX_SRA_MAX: the largest slot taken, in bytes; 256 by default, which holds flash attention's per-thread mma
+  // tiles: VKQ_C, Q_B and KQ_C of tile<16, 8, ...>[4] are 64 bytes for a head size of 64, 256 for 256)
+  static const long long max_sra = std::getenv("NFCXX_SRA_MAX") ? std::atoll(std::getenv("NFCXX_SRA_MAX")) : 256;
   for (const auto &[name, size] : slot_sizes_) {
-    if (slot_types_.count(name) || size <= 0 || size > 32) continue;
+    if (slot_types_.count(name) || size <= 0 || size > max_sra) continue;
     // a slot the body never names has no use to scan (an inlined body's slot of a part it does not reach)
     if (!facts.named.count(name)) continue;
     AliasFields res;
@@ -3209,6 +3390,19 @@ void Fn::vec_ctor(const Node &x) {
   callee->setup();
   if (callee->params.size() != 1 || callee->params[0].kind != "ptr" || callee->ret)
     throw Refused("__cxa_vec_ctor: constructor " + ctor + " does not take (this)");
+  // an array that is a struct slot in registers (scan_aliases took the construction as one call per element): each
+  // element's constructor is a call of it with the element's alias, which call_site inlines
+  if (const std::string tok = token_value(at(x, 3)); !tok.empty()) {
+    const size_t plus = tok.rfind('+');
+    const long long off = std::stoll(tok.substr(plus + 1));
+    for (long long i = 0; i < count; i++) {
+      const std::string atom = "%vc." + std::to_string(++ncall_);
+      regs[atom] = RegInfo{tok.substr(0, plus + 1) + std::to_string(off + i * size), callee->params[0]};
+      call_site(vec_ctor_call(ctor, atom), "", nullptr);
+      regs.erase(atom);
+    }
+    return;
+  }
   Operand arr = operand(at(x, 3));
   if (arr.ty.kind != "ptr") throw Refused("__cxa_vec_ctor of a non-pointer");
   const std::string base = reg_of(arr.text, arr.ty);

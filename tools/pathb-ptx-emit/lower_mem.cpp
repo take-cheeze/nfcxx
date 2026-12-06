@@ -124,8 +124,17 @@ const RegInfo *FnCtx::sra_zero_store(const Node &addr, const Ty &ty, const Node 
   if (t.empty()) return nullptr;
   size_t plus = t.rfind('+');
   const std::string base = t.substr(0, plus);
-  const long long off = std::stoll(t.substr(plus + 1)), n = type_size(ty);
+  const long long off = std::stoll(t.substr(plus + 1));
   if (sra_fields.count(base + "|" + std::to_string(off) + "|" + ptx_type(ty))) return nullptr;  // a field of its own
+  return sra_zero_range(t, type_size(ty));
+}
+
+// Every field register of a struct slot in registers inside the n bytes at the token's address is set to zero (a zero
+// store, or the memset of an object before its constructor runs). Returns the first field set, or an empty one.
+const RegInfo *FnCtx::sra_zero_range(const std::string &t, long long n) {
+  size_t plus = t.rfind('+');
+  const std::string base = t.substr(0, plus);
+  const long long off = std::stoll(t.substr(plus + 1));
   const RegInfo *first = nullptr;
   const std::string prefix = base + "|";
   for (auto it = sra_fields.lower_bound(prefix); it != sra_fields.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it) {

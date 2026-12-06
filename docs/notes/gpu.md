@@ -167,6 +167,11 @@ placeholders, and each device module is registered with the runtime.
   `switch` (its labels) is unrolled with labels of its own per copy. A body that breaks out of the loop or continues it
   (flash attention's `for (jc0 ...) { ... if (j >= ne01) break; ... }`) is unrolled too: a break branches to the end, a
   continue to the next copy, and each copy first stores its counter value (what the slot holds where a break leaves).
+  The bound may be a load of a slot whose constant is known where the loop starts (and that the loop does not store):
+  flash attention's mma kernel runs `for (k_KQ_0 = k0_start; k_KQ_0 < k0_stop; ...)` and
+  `for (i_VKQ_0 = ...; i_VKQ_0 < i0_stop; ...)` with `const int k0_stop = a < b ? a : b`, whose `?:` the front end
+  lowers to an `if` that sets a register; the `if` folds, and the constant the set gives in its region is the slot's.
+  Without the unroll `Q_B[k_KQ_0/16]` and `VKQ_C[i_VKQ_0/8]` were dynamically indexed, in local memory.
   `NFCXX_UNROLL_LOG=1` prints why a loop stays a loop.
 - **Per-thread arrays in registers** (`--struct-slots`): an index that is an integer operation on constants
   (`i0/nthreads + i1` in an unrolled copy) is a constant, an index checked against one element is 0, and the zero fill of
@@ -185,7 +190,14 @@ placeholders, and each device module is registered with the runtime.
   slot under it (the merge of a `?:` of two struct lvalues) makes the register that slot's alias, when the set and the
   register's `let` are in one straight-line region (not across a branch, a loop body, a switch arm or a label). A copy
   between field registers and memory is `.local` or `.shared` when the address is one. `NFCXX_SRA_LOG=1` prints why a
-  slot stays in memory.
+  slot stays in memory. A slot of up to 256 bytes is a candidate (`NFCXX_SRA_MAX` changes the limit; it was 32): flash
+  attention's mma kernel keeps its per-thread tiles `Q_B`, `KQ_C` and `VKQ_C` (64 bytes each for a head size of 64,
+  256 for 256) in registers, as nvcc does. Three forms that kernel uses are taken: the `__cxa_vec_ctor` of an array of
+  tiles (their member initializers give them a constructor) is one inlined call of the constructor per element; the
+  `memset` that zeroes an object before its constructor sets its fields to zero; and an inline asm output (`"+r"(Dxi[0])`
+  of the mma accumulator, an `int` view of a tile's floats) is the 4-byte field register of the word, moved in and out
+  as bits. For `flash_attn_ext_f16<64,64,4,8>` (sm_120a) the stack frame went from 1904 to 544 bytes and the
+  `nb=4` case of test-backend-ops from about 650 to 116 us (nvcc: 56 us, the GPU shared).
 - **Constants through local scalars**: the integer constant a store puts in a slot whose address is never taken (the
   slot is only loaded and stored) is what a load of the same size reads, up to the next store, on a straight-line path:
   at an `if`'s join only what both branches agree on is kept, a loop's head, step and end keep the entry's constants of

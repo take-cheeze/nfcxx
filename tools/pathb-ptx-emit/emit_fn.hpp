@@ -164,6 +164,9 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   // register an alias token, which is right only where the set and the let are in one region (scan_aliases' rule).
   int branch_id_ = 0, branch_seq_ = 0;
   std::map<std::string, int> let_branch_;
+  // The integer constant a set put in a register (a ?: merge whose if folded: flash attention's k0_stop), and the region
+  // of the set: known_int takes it only in that region (scan_aliases' set_const, the same rule). A let forgets it.
+  std::map<std::string, std::pair<long long, int>> set_consts_;
   // Store-to-load forwarding of integer constants through the slots whose address is not taken (FnCtx::slot_consts):
   // forward_store records or forgets what a store puts in its slot; known_int is an operand's constant (a literal, or a
   // register known constant that no set changes).
