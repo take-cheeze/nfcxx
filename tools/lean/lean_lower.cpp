@@ -3345,9 +3345,98 @@ void dup_joins(std::vector<Op> &ops, long &next_label) {
   }
 }
 
+// Dead pure ops dropped before lowering. LCNF keeps bindings Lean's own IR passes later remove: parseExpr and
+// parseItems built a bounds-test closure and a GetElem instance closure on every call and never used them (1.4M
+// closures allocated and freed on a 2 MB input). An op goes when its result slot is never read anywhere in the
+// function and it only builds a value: a closure, constant, literal, constructor, copy, comparison or tag read, or a
+// call of a "builder" function (straight-line, made of such ops and builder calls, no recursion).
+std::size_t g_dead_dropped = 0;
+
+bool pure_op_kind(Op::Kind k) {
+  switch (k) {
+    case Op::Kind::Pap: case Op::Kind::Const: case Op::Kind::Str: case Op::Kind::Ctor: case Op::Kind::Copy:
+    case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Ctag: case Op::Kind::Tagof:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::vector<char> builder_fns(const std::vector<Fun> &fns) {
+  std::vector<char> b(fns.size(), 0);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t k = 0; k < fns.size(); ++k) {
+      if (b[k] || fns[k].ops.empty() || fns[k].ops.back().kind != Op::Kind::Return) continue;
+      bool ok = true;
+      for (std::size_t i = 0; i + 1 < fns[k].ops.size() && ok; ++i) {
+        const Op &o = fns[k].ops[i];
+        if (pure_op_kind(o.kind)) continue;
+        ok = o.kind == Op::Kind::Call && o.a >= 0 && (std::size_t)o.a < fns.size() && (std::size_t)o.a != k &&
+             b[(std::size_t)o.a];
+      }
+      if (ok) {
+        b[k] = 1;
+        changed = true;
+      }
+    }
+  }
+  return b;
+}
+
+void slot_reads(const std::vector<Op> &ops, std::map<long, long> &m) {
+  for (const Op &o : ops) {
+    SlotSet u;
+    op_uses(o, u);
+    for (long x : u) ++m[x];
+    slot_reads(o.then_ops, m);
+    slot_reads(o.else_ops, m);
+    slot_reads(o.default_ops, m);
+    slot_reads(o.body_ops, m);
+    slot_reads(o.step_ops, m);
+    for (const auto &c : o.cases) slot_reads(c.second, m);
+  }
+}
+
+void drop_dead(std::vector<Op> &ops, const std::map<long, long> &reads, const std::vector<char> &builder, bool &changed) {
+  std::vector<Op> out;
+  out.reserve(ops.size());
+  for (Op &o : ops) {
+    drop_dead(o.then_ops, reads, builder, changed);
+    drop_dead(o.else_ops, reads, builder, changed);
+    drop_dead(o.default_ops, reads, builder, changed);
+    drop_dead(o.body_ops, reads, builder, changed);
+    drop_dead(o.step_ops, reads, builder, changed);
+    for (auto &c : o.cases) drop_dead(c.second, reads, builder, changed);
+    const bool pure = pure_op_kind(o.kind) ||
+                      (o.kind == Op::Kind::Call && o.a >= 0 && (std::size_t)o.a < builder.size() && builder[(std::size_t)o.a]);
+    if (pure && o.dst >= 0 && !reads.count(o.dst)) {
+      changed = true;
+      ++g_dead_dropped;
+      continue;
+    }
+    out.push_back(std::move(o));
+  }
+  ops = std::move(out);
+}
+
+void drop_dead_ops(Lcnf &mod) {
+  if (getenv("LEAN_PATHB_NODCE")) return;
+  const std::vector<char> builder = builder_fns(mod.fns);
+  for (Fun &f : mod.fns) {
+    for (bool changed = true; changed;) {
+      changed = false;
+      std::map<long, long> reads;
+      slot_reads(f.ops, reads);
+      drop_dead(f.ops, reads, builder, changed);
+    }
+  }
+}
+
 void inline_tail_binds(Lcnf &mod);
 
 void inline_small_calls(Lcnf &mod) {
+  drop_dead_ops(mod);
   if (getenv("LEAN_PATHB_NOINLINE_SMALL")) return;
   const std::vector<Fun> orig = mod.fns;
   for (std::size_t k = 0; k < mod.fns.size(); ++k) inline_ops(mod.fns[k].ops, mod.fns[k], k, orig);
