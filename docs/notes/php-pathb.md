@@ -167,6 +167,9 @@ and exceptions; `phprt_int.h` what the two share.
   count that is incremented on every copy and decremented only when a holder separates: a shared array is copied
   before a write, which is correct and can copy more often than php. A copied array keeps the references that are
   shared (Zend's rule). Nothing is freed.
+- Strings are immutable headers (length, address of the bytes). `.=` extends a growable buffer in place, with a new
+  header, when the string it appends to ends that buffer and was never copied to another value (`pv_copy` marks a
+  copied string shared); an older header keeps its length, so a loop of `.=` is linear and every copy keeps its value.
 - Objects: properties by visibility (a subclass's private property of the same name as an ancestor's is a second
   one), typed and readonly properties, dynamic properties (deprecated except on stdClass), magic methods (`__get`,
   `__set`, `__isset`, `__unset`, `__call`, `__callStatic`, `__invoke`, `__toString`, `__clone`), `ArrayAccess`,
