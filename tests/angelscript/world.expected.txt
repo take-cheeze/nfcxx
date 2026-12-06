@@ -1,0 +1,14 @@
+registration failures: 0
+reference types: yes
+script: monster orc kind 1 health=32 name=orc
+script: cast back: true, elf as monster: true
+script: strongest: elf hp=57
+script: registry: 2 last=elf
+script: difficulty=3 gravity=9.5
+script: version: true true true true
+script: flags: 12 and=0 com=4294967295
+script: v: 2,4 6
+script: door closed: true
+script: crate: [box] area=6 count=4
+host: live=0 spawned=2 last=elf difficulty=3
+OK
