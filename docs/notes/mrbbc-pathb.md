@@ -269,6 +269,10 @@ several yielded values, lambdas). After it: 193 files without a refusal; 15082 r
 1126 mruby core, 2371 CRuby core, 9197 Discourse, 2368 external (mrbbc's own: 1146); no refusal is new and none is about
 `it`.
 
+With the own forms and the metaprogramming self calls above (one census run on the merged tree): 194 files without a
+refusal; 14947 refusals in 5034 of 15662 functions: 2 own forms, 1024 mruby core, 2360 CRuby core, 9194 Discourse, 2367
+external (mrbbc's own: 1026).
+
 ### Discourse boot discovery
 
 `scripts/discourse-discover.sh [--prepare-only|--prepared] [OUTPUT_DIR]` fetches `worlds/discourse/PIN` into an upstream git
