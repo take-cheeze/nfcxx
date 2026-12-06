@@ -1,7 +1,7 @@
 # PHP to Path B IR (tools/phpfe)
 
 Status: **first implementation.** A PHP 8.3 subset compiles to native executables through the Path B IR and QBE.
-`tests/phpfe/run.sh` checks 14 programs whose stdout and exit status equal the `php` CLI's (8.3.6), 15 runtime errors
+`tests/phpfe/run.sh` checks 15 programs whose stdout and exit status equal the `php` CLI's (8.3.6), 15 runtime errors
 whose status and first error line equal php's, and 20 constructs that are refused by name.
 
 ```
@@ -23,8 +23,8 @@ front end's `refused:` line.
 ## Pipeline
 
 ```
-prog.php  --tools/phpfe/php_parse.cpp-->  syntax tree (php_ast.hpp)
-          --tools/phpfe/php_lower.cpp-->  Path B IR, (producer "php")
+prog.php  --php with php-ast, tools/phpfe/php_ast_dump.php-->  PHP's syntax tree, as text
+          --tools/phpfe/php_tree.cpp, php_lower.cpp-->  Path B IR, (producer "php")
           --scripts/pathb-qbe-emit.rb (run by scripts/mrb.rb)-->  QBE IL  --build/qbe/qbe-->  assembly
           --cc, with tools/phpfe/runtime/{phprt.c,driver.c}-->  prog
 ```
@@ -32,14 +32,28 @@ prog.php  --tools/phpfe/php_parse.cpp-->  syntax tree (php_ast.hpp)
 The front end is a producer in the sense of docs/notes/pathb-stage2.md section 1: it emits only forms the IR already
 has, and PHP's value model lives in the runtime, reached through `(call ...)`. The emitter needs no change.
 
-### Why a source front end and not PHP's bytecode
+### The parser: PHP's own, through php-ast
+
+The front end does not parse PHP itself. `php_ast_dump.php` runs in the php CLI and parses the file with the engine's
+parser through the [php-ast](https://github.com/nikic/php-ast) extension (AST version 90; `php8.3-ast` on Debian and
+Ubuntu, `php-ast` from PECL), so the tree is the one php compiles: every syntax PHP 8.3 takes is read the same way,
+and a file php does not parse is a `syntax error: ...` (status 1) with php's message. The tree is printed as text,
+`(KIND FLAGS LINE KEY VALUE ...)` (the format is described at the top of `php_ast_dump.php`), and read by
+`php_tree.cpp` into generic nodes, which `php_lower.cpp` lowers by kind and child name; a kind it does not take is
+refused by name. `php_lower prog.php` runs the dumper itself (`$PHP`, default `php`); `php_lower --tree FILE prog.php`
+reads a tree printed before. There is no other parser.
+
+php-ast stores the magic constants (`__LINE__`, ...) with the engine's token number, and the `MAGIC_*` values of the
+packaged php8.3-ast 1.1.0 do not match the engine's tokens, so the dumper names them from `token_name()` instead.
+
+### Why not PHP's bytecode
 
 The other language producers (Lua 5.4, MicroPython, mruby, Squirrel, CPython) decode the reference compiler's
 bytecode. PHP has no bytecode file; the only dump of its opcodes is opcache's debug output
 (`php -d opcache.enable_cli=1 -d opcache.opt_debug_level=0x10000 -d opcache.file_update_protection=0`), which loses
 information: a constant array literal prints as `array(...)` with no contents, and string literals are printed raw
-(not escaped), so `"a\")"` cannot be told from the end of the operand. So the front end parses the source itself,
-and the reference interpreter is the oracle.
+(not escaped), so `"a\")"` cannot be told from the end of the operand. The syntax tree keeps everything, and the
+reference interpreter stays the oracle.
 
 ## Lowering
 
@@ -81,14 +95,16 @@ names are case-insensitive); the file's top-level code is `php_main(PV *ret)`, c
 
 ## The subset
 
+Every syntax of PHP 8.3 is parsed (by PHP); the lowering takes the following and refuses the rest by name.
+
 Taken: functions at the top level (called before or after their declaration), parameters with defaults and scalar or
 array types (`int`, `float`, `string`, `bool`, `array`, `mixed`, nullable `?T`; coerced as weak mode does, or strict
 with `declare(strict_types=1)`), return types; integers (decimal, hex, octal, binary, `_` separators), floats, strings
-(single- and double-quoted with all escapes, interpolation of `$x`, `$x[k]`, `{$expr}`), heredoc and nowdoc;
+(single- and double-quoted with all escapes, interpolation of `$x`, `$x[k]`, `{$expr}`), heredoc and nowdoc; the alternative syntax of the control structures (`if: ... endif;`);
 constants `true false null PHP_EOL PHP_INT_MAX PHP_INT_MIN PHP_INT_SIZE PHP_FLOAT_EPSILON M_PI INF NAN STR_PAD_*`;
 arrays (literals with keys, nested reads and writes, `[]` appends, `unset`, destructuring `[$a, 'k' => $b] = ...`,
 also in `foreach`); every arithmetic, string, bitwise, comparison and logical operator, compound assignments, casts,
-`isset`, `empty`, `print`, `exit`/`die`; inline HTML around `<?php ... ?>`.
+`isset`, `empty`, `print`, `exit`/`die`, `__LINE__` and `__FUNCTION__`; inline HTML around `<?php ... ?>` and `<?= ... ?>`.
 
 Refused (exit 3, `refused: WHAT (line N)`): classes and objects, closures and arrow functions, references (`&`),
 `global` and `static` variables, variable variables, `try`/`throw`, `match`, namespaces, `include`/`require`,

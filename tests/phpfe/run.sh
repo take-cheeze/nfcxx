@@ -7,7 +7,7 @@
 #                  equal php's first line without the file and line numbers it names.
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
 # Also checked: the .php route of ./nfcxx (scripts/nfcxx-php.rb), and the builtin table (tools/phpfe/php_builtins.inc) names only functions php has.
-# Exit 77 (skip) when php is not installed.
+# Exit 77 (skip) when php, or its php-ast extension, is not installed.
 set -u
 shopt -s nullglob
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -15,6 +15,11 @@ dir=$root/tests/phpfe
 php=${PHP:-php}
 if ! command -v "$php" > /dev/null 2>&1; then
   echo "phpfe: skipped (no php; set PHP to a PHP 8.3 CLI)"
+  exit 77
+fi
+# The front end parses with PHP's own parser through the php-ast extension (tools/phpfe/php_ast_dump.php).
+if ! "$php" -r 'exit(extension_loaded("ast") ? 0 : 1);' 2> /dev/null; then
+  echo "phpfe: skipped (php has no php-ast extension; install php8.3-ast or php-ast)"
   exit 77
 fi
 work=${TMPDIR:-/tmp}/phpfe.$$
