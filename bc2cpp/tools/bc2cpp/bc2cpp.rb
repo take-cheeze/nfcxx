@@ -182,6 +182,7 @@ require_relative 'codegen_numeric_roots'
 require_relative 'codegen_native_int_args'
 require_relative 'codegen_native_param_unbox'
 require_relative 'codegen_fixnum_ranges'
+require_relative 'codegen_fixnum_guard_bounds'
 require_relative 'codegen_tuple_returns'
 require_relative 'codegen_fixed_tuples'
 require_relative 'codegen_return_analysis'
@@ -2118,6 +2119,15 @@ BC2CPP_MAIN = lambda do
       if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
       return bc2cpp_embed_store_unfrozen(M, obj, slot, v);
     }
+    // EMBED_STORE_AT: the slot as obj's struct offset in alignof(mrb_value) units, value first (mostly the result of
+    // the call just before, in the first argument register), so a site neither loads DATA_PTR nor moves the value.
+    [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at_unfrozen(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
+      bc2cpp_embed_store_unfrozen(M, obj, (mrb_value*)((char*)DATA_PTR(obj) + at * alignof(mrb_value)), v);
+    }
+    [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_at(mrb_state* M, mrb_value v, mrb_value obj, uint32_t at) {
+      if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
+      bc2cpp_embed_store_at_unfrozen(M, v, obj, at);
+    }
     static inline void bc2cpp_gv_set(mrb_state* M, mrb_sym id, mrb_value v) {
     #ifndef BC2CPP_NO_GC_KEEP_OVERWRITTEN
       bc2cpp_keep_old(M, mrb_gv_get(M, id));
@@ -2430,6 +2440,13 @@ BC2CPP_MAIN = lambda do
       if (mrb_nil_p(value) || mrb_bigint_p(value)) return;
       bc2cpp_declared_ivar_violation(M, value, ivar, declared);
     }
+    // TRUST_DECLARED: these forms return for nil or a Bignum alone; any other value is a violation too.
+    #ifdef BC2CPP_TRUST_DECLARED
+    #define bc2cpp_declared_ivar_nil_violation(m, v, ...) (mrb_nil_p(v) ? (void)0 : __builtin_unreachable())
+    #define bc2cpp_declared_ivar_int_violation(m, v, ...) (mrb_bigint_p(v) ? (void)0 : __builtin_unreachable())
+    #define bc2cpp_declared_ivar_int_nil_violation(m, v, ...) \
+      ((mrb_nil_p(v) || mrb_bigint_p(v)) ? (void)0 : __builtin_unreachable())
+    #endif
     // Kernel#lambda flags a copy of the RProc strict after the block was built.
     static inline bool bc2cpp_proc_strict_p(mrb_state* M) {
       const struct RProc* p = M->c->ci->proc;
