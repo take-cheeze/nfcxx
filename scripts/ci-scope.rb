@@ -19,7 +19,7 @@ module CiScope
   FULL_JOBS = %w[build test arm-build arm-test macos-suites].freeze
   PATHB_JOBS = %w[pathb-build pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp-changes reports a change to one of their paths (or on a manual run).
-  BC2CPP_JOBS = %w[world mrbc-rb mrbc-snapshot checks nfcxx-clang-parity].freeze
+  BC2CPP_JOBS = %w[world mrbc-rb mrbbc-native mrbc-snapshot checks nfcxx-clang-parity].freeze
   # The cext2mrbgem converter suite of ci.yml: required whenever cext2mrbgem-changes reports a change to its paths (or on a manual run).
   CEXT_JOBS = %w[cext2mrbgem].freeze
   # The mrbbc suites of ci.yml (tests/mrbbc): required whenever mrbbc-changes reports a change to their paths (or on a manual run).

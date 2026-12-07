@@ -2329,7 +2329,7 @@ the pinned mruby has none of them):
 (`bc2cpp/tools/optcarrot_probe/mrbbc_run.rb`): the bundle `build_bundle.rb` writes with `OPTCARROT_NATIVE=1`, compiled by
 mrbbc with the libuv runtime, runs 180 frames of `Lan_Master.nes` headless (the bundle's tail: video, audio and input
 `:none`, `print_fps`, `print_video_checksum`), and its checksum must be 59662 and CRuby's on the same bundle. It prints the
-hot-path frames per second of both. It is a world of `tests/bc2cpp/worlds-mrbbc.list`, so the mrbc-rb job's native
+hot-path frames per second of both. It is a world of `tests/bc2cpp/worlds-mrbbc.list`, so the mrbbc-native job's
 shards run it on every bc2cpp change. The native bundle is a closed program:
 
 - It has no VM shims. The interpreter's gaps they fill are not the runtime's: `File.binread`, `Process.clock_gettime`,
