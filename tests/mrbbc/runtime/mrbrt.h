@@ -666,6 +666,8 @@ void mrbbc_set_bool(MV *dst, int truth);
 
 /* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
 void mrbbc_puts(MV *argv, long n);
+/* Kernel#warn of argv[1..n] (argv[0] is self, replaced by $stderr once the program set it): see mrbbc_warn in mrbrt.c. */
+void mrbbc_warn(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
@@ -788,6 +790,8 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 /* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
 void mrbbc_exit(MV *dst, const MV *status);
+/* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
+void mrbbc_abort(MV *dst, const MV *msg, long argc);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */

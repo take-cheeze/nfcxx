@@ -1224,7 +1224,7 @@ bool builtin_arity_out(const std::string &name, long n) {
 // the TDEF is a NoMethodError in mruby too, and the program's method is the only one a later call can reach.)
 bool object_method(const std::string &name) {
   static const char *const names[] = {
-      "to_s",  "inspect", "class", "p",         "puts",      "print",     "raise",  "new",
+      "to_s",  "inspect", "class", "p",         "puts",      "print",     "warn",   "abort",  "raise",  "new",
       "send",  "hash",    "freeze", "dup", "clone",  "method",    "methods",   "is_a?",     "kind_of?", "nil?",
       "respond_to?", "format", "sprintf", "loop", "lambda", "proc", "block_given?", "require", "initialize",
       "!",     "object_id", "instance_of?", "frozen?", "equal?", "eql?"};
@@ -6101,7 +6101,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // print or puts (Serial.print of the Arduino binding) is reached with a receiver only: a self call of the name stays
         // Kernel#print or puts (below) unless the program defines it.
         if (sh.native_names.count(name) != 0 &&
-            !((name == "puts" || name == "print") && sh.defined.count(name) == 0)) {
+            !((name == "puts" || name == "print" || name == "warn") && sh.defined.count(name) == 0)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -6344,7 +6344,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // A receiver's print/puts overrides Kernel output only on that receiver; once $stdout is set to a program value,
         // they dispatch to its puts/print (a program method: the unwind check follows).
-        if ((name == "puts" || name == "print") && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+        if ((name == "puts" || name == "print" || name == "warn") && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const bool dispatch = sh.defined.count(name) != 0;
           if (dispatch) {
@@ -6357,8 +6357,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
           }
-          c.line("(eval (call void &\"" + std::string(name == "puts" ? "mrbbc_puts" : "mrbbc_kernel_print") + "\" " + ca.argv + " " +
-                 ca.argc + "))");
+          const char *fn = name == "puts" ? "mrbbc_puts" : name == "warn" ? "mrbbc_warn" : "mrbbc_kernel_print";
+          c.line("(eval (call void &\"" + std::string(fn) + "\" " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
           if (dispatch) c.line("))");
@@ -6557,6 +6557,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // mrbbc_run_status, the run)
         if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_exit\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + "))");
+          break;
+        }
+        if (name == "abort" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_abort\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + " (const long " +
+                 num(n) + ")))");
           break;
         }
         // exit! / exit!(status) of a program that does not define exit!: mrbbc_exit_bang (the status defaults to 1)
