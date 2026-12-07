@@ -1522,8 +1522,8 @@ int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw) {
   } else if (tag_of(recv) == MRBBC_CLS) {
     d = find_sdef_chain(cls_of(recv), name);
     if (d == NULL) d = find_chain(object_cls(), name, NULL);
-  } else if (!builtin_name(name)) {
-    /* a value of a core class: the program's methods of a reopened core class, then Object's */
+  } else if (!builtin_name(name) || strcmp(name, "to_enum") == 0 || strcmp(name, "enum_for") == 0) {
+    /* Enumerator factories are inherited from Kernel by primitive receivers. */
     d = find_chain(class_of_value(recv) != NULL ? class_of_value(recv) : object_cls(), name, NULL);
   } else if ((d = core_override(recv, name)) != NULL) {
     return visible_arity(d, recv, name, argc, kw);
@@ -9994,7 +9994,12 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
       /* found */
     } else if (find_chain(from, "respond_to_missing?", &where) != NULL)
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
-    else if (strcmp(key, "force_encoding") == 0)
+    else if (strcmp(key, "size") == 0) {
+      int tag = tag_of(&roots[0]);
+      if (tag == MRBBC_RANGE || tag == MRBBC_BIG || tag == MRBBC_MATCH || from->is_struct)
+        mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
+      ans = tag == MRBBC_ARY || tag == MRBBC_HASH || tag == MRBBC_STR || tag == MRBBC_SYM || tag == MRBBC_INT || is_set(&roots[0]);
+    } else if (strcmp(key, "force_encoding") == 0)
       ans = tag_of(&roots[0]) == MRBBC_STR;
     else if (tag_of(&roots[0]) == MRBBC_HASH &&
              (strcmp(key, "string") == 0 || strcmp(key, "parameters") == 0))
