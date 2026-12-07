@@ -7,6 +7,7 @@ require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
 require 'fileutils'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -48,10 +49,16 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     File.write(asm_path, asm)
     exe = File.join(dir, name)
     rt = File.join(root, 'tests/mrbbc/runtime')
-    flags = hosted ? ['-DMRBBC_LIBUV=1', File.join(rt, 'mrbrt_uv.c'), *uv_flags] : []
-    _, err, result = Open3.capture3(cc, '-std=c99', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}",
-                                  '-DMRBBC_GC_THRESHOLD=1', *extra, asm_path, File.join(rt, 'mrbrt.c'),
-                                  File.join(rt, 'uv_driver.c'), *flags, "-I#{onig_inc}", onig_lib, '-lm', '-o', exe)
+    cflags = ['-std=c99', '-Wall', '-Wextra', '-Werror', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1', *extra,
+              *(hosted ? ['-DMRBBC_LIBUV=1', *uv_flags.grep(/\A-I/)] : []), "-I#{onig_inc}"]
+    # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program.
+    objects = begin
+      (hosted ? %w[mrbrt.c mrbrt_uv.c] : %w[mrbrt.c]).map { |source| MrbbcRuntimeCache.object(cc, source, cflags) }
+    rescue MrbbcRuntimeCache::Error => e
+      check.call("runtime #{name}: #{e.message}", false)
+    end
+    _, err, result = Open3.capture3(cc, *cflags, asm_path, *objects, File.join(rt, 'uv_driver.c'),
+                                  *(hosted ? uv_flags : []), onig_lib, '-lm', '-o', exe)
     check.call("link #{name}: #{err}", result.success?)
     exe
   end

@@ -5,6 +5,7 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
+require_relative 'mrbbc_runtime_cache'
 
 module ScriptWorldMrbbcBuild
   def self.capture(*args, **options)
@@ -44,10 +45,16 @@ module ScriptWorldMrbbcBuild
       runtime = File.join(root, 'tests/mrbbc/runtime')
       exe = File.join(dir, target)
       status_flag = return_status ? ['-DMRBBC_RETURN_STATUS=1'] : []
-      capture(ENV.fetch('CC', 'cc'), '-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1',
-              *status_flag, *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), asm, File.join(runtime, 'mrbrt.c'),
-              File.join(runtime, 'mrbrt_uv.c'), File.join(runtime, 'uv_driver.c'),
-              "-I#{onig_inc}", onig_lib, *uv, '-lm', '-o', exe)
+      cc = ENV.fetch('CC', 'cc')
+      cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
+                *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
+      # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program.
+      objects = begin
+        %w[mrbrt.c mrbrt_uv.c].map { |source| MrbbcRuntimeCache.object(cc, source, cflags) }
+      rescue MrbbcRuntimeCache::Error => e
+        abort "build command failed: #{e.message}"
+      end
+      capture(cc, *cflags, asm, *objects, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm', '-o', exe)
       File.rename(exe, File.join(output, target))
     end
     File.join(output, target)
