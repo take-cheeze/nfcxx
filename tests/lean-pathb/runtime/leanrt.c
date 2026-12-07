@@ -101,9 +101,10 @@ static int64_t str_len(LO w) { return ((Str *)(uintptr_t)w)->len; }
  * the current page goes back on that head, one freed into another page goes on that page's list, and the page joins
  * the class's queue of pages with free cells once a quarter of its cells are free (a page with only a cell or two
  * free would make the inline pop miss again at once). When the head runs dry, allocation takes the next queued page,
- * or a fresh one. Reuse therefore stays within a page at a time. Up to CELL_HOT_FREES cells of other pages still go
- * on the head between two refills, so a cell freed and allocated again at once (a path copied by a persistent
- * update) comes back while it is in the cache, as with one list. One global list per size (the earlier scheme) handed out
+ * or a fresh one. Reuse therefore stays within a page at a time. CELL_HOT_FREES cells of other pages may still go
+ * on the head between two refills (a cell freed and allocated again at once then comes back while it is in the
+ * cache, as with one list); it is 0 by default, since the lowered code now frees most cells right where they die and
+ * the self-hosted checker ran 4-5% faster, on one large file and on four, with every foreign cell sent home. One global list per size (the earlier scheme) handed out
  * the cells of a large structure freed in one sweep in that sweep's order, scattered over the whole heap, and every
  * later pass over new data missed the cache: the self-hosted nfcxx_ir checked six large IR files in 1.6x the time
  * the six took one by one. */
@@ -115,6 +116,11 @@ typedef struct FreeCell {
 } FreeCell;
 FreeCell *leanrt_pool_ctor[CELL_MAX_SLOTS + 1];  /* exported: the lowered code pops cells from it inline */
 static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
+/* Small strings (a 32-byte header and up to STR_POOL_CAP bytes) come from a cell class of their own: the lexer builds
+ * one per token, and malloc, realloc and free cost several times a pool push and pop. A pooled string has
+ * h.nfields == 1 (every string allocation goes through str_alloc, which sets it). */
+#define STR_POOL_CAP 32
+static FreeCell *g_free_str[1];
 
 typedef struct CellPage {
   FreeCell *free;              /* this page's free cells (not used while the page is its class's current page) */
@@ -130,9 +136,9 @@ typedef struct CellClass {
   int64_t head_frees;          /* cells of other pages pushed on the head since it was last empty */
 } CellClass;
 #ifndef CELL_HOT_FREES
-#define CELL_HOT_FREES 1024
+#define CELL_HOT_FREES 0
 #endif
-static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1];
+static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1], g_class_str[1];
 
 typedef struct CellChunk {     /* keeps every chunk reachable (valgrind counts the pages as still reachable) */
   struct CellChunk *next;
@@ -180,7 +186,7 @@ static CellPage *fresh_page(size_t bytes) {
 static __attribute__((noinline)) void *cell_refill(FreeCell **lists, size_t bytes, size_t slots) {
   FreeCell *c;
   {
-    CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots];
+    CellClass *k = &(lists == leanrt_pool_ctor ? g_class_ctor : lists == g_free_str ? g_class_str : g_class_clo)[slots];
     if (k->cur) k->cur->free = NULL;  /* drained */
     CellPage *pg = k->avail;
     if (pg) {
@@ -231,7 +237,7 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
     free(p);
     return;
   }
-  cell_free_in(&lists[slots], &(lists == leanrt_pool_ctor ? g_class_ctor : g_class_clo)[slots], p);
+  cell_free_in(&lists[slots], &(lists == leanrt_pool_ctor ? g_class_ctor : lists == g_free_str ? g_class_str : g_class_clo)[slots], p);
 }
 
 /* A constructor cell with room for n fields, from the pool free_obj gives it back to (every constructor cell must
@@ -239,6 +245,31 @@ static void cell_free(FreeCell **lists, void *p, size_t slots) {
 static Ctor *ctor_cell(long n) {
   size_t slots = n > 0 ? (size_t)n : 1;
   return cell_alloc(leanrt_pool_ctor, sizeof(Ctor) + slots * sizeof(LO), slots);
+}
+
+/* A string with room for cap bytes (the NUL included), rc 1, len 0. */
+static Str *str_alloc(long cap) {
+  Str *s;
+  int pooled = cap <= STR_POOL_CAP;
+  if (pooled) {
+    s = cell_alloc(g_free_str, sizeof(Str) + STR_POOL_CAP, 0);
+    cap = STR_POOL_CAP;
+  } else {
+    s = malloc(sizeof(Str) + (size_t)cap);
+    if (!s) leanrt_panic("out of memory");
+  }
+  s->h.rc = 1;
+  s->h.kind = LEANRT_STRING;
+  s->h.nfields = (uint16_t)pooled;
+  s->h.tag = 0;
+  s->len = 0;
+  s->cap = cap;
+  return s;
+}
+
+static void str_free(Str *s) {
+  if (s->h.nfields) cell_free_in(&g_free_str[0], &g_class_str[0], s);
+  else free(s);
 }
 
 /* RC. inc shares; dec releases and frees at zero, clearing the slot it released. The lowering tests for a
@@ -304,7 +335,11 @@ tail_free:;
         tail = f;
       }
     }
-    cell_free(g_free_clo, c, nc > 0 ? (size_t)nc : 1);
+    {
+      size_t sl = nc > 0 ? (size_t)nc : 1;
+      if (sl <= CELL_MAX_SLOTS) cell_free_in(&g_free_clo[sl], &g_class_clo[sl], c);
+      else free(c);
+    }
     if (tail) {
       w = tail;
       goto tail_free;
@@ -324,7 +359,9 @@ tail_free:;
       if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
     }
     free(a);
-  } else if (h->kind == LEANRT_STRING || h->kind == LEANRT_FLOAT) {
+  } else if (h->kind == LEANRT_STRING) {
+    str_free((Str *)h);
+  } else if (h->kind == LEANRT_FLOAT) {
     free(h);
   }
 }
@@ -333,12 +370,8 @@ int leanrt_is_exclusive(LO *o) { return !LEANRT_IS_HEAP(*o) || hdr_of(*o)->rc <=
 
 /* Strings: copy bytes into a fresh heap object (immutable, shared). `len` excludes the NUL. */
 static LO new_str(const char *a, long la, const char *b, long lb) {
-  Str *s = malloc(sizeof(Str) + (size_t)(la + lb) + 1);
-  if (!s) leanrt_panic("out of memory");
-  s->h.rc = 1;
-  s->h.kind = LEANRT_STRING;
+  Str *s = str_alloc(la + lb + 1);
   s->len = la + lb;
-  s->cap = la + lb + 1;
   if (la) memcpy(s->chars, a, (size_t)la);
   if (lb) memcpy(s->chars + la, b, (size_t)lb);
   s->chars[la + lb] = 0;
@@ -368,12 +401,8 @@ static LO str_append_owned(LO a, const char *b, long n) {
   if (s->h.rc != 1) {
     /* Shared: a copy with room to grow, since the caller is building a string. */
     long cap = need < 32 ? 32 : need;
-    Str *r = malloc(sizeof(Str) + (size_t)cap);
-    if (!r) leanrt_panic("out of memory");
-    r->h.rc = 1;
-    r->h.kind = LEANRT_STRING;
+    Str *r = str_alloc(cap);
     r->len = s->len + n;
-    r->cap = cap;
     memcpy(r->chars, s->chars, (size_t)s->len);
     if (n) memcpy(r->chars + s->len, b, (size_t)n);
     r->chars[r->len] = 0;
@@ -385,9 +414,17 @@ static LO str_append_owned(LO a, const char *b, long n) {
      * every power of two from 1. */
     long cap = need > 2 * s->cap ? need : 2 * s->cap;
     if (cap < 32) cap = 32;
-    s = realloc(s, sizeof(Str) + (size_t)cap);
-    if (!s) leanrt_panic("out of memory");
-    s->cap = cap;
+    if (s->h.nfields) {  /* pooled: move to a malloc'd string */
+      Str *r = str_alloc(cap > STR_POOL_CAP ? cap : STR_POOL_CAP + 1);
+      r->len = s->len;
+      memcpy(r->chars, s->chars, (size_t)s->len);
+      str_free(s);
+      s = r;
+    } else {
+      s = realloc(s, sizeof(Str) + (size_t)cap);
+      if (!s) leanrt_panic("out of memory");
+      s->cap = cap;
+    }
   }
   if (n) memcpy(s->chars + s->len, b, (size_t)n);
   s->len += n;
@@ -534,8 +571,9 @@ void leanrt_string_data(LO *dst, LO *argv) {
   LO *tail = &head;
   long i = 0;
   while (i < n) {
-    uint32_t cp = 0;
-    long adv = utf8_len_at(p, n, i, &cp);
+    uint32_t cp = (unsigned char)p[i];
+    long adv = 1;
+    if (cp >= 0x80) adv = utf8_len_at(p, n, i, &cp);  /* an ASCII byte is its own char and a boundary */
     Ctor *node = fresh_ctor(1, 2);
     node->fields[0] = LEANRT_BOX((int64_t)cp);
     node->fields[1] = LEANRT_BOX(0);
@@ -675,6 +713,7 @@ static Arr *arr_unshare(Arr *a, long need) {
   if (a->h.rc == 1) {
     if (need > a->cap) {
       long cap = need > 2 * a->cap ? need : 2 * a->cap;
+      if (cap < 8) cap = 8;  /* an array built by pushes from #[] grows a few times, not at 1, 2, 4 */
       a = realloc(a, sizeof(Arr) + (size_t)cap * sizeof(LO));
       if (!a) leanrt_panic("out of memory");
       a->cap = cap;
@@ -1090,12 +1129,8 @@ void leanrt_io_read_file(LO *dst, LO *argv) {
   long sz = ftell(fp);
   if (sz < 0) leanrt_panic("IO.FS.readFile ftell failed");
   rewind(fp);
-  Str *s = (Str *)malloc(sizeof(Str) + (size_t)sz + 1);
-  if (!s) leanrt_panic("out of memory");
-  s->h.rc = 1;
-  s->h.kind = LEANRT_STRING;
+  Str *s = str_alloc(sz + 1);
   s->len = sz;
-  s->cap = sz + 1;
   size_t got = sz > 0 ? fread(s->chars, 1, (size_t)sz, fp) : 0;
   s->chars[got] = '\0';
   s->len = (long)got;
@@ -1309,9 +1344,8 @@ void leanrt_string_intercalate(LO *dst, LO *argv) {
     count++;
     cur = c->fields[1];
   }
-  Str *s = (Str *)malloc(sizeof(Str) + total + 1);
-  if (!s) leanrt_panic("out of memory");
-  s->h.rc = 1; s->h.kind = LEANRT_STRING; s->len = (long)total; s->cap = (long)total + 1;
+  Str *s = str_alloc((long)total + 1);
+  s->len = (long)total;
   size_t pos = 0, idx = 0;
   cur = xs;
   while (LEANRT_IS_HEAP(cur)) {
@@ -3160,7 +3194,18 @@ void leanrt_free_heap_v(LO v) { free_obj(v); }
 /* An exclusive constructor dropped after projections (lean_lower's deferred projection counts): the fields in keep
  * (bit i for field i) were projected without an inc, so their references move to the projections; the others are
  * released, and the cell goes back to its pool. */
+static __attribute__((noinline)) void ctor_free_keep_slow(LO v, long keep);
+/* The usual case first, as a leaf: every field was taken (keep covers them) and the cell is pooled. */
 void leanrt_ctor_free_keep_v(LO v, long keep) {
+  Ctor *c = (Ctor *)(uintptr_t)v;
+  unsigned long nf = c->h.nfields;
+  if (nf - 1 < CELL_MAX_SLOTS && (keep & ((1L << nf) - 1)) == (1L << nf) - 1) {
+    cell_free_in(&leanrt_pool_ctor[nf], &g_class_ctor[nf], c);
+    return;
+  }
+  ctor_free_keep_slow(v, keep);
+}
+static void ctor_free_keep_slow(LO v, long keep) {
   Ctor *c = (Ctor *)(uintptr_t)v;
   long nf = c->h.nfields;
   if (nf > 62 || (keep & ((1L << nf) - 1)) != (1L << nf) - 1) {  /* usually every field was projected */
