@@ -41,6 +41,10 @@ RClass *nfcx_c_class_get(mrb_state *, const char *);
 int nfcx_c_class_defined(mrb_state *, const char *);
 RClass *nfcx_c_define_class(mrb_state *, const char *, RClass *);
 void nfcx_c_define_const(mrb_state *, RClass *, const char *, mrb_value);
+void nfcx_c_define_method(mrb_state *, RClass *, const char *, mrb_func_t, mrb_aspec);
+void nfcx_c_define_class_method(mrb_state *, RClass *, const char *, mrb_func_t, mrb_aspec);
+void nfcx_c_define_module_function(mrb_state *, RClass *, const char *, mrb_func_t, mrb_aspec);
+void nfcx_c_define_alias(mrb_state *, RClass *, const char *, const char *);
 void nfcx_c_mt_init_rom(mrb_state *, RClass *, const mrb_mt_entry *, size_t);
 mrb_value nfcx_c_class_value(RClass *);
 mrb_value nfcx_c_object_value(RObject *);
@@ -92,6 +96,10 @@ mrb_value nfcx_c_type_convert(mrb_state *, mrb_value, int, mrb_sym);
 #define mrb_class_defined nfcx_c_class_defined
 #define mrb_define_class nfcx_c_define_class
 #define mrb_define_const nfcx_c_define_const
+#define mrb_define_method nfcx_c_define_method
+#define mrb_define_class_method nfcx_c_define_class_method
+#define mrb_define_module_function nfcx_c_define_module_function
+#define mrb_define_alias nfcx_c_define_alias
 #define mrb_obj_value(p) _Generic((p), RClass *: nfcx_c_class_value, RObject *: nfcx_c_object_value, RBasic *: nfcx_c_basic_value)(p)
 #define mrb_intern_lit(m, s) nfcx_c_intern_cstr((m), (s))
 #define mrb_iv_get nfcx_c_iv_get
