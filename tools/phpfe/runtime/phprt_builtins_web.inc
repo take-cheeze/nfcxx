@@ -1463,6 +1463,8 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
         ssize_t k = read(fileno(s->fp), b, (size_t)n);
         got = k > 0 ? (size_t)k : 0;
         if (k == 0) s->eof = 1;
+        /* a socket's read that waited its timeout out (stream_set_timeout) */
+        s->timed_out = k < 0 && s->sock && !s->nonblock && (errno == EAGAIN || errno == EWOULDBLOCK);
       } else {
         got = fread(b, 1, (size_t)n, s->fp);
       }
@@ -2104,8 +2106,16 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_HASH_HMAC: {
       PStr *algo = to_str(deref(&args[0]));
-      if (strcasecmp(algo->s, "md5") && strcasecmp(algo->s, "sha1") && strcasecmp(algo->s, "sha256"))
-        fatalf("ValueError", "hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm");
+      if (strcasecmp(algo->s, "md5") && strcasecmp(algo->s, "sha1") && strcasecmp(algo->s, "sha256")) {
+        const EVP_MD *md = php_md(algo->s);
+        if (!md) fatalf("ValueError", "hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm");
+        PStr *key = to_str(deref(&args[2])), *data = to_str(deref(&args[1]));
+        unsigned char out[EVP_MAX_MD_SIZE];
+        unsigned int ol = 0;
+        HMAC(md, key->s, (int)key->len, (const unsigned char *)data->s, (size_t)data->len, out, &ol);
+        digest_result(r, out, (int)ol, nargs > 3 && phprt_truthy(&args[3]));
+        return 1;
+      }
       unsigned char d[32];
       int n;
       hmac(algo->s, to_str(deref(&args[2])), to_str(deref(&args[1])), d, &n);

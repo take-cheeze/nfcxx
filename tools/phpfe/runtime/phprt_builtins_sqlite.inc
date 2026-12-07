@@ -17,6 +17,10 @@
  *   readonly(stmt)                 -> whether the statement changes nothing
  *   error(db)                      -> [code, message]
  *   changes(db), last_id(db), autocommit(db), version(), busy_timeout(db, ms)
+ *   function(db, name, callable, nargs, flags), aggregate(db, name, step, final, nargs), collation(db, name, callable)
+ *                                  -> whether SQLite took it (PDO::sqliteCreateFunction and the like)
+ * A PHP callback runs inside SQLite, so an exception must not unwind through it: the trampolines catch it, keep it
+ * (sq_pending) and fail the SQL function; exec and step throw it again once SQLite has returned, as php does.
  */
 #include <sqlite3.h>
 
@@ -58,6 +62,126 @@ static void sq_column(PV *dst, sqlite3_stmt *st, int i) {
     }
   }
 }
+
+/* ---- PHP callbacks as SQL functions */
+typedef struct {
+  PV fn, fin; /* the callable; for an aggregate, the step and the finalize callables */
+} SqFn;
+typedef struct { /* an aggregate's state for one group (sqlite3_aggregate_context) */
+  PV *acc;
+  int64_t rows;
+} SqAgg;
+
+static PV sq_pending;
+static int sq_has_pending;
+
+static void sq_value(PV *dst, sqlite3_value *v) {
+  switch (sqlite3_value_type(v)) {
+    case SQLITE_INTEGER: set_long(dst, sqlite3_value_int64(v)); break;
+    case SQLITE_FLOAT: set_double(dst, sqlite3_value_double(v)); break;
+    case SQLITE_NULL: set_null(dst); break;
+    case SQLITE_BLOB: set_pstr(dst, new_str(sqlite3_value_blob(v), sqlite3_value_bytes(v))); break;
+    default: set_pstr(dst, new_str((const char *)sqlite3_value_text(v), sqlite3_value_bytes(v)));
+  }
+}
+
+/* The callback's return value as php gives it to SQLite: null, an integer, a float, else the value as a string. */
+static void sq_result(sqlite3_context *ctx, const PV *v) {
+  v = deref(v);
+  switch (v->tag) {
+    case PHP_NULL: case PHP_UNDEF: sqlite3_result_null(ctx); break;
+    case PHP_LONG: sqlite3_result_int64(ctx, v->v); break;
+    case PHP_DOUBLE: sqlite3_result_double(ctx, get_double(v)); break;
+    default: {
+      PStr *s = to_str(v);
+      sqlite3_result_text64(ctx, s->s, (sqlite3_uint64)s->len, SQLITE_TRANSIENT, SQLITE_UTF8);
+    }
+  }
+}
+
+/* Calls FN(ARGS); 0 when it threw (the exception kept in sq_pending, the first one if several). */
+static int sq_invoke(const PV *fn, PV *ret, PV *args, int n) {
+  if (setjmp(*(jmp_buf *)phprt_try_push()) != 0) {
+    PV e = {0};
+    phprt_exc_take(&e);
+    if (!sq_has_pending) {
+      sq_pending = e;
+      sq_has_pending = 1;
+    }
+    return 0;
+  }
+  PCall c;
+  phprt_resolve_callable(&c, fn);
+  memset(ret, 0, sizeof *ret);
+  phprt_call(&c, ret, args, n);
+  phprt_try_pop();
+  return 1;
+}
+
+/* After SQLite returned: the exception a callback threw, thrown now. */
+static void sq_rethrow(void) {
+  if (!sq_has_pending) return;
+  PV e = sq_pending;
+  sq_has_pending = 0;
+  memset(&sq_pending, 0, sizeof sq_pending);
+  phprt_rethrow(&e);
+}
+
+static PV *sq_args(int lead, int argc, sqlite3_value **argv) {
+  PV *a = xalloc(sizeof(PV) * (size_t)(lead + argc + 1));
+  memset(a, 0, sizeof(PV) * (size_t)(lead + argc + 1));
+  for (int i = 0; i < argc; i++) sq_value(&a[lead + i], argv[i]);
+  return a;
+}
+
+static void sq_func(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  SqFn *f = sqlite3_user_data(ctx);
+  PV *a = sq_args(0, argc, argv), ret;
+  if (sq_invoke(&f->fn, &ret, a, argc)) sq_result(ctx, &ret);
+  else sqlite3_result_error(ctx, "PHP callback threw an exception", -1);
+  free(a);
+}
+
+static void sq_agg_step(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  SqFn *f = sqlite3_user_data(ctx);
+  SqAgg *g = sqlite3_aggregate_context(ctx, sizeof(SqAgg));
+  if (!g) { sqlite3_result_error_nomem(ctx); return; }
+  if (!g->acc) {
+    g->acc = xalloc(sizeof(PV));
+    memset(g->acc, 0, sizeof(PV));
+    set_null(g->acc);
+  }
+  PV *a = sq_args(2, argc, argv), ret;
+  a[0] = pv_copy(g->acc);
+  set_long(&a[1], ++g->rows);
+  if (sq_invoke(&f->fn, &ret, a, argc + 2)) *g->acc = pv_copy(deref(&ret));
+  else sqlite3_result_error(ctx, "PHP callback threw an exception", -1);
+  free(a);
+}
+
+static void sq_agg_final(sqlite3_context *ctx) {
+  SqFn *f = sqlite3_user_data(ctx);
+  SqAgg *g = sqlite3_aggregate_context(ctx, 0);
+  PV a[2] = {{0}}, ret;
+  if (g && g->acc) a[0] = pv_copy(g->acc);
+  else set_null(&a[0]);
+  set_long(&a[1], (g ? g->rows : 0) + 1);
+  if (sq_invoke(&f->fin, &ret, a, 2)) sq_result(ctx, &ret);
+  else sqlite3_result_error(ctx, "PHP callback threw an exception", -1);
+  if (g && g->acc) free(g->acc);
+}
+
+static int sq_collate(void *p, int na, const void *sa, int nb, const void *sb) {
+  SqFn *f = p;
+  PV a[2] = {{0}}, ret;
+  set_pstr(&a[0], new_str(sa, na));
+  set_pstr(&a[1], new_str(sb, nb));
+  if (!sq_invoke(&f->fn, &ret, a, 2)) return 0;
+  int64_t c = get_long(deref(&ret));
+  return c < 0 ? -1 : c > 0;
+}
+
+static void sq_fn_free(void *p) { free(p); }
 
 static int sqlite_builtin(PV *r, PV *args, int nargs) {
   PStr *op = to_str(deref(&args[0]));
@@ -110,6 +234,7 @@ static int sqlite_builtin(PV *r, PV *args, int nargs) {
     sqlite3 *db = sq_db(ARG(1));
     PStr *sql = to_str(ARG(2));
     set_bool(r, sqlite3_exec(db, sql->s, NULL, NULL, NULL) == SQLITE_OK);
+    sq_rethrow();
     return 1;
   }
   if (!strcmp(o, "error")) {
@@ -163,6 +288,10 @@ static int sqlite_builtin(PV *r, PV *args, int nargs) {
   if (!strcmp(o, "step")) {
     sqlite3_stmt *st = sq_stmt(ARG(1));
     int rc = sqlite3_step(st);
+    if (sq_has_pending) {
+      sqlite3_reset(st);
+      sq_rethrow();
+    }
     if (rc == SQLITE_DONE) {
       set_null(r);
     } else if (rc == SQLITE_ROW) {
@@ -206,6 +335,27 @@ static int sqlite_builtin(PV *r, PV *args, int nargs) {
       }
     }
     set_parr(r, a);
+    return 1;
+  }
+  if (!strcmp(o, "function") || !strcmp(o, "aggregate") || !strcmp(o, "collation")) {
+    sqlite3 *db = sq_db(ARG(1));
+    PStr *name = to_str(ARG(2));
+    SqFn *f = xalloc(sizeof *f);
+    memset(f, 0, sizeof *f);
+    f->fn = pv_copy(ARG(3));
+    int rc;
+    if (o[0] == 'c') {
+      rc = sqlite3_create_collation_v2(db, name->s, SQLITE_UTF8, f, sq_collate, sq_fn_free);
+    } else if (o[0] == 'f') {
+      int n = nargs > 4 ? (int)get_long(ARG(4)) : -1;
+      int flags = nargs > 5 ? (int)get_long(ARG(5)) : 0;
+      rc = sqlite3_create_function_v2(db, name->s, n, SQLITE_UTF8 | flags, f, sq_func, NULL, NULL, sq_fn_free);
+    } else {
+      f->fin = pv_copy(ARG(4));
+      int n = nargs > 5 ? (int)get_long(ARG(5)) : -1;
+      rc = sqlite3_create_function_v2(db, name->s, n, SQLITE_UTF8, f, NULL, sq_agg_step, sq_agg_final, sq_fn_free);
+    }
+    set_bool(r, rc == SQLITE_OK);
     return 1;
   }
   if (!strcmp(o, "params")) { set_long(r, sqlite3_bind_parameter_count(sq_stmt(ARG(1)))); return 1; }
