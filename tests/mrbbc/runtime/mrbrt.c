@@ -21148,6 +21148,28 @@ void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
 #endif
 }
 
+/* Kernel#__dir__: canonicalized directory of the NUL-terminated source filename, falling back to File.dirname when
+ * realpath is unavailable or fails. */
+void mrbbc_kernel_dir(MV *dst, const char *file, long len) {
+  MV s = new_str_enc(MRBBC_ENC_UTF8, file, len);
+  file_dirname(dst, str_of(&s), 1);
+#if MRBBC_HAS_CLOCK_GETTIME
+  {
+    const MStr *d = str_of(dst);
+    char *tmp = (char *)malloc((size_t)d->len + 1);
+    if (tmp != NULL) {
+      char resolved[PATH_MAX];
+      memcpy(tmp, d->p, (size_t)d->len);
+      tmp[d->len] = '\0';
+      if (realpath(tmp, resolved) != NULL) {
+        *dst = new_str_enc(MRBBC_ENC_UTF8, resolved, (long)strlen(resolved));
+      }
+      free(tmp);
+    }
+  }
+#endif
+}
+
 /* A send whose receiver is a constant the program never defines: its GETCONST raised NameError before it in a closed world,
  * unless the runtime has the constant (a core or host class), whose method of the name the lowering did not lower. */
 /* The singleton methods of CRuby 4.0's File, Dir, IO and FileUtils (and Object's, which a class answers), space-separated

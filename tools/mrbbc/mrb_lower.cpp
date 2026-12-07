@@ -165,6 +165,7 @@ std::string lbl(std::size_t pc) { return "\"pc" + std::to_string(pc) + "\""; }
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
   std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
+  const std::vector<std::string> *dbg_filenames = nullptr;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   int ivar_ics = 0;                              // the inline-cache cells of the ivar sites (ivar_ic)
@@ -6604,6 +6605,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_kernel_sleep\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
+        // Kernel#__dir__: directory of the enclosing file from the DBG table (nil when compiled without -g or from -e/-)
+        if (name == "__dir__" && sh.defined.count(name) == 0 && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
+          std::string fn;
+          if (irep.has_dbg && !irep.dbg_files.empty()) {
+            std::uint16_t idx = irep.dbg_files.front().name_idx;
+            for (const auto &d : irep.dbg_files) {
+              if (d.start_pos <= in.pc) idx = d.name_idx;
+            }
+            if (sh.dbg_filenames && idx < sh.dbg_filenames->size()) fn = (*sh.dbg_filenames)[idx];
+          }
+          if (fn.empty() || fn == "-" || fn == "(eval)" || fn == "(string)" || fn == "-e") {
+            store_tag(c, c.reg(x[0]), kTagNil);
+          } else {
+            c.line("(eval (call void &\"mrbbc_kernel_dir\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, fn) +
+                   "\" (const long " + num(static_cast<long>(fn.size())) + ")))");
+          }
+          break;
+        }
         // Kernel#Complex of one or two numbers (mrbbc_kernel_complex)
         if (name == "Complex" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -7872,6 +7891,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   } reset;
   g_report = &out;
   Shared sh;
+  sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
@@ -7902,6 +7922,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_pointer_bytes = options.pointer_bytes;
   const mrb::Irep &root = module.root;
   Shared sh;
+  sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);

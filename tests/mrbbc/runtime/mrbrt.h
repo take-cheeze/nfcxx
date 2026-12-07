@@ -774,6 +774,8 @@ void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc);
 /* Kernel#sleep(seconds): argv[1] is the time, an Integer or a Float; the value is the whole seconds slept (mruby's) */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc);
+/* Kernel#__dir__: canonicalized directory of the NUL-terminated source filename, or nil */
+void mrbbc_kernel_dir(MV *dst, const char *file, long len);
 void mrbbc_ary_to_h(MV *dst, const MV *recv);
 void mrbbc_any(MV *dst, const MV *recv);
 /* recv.call(args) on a block or lambda: argv[0] is the receiver, argv[1..argc] the arguments */
