@@ -401,7 +401,6 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       set_long(r, phprt_silence ? (old & 4437) : old); /* under @, only the fatal levels */
       return 1;
     }
-    case B_INI_SET:
     case B_MAIL: {
       /* php's mail() on Unix: the message into the sendmail_path command (its exit status says whether it took it) */
       PStr *to = to_str(deref(&args[0])), *subj = to_str(deref(&args[1])), *msg = to_str(deref(&args[2]));
@@ -457,6 +456,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       set_bool(r, st != -1 && WIFEXITED(st) && (WEXITSTATUS(st) == 0 || WEXITSTATUS(st) == 75));
       return 1;
     }
+    case B_INI_SET:
     case B_INI_GET: {
       PStr *k = to_str(deref(&args[0]));
       if (!ini) ini = new_arr(8);
