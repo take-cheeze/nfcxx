@@ -1,0 +1,1 @@
+bc2cpp: in a world where nothing asks whether an ivar is defined (no `instance_variables`, `instance_variable_defined?`, `defined?(@x)`, `remove_instance_variable` or `Marshal.dump`), embedded ivar slots start as nil instead of undef, so every read is the bare field (UNSET_NIL; `BC2CPP_UNSET_NIL=0` restores the undef tests).
