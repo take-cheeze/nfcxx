@@ -217,6 +217,8 @@ class CodeGen
     class_name = straight_line_constant_name(irep, idx, reg)
     return nil unless class_name && UniqueClassNames.table&.value?(class_name)
     return nil if (@registry[name] || []).any? { |definition| definition.owner == "#{class_name}.singleton" }
+    # FIBER_FREE_PLAIN: Fiber's functions are the fiber runtime's, which is not emitted.
+    return nil if class_name == 'Fiber' && fiber_free_plain?
 
     NativeSingletons.c_function(class_name, name)
   end

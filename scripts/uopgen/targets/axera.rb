@@ -1,0 +1,670 @@
+# frozen_string_literal: true
+# Axera AX650 NPU codegen in Ruby, consuming UopGen::Graph (nfcuop::graph_json).
+#
+# Ports the Pulsar-free AX650 codegen components from onnx-simplifier/scripts/axera/:
+#   - ScheduleIR graph partitioning & 64-byte aligned arena planning (schedule_ir.py, graph_generator.py)
+#   - Per-channel symmetric INT8 & llm_build weight quantization (emitter.py)
+#   - DMA tile-table & Q15 scale-ratio predictors (dma_tile_predict.py, add_tile_predict.py,
+#     elementwise_two_input_tile_predict.py, transpose_tiled_params.py)
+#   - TENG float32 register scale encoding (elementwise_scale_emit.py)
+#   - MCode short-unit LZ77 codec, FlatBuffers manifest parser/validator, and MCodeProgram builder
+#     (short_unit_codec.py, mcode.py, mcode_builder.py)
+require "json"
+require_relative "../graph"
+
+module UopGen
+  module Axera
+    class Error < StandardError; end
+
+    DTYPE_BYTES = {
+      "bool" => 1, "int8" => 1, "int32" => 4, "float32" => 4, "int64" => 8, "float64" => 8
+    }.freeze
+
+    ONNX_ELEM_TYPE = {
+      "float32" => 1, "int8" => 3, "int32" => 6, "int64" => 7, "bool" => 9, "float64" => 11
+    }.freeze
+
+    # Reproduces CPython 3's `list(set(values))` iteration order for non-negative integer keys.
+    def self.cpython_set_order(values)
+      cap = 8
+      tab = Array.new(cap)
+      used = 0
+
+      insert_into = lambda do |t, mask, key|
+        i = key & mask
+        perturb = key
+        loop do
+          if t[i].nil?
+            t[i] = key
+            return true
+          end
+          return false if t[i] == key
+          if i + 9 <= mask
+            (1..9).each do |j|
+              if t[i + j].nil?
+                t[i + j] = key
+                return true
+              end
+              return false if t[i + j] == key
+            end
+          end
+          perturb >>= 5
+          i = (i * 5 + 1 + perturb) & mask
+        end
+      end
+
+      values.each do |key|
+        used += 1 if insert_into.call(tab, cap - 1, key)
+        if used * 5 >= cap * 3
+          target = used > 50_000 ? used * 2 : used * 4
+          new_cap = cap
+          new_cap <<= 1 while new_cap <= target
+          next_tab = Array.new(new_cap)
+          tab.each { |k| insert_into.call(next_tab, new_cap - 1, k) unless k.nil? }
+          tab = next_tab
+          cap = new_cap
+        end
+      end
+
+      tab.compact
+    end
+
+    def self.validate_static_shape!(shape, what)
+      raise Error, "plan_axera: scalar/empty shape unsupported for #{what}" if shape.empty?
+      shape.each { |d| raise Error, "plan_axera: non-positive dim for #{what}" if d <= 0 }
+    end
+
+    def self.classify_chain(node, real)
+      case node.op
+      when "NEG" then "Neg"
+      when "SQRT" then "Sqrt"
+      when "ADD" then "Add"
+      when "SUB" then "Sub"
+      when "MUL" then "Mul"
+      when "FDIV" then "Div"
+      when "MAX"
+        node.src.any? { |s| s.op == "CONST" && s.value == 0 } ? "Relu" : "Max"
+      when "CMPLT" then "Less"
+      when "REDUCE_SUM"
+        (node.src[0].op == "MUL" && !real[node.src[0]]) ? "MatMul" : "ReduceSum"
+      when "REDUCE_MAX" then "ReduceMax"
+      when "RESHAPE" then "Reshape"
+      when "PERMUTE" then "Transpose"
+      when "SHRINK" then "Slice"
+      when "PAD" then "Pad"
+      when "FLIP" then "Flip"
+      when "CAST" then "Cast"
+      when "WHERE" then "Where"
+      else
+        raise Error, "plan_axera: unsupported op #{node.op}"
+      end
+    end
+
+    # First-fit 64-byte aligned arena allocator by descending size, matching schedule_ir.py / nfcuop_arena.
+    def self.plan_arena(tensors, align = 64)
+      sorted = tensors.sort_by { |t| [-t[:nbytes], t[:name]] }
+      placed = []
+      offsets = {}
+      max_end = 0
+      sorted.each do |t|
+        sz = ((t[:nbytes] + align - 1) / align) * align
+        sz = align if sz < 1
+        overlapping = placed.select { |p| !(p[:last_kernel] < t[:first_kernel] || t[:last_kernel] < p[:first_kernel]) }
+                            .sort_by { |p| p[:offset] }
+        cand = 0
+        overlapping.each do |p|
+          break if cand + sz <= p[:offset]
+          cand = p[:offset] + p[:aligned] if p[:offset] + p[:aligned] > cand
+        end
+        offsets[t[:name]] = cand
+        placed << t.merge(offset: cand, aligned: sz)
+        max_end = cand + sz if cand + sz > max_end
+      end
+      [offsets, max_end]
+    end
+
+    # Plans an AX650 ScheduleIR hash (schema_version: 1) from a UopGen::Graph.
+    def self.plan(graph)
+      raise Error, "plan_axera: no outputs" if graph.roots.empty?
+
+      uses = Hash.new(0)
+      graph.nodes.each { |u| u.src.each { |s| uses[s] += 1 } }
+      is_root = {}
+      graph.roots.each do |r|
+        is_root[r] = true
+        uses[r] += 1
+      end
+
+      vars = {}
+      graph.nodes.each do |u|
+        next unless u.op == "VAR"
+        validate_static_shape!(u.shape, "Var #{u.name}")
+        if vars[u.name] && vars[u.name] != u
+          raise Error, "plan_axera: two variables named #{u.name} differ"
+        end
+        vars[u.name] = u
+      end
+
+      real = {}
+      graph.nodes.each do |u|
+        next if u.op == "CONST" || u.op == "VAR"
+        if is_root[u] || UopGen::REDUCE.include?(u.op) || UopGen::MOVEMENT.include?(u.op) || uses[u] > 1
+          real[u] = true
+        elsif u.op == "MUL" && uses[u] == 1 && graph.nodes.any? { |c| c.op == "REDUCE_SUM" && c.src[0] == u }
+          next
+        else
+          real[u] = true
+        end
+      end
+
+      tensor_name = {}
+      buffers = {}
+      inputs = []
+      outputs = []
+      input_names = {}
+      output_names = {}
+
+      vars.keys.sort.each do |nm|
+        v = vars[nm]
+        nb = UopGen.numel(v.shape) * DTYPE_BYTES.fetch(v.dtype)
+        spec = { name: nm, shape: v.shape, elem_type: ONNX_ELEM_TYPE.fetch(v.dtype), kind: "input", nbytes: nb }
+        inputs << spec
+        buffers[nm] = spec
+        input_names[nm] = true
+        tensor_name[v] = nm
+      end
+
+      graph.roots.each_with_index do |r, i|
+        validate_static_shape!(r.shape, "output")
+        oname = "out_#{i}"
+        nb = UopGen.numel(r.shape) * DTYPE_BYTES.fetch(r.dtype)
+        spec = { name: oname, shape: r.shape, elem_type: ONNX_ELEM_TYPE.fetch(r.dtype), kind: "output", nbytes: nb }
+        outputs << spec
+        unless tensor_name[r]
+          tensor_name[r] = oname
+          buffers[oname] = spec
+          output_names[oname] = true
+        end
+      end
+
+      t_idx = 0
+      graph.nodes.each do |u|
+        next unless real[u] && !tensor_name[u]
+        validate_static_shape!(u.shape, u.op)
+        nm = "t_#{t_idx}"
+        t_idx += 1
+        nb = UopGen.numel(u.shape) * DTYPE_BYTES.fetch(u.dtype)
+        tensor_name[u] = nm
+        buffers[nm] = { name: nm, shape: u.shape, elem_type: ONNX_ELEM_TYPE.fetch(u.dtype), kind: "intermediate", nbytes: nb }
+      end
+
+      kernels = []
+      deps = []
+      producer_kernel = {}
+      k_idx = 0
+      graph.nodes.each do |u|
+        next unless real[u]
+        validate_static_shape!(u.shape, u.op)
+        chain = classify_chain(u, real)
+        if %w[Add Sub Mul Div].include?(chain)
+          if u.src[0].op == "CONST" || u.src[1].op == "CONST"
+            raise Error, "plan_axera: #{chain} requires two live inputs (constant operand refused)"
+          end
+          if u.src[0].shape != u.src[1].shape
+            raise Error, "plan_axera: #{chain} requires matching input shapes (broadcast refused)"
+          end
+        end
+
+        srcs = chain == "MatMul" ? [u.src[0].src[0], u.src[0].src[1]] : u.src
+        k_inputs = srcs.reject { |s| s.op == "CONST" }.map { |s| tensor_name.fetch(s) }
+        kname = "k_#{k_idx}_#{chain}"
+        k_idx += 1
+        out_name = tensor_name.fetch(u)
+        kernels << { name: kname, chain: chain, inputs: k_inputs, output: out_name, template: chain }
+        k_inputs.each { |in_nm| deps << [producer_kernel[in_nm], kname] if producer_kernel[in_nm] }
+        producer_kernel[out_name] = kname
+      end
+
+      prod_idx = {}
+      use_idx = Hash.new { |h, k| h[k] = [] }
+      kernels.each_with_index do |k, i|
+        prod_idx[k[:output]] = i
+        k[:inputs].each { |in_nm| use_idx[in_nm] << i }
+      end
+
+      to_place = []
+      buffers.each do |nm, bs|
+        if input_names[nm]
+          first = 0
+          last = use_idx[nm].empty? ? 0 : use_idx[nm].last
+        elsif prod_idx[nm]
+          first = prod_idx[nm]
+          last = output_names[nm] ? [kernels.size - 1, 0].max : (use_idx[nm].empty? ? first : use_idx[nm].last)
+        else
+          next
+        end
+        to_place << { name: nm, nbytes: bs[:nbytes], first_kernel: first, last_kernel: last }
+      end
+
+      offsets, mem_size = plan_arena(to_place, 64)
+      allocations = to_place.map do |t|
+        aligned = ((t[:nbytes] + 63) / 64) * 64
+        aligned = 64 if aligned < 1
+        { name: t[:name], offset: offsets.fetch(t[:name]), nbytes: aligned,
+          first_kernel: t[:first_kernel], last_kernel: t[:last_kernel] }
+      end
+
+      {
+        schema_version: 1,
+        inputs: inputs,
+        outputs: outputs,
+        kernels: kernels,
+        dependencies: deps,
+        allocations: allocations,
+        memory_size: mem_size
+      }
+    end
+
+    # Per-output-channel symmetric INT8 quantization (emitter.py: codes_of), offset by +128.
+    def self.codes_of(weights, out_channels)
+      raise Error, "codes_of: invalid out_channels" if out_channels <= 0 || (weights.size % out_channels) != 0
+      inner = weights.size / out_channels
+      out = Array.new(weights.size)
+      out_channels.times do |c|
+        base = c * inner
+        peak = 0.0
+        inner.times { |j| v = weights[base + j].abs; peak = v if v > peak }
+        step = peak == 0.0 ? 1.0 : peak / 127.5
+        inner.times do |j|
+          q = (weights[base + j] / step).round(half: :even)
+          q = -128 if q < -128
+          q = 127 if q > 127
+          out[base + j] = q + 128
+        end
+      end
+      out
+    end
+
+    # pulsar2 llm_build INT8 quantization (emitter.py: llm_codes_of).
+    def self.llm_codes_of(weights, rows, cols)
+      raise Error, "llm_codes_of: invalid shape" if rows <= 0 || cols <= 0 || weights.size != rows * cols
+      out = Array.new(weights.size)
+      rows.times do |r|
+        base = r * cols
+        argmax = 0
+        best = weights[base].abs
+        (1...cols).each do |c|
+          a = weights[base + c].abs
+          if a > best
+            best = a
+            argmax = c
+          end
+        end
+        scale = -weights[base + argmax] / 128.0
+        cols.times do |c|
+          q = (weights[base + c] / scale + 0.5).floor + 128
+          q = 0 if q < 0
+          q = 255 if q > 255
+          out[base + c] = q
+        end
+      end
+      out
+    end
+
+    # Single-input elementwise DMA tile words (dma_tile_predict.py).
+    def self.relu_tile_words(nchw, elem_bytes = 4)
+      raise Error, "relu_tile_words: only decoded for rank-4 NCHW tensors" unless nchw.size == 4
+      n, c, h, w = nchw
+      raise Error, "relu_tile_words: non-positive dim" if n <= 0 || c <= 0 || h <= 0 || w <= 0
+      raise Error, "relu_tile_words: C=1 tensors fold a different axis; not decoded" if c == 1
+      raise Error, "relu_tile_words: batch is not a power of two" if n > 1 && (n & (n - 1)) != 0
+      return Array.new(10, 0) if n * c * h * w * elem_bytes <= 262_144
+
+      length = n * c
+      row = h * w
+      entries = 4
+      chunk = 0
+      loop do
+        chunk = (length + entries - 1) / entries
+        break if chunk * row * elem_bytes <= 524_288 || entries >= length
+        entries *= 2
+      end
+      raise Error, "relu_tile_words: N*C does not divide evenly by required entry count" unless (length % entries).zero?
+
+      stride = chunk * row * elem_bytes
+      offsets = cpython_set_order((0...entries).map { |k| k * stride })
+      offsets * 10
+    end
+
+    # Two-input elementwise npu_params bytes (add_tile_predict.py, elementwise_two_input_tile_predict.py).
+    def self.two_input_params(op, nchw, x_scale, z_scale, y_scale, elem_bytes = 4)
+      is_add_sub = %w[Add Sub].include?(op)
+      is_mul_div = %w[Mul Div].include?(op)
+      raise Error, "two_input_params: unknown op #{op}" unless is_add_sub || is_mul_div
+      raise Error, "two_input_params: only decoded for rank-4 NCHW tensors" unless nchw.size == 4
+      raise Error, "two_input_params: N*C >= 2048 splits into undecoded read/write mix" if nchw[0] * nchw[1] >= 2048
+
+      out = +""
+      if is_add_sub
+        qx = (x_scale.to_f / y_scale.to_f * 32_768.0).round(half: :even) & 0xFFFF
+        qz = (z_scale.to_f / y_scale.to_f * 32_768.0).round(half: :even) & 0xFFFF
+        out << [qx].pack("v")
+        out << [qz].pack("v") if qx != qz
+      end
+      relu = relu_tile_words(nchw, elem_bytes)
+      cycle = relu[0, relu.size / 10]
+      15.times { out << cycle.pack("V*") }
+      out.b
+    end
+
+    # TENG float32 register bytes for Relu / Sqrt (elementwise_scale_emit.py).
+    def self.teng_floats(op, x_scale, y_scale = x_scale)
+      raise Error, "teng_floats: x_scale must be positive finite" unless x_scale > 0 && x_scale.finite?
+      case op
+      when "Relu"
+        [1.0 / x_scale, x_scale].pack("e2").b
+      when "Sqrt"
+        raise Error, "teng_floats: y_scale must be positive finite" unless y_scale > 0 && y_scale.finite?
+        vals = [1.0 / x_scale, x_scale]
+        vals << y_scale if x_scale != y_scale
+        vals.pack("e*").b
+      else
+        raise Error, "teng_floats: unsupported op #{op}"
+      end
+    end
+
+    # Tiled Transpose npu_params uint32 words (transpose_tiled_params.py).
+    def self.transpose_tile_words(r, c, elem_bytes = 4)
+      raise Error, "transpose_tile_words: non-positive dim" if r <= 0 || c <= 0 || elem_bytes <= 0
+      return Array.new(10, 0) if elem_bytes * r * c <= 65_536
+
+      if (c % 8) != 0
+        raise Error, "transpose_tile_words: R-tiled plan requires 4-byte elements" unless elem_bytes == 4
+        raise Error, "transpose_tile_words: R-tiled plan requires R % 8 == 0 and 8 < C <= 644" if (r % 8) != 0 || c <= 8 || c > 644
+        tr = [8, ((r / 4) / 8) * 8].max
+        raise Error, "transpose_tile_words: row tile too large" if tr * c > 15_680
+        k = (r + tr - 1) / tr
+        src = (0...k).map { |i| i * tr * 4 * c }
+        dst = (0...k).map { |i| i * tr * 4 }
+        return (cpython_set_order(src) + cpython_set_order(dst)) * 5
+      end
+
+      pad = 1
+      pad <<= 1 while pad < elem_bytes
+      tc = [8, ((c / 4) / 8) * 8].max
+      k = 0
+      m = 1
+      if r * tc * pad <= 131_072
+        k = (c + tc - 1) / tc
+      else
+        raise Error, "transpose_tile_words: multi-chunk plans require C power of two >= 32" if c < 32 || (c & (c - 1)) != 0
+        found = false
+        until found
+          (1..3).each do |cand_m|
+            rr = (r + cand_m - 1) / cand_m
+            if rr * tc * pad <= 131_072
+              k = c / tc
+              m = cand_m
+              found = true
+              break
+            end
+          end
+          unless found
+            raise Error, "transpose_tile_words: more than three row chunks not decoded" if tc == 8
+            tc /= 2
+          end
+        end
+      end
+      raise Error, "transpose_tile_words: row chunking only validated for 4-byte elements" if elem_bytes != 4 && m > 1
+
+      rr = (r + m - 1) / m
+      src = []
+      dst = []
+      k.times do |j|
+        m.times { |i| src << (i * rr * elem_bytes * c + j * tc * elem_bytes) }
+        dst << (j * tc * elem_bytes * r)
+      end
+      (cpython_set_order(src) + cpython_set_order(dst)) * 5
+    end
+
+    # Short-unit LZ77 decode (short_unit_codec.py: decode).
+    def self.short_unit_decode(stream)
+      s = stream.b
+      out = +"".b
+      i = 0
+      n = s.bytesize
+      while i < n
+        t = s.getbyte(i)
+        if t < 0x80
+          j = i + 1 + t + 1
+          raise Error, "short_unit_decode: literal run overruns stream" if j > n
+          out << s.byteslice(i + 1, t + 1)
+          i = j
+          next
+        end
+        raise Error, "short_unit_decode: truncated back-reference" if i + 1 >= n
+        length = (t & 0x1F) + 3
+        off = (s.getbyte(i + 1) << 2) | ((t >> 5) & 3)
+        i += 2
+        if (t & 0x1F) == 0x1F
+          raise Error, "short_unit_decode: missing length extension" if i >= n
+          length += s.getbyte(i)
+          i += 1
+        end
+        raise Error, "short_unit_decode: invalid offset" if off <= 0 || off > out.bytesize
+        start = out.bytesize - off
+        length.times { |k| out << out.getbyte(start + k) }
+      end
+      out
+    end
+
+    # Short-unit LZ77 encode within Pulsar2's native envelope (short_unit_codec.py: encode).
+    def self.short_unit_encode(raw)
+      r = raw.b
+      n = r.bytesize
+      out = +"".b
+      lit = +"".b
+      chains = Hash.new { |h, k| h[k] = [] }
+      flush_lit = lambda do
+        k = 0
+        while k < lit.bytesize
+          chunk = [128, lit.bytesize - k].min
+          out << (chunk - 1)
+          out << lit.byteslice(k, chunk)
+          k += chunk
+        end
+        lit.clear
+      end
+
+      i = 0
+      while i < n
+        best_len = 0
+        best_off = 0
+        if i + 4 <= n
+          chains[r.byteslice(i, 4)].reverse_each do |p|
+            off = i - p
+            next if off < 25
+            break if off > 1023
+            limit = [289, n - i, off].min
+            len = 4
+            len += 1 while len < limit && r.getbyte(p + len) == r.getbyte(i + len)
+            best_len, best_off = len, off if len > best_len
+          end
+        end
+        best_len = [best_len, n - 12 - i].min
+        step = best_len >= 4 ? best_len : 1
+        (i...(i + step)).each { |p| chains[r.byteslice(p, 4)] << p if p + 4 <= n }
+        if step > 1
+          flush_lit.call
+          hi = (best_off & 3) << 5
+          if best_len <= 33
+            out << (0x80 | hi | (best_len - 3)) << (best_off >> 2)
+          else
+            out << (0x80 | hi | 0x1F) << (best_off >> 2) << (best_len - 34)
+          end
+        else
+          lit << r.getbyte(i)
+        end
+        i += step
+      end
+      flush_lit.call
+      out
+    end
+
+    # FlatBuffers MCode tail-table manifest parser & validator (mcode.py).
+    def self.parse_tables_at(mc, vec)
+      return nil if vec + 4 > mc.bytesize
+      n = mc.byteslice(vec, 4).unpack1("V")
+      return nil if n < 1 || n > 64 || vec + 4 + 4 * n > mc.bytesize
+      tables = []
+      n.times do |k|
+        p = vec + 4 + 4 * k
+        rel = mc.byteslice(p, 4).unpack1("V")
+        tpos = p + rel
+        return nil if tpos + 4 > mc.bytesize
+        voff = mc.byteslice(tpos, 4).unpack1("l<")
+        vt = tpos - voff
+        return nil if vt < 0 || vt + 4 > mc.bytesize
+        vsz, tsz = mc.byteslice(vt, 4).unpack("v2")
+        return nil if vsz < 4 || vt + vsz > mc.bytesize || tpos + tsz > mc.bytesize
+        fields = {}
+        ((vsz - 4) / 2).times do |f|
+          foff = mc.byteslice(vt + 4 + 2 * f, 2).unpack1("v")
+          next if foff.zero?
+          return nil if tpos + foff + 2 > mc.bytesize
+          fields[f] = (foff + 4 <= tsz && tpos + foff + 4 <= mc.bytesize) ?
+            mc.byteslice(tpos + foff, 4).unpack1("V") : mc.byteslice(tpos + foff, 2).unpack1("v")
+        end
+        tables << fields
+      end
+      tables
+    end
+
+    def self.find_tail_vector(mc)
+      raise Error, "mcode_parse_manifest: blob too small" if mc.bytesize < 16
+      idx = mc.index("\xA1\x00\x40\x02".b)
+      first_verb = (idx && idx > 0) ? idx : [297, mc.bytesize].min
+      valid_vec = lambda do |t|
+        return false if t + 4 > mc.bytesize - 4
+        n = mc.byteslice(t, 4).unpack1("V")
+        return false if n < 1 || n > 64 || t + 4 + 4 * n > mc.bytesize
+        offs = mc.byteslice(t + 4, 4 * n).unpack("V*")
+        offs.all? { |x| x > 0 && x < 8192 } && offs == offs.sort
+      end
+      (0...(first_verb - 3)).step(4) do |o|
+        t = o + mc.byteslice(o, 4).unpack1("V")
+        return t if t > first_verb && t < mc.bytesize - 8 && valid_vec.call(t)
+      end
+      (0...(mc.bytesize - 64)).step(4) do |o|
+        t = o + mc.byteslice(o, 4).unpack1("V")
+        next unless t > 0 && t < mc.bytesize - 8 && valid_vec.call(t)
+        tables = parse_tables_at(mc, t)
+        next unless tables
+        words = tables.sum { |tb| tb.fetch(2, 0) }
+        pad = t % 8
+        return t if (pad == 0 || pad == 4) && t >= pad + 8 * words
+      end
+      raise Error, "mcode_parse_manifest: no header word points at a tail table vector"
+    end
+
+    def self.mcode_parse_manifest(blob)
+      mc = blob.b
+      vec = find_tail_vector(mc)
+      tables = parse_tables_at(mc, vec) or raise Error, "mcode_parse_manifest: invalid FlatBuffers tables"
+      pad = vec % 8
+      raise Error, "mcode_parse_manifest: tail vector not 4-byte aligned" unless pad == 0 || pad == 4
+      raise Error, "mcode_parse_manifest: non-zero tail padding" unless mc.byteslice(vec - pad, pad) == ("\x00".b * pad)
+      total_bytes = tables.sum { |tb| 8 * tb.fetch(2, 0) }
+      raise Error, "mcode_parse_manifest: segment lengths exceed tail vector" if vec - pad < total_bytes
+      header = vec - pad - total_bytes
+      pos = header
+      segs = tables.reverse.map do |tb|
+        len = 8 * tb.fetch(2, 0)
+        comp = tb.key?(5)
+        s = { offset: pos, length: len, compressed: comp, compressed_len: comp ? tb[5] : 0 }
+        pos += len
+        s
+      end
+      { header_bytes: header, tail_vector: vec, tail_padding: pad, segments: segs }
+    end
+
+    def self.mcode_check_manifest(blob)
+      mc = blob.b
+      bad = []
+      begin
+        m = mcode_parse_manifest(mc)
+      rescue Error => e
+        return ["tail: #{e.message}"]
+      end
+      return ["segments: empty manifest"] if m[:segments].empty?
+      end_off = m[:segments].last[:offset] + m[:segments].last[:length]
+      bad << "segments: do not tile to tail vector" if end_off != m[:tail_vector] - m[:tail_padding]
+      m[:segments].each_with_index do |seg, i|
+        bad << "segment #{i}: length not multiple of 8" unless (seg[:length] % 8).zero?
+        if seg[:offset] < m[:header_bytes] || seg[:offset] + seg[:length] > mc.bytesize
+          bad << "segment #{i}: leaves blob"
+          next
+        end
+        if seg[:compressed]
+          if seg[:compressed_len] > seg[:length]
+            bad << "segment #{i}: compressed_len exceeds segment length"
+            next
+          end
+          if seg[:compressed_len] < 4 || mc.getbyte(seg[:offset]) >= 0x80 ||
+             mc.byteslice(seg[:offset] + 1, 3) != "\xA7\x00\x00".b
+            bad << "segment #{i}: missing compressed a7 00 00 header"
+          end
+          begin
+            raw = short_unit_decode(mc.byteslice(seg[:offset], seg[:compressed_len]))
+            bad << "segment #{i}: decompressed size not multiple of 8" unless (raw.bytesize % 8).zero?
+          rescue Error => e
+            bad << "segment #{i}: short_unit_decode failed: #{e.message}"
+          end
+        elsif seg[:length] >= 3 && mc.byteslice(seg[:offset], 3) != "\xA7\x00\x00".b
+          bad << "segment #{i}: missing uncompressed a7 00 00 header"
+        end
+      end
+      bad
+    end
+
+    # Mutable instruction-record builder (mcode_builder.py: MCodeProgram).
+    class MCodeProgram
+      VERBS6 = [0xA1, 0xA2, 0xA3, 0xA7, 0xA8, 0xA9].freeze
+
+      def initialize
+        @records = []
+      end
+
+      def record_count = @records.size
+
+      def verb(verb, field, bank, operand)
+        raise Error, "unsupported MCode verb" unless VERBS6.include?(verb)
+        op = operand.pack("C*")
+        raise Error, "verb operand must be 3 or 4 bytes" unless [3, 4].include?(op.bytesize)
+        @records << ([verb, 0x00, field, bank].pack("C4") + op)
+        self
+      end
+
+      def short_unit(prefix_width, payload, tag, reg, extra = [])
+        raise Error, "width must be 0..4" unless (0..4).include?(prefix_width)
+        raise Error, "payload length must equal width + 1" unless payload.size == prefix_width + 1
+        raise Error, "tag 0x9f requires 1 extra byte" if tag == 0x9F && extra.size != 1
+        raise Error, "only tag 0x9f supports extra byte" if tag != 0x9F && !extra.empty?
+        @records << ([prefix_width, *payload, tag, reg, *extra].pack("C*"))
+        self
+      end
+
+      def bare(tag, reg)
+        @records << [tag, reg].pack("C2")
+        self
+      end
+
+      def raw(byte)
+        @records << [byte].pack("C")
+        self
+      end
+
+      def encode = @records.join.b
+    end
+  end
+end
