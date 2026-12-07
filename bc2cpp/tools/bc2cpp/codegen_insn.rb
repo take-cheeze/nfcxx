@@ -315,12 +315,14 @@ class CodeGen
     when :ADDI
       d = insn.reg
       lit = BytecodeIR::OperandModel.imm_operand(insn)
+      # FIXNUM_GUARD_BOUNDS (codegen_fixnum_guard_bounds.rb): a guarded result cannot overflow.
+      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), lit, owner_def)
       # FIXNUM_OPERAND_PROOF: the immediate is a Fixnum, so only the destination
       # needs proving.
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, lit)}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('+', d, nil, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('+', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})")
+        integer_arith_tier('+', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})", fits: fits)
       else
         guarded = guarded_game_integer_immediate(:ADD, irep, idx, unshift_proof_reg(d, reg_offset), lit,
                                                  owner_def)
@@ -341,7 +343,7 @@ class CodeGen
         # HEAP_INTEGER_PAIR: OP_MATHI computes any Integer in place, whatever Integer#+ is (here, SUBI and *ILV).
         <<~CPP
           #{guarded_arm}  if (#{BranchHints.likely("mrb_fixnum_p(r#{d})")}) {
-            #{fixnum_exact_tier('+', d, lit)}
+            #{fixnum_exact_tier('+', d, lit, fits: fits)}
           #{integer_arm}} else {
             #{fallback}
           }
@@ -390,10 +392,11 @@ class CodeGen
     when :SUBI
       d = insn.reg
       lit = BytecodeIR::OperandModel.imm_operand(insn)
+      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), -lit, owner_def)
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit)}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('-', d, nil, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('-', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})")
+        integer_arith_tier('-', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})", fits: fits)
       else
         guarded = guarded_game_integer_immediate(:SUB, irep, idx, unshift_proof_reg(d, reg_offset), lit,
                                                  owner_def)
@@ -413,7 +416,7 @@ class CodeGen
                       end
         <<~CPP
           #{guarded_arm}  if (#{BranchHints.likely("mrb_fixnum_p(r#{d})")}) {
-            #{fixnum_exact_tier('-', d, lit)}
+            #{fixnum_exact_tier('-', d, lit, fits: fits)}
           #{integer_arm}} else {
             #{fallback}
           }
@@ -1020,16 +1023,17 @@ class CodeGen
       # `.split.last` would pick it up.
       d = insn.reg
       lit = insn.src_and_literal&.last
+      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), lit, owner_def)
       # FIXNUM_OPERAND_PROOF: as ADDI; rarely provable (a loop back-edge sits
       # between the write and this use).
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, lit)}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('+', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('+', d, nil, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('+', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})")
+        integer_arith_tier('+', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})", fits: fits)
       else
         <<~CPP
           if (#{BranchHints.likely("mrb_fixnum_p(#{RegName[d]})")}) {
-            #{fixnum_exact_tier('+', d, lit)}
+            #{fixnum_exact_tier('+', d, lit, fits: fits)}
           } else if (mrb_integer_p(#{RegName[d]})) {
             #{RegName[d]} = mrb_num_add(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));
           } else {
@@ -1042,14 +1046,15 @@ class CodeGen
       # 1 while ...`.
       d = insn.reg
       lit = insn.src_and_literal&.last
+      fits = lit.is_a?(Integer) && fixnum_guard_fits?(irep, idx, unshift_proof_reg(d, reg_offset), -lit, owner_def)
       if proven_fixnum_operand?(irep, idx, unshift_proof_reg(d, reg_offset), owner_def)
-        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit)}\n"
+        "#{FIXNUM_PROOF_NOTE}  #{fixnum_exact_tier('-', d, lit, fits: fits)}\n"
       elsif integer_operand_pair?('-', d, nil, irep, idx, owner_def, reg_offset)
-        integer_arith_tier('-', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})")
+        integer_arith_tier('-', d, "mrb_fixnum_value(#{lit})", "mrb_fixnum_p(#{RegName[d]})", fits: fits)
       else
         <<~CPP
           if (#{BranchHints.likely("mrb_fixnum_p(#{RegName[d]})")}) {
-            #{fixnum_exact_tier('-', d, lit)}
+            #{fixnum_exact_tier('-', d, lit, fits: fits)}
           } else if (mrb_integer_p(#{RegName[d]})) {
             #{RegName[d]} = mrb_num_sub(M, #{RegName[d]}, mrb_fixnum_value(#{lit}));
           } else {

@@ -33,6 +33,7 @@ module ColdCompact
     mrb_fixnum mrb_integer mrb_float mrb_fixnum_value mrb_bool_value mrb_true_value mrb_false_value mrb_nil_value
     mrb_obj_eq mrb_equal mrb_num_add mrb_num_sub mrb_num_mul mrb_div_int_value mrb_int_value
     BC2CPP_FIXNUM_PAIR_P BC2CPP_FIXNUM_WORD bc2cpp_fixnum_add bc2cpp_fixnum_sub bc2cpp_fixnum_mul
+    bc2cpp_fixnum_add_fits bc2cpp_fixnum_sub_fits
     bc2cpp_num_add_float bc2cpp_num_sub_float bc2cpp_num_mul_float bc2cpp_num_div_float
     bc2cpp_slow_add bc2cpp_slow_add_f bc2cpp_slow_sub bc2cpp_slow_sub_f bc2cpp_slow_mul bc2cpp_slow_mul_f
     bc2cpp_slow_div bc2cpp_slow_div_f bc2cpp_slow_lt bc2cpp_slow_lt_f bc2cpp_slow_le bc2cpp_slow_le_f
@@ -63,6 +64,8 @@ module ColdCompact
   PAIR_TEST = /\ABC2CPP_FIXNUM_PAIR_P\((r\d+), (r\d+)\)\z/
   IMM_TEST = /\Amrb_fixnum_p\((r\d+)\)\z/
   TIER = /\A\s*if \((.*)\) \{ (r\d+) = mrb_num_(add|sub|mul)\(M, (r\d+), ([^;]*)\); \}\n\z/
+  # FIXNUM_GUARD_BOUNDS: a tier with no overflow arm (TaggedFixnum.tier_fits).
+  FITS_TIER = /\A\s*(r\d+) = bc2cpp_fixnum_(add|sub)_fits\((r\d+), ([^;]*)\);\n\z/
 
   # `cond` without the BranchHints wrapper `hint` (BC2CPP_BRANCH_HINTS=0 prints none).
   def unhinted(cond, hint)
@@ -83,19 +86,25 @@ module ColdCompact
     lines.shift if pair
     test = lines[0].to_s[/\A\s*if \((.*)\) \{\n\z/, 1]
     tier = TIER.match(lines[1].to_s)
-    return nil unless test && tier
+    fits = FITS_TIER.match(lines[1].to_s) unless tier
+    return nil unless test && (tier || fits)
 
     m = (pair ? PAIR_TEST : IMM_TEST).match(unhinted(test, 'mrb_likely'))
     return nil unless m
 
     dest = m[1]
-    rhs = pair ? m[2] : tier[5]
+    rhs = pair ? m[2] : (tier || fits)[tier ? 5 : 4]
     return nil unless pair || rhs.match?(/\Amrb_fixnum_value\(-?\d+\)\z/)
 
-    op = tier[3]
-    overflow = unhinted(tier[1], 'mrb_unlikely')
-    return nil unless overflow == "bc2cpp_fixnum_#{op}(#{dest}, #{rhs}, #{dest})" && tier[2] == dest &&
-                      tier[4] == dest && tier[5] == rhs
+    if tier
+      op = tier[3]
+      overflow = unhinted(tier[1], 'mrb_unlikely')
+      return nil unless overflow == "bc2cpp_fixnum_#{op}(#{dest}, #{rhs}, #{dest})" && tier[2] == dest &&
+                        tier[4] == dest && tier[5] == rhs
+    else
+      op = fits[2]
+      return nil unless fits[1] == dest && fits[3] == dest && fits[4] == rhs
+    end
 
     integer = pair ? "mrb_integer_p(#{dest}) && mrb_integer_p(#{rhs})" : "mrb_integer_p(#{dest})"
     has_int_arm = lines[2] == "} else if (#{integer}) {\n" && lines[3].to_s.strip == "#{dest} = mrb_num_#{op}(M, #{dest}, #{rhs});"
@@ -105,7 +114,9 @@ module ColdCompact
     chain = whole_chain("  if #{lines[2..].join.delete_prefix('} else if ')}", pair)
     return nil unless chain
 
-    ["#{test} && !#{tier[1]}", "#{pair ? "{ mrb_value bc2cpp_nt;\n" : ''}#{chain}\n#{pair ? "}\n" : ''}"]
+    tail = "#{pair ? "{ mrb_value bc2cpp_nt;\n" : ''}#{chain}\n#{pair ? "}\n" : ''}"
+    # The fits tier always stores, so it is the fast statement under the bare test.
+    tier ? ["#{test} && !#{tier[1]}", tail] : [test, tail, lines[1].strip]
   end
 
   # `text` less its closing brace (with `close`) when, under every choice of arms of its #if lines, it is one if/else

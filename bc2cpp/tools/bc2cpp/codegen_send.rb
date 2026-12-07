@@ -2342,8 +2342,9 @@ class CodeGen
       };
       // bc2cpp_class_is's test, spelled with mruby's own API so the cache also compiles where no prelude is
       // (a class-body unit): a slot holds a plain class or null (see CodeGen#exact_class_guard), and for one the
-      // pointer test first, then mrb_obj_class, gives exactly `c == mrb_obj_class(M, v)`.
-      [[maybe_unused]] [[gnu::noinline]] static bool bc2cpp_is_owner(mrb_state* M, mrb_value v, int i) {
+      // pointer test first, then mrb_obj_class, gives exactly `c == mrb_obj_class(M, v)`. Pure: its one write fills the
+      // slot with what the lookup returns again, so a call whose result is unused (a TRUST_DECLARED guard) can go.
+      [[maybe_unused]] [[gnu::noinline, gnu::pure]] static bool bc2cpp_is_owner(mrb_state* M, mrb_value v, int i) {
         struct RClass* c = #{owner_slot_ref('i')};
         if (!c) c = bc2cpp_owner_class_at(M, i);
         if (!mrb_immediate_p(v) && mrb_obj_ptr(v)->c == c) return true;
