@@ -1340,6 +1340,11 @@ static const char *op_method(int op) {
     case MRBBC_OP_GE: return ">=";
     case MRBBC_OP_NEQ: return "!=";
     case MRBBC_OP_POW: return "**";
+    case MRBBC_OP_MOD: return "%";
+    case MRBBC_OP_AND: return "&";
+    case MRBBC_OP_OR: return "|";
+    case MRBBC_OP_XOR: return "^";
+    case MRBBC_OP_RSHIFT: return ">>";
     default: return "==";
   }
 }
@@ -2193,6 +2198,14 @@ static void dbl_op(int op, MV *dst, double x, double y) {
     case MRBBC_OP_SUB: *dst = flt_value(x - y); return;
     case MRBBC_OP_MUL: *dst = flt_value(x * y); return;
     case MRBBC_OP_DIV: *dst = flt_value(x / y); return;
+    case MRBBC_OP_MOD: {
+      double r;
+      if (y == 0.0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      r = fmod(x, y);
+      if (r != 0.0 && ((r < 0.0) != (y < 0.0))) r += y;
+      *dst = flt_value(r);
+      return;
+    }
     case MRBBC_OP_LT: *dst = bool_value(x < y); return;
     case MRBBC_OP_LE: *dst = bool_value(x <= y); return;
     case MRBBC_OP_GT: *dst = bool_value(x > y); return;
@@ -2205,6 +2218,9 @@ static void dbl_op(int op, MV *dst, double x, double y) {
 static void flt_op(int op, MV *dst, const MV *a, const MV *b) {
   char msg[160];
   double x = flt_of(a);
+  if (op == MRBBC_OP_AND || op == MRBBC_OP_OR || op == MRBBC_OP_XOR || op == MRBBC_OP_RSHIFT) {
+    no_method(op_method(op), a);
+  }
   if (is_num(b)) {
     double y = num_double(b);
     dbl_op(op, dst, x, y);
@@ -2229,12 +2245,13 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
   int64_t r = 0;
   MV out;
 
-  if (tag_of(b) == MRBBC_FLT) { /* an Integer with a Float is a Float */
+  if (tag_of(b) == MRBBC_FLT && op != MRBBC_OP_AND && op != MRBBC_OP_OR && op != MRBBC_OP_XOR &&
+      op != MRBBC_OP_RSHIFT) { /* an Integer with a Float is a Float (except bitwise ops) */
     dbl_op(op, dst, (double)int_of(a), flt_of(b));
     return;
   }
   if (tag_of(b) != MRBBC_INT) {
-    if (op >= MRBBC_OP_LT) {
+    if (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE) {
       snprintf(msg, sizeof msg, "comparison of Integer with %s failed", class_name(b));
       mrbbc_raise("ArgumentError", msg);
     }
@@ -2265,6 +2282,53 @@ static void int_op(int op, MV *dst, const MV *a, const MV *b) {
       if (int_of(a) == INT64_MIN && int_of(b) == -1) break;
       *dst = int_value(floor_div(int_of(a), int_of(b)));
       return;
+    case MRBBC_OP_MOD: {
+      int64_t x = int_of(a), y = int_of(b), rem;
+      if (y == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      if (x == INT64_MIN && y == -1) {
+        *dst = int_value(0);
+        return;
+      }
+      rem = x % y;
+      if (rem != 0 && ((rem < 0) != (y < 0))) rem += y;
+      *dst = int_value(rem);
+      return;
+    }
+    case MRBBC_OP_AND:
+      *dst = int_value((int64_t)((uint64_t)int_of(a) & (uint64_t)int_of(b)));
+      return;
+    case MRBBC_OP_OR:
+      *dst = int_value((int64_t)((uint64_t)int_of(a) | (uint64_t)int_of(b)));
+      return;
+    case MRBBC_OP_XOR:
+      *dst = int_value((int64_t)((uint64_t)int_of(a) ^ (uint64_t)int_of(b)));
+      return;
+    case MRBBC_OP_RSHIFT: {
+      int64_t x = int_of(a), s = int_of(b);
+      if (s >= 64) {
+        *dst = int_value(x < 0 ? -1 : 0);
+        return;
+      }
+      if (s >= 0) {
+        uint64_t ux = (uint64_t)x;
+        *dst = int_value(x < 0 ? (int64_t)~((~ux) >> s) : (int64_t)(ux >> s));
+        return;
+      }
+      if (s == INT64_MIN || -s >= 64) {
+        if (x == 0) {
+          *dst = int_value(0);
+          return;
+        }
+        break;
+      }
+      {
+        int64_t ls = -s;
+        int64_t res = (int64_t)((uint64_t)x << ls);
+        if ((res >> ls) != x) break;
+        *dst = int_value(res);
+        return;
+      }
+    }
     default:
       out = bool_value(compare_result(op, int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b)));
       *dst = out;
@@ -2358,7 +2422,7 @@ static void ary_op(int op, MV *dst, const MV *a, const MV *b) {
 /* Symbol on the left: the comparisons (by name), as Symbol includes Comparable. */
 static void sym_op(int op, MV *dst, const MV *a, const MV *b) {
   char msg[160];
-  if (op >= MRBBC_OP_LT) {
+  if (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE) {
     int c;
     if (tag_of(b) != MRBBC_SYM) {
       snprintf(msg, sizeof msg, "comparison of Symbol with %s failed", class_name(b));
@@ -2448,9 +2512,9 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
  * Array's for an Array). A top-level def of the operator is an Object method, which such a value does not reach. */
 static int builtin_op(const MV *a, int op) {
   switch (tag_of(a)) {
-    case MRBBC_INT:
-    case MRBBC_FLT: return 1;
-    case MRBBC_STR: return op != MRBBC_OP_SUB && op != MRBBC_OP_DIV && op != MRBBC_OP_POW;
+    case MRBBC_INT: return 1;
+    case MRBBC_FLT: return op != MRBBC_OP_AND && op != MRBBC_OP_OR && op != MRBBC_OP_XOR && op != MRBBC_OP_RSHIFT;
+    case MRBBC_STR: return op == MRBBC_OP_ADD || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE);
     case MRBBC_ARY: return op == MRBBC_OP_ADD || op == MRBBC_OP_SUB || op == MRBBC_OP_MUL || op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ;
     case MRBBC_SYM: return op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE);
     default: return 0;
@@ -3000,6 +3064,34 @@ static long str_utf8len(const char *p, const char *e) {
 void mrbbc_str_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
   MV out = nil_value(), result = nil_value();
   int mark;
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_HASH) {
+    *dst = bool_value(hash_index(hash_of(recv), &args[0]) >= 0);
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_ARY) {
+    MV roots[3];
+    MrbbcGCFrame frame;
+    long i, len;
+    mrbbc_gc_enter(&frame, roots, 3);
+    roots[0] = *recv;
+    roots[1] = args[0];
+    len = ary_of(&roots[0])->len;
+    for (i = 0; i < len; i++) {
+      roots[2] = ary_of(&roots[0])->items[i];
+      if (value_eq(&roots[2], &roots[1])) {
+        if (!mrbbc_unwinding()) *dst = bool_value(1);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+    }
+    *dst = bool_value(0);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(recv) != MRBBC_STR) {
     static const char *const names[] = {
       "include?", "start_with?", "end_with?", "delete_prefix", "delete_suffix", "chomp", "strip", "lstrip",
@@ -3538,6 +3630,25 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         no_method("abs", recv);
       }
       break;
+    case MRBBC_M_NEG:
+      if (tag_of(recv) == MRBBC_INT) {
+        int64_t i = int_of(recv);
+        if (i == INT64_MIN) mrbbc_raise("NotImplementedError", "negation of the least Integer is not lowered yet");
+        r = int_value(-i);
+      } else if (tag_of(recv) == MRBBC_FLT) {
+        r = flt_value(-flt_of(recv));
+      } else {
+        no_method("-@", recv);
+      }
+      break;
+    case MRBBC_M_POP:
+      if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
+      check_mutable(recv);
+      {
+        MAry *a = ary_of(recv);
+        r = a->len > 0 ? a->items[--a->len] : nil_value();
+      }
+      break;
     case MRBBC_M_FIRST:
       if (tag_of(recv) != MRBBC_ARY) no_method("first", recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[0] : nil_value();
@@ -4010,11 +4121,71 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   mrbbc_gc_leave(&frame);
 }
 
+void mrbbc_col_fn(MV *dst, const MV *recv, const MV *args, long argc, int which) {
+  switch (which) {
+    case MRBBC_C_KEY_P:
+      if (tag_of(recv) != MRBBC_HASH) no_method("key?", recv);
+      *dst = bool_value(hash_index(hash_of(recv), &args[0]) >= 0);
+      return;
+    case MRBBC_C_DROP: {
+      int64_t n;
+      long start, rem, i;
+      MV r;
+      MAry *a, *out;
+      if (tag_of(recv) != MRBBC_ARY) no_method("drop", recv);
+      n = int_arg(&args[0]);
+      if (n < 0) mrbbc_raise("ArgumentError", "attempt to drop negative size");
+      a = ary_of(recv);
+      start = n >= a->len ? a->len : (long)n;
+      rem = a->len - start;
+      r = new_ary_value(rem);
+      out = ary_of(&r);
+      for (i = 0; i < rem; i++) out->items[out->len++] = a->items[start + i];
+      *dst = r;
+      return;
+    }
+    case MRBBC_C_CONCAT: {
+      MV roots[16];
+      MrbbcGCFrame frame;
+      long k;
+      if (tag_of(recv) != MRBBC_ARY) no_method("concat", recv);
+      check_mutable(recv);
+      if (argc == 0) {
+        *dst = *recv;
+        return;
+      }
+      mrbbc_gc_enter(&frame, roots, (int)(argc + 1));
+      roots[0] = *recv;
+      for (k = 0; k < argc; k++) roots[k + 1] = args[k];
+      for (k = 0; k < argc; k++) {
+        if (tag_of(&roots[k + 1]) != MRBBC_ARY) {
+          char msg[160];
+          snprintf(msg, sizeof msg, "%s cannot be converted to Array", type_text(&roots[k + 1]));
+          mrbbc_raise("TypeError", msg);
+        }
+      }
+      for (k = 0; k < argc; k++) {
+        long n = ary_of(&roots[k + 1])->len, j;
+        for (j = 0; j < n; j++) {
+          MV item = ary_of(&roots[k + 1])->items[j];
+          mrbbc_ary_push(&roots[0], &item);
+        }
+      }
+      *dst = roots[0];
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
-  MV roots[7];
+  MV roots[8];
   MrbbcGCFrame frame;
   long i;
-  const char *name = method == MRBBC_I_MAP ? "map" : method == MRBBC_I_FIND ? "find" : "each";
+  static const char *const names[] = {
+    "map", "find", "each", "any?", "all?", "select", "each_with_index", "each_key"
+  };
+  const char *name = names[method];
   /* SENDB validates an explicit block even for an empty array. A nil block would return an Enumerator. */
   if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM && tag_of(blk) != MRBBC_NIL) {
     char message[128];
@@ -4023,28 +4194,67 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
     mrbbc_raise("TypeError", message);
   }
+  if (method == MRBBC_I_EACH_KEY) {
+    if (tag_of(recv) != MRBBC_HASH) no_method(name, recv);
+    if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Hash iteration is not lowered yet");
+    mrbbc_gc_enter(&frame, roots, 8);
+    roots[0] = *recv;
+    roots[1] = *blk;
+    for (i = 0; i < hash_of(&roots[0])->len; i++) {
+      roots[3] = hash_of(&roots[0])->keys[i];
+      roots[6] = roots[3];
+      mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
+      if (mrbbc_unwinding()) break;
+    }
+    *dst = roots[0];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) {
     if (tag_of(recv) == MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash iteration is not lowered yet");
     no_method(name, recv);
   }
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
-  mrbbc_gc_enter(&frame, roots, 7);
+  mrbbc_gc_enter(&frame, roots, 8);
   roots[0] = *recv;
   roots[1] = *blk;
-  /* A map result must stay rooted while the block allocates; argv and its result are roots as well. */
-  if (method == MRBBC_I_MAP) roots[2] = new_ary_value(ary_of(&roots[0])->len);
+  if (method == MRBBC_I_ANY) roots[2] = bool_value(0);
+  else if (method == MRBBC_I_ALL) roots[2] = bool_value(1);
+  else roots[2] = nil_value();
+  /* A map/select result must stay rooted while the block allocates; argv and its result are roots as well. */
+  if (method == MRBBC_I_MAP || method == MRBBC_I_SELECT) roots[2] = new_ary_value(ary_of(&roots[0])->len);
   for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    long argc = 1;
     roots[3] = ary_of(&roots[0])->items[i];
     roots[6] = roots[3];
-    mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
+    if (method == MRBBC_I_EACH_WITH_INDEX) {
+      roots[7] = int_value(i);
+      argc = 2;
+    }
+    mrbbc_yield(&roots[4], &roots[1], &roots[5], argc);
     if (mrbbc_unwinding()) break;
-    if (method == MRBBC_I_MAP) mrbbc_ary_push(&roots[2], &roots[4]);
-    if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
-      roots[2] = roots[3];
-      break;
+    if (method == MRBBC_I_MAP) {
+      mrbbc_ary_push(&roots[2], &roots[4]);
+    } else if (method == MRBBC_I_SELECT) {
+      if (tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) mrbbc_ary_push(&roots[2], &roots[3]);
+    } else if (method == MRBBC_I_FIND) {
+      if (tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
+        roots[2] = roots[3];
+        break;
+      }
+    } else if (method == MRBBC_I_ANY) {
+      if (tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
+        roots[2] = bool_value(1);
+        break;
+      }
+    } else if (method == MRBBC_I_ALL) {
+      if (tag_of(&roots[4]) == MRBBC_NIL || tag_of(&roots[4]) == MRBBC_FALSE) {
+        roots[2] = bool_value(0);
+        break;
+      }
     }
   }
-  *dst = method == MRBBC_I_EACH ? roots[0] : roots[2];
+  *dst = (method == MRBBC_I_EACH || method == MRBBC_I_EACH_WITH_INDEX) ? roots[0] : roots[2];
   mrbbc_gc_leave(&frame);
 }
 

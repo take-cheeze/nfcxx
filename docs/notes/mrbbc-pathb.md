@@ -701,7 +701,9 @@ UTF-8, as the encoding gem's `str_valid_enc_p` gives), `bytes`, `index` and `rin
 offset, byte-based), `byteslice` (one or two Integers), `partition` (one String), `getbyte` (one Integer) and `casecmp`
 (one String, nil for any other). Also lowered: `Array#join` with a separator (`mrbbc_join`; nil, or a String, as
 `mrb_get_args "|S!"` gives, between every element past the first at every level, as `join_ary` does; a block is ignored,
-as mruby's does). An Array receiver is required (NoMethodError otherwise); a non-String separator is
+as mruby's does), `Array#pop`, `Array#drop`, `Array#concat`, `Array#include?`, `Hash#key?`/`has_key?`/`member?`/`include?`,
+`Array#any?`/`all?`/`select`/`each_with_index`, `Hash#each_key`, Integer/Float `-@` and `%`, Integer `&`/`|`/`^`/`>>`,
+and `attr_reader`/`attr_writer`/`attr_accessor` with 15 or more symbol arguments (`n == 15` `ARRAY`). An Array receiver is required (NoMethodError otherwise); a non-String separator is
 `X cannot be converted to String` (TypeError). A String receiver is required (NoMethodError otherwise); a non-String argument is
 `X cannot be converted to String` (TypeError) and a non-Integer index `X cannot be converted to Integer`, while a Float
 index truncates (RangeError out of range for NaN, infinite and huge ones). `string_*.rb` and their `rterr` cases check
