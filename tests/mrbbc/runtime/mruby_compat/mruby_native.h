@@ -342,6 +342,12 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
   return argc;
 }
 
+static inline mrb_value mrb_get_arg1(mrb_state *M) {
+  mrb_value v = mrb_nil_value();
+  mrb_get_args(M, "o", &v);
+  return v;
+}
+
 /* ---- blocks and yield ---- */
 
 static inline mrb_bool mrb_block_given_p(mrb_state *M) {

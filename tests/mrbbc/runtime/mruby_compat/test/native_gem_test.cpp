@@ -204,6 +204,9 @@ static void entry(MV *ret) {
           "C gem parses arguments, slices a String and calls back into the runtime");
     mrb_value len = mrb_funcall(&M, stream, "size", 0);
     check(mrb_fixnum(len) == 5, "C gem mrb_define_method and mrb_define_alias");
+    mrb_value cmod = mrb_obj_value(mrb_class_get(&M, "CMathMod"));
+    mrb_value half = mrb_funcall(&M, cmod, "half", 1, mrb_fixnum_value(7));
+    check(mrbbc_tag(&half) == MRBBC_FLT && mrb_float(half) == 3.5, "C gem float and module helpers");
     mrb_value io = mrb_obj_value(mrb_class_get(&M, "IO")), seek;
     mrbbc_getmcnst(&seek, &io, "SEEK_SET");
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
