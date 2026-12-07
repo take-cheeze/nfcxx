@@ -6912,7 +6912,6 @@ static void hash_default(MV *dst, const MV *recv, const MV *key) {
 static void getidx_full(MV *dst, const MV *recv, const MV *idx) __attribute__((noinline));
 /* the common case here, in a small frame (Array#[] of an Integer; getidx_full's other checks are of other receivers) */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
-  if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT) {
     const MAry *a = ary_of(recv);
     long i = (long)int_of(idx);
@@ -6920,6 +6919,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     *dst = i >= 0 && i < a->len ? a->items[i] : nil_value();
     return;
   }
+  if (tag_of(recv) == MRBBC_CLS && set_class_aref(dst, recv, idx, 1)) return;  /* Set[x] */
   getidx_full(dst, recv, idx);
 }
 
@@ -7041,6 +7041,14 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   MAry *a;
   long i;
   MV item = *v;
+  if (tag_of(recv) == MRBBC_ARY && tag_of(idx) == MRBBC_INT && !HDR(ptr_of(recv))->frozen) {
+    a = ary_of(recv);
+    i = (long)int_of(idx);
+    if ((unsigned long)i < (unsigned long)a->len) {
+      a->items[i] = item;
+      return;
+    }
+  }
   if (thread_obj(recv)) {
     thread_aset(idx, v);
     return;
