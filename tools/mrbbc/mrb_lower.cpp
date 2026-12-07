@@ -1224,7 +1224,7 @@ bool builtin_arity_out(const std::string &name, long n) {
 // the TDEF is a NoMethodError in mruby too, and the program's method is the only one a later call can reach.)
 bool object_method(const std::string &name) {
   static const char *const names[] = {
-      "to_s",  "inspect", "class", "p",         "puts",      "print",     "warn",   "abort",  "raise",  "new",
+      "to_s",  "inspect", "class", "p",         "puts",      "print",     "raise",  "new",
       "send",  "hash",    "freeze", "dup", "clone",  "method",    "methods",   "is_a?",     "kind_of?", "nil?",
       "respond_to?", "format", "sprintf", "loop", "lambda", "proc", "block_given?", "require", "initialize",
       "!",     "object_id", "instance_of?", "frozen?", "equal?", "eql?"};
