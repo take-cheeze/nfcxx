@@ -1,0 +1,1 @@
+PHP front end: `prog --serve` keeps connections open (HTTP/1.1 keep-alive and pipelining) and answers scripts from pre-forked workers, `PHP_CLI_SERVER_WORKERS` of them waiting, with static files sent from the loop itself.

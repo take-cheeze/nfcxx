@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compile a PHP program to a native executable through the PHP front end and Path B (docs/notes/php-pathb.md):
 #
-#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [-j N] -o prog [--emit-ir] [--keep DIR]
+#   scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]
 #
 # The first file is the entry; the other files (and every *.php under each --root DIR) are compiled into the program too,
 # for include/require and autoloading: each file is a module whose code runs when it is included (docs/notes/php-pathb.md,
@@ -10,7 +10,8 @@
 # when it runs (php's "Call to undefined function" if nothing defines it), not refused, and eval() is an Error when
 # it runs. --php-strict-types: the program's types are checked first, over all its files (tools/phpfe/php_check.cpp, "Strict
 # types" in docs/notes/php-pathb.md): a value that can only be of a type PHP rejects where it goes fails the build with
-# status 4, the type errors on stderr.
+# status 4, the type errors on stderr. It also implies --unbox: the scalar local variables of functions (null, bool, int,
+# float, by the native types) are kept in registers ("Unboxed variables" in docs/notes/php-pathb.md).
 #
 # prog.php --php with php-ast (tools/phpfe/php_ast_dump.php)--> PHP's syntax tree --tools/phpfe (php_lower)--> Path B IR --scripts/pathb-qbe-emit.rb--> QBE IL --build/qbe/qbe--> assembly
 #   --cc (with tools/phpfe/runtime)--> prog
@@ -32,15 +33,16 @@ while [ $# -gt 0 ]; do
     --keep) keep=$2; shift 2 ;;
     --root) roots+=("$2"); shift 2 ;;
     --skip-refused) skip_refused=1; shift ;;
-    --defer-missing) lower_flags=--defer-missing; shift ;;
-    --php-strict-types) strict_types=1; shift ;;
+    --defer-missing) lower_flags="$lower_flags --defer-missing"; shift ;;
+    --php-strict-types) strict_types=1; lower_flags="$lower_flags --unbox"; shift ;;
+    --unbox) lower_flags="$lower_flags --unbox"; shift ;;
     -j) jobs=$2; shift 2 ;;
     -*) echo "php-build: unknown option $1" >&2; exit 2 ;;
     *) if [ -z "$in" ]; then in=$1; else extra+=("$1"); fi; shift ;;
   esac
 done
 if [ -z "$in" ] || { [ "$emit_ir" -eq 0 ] && [ -z "$out" ]; }; then
-  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
+  echo "usage: scripts/php-build.sh prog.php [lib.php ...] [--root DIR] [--skip-refused] [--defer-missing] [--php-strict-types] [--unbox] [-j N] -o prog [--emit-ir] [--keep DIR]" >&2
   exit 2
 fi
 
@@ -127,7 +129,11 @@ compile_one() {
   "$build/php_lower" $lower_flags --id "$n" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
   if [ "$st" -eq 0 ]; then
     { "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$n.ir" > "$work/$n.ssa" &&
-      "$root/build/qbe/qbe" -o "$work/$n.s" "$work/$n.ssa"; } 2>> "$work/$n.err" || st=1
+      "$root/build/qbe/qbe" -o "$work/$n.s.tmp" "$work/$n.ssa" &&
+      # cvtsi2sd/ss writes only the low part of its register, so it waits for the register's last writer (a false
+      # dependency, which QBE's choice of register can put on a loop's critical path): zeroed first, as C compilers do
+      sed -E 's/^([[:space:]]*)(cvtsi2s[sd][lq]?) (.+), (%xmm[0-9]+)$/\1xorps \4, \4\n\1\2 \3, \4/' \
+        "$work/$n.s.tmp" > "$work/$n.s"; } 2>> "$work/$n.err" || st=1
   fi
   echo "$st" > "$work/$n.status"
 }

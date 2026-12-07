@@ -1,6 +1,8 @@
 #!/bin/bash
 # prog --serve against php -S: the program compiled from tests/phpfe/serve answers the same requests with the same
-# responses (Date dropped, the two servers' ports made one). Run by tests/phpfe/run.sh as
+# responses (Date dropped, the two servers' ports made one), each request with Connection: close, as php -S answers
+# every request; then requests php -S has no answer for: kept connections (keep-alive, pipelining) and concurrent
+# ones. Run by tests/phpfe/run.sh as
 #   serve_check.sh PROG WORKDIR php [php options...]
 # Prints the number of requests compared; exits 1 on a difference.
 prog=$1
@@ -27,7 +29,7 @@ req() {
   local p=$1
   shift
   for pt in "$pport" "$port"; do
-    curl -g -s --noproxy '*' -i "$@" "http://127.0.0.1:$pt$p" |
+    curl -g -s --noproxy '*' -i -H 'Connection: close' "$@" "http://127.0.0.1:$pt$p" |
       sed -e '/^Date:/d' -e "s/127\.0\.0\.1:$pt/HOST/g" -e "s/\"$pt\"/\"PORT\"/g" \
         -e 's/=[0-9a-f]\{32\}; path=/=SID; path=/' > "$work/serve.$pt"
   done
@@ -65,5 +67,65 @@ req '/session.php?tag=new'
 req '/session.php?name=OTHER&tag=o' -H "Cookie: OTHER=$sid; PHPSESSID=nothing"
 req '/session.php?tag=bad' -H 'Cookie: PHPSESSID=bad!id'
 req /api/upload.php -F 'name=value' -F 'list[]=1' -F "doc=@$sd/style.css;type=text/css" -F 'empty=@/dev/null'
+
+# One connection: the bodies are php -S's, and curl's log says it was kept.
+u=(/ /style.css '/headers.php?case=json' /sub/notes.txt '/?k=1')
+for pt in "$pport" "$port"; do
+  args=()
+  for p in "${u[@]}"; do args+=("http://127.0.0.1:$pt$p" -o "$work/keep.$pt.$((${#args[@]} / 3))"); done
+  curl -g -s -v --noproxy '*' "${args[@]}" 2> "$work/keep.$pt.log"
+done
+for i in "${!u[@]}"; do
+  n=$((n + 1))
+  sed -i -e "s/127\.0\.0\.1:$pport/HOST/g" -e "s/\"$pport\"/\"PORT\"/g" "$work/keep.$pport.$i"
+  sed -i -e "s/127\.0\.0\.1:$port/HOST/g" -e "s/\"$port\"/\"PORT\"/g" "$work/keep.$port.$i"
+  if ! cmp -s "$work/keep.$pport.$i" "$work/keep.$port.$i"; then
+    echo "FAIL serve keep-alive ${u[$i]}"
+    diff -a "$work/keep.$pport.$i" "$work/keep.$port.$i" | head -10
+    fail=1
+  fi
+done
+n=$((n + 1))
+if [ "$(grep -c 'Re-using existing connection' "$work/keep.$port.log")" -ne $((${#u[@]} - 1)) ]; then
+  echo "FAIL serve keep-alive: the connection was not kept"
+  grep -E '^[*<] ' "$work/keep.$port.log" | head -20
+  fail=1
+fi
+
+# Pipelined: three requests in one write are answered in order, the last one closing the connection.
+n=$((n + 1))
+exec 3<> "/dev/tcp/127.0.0.1/$port"
+printf 'GET /style.css HTTP/1.1\r\nHost: h\r\n\r\nGET /headers.php?case=json HTTP/1.1\r\nHost: h\r\n\r\nHEAD /sub/notes.txt HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n' >&3
+timeout 10 cat <&3 > "$work/pipe.out"
+exec 3<&-
+got=$(grep -a -o -E 'HTTP/1\.1 [0-9]{3}|Connection: [a-z-]+|Content-Length: [0-9]+' "$work/pipe.out" | tr '\n' ' ')
+want="HTTP/1.1 200 Connection: keep-alive Content-Length: $(wc -c < "$sd/style.css") "
+want+="HTTP/1.1 200 Connection: keep-alive Content-Length: $(curl -s --noproxy '*' "http://127.0.0.1:$pport/headers.php?case=json" | wc -c) "
+want+="HTTP/1.1 200 Connection: close Content-Length: $(wc -c < "$sd/sub/notes.txt") "
+if [ "$got" != "$want" ]; then
+  echo "FAIL serve pipelined"
+  echo "  want: $want"
+  echo "  got:  $got"
+  fail=1
+fi
+
+# Concurrent: 16 clients at once, each answered as php -S answers it alone.
+n=$((n + 1))
+curl -s --noproxy '*' "http://127.0.0.1:$pport/?c=1" | sed "s/$pport/PORT/g" > "$work/conc.want"
+cs=()
+for i in $(seq 16); do
+  curl -s --noproxy '*' "http://127.0.0.1:$port/?c=1" | sed "s/$port/PORT/g" > "$work/conc.$i" &
+  cs+=($!)
+done
+wait "${cs[@]}"
+for i in $(seq 16); do
+  if ! cmp -s "$work/conc.want" "$work/conc.$i"; then
+    echo "FAIL serve concurrent $i"
+    diff -a "$work/conc.want" "$work/conc.$i" | head -10
+    fail=1
+    break
+  fi
+done
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "$n"

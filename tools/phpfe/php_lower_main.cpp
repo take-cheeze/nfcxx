@@ -69,11 +69,14 @@ int main(int argc, char **argv) {
     else if (std::strcmp(argv[i], "--defer-missing") == 0) {
       php::defer_missing = true;
       --i;
+    } else if (std::strcmp(argv[i], "--unbox") == 0) {
+      php::unbox = true;
+      --i;
     }
     else break;
   }
   if (argc != i + 1) {
-    std::fprintf(stderr, "usage: %s [--tree prog.tree] [--id ID] [--defer-missing] prog.php\n", argv[0]);
+    std::fprintf(stderr, "usage: %s [--tree prog.tree] [--id ID] [--defer-missing] [--unbox] prog.php\n", argv[0]);
     return 2;
   }
   const char *file = argv[i];

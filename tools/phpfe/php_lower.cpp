@@ -340,6 +340,7 @@ const NsCtx *current_ns = nullptr;
 }  // namespace
 
 bool defer_missing = false;
+bool unbox = false;
 
 namespace {
 
@@ -862,6 +863,7 @@ class Fn {
     if (needs_symtab_) symtab_ = cv("\1symtab");
     scanning_ = false;
     ntmp_cur_ = ntmp_max_ = 0;
+    if (unbox) unbox_vars(body);
 
     // the file and its strict_types, for errors and the builtins
     at_file();
@@ -899,6 +901,8 @@ class Fn {
         << kPV << ") (param %2 \"nargs\" int) (param %3 \"self\" " << kPtr << ") (param %4 \"called\" " << kPtr
         << "))" << (d_->kind == FnDecl::Main ? "" : " (static)") << "\n";
     out << "  (slot \"frame\" (array " << n << " (struct \"PV\")) " << n * 16 << " 8)\n";
+    if (ub_scratch_)
+      out << "  (slot \"ubscratch\" (array " << ub_scratch_ << " (struct \"PV\")) " << ub_scratch_ * 16 << " 8)\n";
     out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
     out << body_.str() << ")\n";
     return out.str();
@@ -1110,7 +1114,10 @@ class Fn {
 
   // ---------------------------------------------------------------- emission helpers
 
-  void line(const std::string &s) { body_ << "  " << s << "\n"; }
+  void line(const std::string &s) {
+    if (!ub_.empty() && s.find("#U") != std::string::npos) return ub_line(s);
+    body_ << "  " << s << "\n";
+  }
   std::string reg() { return "%" + std::to_string(next_reg_++); }
   std::string label() { return "L" + std::to_string(labels_++); }
   void put_label(const std::string &l) {
@@ -1143,10 +1150,16 @@ class Fn {
   void raw_label(const std::string &l) { line("(label \"" + l + "\")"); }
   std::string tag_at(const std::string &p) {
     std::string r = reg();
-    line("(let " + r + " int (load int " + p + "))");
+    if (const Unboxed *u = ub_of(p)) line("(let " + r + " int " + u->t + ")");
+    else line("(let " + r + " int (load int " + p + "))");
     return r;
   }
   std::string long_at(const std::string &p) {
+    if (const Unboxed *u = ub_of(p)) {
+      std::string r = reg();
+      line("(let " + r + " long " + u->v + ")");
+      return r;
+    }
     std::string a = reg(), r = reg();
     line("(let " + a + " (ptr long) (offset " + p + " 8))");
     line("(let " + r + " long (load long " + a + "))");
@@ -1165,12 +1178,24 @@ class Fn {
     return r;
   }
   void put_long(const std::string &p, const std::string &v) {
+    if (const Unboxed *u = ub_dst(p)) {
+      line("(set " + u->t + " " + c_int(PHP_LONG) + ")");
+      line("(set " + u->v + " " + v + ")");
+      return;
+    }
     line("(store long " + p + " " + c_long(PHP_LONG) + ")");
     std::string a = reg();
     line("(let " + a + " (ptr long) (offset " + p + " 8))");
     line("(store long " + a + " " + v + ")");
   }
   void put_bool(const std::string &p, const std::string &b) {
+    if (const Unboxed *u = ub_dst(p)) {
+      std::string w = reg(), t = reg();
+      line("(let " + w + " int (iconv int " + b + "))");
+      line("(let " + t + " int (wadd int " + w + " " + c_int(PHP_FALSE) + "))");
+      line("(set " + u->t + " " + t + ")");
+      return;
+    }
     std::string w = reg(), t = reg();
     line("(let " + w + " long (iconv long " + b + "))");
     line("(let " + t + " long (wadd long " + w + " " + c_long(PHP_FALSE) + "))");
@@ -1185,8 +1210,12 @@ class Fn {
   // The value at P as a double register: an integer is converted; goto L for any other type.
   std::string num_at(const std::string &p, const std::string &l) {
     std::string pa = reg(), r = reg(), lend = label(), lint = label();
-    line("(let " + pa + " (ptr double) (offset " + p + " 8))");
-    line("(let " + r + " double (load double " + pa + "))");
+    if (const Unboxed *u = ub_of(p)) {
+      line("(let " + r + " double " + u->f + ")");
+    } else {
+      line("(let " + pa + " (ptr double) (offset " + p + " 8))");
+      line("(let " + r + " double (load double " + pa + "))");
+    }
     std::string t = tag_at(p);
     goto_if(op2("eq", "int", t, c_int(PHP_DOUBLE), "bool"), lend);
     goto_if(op2("ne", "int", t, c_int(PHP_LONG), "bool"), l);
@@ -1198,6 +1227,11 @@ class Fn {
     return r;
   }
   void put_double(const std::string &p, const std::string &v) {
+    if (const Unboxed *u = ub_dst(p)) {
+      line("(set " + u->t + " " + c_int(PHP_DOUBLE) + ")");
+      line("(set " + u->f + " " + v + ")");
+      return;
+    }
     line("(store long " + p + " " + c_long(PHP_DOUBLE) + ")");
     std::string a = reg();
     line("(let " + a + " (ptr double) (offset " + p + " 8))");
@@ -1338,14 +1372,37 @@ class Fn {
       std::string ts = tag_at(args[1]);
       goto_if(op2("lt.u", "int", c_int(PHP_DOUBLE), ts, "bool"), lslow);
       if (fn == "phprt_assign") goto_if(op2("eq", "int", tag_at(args[0]), c_int(PHP_REFERENCE), "bool"), lslow);
-      std::string pv = reg(), pd = reg(), v = reg();
-      line("(let " + pv + " (ptr long) (offset " + args[1] + " 8))");
-      line("(let " + v + " long (load long " + pv + "))");
-      line("(let " + pd + " (ptr long) (offset " + args[0] + " 8))");
-      std::string tl = reg();
-      line("(let " + tl + " long (iconv long " + ts + "))");
-      line("(store long " + args[0] + " " + tl + ")");
-      line("(store long " + pd + " " + v + ")");
+      const Unboxed *us = ub_of(args[1]), *ud = ub_dst(args[0]);
+      std::string v = reg(), f = reg();
+      if (us) {
+        line("(let " + v + " long " + us->v + ")");
+        line("(let " + f + " double " + us->f + ")");
+      } else {
+        std::string ps = reg(), pf = reg();
+        line("(let " + ps + " (ptr long) (offset " + args[1] + " 8))");
+        line("(let " + v + " long (load long " + ps + "))");
+        if (ud) {
+          line("(let " + pf + " (ptr double) (offset " + args[1] + " 8))");
+          line("(let " + f + " double (load double " + pf + "))");
+        }
+      }
+      if (ud) {
+        line("(set " + ud->t + " " + ts + ")");
+        line("(set " + ud->v + " " + v + ")");
+        line("(set " + ud->f + " " + f + ")");
+      } else {
+        std::string pd = reg(), tl = reg();
+        line("(let " + pd + " (ptr long) (offset " + args[0] + " 8))");
+        line("(let " + tl + " long (iconv long " + ts + "))");
+        line("(store long " + args[0] + " " + tl + ")");
+        line("(store long " + pd + " " + v + ")");
+        if (us) {
+          std::string c = reg(), pf = reg();
+          line("(let " + c + " bool (eq int " + ts + " " + c_int(PHP_DOUBLE) + "))");
+          line("(let " + pf + " (ptr double) (offset " + args[0] + " 8))");
+          line("(if " + c + " (then (store double " + pf + " " + f + ")))");
+        }
+      }
       jump(ldone);
       raw_label(lslow);
       call_out(fn, args);
@@ -1395,8 +1452,9 @@ class Fn {
     return r;
   }
 
-  // The address of value I of the frame.
+  // The address of value I of the frame. An unboxed variable's is a token that line() replaces (ub_line).
   std::string P(int i) {
+    if (!ub_.empty() && ub_.count(i)) return "#U" + std::to_string(i) + "#";
     std::string r = reg();
     line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string(i * 16) + "))");
     return r;
@@ -1521,6 +1579,468 @@ class Fn {
     }
     kind = 0;
     return class_by_name(resolve_class(*n));
+  }
+
+  // ---------------------------------------------------------------- unboxed variables (--unbox)
+  //
+  // A local variable whose every value is null, a bool, an int or a float (by the native types of the code: parameter
+  // types, literals, operators, casts and the return types of functions; PHPDoc is not trusted here) and whose address
+  // never leaves the function (no reference, global, static, closure use, symbol table, try) lives in two registers,
+  // its tag and its payload, which QBE keeps in machine registers. P() gives such a variable as a token: the inline
+  // paths read and write the registers, and any other line using it (a runtime call) gets the variable's frame value
+  // written from the registers before it and the registers read back after it, so the runtime sees what it always did.
+  //
+  // Two more kinds of value use the same tokens: a constant operand (an integer or float literal of an operator), whose
+  // registers are constants, and the result of an operator on such values (a scalar), which has registers of its own.
+  // Their memory, for a line that needs one, is a scratch value of the function (\"ubscratch\") holding it for that
+  // line only.
+  struct Unboxed {
+    // the tag (int), the payload of a non-float (long) and of a float (double): registers, or constants
+    std::string t, v, f;
+    int kind = 0;  // 0: a variable (its frame value is its memory), 1: a temporary, 2: a constant
+  };
+  std::map<int, Unboxed> ub_;
+  bool ub_active_ = false;  // the function's code may use unboxed values
+  int ub_next_ = 1 << 24;   // the pseudo frame indices of temporaries and constants
+  int ub_scratch_ = 0;      // scratch values a line needs at most
+
+  const Unboxed *ub_of(const std::string &p) const {
+    if (ub_.empty() || p.size() < 4 || p[0] != '#' || p[1] != 'U') return nullptr;
+    auto it = ub_.find(std::atoi(p.c_str() + 2));
+    return it == ub_.end() ? nullptr : &it->second;
+  }
+  // A constant operand: tag TAG, payload BITS.
+  int ub_const(unsigned tag, long long bits) {
+    int i = ub_next_++;
+    double d = 0;
+    if (tag == PHP_DOUBLE) std::memcpy(&d, &bits, sizeof d);
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%.17g", d);
+    ub_[i] = Unboxed{c_int(tag), c_long(bits), std::string("(const double ") + buf + ")", 2};
+    return i;
+  }
+  void ub_decl_regs(const Unboxed &u) {
+    line("(let " + u.t + " int " + c_int(PHP_UNDEF) + ")");
+    line("(let " + u.v + " long " + c_long(0) + ")");
+    line("(let " + u.f + " double (const double 0))");
+  }
+  // A temporary in registers (for a scalar result).
+  int ub_temp() {
+    int i = ub_next_++;
+    Unboxed u{reg(), reg(), reg(), 1};
+    ub_decl_regs(u);
+    ub_[i] = u;
+    return i;
+  }
+
+  void ub_line(std::string s) {
+    std::set<int> ids;
+    for (std::size_t pos = s.find("#U"); pos != std::string::npos; pos = s.find("#U", pos + 2))
+      ids.insert(std::atoi(s.c_str() + pos + 2));
+    // the address must not outlive the line (the registers would miss a write through it)
+    if (s.find("(offset ") != std::string::npos) throw std::logic_error("an unboxed value's address kept: " + s);
+    std::vector<std::pair<std::string, std::string>> homes;
+    int scratch = 0;
+    for (int i : ids) {
+      const Unboxed &u = ub_.at(i);
+      std::string h = reg(), a = reg(), w = reg();
+      if (u.kind == 0) body_ << "  (let " << h << " " << kPV << " (offset $\"frame\" " << i * 16 << "))\n";
+      else body_ << "  (let " << h << " " << kPV << " (offset $\"ubscratch\" " << 16 * scratch++ << "))\n";
+      body_ << "  (let " << a << " (ptr long) (offset " << h << " 8))\n";
+      body_ << "  (let " << w << " long (iconv long " << u.t << "))\n";
+      body_ << "  (store long " << h << " " << w << ")\n";
+      ub_store_payload(u.t, u, a);
+      std::string tok = "#U" + std::to_string(i) + "#";
+      for (std::size_t pos; (pos = s.find(tok)) != std::string::npos;) s.replace(pos, tok.size(), h);
+      homes.push_back({h, a});
+    }
+    if (scratch > ub_scratch_) ub_scratch_ = scratch;
+    body_ << "  " << s << "\n";
+    std::size_t k = 0;
+    for (int i : ids) {
+      const Unboxed &u = ub_.at(i);
+      if (u.kind != 2) {
+        std::string x = reg(), y = reg(), d = reg(), z = reg();
+        body_ << "  (let " << x << " int (load int " << homes[k].first << "))\n";
+        body_ << "  (set " << u.t << " " << x << ")\n";
+        body_ << "  (let " << y << " long (load long " << homes[k].second << "))\n";
+        body_ << "  (set " << u.v << " " << y << ")\n";
+        body_ << "  (let " << d << " (ptr double) (offset " << homes[k].second << " 0))\n";
+        body_ << "  (let " << z << " double (load double " << d << "))\n";
+        body_ << "  (set " << u.f << " " << z << ")\n";
+      }
+      ++k;
+    }
+  }
+  // The payload of U (tag TAG, a register) stored at A (a long *): the float register for a float.
+  void ub_store_payload(const std::string &tag, const Unboxed &u, const std::string &a) {
+    std::string c = reg(), d = reg();
+    body_ << "  (store long " << a << " " << u.v << ")\n";
+    body_ << "  (let " << c << " bool (eq int " << tag << " " << c_int(PHP_DOUBLE) << "))\n";
+    body_ << "  (let " << d << " (ptr double) (offset " << a << " 0))\n";
+    body_ << "  (if " << c << " (then (store double " << d << " " << u.f << ")))\n";
+  }
+  // A write of the registers of P: not of a constant.
+  const Unboxed *ub_dst(const std::string &p) const {
+    const Unboxed *u = ub_of(p);
+    if (u && u->kind == 2) throw std::logic_error("a write of a constant operand");
+    return u;
+  }
+  // The value of an operand of an operator: an integer or float literal is a constant when unboxing.
+  int operand(const Value &v) {
+    if (ub_active_ && v.k == Value::Int) return ub_const(PHP_LONG, v.i);
+    if (ub_active_ && v.k == Value::Float) {
+      long long bits;
+      std::memcpy(&bits, &v.d, sizeof bits);
+      return ub_const(PHP_DOUBLE, bits);
+    }
+    return expr(v);
+  }
+  // Whether an operator on A and B (expressions) gives a scalar that a temporary in registers can hold.
+  bool ub_scalar_op(int op, const Value &a, const Value &b) {
+    if (!ub_active_) return false;
+    unsigned t = ub_op(op, ub_type(a), ub_type(b));
+    bool cmp = op == PHPOP_EQ || op == PHPOP_NE || op == PHPOP_IDENTICAL || op == PHPOP_NOT_IDENTICAL ||
+               op == PHPOP_LT || op == PHPOP_LE || op == PHPOP_GT || op == PHPOP_GE;
+    return cmp || op == PHPOP_SPACESHIP || !(t & U_ANY);  // a comparison is a bool (<=> an int) of any operands
+  }
+
+  // The types of the analysis: a set of PHP types; U_ANY is any other value (the variable stays in the frame).
+  enum : unsigned { U_NULL = 1, U_FALSE = 2, U_TRUE = 4, U_INT = 8, U_FLOAT = 16, U_ANY = 32 };
+  static constexpr unsigned U_BOOL = U_FALSE | U_TRUE, U_NUM = U_INT | U_FLOAT;
+  struct UbWrite {
+    std::string var;
+    const Value *rhs;  // null for ++/--
+    int op;            // 0: =, else the operator of op=
+  };
+  bool ub_ok_ = true;
+  std::set<std::string> ub_bad_;
+  std::map<std::string, unsigned> ub_ty_;
+  std::vector<UbWrite> ub_writes_;
+
+  static unsigned ub_type_text(const std::string &text) {
+    unsigned m = 0;
+    std::string t = text;
+    if (!t.empty() && t[0] == '?') {
+      m |= U_NULL;
+      t = t.substr(1);
+    }
+    std::size_t b = 0;
+    while (b <= t.size()) {
+      std::size_t e = t.find('|', b);
+      if (e == std::string::npos) e = t.size();
+      std::string p = lower_ascii(t.substr(b, e - b));
+      if (p == "int") m |= U_INT;
+      else if (p == "float") m |= U_FLOAT;
+      else if (p == "bool") m |= U_BOOL;
+      else if (p == "false") m |= U_FALSE;
+      else if (p == "true") m |= U_TRUE;
+      else if (p == "null" || p == "void") m |= U_NULL;
+      else if (p == "never") {
+      } else return U_ANY;
+      b = e + 1;
+    }
+    return m;
+  }
+  unsigned ub_decl(const TypeDecl &td) {
+    switch (td.type) {
+      case PHPTYPE_INT: return U_INT | (td.nullable ? U_NULL : 0);
+      case PHPTYPE_FLOAT: return U_FLOAT | (td.nullable ? U_NULL : 0);
+      case PHPTYPE_BOOL: return U_BOOL | (td.nullable ? U_NULL : 0);
+      case PHPTYPE_NULL: return U_NULL;
+      case 0: return td.text.empty() ? U_ANY : ub_type_text(td.text);
+      default: return U_ANY;
+    }
+  }
+  // The return types of the builtins (php_types.inc, from php's reflection).
+  static const std::map<std::string, std::string> &builtin_returns() {
+    static const std::map<std::string, std::string> t = [] {
+      std::map<std::string, std::string> m;
+#define FN(name, ret, params) m[name] = ret;
+#define CLS(...)
+#define METH(...)
+#include "php_types.inc"
+#undef FN
+#undef CLS
+#undef METH
+      return m;
+    }();
+    return t;
+  }
+
+  void ub_bad_all(const Value &v) {
+    const Node *n = N(v);
+    if (!n) return;
+    if (n->is("VAR") && n->get("name").k == Value::Str) ub_bad_.insert(n->str("name"));
+    for (const auto &kv : n->kids) ub_bad_all(kv.second);
+  }
+  // A place written (or bound by reference): a variable there stays in the frame; its offsets are read.
+  void ub_target(const Value &v) {
+    const Node *n = N(v);
+    if (!n) return;
+    if (n->is("DIM")) {
+      ub_target(n->get("expr"));
+      ub_walk(n->get("dim"));
+    } else if (n->is("PROP") || n->is("NULLSAFE_PROP")) {
+      ub_target(n->get("expr"));
+      ub_walk(n->get("prop"));
+    } else if (n->is("STATIC_PROP")) {
+      ub_walk(n->get("class"));
+      ub_walk(n->get("prop"));
+    } else if (n->is("ARRAY")) {
+      for (const Value *iv : n->list())
+        if (const Node *item = N(*iv)) {
+          ub_walk(item->get("key"));
+          ub_target(item->get("value"));
+        }
+    } else {
+      ub_bad_all(v);
+    }
+  }
+  // The arguments of a call: a variable passed (perhaps) by reference stays in the frame.
+  void ub_args(const Value &argsv, bool known, int64_t byref) {
+    const Node *al = N(argsv);
+    if (!al) return;
+    int i = 0;
+    for (const Value *a : al->list()) {
+      const Node *an = N(*a);
+      bool r = !known || (i < 63 && ((byref >> i) & 1));
+      if (an && an->is("NAMED_ARG")) {
+        if (!known || byref) ub_target(an->get("expr"));
+        else ub_walk(an->get("expr"));
+      } else if (an && an->is("UNPACK")) {
+        ub_bad_all(*a);
+      } else if (r && an && an->is("VAR")) {
+        ub_bad_all(*a);
+      } else if (r && is_place(*a)) {
+        ub_target(*a);
+      } else {
+        ub_walk(*a);
+      }
+      ++i;
+    }
+  }
+  void ub_walk(const Value &v) {
+    const Node *n = N(v);
+    if (!n) return;
+    if (n->is("FUNC_DECL") || n->is("CLASS")) return;
+    if (n->is("CLOSURE")) {
+      if (const Node *uses = n->node("uses"))
+        for (const Value *u : uses->list()) ub_bad_.insert(N(*u)->str("name"));
+      return;
+    }
+    if (n->is("ARROW_FUNC")) {
+      std::vector<std::string> free;
+      arrow_free_vars(*n, free);
+      for (const std::string &name : free) ub_bad_.insert(name);
+      return;
+    }
+    if (n->is("TRY") || n->is("YIELD") || n->is("YIELD_FROM") || n->is("INCLUDE_OR_EVAL")) ub_ok_ = false;
+    if (n->is("VAR")) {
+      if (n->get("name").k != Value::Str) ub_ok_ = false;
+      return;
+    }
+    auto is_var = [](const Value &x) { return is_kind(x, "VAR") && N(x)->get("name").k == Value::Str; };
+    if (n->is("ASSIGN")) {
+      if (is_var(n->get("var"))) ub_writes_.push_back({N(n->get("var"))->str("name"), &n->get("expr"), 0});
+      else ub_target(n->get("var"));
+      ub_walk(n->get("expr"));
+      return;
+    }
+    if (n->is("ASSIGN_OP")) {
+      if (is_var(n->get("var")) && n->flag_text() != "BINARY_COALESCE")
+        ub_writes_.push_back({N(n->get("var"))->str("name"), &n->get("expr"), binop_of(*n)});
+      else ub_target(n->get("var"));
+      ub_walk(n->get("expr"));
+      return;
+    }
+    if (n->is("PRE_INC") || n->is("PRE_DEC") || n->is("POST_INC") || n->is("POST_DEC")) {
+      if (is_var(n->get("var"))) ub_writes_.push_back({N(n->get("var"))->str("name"), nullptr, 0});
+      else ub_target(n->get("var"));
+      return;
+    }
+    if (n->is("ASSIGN_REF") || n->is("ISSET") || n->is("EMPTY") || n->is("UNSET") || n->is("GLOBAL") ||
+        n->is("STATIC") || n->is("CATCH")) {
+      ub_bad_all(v);
+      return;
+    }
+    if (n->is("FOREACH")) {
+      ub_walk(n->get("expr"));
+      ub_target(n->get("value"));
+      ub_target(n->get("key"));
+      ub_walk(n->get("stmts"));
+      return;
+    }
+    if (n->is("ARRAY_ELEM") && n->flag("ARRAY_ELEM_REF")) {
+      ub_bad_all(v);
+      return;
+    }
+    if (n->is("CALL")) {
+      const Node *callee = n->node("expr");
+      bool known = false;
+      int64_t byref = 0;
+      if (callee && callee->is("NAME")) {
+        auto qn = resolve_fn_name(cur_ns_, callee->str("name"), callee, false);
+        std::string name = lower_ascii(qn.second.empty() ? qn.first : qn.second);
+        auto fit = mod_.fns.find(lower_ascii(qn.first));
+        auto bit = builtins().find(name);
+        if (fit != mod_.fns.end()) known = true, byref = fit->second->byref;
+        else if (bit != builtins().end()) known = true, byref = bit->second.byref;
+      } else {
+        ub_walk(n->get("expr"));
+      }
+      ub_args(n->get("args"), known, byref);
+      return;
+    }
+    if (n->is("METHOD_CALL") || n->is("NULLSAFE_METHOD_CALL") || n->is("STATIC_CALL") || n->is("NEW")) {
+      for (const auto &kv : n->kids)
+        if (kv.first != "args") ub_walk(kv.second);
+      ub_args(n->get("args"), false, 0);
+      return;
+    }
+    for (const auto &kv : n->kids) ub_walk(kv.second);
+  }
+
+  unsigned ub_var(const std::string &name) {
+    if (ub_bad_.count(name)) return U_ANY;
+    auto it = ub_ty_.find(name);
+    return it == ub_ty_.end() ? U_ANY : it->second;
+  }
+  static unsigned ub_op(int op, unsigned a, unsigned b) {
+    if ((a | b) & U_ANY) return U_ANY;
+    switch (op) {
+      case PHPOP_ADD: case PHPOP_SUB: case PHPOP_MUL: case PHPOP_DIV: case PHPOP_POW: return U_NUM;
+      case PHPOP_MOD: case PHPOP_SL: case PHPOP_SR: case PHPOP_BAND: case PHPOP_BOR: case PHPOP_BXOR: return U_INT;
+      default: return U_ANY;
+    }
+  }
+  unsigned ub_type(const Value &v) {
+    if (v.k == Value::Int) return U_INT;
+    if (v.k == Value::Float) return U_FLOAT;
+    return ub_type_n(N(v));
+  }
+  unsigned ub_type_n(const Node *n) {
+    if (!n) return U_ANY;
+    if (n->is("VAR")) return n->get("name").k == Value::Str ? ub_var(n->str("name")) : U_ANY;
+    if (n->is("CONST")) {
+      const Node *nm = n->node("name");
+      if (!nm) return U_ANY;
+      std::string s = nm->str("name");
+      if (!s.empty() && s[0] == '\\') s = s.substr(1);
+      if (s.find('\\') != std::string::npos || (cur_ns_ && !cur_ns_->ns.empty() && cur_ns_->consts.count(s)))
+        return U_ANY;
+      std::string l = lower_ascii(s);
+      if (l == "true") return U_TRUE;
+      if (l == "false") return U_FALSE;
+      if (l == "null") return U_NULL;
+      if (const PhpConst *pc = php_constant(s)) return pc->kind == 'L' ? U_INT : pc->kind == 'D' ? U_FLOAT : U_ANY;
+      return U_ANY;
+    }
+    if (n->is("BINARY_OP")) {
+      const std::string f = n->flag_text();
+      static const std::set<std::string> boolean = {
+          "BINARY_BOOL_AND", "BINARY_BOOL_OR", "BINARY_BOOL_XOR", "BINARY_IS_IDENTICAL", "BINARY_IS_NOT_IDENTICAL",
+          "BINARY_IS_EQUAL", "BINARY_IS_NOT_EQUAL", "BINARY_IS_SMALLER", "BINARY_IS_SMALLER_OR_EQUAL",
+          "BINARY_IS_GREATER", "BINARY_IS_GREATER_OR_EQUAL"};
+      if (boolean.count(f)) return U_BOOL;
+      if (f == "BINARY_SPACESHIP") return U_INT;
+      if (f == "BINARY_COALESCE") {
+        unsigned a = ub_type(n->get("left"));
+        return a & U_ANY ? U_ANY : (a & ~U_NULL) | ub_type(n->get("right"));
+      }
+      return ub_op(binop_of(*n), ub_type(n->get("left")), ub_type(n->get("right")));
+    }
+    if (n->is("UNARY_OP")) {
+      const std::string f = n->flag_text();
+      if (f == "UNARY_BOOL_NOT") return U_BOOL;
+      unsigned a = ub_type(n->get("expr"));
+      if (f == "UNARY_SILENCE") return a;
+      if (a & U_ANY) return U_ANY;
+      if (f == "UNARY_MINUS" || f == "UNARY_PLUS") return U_NUM;
+      if (f == "UNARY_BITWISE_NOT") return U_INT;
+      return U_ANY;
+    }
+    if (n->is("CAST")) {
+      const std::string f = n->flag_text();
+      return f == "TYPE_LONG" ? U_INT : f == "TYPE_DOUBLE" ? U_FLOAT : f == "TYPE_BOOL" ? U_BOOL : U_ANY;
+    }
+    if (n->is("ISSET") || n->is("EMPTY") || n->is("INSTANCEOF")) return U_BOOL;
+    if (n->is("CONDITIONAL")) {
+      const Value &t = n->get("true");
+      return (t.is_null() ? ub_type(n->get("cond")) : ub_type(t)) | ub_type(n->get("false"));
+    }
+    if (n->is("ASSIGN")) return ub_type(n->get("expr"));
+    if (n->is("ASSIGN_OP") && is_kind(n->get("var"), "VAR") && n->flag_text() != "BINARY_COALESCE")
+      return ub_op(binop_of(*n), ub_type(n->get("var")), ub_type(n->get("expr")));
+    if (n->is("PRE_INC") || n->is("PRE_DEC") || n->is("POST_INC") || n->is("POST_DEC")) {
+      unsigned a = ub_type(n->get("var"));
+      return a & U_ANY ? U_ANY : a | U_NUM;
+    }
+    if (n->is("CALL")) {
+      const Node *callee = n->node("expr");
+      if (!callee || !callee->is("NAME")) return U_ANY;
+      auto qn = resolve_fn_name(cur_ns_, callee->str("name"), callee, false);
+      std::string name = lower_ascii(qn.second.empty() ? qn.first : qn.second);
+      auto fit = mod_.fns.find(lower_ascii(qn.first));
+      if (fit != mod_.fns.end()) {
+        const FnDecl &f = *fit->second;
+        if (f.generator || f.returns_ref) return U_ANY;
+        return ub_decl(parse_type(f.ret_type, f.line, true, f.cls));
+      }
+      if (builtins().count(name)) {
+        auto it = builtin_returns().find(name);
+        if (it != builtin_returns().end()) return ub_type_text(it->second);
+      }
+      return U_ANY;
+    }
+    return U_ANY;
+  }
+
+  void unbox_vars(const std::vector<const Value *> &body) {
+    if (d_->kind == FnDecl::Main || d_->generator || needs_symtab_) return;
+    for (const Value *s : body) ub_walk(*s);
+    if (!ub_ok_) return;
+    ub_active_ = true;
+    for (const FnDecl::Use &u : d_->uses) ub_bad_.insert(u.name);
+    ub_bad_.insert("this");
+    if (d_->params)
+      for (const Value *pv : d_->params->list()) {
+        const Node &p = *N(*pv);
+        std::string name = p.str("name");
+        if (p.flag("PARAM_REF") || p.flag("PARAM_VARIADIC")) {
+          ub_bad_.insert(name);
+          continue;
+        }
+        unsigned t = ub_decl(parse_type(p.get("type"), p.line, false, d_->cls));
+        if (!p.get("default").is_null()) t |= ub_type(p.get("default"));
+        if (t & U_ANY) ub_bad_.insert(name);
+        else ub_ty_[name] |= t;
+      }
+    for (const auto &kv : cv_)
+      if (kv.first[0] == '\1' || is_superglobal(kv.first)) ub_bad_.insert(kv.first);
+    for (const auto &kv : cv_)
+      if (!ub_bad_.count(kv.first)) ub_ty_[kv.first] |= 0;
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (const UbWrite &w : ub_writes_) {
+        if (ub_bad_.count(w.var)) continue;
+        unsigned t = !w.rhs ? (ub_var(w.var) & U_ANY ? U_ANY : ub_var(w.var) | U_NUM)
+                     : w.op ? ub_op(w.op, ub_var(w.var), ub_type(*w.rhs)) : ub_type(*w.rhs);
+        if (t & U_ANY) {
+          ub_bad_.insert(w.var);
+          changed = true;
+        } else if ((ub_ty_[w.var] | t) != ub_ty_[w.var]) {
+          ub_ty_[w.var] |= t;
+          changed = true;
+        }
+      }
+    }
+    for (const auto &kv : cv_) {
+      if (ub_bad_.count(kv.first)) continue;
+      Unboxed u{reg(), reg(), reg(), 0};
+      ub_decl_regs(u);
+      ub_[kv.second] = u;
+    }
   }
 
   // ---------------------------------------------------------------- the variable scan
@@ -2143,8 +2663,8 @@ class Fn {
                : f == "BINARY_IS_GREATER" ? PHPOP_GT : f == "BINARY_IS_GREATER_OR_EQUAL" ? PHPOP_GE : 0;
       if (op) {
         // an ordering of two integers branches on the comparison itself
-        int a = expr(n->get("left"));
-        int b = expr(n->get("right"));
+        int a = operand(n->get("left"));
+        int b = operand(n->get("right"));
         std::string pa = P(a), pb = P(b), lslow = label(), lcont = label();
         guard_tag(pa, PHP_LONG, lslow);
         guard_tag(pb, PHP_LONG, lslow);
@@ -2646,7 +3166,7 @@ class Fn {
         return t;
       }
       if (is_cv(lhs)) {
-        int val = expr(rhs);
+        int val = operand(rhs);
         Target t = target(lhs);
         int c = var(*N(lhs));
         if (val != c) call("phprt_assign", {P(c), P(val)});
@@ -2697,7 +3217,7 @@ class Fn {
       if (e.flag_text() == "BINARY_COALESCE") return coalesce_assign(e);
       int op = binop_of(e);
       if (is_cv(lhs)) {
-        int val = expr(e.get("expr"));
+        int val = operand(e.get("expr"));
         int c = var(*N(lhs));
         { std::string pc = P(c); binop_at(op, pc, pc, P(val)); }
         return c;
@@ -2738,10 +3258,10 @@ class Fn {
         return t;
       }
       int op = binop_of(e);
-      int a = expr(e.get("left"));
+      int a = operand(e.get("left"));
       // A temporary left operand stays; a variable is read when the operator runs (Zend's CV operands).
-      int b = expr(e.get("right"));
-      int t = tmp();
+      int b = operand(e.get("right"));
+      int t = ub_scalar_op(op, e.get("left"), e.get("right")) ? ub_temp() : tmp();
       binop_at(op, P(t), P(a), P(b));
       return t;
     }
@@ -2795,7 +3315,7 @@ class Fn {
       return t;
     }
     if (k == "CONDITIONAL") {
-      int t = tmp();
+      int t = ub_active_ && !(ub_type_n(&e) & U_ANY) ? ub_temp() : tmp();
       std::string lelse = label(), lend = label();
       const Value &tv = e.get("true");
       if (tv.is_null()) {  // a ?: b
@@ -3443,6 +3963,8 @@ class Fn {
       return ret;
     }
     const BuiltinInfo &b = bit->second;
+    if (ub_active_ && name == "intdiv" && n == 2 && !is_kind(*args[0], "NAMED_ARG") && !is_kind(*args[1], "NAMED_ARG"))
+      return intdiv_inline(*args[0], *args[1], b, base, ret);
     if (n < b.min || (b.max >= 0 && n > b.max)) {
       // the runtime's call raises PHP's ArgumentCountError
       int cs = tmp_n(PHPRT_CALL_SLOTS);
@@ -3460,6 +3982,27 @@ class Fn {
     if (scoped.count(name)) after_call();
     release_args(args, base, b.byref, false);
     return ret;
+  }
+
+  // intdiv(A, B) of two integers inline (not by -1, whose INT_MIN case is an error, nor by 0); else the builtin's call.
+  int intdiv_inline(const Value &av, const Value &bv, const BuiltinInfo &b, int base, int ret) {
+    int x = operand(av);
+    int y = operand(bv);
+    int t = ub_temp();
+    std::string px = P(x), py = P(y), lslow = label(), ldone = label();
+    guard_tag(px, PHP_LONG, lslow);
+    guard_tag(py, PHP_LONG, lslow);
+    std::string a = long_at(px), d = long_at(py);
+    goto_if(op2("le.u", "long", op2("wadd", "long", d, c_long(1)), c_long(1), "bool"), lslow);
+    put_long(P(t), op2("cdiv", "long", a, d));
+    jump(ldone);
+    raw_label(lslow);
+    call("phprt_copy", {P(base), px});
+    call("phprt_copy", {P(base + 1), py});
+    call("phprt_builtin", {c_int(b.id), P(ret), P(base), c_int(2)});
+    call("phprt_copy", {P(t), P(ret)});
+    raw_label(ldone);
+    return t;
   }
 
   int method_call(const Node &e) {
