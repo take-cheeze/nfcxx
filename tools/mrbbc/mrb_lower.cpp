@@ -71,7 +71,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
-              kS1EachSlice = 8, kS1EachCons = 9;
+              kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13;
 constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 4, kBInject = 5, kBEachCons = 6, kBStep = 7,
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
@@ -3263,7 +3263,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const int send1_more = (!has_blk && n == 1 && k == 0 && !dispatch)
       ? (name == "to_i" ? kS1ToI : name == "count" ? kS1Count : name == "take" ? kS1Take : name == "delete_at" ? kS1DeleteAt :
          name == "replace" ? kS1Replace : name == "clock_gettime" ? kS1ClockGettime :
-         name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice : name == "each_cons" ? kS1EachCons : -1) : -1;
+         name == "slice!" ? kS1SliceBang : name == "cover?" ? kS1Cover : name == "each_slice" ? kS1EachSlice :
+         name == "each_cons" ? kS1EachCons : name == "default=" ? kS1HashDefaultEq :
+         name == "begin" ? kS1MatchBegin : name == "end" ? kS1MatchEnd : name == "offset" ? kS1MatchOffset : -1) : -1;
   // count, none?, delete_if, sort, sort! and inject and reduce with a block, each_cons(n) and Integer#step(limit[, step])
   // (mrbbc_blk_misc)
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block

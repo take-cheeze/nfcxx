@@ -6261,6 +6261,17 @@ static void set_last_match(const MV *m) {
   last_match_ready = 1;
 }
 
+static long match_char_offset(const MStr *s, long byte_off) {
+  long i = 0, chars = 0;
+  if (s->enc != MRBBC_ENC_UTF8) return byte_off;
+  while (i < byte_off) {
+    long span = utf8_span(s->p + i, byte_off - i);
+    i += span > 0 ? span : 1;
+    chars++;
+  }
+  return chars;
+}
+
 /* group k of a MatchData (m): a new String of its bytes, or nil when the group did not match */
 static MV match_group(const MV *m, long k) {
   const MMatch *x = match_of(m);
@@ -17840,6 +17851,61 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       }
       gc_unprotect(mark);
       *dst = out;
+      return;
+    }
+    case MRBBC_S1_HASH_DEFAULT_EQ: {
+      if (tag_of(recv) != MRBBC_HASH) no_method("default=", recv);
+      check_mutable(recv);
+      hash_of(recv)->dflt = nil_value();
+      hash_of(recv)->dflt_val = *arg;
+      hash_of(recv)->has_dflt = 1;
+      *dst = *arg;
+      return;
+    }
+    case MRBBC_S1_MATCH_BEGIN:
+    case MRBBC_S1_MATCH_END:
+    case MRBBC_S1_MATCH_OFFSET: {
+      const MMatch *m;
+      const MStr *s;
+      long idx;
+      if (tag_of(recv) != MRBBC_MATCH)
+        no_method(which == MRBBC_S1_MATCH_BEGIN ? "begin" : which == MRBBC_S1_MATCH_END ? "end" : "offset", recv);
+      if (tag_of(arg) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "MatchData#begin/end/offset with a non-Integer index is not lowered yet");
+      m = match_of(recv);
+      idx = (long)int_of(arg);
+      if (idx < 0 || idx >= m->n) {
+        snprintf(msg, sizeof msg, "index %ld out of matches", idx);
+        mrbbc_raise("IndexError", msg);
+      }
+      if (m->pos[2 * idx] < 0) {
+        if (which == MRBBC_S1_MATCH_OFFSET) {
+          MV a = new_ary_value(2), nil = nil_value();
+          int mark = gc_protect(&a);
+          mrbbc_ary_push(&a, &nil);
+          mrbbc_ary_push(&a, &nil);
+          gc_unprotect(mark);
+          *dst = a;
+        } else {
+          *dst = nil_value();
+        }
+        return;
+      }
+      s = str_of(&m->str);
+      if (which == MRBBC_S1_MATCH_BEGIN) {
+        *dst = int_value(match_char_offset(s, m->pos[2 * idx]));
+      } else if (which == MRBBC_S1_MATCH_END) {
+        *dst = int_value(match_char_offset(s, m->pos[2 * idx + 1]));
+      } else {
+        MV a = new_ary_value(2);
+        MV b = int_value(match_char_offset(s, m->pos[2 * idx]));
+        MV e = int_value(match_char_offset(s, m->pos[2 * idx + 1]));
+        int mark = gc_protect(&a);
+        mrbbc_ary_push(&a, &b);
+        mrbbc_ary_push(&a, &e);
+        gc_unprotect(mark);
+        *dst = a;
+      }
       return;
     }
     case MRBBC_S1_COVER:
