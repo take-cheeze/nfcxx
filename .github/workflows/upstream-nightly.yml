@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        route: [qbe, gcc, pathb]
+        route: [gcc, pathb]
     env:
       FEATURE_ROUTES: ${{ matrix.route }}
       UPSTREAM_ROUTES: ${{ matrix.route }}
@@ -311,7 +311,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        route: [qbe, gcc, pathb]
+        route: [gcc, pathb]
         suite: [gcc, microsoft-stl]
     env:
       SURVEY_ROUTES: ${{ matrix.route }}

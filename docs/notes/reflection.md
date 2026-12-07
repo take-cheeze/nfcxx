@@ -97,6 +97,7 @@ What it registers, from reflection alone:
 | `RegisterInterface`, `RegisterInterfaceMethod` | a class annotated `[[=nfcasbind::script_interface]]` (abstract, with a virtual destructor): a script interface, registered with the names, whose methods are its public pure virtual functions (a base's too) whose types pass as they are (no converted type but a smart pointer to a counted type or a `std::optional` of one, by value or `const` reference, and as a result by value, `T@` as in the table's "smart pointers" row; no reference or pointer result; a handle parameter is a plain `T@`, as an interface method takes no auto handle); script classes implement it (`class Wander : Behavior { ... }`). Its proxy is a class of the same namespace (or class) deriving from `nfcasbind::script_proxy<T>` (found by reflection, not registered itself), which the user writes, since C++26 cannot declare overrides from reflection (no member injection): each pure virtual function overridden by `return call<^^T::f>(args...);`. `call<M>` runs the interface method M was registered as (its function kept per engine) on the script object in a context from the engine's pool, which finds the script class's method; a script exception is passed on to the script running (the method returning a value-initialized result), or thrown as `nfcasbind::script_error` when the host called with no script running. With a proxy, a `T *` parameter is the handle `T@` (null as `nullptr`), a `T &` one `T &inout` (the engine checks for null), each seen through a proxy made for the call and destroyed after it (the function must not keep the pointer); a `std::shared_ptr<T>` or `std::unique_ptr<T>` parameter is `T@` too, a new proxy the host keeps as long as it likes, until before the engine is shut down. A proxy holds a reference to the script object (`AddRef` when made, `Release` when destroyed) |
 | default arguments | a function, method, static member function, constructor or factory with defaulted parameters: one more registration for each, without it and the ones after it (`volume(w, h = 2, d = 3)` is also `volume(int)` and `volume(int, int)`), through a wrapper (`prefix_call`, `prefix_method`, or `construct`/`make` over the first parameter types) in which C++ supplies the default (reflection does not give its value) |
 | class templates as template types | a class template annotated `[[=nfcasbind::script_template]]` is a script template type (`RegisterObjectType("Stack<class T>", 0, asOBJ_REF \| asOBJ_NOCOUNT \| asOBJ_TEMPLATE)`, `Pair<class T1, class T2>` for two type parameters, in the script namespace of its namespace) whose instances are the C++ specializations a type alias of the template's namespace names (`using IntStack = Stack<int>;`; several aliases of one instance register it once): each is registered, after every other name of the bound namespaces (a subtype may be any of their classes) and in the order of the first aliases (`Stack<Box<int>>` after `Box<int>`), as an explicit template specialization (`RegisterObjectType("Stack<int>", sizeof, flags)`, AngelScript 2.38 `as_scriptengine.cpp`: a name that parses as an instance of a registered template replaces the instance the engine generated for it), a type of its own with the C++ instance's flags, kind and members as any class has them (a template annotated `[[=nfcasbind::ref]]` makes every instance a counted reference type: the annotations are the template's, instantiated with each instance), so value and reference templates both work, natively and generically. The script template itself has no members and no instance of its own; its template callback (`asBEHAVE_TEMPLATE_CALLBACK`, `bool f(int &in, bool &out)`) accepts a subtype only while nfcasbind registers a specialization (the engine generates the instance it replaces, asking the callback), so a script naming another instance (`Stack<double>`) does not build ("Attempting to instantiate invalid template type 'Stack<double>'"; a registered specialization is found before the callback is asked). Subtypes are spelled as in `array<T>` (unqualified: a primitive, an enum, `string`, a bound value class, another instance, a `const` one (`Fixed<const int>`), or a handle: a pointer to a reference type with handles (`Stack<Node *>` is `Stack<Node@>`, `const Node *` `const Node@`; the instance's members count as a `T *`'s do, `Node@+`), or a `shared_ptr`, `ref_ptr` or user intrusive pointer to a counted type (`Slot<nfcasbind::ref_ptr<Node>>` is `Slot<Node@>`); AngelScript takes a specialization with a handle or `const` subtype as any other (`as_scriptengine.cpp` parses the name as a data type). Two instances spelled the same (`Stack<Node *>` and `Stack<nfcasbind::ref_ptr<Node>>`) would be one script type of two C++ layouts: only the one whose alias comes first is bound, the other left out (`spelling_taken`)), and a declaration names an instance by its template's script namespace in full (`util::Pair<int, string>`), as a parameter, result, data member, funcdef parameter, array element (`array<Box<int>>`) or list element type. An instance no alias names has no script type: what uses it is left out (`Box<float> boxed()` of `Stack<float>`). An instance's static member functions are global functions in the script namespace named after its first alias (`IntBox::make(5)`; there is no namespace `Box<int>`) |
+| function templates, member function templates | a specialization is bound when a variable of type `nfcasbind::instances` in the template's own scope lists it: `inline constexpr nfcasbind::instances twice_of{^^twice<int>, ^^twice<std::string>, ^^twice<Box<int>>};` in a namespace, `static constexpr nfcasbind::instances get_of{^^get<int>, ^^get<float>};` in a class (a class template's too, `^^as<int>` then naming each instance's specialization). AngelScript has no script-visible function templates of the application's, so each listed specialization is registered as the function it is, as any function, method, static member function, free operator or member operator of its scope is (`RegisterGlobalFunction("int twice(const int &in)")`, `Vec2 opDiv(int) const`), natively and generically, with converted parameters, funcdefs and default-argument overloads; its script name is the template's (the instantiations are overloads by parameter types), or the template's `[[=nfcasbind::rename]]`, or the listing variable's (`[[=nfcasbind::rename{"to_double"}]] inline constexpr nfcasbind::instances to_double_of{^^convert<double, float>};`), needed where two would differ in their result or template arguments only (else the engine refuses the second, one failure counted). A specialization listed twice is registered once; one of a skipped template, or listed by a skipped variable, is not; a listed specialization of a base's member template is inherited as a base's method is, and a derived class's member template of the same name hides it. The variable is not a script property; an `nfcasbind::instances` naming what is not a function template specialization, or a function of another scope, does not compile. P3394 gives a template no annotations (and EDG's `annotations_of` of a template is empty), so the list cannot be an annotation on the template; EDG's `members_of` lists instantiated specializations (gap 12), which `bind_namespace` and `all_members` leave out, so a specialization the host happens to instantiate (`twice<double>`) is not bound unless listed |
 
 Types: `bool`, the integers by size (`int8` ... `uint64`), `float`, `double`, `std::string` as `string` (the
 `scriptstdstring` add-on; `const char *` and `std::string_view` too, as parameters (`const string &in`) and results),
@@ -117,8 +118,10 @@ private and protected members, a class in a class, and anything annotated `[[=nf
 `[[=nfcasbind::rename{"dot"}]]` gives a script name. Each call returns the number of registrations the engine refused;
 its message callback says why.
 
-Not mapped: templates but class templates annotated `[[=nfcasbind::script_template]]` (above; function templates, member
-templates, variable templates and alias templates are not, and of a script template: an instance no type alias of the
+Not mapped: templates but class templates annotated `[[=nfcasbind::script_template]]` and the function template
+specializations an `nfcasbind::instances` variable lists (above; variable templates and alias templates are not, nor a
+specialization of a constructor template or of a conversion function template (no `^^` names one), nor function templates
+as script templates (an application function cannot be one), and of a script template: an instance no type alias of the
 template's namespace names, one with a non-type template argument (AngelScript's templates have type parameters only) or a
 subtype with no subtype spelling (a pointer to a value type, a `const` pointer or smart pointer, a `std::unique_ptr`, a
 reference type by value, a container), one spelled as an instance bound before it (`Stack<Node *>` after
@@ -200,7 +203,7 @@ same pair of arguments (function pointer, calling convention) for a registration
 
 `scripts/setup-angelscript.sh` builds AngelScript 2.38.0 (the upstream SDK as Debian and Ubuntu package it, from the
 Ubuntu archive, SHA-256 pinned) with the host g++ into `build/angelscript`, and again with `AS_MAX_PORTABILITY` as
-`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds seventeen programs with nfcxx on both
+`libangelscript-portable.a` (no native calls). `tests/angelscript/run.sh` builds eighteen programs with nfcxx on both
 backends, natively against the first and with `-DAS_MAX_PORTABILITY` against the second (so a registration that is not
 generic is refused), and compares their output, the same for both. `tests/angelscript/game.cpp`
 (`expected.txt`): two enums' values, a POD all-floats class returned by value through the native calls (`opAdd`, `opNeg`,
@@ -288,6 +291,18 @@ member, a `unique_ptr` and `weak_ptr` parameter, a `shared_ptr &`, an `optional`
 functions, lambdas), a native `std::function` the script calls, a `Node *` callback sharing the funcdef; `array<Node@>` of
 `shared_ptr`s and `ref_ptr`s in and out; a garbage collected type's cycle through `ref_ptr` fields collected; objects the
 host keeps outliving the engine; every count 0 in the end.
+`tests/angelscript/fntemplates.cpp` (`fntemplates.expected.txt`): free function templates listed by `nfcasbind::instances`
+variables, instantiated with `int`, `float`, `std::string`, an enum, a value class and a script template's instance
+(`twice(Box<int>)`), as overloads of one name; two specializations differing in their result only, one renamed by its
+variable (`to_double`); a template's own rename (`biggest`); a default argument's overload; `std::string_view`,
+`std::vector` (`array<T>`) and `std::function` (a funcdef: a script function and a lambda) parameters; a free operator
+template (`Vec2 * int`, `Vec2 * float`); a template in a nested namespace (`util::clamp_to`); member function templates of
+a value class (methods, a static member function `Vec2::splat`, a member operator template as `opDiv`), of a counted
+reference class (renamed instantiations differing in their template argument only), of a base (inherited by a derived
+value class), and of a script template (`Box<int>::as_int()`, `Box<float>::as_int()`, each instance's own
+specialization); a specialization listed twice registered once; none bound for `twice<double>` (instantiated by the host,
+so in EDG's `members_of`, but listed by no variable), a skipped template's or a skipped variable's; the variables not
+global properties; every object freed.
 `tests/angelscript/smartptrs2.cpp` (`smartptrs2.expected.txt`): two user intrusive pointer class templates annotated
 `[[=nfcasbind::intrusive_ptr]]` (`counted<T>`, counting through the object's `AddRef()`/`Release()`, with no adopting
 constructor; `owned<T>`, with one) as `Node@`: parameters (`null` an empty pointer), results, arrays in and out, callbacks
@@ -329,8 +344,8 @@ array and dictionary add-ons into every program and `weakref` into `kinds`.
 
 ## EDG gaps met on the way
 
-Each was met writing `nfcasbind` (whose header still has the workarounds it was written with). All but 6, 9, 10, 11 and 20 are
-fixed in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them (9 to 11 and 20 are worked around in the header). `nfcasbind` itself uses `template for` over ranges
+Each was met writing `nfcasbind` (whose header still has the workarounds it was written with). All but 6, 9 to 14 and 20 are
+fixed in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them (9 to 14 and 20 are worked around in the header). `nfcasbind` itself uses `template for` over ranges
 (`bind_funcdefs`, the default-argument overloads) since the first fix.
 
 1. **Fixed: iterating expansion statements.** `template for` took only a brace list; over a range
@@ -394,6 +409,24 @@ fixed in EDG now; `tests/cases/reflection_expansion_and_lookup.cpp` covers them 
    template declared but not defined is left as it is). `annotations_of` of the template itself is empty (P3394 gives a
    template none), which is why
    a script template's instances are named by type aliases rather than listed in an annotation the template carries.
+12. **Open: `members_of` lists function template specializations.** Of a namespace and of a class, the function template
+   specializations instantiated so far (`int twice(int)`, `int Bag::get<int>() const`) and each template's own pattern
+   (`T twice(T)`) are members, `is_function` and not `is_template` (`has_template_arguments` is true of both), as P2996
+   has them not. Left in, `bind_namespace` registered whatever specializations the program happened to instantiate (and
+   would have tried the pattern); `namespace_members` and `scope_members` (under `all_members`) drop them
+   (`fn_specialization`), and add only those an `nfcasbind::instances` variable lists. `annotations_of` of such a
+   specialization does give the template's annotations (`[[=nfcasbind::rename]]` and `skip` on the template apply to it),
+   while that of the template is empty, as for class templates (11).
+13. **Open: a reflection of an operator function template mangles with the operator's spelling.** `f<^^n::operator*>()`
+   (the template `template <class T> V operator*(const V &, T)`) is `_Z1fI__REFL__L_ZN1n9operator*E__ENDREFL__Evv`: the
+   gcc backend's C refuses the `*` ("expected '=', ',', ';', 'asm' or '__attribute__' before '*' token"); the pathb backend
+   takes it. A specialization (`^^n::operator*<int>`) mangles properly. `bind_namespace` expanded every member of a
+   namespace, templates too (they bound nothing), so a free operator template in a bound namespace broke the build on gcc;
+   `namespace_members` and `scope_members` leave templates out.
+14. **Open: a temporary in a for-range-initializer is not kept to the end of the loop (C++23 P2718).** Not about reflection,
+   but met with it: `for (info f : extract<instances>(m).functions)` in a constant evaluation reads the destroyed
+   temporary ("attempt to access expired storage"), as does any constexpr `for (int x : make().s)`; `scope_instances` and
+   `instance_rename` keep the extracted value in a variable first.
 
 20. **Open: `decltype` of a member access through a dependent splice.** `decltype(s->[:M:])` with `M` a template parameter
    (or an expansion statement's `constexpr` reflection) is an internal error, "assertion failed at: "expr.c", line 18450 in

@@ -15,6 +15,8 @@ namespace php {
 // A call of a PHP library function the runtime does not have: refused (false), or a call by name that fails when it
 // runs, as in a php without that extension (true: programs that check function_exists and bring polyfills).
 extern bool defer_missing;
+// Keep provably scalar local variables (null, bool, int, float) of functions in registers (--unbox).
+extern bool unbox;
 std::string lower_module(const Node &file, const std::string &source_name, const std::string &id = "0");
 
 }  // namespace php

@@ -351,6 +351,10 @@ typedef struct MClass {
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
   long ninc, capinc, next_, capext;
+  /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
+   * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
+  struct MClass **pres;
+  long npre, cappre;
   int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
 } MClass;
 
@@ -1003,12 +1007,32 @@ static MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
 static MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 
 /* The method of the name in the modules c includes (mrbbc_include): the last included first, each module before the modules it
- * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...). where gets the module it is found in. */
+ * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...), and after the modules it prepends (mrbbc_prepend). where
+ * gets the module it is found in. */
+static MDef *find_in_pres_sym(MClass *c, const char *name, MClass **where, long *sym);
 static MDef *find_in_incs_sym(MClass *c, const char *name, MClass **where, long *sym) {
   long i;
   for (i = c->ninc; i-- > 0;) {
     MClass *m = c->incs[i];
-    MDef *d = find_def_sym(m->defs, name, sym);
+    MDef *d = m->npre != 0 ? find_in_pres_sym(m, name, &m, sym) : NULL;
+    if (d == NULL) d = find_def_sym(m->defs, name, sym);
+    if (d == NULL && m->ninc != 0) d = find_in_incs_sym(m, name, &m, sym);
+    if (d != NULL) {
+      if (where != NULL) *where = m;
+      return d;
+    }
+  }
+  return NULL;
+}
+
+/* The method of the name in the modules c prepends (mrbbc_prepend): the last prepended first, each module after the modules it
+ * prepends itself and before those it includes (Ruby's ancestors: P2's prepends, P2, P2's modules, P1, ..., C). */
+static MDef *find_in_pres_sym(MClass *c, const char *name, MClass **where, long *sym) {
+  long i;
+  for (i = c->npre; i-- > 0;) {
+    MClass *m = c->pres[i];
+    MDef *d = m->npre != 0 ? find_in_pres_sym(m, name, &m, sym) : NULL;
+    if (d == NULL) d = find_def_sym(m->defs, name, sym);
     if (d == NULL && m->ninc != 0) d = find_in_incs_sym(m, name, &m, sym);
     if (d != NULL) {
       if (where != NULL) *where = m;
@@ -1028,7 +1052,9 @@ static MDef *find_in_incs(MClass *c, const char *name, MClass **where) {
 static MDef *find_chain_walk(MClass *c, const char *name, MClass **where) {
   long sym = -2;
   for (; c != NULL; c = c->super) {
-    MDef *d = find_def_sym(c->defs, name, &sym);
+    MDef *d = c->npre != 0 ? find_in_pres_sym(c, name, where, &sym) : NULL;
+    if (d != NULL) return d;
+    d = find_def_sym(c->defs, name, &sym);
     if (d != NULL) {
       if (where != NULL) *where = c;
       return d;
@@ -1072,6 +1098,7 @@ static void mro_push(MClass ***v, long *n, long *cap, MClass *c) {
   }
   (*v)[(*n)++] = c;
 }
+static void mro_prepends(MClass ***v, long *n, long *cap, long from, MClass *c);
 static void mro_expand(MClass ***v, long *n, long *cap, long from, MClass *c) {
   long i, j;
   for (i = c->ninc; i-- > 0;) {
@@ -1079,6 +1106,20 @@ static void mro_expand(MClass ***v, long *n, long *cap, long from, MClass *c) {
     int seen = 0;
     for (j = from; j < *n && !seen; j++) seen = (*v)[j] == m;
     if (seen) continue;
+    mro_prepends(v, n, cap, from, m);
+    mro_push(v, n, cap, m);
+    mro_expand(v, n, cap, from, m);
+  }
+}
+/* the modules c prepends (mrbbc_prepend), the last prepended first, each with its own prepends before it and its includes after */
+static void mro_prepends(MClass ***v, long *n, long *cap, long from, MClass *c) {
+  long i, j;
+  for (i = c->npre; i-- > 0;) {
+    MClass *m = c->pres[i];
+    int seen = 0;
+    for (j = from; j < *n && !seen; j++) seen = (*v)[j] == m;
+    if (seen) continue;
+    mro_prepends(v, n, cap, from, m);
     mro_push(v, n, cap, m);
     mro_expand(v, n, cap, from, m);
   }
@@ -1089,19 +1130,23 @@ static MClass **mro_of(MClass *c, long *n) {
   *n = 0;
   for (; c != NULL; c = c->super) {
     long from = *n;
+    mro_prepends(&v, n, &cap, from, c);
     mro_push(&v, n, &cap, c);
-    mro_expand(&v, n, &cap, from, c);
+    mro_expand(&v, n, &cap, *n - 1, c);
   }
   return v;
 }
 
-/* Whether c is m or has m among its ancestors (its superclasses and the modules it and they include). */
+/* Whether c is m or has m among its ancestors (its superclasses and the modules it and they include or prepend). */
 static int has_ancestor(MClass *c, MClass *m) {
   for (; c != NULL; c = c->super) {
     long i;
     if (c == m) return 1;
     for (i = 0; i < c->ninc; i++) {
       if (has_ancestor(c->incs[i], m)) return 1;
+    }
+    for (i = 0; i < c->npre; i++) {
+      if (has_ancestor(c->pres[i], m)) return 1;
     }
   }
   return 0;
@@ -1253,7 +1298,9 @@ void mrbbc_remove_singleton(MV *dst, MV *argv, long argc) {
 
 /* The method of the name in module m or the modules it includes. */
 static MDef *find_in_module(MClass *m, const char *name) {
-  MDef *d = find_def(m->defs, name);
+  long sym = -2;
+  MDef *d = m->npre != 0 ? find_in_pres_sym(m, name, NULL, &sym) : NULL;
+  if (d == NULL) d = find_def(m->defs, name);
   if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, NULL);
   return d;
 }
@@ -1386,6 +1433,74 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
     }
   }
   *dst = self;
+}
+
+/* prepend M1, M2, ... of a class or module recv, the modules in argv[1..argc] (argv[0] is recv): each module goes in front of
+ * recv's own methods in the method lookup of its instances (Module#prepend), the first argument nearest to the front (Ruby's
+ * order), a later prepend before the earlier ones; a module recv already prepends is skipped (CRuby's). A module that has recv
+ * among its ancestors is a cyclic prepend (ArgumentError), anything but a module a TypeError. A module that recv's ancestors
+ * have otherwise (an include of recv or of a superclass) would be in its ancestors twice, which the lowered super does not
+ * tell apart: NotImplementedError. A value that is not a class or module has no prepend (NoMethodError: main's too, as
+ * CRuby's). The value is recv. */
+void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
+  long k, i;
+  MClass *target;
+  if (tag_of(recv) != MRBBC_CLS) no_method("prepend", recv);
+  target = cls_of(recv);
+  if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+  for (k = 1; k <= argc; k++) {
+    if (tag_of(&argv[k]) != MRBBC_CLS || !cls_of(&argv[k])->is_module) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "wrong argument type %s (expected Module)",
+               tag_of(&argv[k]) == MRBBC_CLS ? "Class" : class_name(&argv[k]));
+      mrbbc_raise("TypeError", msg);
+    }
+  }
+  check_mutable(recv);
+  for (k = argc; k >= 1; k--) {
+    MClass *m = cls_of(&argv[k]);
+    int seen = 0;
+    if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic prepend detected");
+    for (i = 0; i < target->npre && !seen; i++) seen = target->pres[i] == m;
+    if (seen) continue;
+    if (has_ancestor(target, m)) {
+      char msg[512];
+      snprintf(msg, sizeof msg, "prepend of %s, which the ancestors of %s already have, is not lowered yet", m->name,
+               target->name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+    cls_list_add(&target->pres, &target->npre, &target->cappre, m);
+  }
+  *dst = *recv;
+}
+
+static MV new_ary_value(long cap);
+/* recv.prepend(args) of a call with a receiver: a class's or module's prepend (mrbbc_prepend), otherwise Array#prepend
+ * (mrbbc_send_more's unshift). args[0..nargs) are the arguments; nargs -1 is a splat, args[0] its Array. */
+void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs) {
+  if (tag_of(recv) == MRBBC_CLS) {
+    MV *argv;
+    const MV *src = args;
+    long k, n = nargs;
+    int mark;
+    MV vec;
+    if (nargs < 0) {
+      if (tag_of(&args[0]) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "prepend of a splat of this kind is not lowered yet");
+      n = ary_of(&args[0])->len;
+      src = ary_of(&args[0])->items;
+    }
+    /* recv, then the modules, in an Array of their own (rooted while the prepend runs) */
+    vec = new_ary_value(n + 1);
+    mark = gc_protect(&vec);
+    argv = ary_of(&vec)->items;
+    argv[0] = *recv;
+    for (k = 0; k < n; k++) argv[k + 1] = src[k];
+    ary_of(&vec)->len = n + 1;
+    mrbbc_prepend(dst, &argv[0], argv, n);
+    gc_unprotect(mark);
+    return;
+  }
+  mrbbc_send_more(dst, recv, args, nargs < 0 ? 1 : nargs, nargs < 0 ? MRBBC_X_UNSHIFT_SPLAT : MRBBC_X_UNSHIFT);
 }
 
 /* A def or attr_* in a `class << obj` body (self is recv): a singleton method of recv whose visibility is the body's mode, as
@@ -3365,6 +3480,8 @@ void mrbbc_errinfo_pop(void) {
 }
 
 static int ivar_defined(const MV *self, const char *key);
+static int stat_obj_p(const MV *v);
+static int stat_read(MV *dst, const MV *recv, const char *name);
 static MV explicit_cause;
 static int explicit_cause_set, cause_busy;
 
@@ -7249,6 +7366,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else if (tag_of(recv) == MRBBC_HASH) r = int_value(hash_of(recv)->len);
       else if (tag_of(recv) == MRBBC_SYM) r = int_value((int64_t)strlen(sym_of(recv)));
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
+      else if (m == MRBBC_M_SIZE && stat_obj_p(recv)) stat_read(&r, recv, "size");  /* File::Stat#size */
       else no_method(m == MRBBC_M_SIZE ? "size" : "length", recv);
       break;
     case MRBBC_M_NOT:
@@ -10073,7 +10191,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     } else {
       /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
       static const struct { const char *name; int code; } sym_methods[] = {
-        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
+        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
         {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
         {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
         {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
@@ -14288,6 +14406,87 @@ static void host_lines(MV *dst, const MV *content) {
 }
 #endif
 
+/* ---- File::Stat: File.stat and File.lstat's value (an object of the class File::Stat) keeps what the call read in ivars of
+ * its own (stat_size, stat_kind, and the Times stat_atime, stat_mtime and stat_ctime); its mtime, atime, ctime, size, file?,
+ * directory? and symlink? read them (mrbbc_stat_send, String#size's and Time#ctime's calls). File.mtime and File.atime are
+ * the Times of a stat. The Times are local, with the file system's nanoseconds, as CRuby's. */
+static int stat_obj_p(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls != NULL && strcmp(obj_of(v)->cls->name, "File::Stat") == 0 &&
+         ivar_defined(v, "stat_kind");
+}
+#if MRBBC_LIBUV
+static MV time_from_ns(int64_t sec, int32_t nsec);
+/* stat (follow 1) or lstat of path: a File::Stat in *dst (which 0), or its atime (1) or mtime (2); an Errno error names fn */
+static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, int which) {
+  static const char *const keys[3] = {"stat_atime", "stat_mtime", "stat_ctime"};
+  long long size = 0, t[6];
+  int kind = 0, r, i;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  r = mrbbc_uv_stat_times(path, follow, &size, &kind, t);
+  if (r < 0) host_error_at(r, fn, path);
+  if (which != 0) {
+    *dst = time_from_ns((int64_t)t[which == 1 ? 0 : 2], (int32_t)t[which == 1 ? 1 : 3]);
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = host_class("File::Stat");
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  o->ext = NULL;
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  roots[1] = int_value((int64_t)size);
+  mrbbc_setiv(&roots[0], "stat_size", &roots[1]);
+  roots[1] = int_value(kind);
+  mrbbc_setiv(&roots[0], "stat_kind", &roots[1]);
+  for (i = 0; i < 3; i++) {
+    roots[1] = time_from_ns((int64_t)t[2 * i], (int32_t)t[2 * i + 1]);
+    mrbbc_setiv(&roots[0], keys[i], &roots[1]);
+  }
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+/* A time argument of File.utime in seconds: a Time, an Integer or a Float (Time.at's), nil the current time; anything else
+ * is CRuby's TypeError. */
+static double time_arg_seconds(const MV *v);
+#endif
+
+/* File::Stat's mtime, atime, ctime, file?, directory?, symlink? and size (recv a File::Stat): *dst gets the value; 0 for
+ * another receiver or name. */
+static int stat_read(MV *dst, const MV *recv, const char *name) {
+  MV kind;
+  if (!stat_obj_p(recv)) return 0;
+  if (strcmp(name, "mtime") == 0 || strcmp(name, "atime") == 0 || strcmp(name, "ctime") == 0) {
+    mrbbc_getiv(dst, recv, name[0] == 'm' ? "stat_mtime" : name[0] == 'a' ? "stat_atime" : "stat_ctime");
+    return 1;
+  }
+  if (strcmp(name, "size") == 0) {
+    mrbbc_getiv(dst, recv, "stat_size");
+    return 1;
+  }
+  mrbbc_getiv(&kind, recv, "stat_kind");
+  if (strcmp(name, "file?") == 0) *dst = bool_value(int_of(&kind) == 1);           /* MRBBC_UV_FILE */
+  else if (strcmp(name, "directory?") == 0) *dst = bool_value(int_of(&kind) == 2); /* MRBBC_UV_DIR */
+  else if (strcmp(name, "symlink?") == 0) *dst = bool_value(int_of(&kind) == 3);   /* MRBBC_UV_LINK */
+  else return 0;
+  return 1;
+}
+
+/* recv.mtime, atime, file?, directory? or symlink? of no argument, a name the program does not define: a File::Stat's
+ * (stat_read); a File's (File#mtime, ...) is not lowered (NotImplementedError); anything else has no such method. */
+void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
+  char msg[160];
+  if (stat_read(dst, recv, name)) return;
+  if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls != NULL && strcmp(obj_of(recv)->cls->name, "File") == 0) {
+    snprintf(msg, sizeof msg, "File#%s is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  no_method(name, recv);
+}
+
 /* The class methods of File, Dir and FileUtils that the lowering sends here (mrb_lower.cpp, host_class_method): argv[0] is
  * the receiver, argv[1..argc] the arguments. The receiver is the constant itself (the lowering saw it), unless the
  * constant has been reassigned: any other receiver is NoMethodError. */
@@ -14338,6 +14537,24 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
         } else {
           *dst = bool_value(r == 0 && size == 0);                          /* zero?, empty? */
         }
+      } else if (strcmp(name, "stat") == 0 || strcmp(name, "lstat") == 0 || strcmp(name, "mtime") == 0 ||
+                 strcmp(name, "atime") == 0) {
+        const char *path;
+        host_path_arg(&args[0]); /* TypeError for a value that is not a String, as CRuby's */
+        path = host_string(&args[0], 1);
+        const int which = name[0] == 'm' ? 2 : name[0] == 'a' ? 1 : 0;
+        file_stat_of(dst, path, name[0] != 'l', which == 2 ? "rb_file_s_mtime" : which == 1 ? "rb_file_s_atime" :
+                     name[0] == 'l' ? "rb_file_s_lstat" : "rb_file_s_stat", which);
+      } else if (strcmp(name, "utime") == 0) {
+        /* File.utime(atime, mtime, *paths): the count of paths */
+        double at = time_arg_seconds(&args[0]), mt = time_arg_seconds(&args[1]);
+        for (i = 2; i < argc; i++) host_path_arg(&args[i]);
+        for (i = 2; i < argc; i++) host_string(&args[i], 1);
+        for (i = 2; i < argc; i++) {
+          r = mrbbc_uv_utime(str_of(&args[i])->p, at, mt);
+          if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
+        }
+        *dst = int_value(argc - 2);
       } else if (strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) {
         for (i = 0; i < argc; i++) host_string(&args[i], 1);
         for (i = 0; i < argc; i++) {
@@ -15139,6 +15356,7 @@ static void traverse(const void *p) {
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
       for (e = c->sconsts; e != NULL; e = e->next) mark_value(&e->val);
       for (k = 0; k < c->ninc; k++) mark_obj(c->incs[k]);
+      for (k = 0; k < c->npre; k++) mark_obj(c->pres[k]);
       for (k = 0; k < c->next_; k++) mark_obj(c->exts[k]);
       break;
     }
@@ -15299,6 +15517,7 @@ static void free_object(GCHdr *h) {
       free((void *)((MClass *)p)->smembers);
       free(((MClass *)p)->owned_name);
       free(((MClass *)p)->incs);
+      free(((MClass *)p)->pres);
       free(((MClass *)p)->exts);
       break;
     case GC_REGEX:
@@ -16319,6 +16538,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     return;
   }
   switch (m) {
+    case MRBBC_M_TO_INT:
+      if (tag_of(recv) == MRBBC_BIG) mrbbc_raise("RangeError", "integer out of range");
+      *dst = int_value(int_arg(recv));
+      return;
     case MRBBC_M_SVALUE:
       if (tag_of(recv) != MRBBC_ARY) no_method("__svalue", recv);
       *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
@@ -23124,6 +23347,28 @@ static MV time_value(TV v, int mode, int32_t off) {
   return ptr_value(MRBBC_TIME, t);
 }
 
+#if MRBBC_LIBUV
+/* a local Time of whole seconds and nanoseconds (File.mtime's, File::Stat's) */
+static MV time_from_ns(int64_t sec, int32_t nsec) { return time_value(tv_ns(sec, nsec), TM_LOCAL, 0); }
+
+static TV time_now_tv(void);
+/* File.utime's time argument in seconds (see its declaration in the File section) */
+static double time_arg_seconds(const MV *v) {
+  char msg[160];
+  TV now;
+  switch (tag_of(v)) {
+    case MRBBC_TIME: return tv_to_f(&time_of(v)->v);
+    case MRBBC_INT: return (double)int_of(v);
+    case MRBBC_FLT: return flt_of(v);
+    case MRBBC_NIL: now = time_now_tv(); return tv_to_f(&now);
+    default:
+      snprintf(msg, sizeof msg, "can't convert %s into time", class_name(v));
+      mrbbc_raise("TypeError", msg);
+  }
+  return 0;
+}
+#endif
+
 /* ---- zones: utc_offset_arg ---- */
 /* 1: UTC, 2: the offset *off, 0: not an offset (a String CRuby would look up as a zone name) */
 static int utc_offset_str(const char *s, long len, long *off) {
@@ -24153,6 +24398,7 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
     time_clock_gettime(dst, recv, &argv[1], &argv[2]);
     return;
   }
+  if (argc == 0 && kw == 0 && strcmp(name, "ctime") == 0 && stat_read(dst, recv, name)) return; /* File::Stat#ctime */
   if (tag_of(recv) != MRBBC_TIME) no_method(name, recv);
   {
     MTime *t = time_of(recv);
