@@ -2187,7 +2187,7 @@ template <class V, class H, class Q, class A> struct ret_conv<const hash_map<V, 
 template <class E> E elem_from(const void *p)
 {
   if constexpr (shared_handle<E>) {
-    auto *h = *static_cast<typename E::element_type *const *>(p);
+    auto *h = *static_cast<smart_elem<E> *const *>(p);
     if (h) count_add(h);
     return smart_from<E>(h);
   } else if constexpr (sequence<E>) {
@@ -2208,7 +2208,7 @@ template <class E> E elem_from(const void *p)
 template <class E> void elem_set(CScriptArray &a, asUINT i, const E &v)
 {
   if constexpr (shared_handle<E>) {
-    typename E::element_type *h = v.get();
+    smart_elem<E> *h = v.get();
     if constexpr (smart_kind(^^E) == 1)
       if (h && !count_backed(v)) {
         not_counted();
