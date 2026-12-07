@@ -635,10 +635,13 @@ build = ENV['CC_GENERATED_ONLY'] == '1' ? nil : Bc2cppFixtureRuntime.full_or_bui
 
 Dir.mktmpdir('bc2cpp-gc-root') do |dir|
   code, err = Bc2cppFixtureRuntime.generate(SOURCE, dir, core: true, only_owners: OWNERS)
-  # EMBED_STORE_OUTLINED: bc2cpp_embed_store keeps the old slot value itself (bc2cpp.rb).
+  # EMBED_STORE_OUTLINED: bc2cpp_embed_store keeps the old slot value itself (bc2cpp.rb); EMBED_STORE_AT names the
+  # slot by its offset.
+  embed_at = ->(field) { /bc2cpp_embed_store_at(?:_unfrozen)?\(M, \w+, self, offsetof\(GcRoot_ivars, #{field}\) \/ / }
   embedded_store = lambda do |field|
     code.include?("bc2cpp_keep_old(M, ((GcRoot_ivars*)DATA_PTR(self))->#{field});") ||
-      code.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->#{field}, /)
+      code.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->#{field}, /) ||
+      code.match?(embed_at.call(field))
   end
   suite.check('an embedded ivar store roots the value it replaces',
               code.include?('bc2cpp_keep_old(M, ((GcRoot_ivars*)') || code.include?('bc2cpp_embed_store'))
@@ -714,7 +717,21 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                 batch_body.call(imm_off).scan('bc2cpp_keep_old(M, ').size == 2)
     suite.check('BC2CPP_IMMEDIATE_OLD=0 roots it again', !imm_off.include?('/* IMMEDIATE_OLD */') &&
                 (imm_off.include?('bc2cpp_keep_old(M, ((GcRoot_ivars*)DATA_PTR(self))->ivar_flag);') ||
-                 imm_off.include?('&((GcRoot_ivars*)DATA_PTR(self))->ivar_flag, ')))
+                 imm_off.include?('&((GcRoot_ivars*)DATA_PTR(self))->ivar_flag, ') ||
+                 imm_off.match?(embed_at.call('ivar_flag'))))
+  end
+  suite.check('an outlined slot store names the slot by its offset, value first (EMBED_STORE_AT)',
+              code.match?(embed_at.call('ivar_cur')) && !code.include?('bc2cpp_embed_store_unfrozen(M, self, &'))
+  Dir.mktmpdir('bc2cpp-gc-root-store-at') do |at_dir|
+    ENV['BC2CPP_EMBED_STORE_AT'] = '0'
+    begin
+      at_off, = Bc2cppFixtureRuntime.generate(SOURCE, at_dir, core: true, only_owners: OWNERS)
+    ensure
+      ENV.delete('BC2CPP_EMBED_STORE_AT')
+    end
+    suite.check('BC2CPP_EMBED_STORE_AT=0 passes the slot address again',
+                !at_off.match?(embed_at.call('ivar_cur')) &&
+                at_off.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->ivar_cur, /))
   end
   Dir.mktmpdir('bc2cpp-gc-root-summary') do |summary_dir|
     ENV['BC2CPP_ELEMENT_READ_SUMMARY'] = '0'
