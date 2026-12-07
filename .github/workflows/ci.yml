@@ -108,6 +108,7 @@ jobs:
       - name: Cache keys for the rebuilt outputs
         id: key
         run: |
+          echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
           echo "toolchain=$(git rev-parse HEAD:3rd/edg)-$(git rev-parse HEAD:3rd/qbe)" >> "$GITHUB_OUTPUT"
           echo "host=$(gcc -dumpfullversion)-$(g++ -dumpfullversion)-ruby$(ruby -e 'print RUBY_VERSION')" >> "$GITHUB_OUTPUT"
           echo "go=$(go env GOVERSION 2>/dev/null)" >> "$GITHUB_OUTPUT"
@@ -131,7 +132,7 @@ jobs:
             build/poly/${{ matrix.backend }}
             build/poly-lua/${{ matrix.backend }}
             build/poly-js/${{ matrix.backend }}
-          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/**', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-interp-${{ runner.os }}-${{ matrix.backend }}-${{ hashFiles('scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/cuda/**', 'lib/ehshim/**', 'lib/asan/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -153,6 +154,13 @@ jobs:
       # tests/uop/run.sh differentiates with onnxsim and checks models with onnx and onnxruntime (docs/notes/uop-autodiff.md); without
       # them those tests print SKIP. The C++ library is the primary way (scripts/setup-onnxsim.sh builds onnxsim 0.8.1's sources, pinned
       # by hash, in about 2 minutes; the cache key holds the script and the shim); the pip packages also serve the Python fallback.
+      - name: Restore pip cache for Python test dependencies
+        if: matrix.onnx
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-uop-${{ runner.os }}-onnx-0.8.1
+
       - name: Python test dependencies (onnx, onnxruntime, numpy, onnxsim)
         if: matrix.onnx
         run: |
@@ -182,7 +190,21 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/test-bin
-          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/**', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/**', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+          key: test-bin-${{ matrix.group || matrix.suite }}-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.suite == 'poly' && hashFiles('lib/poly/**', 'lib/ast/**', 'tests/poly/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') || hashFiles('lib/uop/**', 'lib/poly/**', 'tests/uop/**', 'scripts/nfcxx*', 'scripts/nfcc*', 'scripts/driver-*', 'scripts/response-file.rb', 'scripts/pathb-*', 'scripts/setup-poly*', 'scripts/mruby-rt-config.rb', 'scripts/mrb.rb', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'tools/weak-symbols/**', 'nfcxx', 'nfcc', 'be/**', 'lib/ehshim/**', 'lib/asan/**', 'lib/cuda/**') }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.host }}-${{ steps.key.outputs.go }}
+
+      - name: Restore the AST front end
+        if: matrix.ffi
+        uses: actions/cache@v6
+        with:
+          path: build/libclang-edg
+          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
+
+      - name: Restore AngelScript
+        if: matrix.angelscript
+        uses: actions/cache@v6
+        with:
+          path: build/angelscript
+          key: angelscript-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-angelscript.sh') }}
 
       # The Path B harness (scripts/setup-pathb.sh), keyed as the pathb-build job keys it: its inputs are be/ and the script, and the EDG revision.
       - name: Path B harness cache key
@@ -299,6 +321,13 @@ jobs:
       - name: Build the Path B harness
         if: steps.harness.outputs.cache-hit != 'true'
         run: scripts/setup-pathb.sh
+
+      - name: Restore Playwright Chromium cache
+        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
 
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
@@ -429,31 +458,148 @@ jobs:
   #   tests/ehshim/run.sh      the EH shim (lib/ehshim): libstdc++ exceptions and exception_ptr on gcc, qbe and Path B
   #   tests/safeptr/run.sh     -fsafe-pointers (lib/safeptr, docs/notes/safe-pointers.md), and the Path B probes under it
   pathb-changes:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
       full_ci: ${{ steps.paths.outputs.full_ci }}
       test_matrix: ${{ steps.paths.outputs.test_matrix }}
+      bc2cpp_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.bc2cpp == 'true' }}
+      cext2mrbgem_changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.cext2mrbgem == 'true' }}
+      mrbbc_changed: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.mrbbc == 'true' }}
     steps:
       # fetch-depth 0: the change check diffs against the base commit, which a shallow clone does not have.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        with:
+          filters: |
+            cext2mrbgem:
+            - "tools/cext2mrbgem/**"
+            - "tests/cext2mrbgem/**"
+            - ".github/workflows/ci.yml"
+            mrbbc:
+            - "tools/mrbbc/**"
+            - "tests/mrbbc/**"
+            - "bc2cpp/tools/mrbc_rb/**"
+            - "bc2cpp/tools/bc2cpp/backend.rb"
+            - "Gemfile"
+            - "Gemfile.lock"
+            - "scripts/pathb-qbe-emit.rb"
+            - "scripts/pathb-c-emit.rb"
+            - "scripts/mrb.rb"
+            - "scripts/world-overlay.sh"
+            - "scripts/world-discover.rb"
+            - "scripts/discourse-discover.sh"
+            - "tools/world/**"
+            - "worlds/discourse/**"
+            - "scripts/tool-ensure.rb"
+            - "scripts/setup-mruby.sh"
+            - "scripts/mruby-tool-config.rb"
+            - "scripts/mruby-ninja.rb"
+            - "3rd/mruby-onig-regexp"
+            - "3rd/mruby-json"
+            - "scripts/setup-qbe.sh"
+            - "3rd/qbe"
+            - "scripts/ci-scope.rb"
+            - "tests/ci/scope_check.rb"
+            - ".github/workflows/ci.yml"
+            bc2cpp:
+            - "bc2cpp/**"
+            - "tests/bc2cpp/**"
+            - "tools/mrbbc/**"
+            - "tests/mrbbc/**"
+            - "tests/driver-state-records/**"
+            - "scripts/nfcxx-state*"
+            - "scripts/nfcxx-emit-hip*"
+            - "scripts/nfcxx-emit-hip.rb"
+            - "scripts/nfcxx-emit-hip-core.rb"
+            - "scripts/nfcxx-emit-hip-main.rb"
+            - "scripts/nfcxx-state.rb"
+            - "scripts/nfcxx-state-records.rb"
+            - "scripts/nfcxx-state-records-main.rb"
+            - "scripts/nfcxx-sanitize*"
+            - "tests/driver-sanitize/**"
+            - "scripts/nfcxx-sanitize.rb"
+            - "scripts/nfcxx-sanitize-main.rb"
+            - "scripts/nfcxx-sanitize-core.rb"
+            - "tests/driver-emithip/**"
+            - "scripts/setup-mrbbc*"
+            - "scripts/pathb-qbe-emit.rb"
+            # The other Ruby scripts a world compiles (tests/bc2cpp/worlds.list): a change to one is a change to its world. Without
+            # these a change that the interpreter takes and the compiled build does not (a backtick, ENV, a regexp) reached main
+            # unchecked. tests/ci/scope_check.rb keeps this list in step with the run_*.sh scripts.
+            - "scripts/pathb-ssa.rb"
+            - "scripts/pathb-egraph.rb"
+            - "scripts/pathb-ssa-qbe.rb"
+            - "scripts/pathb-nothrow.rb"
+            - "scripts/pathb-ir-opt.rb"
+            - "scripts/pathb-structure.rb"
+            - "scripts/pathb-ssa-structurize.rb"
+            - "scripts/pathb-cil-emit.rb"
+            - "scripts/pathb-wgsl-emit.rb"
+            - "scripts/pathb-spirv-emit.rb"
+            - "scripts/pathb-spirv-kernel-emit.rb"
+            - "scripts/pathb-wasm-emit.rb"
+            - "scripts/llvm-to-pathb.rb"
+            - "scripts/sycl-rewrite.rb"
+            - "scripts/cpp-feature-checklist.rb"
+            - "scripts/cpp-feature-report.rb"
+            - "scripts/bc2cpp"
+            - "scripts/setup-bc2cpp.sh"
+            - "scripts/bc2cpp-self"
+            - "scripts/setup-bc2cpp-self.sh"
+            - "Gemfile"
+            - "Gemfile.lock"
+            - "scripts/pathb-borrowck.rb"
+            - "scripts/response-file.rb"
+            - "scripts/driver-options.rb"
+            - "tests/pathb-borrow/**"
+            - "be/nfcxx_*.c"
+            - "scripts/nfcxx-*"
+            # a world compiles this Ruby script (bc2cpp base_rbs_native.rb runs it); scope_check.rb lists plain .rb paths
+            - "scripts/nfcxx-cpp.rb"
+            # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
+            - "scripts/nfcxx-cache-plan.rb"
+            - "scripts/nfcxx-early-exit.rb"
+            - "scripts/setup-libclang-edg.sh"
+            # a glob, as the bash name was: this build step is not a bc2cpp world script
+            - "scripts/build-libclang-edg.*"
+            - "scripts/setup-edg.sh"
+            # The submodules and scripts the nfcxx-clang-parity job builds from (the toolchain action's cache keys): a bump
+            # of EDG or QBE, or a change to their setup, must re-run the parity check.
+            - "3rd/edg"
+            - "3rd/qbe"
+            - "scripts/setup-qbe.sh"
+            - "scripts/qbe-*.patch"
+            # a glob, as the bash name was: scope_check.rb lists plain .rb paths, and this one is not compiled by a bc2cpp world
+            - "scripts/pathb-ldrt*"
+            - "be/nfcxx_*.h"
+            - ".github/actions/toolchain/**"
+            - ".github/workflows/ci.yml"
+
       - uses: ruby/setup-ruby@v1
+        if: github.event_name != 'schedule'
         with:
           ruby-version: '3.3'
 
-      # Only isolated bc2cpp/test/docs PRs omit the general compiler matrix.
+      # Only isolated bc2cpp/mrbbc/cext2mrbgem/test/docs PRs omit the general compiler matrix.
       # Main pushes and manual runs retain full coverage; failed selection blocks the gate.
       - name: Check CI routing policy
+        if: github.event_name != 'schedule'
         run: ruby tests/ci/scope_check.rb
 
       - name: Select CI coverage
+        if: github.event_name != 'schedule'
         id: paths
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: ruby scripts/ci-scope.rb
 
   pathb-build:
@@ -588,6 +734,13 @@ jobs:
           key: mruby-${{ runner.os }}-${{ hashFiles('scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb', 'scripts/mrb.rb') }}
           fail-on-cache-miss: true
 
+      - name: Restore Playwright Chromium cache
+        if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
+
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
 
@@ -604,8 +757,8 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
-      bc2cpp-changes, world, mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
-      cext2mrbgem-changes, cext2mrbgem, mrbbc-changes, mrbbc]
+      world, mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      cext2mrbgem, mrbbc]
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -679,30 +832,9 @@ jobs:
 
   # The cext2mrbgem converter suite (tools/cext2mrbgem, its fixtures under tests/cext2mrbgem): it runs when those paths change, or
   # on a manual run, and not with every build. The schedule does not run it: the weekly run is mrbc-snapshot alone.
-  cext2mrbgem-changes:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.paths.outputs.cext2mrbgem == 'true' }}
-    steps:
-      # dorny/paths-filter diffs against the checked-out repository; without this step its git calls fail outside a checkout.
-      - uses: actions/checkout@v7
-
-      - uses: dorny/paths-filter@v4
-        id: paths
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
-        with:
-          filters: |
-            cext2mrbgem:
-            - "tools/cext2mrbgem/**"
-            - "tests/cext2mrbgem/**"
-            - ".github/workflows/ci.yml"
-
   cext2mrbgem:
-    needs: cext2mrbgem-changes
-    if: needs.cext2mrbgem-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.cext2mrbgem_changed == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -720,58 +852,13 @@ jobs:
   # (tests/mrbbc/runtime): it runs when a path the suites build from changes, or on a manual run. The filter is the producer,
   # its tests, the tools the suites run (mrbc_rb, the mruby tool and its mrbc, scripts/pathb-qbe-emit.rb, QBE) and their setup.
   # tests/ci/scope_check.rb keeps the filter in step with the run scripts.
-  mrbbc-changes:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      changed: ${{ github.event_name == 'workflow_dispatch' || steps.paths.outputs.mrbbc == 'true' }}
-    steps:
-      # dorny/paths-filter diffs against the checked-out repository; without this step its git calls fail outside a checkout.
-      - uses: actions/checkout@v7
-
-      - uses: dorny/paths-filter@v4
-        id: paths
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
-        with:
-          filters: |
-            mrbbc:
-            - "tools/mrbbc/**"
-            - "tests/mrbbc/**"
-            - "bc2cpp/tools/mrbc_rb/**"
-            - "bc2cpp/tools/bc2cpp/backend.rb"
-            - "Gemfile"
-            - "Gemfile.lock"
-            - "scripts/pathb-qbe-emit.rb"
-            - "scripts/pathb-c-emit.rb"
-            - "scripts/mrb.rb"
-            - "scripts/world-overlay.sh"
-            - "scripts/world-discover.rb"
-            - "scripts/discourse-discover.sh"
-            - "tools/world/**"
-            - "worlds/discourse/**"
-            - "scripts/tool-ensure.rb"
-            - "scripts/setup-mruby.sh"
-            - "scripts/mruby-tool-config.rb"
-            - "scripts/mruby-ninja.rb"
-            - "3rd/mruby-onig-regexp"
-            - "3rd/mruby-json"
-            - "scripts/setup-qbe.sh"
-            - "3rd/qbe"
-            - "scripts/ci-scope.rb"
-            - "tests/ci/scope_check.rb"
-            - ".github/workflows/ci.yml"
-
-  # One leg per value layout (MRBBC_VALUE 8, the default, then 4 and 16), and the default layout once more with GC stress
-  # (MRBBC_GC_THRESHOLD=1: a collection before every allocation). The suites exit 77 when mrbc, the mruby interpreter or QBE is
-  # missing; this job provides all three, so a 77 is a failure of the step like any other non-zero status. Each suite's last
-  # line (the counts of programs it ran) goes to the job summary.
   mrbbc:
-    needs: mrbbc-changes
-    if: github.event_name != 'schedule' && needs.mrbbc-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -849,7 +936,15 @@ jobs:
           command -v ninja || { sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build; }
           scripts/setup-mruby.sh
 
+      - name: Restore QBE
+        id: qbe
+        uses: actions/cache@v6
+        with:
+          path: build/qbe
+          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
+
       - name: Build QBE
+        if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
 
       - name: mrbbc ${{ matrix.name }}
@@ -866,114 +961,17 @@ jobs:
   # The bc2cpp jobs below run when a path they build from changes, as the bc2cpp workflow's own path filter did, and on a manual
   # run; the weekly run is mrbc-snapshot alone. `changed` is true on the schedule and dispatch events, and on a push or pull
   # request that touches a path in the filter.
-  bc2cpp-changes:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      changed: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.paths.outputs.bc2cpp == 'true' }}
-    steps:
-      # dorny/paths-filter diffs against the checked-out repository; without this step its git calls fail outside a checkout.
-      - uses: actions/checkout@v7
-
-      - uses: dorny/paths-filter@v4
-        id: paths
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
-        with:
-          filters: |
-            bc2cpp:
-            - "bc2cpp/**"
-            - "tests/bc2cpp/**"
-            - "tools/mrbbc/**"
-            - "tests/mrbbc/**"
-            - "tests/driver-state-records/**"
-            - "scripts/nfcxx-state*"
-            - "scripts/nfcxx-emit-hip*"
-            - "scripts/nfcxx-emit-hip.rb"
-            - "scripts/nfcxx-emit-hip-core.rb"
-            - "scripts/nfcxx-emit-hip-main.rb"
-            - "scripts/nfcxx-state.rb"
-            - "scripts/nfcxx-state-records.rb"
-            - "scripts/nfcxx-state-records-main.rb"
-            - "scripts/nfcxx-sanitize*"
-            - "tests/driver-sanitize/**"
-            - "scripts/nfcxx-sanitize.rb"
-            - "scripts/nfcxx-sanitize-main.rb"
-            - "scripts/nfcxx-sanitize-core.rb"
-            - "tests/driver-emithip/**"
-            - "scripts/setup-mrbbc*"
-            - "scripts/pathb-qbe-emit.rb"
-            # The other Ruby scripts a world compiles (tests/bc2cpp/worlds.list): a change to one is a change to its world. Without
-            # these a change that the interpreter takes and the compiled build does not (a backtick, ENV, a regexp) reached main
-            # unchecked. tests/ci/scope_check.rb keeps this list in step with the run_*.sh scripts.
-            - "scripts/pathb-ssa.rb"
-            - "scripts/pathb-egraph.rb"
-            - "scripts/pathb-ssa-qbe.rb"
-            - "scripts/pathb-nothrow.rb"
-            - "scripts/pathb-ir-opt.rb"
-            - "scripts/pathb-structure.rb"
-            - "scripts/pathb-ssa-structurize.rb"
-            - "scripts/pathb-cil-emit.rb"
-            - "scripts/pathb-wgsl-emit.rb"
-            - "scripts/pathb-spirv-emit.rb"
-            - "scripts/pathb-spirv-kernel-emit.rb"
-            - "scripts/pathb-wasm-emit.rb"
-            - "scripts/llvm-to-pathb.rb"
-            - "scripts/sycl-rewrite.rb"
-            - "scripts/cpp-feature-checklist.rb"
-            - "scripts/cpp-feature-report.rb"
-            - "scripts/bc2cpp"
-            - "scripts/setup-bc2cpp.sh"
-            - "scripts/bc2cpp-self"
-            - "scripts/setup-bc2cpp-self.sh"
-            - "Gemfile"
-            - "Gemfile.lock"
-            - "scripts/pathb-borrowck.rb"
-            - "scripts/response-file.rb"
-            - "scripts/driver-options.rb"
-            - "tests/pathb-borrow/**"
-            - "be/nfcxx_*.c"
-            - "scripts/nfcxx-*"
-            # a world compiles this Ruby script (bc2cpp base_rbs_native.rb runs it); scope_check.rb lists plain .rb paths
-            - "scripts/nfcxx-cpp.rb"
-            # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
-            - "scripts/nfcxx-cache-plan.rb"
-            - "scripts/nfcxx-early-exit.rb"
-            - "scripts/setup-libclang-edg.sh"
-            # a glob, as the bash name was: this build step is not a bc2cpp world script
-            - "scripts/build-libclang-edg.*"
-            - "scripts/setup-edg.sh"
-            # The submodules and scripts the nfcxx-clang-parity job builds from (the toolchain action's cache keys): a bump
-            # of EDG or QBE, or a change to their setup, must re-run the parity check.
-            - "3rd/edg"
-            - "3rd/qbe"
-            - "scripts/setup-qbe.sh"
-            - "scripts/qbe-*.patch"
-            # a glob, as the bash name was: scope_check.rb lists plain .rb paths, and this one is not compiled by a bc2cpp world
-            - "scripts/pathb-ldrt*"
-            - "be/nfcxx_*.h"
-            - ".github/actions/toolchain/**"
-            - ".github/workflows/ci.yml"
-
-  # bc2cpp (bc2cpp/, the mruby-to-C++ compiler moved from rpg-maker-clone, docs/notes/bc2cpp-migration.md) compiling the worlds
-  # under tests/bc2cpp/ (one tests/bc2cpp/run_<world>.sh per world: optcarrot, then nfcxx's own Ruby scripts, one world each,
-  # listed in tests/bc2cpp/worlds.list and run three to a job) against a pinned rpg-maker-clone checkout (tests/bc2cpp/fetch.sh).
-  # It needs only the host compiler and Ruby 4.0, not the EDG toolchain. They are in build-and-test's needs, so they gate
-  # whenever bc2cpp-changes reports a change (scripts/ci-scope.rb, BC2CPP_JOBS): a run that skipped them is refused.
-  # The worlds (tests/bc2cpp/worlds.list), three shards: a shard runs its worlds one after another in this job
-  # (tests/bc2cpp/run_worlds.rb balances them by the list's weights, runs every world even after one fails, and prints a
-  # per-world summary), so the checkout, Ruby, the build tools and the fetched world are paid for once per shard, not once per
-  # world. A new world goes in worlds.list; raise the shard count here and in --shard when the shards outgrow the timeout.
   world:
-    needs: bc2cpp-changes
-    if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     steps:
       # No submodules: the worlds build from the pinned rpg-maker-clone checkout, not from 3rd/.
       - uses: actions/checkout@v7
@@ -998,7 +996,7 @@ jobs:
 
       # -O2: the runner's Ubuntu g++ 13.3 miscompiles the -O3 build (SIGILL inside a call to bc2cpp_hint_violation that
       # is never entered); Debian's 13.5 and -O2 both pass.
-      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 3
+      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 4
         env:
           OPTCARROT_COMPILED_FLAGS: -O2
           # The Ruby emitter is the default compiler. Every world runs verify (it also runs the fork's mrbc and fails on any
@@ -1007,7 +1005,7 @@ jobs:
           # dispatch with mrbc_rb=record, then snapshot.rb --update --from-record on the artifact).
           BC2CPP_MRBC_RB_OVERRIDE: ${{ inputs.mrbc_rb }}
           BC2CPP_MRBC_RECORD_DIR: ${{ runner.temp }}
-        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/3
+        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/4
 
       - name: Upload the snapshot records
         if: always() && inputs.mrbc_rb == 'record'
@@ -1022,13 +1020,15 @@ jobs:
   # source, and the `-v` listing; ~3 min together, so run in full rather than sampled) and bc2cpp's loader through it. tests/bc2cpp/run_mrbc_rb.sh runs
   # the tests against one oracle build. Uses the root Gemfile's Prism 1.9.0 under Ruby 4.0.
   mrbc-rb:
-    needs: bc2cpp-changes
-    if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     # Native integration plus the full emitter oracle suite: main runs took about 34 minutes, and a PR run on a slow
     # runner was cancelled at 45, then at 60 (its other jobs took about half as long again as on main). Most of the native
     # tests' time was compiling the runtime for every program; it is now compiled once per flag set (MrbbcRuntimeCache).
     timeout-minutes: 60
+    env:
+      RUBY_YJIT_ENABLE: "1"
     steps:
       - uses: actions/checkout@v7
 
@@ -1056,6 +1056,12 @@ jobs:
           key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
           restore-keys: mrbbc-rt-cache-${{ runner.os }}-
 
+      - name: Restore the pinned world
+        uses: actions/cache@v6
+        with:
+          path: build/bc2cpp/rpg-maker-clone
+          key: bc2cpp-world-${{ runner.os }}-default-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
+
       - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
@@ -1067,10 +1073,11 @@ jobs:
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          # The native worlds run serially within a shard and are the longest commands: three shards, started first.
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/3
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/3
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/3
+          # The native worlds run serially within a shard and are the longest commands: four shards, started first.
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 3/4
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
@@ -1147,10 +1154,12 @@ jobs:
   # do not need to build mrbc can use BC2CPP_MRBC_RB=snapshot instead of verify. Scheduled too: the fork's mrbc moves with the
   # pinned world (tests/bc2cpp/fetch.sh), and a stale table must show up without anyone touching bc2cpp.
   mrbc-snapshot:
-    needs: bc2cpp-changes
-    if: needs.bc2cpp-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
     permissions:
       contents: write
     steps:
@@ -1220,8 +1229,8 @@ jobs:
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout
   # through its 3rd/nfcxx, with the world's own Nix dev shell, so the commands and their toolchain are unchanged.
   checks:
-    needs: bc2cpp-changes
-    if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -1332,11 +1341,12 @@ jobs:
   # so the checkout path must stay the same). The AST front end (scripts/setup-libclang-edg.sh) is a separate EDG
   # configuration, cached below. The checkout takes only the submodules those need.
   nfcxx-clang-parity:
-    needs: bc2cpp-changes
-    if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      RUBY_YJIT_ENABLE: "1"
       SCCACHE_GHA_ENABLED: "true"
       CMAKE_C_COMPILER_LAUNCHER: sccache
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
@@ -1388,11 +1398,11 @@ jobs:
   # self-aot: the full CRuby 4 + YJIT / nfcxx self build and its parity check. A push or pull request that changes bc2cpp
   # runs it (the same path filter as the other bc2cpp jobs); a workflow dispatch runs it only with self_aot=true.
   self-aot:
-    needs: bc2cpp-changes
+    needs: pathb-changes
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.self_aot) ||
       ((github.event_name == 'push' || github.event_name == 'pull_request') &&
-        needs.bc2cpp-changes.outputs.changed == 'true')
+        needs.pathb-changes.outputs.bc2cpp_changed == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:

@@ -233,6 +233,46 @@ an IO's), zip entries (`entry.directory?`, `zipfile.mkdir`, `is.sysread`), Activ
 afterwards, and the `fs_errors`, CRuby's message and class: `rb_file_s_stat`, `rb_file_s_lstat`, `rb_file_s_mtime`,
 `rb_file_s_atime` and utime's `apply2files`) cover them; `rterr/file_stat_unhosted.rb` is File.stat without the host.
 
+### Child processes
+
+The libuv runtime starts child processes (`mrbbc_process_send`, on `mrbbc_uv_child_*` in `mrbrt_uv.c`: `uv_spawn` on libuv's
+default loop, which the runtime runs one turn at a time until the child has exited and its pipes are closed). The calls,
+with CRuby 4.0's values and errors:
+
+- Kernel's `` ` `` (backticks and `%x()`: the child's stdout as a String), `system` (true for exit 0, false for another exit
+  or a signal, nil when the command could not be run; output inherits the host's stdout and stderr) and `spawn` (the pid),
+  self calls in a program that defines none of them (`SSEND`, lowered by name; a splat of arguments and keywords too).
+  One String with a shell metacharacter, a `=` in its first word, or a first word that is a shell reserved word or special
+  built-in (`exit 5`) runs through `/bin/sh -c`, as CRuby's `rb_exec_fillarg` decides; another one is split at spaces and
+  tabs and exec'd, and so are several arguments (argv) and `[program, argv0]`. A leading Hash is the child's environment
+  (String values set, nil removes), and the keywords `chdir:`, `unsetenv_others:` and system's `exception:` (a command
+  that fails or cannot be run raises: RuntimeError "Command failed with exit 1: false", or the Errno). Other options
+  (redirections such as `out:`) raise NotImplementedError. A command that cannot be run (no such program) is Errno::ENOENT
+  for backticks and spawn ("No such file or directory - nosuchcmd") and nil for system; `$?` is then an exit 127 as
+  CRuby's, with pid 0 (libuv reaps the child of a failed exec itself and does not report its pid). stdout and stderr are
+  flushed before a child starts.
+- `Process.pid`, `Process.wait`/`waitpid` (the pid; `-1` or none: any child spawn started) and `wait2` (`[pid, status]`),
+  with flags 0 or `Process::WNOHANG` (nil while the child runs), Errno::ECHILD when there is no such child (a process group
+  is NotImplementedError), and `Process.last_status` (`$?`). A child that ends while the loop runs for another keeps its
+  status until a wait takes it.
+- `Open3.capture2` (`[stdout, status]`), `capture2e` (stdout and stderr through one pipe) and `capture3` (`[stdout, stderr,
+  status]`) with `stdin_data:` (the child's input; without it an empty one, as Open3's), `binmode:` and `chdir:`. Open3 is a
+  host constant (a module) with libuv only; `require "open3"` is the closed world's no-op. They do not set `$?`, as CRuby's
+  (whose Open3 waits in a thread of its own).
+- A Process::Status (an instance of `Process::Status`, the class `Process::Status` names, holding the pid and the wait
+  status) answers `success?`, `exitstatus`, `exited?`, `signaled?`, `termsig`, `stopped?` (false), `stopsig` (nil),
+  `coredump?` (false: libuv does not report it), `pid`, `to_i` (the wait status: the exit code in bits 8..15, or the
+  signal), `==` (`other == to_i`, so `$? == 0` after a success), and `inspect`/`to_s` as CRuby's (`pid 12 exit 3`,
+  `pid 12 SIGKILL (signal 9)`, inside `#<Process::Status: ...>`). Its queries lower by name on any receiver, as Time's do
+  (a NoMethodError at run time for another one); `wait`, `spawn` and `capture*` only on the constants `Process` and `Open3`
+  (`host_const_name`), so a Queue's `wait` stays refused.
+
+Without the host each of these raises NotImplementedError and `$?` is nil (`rterr/process_unhosted`,
+`rterr/process_status_nil`, `rterr/process_status_other`). Not lowered: `IO.popen`, `Open3.popen3`/`popen2` and
+`Process.detach` (a thread), `fork`, `exec`, `Process.kill`, and spawn's redirections. `tests/bc2cpp/mrbbc_uv.rb`'s
+`children` compares backticks, system, spawn, the waits, `$?` and Open3 with CRuby (deterministic commands: `echo`,
+`true`, `false`, `sh -c 'exit 3'`, `kill -9 $$`, a missing command; pids masked), and its `cases` the errors.
+
 ### Discourse census
 
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--max-refusals N] [--max-own N] [--refusals] [--require-checkout]
@@ -484,6 +524,19 @@ themselves, which lowered to a run-time refusal before (lib/ has `File.join` 148
 45, `File.dirname` 42, `File.expand_path` 38, `Dir.glob` 29, `FileUtils.rm_rf` 21, `File.size` 19, `File.delete` 16, ...)
 and are the host's calls now. `File.exists?` (the `exists?` the census lists are ActiveRecord's) is NoMethodError, as
 CRuby 4.0's.
+Then child processes (see "Child processes"). Before (one census run): 209 files without a refusal; 14059 refusals in
+4759 of 15755 functions: 0 own forms, 655 mruby core, 1920 CRuby core, 9122 Discourse, 2362 external (mrbbc's own: 655).
+After: 211 files without a refusal; 14009 refusals in 4743 functions: 0 own forms, 650 mruby core, 1875 CRuby core, 9122
+Discourse, 2362 external (mrbbc's own: 650); no refusal is new. Gone (50): the 9 backticks, 7 `system`, `spawn` of
+`lib/backup_restore.rb`, 14 `success?`, 9 `exitstatus`, 3 `exited?`, `signaled?` and `termsig` (most on `$?` or an
+Open3 status), and 5 `pid` (on demon and git objects: they lower as Process::Status#pid, a NoMethodError at run time on
+another receiver unless the program defines `pid`). The `Open3.capture3` and `Process.pid` calls were run-time refusals
+on an unknown constant before, which the census does not count, and are the host's calls now (`Open3.capture3(*args,
+**opts)` too). Left: `fork` (`lib/demon/base.rb`, `lib/plugin_gem.rb`), a Thread's `kill`, a Queue's or ConditionVariable's
+`wait`, ActiveRecord's `exec` and `spawn`, and two `success?` self calls on program objects
+(`lib/service/steps_inspector.rb`). `Open3.popen3`, `IO.popen`, `Process.detach` and `Process.kill` stay run-time
+refusals (`lib/demon/base.rb`'s `Process.waitpid(@pid, Process::WNOHANG)` now lowers).
+
 Then the core forms of "Mruby core builtins of the Discourse census" and "CRuby core builtins of the Discourse census"
 below: `start_with?`/`end_with?` with a splat, `squeeze`, `squeeze!`, `codepoints`, the self calls `respond_to?(name,
 include_all)`, `hash`, `Integer(x, exception: false)` and `putc`. Before (one census run on main): 209 files without a
@@ -1743,9 +1796,9 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   unset ones read as nil), kept in a list the collector marks. `$_`, `$DEBUG`, `$VERBOSE`, `$LOAD_PATH`, `$LOADED_FEATURES`,
   `$FILENAME`, `$PROGRAM_NAME` and the host streams are not program globals: `SETGV` of them is refused, `GETGV` of the
   streams and `$0` is the host's, and any other special global is refused. `$?` (the status of the last child process the
-  thread waited for) reads nil: a lowered program starts no process (no `system`, `spawn`, `IO.popen` or backticks in the
-  closed world), and CRuby's `$?` is nil before the first one (`global_child_status.rb`). A runtime that starts processes must
-  set it.
+  thread waited for) is `mrbbc_child_status`: the Process::Status that backticks, `system` or `Process.wait` last took in
+  the libuv runtime (see "Child processes"), nil before the first one as CRuby's (`global_child_status.rb`), and always
+  nil without the host, which starts no process.
 - A class prints its name, as `p` does. The printing of instances is in "Operators, to_s and inspect" below.
 
 ### Super

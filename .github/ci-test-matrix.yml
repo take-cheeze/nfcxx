@@ -71,6 +71,8 @@
 - name: nfceval, nfcffi
   pathb: true
   ffi: true
+  interp: true
+  backend: pathb
   run: |
     tests/eval/run.sh
     tests/ffi/run.sh
@@ -82,6 +84,7 @@
 # tests/angelscript/run.sh fetches AngelScript from the Ubuntu archive (scripts/setup-angelscript.sh) and builds it with g++.
 - name: static reflection, AngelScript bindings (Path B and gcc)
   pathb: true
+  angelscript: true
   run: |
     NFCXX_BACKEND="pathb$([ "$GCC_BACKEND" = 1 ] && echo " gcc")" tests/reflection/run.sh
     NFCXX_BACKEND="pathb$([ "$GCC_BACKEND" = 1 ] && echo " gcc")" tests/angelscript/run.sh
@@ -183,7 +186,4 @@
   run: |
     sudo apt-get install -y -q libgmp-dev valgrind
     tests/lean-pathb/lower/run.sh
-- name: "lean-pathb without GMP (wrap build; bignum-only fixtures skipped)"
-  run: |
-    sudo apt-get install -y -q valgrind
     LEANPATHB_GMP=0 tests/lean-pathb/lower/run.sh

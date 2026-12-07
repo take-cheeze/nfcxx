@@ -37,7 +37,12 @@
 //                                  members and kind (the template's annotations apply to every instance); its template
 //                                  callback refuses the other subtypes a script names (`Stack<double>` does not build);
 //                                  an instance's static member functions are global functions in the namespace of its
-//                                  alias (`IntStack::make()`)
+//                                  alias (`IntStack::make()`); a subtype may be a handle (`Stack<Node *>`, or a smart
+//                                  pointer to a counted type below, is `Stack<Node@>`) or const (`Fixed<const int>`)
+//   [[=nfcasbind::intrusive_ptr]]  (a class template) a user's intrusive pointer to a counted type, mapped as
+//                                  nfcasbind::ref_ptr is: P() null, P(T *) counting the object once more, get() the T *,
+//                                  copies counting and destruction releasing through the object's own count; an optional
+//                                  P(T *, nfcasbind::adopt_t) taking over a reference
 // Function templates and member function templates: the specializations a variable of type nfcasbind::instances in the
 // template's namespace or class lists (`inline constexpr nfcasbind::instances twice_of{^^twice<int>, ^^twice<Vec2>};`,
 // `static constexpr nfcasbind::instances get_of{^^get<int>};` in a class) are each a function, method, static member
@@ -54,21 +59,38 @@
 // const), never null. An enum of a type wider than int is refused (its values would not fit the script's int). A reference
 // type's own copy assignment is its opAssign. const char * and std::string_view are the script's string, and
 // std::vector<T> the array add-on's array<T> (with <scriptarray.h> on the include path; std::vector<T *> of a reference type
-// array<T@>, the C++ side not counting the handles), std::function<R(A...)> a funcdef (a script function or lambda, called
+// array<T@>, the C++ side not counting the handles; std::deque, std::list and the sets alike, a set collapsing an array's
+// duplicates; a container of containers array<array<T>@>, of std::string-keyed maps array<dictionary@>), std::function<R(A...)> a funcdef (a script function or lambda, called
 // back through a context; as a result or a data member's property accessors, the script function it holds, or a delegate
 // of a hidden nfcasbind_native object calling a native callable), through generated wrappers (free operators',
 // constructors' and factories' too). A parameter with a default argument gives an overload without it. A constructor taking
 // a std::initializer_list<E>, std::span<const E> or std::vector<E> is the type's list initialization (`Poly p = {1, 2, 3};`,
 // `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an initializer_list). std::array<T, N> is array<T> too (another length is a script exception), a std::span<const T>
-// parameter `const array<T> &in` (a std::span<T> one `array<T> &inout`, written back), std::map / std::unordered_map<std::string,
-// V> the dictionary add-on's dictionary (with <scriptdictionary.h> on the include path), std::optional<T *> of a reference type
+// parameter `const array<T> &in` (a std::span<T> one `array<T> &inout`, written back; a fixed extent's length checked as a
+// std::array's), std::map / std::unordered_map<std::string, V> the dictionary add-on's dictionary (with <scriptdictionary.h>
+// on the include path; a container value an array's or dictionary's handle), std::optional<T *> of a reference type
 // T's handle; a data member of a container type is a pair of property accessors converting a copy. std::optional<T> of a
 // value type (a primitive, an enum, string, a bound value class, a script template's instance) is the value type
 // optional<T>, an explicit specialization of the script template `optional<class T>` (global, as array<T>), registered once
 // per engine for each std::optional<T> a bound declaration uses: has_value(), value() (a script exception when empty),
 // value_or(), reset(), opAssign from T and from optional<T>, opEquals when T has ==; its objects are the std::optional<T>,
 // so a data member is a property, a std::optional<T> & parameter `optional<T> &inout` (asEP_ALLOW_UNSAFE_REFERENCES), and
-// one by value passes through a wrapper (opt_value, in memory whatever T). A converting wrapper
+// one by value passes through a wrapper (boxed, in memory whatever T). std::pair<A, B> is the value type pair<A, B> (first,
+// second as properties) and std::map<K, V> / std::unordered_map<K, V> with other keys than std::string the value types
+// map<K, V> / unordered_map<K, V> (opIndex, exists, delete, size, isEmpty, keys, values, clear), specializations of the
+// script templates pair<class T1, class T2> and map<class K, class V> registered as optional<T>'s are, their objects the C++
+// ones (std::tuple is not mapped). A std::shared_ptr<T>, nfcasbind::ref_ptr<T> (an
+// intrusive pointer counting the object, below) or, as a result, std::unique_ptr<T> of a counted type T is T's plain handle
+// `T@` (`const T@` for one to const T): the object's own count is what keeps it alive, the handle counting there and each
+// shared_ptr made of one holding one reference through its control block (nfcasbind::counted_deleter), so either side may
+// hold the object as long as it likes; a unique_ptr result gives the script the reference it owned. A shared_ptr given to the
+// script must be backed by that count (nfcasbind::count_backed: made of a script handle, by nfcasbind::share or
+// nfcasbind::make_shared); one that is not (std::make_shared: its deleter would delete the object under the script's
+// handles) is refused with a script exception. Parameters, results, data members (property accessors), callbacks, factories
+// and std::vector<std::shared_ptr<T>> (array<T@>) alike; not a unique_ptr parameter, nor std::weak_ptr. A std::optional of a
+// shared_ptr, ref_ptr or intrusive pointer is the same nullable handle (nullopt and an empty pointer both null, null nullopt);
+// a namespace variable of these types a pair of global property accessors (`Node@ get_x() property`); a script interface's
+// methods take and return them too. A converting wrapper
 // converts every argument before the call, and does not call the function when one raised a script exception (a std::array
 // of another length, a dictionary value of another type). A callback converts these containers too, and takes a pointer to a
 // value type as the script function's `T &inout`. Namespaces in the bound one
@@ -83,17 +105,23 @@
 #include <compare>
 #include <concepts>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <initializer_list>
+#include <list>
+#include <map>
 #include <memory>
 #include <meta>
 #include <new>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -107,8 +135,6 @@
 // (the engine must have it registered: RegisterScriptDictionary, which needs the array add-on)
 #if defined(NFCASBIND_ARRAY) && __has_include(<scriptdictionary.h>)
 #include <scriptdictionary.h>
-#include <map>
-#include <unordered_map>
 #define NFCASBIND_DICTIONARY 1
 #endif
 
@@ -156,6 +182,19 @@ struct instances {
 
 // the C++ side of a script object implementing the script interface I (below)
 template <class I> class script_proxy;
+
+// an intrusive pointer to a counted reference type, counting the object itself (below); the tag of a constructor taking over
+// a reference the caller holds rather than counting one more
+template <class T> class ref_ptr;
+struct adopt_t {};
+inline constexpr adopt_t adopt{};
+// the annotation of a user's intrusive pointer class template (`template <class T> class [[=nfcasbind::intrusive_ptr]]
+// my_ptr`), mapped as ref_ptr is (smart_kind 4): its first template argument is the counted type it points to, P(T *)
+// counts the object once more, get() gives the pointer without counting, a copy counts once more and destruction releases
+// one (through the object's own count: the add_ref()/release() the bound type uses), P() is null; P(T *, nfcasbind::adopt_t),
+// when it has one, takes over a reference the caller holds
+struct intrusive_ptr_t {};
+inline constexpr intrusive_ptr_t intrusive_ptr{};
 
 // a script exception in a script method the host called through a proxy while no script was running (one called from a
 // script's call of a host function is passed on to that script instead)
@@ -477,25 +516,83 @@ consteval bool is_cstring(info t)
 }
 
 consteval std::string subtype_name(info a);
+consteval int value_template(info t);
+consteval std::string value_template_type(info t);
 
-// std::optional<T> of a value type (not a pointer: a std::optional<T *> of a reference type is T's handle, container_kind 4),
-// by value or reference: its T, or a null reflection
+consteval int smart_kind(info t);
+// std::optional<T> of a value type (not a pointer: a std::optional<T *> of a reference type is T's handle, container_kind 4;
+// nor a smart pointer: one to a counted type is its handle too, container_kind 6), by value or reference: its T, or a null
+// reflection
 consteval info optional_value(info t)
 {
   t = dealias(remove_cv(remove_reference(t)));
   if (!is_class_type(t) || !has_template_arguments(t) || template_of(t) != ^^std::optional) return info{};
   info a = dealias(template_arguments_of(t)[0]);
-  return is_pointer_type(a) ? info{} : a;
+  return is_pointer_type(a) || smart_kind(a) != 0 ? info{} : a;
 }
-// the subtype of the script type `optional<T>` that a std::optional<T> of a value type is (an explicit specialization of the
-// script template `optional<class T>`, bind_optional): T's subtype spelling (a primitive, an enum, string, a bound value
-// class, a script template's instance), T copyable; "" when it has none (no script type)
-consteval std::string optional_subtype(info t)
+// The value templates: standard class templates that are script value types of their own, each an explicit specialization
+// of a script template (bind_value_template) whose objects are the C++ objects: 1 std::optional<T> of a value type
+// (`optional<T>`), 2 std::pair<A, B> (`pair<A, B>`), 3 std::map<K, V> and 4 std::unordered_map<K, V> whose K is not
+// std::string (those are dictionaries, container_kind 3), with the default comparator (hash, equality) and allocator
+// (`map<K, V>`, `unordered_map<K, V>`); 0 another type. By value or reference.
+consteval int value_template(info t)
 {
-  info a = optional_value(t);
-  if (a == info{} || !is_copy_constructible_type(a) || !is_destructible_type(a)) return "";
-  return subtype_name(a);
+  t = dealias(remove_cv(remove_reference(t)));
+  if (optional_value(t) != info{}) return 1;
+  if (!is_class_type(t) || !has_template_arguments(t)) return 0;
+  info tm = template_of(t);
+  if (tm == ^^std::pair) return 2;
+  if (tm == ^^std::map || tm == ^^std::unordered_map) {
+    auto a = template_arguments_of(t);
+    if (!is_type(a[0]) || !is_type(a[1]) || dealias(a[0]) == dealias(^^std::string)) return 0;
+    if (!is_same_type(t, substitute(tm, {a[0], a[1]}))) return 0; // (another comparator, hash or allocator)
+    return tm == ^^std::map ? 3 : 4;
+  }
+  return 0;
 }
+// a value template's type arguments: optional's T, pair's A and B, a map's K and V
+consteval std::vector<info> value_template_args(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  if (value_template(t) == 1) return {optional_value(t)};
+  auto a = template_arguments_of(t);
+  return {dealias(a[0]), dealias(a[1])};
+}
+// the script template's name
+consteval std::string value_template_name(info t)
+{
+  switch (value_template(t)) {
+    case 1: return "optional";
+    case 2: return "pair";
+    case 3: return "map";
+    case 4: return "unordered_map";
+  }
+  return "";
+}
+// the subtypes of a value template's script type, "int, string": each argument's subtype spelling (a primitive, an enum,
+// string, a bound value class, a script template's instance, another value template), copyable; a map's V
+// default-constructible too (`m[k]` adds one). "" when one has none (no script type)
+consteval std::string value_template_subtypes(info t)
+{
+  if (value_template(t) == 0) return "";
+  std::string r;
+  for (info a : value_template_args(t)) {
+    if (is_const_type(a) || !is_copy_constructible_type(a) || !is_destructible_type(a)) return "";
+    std::string s = subtype_name(a);
+    if (s.empty()) return "";
+    r += (r.empty() ? "" : ", ") + s;
+  }
+  if (value_template(t) >= 3 && !is_default_constructible_type(value_template_args(t)[1])) return "";
+  return r;
+}
+// the script type of a value template, "optional<int>", "pair<int, string>", "map<int, double>" ("" when it has none)
+consteval std::string value_template_type(info t)
+{
+  std::string s = value_template_subtypes(t);
+  return s.empty() ? "" : value_template_name(t) + "<" + s + ">";
+}
+// (optional<T>'s subtype)
+consteval std::string optional_subtype(info t) { return optional_value(t) == info{} ? "" : value_template_subtypes(t); }
 
 // the script spelling of a type without reference or cv ("" when there is none)
 consteval std::string base_type(info t)
@@ -516,11 +613,11 @@ consteval std::string base_type(info t)
   if (t == ^^float) return "float";
   if (t == ^^double) return "double";
   if (t == dealias(^^std::string)) return "string";
-  if (optional_value(t) != info{}) {
-    std::string s = optional_subtype(t);
-    return s.empty() ? "" : "optional<" + s + ">";
-  }
+  if (value_template(t) != 0) return value_template_type(t);
   if (is_enum_type(t) && wide_enum(t)) return ""; // (bind_enum refuses it)
+  // (a class template specialization that is no script template's instance has no script type: none is registered, and
+  // EDG gives it its template's identifier)
+  if (is_class_type(t) && has_template_arguments(t) && !script_template_instance(t)) return "";
   if ((is_class_type(t) || is_enum_type(t)) && !skipped(t) && !in_std(t)) return type_name(t);
   return "";
 }
@@ -558,16 +655,30 @@ consteval bool script_template_instance(info t)
   if (!is_class_type(t) || !has_template_arguments(t) || in_std(t)) return false;
   return !annotations_of_with_type(instantiated(t), ^^script_template_t).empty();
 }
-// a template argument's script spelling as a subtype: a value type's (a primitive, an enum, string, a value class, another
-// instance; unqualified, as the engine's declarations take no qualified subtype), or "" (a pointer, a cv-qualified type, a
-// reference type, a type with no script spelling, a value)
+consteval std::string handle_type(info t);
+consteval std::string smart_handle(info t);
+// a template argument's script spelling as a subtype (unqualified, as the engine's declarations take no qualified subtype):
+// a value type's (a primitive, an enum, string, a value class, another instance), `const T` for a const one, or a handle
+// `T@` (`const T@`): a pointer to a reference type with handles, or a shared_ptr, ref_ptr or user intrusive pointer to a
+// counted one (the engine takes a specialization with a handle or const subtype, `Stack<Node@>`, as any other); "" for
+// another (a pointer to a value type, a const pointer, a unique_ptr, a volatile or reference type, a reference type by value,
+// a type with no script spelling, a value). An optional's subtype is a value type's, not const (optional_subtype).
 consteval std::string subtype_name(info a)
 {
   if (!is_type(a)) return ""; // (AngelScript's templates have type parameters only)
   a = dealias(a);
-  if (is_const_type(a) || is_volatile_type(a) || is_reference_type(a) || is_pointer_type(a) || type_kind(a) != 0 || a == ^^void)
-    return "";
-  return unqualified(base_type(a));
+  if (is_volatile_type(a) || is_reference_type(a) || a == ^^void) return "";
+  if (is_pointer_type(remove_cv(a)) || smart_kind(remove_cv(a)) != 0) {
+    if (is_const_type(a)) return "";
+    std::string h = is_pointer_type(a) ? handle_type(a) : smart_kind(a) == 2 ? std::string() : smart_handle(a);
+    if (h.ends_with("+")) h.pop_back(); // (a template's subtype is a plain handle; the instance's members count as theirs do)
+    return unqualified(h);
+  }
+  std::string c = is_const_type(a) ? "const " : "";
+  a = remove_cv(a);
+  if (type_kind(a) != 0) return "";
+  std::string b = unqualified(base_type(a));
+  return b.empty() ? "" : c + b;
 }
 // the script name of an instance of a script template as it is registered, "Stack<int>" ("" when a template argument has no
 // subtype spelling)
@@ -609,14 +720,27 @@ consteval info instance_alias(info ns, info t)
     if (is_type_alias(m) && !skipped(m) && dealias(m) == t) return m;
   return info{};
 }
+// whether an instance of t's template spelled as t is (Stack<Node *> and Stack<nfcasbind::ref_ptr<Node>> are both
+// `Stack<Node@>`) is named by a type alias of ns before t's first one: t is then not bound (one C++ type per script type)
+consteval bool spelling_taken(info ns, info t)
+{
+  std::string n = instance_name(t);
+  for (info m : members_of(ns, all())) {
+    if (!is_type_alias(m) || skipped(m)) continue;
+    info u = dealias(m);
+    if (u == t) return false;
+    if (is_class_type(u) && has_template_arguments(u) && template_of(u) == template_of(t) && instance_name(u) == n) return true;
+  }
+  return false;
+}
 // an instance of a script template that is bound: named by a type alias of the template's namespace, not skipped, with a
-// subtype spelling for each argument
+// subtype spelling for each argument that no instance named before it has (spelling_taken)
 consteval bool bound_instance(info t)
 {
   t = dealias(remove_cv(t));
   if (!script_template_instance(t) || skipped(t)) return false;
   info ns = parent_of(template_of(t));
-  return is_namespace(ns) && instance_alias(ns, t) != info{} && !instance_name(t).empty();
+  return is_namespace(ns) && instance_alias(ns, t) != info{} && !instance_name(t).empty() && !spelling_taken(ns, t);
 }
 // the name of the type alias registering the bound instance t (IntBox for Box<int>): the namespace of its static member
 // functions
@@ -658,7 +782,7 @@ consteval bool is_mutable_ref(info t);
 consteval bool unsafe_ref(info t)
 {
   if (value_pointer(t)) return !is_const_type(remove_pointer(dealias(t)));
-  return is_mutable_ref(t) && optional_value(t) != info{} && !optional_subtype(t).empty();
+  return is_mutable_ref(t) && value_template(t) != 0 && !value_template_type(t).empty();
 }
 
 // a pointer to a reference type: its handle (`T@+`, or `T@` for one the host owns; `const T@+` for a pointer to const);
@@ -677,33 +801,94 @@ consteval std::string handle_type(info t)
 // std::string_view, by value or reference
 consteval bool is_string_view(info t) { return is_same_type(dealias(remove_cv(remove_reference(t))), dealias(^^std::string_view)); }
 
-// the T of std::vector<T> (cv and reference removed), or a null reflection (also without the array add-on)
-consteval info vector_element(info t)
+// the sequence containers that are the array add-on's array<T> as std::vector<T> is (copied in, and out for a non-const
+// reference): std::vector, std::deque, std::list, and the sets (std::set, std::multiset, std::unordered_set,
+// std::unordered_multiset: an array in the set's order, and from an array each element inserted, so a std::set collapses
+// duplicates). Any comparator, hash or allocator.
+consteval bool sequence_template(info tm)
+{
+  return tm == ^^std::vector || tm == ^^std::deque || tm == ^^std::list || tm == ^^std::set || tm == ^^std::multiset ||
+         tm == ^^std::unordered_set || tm == ^^std::unordered_multiset;
+}
+// the T of a sequence container (cv and reference removed), or a null reflection (also without the array add-on)
+consteval info seq_element(info t)
 {
 #ifdef NFCASBIND_ARRAY
   t = dealias(remove_cv(remove_reference(t)));
-  if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) return template_arguments_of(t)[0];
+  if (is_class_type(t) && has_template_arguments(t) && sequence_template(template_of(t))) return template_arguments_of(t)[0];
 #endif
   return info{};
 }
 
-// The other containers, by value or reference: 1 std::array<T, N> and 2 std::span<E> of dynamic extent (array<T>, with the
-// array add-on), 3 std::map and std::unordered_map with std::string keys (dictionary, with the dictionary add-on), 4
-// std::optional<T *> of a reference type (its handle, null for nullopt); 0 another type. (std::vector is vector_element's.)
+consteval info method_named(info t, std::string_view a, std::string_view b);
+// the protocol of a class annotated [[=nfcasbind::intrusive_ptr]] (P, pointing to a T): null by default, made of a T *
+// (counting it), copied and assigned (counting), get() the T * itself
+template <class P, class T>
+constexpr bool intrusive_protocol = std::is_default_constructible_v<P> && std::is_constructible_v<P, T *> &&
+                                    std::is_copy_constructible_v<P> && std::is_copy_assignable_v<P> && std::is_destructible_v<P> &&
+                                    requires(const P &p) {
+                                      { p.get() } -> std::same_as<T *>;
+                                    };
+// a specialization of a class template annotated [[=nfcasbind::intrusive_ptr]] (its annotations seen once it is
+// instantiated: EDG gap 11), pointing to the type u, that keeps the protocol
+consteval bool user_intrusive(info t, info u)
+{
+  if (in_std(t) || annotations_of_with_type(instantiated(t), ^^intrusive_ptr_t).empty()) return false;
+  return extract<bool>(substitute(^^intrusive_protocol, {t, u}));
+}
+// A smart pointer to a counted reference type T (type_kind 1, the count inside the object: add_ref()/release()), by value or
+// reference, is T's handle `T@` (`const T@` for one to const T): 1 std::shared_ptr<T>, 2 std::unique_ptr<T> with its default
+// deleter (a result only: the script takes over the reference it owned), 3 nfcasbind::ref_ptr<T>, 4 a user's intrusive
+// pointer (a class template annotated [[=nfcasbind::intrusive_ptr]], keeping its protocol: as ref_ptr); 0 another type (a
+// pointer to another type, std::weak_ptr, a unique_ptr with another deleter)
+consteval int smart_kind(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  if (!is_class_type(t) || !has_template_arguments(t)) return 0;
+  info tm = template_of(t);
+  int k = tm == ^^std::shared_ptr ? 1 : tm == ^^std::unique_ptr ? 2 : tm == ^^ref_ptr ? 3 : 0;
+  if (k == 0 && (in_std(t) || annotations_of_with_type(instantiated(t), ^^intrusive_ptr_t).empty())) return 0;
+  info u = template_arguments_of(t)[0];
+  if (!is_type(u)) return 0;
+  u = dealias(u);
+  if (is_volatile_type(u) || type_kind(u) != 1 || base_type(remove_cv(u)).empty()) return 0;
+  if (k == 0) {
+    if (!user_intrusive(t, u)) return 0;
+    k = 4;
+  }
+  // (the count reached through the class's add_ref()/release() or AddRef()/Release(): count_add, count_release)
+  if (method_named(remove_cv(u), "add_ref", "AddRef") == info{} || method_named(remove_cv(u), "release", "Release") == info{}) return 0;
+  if (k == 2 && !is_same_type(dealias(template_arguments_of(t)[1]), substitute(^^std::default_delete, {u}))) return 0;
+  return k;
+}
+// the T a smart pointer points to (const T for one to const)
+consteval info smart_target(info t) { return dealias(template_arguments_of(dealias(remove_cv(remove_reference(t))))[0]); }
+
+// The other containers, by value or reference: 1 std::array<T, N> and 2 std::span<E> (array<T>, with the array add-on; a
+// fixed-extent span's length checked as a std::array's), 3 std::map and std::unordered_map with std::string keys (dictionary, with the dictionary add-on), 4
+// std::optional<T *> of a reference type (its handle, null for nullopt), 5 a smart pointer to a counted reference type (its
+// handle, smart_kind), 6 std::optional<P> of a smart pointer P of smart_kind 1, 3 or 4 (its handle, null for nullopt and for
+// an empty P; a null handle is nullopt); 0 another type. (std::vector is seq_element's.)
 consteval int container_kind(info t)
 {
+  if (smart_kind(t) != 0) return 5;
   t = dealias(remove_cv(remove_reference(t)));
   if (!is_class_type(t) || !has_template_arguments(t)) return 0;
   info tm = template_of(t);
 #ifdef NFCASBIND_ARRAY
   if (tm == ^^std::array) return 1;
-  if (tm == ^^std::span) return extract<std::size_t>(template_arguments_of(t)[1]) == std::dynamic_extent ? 2 : 0;
+  if (tm == ^^std::span) return 2;
 #endif
 #ifdef NFCASBIND_DICTIONARY
   if ((tm == ^^std::map || tm == ^^std::unordered_map) && dealias(template_arguments_of(t)[0]) == dealias(^^std::string)) return 3;
 #endif
   // (std::optional<T> of a value type: the script type optional<T>, optional_value)
-  if (tm == ^^std::optional) return is_pointer_type(dealias(template_arguments_of(t)[0])) ? 4 : 0;
+  if (tm == ^^std::optional) {
+    info a = dealias(template_arguments_of(t)[0]);
+    if (is_pointer_type(a)) return 4;
+    int k = smart_kind(a);
+    return k == 1 || k == 3 || k == 4 ? 6 : 0;
+  }
   return 0;
 }
 // a container's element type (a std::span's without cv; a map's value type)
@@ -713,21 +898,37 @@ consteval info container_element(info t)
   return dealias(remove_cv(template_arguments_of(t)[container_kind(t) == 3 ? 1 : 0]));
 }
 
-// "array<T>" for a std::vector<T> (or a std::array<T, N>, a std::span<E>) whose T is a script value type, "array<T@>" for a
-// std::vector<T *> whose T is a reference type (counted or not; not a pointer to const), or "" (a vector of reference type
-// objects is not mapped)
+// "array<T>" for a std::vector<T> (or another sequence container, a std::array<T, N>, a std::span<E>) whose T is a script
+// value type, "array<T@>" for a std::vector<T *> whose T is a reference type (counted or not; "array<const T@>" for pointers
+// to const) or a std::vector of shared_ptrs or ref_ptrs to a counted type, "array<array<T>@>" for one of containers (a
+// sequence or a std::array: the inner array's handle; a map with std::string keys "array<dictionary@>"), or "" (a vector
+// of reference type objects is not mapped)
+consteval bool dict_value(info v);
 consteval std::string array_type(info t)
 {
-  info el = vector_element(t);
+  info el = seq_element(t);
   if (el == info{} && (container_kind(t) == 1 || container_kind(t) == 2)) el = container_element(t);
   if (el == info{}) return "";
-  el = dealias(el);
+  el = dealias(remove_cv(el));
+  // (a container of containers: the inner ones as handles, converted recursively)
+  if (seq_element(el) != info{} || container_kind(el) == 1) {
+    std::string a = array_type(el);
+    if (a.empty() || (container_kind(el) == 1 && !is_default_constructible_type(container_element(el)))) return "";
+    return "array<" + a + "@>";
+  }
+  if (container_kind(el) == 3) return dict_value(container_element(el)) ? "array<dictionary@>" : "";
+  // (a std::vector of shared_ptrs or ref_ptrs to a counted type: array<T@>, each handle counted; not a std::array or span)
+  if (int k = smart_kind(el); k != 0) {
+    info u = smart_target(el);
+    if (k == 2 || seq_element(t) == info{} || is_const_type(u)) return "";
+    return "array<" + base_type(u) + "@>";
+  }
   if (is_pointer_type(el)) {
     info u = remove_pointer(el);
-    if (!has_handles(u) || is_const_type(u) || is_volatile_type(u)) return "";
-    std::string b = base_type(u);
+    if (!has_handles(u) || is_volatile_type(u)) return "";
+    std::string b = base_type(remove_cv(u));
     if (b.empty()) return "";
-    return "array<" + b + "@>";
+    return "array<" + std::string(is_const_type(u) ? "const " : "") + b + "@>";
   }
   if (type_kind(el) != 0) return "";
   std::string b = base_type(el);
@@ -764,13 +965,14 @@ consteval bool is_mutable_ref(info t);
 
 // a type's part of a funcdef name: its base type (unqualified), array_T for a vector (a std::array, a std::span), dictionary
 // for a map, T_h for a handle (a std::optional<T *> too), T for a pointer to a value type (its script reference), optional_T
-// for a std::optional<T> of a value type, string for const char * and std::string_view; "" for another type
+// for a std::optional<T> of a value type (pair_A_B, map_K_V for the other value templates), string for const char * and
+// std::string_view; "" for another type
 consteval std::string type_word(info ty)
 {
   info u = dealias(remove_cv(remove_reference(ty)));
   if (is_cstring(u) || is_string_view(u)) return "string";
-  if (vector_element(u) != info{}) {
-    std::string w = type_word(vector_element(u));
+  if (seq_element(u) != info{}) {
+    std::string w = type_word(seq_element(u));
     return w.empty() ? "" : "array_" + w;
   }
   if (int k = container_kind(u); k == 1 || k == 2) {
@@ -779,9 +981,18 @@ consteval std::string type_word(info ty)
   }
   if (container_kind(u) == 3) return "dictionary";
   if (container_kind(u) == 4) return type_word(container_element(u));
-  if (optional_value(u) != info{}) {
-    std::string w = optional_subtype(u).empty() ? "" : type_word(optional_value(u));
-    return w.empty() ? "" : "optional_" + w;
+  if (container_kind(u) == 5) return type_word(add_pointer(smart_target(u)));
+  if (container_kind(u) == 6) return type_word(container_element(u));
+  if (value_template(u) != 0) {
+    // optional_int, pair_int_string, map_int_double
+    if (value_template_type(u).empty()) return "";
+    std::string w = value_template_name(u);
+    for (info a : value_template_args(u)) {
+      std::string x = type_word(a);
+      if (x.empty()) return "";
+      w += "_" + x;
+    }
+    return w;
   }
   if (value_pointer(u)) return type_word(remove_pointer(u));
   if (is_pointer_type(u)) {
@@ -798,8 +1009,9 @@ consteval std::string funcdef(info t, bool name)
 {
   info rt = callback_ret(t);
   // (a container result by value only: the callback's result is a C++ object made of the script's)
-  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{} || type_kind(rt) == 3 ||
-      ((container_kind(rt) != 0 || vector_element(rt) != info{}) && is_reference_type(rt)))
+  // (no std::unique_ptr result: the script's handle is not the one reference)
+  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{} || type_kind(rt) == 3 || smart_kind(rt) == 2 ||
+      ((container_kind(rt) != 0 || seq_element(rt) != info{}) && is_reference_type(rt)))
     return "";
   std::string r = return_type(rt), n = "fn_", ps;
   if (r.empty()) return "";
@@ -833,24 +1045,29 @@ consteval std::string funcdef(info t, bool name)
   return r + " " + n + "(" + ps + ")";
 }
 
-// a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector, std::function,
-// a script interface (the script object to a proxy), a scoped reference type by value, a pointer to a value type (the
-// reference's address), the other containers (container_kind), a std::optional<T> of a value type by value (opt_value)
+// a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector (a sequence
+// container), std::function, a script interface (the script object to a proxy), a scoped reference type by value, a pointer
+// to a value type (the reference's address), the other containers (container_kind), a value template (std::optional<T> of a
+// value type, std::pair, a map with other keys) by value (boxed)
 consteval bool converted(info t)
 {
-  return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t) || iface_of(t) != info{} ||
-         type_kind(t) == 3 || value_pointer(t) || container_kind(t) != 0 || (optional_value(t) != info{} && !is_reference_type(t));
+  return is_cstring(t) || is_string_view(t) || seq_element(t) != info{} || is_callback(t) || iface_of(t) != info{} ||
+         type_kind(t) == 3 || value_pointer(t) || container_kind(t) != 0 || (value_template(t) != 0 && !is_reference_type(t));
 }
 
 consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
 
 // a type a dictionary value converts to and from (dict_get, dict_set): bool, an integer or enum (the dictionary's int64), float
 // or double (its double), std::string, a bound value class that can be default-constructed and assigned (the dictionary keeps
-// a copy), a pointer to a reference type (a handle; not to const)
+// a copy), a pointer to a reference type (a handle; not to const), a container as the handle of an array (a sequence or a
+// std::array: `array<T>@`) or of a dictionary (a map with std::string keys: `dictionary@`), converted recursively
 consteval bool dict_value(info v)
 {
   v = dealias(v);
   if (is_const_type(v) || is_volatile_type(v) || is_reference_type(v)) return false;
+  if (seq_element(v) != info{} || container_kind(v) == 1)
+    return !array_type(v).empty() && (container_kind(v) != 1 || is_default_constructible_type(container_element(v)));
+  if (container_kind(v) == 3) return dict_value(container_element(v));
   if (is_pointer_type(v)) {
     info u = remove_pointer(v);
     return type_kind(u) != 0 && !is_const_type(u) && !is_volatile_type(u) && !base_type(u).empty();
@@ -860,10 +1077,19 @@ consteval bool dict_value(info v)
          is_copy_assignable_type(v);
 }
 
+// a smart pointer's handle (smart_kind): `T@`, not an auto handle, so the reference the handle holds goes with it (a parameter's
+// to the smart pointer, a result's to the script)
+consteval std::string smart_handle(info t)
+{
+  info u = smart_target(t);
+  return (is_const_type(u) ? "const " : "") + base_type(remove_cv(u)) + "@";
+}
+
 // a container's parameter type (container_kind): a std::array<T, N> is "const array<T> &in" (by value or const reference) or
 // "array<T> &inout" (a non-const reference, written back), its T default-constructible; a std::span<const T> "const array<T>
 // &in" and a std::span<T> "array<T> &inout" (the elements written back; by value or const reference only); a map "const
-// dictionary &in" or "dictionary &inout" (written back); a std::optional<T *> T's handle (by value or const reference)
+// dictionary &in" or "dictionary &inout" (written back); a std::optional<T *> T's handle (by value or const reference); a
+// shared_ptr or ref_ptr to a counted type its handle `T@` (by value, const or rvalue reference; not a unique_ptr)
 consteval std::string container_param(info t)
 {
   int k = container_kind(t);
@@ -886,10 +1112,13 @@ consteval std::string container_param(info t)
     if (mut || !is_pointer_type(el)) return "";
     return handle_type(el);
   }
+  if (k == 5) return mut || smart_kind(t) == 2 ? "" : smart_handle(t);
+  if (k == 6) return mut ? "" : smart_handle(container_element(t));
   return "";
 }
 // a container's result type, by value or const reference: a std::array a new "array<T>@", a map a new "dictionary@", a
-// std::optional<T *> T's handle; a std::span none (what it views belongs to the function)
+// std::optional<T *> T's handle, a smart pointer to a counted type its handle `T@` (a unique_ptr by value only); a std::span
+// none (what it views belongs to the function)
 consteval std::string container_return(info t)
 {
   int k = container_kind(t);
@@ -900,12 +1129,15 @@ consteval std::string container_return(info t)
   }
   if (k == 3) return dict_value(container_element(t)) ? "dictionary@" : "";
   if (k == 4) return is_pointer_type(container_element(t)) ? handle_type(container_element(t)) : "";
+  if (k == 5) return smart_kind(t) == 2 && is_reference_type(t) ? "" : smart_handle(t);
+  if (k == 6) return smart_handle(container_element(t));
   return "";
 }
 
 // a parameter type: const T & is "const T &in", T & is "T &out", a reference to a reference type is &inout ("" when unmapped).
 // const char * and std::string_view are "const string &in"; std::vector<T> is "const array<T> &in", or "array<T> &inout" for
-// a non-const reference (written back after the call), array<T@> for a std::vector<T *>. A script interface with a proxy:
+// a non-const reference (written back after the call), array<T@> for a std::vector<T *> (or of shared_ptrs or ref_ptrs to a
+// counted type); a smart pointer to a counted type (smart_kind) by value or const reference `T@`. A script interface with a proxy:
 // I * and a std::shared_ptr<I> or std::unique_ptr<I> are "I@", I & is "I &inout".
 consteval std::string param_type(info t)
 {
@@ -925,7 +1157,7 @@ consteval std::string param_type(info t)
     if (n.empty() || is_mutable_ref(t)) return "";
     return n + " @"; // the native side gets the asIScriptFunction * and keeps its reference (arg_conv)
   }
-  if (vector_element(t) != info{}) {
+  if (seq_element(t) != info{}) {
     std::string a = array_type(t);
     if (a.empty()) return "";
     if (is_mutable_ref(t)) return a + " &inout";
@@ -974,7 +1206,7 @@ consteval std::string return_type(info t)
     if (n.empty() || is_mutable_ref(t)) return "";
     return n + " @";
   }
-  if (vector_element(t) != info{}) {
+  if (seq_element(t) != info{}) {
     std::string a = array_type(t);
     if (a.empty() || is_mutable_ref(t)) return "";
     return a + "@"; // a new array, counted once: the engine takes it over
@@ -1043,16 +1275,25 @@ consteval std::string declaration(info f, std::string name, bool ctor, int drop,
   return d;
 }
 
+// a smart pointer to a counted type that a script interface's method passes (by value or const reference) and returns (by
+// value): a shared_ptr, ref_ptr or user intrusive pointer (not a unique_ptr), or a std::optional of one, the handle `T@`
+// (method_call: the context counts a handle argument for the script method, a result is counted once more for the pointer)
+consteval bool iface_smart(info t)
+{
+  int k = container_kind(t);
+  return (k == 5 && smart_kind(t) != 2) || k == 6;
+}
 // the declaration of m as a method of a script interface (RegisterInterfaceMethod): a public pure virtual function whose
-// types the proxy's call passes as they are (no converted type, no reference or handle result); a handle parameter is a
-// plain `T@` (the script method releases it: an interface method takes no auto handle). "" for any other member.
+// types the proxy's call passes as they are (no converted type but a smart pointer to a counted type (iface_smart), no
+// reference or handle result); a handle parameter is a plain `T@` (the script method releases it: an interface method takes
+// no auto handle). "" for any other member.
 consteval std::string iface_decl(info m)
 {
   if (!is_function(m) || is_static_member(m) || !is_virtual(m) || !is_pure_virtual(m) || !is_public(m) || skipped(m)) return "";
   info r = return_type_of(m);
-  if (is_reference_type(r) || is_pointer_type(r) || converted(r)) return "";
+  if (is_reference_type(r) || is_pointer_type(r) || (converted(r) && !iface_smart(r))) return "";
   for (info p : parameters_of(m))
-    if (converted(type_of(p)) || is_rvalue_reference_type(type_of(p))) return "";
+    if ((converted(type_of(p)) && !iface_smart(type_of(p))) || is_rvalue_reference_type(type_of(p))) return "";
   std::string d = declaration(m, script_name(m), false, 0), o;
   for (std::size_t i = 0; i < d.size(); i++)
     if (!(d[i] == '+' && i > 0 && d[i - 1] == '@')) o += d[i];
@@ -1353,79 +1594,249 @@ template <class T> requires scoped_class<T> struct ret_conv<T> {
   static T *to(T &&r) { return new T(std::move(r)); }
 };
 
-// std::vector<E>: its E
-template <class T> struct vector_of : std::false_type {};
-template <class E> struct vector_of<std::vector<E>> : std::true_type { using elem = E; };
+// Smart pointers to a counted reference type T (smart_kind) are its handle `T@`. nfcasbind's counted types keep their count in
+// the object (add_ref()/release(), the type's asBEHAVE_ADDREF and _RELEASE), and the handles a script holds count there, so
+// a smart pointer is mapped where its lifetime is that count, and no further:
+// - std::shared_ptr<T>: its control block holds one reference of the object, released (counted_deleter) when its last copy
+//   goes. Made of a script handle (a parameter, a callback's result, an array's element) it takes over the handle's
+//   reference, and the host may keep it: the object lives while either side holds it. Given to the script (a result, a data
+//   member's getter, a callback's argument, a returned array's element) the handle counts once more, if the shared_ptr is
+//   count-backed (count_backed: its deleter counted_deleter, from a script handle, nfcasbind::share or
+//   nfcasbind::make_shared). Another one (std::make_shared, a default or other deleter) would delete the object when the
+//   host's last copy goes, whatever handles the script still holds: it is refused (a script exception and a null handle; a
+//   callback with such an argument is not run).
+// - nfcasbind::ref_ptr<T>: an intrusive pointer counting the object once per pointer; safe both ways.
+// - std::unique_ptr<T> (its default deleter) as a result: the script takes over the reference the unique_ptr owned (a new T
+//   starts counted once, by its constructor). Not as a parameter or a callback's argument or result (a handle is not the
+//   only reference: the unique_ptr would delete the object under the script's other handles).
+// std::weak_ptr is not mapped (a weak reference to a counted type is the weakref add-on's weakref<T>).
+template <class T> T *notify_gc(T *p);
+template <class T> void count_add(const T *p)
+{
+  using U = std::remove_cv_t<T>;
+  constexpr info m = method_named(self<U>(), "add_ref", "AddRef");
+  const_cast<U *>(p)->[:m:]();
+}
+template <class T> void count_release(const T *p)
+{
+  using U = std::remove_cv_t<T>;
+  constexpr info m = method_named(self<U>(), "release", "Release");
+  const_cast<U *>(p)->[:m:]();
+}
+} // namespace detail
+
+// the deleter of a std::shared_ptr to a counted reference type whose lifetime is the object's count: its control block holds
+// one reference of the object, released when the last copy goes (nfcasbind::share, nfcasbind::make_shared, and each
+// shared_ptr made of a script handle)
+struct counted_deleter {
+  template <class T> void operator()(T *p) const
+  {
+    if (p) detail::count_release(p);
+  }
+};
+// whether the lifetime of p's object is its count (p's deleter is counted_deleter), as a shared_ptr given to a script must be
+template <class T> bool count_backed(const std::shared_ptr<T> &p) { return std::get_deleter<counted_deleter>(p) != nullptr; }
+// a count-backed shared_ptr to the counted object p: counting it once more (the caller keeps its own reference), or with
+// adopt taking over a reference the caller holds (`share(new T(...), adopt)`, a new object being counted once)
+template <class T> std::shared_ptr<T> share(T *p)
+{
+  if (!p) return {};
+  detail::count_add(p);
+  return std::shared_ptr<T>(p, counted_deleter{});
+}
+template <class T> std::shared_ptr<T> share(T *p, adopt_t)
+{
+  if (!p) return {};
+  return std::shared_ptr<T>(p, counted_deleter{});
+}
+
+// An intrusive pointer to a counted reference type: each ref_ptr counts its object once (add_ref() when made or copied,
+// release() when destroyed or reassigned), as a script handle does, so either side may hold the object as long as it likes.
+// Made of a raw pointer it counts once more (the caller keeps its reference); with adopt it takes over one the caller holds.
+template <class T> class [[=nfcasbind::skip]] ref_ptr {
+public:
+  using element_type = T;
+  ref_ptr() noexcept = default;
+  ref_ptr(std::nullptr_t) noexcept {}
+  explicit ref_ptr(T *q) : p(q)
+  {
+    if (p) detail::count_add(p);
+  }
+  ref_ptr(T *q, adopt_t) noexcept : p(q) {}
+  ref_ptr(const ref_ptr &o) : ref_ptr(o.p) {}
+  ref_ptr(ref_ptr &&o) noexcept : p(o.detach()) {}
+  template <class U> requires std::is_convertible_v<U *, T *> ref_ptr(const ref_ptr<U> &o) : ref_ptr(o.get()) {}
+  template <class U> requires std::is_convertible_v<U *, T *> ref_ptr(ref_ptr<U> &&o) noexcept : p(o.detach()) {}
+  ~ref_ptr()
+  {
+    if (p) detail::count_release(p);
+  }
+  ref_ptr &operator=(ref_ptr o) noexcept
+  {
+    std::swap(p, o.p);
+    return *this;
+  }
+  T *get() const noexcept { return p; }
+  T &operator*() const noexcept { return *p; }
+  T *operator->() const noexcept { return p; }
+  explicit operator bool() const noexcept { return p != nullptr; }
+  // the pointer, its reference given to the caller (this ref_ptr empty)
+  T *detach() noexcept { return std::exchange(p, nullptr); }
+  void reset() noexcept { ref_ptr().swap(*this); }
+  void swap(ref_ptr &o) noexcept { std::swap(p, o.p); }
+  friend bool operator==(const ref_ptr &a, const ref_ptr &b) noexcept { return a.p == b.p; }
+  friend bool operator==(const ref_ptr &a, std::nullptr_t) noexcept { return !a.p; }
+
+private:
+  T *p = nullptr;
+};
+
+namespace detail {
+// a new T made by the host, counted once by its constructor (the collector told of a garbage collected one, as by a factory)
+template <class T, class... A> T *new_counted(A &&...a)
+{
+  T *p = new T(std::forward<A>(a)...);
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+} // namespace detail
+// a new counted T in a count-backed shared_ptr (the one reference its constructor gave it), or in a ref_ptr
+template <class T, class... A> std::shared_ptr<T> make_shared(A &&...a) { return share(detail::new_counted<T>(std::forward<A>(a)...), adopt); }
+template <class T, class... A> ref_ptr<T> make_ref(A &&...a) { return ref_ptr<T>(detail::new_counted<T>(std::forward<A>(a)...), adopt); }
+
+namespace detail {
+// a smart pointer of smart_kind 1 or 3 (the ones that convert both ways), and the conversions between it and the handle:
+// from a handle (`T@`) whose reference it takes over, to one counted once more (null, and a script exception, for a
+// shared_ptr that is not count-backed: not_counted)
+template <class P> concept shared_handle =
+    std::is_same_v<P, std::remove_cvref_t<P>> && (smart_kind(^^P) == 1 || smart_kind(^^P) == 3 || smart_kind(^^P) == 4);
+// the T a smart pointer P points to (const T for one to const), as its get() gives it (a user's intrusive pointer need not
+// have an element_type)
+template <class P> using smart_elem = std::remove_pointer_t<decltype(std::declval<const P &>().get())>;
+inline bool conversion_failed();
+inline void not_counted()
+{
+  if (asIScriptContext *c = asGetActiveContext())
+    c->SetException("std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)");
+}
+template <class P> P smart_from(smart_elem<P> *h)
+{
+  if constexpr (smart_kind(^^P) == 1) return h ? P(h, counted_deleter{}) : P();
+  else if constexpr (std::is_constructible_v<P, smart_elem<P> *, adopt_t>) return P(h, adopt);
+  else {
+    // (a user's intrusive pointer without an adopting constructor: counting once more, then the handle's reference released)
+    if (!h) return P();
+    P p(h);
+    count_release(h);
+    return p;
+  }
+}
+template <class P> smart_elem<P> *smart_to(const P &p)
+{
+  if (!p.get()) return nullptr;
+  if constexpr (smart_kind(^^P) == 1)
+    if (!count_backed(p)) {
+      not_counted();
+      return nullptr;
+    }
+  count_add(p.get());
+  return p.get();
+}
+
+// a sequence container (seq_element): its element type E
+template <class C> struct seq_of : std::false_type {};
+template <class E, class A> struct seq_of<std::vector<E, A>> : std::true_type { using elem = E; };
+template <class E, class A> struct seq_of<std::deque<E, A>> : std::true_type { using elem = E; };
+template <class E, class A> struct seq_of<std::list<E, A>> : std::true_type { using elem = E; };
+template <class E, class C, class A> struct seq_of<std::set<E, C, A>> : std::true_type { using elem = E; };
+template <class E, class C, class A> struct seq_of<std::multiset<E, C, A>> : std::true_type { using elem = E; };
+template <class E, class H, class Q, class A> struct seq_of<std::unordered_set<E, H, Q, A>> : std::true_type { using elem = E; };
+template <class E, class H, class Q, class A> struct seq_of<std::unordered_multiset<E, H, Q, A>> : std::true_type { using elem = E; };
+template <class C> concept sequence = seq_of<C>::value;
+template <class C> using seq_elem = typename seq_of<C>::elem;
 
 #ifdef NFCASBIND_ARRAY
 // (the declaration as the engine takes it, the subtype unqualified: qualify leaves names in <> plain)
-template <class T> consteval const char *array_decl() { return cstr(unqualified(array_type(^^std::vector<T>))); }
+template <class C> consteval const char *array_decl() { return cstr(unqualified(array_type(^^C))); }
 
-// the array type of a new array<T> for the function being called (its result type, when it is one), else by declaration
-// (from the engine's default namespace)
-template <class T> asITypeInfo *array_info(asIScriptContext *c, asIScriptEngine *e)
+template <class C> asITypeInfo *array_by_decl(asIScriptEngine *e);
+// the array type of a new array for the container C, for the function being called (its result type, when it is one), else
+// by declaration (array_by_decl)
+template <class C> asITypeInfo *array_info(asIScriptContext *c, asIScriptEngine *e)
 {
   if (asIScriptFunction *f = c ? c->GetSystemFunction() : nullptr)
     if (asITypeInfo *t = e->GetTypeInfoById(f->GetReturnTypeId()); t && t->GetFlags() & asOBJ_TEMPLATE) return t;
-  return e->GetTypeInfoByDecl(array_decl<T>());
+  return array_by_decl<C>(e);
 }
 
-// for a T * (an array of handles) these copy the handles: from the array, the C++ side does not count them (like a `T@+`
-// parameter; the array keeps its references for the call); into it, SetValue counts each handle the array stores (and
-// releases the one it replaces), as for a `T@+` result
-template <class T> std::vector<T> from_array(const CScriptArray &a)
+// An array's elements, converted one by one (elem_from, elem_set: an element is at the address At gives): a value type's
+// copied; for a T * (an array of handles) the handles copied: from the array, the C++ side does not count them (like a
+// `T@+` parameter; the array keeps its references for the call); into it, SetValue counts each handle the array stores (and
+// releases the one it replaces), as for a `T@+` result. A shared_ptr or ref_ptr (array<T@>) is made of each handle,
+// counting it once more; into the array each handle is counted by SetValue (a shared_ptr that is not count-backed stored as
+// null, with a script exception). A container (array<array<int>@>, array<dictionary@>) is converted from the inner array or
+// dictionary its handle refers to (a null handle: an empty container), and into a new one of the outer array's subtype.
+template <class E> E elem_from(const void *p);
+template <class E> void elem_set(CScriptArray &a, asUINT i, const E &v);
+
+template <class C> C from_array(const CScriptArray &a)
 {
-  std::vector<T> v;
-  v.reserve(a.GetSize());
-  for (asUINT i = 0; i < a.GetSize(); i++) v.push_back(*static_cast<const T *>(a.At(i)));
-  return v;
+  C c;
+  if constexpr (requires { c.reserve(std::size_t(0)); }) c.reserve(a.GetSize());
+  for (asUINT i = 0; i < a.GetSize(); i++) c.insert(c.end(), elem_from<seq_elem<C>>(a.At(i))); // (a set: inserted, duplicates collapsing)
+  return c;
 }
 
-template <class T> void to_array(CScriptArray &a, const std::vector<T> &v)
+template <class C> requires sequence<C> void to_array(CScriptArray &a, const C &v)
 {
   a.Resize((asUINT)v.size());
-  for (asUINT i = 0; i < v.size(); i++) {
-    T x = v[i]; // (a copy: std::vector<bool> has no element objects)
-    a.SetValue(i, &x);
-  }
+  asUINT i = 0;
+  for (const seq_elem<C> &x : v) elem_set<seq_elem<C>>(a, i++, x); // (a copy for std::vector<bool>: no element objects)
 }
 
-// a std::vector<T> & parameter: the function works on a vector, which is written back to the script's array after the call
-// (not when the function was not called: write_back cleared by call_converted)
-template <class T> struct vector_out {
+// a non-const reference to a sequence container: the function works on a container, which is written back to the script's
+// array after the call (not when the function was not called: write_back cleared by call_converted)
+template <class C> struct seq_out {
   CScriptArray &a;
-  std::vector<T> v;
+  C v;
   bool write_back = true;
-  operator std::vector<T> &() { return v; }
-  ~vector_out()
+  operator C &() { return v; }
+  ~seq_out()
   {
     if (write_back) to_array(a, v);
   }
 };
 
-template <class T> struct arg_conv<const std::vector<T> &> {
+template <class C> requires sequence<C> struct arg_conv<C> {
   using script = const CScriptArray &;
-  static std::vector<T> from(const CScriptArray &a) { return from_array<T>(a); }
+  static C from(const CScriptArray &a) { return from_array<C>(a); }
 };
-template <class T> struct arg_conv<std::vector<T>> : arg_conv<const std::vector<T> &> {};
-template <class T> struct arg_conv<std::vector<T> &&> : arg_conv<const std::vector<T> &> {};
-template <class T> struct arg_conv<std::vector<T> &> {
+template <class C> requires sequence<C> struct arg_conv<const C> : arg_conv<C> {};
+template <class C> requires sequence<C> struct arg_conv<const C &> : arg_conv<C> {};
+template <class C> requires sequence<C> struct arg_conv<C &&> : arg_conv<C> {};
+template <class C> requires sequence<C> struct arg_conv<C &> {
   using script = CScriptArray &;
-  static vector_out<T> from(CScriptArray &a) { return {a, from_array<T>(a)}; }
+  static seq_out<C> from(CScriptArray &a) { return {a, from_array<C>(a)}; }
 };
-template <class T> struct ret_conv<std::vector<T>> {
+template <class C> requires sequence<C> struct ret_conv<C> {
   using script = CScriptArray *;
-  static CScriptArray *to(const std::vector<T> &v)
+  static CScriptArray *to(const C &v)
   {
     asIScriptContext *c = asGetActiveContext();
-    asITypeInfo *t = c ? array_info<T>(c, c->GetEngine()) : nullptr;
+    asITypeInfo *t = c ? array_info<C>(c, c->GetEngine()) : nullptr;
     if (!t) return nullptr;
     CScriptArray *a = CScriptArray::Create(t);
     to_array(*a, v);
+    if constexpr (shared_handle<seq_elem<C>>)
+      if (conversion_failed()) { // (an element not count-backed: no array, as for a single shared_ptr)
+        a->Release();
+        return nullptr;
+      }
     return a;
   }
 };
-template <class T> struct ret_conv<const std::vector<T> &> : ret_conv<std::vector<T>> {};
+template <class C> requires sequence<C> struct ret_conv<const C> : ret_conv<C> {};
+template <class C> requires sequence<C> struct ret_conv<const C &> : ret_conv<C> {};
 #endif
 
 // the type info of a bound class T in each engine it is registered with (bind_class_name; the last one for an engine at the
@@ -1449,6 +1860,38 @@ template <class T> struct type_infos {
   }
 };
 
+// the innermost element type of a container (a container's, a pointer's, a smart pointer's), or t
+consteval info innermost(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  for (;;) {
+    if (seq_element(t) != info{}) t = dealias(remove_cv(seq_element(t)));
+    else if (int k = container_kind(t); k >= 1 && k <= 3) t = container_element(t);
+    else if (smart_kind(t) != 0) t = dealias(remove_cv(smart_target(t)));
+    else if (is_pointer_type(t)) t = dealias(remove_cv(remove_pointer(t)));
+    else return t;
+  }
+}
+#ifdef NFCASBIND_ARRAY
+// the array type of the container C (array<T>, array<array<T>@>) by declaration, from the engine's default namespace, or
+// else from the script namespace its innermost element type (a bound class or enum) is registered in: the declaration's
+// subtype is unqualified
+template <class C> asITypeInfo *array_by_decl(asIScriptEngine *e)
+{
+  if (asITypeInfo *t = e->GetTypeInfoByDecl(array_decl<C>())) return t;
+  using L = typename[:innermost(^^C):];
+  if constexpr (is_class_type(^^L) || is_enum_type(^^L)) {
+    asITypeInfo *l = type_infos<L>::get(e);
+    if (!l) return nullptr;
+    std::string prev = e->GetDefaultNamespace();
+    e->SetDefaultNamespace(l->GetNamespace());
+    asITypeInfo *t = e->GetTypeInfoByDecl(array_decl<C>());
+    e->SetDefaultNamespace(prev.c_str());
+    return t;
+  } else return nullptr;
+}
+#endif
+
 // whether the conversion of an argument raised a script exception (a std::array of the wrong length, a dictionary value of
 // another type): a converting wrapper then does not call its function (call_converted), and a property's setter leaves the
 // field as it is
@@ -1459,28 +1902,13 @@ inline bool conversion_failed()
 }
 
 #ifdef NFCASBIND_ARRAY
-// a new array<T>@ of the elements [p, p + n) (null when no script is running or the engine has no array<T>), as for a
-// std::vector result
-template <class T> CScriptArray *new_array(const T *p, std::size_t n)
-{
-  asIScriptContext *c = asGetActiveContext();
-  asITypeInfo *t = c ? array_info<T>(c, c->GetEngine()) : nullptr;
-  if (!t) return nullptr;
-  CScriptArray *a = CScriptArray::Create(t, (asUINT)n);
-  for (asUINT i = 0; i < n; i++) {
-    T x = p[i];
-    a->SetValue(i, &x);
-  }
-  return a;
-}
-
 // std::array<T, N>: an array<T> of exactly N elements. Another length raises a script exception (the function is not called,
 // call_converted; a property's setter leaves the field unchanged); the elements that fit are taken and the others
-// value-initialized
-inline void wrong_length(std::size_t want, asUINT got)
+// value-initialized. A std::span<E, N> of fixed extent is checked the same way.
+inline void wrong_length(std::size_t want, asUINT got, const char *what = "std::array")
 {
   if (asIScriptContext *c = asGetActiveContext()) {
-    std::string m = "std::array of " + std::to_string(want) + " elements given an array of " + std::to_string(got);
+    std::string m = std::string(what) + " of " + std::to_string(want) + " elements given an array of " + std::to_string(got);
     c->SetException(m.c_str());
   }
 }
@@ -1488,16 +1916,13 @@ template <class T, std::size_t N> std::array<T, N> fixed_from_array(const CScrip
 {
   std::array<T, N> r{};
   if (a.GetSize() != N) wrong_length(N, a.GetSize());
-  for (asUINT i = 0; i < a.GetSize() && i < N; i++) r[i] = *static_cast<const T *>(a.At(i));
+  for (asUINT i = 0; i < a.GetSize() && i < N; i++) r[i] = elem_from<T>(a.At(i));
   return r;
 }
 template <class T, std::size_t N> void to_array(CScriptArray &a, const std::array<T, N> &v)
 {
   a.Resize((asUINT)N);
-  for (asUINT i = 0; i < N; i++) {
-    T x = v[i];
-    a.SetValue(i, &x);
-  }
+  for (asUINT i = 0; i < N; i++) elem_set<T>(a, i, v[i]);
 }
 // a std::array<T, N> & parameter: written back to the script's array (of N elements then) after the call
 template <class T, std::size_t N> struct fixed_out {
@@ -1521,16 +1946,27 @@ template <class T, std::size_t N> struct arg_conv<std::array<T, N> &> {
   using script = CScriptArray &;
   static fixed_out<T, N> from(CScriptArray &a) { return {a, fixed_from_array<T, N>(a)}; }
 };
+// a new array<T>@ of the elements (null when no script is running or the engine has no array<T>), as for a std::vector
+// result
 template <class T, std::size_t N> struct ret_conv<std::array<T, N>> {
   using script = CScriptArray *;
-  static CScriptArray *to(const std::array<T, N> &v) { return new_array<T>(v.data(), N); }
+  static CScriptArray *to(const std::array<T, N> &v)
+  {
+    asIScriptContext *c = asGetActiveContext();
+    asITypeInfo *t = c ? array_info<std::array<T, N>>(c, c->GetEngine()) : nullptr;
+    if (!t) return nullptr;
+    CScriptArray *a = CScriptArray::Create(t);
+    to_array(*a, v);
+    return a;
+  }
 };
 template <class T, std::size_t N> struct ret_conv<const std::array<T, N> &> : ret_conv<std::array<T, N>> {};
 
 // a std::span<E> parameter: a copy of the script's array that lives for the call (the temporary of the call's
 // full-expression), the span viewing it; for a span of non-const E (`array<T> &inout`) each element is written back after
-// the call (the length stays). bool elements are kept in a bool[] (std::vector<bool> has no data()).
-template <class E> struct span_arg {
+// the call (the length stays). bool elements are kept in a bool[] (std::vector<bool> has no data()). A span of fixed extent N
+// given an array of another length raises a script exception (the function is not called; the copy has N elements).
+template <class E, std::size_t N = std::dynamic_extent> struct span_arg {
   using U = std::remove_cv_t<E>;
   CScriptArray *back;
   std::size_t n;
@@ -1538,41 +1974,43 @@ template <class E> struct span_arg {
   bool write_back = true;
   span_arg(const CScriptArray &a, CScriptArray *back) : back(back), n(a.GetSize())
   {
+    if constexpr (N != std::dynamic_extent)
+      if (n != N) {
+        wrong_length(N, a.GetSize(), "std::span");
+        n = N;
+      }
     if constexpr (std::is_same_v<U, bool>) {
       v.reset(new bool[n ? n : 1]);
-      for (std::size_t i = 0; i < n; i++) v[i] = *static_cast<const bool *>(a.At((asUINT)i));
+      for (std::size_t i = 0; i < n; i++) v[i] = i < a.GetSize() && *static_cast<const bool *>(a.At((asUINT)i));
     } else {
       v.reserve(n);
-      for (std::size_t i = 0; i < n; i++) v.push_back(*static_cast<const U *>(a.At((asUINT)i)));
+      for (std::size_t i = 0; i < n; i++) v.push_back(i < a.GetSize() ? elem_from<U>(a.At((asUINT)i)) : U{});
     }
   }
   span_arg(const span_arg &) = delete;
   span_arg &operator=(const span_arg &) = delete;
-  operator std::span<E>()
+  operator std::span<E, N>()
   {
-    if constexpr (std::is_same_v<U, bool>) return std::span<E>(v.get(), n);
-    else return std::span<E>(v.data(), n);
+    if constexpr (std::is_same_v<U, bool>) return std::span<E, N>(v.get(), n);
+    else return std::span<E, N>(v.data(), n);
   }
   ~span_arg()
   {
     if constexpr (!std::is_const_v<E>)
       if (back && write_back)
-        for (std::size_t i = 0; i < n && i < back->GetSize(); i++) {
-          U x = v[i];
-          back->SetValue((asUINT)i, &x);
-        }
+        for (std::size_t i = 0; i < n && i < back->GetSize(); i++) elem_set<U>(*back, (asUINT)i, v[i]);
   }
 };
-template <class E> struct arg_conv<std::span<E>> {
+template <class E, std::size_t N> struct arg_conv<std::span<E, N>> {
   using script = std::conditional_t<std::is_const_v<E>, const CScriptArray &, CScriptArray &>;
-  static span_arg<E> from(script a)
+  static span_arg<E, N> from(script a)
   {
-    if constexpr (std::is_const_v<E>) return span_arg<E>(a, nullptr);
-    else return span_arg<E>(a, &a);
+    if constexpr (std::is_const_v<E>) return span_arg<E, N>(a, nullptr);
+    else return span_arg<E, N>(a, &a);
   }
 };
-template <class E> struct arg_conv<const std::span<E>> : arg_conv<std::span<E>> {};
-template <class E> struct arg_conv<const std::span<E> &> : arg_conv<std::span<E>> {};
+template <class E, std::size_t N> struct arg_conv<const std::span<E, N>> : arg_conv<std::span<E, N>> {};
+template <class E, std::size_t N> struct arg_conv<const std::span<E, N> &> : arg_conv<std::span<E, N>> {};
 #endif
 
 #ifdef NFCASBIND_DICTIONARY
@@ -1592,9 +2030,39 @@ template <class V> int dict_type_id(asIScriptEngine *e)
     return t ? t->GetTypeId() : -1;
   }
 }
+template <class M> bool fill_map(M &m, const CScriptDictionary &d, asIScriptEngine *e, asIScriptContext *x);
+template <class M> void to_dictionary(CScriptDictionary &d, const M &m, asIScriptEngine *e);
+// the type id of a container value's array or dictionary (dict_value), without the handle bits; -1 when the engine has none
+template <class V> int dict_container_id(asIScriptEngine *e)
+{
+  if constexpr (container_kind(^^V) == 3) return e->GetTypeIdByDecl("dictionary");
+  else {
+    asITypeInfo *t = array_by_decl<V>(e);
+    return t ? t->GetTypeId() : -1;
+  }
+}
 template <class V> bool dict_get(const CScriptDictionary::CIterator &it, asIScriptEngine *e, V &v)
 {
-  if constexpr (std::is_same_v<V, bool>) return it.GetValue(static_cast<void *>(&v), asTYPEID_BOOL);
+  if constexpr (sequence<V> || container_kind(^^V) == 1 || container_kind(^^V) == 3) {
+    // a container: from the array or dictionary the value is (a handle, or an object the dictionary keeps a copy of) of the
+    // type the container's script type is; a null handle is an empty container
+    int want = dict_container_id<V>(e), tid = it.GetTypeId();
+    if (want < 0 || (tid & ~(asTYPEID_OBJHANDLE | asTYPEID_HANDLETOCONST)) != want) return false;
+    const void *p = it.GetAddressOfValue();
+    if (tid & asTYPEID_OBJHANDLE) p = *static_cast<const void *const *>(p);
+    v = V{};
+    if (!p) return true;
+    if constexpr (container_kind(^^V) == 3) return fill_map(v, *static_cast<const CScriptDictionary *>(p), e, nullptr);
+    else if constexpr (container_kind(^^V) == 1) {
+      const auto &a = *static_cast<const CScriptArray *>(p);
+      if (a.GetSize() != std::tuple_size_v<V>) return false;
+      v = fixed_from_array<typename V::value_type, std::tuple_size_v<V>>(a);
+      return true;
+    } else {
+      v = from_array<V>(*static_cast<const CScriptArray *>(p));
+      return true;
+    }
+  } else if constexpr (std::is_same_v<V, bool>) return it.GetValue(static_cast<void *>(&v), asTYPEID_BOOL);
   else if constexpr (std::is_integral_v<V> || std::is_enum_v<V>) {
     asINT64 i = 0;
     if (!it.GetValue(i)) return false;
@@ -1615,7 +2083,20 @@ template <class V> bool dict_get(const CScriptDictionary::CIterator &it, asIScri
 }
 template <class V> void dict_set(CScriptDictionary &d, asIScriptEngine *e, const std::string &k, const V &v)
 {
-  if constexpr (std::is_same_v<V, bool>) {
+  if constexpr (container_kind(^^V) == 3) {
+    // a container: the handle of a new dictionary or array (the dictionary counts it), converted from it
+    CScriptDictionary *n = CScriptDictionary::Create(e);
+    to_dictionary(*n, v, e);
+    d.Set(k, &n, dict_container_id<V>(e) | asTYPEID_OBJHANDLE);
+    n->Release();
+  } else if constexpr (sequence<V> || container_kind(^^V) == 1) {
+    asITypeInfo *t = array_by_decl<V>(e);
+    if (!t) return;
+    CScriptArray *a = CScriptArray::Create(t);
+    to_array(*a, v);
+    d.Set(k, &a, t->GetTypeId() | asTYPEID_OBJHANDLE);
+    a->Release();
+  } else if constexpr (std::is_same_v<V, bool>) {
     bool b = v;
     d.Set(k, &b, asTYPEID_BOOL);
   } else if constexpr (std::is_integral_v<V> || std::is_enum_v<V>) d.Set(k, static_cast<asINT64>(v));
@@ -1702,6 +2183,60 @@ template <class V, class H, class Q, class A> struct ret_conv<hash_map<V, H, Q, 
 template <class V, class H, class Q, class A> struct ret_conv<const hash_map<V, H, Q, A> &> : dict_ret<hash_map<V, H, Q, A>> {};
 #endif
 
+#ifdef NFCASBIND_ARRAY
+template <class E> E elem_from(const void *p)
+{
+  if constexpr (shared_handle<E>) {
+    auto *h = *static_cast<smart_elem<E> *const *>(p);
+    if (h) count_add(h);
+    return smart_from<E>(h);
+  } else if constexpr (sequence<E>) {
+    auto *h = *static_cast<CScriptArray *const *>(p);
+    return h ? from_array<E>(*h) : E{};
+  } else if constexpr (container_kind(^^E) == 1) {
+    auto *h = *static_cast<CScriptArray *const *>(p);
+    return h ? fixed_from_array<typename E::value_type, std::tuple_size_v<E>>(*h) : E{};
+  }
+#ifdef NFCASBIND_DICTIONARY
+  else if constexpr (container_kind(^^E) == 3) {
+    auto *h = *static_cast<CScriptDictionary *const *>(p);
+    return h ? from_dictionary<E>(*h) : E{};
+  }
+#endif
+  else return *static_cast<const E *>(p);
+}
+template <class E> void elem_set(CScriptArray &a, asUINT i, const E &v)
+{
+  if constexpr (shared_handle<E>) {
+    smart_elem<E> *h = v.get();
+    if constexpr (smart_kind(^^E) == 1)
+      if (h && !count_backed(v)) {
+        not_counted();
+        h = nullptr;
+      }
+    a.SetValue(i, &h);
+  } else if constexpr (sequence<E> || container_kind(^^E) == 1) {
+    CScriptArray *n = CScriptArray::Create(a.GetArrayObjectType()->GetSubType());
+    to_array(*n, v);
+    a.SetValue(i, &n); // (counted by the array)
+    n->Release();
+  }
+#ifdef NFCASBIND_DICTIONARY
+  else if constexpr (container_kind(^^E) == 3) {
+    asIScriptEngine *e = a.GetArrayObjectType()->GetEngine();
+    CScriptDictionary *n = CScriptDictionary::Create(e);
+    to_dictionary(*n, v, e);
+    a.SetValue(i, &n);
+    n->Release();
+  }
+#endif
+  else {
+    E x = v;
+    a.SetValue(i, &x);
+  }
+}
+#endif
+
 // std::optional<T *> of a reference type: T's handle, null for nullopt (and for a null pointer in it); a null handle is nullopt
 template <class T> struct arg_conv<std::optional<T *>> {
   using script = T *;
@@ -1715,29 +2250,68 @@ template <class T> struct ret_conv<std::optional<T *>> {
 };
 template <class T> struct ret_conv<const std::optional<T *> &> : ret_conv<std::optional<T *>> {};
 
-// std::optional<T> of a value type, by value: the script type optional<T> (bind_optional; its objects are the std::optional<T>
-// itself, so a data member is a property at its offset and a reference passes as it is) passed and returned as an opt_value<T>,
-// the std::optional<T> in a class that is not trivially copyable. A trivially copyable std::optional (of int, of double) would
-// go in registers, as g++ classifies its payload and flag (a double and a bool: one SSE and one integer register), which the
-// engine's native calls cannot describe (asOBJ_APP_CLASS_ALLINTS or _ALLFLOATS only); opt_value goes in memory, as the
-// type's flags (asOBJ_APP_CLASS_CDAK) say, for every T alike.
-template <class T> struct opt_value {
-  std::optional<T> v;
-  opt_value() {}
-  opt_value(std::optional<T> o) : v(std::move(o)) {}
-  opt_value(const opt_value &o) : v(o.v) {}
-  ~opt_value() {}
+// a std::shared_ptr or nfcasbind::ref_ptr to a counted type (shared_handle): a parameter (by value, const or rvalue
+// reference) from the handle `T@`, taking over its reference (null: an empty one); a result (by value or const reference) the
+// handle `T@`, counted once more for the script (smart_to). A std::unique_ptr result: its pointer, the script taking over its
+// reference.
+template <class P> requires shared_handle<P> struct arg_conv<P> {
+  using script = smart_elem<P> *;
+  static P from(script h) { return smart_from<P>(h); }
 };
-template <class T> requires(!std::is_pointer_v<T>) struct arg_conv<std::optional<T>> {
-  using script = opt_value<T>;
-  static std::optional<T> from(script a) { return std::move(a.v); }
+template <class P> requires shared_handle<P> struct arg_conv<const P> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct arg_conv<const P &> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct arg_conv<P &&> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct ret_conv<P> {
+  using script = smart_elem<P> *;
+  static script to(const P &p) { return smart_to(p); }
 };
-template <class T> requires(!std::is_pointer_v<T>) struct arg_conv<const std::optional<T>> : arg_conv<std::optional<T>> {};
-template <class T> requires(!std::is_pointer_v<T>) struct ret_conv<std::optional<T>> {
-  using script = opt_value<T>;
-  static script to(std::optional<T> r) { return script(std::move(r)); }
+template <class P> requires shared_handle<P> struct ret_conv<const P> : ret_conv<P> {};
+template <class P> requires shared_handle<P> struct ret_conv<const P &> : ret_conv<P> {};
+template <class T> requires(smart_kind(^^std::unique_ptr<T>) == 2) struct ret_conv<std::unique_ptr<T>> {
+  using script = T *;
+  static T *to(std::unique_ptr<T> p) { return p.release(); }
 };
-template <class T> requires(!std::is_pointer_v<T>) struct ret_conv<const std::optional<T>> : ret_conv<std::optional<T>> {};
+// std::optional<P> of such a P (container_kind 6): the handle `T@`, null for nullopt and for an empty P alike; a null handle
+// is nullopt (not an optional holding an empty P)
+template <class P> requires shared_handle<P> struct arg_conv<std::optional<P>> {
+  using script = smart_elem<P> *;
+  static std::optional<P> from(script h) { return h ? std::optional<P>(smart_from<P>(h)) : std::nullopt; }
+};
+template <class P> requires shared_handle<P> struct arg_conv<const std::optional<P>> : arg_conv<std::optional<P>> {};
+template <class P> requires shared_handle<P> struct arg_conv<const std::optional<P> &> : arg_conv<std::optional<P>> {};
+template <class P> requires shared_handle<P> struct arg_conv<std::optional<P> &&> : arg_conv<std::optional<P>> {};
+template <class P> requires shared_handle<P> struct ret_conv<std::optional<P>> {
+  using script = smart_elem<P> *;
+  static script to(const std::optional<P> &o) { return o ? smart_to(*o) : nullptr; }
+};
+template <class P> requires shared_handle<P> struct ret_conv<const std::optional<P>> : ret_conv<std::optional<P>> {};
+template <class P> requires shared_handle<P> struct ret_conv<const std::optional<P> &> : ret_conv<std::optional<P>> {};
+
+// A value template (value_template: std::optional<T> of a value type, std::pair<A, B>, a map with other keys than
+// std::string) by value: its script type (optional<T>, pair<A, B>, map<K, V>; bind_value_template: its objects are the C++
+// object itself, so a data member is a property at its offset and a reference passes as it is) passed and returned as a
+// boxed<O>, the object in a class that is not trivially copyable. A trivially copyable std::optional or std::pair (of int, of
+// double) would go in registers, as g++ classifies its members (a double and a bool: one SSE and one integer register),
+// which the engine's native calls cannot describe (asOBJ_APP_CLASS_ALLINTS or _ALLFLOATS only); boxed goes in memory, as the
+// type's flags (asOBJ_APP_CLASS_CDAK) say, for every one alike.
+template <class O> struct boxed {
+  O v;
+  boxed() requires std::is_default_constructible_v<O> : v() {}
+  boxed(O o) : v(std::move(o)) {}
+  boxed(const boxed &o) : v(o.v) {}
+  ~boxed() {}
+};
+template <class O> concept boxed_type = std::is_same_v<O, std::remove_cvref_t<O>> && value_template(^^O) != 0;
+template <class O> requires boxed_type<O> struct arg_conv<O> {
+  using script = boxed<O>;
+  static O from(script a) { return std::move(a.v); }
+};
+template <class O> requires boxed_type<O> struct arg_conv<const O> : arg_conv<O> {};
+template <class O> requires boxed_type<O> struct ret_conv<O> {
+  using script = boxed<O>;
+  static script to(O r) { return script(std::move(r)); }
+};
+template <class O> requires boxed_type<O> struct ret_conv<const O> : ret_conv<O> {};
 
 // argument i of a script function the host calls (a callback, a script interface's method), of a type passed as it is
 template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
@@ -1762,8 +2336,8 @@ template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
 // (`T &inout`, `const T &in`; false for a null pointer: a script reference cannot be null). after runs once the call is done:
 // a std::array the script resized or a dictionary value of another type is not copied back, and raises a script exception in
 // the calling script (when one runs) as the conversion of a parameter does.
-template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, asUINT i, std::remove_reference_t<A> &a,
-                                   std::vector<std::function<void()>> &after)
+template <class A> const char *set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, asUINT i, std::remove_reference_t<A> &a,
+                                          std::vector<std::function<void()>> &after)
 {
   using U = std::remove_cvref_t<A>;
   constexpr bool back = std::is_lvalue_reference_v<A> && !std::is_const_v<std::remove_reference_t<A>>;
@@ -1775,7 +2349,7 @@ template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, 
     after.push_back([s] { delete s; });
   }
 #ifdef NFCASBIND_ARRAY
-  else if constexpr (vector_of<U>::value || container_kind(^^U) == 1 || container_kind(^^U) == 2) {
+  else if constexpr (sequence<U> || container_kind(^^U) == 1 || container_kind(^^U) == 2) {
     int tid = 0;
     sig->GetParam(i, &tid);
     asITypeInfo *t = sig->GetEngine()->GetTypeInfoById(tid);
@@ -1784,24 +2358,21 @@ template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, 
       using E = std::remove_cv_t<typename U::element_type>;
       if (arr) {
         arr->Resize((asUINT)a.size());
-        for (asUINT k = 0; k < a.size(); k++) {
-          E x = a[k];
-          arr->SetValue(k, &x);
-        }
+        for (asUINT k = 0; k < a.size(); k++) elem_set<E>(*arr, k, a[k]);
       }
     } else if (arr) to_array(*arr, a);
     c->SetArgObject(i, arr); // (a reference: the address)
     after.push_back([arr, &a] {
       if (!arr) return;
-      if constexpr (vector_of<U>::value && back) a = from_array<typename vector_of<U>::elem>(*arr);
+      if constexpr (sequence<U> && back) a = from_array<U>(*arr);
       else if constexpr (container_kind(^^U) == 1 && back) {
         constexpr std::size_t N = std::tuple_size_v<U>;
         if (arr->GetSize() != N) wrong_length(N, arr->GetSize());
         else
-          for (asUINT k = 0; k < N; k++) a[k] = *static_cast<const typename U::value_type *>(arr->At(k));
+          for (asUINT k = 0; k < N; k++) a[k] = elem_from<typename U::value_type>(arr->At(k));
       } else if constexpr (container_kind(^^U) == 2) {
         if constexpr (!std::is_const_v<typename U::element_type>)
-          for (asUINT k = 0; k < a.size() && k < arr->GetSize(); k++) a[k] = *static_cast<const typename U::value_type *>(arr->At(k));
+          for (asUINT k = 0; k < a.size() && k < arr->GetSize(); k++) a[k] = elem_from<typename U::value_type>(arr->At(k));
       }
       arr->Release();
     });
@@ -1823,11 +2394,21 @@ template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, 
   }
 #endif
   else if constexpr (container_kind(^^U) == 4) set_arg<typename U::value_type>(c, i, a ? *a : nullptr);
-  else if constexpr (std::is_pointer_v<U> && value_pointer(^^U)) {
-    if (!a) return false;
+  else if constexpr (container_kind(^^U) == 5) {
+    // (the context counts the handle for the script function)
+    if constexpr (smart_kind(^^U) == 1)
+      if (a && !count_backed(a)) return "std::shared_ptr argument not backed by its object's count";
+    set_arg<smart_elem<U> *>(c, i, a.get());
+  } else if constexpr (container_kind(^^U) == 6) {
+    using P = typename U::value_type;
+    if constexpr (smart_kind(^^P) == 1)
+      if (a && *a && !count_backed(*a)) return "std::shared_ptr argument not backed by its object's count";
+    set_arg<smart_elem<P> *>(c, i, a ? a->get() : nullptr);
+  } else if constexpr (std::is_pointer_v<U> && value_pointer(^^U)) {
+    if (!a) return "null pointer for a callback's reference parameter";
     c->SetArgAddress(i, const_cast<void *>(static_cast<const void *>(a)));
   } else set_arg<A>(c, i, static_cast<A>(a));
-  return true;
+  return nullptr;
 }
 
 // the callback's result of type R from the context c that ran it: a vector, a std::array or a map converted from the array or
@@ -1837,9 +2418,9 @@ template <class R> R get_ret(asIScriptContext *c)
 {
   if constexpr (std::is_same_v<R, bool>) return c->GetReturnByte() != 0;
 #ifdef NFCASBIND_ARRAY
-  else if constexpr (vector_of<R>::value) {
+  else if constexpr (sequence<R>) {
     auto *arr = static_cast<CScriptArray *>(c->GetReturnObject()); // array<T>@: the context's until it is reused
-    return arr ? from_array<typename vector_of<R>::elem>(*arr) : R{};
+    return arr ? from_array<R>(*arr) : R{};
   } else if constexpr (container_kind(^^R) == 1) {
     auto *arr = static_cast<CScriptArray *>(c->GetReturnObject());
     if (!arr) return R{};
@@ -1861,6 +2442,17 @@ template <class R> R get_ret(asIScriptContext *c)
   else if constexpr (container_kind(^^R) == 4) {
     auto *p = static_cast<typename R::value_type>(c->GetReturnObject());
     return p ? R(p) : R();
+  } else if constexpr (container_kind(^^R) == 5) {
+    // (the handle is the context's until it is reused: counted once more for R)
+    auto *p = static_cast<smart_elem<R> *>(c->GetReturnObject());
+    if (p) count_add(p);
+    return smart_from<R>(p);
+  } else if constexpr (container_kind(^^R) == 6) {
+    using P = typename R::value_type;
+    auto *p = static_cast<smart_elem<P> *>(c->GetReturnObject());
+    if (!p) return R();
+    count_add(p);
+    return R(smart_from<P>(p));
   } else if constexpr (std::is_integral_v<R> && sizeof(R) == 1) return (R)c->GetReturnByte();
   else if constexpr (std::is_integral_v<R> && sizeof(R) == 2) return (R)c->GetReturnWord();
   else if constexpr ((std::is_integral_v<R> || std::is_enum_v<R>) && sizeof(R) == 4) return (R)c->GetReturnDWord();
@@ -1887,12 +2479,13 @@ template <class R, class... A> struct script_function {
     asIScriptFunction *sig = fn->GetFuncType() == asFUNC_DELEGATE ? fn->GetDelegateFunction() : fn.get();
     std::vector<std::function<void()>> after;
     asUINT i = 0;
-    bool ok = true;
-    ((ok = set_cb_arg<A>(c, sig, i++, a, after) && ok), ...);
-    int r = ok ? c->Execute() : asEXECUTION_ABORTED;
-    const char *why = !ok ? "null pointer for a callback's reference parameter"
-                      : c->GetExceptionString() ? c->GetExceptionString()
-                                                : "callback failed";
+    const char *bad = nullptr; // (an argument that cannot be passed: the first one's reason)
+    auto arg = [&](const char *w) {
+      if (!bad) bad = w;
+    };
+    (arg(set_cb_arg<A>(c, sig, i++, a, after)), ...);
+    int r = !bad ? c->Execute() : asEXECUTION_ABORTED;
+    const char *why = bad ? bad : c->GetExceptionString() ? c->GetExceptionString() : "callback failed";
     if constexpr (std::is_void_v<R>) {
       if (r != asEXECUTION_FINISHED && outer) outer->SetException(why);
       e->ReturnContext(c);
@@ -1986,23 +2579,28 @@ template <info M, std::size_t... I> struct method_call<M, std::index_sequence<I.
     asIScriptContext *c = e->RequestContext();
     // the interface's method: the context finds the script class's on Execute
     int r = f ? c->Prepare(f) : asNO_FUNCTION;
+    std::vector<std::function<void()>> after; // (none for the types an interface method passes)
+    const char *bad = nullptr; // (a shared_ptr argument not backed by its object's count: the method is not run)
     if (r >= 0) {
       c->SetObject(o);
-      (set_arg<P<I>>(c, (asUINT)I, static_cast<P<I>>(a)), ...);
-      r = c->Execute();
+      ((bad ? void() : void(bad = set_cb_arg<P<I>>(c, f, (asUINT)I, a, after))), ...);
+      r = bad ? asEXECUTION_ABORTED : c->Execute();
     }
     std::string why;
-    if (r != asEXECUTION_FINISHED)
+    if (bad) why = bad;
+    else if (r != asEXECUTION_FINISHED)
       why = !f ? "script method not registered"
             : r == asEXECUTION_EXCEPTION && c->GetExceptionString() ? c->GetExceptionString()
                                                                      : "script method did not finish";
     if constexpr (std::is_void_v<R>) {
       e->ReturnContext(c);
+      for (auto &g : after) g();
       if (!why.empty()) method_failed(outer, why);
     } else {
       R v{};
       if (why.empty()) v = get_ret<R>(c);
       e->ReturnContext(c);
+      for (auto &g : after) g();
       if (!why.empty()) method_failed(outer, why);
       return v;
     }
@@ -2191,7 +2789,7 @@ template <class T, info F, std::size_t... I> struct prefix_method<T, F, std::ind
 };
 
 // the field M of a virtual base of T, as property accessors called with the object first (get_x, set_x; a std::optional<T>
-// by value as opt_value, as for a parameter or result)
+// by value as boxed, as for a parameter or result)
 template <class T, info M> struct field_access {
   using F = typename[:remove_cv(type_of(M)):];
   static script_ret<F> get(T *s) { return ret_conv<F>::to(s->[:M:]); }
@@ -2384,16 +2982,27 @@ template <class T, class P> T *list_make(void *buf)
 }
 
 // the fields of t (and its bases) that hold references the garbage collector follows: pointers to counted reference types,
-// and std::vectors of them
+// nfcasbind::ref_ptrs and user intrusive pointers to them (each counting its object once), and sequence containers
+// (std::vector, std::list, a set ...) of either. (Not a std::shared_ptr: its copies share one reference, which the
+// collector cannot tell apart from as many, and copying one does not touch the object's count, so the collector's flag
+// cannot see the host take a copy during a cycle; a cycle through one is not collected.)
+consteval bool intrusive_kind(info t) { return smart_kind(t) == 3 || smart_kind(t) == 4; }
 consteval bool gc_reference(info f)
 {
   info t = dealias(remove_cv(f));
   if (is_pointer_type(t)) return type_kind(remove_pointer(t)) == 1;
-  if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) {
+  if (intrusive_kind(t)) return true;
+  if (is_class_type(t) && has_template_arguments(t) && sequence_template(template_of(t))) {
     info el = dealias(remove_cv(template_arguments_of(t)[0]));
-    return is_pointer_type(el) && type_kind(remove_pointer(el)) == 1;
+    return (is_pointer_type(el) && type_kind(remove_pointer(el)) == 1) || intrusive_kind(el);
   }
   return false;
+}
+// the object a field's pointer (raw or intrusive) points to
+template <class P> auto *gc_target(const P &p)
+{
+  if constexpr (std::is_pointer_v<P>) return p;
+  else return p.get();
 }
 consteval std::vector<info> gc_fields(info t)
 {
@@ -2408,9 +3017,11 @@ template <class T> void gc_enum(T *s, asIScriptEngine *e)
   template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
     if constexpr (is_pointer_type(type_of(m))) {
       if (s->[:m:]) e->GCEnumCallback(s->[:m:]);
+    } else if constexpr (intrusive_kind(type_of(m))) {
+      if (auto *p = s->[:m:].get()) e->GCEnumCallback(const_cast<void *>(static_cast<const void *>(p)));
     } else {
-      for (auto *p : s->[:m:])
-        if (p) e->GCEnumCallback(p);
+      for (const auto &p : s->[:m:])
+        if (auto *q = gc_target(p)) e->GCEnumCallback(const_cast<void *>(static_cast<const void *>(q)));
     }
   }
   if constexpr (requires { s->enum_refs(e); }) s->enum_refs(e);
@@ -2425,11 +3036,19 @@ template <class T> void gc_release(T *s, asIScriptEngine *e)
         s->[:m:] = nullptr;
         p->release();
       }
+    } else if constexpr (intrusive_kind(type_of(m))) {
+      // (released after the field is cleared: moved out (or copied, for a pointer without a move constructor), the field
+      // emptied, p going last)
+      // (the type spliced from the reflection: decltype(s->[:m:]) is an internal error in EDG, gap 20)
+      using P = typename[:remove_cv(type_of(m)):];
+      auto p = std::move(s->[:m:]);
+      s->[:m:] = P();
     } else {
       auto v = std::move(s->[:m:]);
       s->[:m:].clear();
-      for (auto *p : v)
-        if (p) p->release();
+      if constexpr (std::is_pointer_v<typename decltype(v)::value_type>) // (ref_ptrs release theirs as v goes)
+        for (auto *p : v)
+          if (p) p->release();
     }
   }
   if constexpr (requires { s->release_refs(e); }) s->release_refs(e);
@@ -2775,10 +3394,37 @@ template <info F> void bind_operator(asIScriptEngine *e, counter &c)
 }
 
 // a variable of a namespace as a global property
+// a namespace variable of a smart pointer type to a counted type (a shared_ptr, ref_ptr or user intrusive pointer, or a
+// std::optional of one; not a unique_ptr): a pair of global property accessors, `T@ get_x() property` and (not for a const
+// one) `void set_x(T@) property`, converting as a result and a parameter do (the engine cannot store a handle into the C++
+// object), so that the script reads and assigns `@x` (`x` the handle, as a property of a handle type)
+consteval bool smart_variable(info t)
+{
+  if (is_reference_type(t)) return false;
+  int k = container_kind(t);
+  return ((k == 5 && smart_kind(t) != 2) || k == 6) && !container_return(add_lvalue_reference(add_const(remove_cv(t)))).empty();
+}
+template <info V> struct variable_accessor {
+  using F = typename[:remove_cv(type_of(V)):];
+  static script_ret<const F &> get() { return ret_conv<const F &>::to([:V:]); }
+  static void set(script_arg<const F &> a)
+  {
+    auto v = arg_conv<const F &>::from(a);
+    if (!conversion_failed()) [:V:] = std::move(v);
+  }
+};
 template <info V> void bind_variable(asIScriptEngine *e, counter &c)
 {
   constexpr info t = type_of(V);
-  if constexpr (!property_type(t).empty() || (type_kind(t) != 0 && !base_type(t).empty())) {
+  if constexpr (smart_variable(t)) {
+    static constexpr const char *h = cstr(container_return(add_lvalue_reference(add_const(remove_cv(t)))));
+    static constexpr const char *g = cstr(std::string(h) + " get_" + script_name(V) + "() property");
+    c(e->RegisterGlobalFunction(qualify(g), NFCASBIND_FN(cdecl_, (&variable_accessor<V>::get))));
+    if constexpr (!is_const_type(t)) {
+      static constexpr const char *st = cstr("void set_" + script_name(V) + "(" + h + ") property");
+      c(e->RegisterGlobalFunction(qualify(st), NFCASBIND_FN(cdecl_, (&variable_accessor<V>::set))));
+    }
+  } else if constexpr (!property_type(t).empty() || (type_kind(t) != 0 && !base_type(t).empty())) {
     // a reference type's object (not a handle) can be a global property too: the host owns it
     static constexpr const char *d =
         cstr((is_const_type(t) ? std::string("const ") : std::string()) + (property_type(t).empty() ? base_type(t) : property_type(t)) +
@@ -2791,14 +3437,21 @@ template <info V> void bind_variable(asIScriptEngine *e, counter &c)
 // counted type (the field would keep handles the C++ side does not count)
 consteval bool container_field_type(info t)
 {
-  if (is_reference_type(t) || (vector_element(t) == info{} && container_kind(t) == 0)) return false;
+  if (is_reference_type(t) || (seq_element(t) == info{} && container_kind(t) == 0)) return false;
   return !return_type(add_lvalue_reference(add_const(remove_cv(t)))).empty();
+}
+// (pointers to a counted type in a container, a container of them included)
+consteval bool holds_counted(info t)
+{
+  t = dealias(remove_cv(t));
+  if (is_pointer_type(t)) return type_kind(remove_pointer(t)) == 1;
+  if (seq_element(t) != info{}) return holds_counted(seq_element(t));
+  if (int k = container_kind(t); k >= 1 && k <= 4) return holds_counted(container_element(t));
+  return false;
 }
 consteval bool container_settable(info t)
 {
-  if (is_const_type(t)) return false;
-  info el = vector_element(t) != info{} ? dealias(vector_element(t)) : container_element(t);
-  if (is_pointer_type(el) && type_kind(remove_pointer(el)) == 1) return false;
+  if (is_const_type(t) || holds_counted(t)) return false;
   return !param_type(add_lvalue_reference(add_const(remove_cv(t)))).empty();
 }
 consteval std::string container_accessor(info m, bool get)
@@ -2861,7 +3514,9 @@ template <class E> int bind_enum(asIScriptEngine *e)
     e->WriteMessage("nfcasbind", 0, 0, asMSGTYPE_ERROR, why);
     return 1;
   } else {
-    c(e->RegisterEnum(n));
+    int id = e->RegisterEnum(n);
+    c(id);
+    if (id >= 0) detail::type_infos<E>::set(e, e->GetTypeInfoById(id)); // (an array's subtype namespace: array_by_decl)
     [:expand(enumerators_of(detail::self<E>())):] >> [&]<info v> {
       if constexpr (!detail::skipped(v)) {
         // a constexpr local, not cstr(...) in the call: EDG made the lambda immediate for that (EDG gap 5, fixed since)
@@ -2936,31 +3591,47 @@ namespace detail {
 inline thread_local bool specializing = false;
 inline bool template_callback(asITypeInfo *, bool &) { return specializing; }
 
-// the script template of the instance T in the engine's current default namespace, once: a reference type the host owns
-// (no instance of its own is ever made: each instance is a specialization of its own kind) and its template callback
-template <class T> int bind_script_template(asIScriptEngine *e)
+// a script template (the declaration d, "Stack<class T>", with its parameters' names tn, "Stack<T>") in the engine's current
+// default namespace, once: a reference type the host owns (no instance of its own is ever made: each instance is a
+// specialization of its own kind) and its template callback
+inline int register_script_template(asIScriptEngine *e, const char *d, const char *tn)
 {
-  static constexpr const char *d = cstr(template_declaration(self<T>()));
-  static constexpr const char *tn = cstr(template_self(self<T>()));
   int r = e->RegisterObjectType(d, 0, asOBJ_REF | asOBJ_NOCOUNT | asOBJ_TEMPLATE);
   if (r == asALREADY_REGISTERED) return 0;
   if (r < 0) return 1;
   r = e->RegisterObjectBehaviour(tn, asBEHAVE_TEMPLATE_CALLBACK, "bool f(int &in, bool &out)", NFCASBIND_FN(cdecl_, (&template_callback)));
   return r < 0 ? 1 : 0;
 }
+// the script template of the instance T
+template <class T> int bind_script_template(asIScriptEngine *e)
+{
+  static constexpr const char *d = cstr(template_declaration(self<T>()));
+  static constexpr const char *tn = cstr(template_self(self<T>()));
+  return register_script_template(e, d, tn);
+}
 
-// std::optional<T> of a value type: the script type optional<T>, an explicit specialization of the script template
-// `optional<class T>` (in the global namespace, as array<T> is; its callback is the script templates' own, so a script naming
-// an optional<T> the C++ side has not, `optional<double>`, does not build), a value type whose objects are the
-// std::optional<T> (asOBJ_VALUE | asOBJ_APP_CLASS_CDAK: passed by value as an opt_value<T>, in memory) with
-//   optional<T>()  optional<T>(const T &in)  optional<T>(const optional<T> &in)
-//   optional<T> &opAssign(const optional<T> &in)  optional<T> &opAssign(const T &in)
+// The value templates (value_template): each std::optional<T> of a value type, std::pair<A, B>, std::map<K, V> and
+// std::unordered_map<K, V> (K not std::string) a bound declaration uses is the script type `optional<T>`, `pair<A, B>`,
+// `map<K, V>`, `unordered_map<K, V>`: an explicit specialization of the script template (`optional<class T>`, `pair<class
+// T1, class T2>`, `map<class K, class V>`, in the global namespace, as array<T> is; its callback is the script templates' own,
+// so a script naming one the C++ side has not, `optional<double>`, does not build), a value type whose objects are the C++
+// object (asOBJ_VALUE | asOBJ_APP_CLASS_CDAK: passed by value as a boxed<O>, in memory) with
+//   O()  (T default-constructible; always for optional<T>)  O(const O &in)  O &opAssign(const O &in)
+// and, for optional<T>,
+//   optional<T>(const T &in)  optional<T> &opAssign(const T &in)
 //   bool has_value() const  T &value()  const T &value() const  T value_or(const T &in) const  void reset()
 //   bool opEquals(const optional<T> &in) const  bool opEquals(const T &in) const   (when T has ==)
-// value() of an empty one is a script exception ("empty optional"), not undefined behaviour.
+// value() of an empty one is a script exception ("empty optional"), not undefined behaviour; for pair<A, B>,
+//   pair<A, B>(const A &in, const B &in)  A first  B second  (properties at their offsets)
+//   bool opEquals(const pair<A, B> &in) const  (A and B with ==)  int opCmp(const pair<A, B> &in) const  (A and B with <=>)
+// and for map<K, V> (and unordered_map<K, V>),
+//   V &opIndex(const K &in)  (adds a value-initialized V for a new key, as C++'s m[k])
+//   const V &opIndex(const K &in) const  (a script exception, "key not in map", for a missing key)
+//   bool exists(const K &in) const  bool delete(const K &in)  uint size() const  bool isEmpty() const  void clear()
+//   array<K>@ keys() const  array<V>@ values() const  (in the map's order; with the array add-on)
+//   bool opEquals(const map<K, V> &in) const  (V with ==)
 template <class O> struct optional_fns {
   using T = typename O::value_type;
-  static void make(void *mem) { new (mem) O(); }
   static void make_value(void *mem, const T &v) { new (mem) O(v); }
   static O &assign_value(O *s, const T &v)
   {
@@ -2978,28 +3649,93 @@ template <class O> struct optional_fns {
   static const T &cvalue(const O *s) { return empty(s) ? not_called<const T &>() : **s; }
   static T value_or(const O *s, const T &d) { return s->has_value() ? **s : d; }
   static void reset(O *s) { s->reset(); }
-  static bool equals(const O *s, const O &o) { return *s == o; }
   static bool equals_value(const O *s, const T &v) { return s->has_value() && **s == v; }
 };
+template <class P> struct pair_fns {
+  static void make_values(void *mem, const typename P::first_type &a, const typename P::second_type &b) { new (mem) P(a, b); }
+};
+template <class M> struct map_fns {
+  using K = typename M::key_type;
+  using V = typename M::mapped_type;
+  static V &at(M *s, const K &k)
+  {
+    auto it = s->find(k);
+    if (it == s->end()) it = s->insert_or_assign(k, V()).first; // (not emplace: Path B refuses libstdc++'s)
+    return it->second;
+  }
+  static const V &cat(const M *s, const K &k)
+  {
+    auto it = s->find(k);
+    if (it != s->end()) return it->second;
+    if (asIScriptContext *c = asGetActiveContext()) c->SetException("key not in map");
+    return not_called<const V &>();
+  }
+  static bool exists(const M *s, const K &k) { return s->find(k) != s->end(); }
+  static bool erase(M *s, const K &k) { return s->erase(k) != 0; }
+  static asUINT size(const M *s) { return (asUINT)s->size(); }
+  static bool empty(const M *s) { return s->empty(); }
+  static void clear(M *s) { s->clear(); }
+#ifdef NFCASBIND_ARRAY
+  static CScriptArray *keys(const M *s)
+  {
+    std::vector<K> v;
+    v.reserve(s->size());
+    for (const auto &kv : *s) v.push_back(kv.first);
+    return ret_conv<std::vector<K>>::to(v);
+  }
+  static CScriptArray *values(const M *s)
+  {
+    std::vector<V> v;
+    v.reserve(s->size());
+    for (const auto &kv : *s) v.push_back(kv.second);
+    return ret_conv<std::vector<V>>::to(v);
+  }
+#endif
+};
+template <class O> void make_default(void *mem) { new (mem) O(); }
+template <class O> bool equals(const O *s, const O &o) { return *s == o; }
+// T has == (<=>), the standard templates' through their arguments (std::pair's and the maps' == are not constrained)
+template <class T> constexpr bool equality = requires(const T &a) { { a == a } -> std::convertible_to<bool>; };
+template <class T> constexpr bool equality<std::optional<T>> = equality<T>;
+template <class A, class B> constexpr bool equality<std::pair<A, B>> = equality<A> && equality<B>;
+template <class K, class V, class C, class A> constexpr bool equality<std::map<K, V, C, A>> = equality<K> && equality<V>;
+template <class K, class V, class H, class Q, class A> constexpr bool equality<std::unordered_map<K, V, H, Q, A>> = equality<V>;
+template <class T> constexpr bool ordering = std::three_way_comparable<T>;
+template <class T> constexpr bool ordering<std::optional<T>> = ordering<T>;
+template <class A, class B> constexpr bool ordering<std::pair<A, B>> = ordering<A> && ordering<B>;
+template <class K, class V, class C, class A> constexpr bool ordering<std::map<K, V, C, A>> = ordering<K> && ordering<V>;
+template <class K, class V, class H, class Q, class A> constexpr bool ordering<std::unordered_map<K, V, H, Q, A>> = false;
 
-// the optional<T> types nfcasbind registered in an engine (its user data, freed with it), each one once however many
-// namespaces and classes use it: the std::optional<T> (its tag) with its subtype's script type (the subtype's full script
-// name, as a C++ class bound into two script namespaces is two script types)
-template <class O> inline constexpr char optional_tag = 0;
-inline char optional_registry_tag;
-using optional_registry = std::vector<std::pair<const void *, std::string>>;
-inline void free_optional_registry(asIScriptEngine *e)
+// the script template's declaration and its parameters' names ("map<class K, class V>", "map<K, V>")
+consteval std::string value_template_declaration(info t, bool self)
 {
-  delete static_cast<optional_registry *>(e->GetUserData((asPWORD)&optional_registry_tag));
+  int k = value_template(t);
+  std::string p = k == 1 ? (self ? "T" : "class T") : k == 2 ? (self ? "T1, T2" : "class T1, class T2") : self ? "K, V" : "class K, class V";
+  return value_template_name(t) + "<" + p + ">";
 }
+// the offset of std::pair's first or second
+consteval std::size_t pair_offset(info t, std::string_view name)
+{
+  for (info m : nonstatic_data_members_of(dealias(remove_cv(t)), all()))
+    if (has_identifier(m) && identifier_of(m) == name) return offset_of(m).bytes;
+  return 0;
+}
+
+// the value templates nfcasbind registered in an engine (its user data, freed with it), each one once however many
+// namespaces and classes use it: the C++ type (its tag) with its subtypes' script types (a subtype's full script name, as a
+// C++ class bound into two script namespaces is two script types)
+template <class O> inline constexpr char value_tag = 0;
+inline char value_registry_tag;
+using value_registry = std::vector<std::pair<const void *, std::string>>;
+inline void free_value_registry(asIScriptEngine *e) { delete static_cast<value_registry *>(e->GetUserData((asPWORD)&value_registry_tag)); }
 inline bool first_registration(asIScriptEngine *e, const void *tag, const std::string &subtype)
 {
-  auto key = (asPWORD)&optional_registry_tag;
-  auto *v = static_cast<optional_registry *>(e->GetUserData(key));
+  auto key = (asPWORD)&value_registry_tag;
+  auto *v = static_cast<value_registry *>(e->GetUserData(key));
   if (!v) {
-    v = new optional_registry;
+    v = new value_registry;
     e->SetUserData(v, key);
-    e->SetEngineUserDataCleanupCallback(&free_optional_registry, key);
+    e->SetEngineUserDataCleanupCallback(&free_value_registry, key);
   }
   for (const auto &p : *v)
     if (p.first == tag && p.second == subtype) return false;
@@ -3015,29 +3751,57 @@ struct at_namespace {
   ~at_namespace() { e->SetDefaultNamespace(prev.c_str()); }
 };
 
-// the script type optional<T> of the std::optional<T> O, once per engine and subtype (first_registration): the template and
-// the specialization in the global namespace (the engine registers a specialization in its template's namespace only), the
-// subtype named there in full (`optional<geo::Point>`: a template argument is looked up from the namespace of the
-// declaration; declarations elsewhere spell it as array<T>'s, `optional<Point>` from geo); a class or enum outside the bound
-// namespace in the current default namespace, where it was registered
-template <class O> void bind_optional(asIScriptEngine *e, counter &c)
+// a value template's subtype T as the specialization in the global namespace names it (the engine registers a specialization
+// in its template's namespace only): in full (`optional<geo::Point>`: a template argument is looked up from the namespace of
+// the declaration; declarations elsewhere spell it as array<T>'s, `optional<Point>` from geo); a class or enum outside the
+// bound namespace in the current default namespace, where it was registered. Its part of the registration's key appended
+// to key. A value template's (`pair<geo::Point, int>`) with its own subtypes in full.
+template <class T> std::string full_subtype(asIScriptEngine *e, std::string &key)
 {
-  using T = typename O::value_type;
-  using F = optional_fns<O>;
-  static constexpr const char *marked = cstr(base_type(^^T)); // (with type_name's namespace marks)
-  constexpr bool named = (is_class_type(dealias(^^T)) || is_enum_type(dealias(^^T))) && !in_std(dealias(^^T));
-  std::string t = qualify(marked).s, cur = e->GetDefaultNamespace();
-  int depth = 0;
-  bool qualified = false;
-  for (char ch : t) {
-    depth += ch == '<' ? 1 : ch == '>' ? -1 : 0;
-    if (depth == 0 && ch == ':') qualified = true;
+  if constexpr (value_template(^^T) != 0) {
+    static constexpr int k = value_template(^^T);
+    std::string r = cstr(value_template_name(^^T));
+    if constexpr (k == 1) r += "<" + full_subtype<typename T::value_type>(e, key);
+    else if constexpr (k == 2) r += "<" + full_subtype<typename T::first_type>(e, key) + ", " + full_subtype<typename T::second_type>(e, key);
+    else r += "<" + full_subtype<typename T::key_type>(e, key) + ", " + full_subtype<typename T::mapped_type>(e, key);
+    return r + ">";
+  } else {
+    static constexpr const char *marked = cstr(base_type(^^T)); // (with type_name's namespace marks)
+    constexpr bool named = (is_class_type(dealias(^^T)) || is_enum_type(dealias(^^T))) && !in_std(dealias(^^T));
+    std::string t = qualify(marked).s, cur = e->GetDefaultNamespace();
+    int depth = 0;
+    bool qualified = false;
+    for (char ch : t) {
+      depth += ch == '<' ? 1 : ch == '>' ? -1 : 0;
+      if (depth == 0 && ch == ':') qualified = true;
+    }
+    if (named && !qualified && !cur.empty()) t = cur + "::" + t;
+    key += (named ? t : std::string()) + ";";
+    return t;
   }
-  if (named && !qualified && !cur.empty()) t = cur + "::" + t;
-  if (!first_registration(e, &optional_tag<O>, named ? t : std::string())) return;
+}
+
+// the script type of the value template O (bind_value_template above), once per engine and subtypes (first_registration):
+// the template and the specialization in the global namespace
+template <class O> void bind_value_template(asIScriptEngine *e, counter &c)
+{
+  constexpr int kind = value_template(^^O);
+  std::string key, t, u; // (the subtypes: T, or A and B, or K and V)
+  if constexpr (kind == 1) t = full_subtype<typename O::value_type>(e, key);
+  else if constexpr (kind == 2) {
+    t = full_subtype<typename O::first_type>(e, key);
+    u = full_subtype<typename O::second_type>(e, key);
+  } else {
+    t = full_subtype<typename O::key_type>(e, key);
+    u = full_subtype<typename O::mapped_type>(e, key);
+  }
+  if (!first_registration(e, &value_tag<O>, key)) return;
   at_namespace global(e, "");
-  c.failed += bind_script_template<O>(e);
-  std::string o = "optional<" + t + ">";
+  static constexpr const char *td = cstr(value_template_declaration(^^O, false));
+  static constexpr const char *ts = cstr(value_template_declaration(^^O, true));
+  c.failed += register_script_template(e, td, ts);
+  static constexpr const char *tname = cstr(value_template_name(^^O));
+  std::string o = std::string(tname) + "<" + t + (kind == 1 ? "" : ", " + u) + ">";
   const char *n = o.c_str();
   specializing = true;
   int id = e->RegisterObjectType(n, (int)sizeof(O), asOBJ_VALUE | asOBJ_APP_CLASS_CDAK);
@@ -3047,40 +3811,72 @@ template <class O> void bind_optional(asIScriptEngine *e, counter &c)
   type_infos<O>::set(e, e->GetTypeInfoById(id)); // (a dictionary value's type id)
   auto beh = [&](asEBehaviours b, const std::string &d, fn_ref f) { c(e->RegisterObjectBehaviour(n, b, d.c_str(), f.ptr, f.conv)); };
   auto method = [&](const std::string &d, fn_ref f) { c(e->RegisterObjectMethod(n, d.c_str(), f.ptr, f.conv)); };
-  beh(asBEHAVE_CONSTRUCT, "void f()", fn<conv::objfirst, &F::make>());
-  beh(asBEHAVE_CONSTRUCT, "void f(const " + t + " &in)", fn<conv::objfirst, &F::make_value>());
-  beh(asBEHAVE_CONSTRUCT, "void f(const " + o + " &in)", fn<conv::objfirst, &copy_construct<O>>());
-  beh(asBEHAVE_DESTRUCT, "void f()", fn<conv::objfirst, &destruct<O>>());
-  if constexpr (std::is_copy_assignable_v<O>) {
-    method(o + " &opAssign(const " + o + " &in)", fn<conv::objfirst, &assign<O>>());
-    method(o + " &opAssign(const " + t + " &in)", fn<conv::objfirst, &F::assign_value>());
+  if constexpr (std::is_default_constructible_v<O>) beh(asBEHAVE_CONSTRUCT, "void f()", fn<conv::objfirst, &make_default<O>>());
+  if constexpr (kind == 1) {
+    using F = optional_fns<O>;
+    using T = typename O::value_type;
+    beh(asBEHAVE_CONSTRUCT, "void f(const " + t + " &in)", fn<conv::objfirst, &F::make_value>());
+    beh(asBEHAVE_CONSTRUCT, "void f(const " + o + " &in)", fn<conv::objfirst, &copy_construct<O>>());
+    beh(asBEHAVE_DESTRUCT, "void f()", fn<conv::objfirst, &destruct<O>>());
+    if constexpr (std::is_copy_assignable_v<O>) {
+      method(o + " &opAssign(const " + o + " &in)", fn<conv::objfirst, &assign<O>>());
+      method(o + " &opAssign(const " + t + " &in)", fn<conv::objfirst, &F::assign_value>());
+    }
+    method("bool has_value() const", fn<conv::objfirst, &F::has_value>());
+    method(t + " &value()", fn<conv::objfirst, &F::value>());
+    method("const " + t + " &value() const", fn<conv::objfirst, &F::cvalue>());
+    method(t + " value_or(const " + t + " &in) const", fn<conv::objfirst, &F::value_or>());
+    method("void reset()", fn<conv::objfirst, &F::reset>());
+    if constexpr (equality<T>) {
+      method("bool opEquals(const " + o + " &in) const", fn<conv::objfirst, &equals<O>>());
+      method("bool opEquals(const " + t + " &in) const", fn<conv::objfirst, &F::equals_value>());
+    }
+  } else {
+    if constexpr (kind == 2) beh(asBEHAVE_CONSTRUCT, "void f(const " + t + " &in, const " + u + " &in)", fn<conv::objfirst, &pair_fns<O>::make_values>());
+    beh(asBEHAVE_CONSTRUCT, "void f(const " + o + " &in)", fn<conv::objfirst, &copy_construct<O>>());
+    beh(asBEHAVE_DESTRUCT, "void f()", fn<conv::objfirst, &destruct<O>>());
+    if constexpr (std::is_copy_assignable_v<O>) method(o + " &opAssign(const " + o + " &in)", fn<conv::objfirst, &assign<O>>());
   }
-  method("bool has_value() const", fn<conv::objfirst, &F::has_value>());
-  method(t + " &value()", fn<conv::objfirst, &F::value>());
-  method("const " + t + " &value() const", fn<conv::objfirst, &F::cvalue>());
-  method(t + " value_or(const " + t + " &in) const", fn<conv::objfirst, &F::value_or>());
-  method("void reset()", fn<conv::objfirst, &F::reset>());
-  if constexpr (requires(const T &a) { { a == a } -> std::convertible_to<bool>; }) {
-    method("bool opEquals(const " + o + " &in) const", fn<conv::objfirst, &F::equals>());
-    method("bool opEquals(const " + t + " &in) const", fn<conv::objfirst, &F::equals_value>());
+  if constexpr (kind == 2) {
+    using A = typename O::first_type;
+    using B = typename O::second_type;
+    c(e->RegisterObjectProperty(n, (t + " first").c_str(), (int)pair_offset(^^O, "first")));
+    c(e->RegisterObjectProperty(n, (u + " second").c_str(), (int)pair_offset(^^O, "second")));
+    if constexpr (equality<A> && equality<B>) method("bool opEquals(const " + o + " &in) const", fn<conv::objfirst, &equals<O>>());
+    if constexpr (ordering<A> && ordering<B>)
+      method("int opCmp(const " + o + " &in) const", fn<conv::objfirst, &compare<O>>());
+  } else if constexpr (kind >= 3) {
+    using F = map_fns<O>;
+    method(u + " &opIndex(const " + t + " &in)", fn<conv::objfirst, &F::at>());
+    method("const " + u + " &opIndex(const " + t + " &in) const", fn<conv::objfirst, &F::cat>());
+    method("bool exists(const " + t + " &in) const", fn<conv::objfirst, &F::exists>());
+    method("bool delete(const " + t + " &in)", fn<conv::objfirst, &F::erase>());
+    method("uint size() const", fn<conv::objfirst, &F::size>());
+    method("bool isEmpty() const", fn<conv::objfirst, &F::empty>());
+    method("void clear()", fn<conv::objfirst, &F::clear>());
+#ifdef NFCASBIND_ARRAY
+    method("array<" + t + ">@ keys() const", fn<conv::objfirst, &F::keys>());
+    method("array<" + u + ">@ values() const", fn<conv::objfirst, &F::values>());
+#endif
+    if constexpr (equality<typename O::mapped_type>) method("bool opEquals(const " + o + " &in) const", fn<conv::objfirst, &equals<O>>());
   }
 }
 
-// The std::optional<T> of value types the declarations use, each registered (bind_optional) before them: the type t, or what
-// it holds (a container's elements, a std::function's parameters and result), added to v once each, an optional of an
-// optional after the inner one
+// The value templates the declarations use, each registered (bind_value_template) before them: the type t, or what it holds
+// (a container's elements, a std::function's parameters and result, a value template's arguments), added to v once each, one
+// holding another after the inner one
 consteval void optionals_in_type(info t, std::vector<info> &v)
 {
   t = dealias(remove_cv(remove_reference(t)));
   if (!is_class_type(t)) return;
-  if (optional_value(t) != info{}) {
-    if (optional_subtype(t).empty()) return;
-    optionals_in_type(optional_value(t), v);
+  if (value_template(t) != 0) {
+    if (value_template_type(t).empty()) return;
+    for (info a : value_template_args(t)) optionals_in_type(a, v);
     for (info o : v)
       if (o == t) return;
     v.push_back(t);
-  } else if (vector_element(t) != info{}) {
-    optionals_in_type(vector_element(t), v);
+  } else if (seq_element(t) != info{}) {
+    optionals_in_type(seq_element(t), v);
   } else if (int k = container_kind(t); k >= 1 && k <= 3) {
     optionals_in_type(container_element(t), v);
   } else if (is_callback(t)) {
@@ -3393,7 +4189,7 @@ template <class T> int bind_members(asIScriptEngine *e)
   // the optional<T> types the members use, first (once per engine)
   detail::counter c;
   template for (constexpr std::meta::info o : std::define_static_array(detail::class_optionals(detail::self<T>())))
-    detail::bind_optional<typename[:o:]>(e, c);
+    detail::bind_value_template<typename[:o:]>(e, c);
   if constexpr (detail::is_interface(detail::self<T>())) return c.failed + detail::bind_interface_members<T>(e);
   else return c.failed + detail::bind_class_members<T>(e);
 }
@@ -3474,13 +4270,12 @@ consteval void optionals_in_namespace(info ns, std::vector<info> &v)
     }
   }
 }
-// whether the subtype of the std::optional o is (an optional of) a script template's instance
+// whether a subtype of the value template o is (a value template of) a script template's instance
 consteval bool optional_of_instance(info o)
 {
-  for (info a = optional_value(o);; a = optional_value(a)) {
-    if (script_template_instance(a)) return true;
-    if (optional_value(a) == info{}) return false;
-  }
+  for (info a : value_template_args(o))
+    if (script_template_instance(a) || (value_template(a) != 0 && optional_of_instance(a))) return true;
+  return false;
 }
 // those of the optionals ns uses whose subtypes are instances (after the instances, late true), or the others (before the
 // instances, which may have them as subtypes, late false)
@@ -3551,9 +4346,9 @@ template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
   // names first, so that members can use any class of the namespaces
   bind_namespace_names<NS>(e, c);
   // then the optional<T> types its declarations use (after the names: their subtypes), an instance's after the instances
-  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, false))) bind_optional<typename[:o:]>(e, c);
+  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, false))) bind_value_template<typename[:o:]>(e, c);
   bind_namespace_instances<NS>(e, c);
-  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, true))) bind_optional<typename[:o:]>(e, c);
+  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, true))) bind_value_template<typename[:o:]>(e, c);
   bind_namespace_members<NS>(e, c);
   root = prev;
   return c.failed;

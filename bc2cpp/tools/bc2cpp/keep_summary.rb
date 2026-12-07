@@ -46,6 +46,8 @@ module KeepSummary
     'BC2CPP_SAME_WORD', '__builtin_add_overflow', '__builtin_sub_overflow', '__builtin_mul_overflow',
     'mrb_int_add_overflow',
     'mrb_int_sub_overflow', 'mrb_int_mul_overflow', 'FIXABLE',
+    # tagged_fixnum.rb: the word sum or difference of two Fixnums, by value
+    'bc2cpp_fixnum_add_fits', 'bc2cpp_fixnum_sub_fits',
     # numops.c: Integer, bigint and Float arithmetic, which allocates and otherwise raises a TypeError.
     'mrb_num_add', 'mrb_num_sub', 'mrb_num_mul',
     # reads: a global (no hooks in mruby), a class name, a String's length, a Hash's emptiness, the bigint tag
@@ -66,7 +68,8 @@ module KeepSummary
   # appends, which unlink nothing.
   STORES = Set[
     'bc2cpp_keep_old', 'bc2cpp_keep_olds2', 'bc2cpp_keep_olds3', 'bc2cpp_keep_old_range', 'bc2cpp_keep_removed',
-    'bc2cpp_iv_set', 'bc2cpp_gv_set', 'bc2cpp_embed_store', 'bc2cpp_embed_store_unfrozen', 'bc2cpp_ary_set',
+    'bc2cpp_iv_set', 'bc2cpp_gv_set', 'bc2cpp_embed_store', 'bc2cpp_embed_store_unfrozen',
+    'bc2cpp_embed_store_at', 'bc2cpp_embed_store_at_unfrozen', 'bc2cpp_ary_set',
     'bc2cpp_raw_ary_set', 'bc2cpp_mrb_ary_set', 'bc2cpp_mrb_ary_splice', 'bc2cpp_mrb_ary_clear',
     'bc2cpp_mrb_ary_replace', 'bc2cpp_mrb_ary_pop', 'bc2cpp_mrb_ary_shift', 'mrb_ary_set', 'mrb_ary_splice',
     'mrb_ary_clear', 'mrb_ary_replace', 'mrb_ary_pop', 'mrb_ary_shift', 'bc2cpp_ary_push', 'mrb_ary_push'

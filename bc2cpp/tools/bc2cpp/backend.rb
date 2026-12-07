@@ -10,6 +10,8 @@ module Bc2cppBackend
   CPP_INPUTS = %w[BC2CPP_BUILD_GEMS NATIVE_SRCS FOREIGN_RUBY_SRCS BC2CPP_LINKED_NATIVE_SRCS BC2CPP_LINKED_RUBY_SRCS
                   ONLY_OWNERS OTHER_OWNERS BC2CPP_TYPE_FACTS].freeze
   LOWER = File.expand_path('../build/mrbbc/mrbbc_lower', BC2CPP_TREE_ROOT).freeze
+  C_EMITTER = File.expand_path('../scripts/pathb-c-emit.rb', BC2CPP_TREE_ROOT).freeze
+  MRBBC_FLAGS = %w[--mrbbc-value --mrbbc-pointer --mrbbc-export-i64 --mrbbc-native --mrbbc-emit].freeze
 
   module_function
 
@@ -32,18 +34,27 @@ module Bc2cppBackend
     end
     raise Error, '--backend must be cpp or mrbbc' unless %w[cpp mrbbc].include?(backend)
 
-    if backend == 'cpp' && argv.any? { |arg| arg.start_with?('--mrbbc-value', '--mrbbc-export-i64') }
+    if backend == 'cpp' && argv.any? { |arg| MRBBC_FLAGS.any? { |prefix| arg == prefix || arg.start_with?("#{prefix}=") } }
       raise Error, '--mrbbc options require --backend=mrbbc'
     end
     backend
   end
 
   # IR is published only after successful lowering; mrbbc's refusal status (3) and diagnostic are preserved.
+  def take_flag_value(arg, args, flag)
+    arg == flag ? args.shift : arg.delete_prefix("#{flag}=")
+  end
+
   def run_mrbbc(argv)
     value = '8'
+    pointer = nil
+    emit = 'ir'
     sources = []
     exports = []
+    cli_natives = []
     seen_value = false
+    seen_pointer = false
+    seen_emit = false
     args = argv.dup
     until args.empty?
       arg = args.shift
@@ -51,21 +62,41 @@ module Bc2cppBackend
         raise Error, 'only one --mrbbc-value is allowed' if seen_value
 
         seen_value = true
-        value = arg == '--mrbbc-value' ? args.shift : arg.delete_prefix('--mrbbc-value=')
+        value = take_flag_value(arg, args, '--mrbbc-value')
         raise Error, '--mrbbc-value must be 8, 4 or 16' unless %w[8 4 16].include?(value)
+      elsif arg == '--mrbbc-pointer' || arg.start_with?('--mrbbc-pointer=')
+        raise Error, 'only one --mrbbc-pointer is allowed' if seen_pointer
+
+        seen_pointer = true
+        pointer = take_flag_value(arg, args, '--mrbbc-pointer')
+        raise Error, '--mrbbc-pointer must be 8 or 4' unless %w[8 4].include?(pointer)
+      elsif arg == '--mrbbc-emit' || arg.start_with?('--mrbbc-emit=')
+        raise Error, 'only one --mrbbc-emit is allowed' if seen_emit
+
+        seen_emit = true
+        emit = take_flag_value(arg, args, '--mrbbc-emit')
+        raise Error, '--mrbbc-emit must be ir or c' unless %w[ir c].include?(emit)
       elsif arg == '--mrbbc-export-i64' || arg.start_with?('--mrbbc-export-i64=')
-        name = arg == '--mrbbc-export-i64' ? args.shift : arg.delete_prefix('--mrbbc-export-i64=')
+        name = take_flag_value(arg, args, '--mrbbc-export-i64')
         raise Error, '--mrbbc-export-i64 requires a plain method name' unless name&.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
         raise Error, "duplicate i64 export: #{name}" if exports.include?(name)
 
         exports << name
+      elsif arg == '--mrbbc-native' || arg.start_with?('--mrbbc-native=')
+        name = take_flag_value(arg, args, '--mrbbc-native')
+        raise Error, '--mrbbc-native requires a method name' if name.nil? || name.empty?
+
+        cli_natives << name
       elsif arg.start_with?('-')
         raise Error, "the mrbbc backend does not accept #{arg}"
       else
         sources << arg
       end
     end
-    raise Error, 'usage: bc2cpp.rb --backend=mrbbc [--mrbbc-value=8|4|16] [--mrbbc-export-i64=NAME ...] file.rb [file2.rb ...]' if sources.empty?
+    if sources.empty?
+      raise Error, 'usage: bc2cpp.rb --backend=mrbbc [--mrbbc-value=8|4|16] [--mrbbc-pointer=8|4] ' \
+                   '[--mrbbc-emit=ir|c] [--mrbbc-native=NAME ...] [--mrbbc-export-i64=NAME ...] file.rb [file2.rb ...]'
+    end
 
     unsupported = CPP_INPUTS.reject { |key| ENV[key].to_s.empty? }
     unsupported << 'BC2CPP_TYPE_CHECK_ONLY' if ENV['BC2CPP_TYPE_CHECK_ONLY'] == '1'
@@ -88,10 +119,12 @@ module Bc2cppBackend
     run_mrbc(sources, symbol, out_dir, it_param: true)
 
     # BC2CPP_MRBBC_NATIVE=name,name: methods a native mrbgem provides (the lowerer's --native-method)
-    natives = ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?)
-    output, errors, status = Open3.capture3(lower, "--value=#{value}", *exports.map { |name| "--export-i64=#{name}" },
-                                          *natives.map { |name| "--native-method=#{name}" },
-                                          File.join(out_dir, "#{symbol}.mrb"))
+    natives = (ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?) | cli_natives)
+    lower_args = ["--value=#{value}"]
+    lower_args << "--pointer=#{pointer}" if pointer
+    lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
+    lower_args.concat(natives.map { |name| "--native-method=#{name}" })
+    output, errors, status = Open3.capture3(lower, *lower_args, File.join(out_dir, "#{symbol}.mrb"))
     $stderr.write(errors)
     return status.exitstatus || 128 + status.termsig unless status.success?
 
@@ -99,7 +132,18 @@ module Bc2cppBackend
       warn 'bc2cpp: mrbbc returned no IR'
       return 1
     end
-    $stdout.write(output)
+    if emit == 'c'
+      require 'rbconfig'
+      ir_path = File.join(out_dir, "#{symbol}.ir")
+      File.write(ir_path, output)
+      c_out, c_err, c_status = Open3.capture3(RbConfig.ruby, C_EMITTER, ir_path)
+      $stderr.write(c_err)
+      return c_status.exitstatus || 128 + c_status.termsig unless c_status.success?
+
+      $stdout.write(c_out)
+    else
+      $stdout.write(output)
+    end
     0
   rescue SystemCallError => e
     warn "bc2cpp: mrbbc backend: #{e.message}"

@@ -33,6 +33,7 @@ while IFS= read -r src; do
 done < <(find bc2cpp/tools -name '*.rb' | sort)
 [ "$mrbc_failed" = 0 ] || exit 1
 echo "mrbc_rb: the fork's mrbc compiles every bc2cpp tool source"
+bash tests/bc2cpp/run_parallel.sh <<'CMDS'
 bundle exec ruby bc2cpp/tools/mrbc_rb/golden_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/cli_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/codedump_test.rb
@@ -41,3 +42,4 @@ bundle exec ruby bc2cpp/tools/mrbc_rb/lib_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/structured_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/mruby_build_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/it_param_test.rb
+CMDS

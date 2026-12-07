@@ -149,14 +149,27 @@ them (Blade's compiled views) needs them written before the build and compiled i
 Two real programs are the yardstick, built with `--skip-refused --defer-missing --root` over their whole tree: a
 Laravel 13 application (about 11000 files; vendor included) whose artisan commands print what php prints (`--version`,
 `list`, `about`, `env`, `route:list`, `config:show`, `event:list`, `schedule:list`, `migrate:status`, `help`;
-`inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress, whose `index.php` prints
-the same "Requirements Not Met" page as `php -n index.php` (no mysqli). Laravel's `public/index.php` under
+`inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress 6.9. With mysqli on
+MariaDB 11.4 and MySQL 8.4, installed sites under `prog --serve` serve the block-theme homepage, a post,
+search, RSS, and the posts REST endpoint. After login, the dashboard, posts list, new-post editor,
+general settings, and site health load on both databases. With the SQLite Database Integration plugin
+(its `db.php` drop-in in `wp-content`), WordPress under `prog --serve` answers as `php -S` does (with
+`PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
+in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
+themes, plugins, users, profile, settings, tools, site health), wp-cron spawned over `fsockopen` and the site health
+loopback requests. What still differs is what the runtime lacks (GD's WebP, curl, TLS, opcache) and the random values
+(generated passwords, the email obfuscation). Laravel's `public/index.php` under
 `prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
 (cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
-in the database session over encrypted cookies that either server reads. The debug error page (`APP_DEBUG=true`)
-needs `highlight_file`, which the runtime lacks. Each failure on the way pointed at a missing
+in the database session over encrypted cookies that either server reads. Each failure on the way pointed at a missing
 piece: the language features (goto, lazy class constants, `instanceof $name`, string offsets), the preludes (SPL,
 Reflection, DateTime, DOM, Random), processes (proc_open), and builtins whose optional parameters were missing.
+
+A fresh Laravel 13.45.0 application also matches native PHP for `artisan --version`, `route:list --json`,
+and `migrate:status` with SQLite. Its welcome page, missing route, and a route using Laravel's Fileinfo-backed
+MIME detection have matching HTTP status codes and bodies. The `/up` HTML differs in the rendered timing.
+The build includes the Composer dependencies and precompiled Blade views. The only skipped source file in this
+fixture is Symfony's UUID polyfill bootstrap for PHP 8.5.
 
 ## Runtime (tools/phpfe/runtime)
 
@@ -203,6 +216,22 @@ A dispatcher must not decline an id it has.
   come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
   pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
   state is kept by object id in a static array, so `var_dump` shows what php's does.
+- **mysqli** (`runtime/mysqli.php` and `phprt_builtins_mysqli.inc`): MariaDB Connector/C handles TCP and
+  Unix socket connections to MySQL or MariaDB. The PHP objects expose the buffered query and result functions used
+  by WordPress's `wpdb`, including charset selection, escaping, connection and query errors, insert IDs, affected
+  rows, bulk fetches, single-column reads, field metadata, row and field seeking, and byte lengths. Transaction controls
+  include autocommit, begin, commit, rollback, and named savepoints. Prepared statements,
+  persistent connections, and unbuffered results are outside the subset. Builds require the Connector/C development
+  package (`libmariadb-dev` on Ubuntu).
+  `tests/phpfe/mysqli.sh` compares with PHP's mysqli extension against a live database using
+  `PHPFE_MYSQL_DATABASE`, `PHPFE_MYSQL_USER`, and `PHPFE_MYSQL_PASSWORD`. The optional host and port are
+  `PHPFE_MYSQL_HOST` and `PHPFE_MYSQL_PORT` and default to `127.0.0.1:3306`. With the same settings,
+  `tests/phpfe/wordpress-db.sh WORDPRESS_DIR` exercises a WordPress source tree's `wpdb` against the test database.
+  The fixture checks writes, placeholder substitution, reads, and field metadata using a temporary table.
+- **Fileinfo** (`runtime/fileinfo.php`): the `finfo` class, procedural `finfo_*` functions, and
+  `mime_content_type()` detect local files and binary-safe buffers through libmagic. Laravel's
+  `Illuminate\Filesystem\Filesystem::mimeType()` uses this path through Symfony Mime. Detection follows
+  the host's magic database, so it can vary from PHP's bundled data. Builds require `libmagic-dev` on Ubuntu.
 - **openssl and xxh** (`phprt_builtins_openssl.inc`, libcrypto): `openssl_encrypt`/`openssl_decrypt` with the AEAD
   modes, php's IV and key padding and warnings, the cipher lengths, `openssl_digest`, `openssl_random_pseudo_bytes`,
   `openssl_error_string`; `hash()` knows `xxh32`, `xxh64`, `xxh3` and `xxh128` (libxxhash, header only).

@@ -767,12 +767,14 @@ class RegexIterator extends FilterIterator {
     private $__re;
     private $__mode;
     private $__fl;
-    private $__cur;
+    private int $__pregFlags;
+    protected $__cur;
     public function __construct(Iterator $iterator, string $pattern, int $mode = self::MATCH, int $flags = 0, int $pregFlags = 0) {
         parent::__construct($iterator);
         $this->__re = $pattern;
         $this->__mode = $mode;
         $this->__fl = $flags;
+        $this->__pregFlags = $pregFlags;
     }
     public function accept(): bool {
         $it = $this->getInnerIterator();
@@ -780,17 +782,16 @@ class RegexIterator extends FilterIterator {
         $this->__cur = null;
         switch ($this->__mode) {
             case self::GET_MATCH:
-                $r = preg_match($this->__re, $s, $m) > 0;
+                $r = preg_match($this->__re, $s, $m, $this->__pregFlags) > 0;
                 if ($r) $this->__cur = $m;
                 break;
             case self::ALL_MATCHES:
-                preg_match_all($this->__re, $s, $m);
-                $r = true;
+                $r = preg_match_all($this->__re, $s, $m, $this->__pregFlags) > 0;
                 $this->__cur = $m;
                 break;
             case self::SPLIT:
-                $m = preg_split($this->__re, $s);
-                $r = count($m) > 1;
+                $m = preg_split($this->__re, $s, -1, $this->__pregFlags);
+                $r = $m !== false && count($m) > 1;
                 if ($r) $this->__cur = $m;
                 break;
             case self::REPLACE:
@@ -808,7 +809,34 @@ class RegexIterator extends FilterIterator {
     public function setMode(int $mode): void { $this->__mode = $mode; }
     public function getFlags(): int { return $this->__fl; }
     public function setFlags(int $flags): void { $this->__fl = $flags; }
+    public function getPregFlags(): int { return $this->__pregFlags; }
+    public function setPregFlags(int $pregFlags): void { $this->__pregFlags = $pregFlags; }
     public function getRegex(): string { return $this->__re; }
+}
+
+class RecursiveRegexIterator extends RegexIterator implements RecursiveIterator {
+    public function __construct(RecursiveIterator $iterator, string $pattern, int $mode = self::MATCH,
+                                int $flags = 0, int $pregFlags = 0) {
+        parent::__construct($iterator, $pattern, $mode, $flags, $pregFlags);
+    }
+
+    public function accept(): bool {
+        $inner = $this->getInnerIterator();
+        if (!$inner->valid()) return false;
+        $value = $inner->current();
+        if (is_array($value)) {
+            $this->__cur = null;
+            return $value !== [];
+        }
+        return parent::accept();
+    }
+
+    public function hasChildren(): bool { return $this->getInnerIterator()->hasChildren(); }
+
+    public function getChildren(): RecursiveRegexIterator {
+        return new static($this->getInnerIterator()->getChildren(), $this->getRegex(), $this->getMode(),
+                          $this->getFlags(), $this->getPregFlags());
+    }
 }
 
 class MultipleIterator implements Iterator {
@@ -1337,12 +1365,25 @@ class PDO {
 
     public function exec(string $statement): int|false {
         $h = self::$h[spl_object_id($this)];
-        if (!__phprt_sqlite('exec', $h['db'], $statement)) {
+        if (!__phprt_sqlite('exec', $h['db'], $statement)
+                && !(PDOStatement::__phprt_drain($this, null) && __phprt_sqlite('exec', $h['db'], $statement))) {
             $this->__phprt_fail('PDO::exec');
             return false;
         }
         $this->ok();
         return __phprt_sqlite('changes', $h['db']);
+    }
+
+    public function sqliteCreateFunction(string $function_name, callable $callback, int $num_args = -1, int $flags = 0): bool {
+        return __phprt_sqlite('function', self::$h[spl_object_id($this)]['db'], $function_name, $callback, $num_args, $flags);
+    }
+
+    public function sqliteCreateAggregate(string $name, callable $step, callable $finalize, int $numArgs = -1): bool {
+        return __phprt_sqlite('aggregate', self::$h[spl_object_id($this)]['db'], $name, $step, $finalize, $numArgs);
+    }
+
+    public function sqliteCreateCollation(string $name, callable $callback): bool {
+        return __phprt_sqlite('collation', self::$h[spl_object_id($this)]['db'], $name, $callback);
     }
 
     public function prepare(string $query, array $options = []): PDOStatement|false {
@@ -1455,7 +1496,34 @@ class PDOStatement implements IteratorAggregate {
         $h = $pdo->__phprt_state();
         self::$s[spl_object_id($this)] = ['pdo' => $pdo, 'st' => $st, 'cols' => null, 'row' => null, 'done' => true,
             'binds' => [], 'refs' => [], 'mode' => [$h['fetch']], 'count' => 0, 'err' => ['00000', null, null],
-            'bound' => []];
+            'bound' => [], 'buf' => []];
+    }
+
+    /**
+     * @internal
+     * php frees a statement nobody holds any longer, and with it the read it had in progress; here objects live on, so
+     * a statement left in the middle of its rows keeps SQLite from committing ("SQL statements in progress") or from
+     * changing a table it reads ("database table is locked"). When SQLite answers with one of those, the connection's
+     * statements other than EXCEPT that are not done read the rest of their rows into memory (later fetches return
+     * them) and are reset; true when there was any, so that the caller tries again.
+     */
+    public static function __phprt_drain(PDO $pdo, ?PDOStatement $except): bool {
+        [$code] = __phprt_sqlite('error', $pdo->__phprt_state()['db']);
+        if ($code !== 5 && $code !== 6) return false;
+        $skip = $except === null ? -1 : spl_object_id($except);
+        $any = false;
+        foreach (self::$s as $id => $s) {
+            if ($id === $skip || $s['done'] || $s['pdo'] !== $pdo) continue;
+            $rows = $s['buf'];
+            if ($s['row'] !== null) $rows[] = $s['row'];
+            while (is_array($row = __phprt_sqlite('step', $s['st']))) $rows[] = $row;
+            __phprt_sqlite('reset', $s['st']);
+            self::$s[$id]['row'] = null;
+            self::$s[$id]['done'] = true;
+            self::$s[$id]['buf'] = $rows;
+            $any = true;
+        }
+        return $any;
     }
 
     /** @internal */
@@ -1498,7 +1566,12 @@ class PDOStatement implements IteratorAggregate {
                 if (!__phprt_sqlite('bind', $st, $k, $v, $type)) { $pdo->__phprt_fail('PDOStatement::execute', $this); return false; }
             }
         }
+        self::$s[$id]['buf'] = [];
         $row = __phprt_sqlite('step', $st);
+        if ($row === false && self::__phprt_drain($pdo, $this)) {
+            __phprt_sqlite('reset', $st);
+            $row = __phprt_sqlite('step', $st);
+        }
         if ($row === false) {
             self::$s[$id]['done'] = true;
             self::$s[$id]['row'] = null;
@@ -1529,6 +1602,8 @@ class PDOStatement implements IteratorAggregate {
         if ($s['row'] !== null) {
             self::$s[$id]['row'] = null;
             $row = $s['row'];
+        } elseif ($s['buf']) {
+            $row = array_shift(self::$s[$id]['buf']);
         } elseif ($s['done']) {
             return null;
         } else {
@@ -1710,6 +1785,7 @@ class PDOStatement implements IteratorAggregate {
         __phprt_sqlite('reset', self::$s[$id]['st']);
         self::$s[$id]['row'] = null;
         self::$s[$id]['done'] = true;
+        self::$s[$id]['buf'] = [];
         return true;
     }
 

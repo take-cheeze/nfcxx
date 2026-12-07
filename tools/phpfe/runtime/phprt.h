@@ -92,7 +92,8 @@ void phprt_copy(PV *dst, const PV *src);
  * DST stops being a holder of what it held). phprt_make_ref puts in the temporary SLOT a reference to the place TARGET
  * (a by-reference argument). phprt_bind_param binds the parameter DST to the argument ARG (a reference, or a value when
  * the caller could not pass one). phprt_release empties a place (unset, or a temporary that held a reference);
- * phprt_frame_release releases the N variables of a frame when a function that may hold references returns. */
+ * phprt_frame_release releases the N places of a frame (its variables and temporaries: the references and the arrays
+ * they hold) when a function returns. */
 void phprt_assign_ref(PV *dst, PV *src);
 void phprt_make_ref(PV *slot, PV *target);
 void phprt_bind_param(PV *dst, PV *arg);
@@ -264,7 +265,7 @@ void phprt_closure_from_call(PV *dst, PCall *c);
  * links it (inherits from the parent, checks abstract methods). Constant expressions of members (defaults, constants)
  * are evaluated after every class is declared: phprt_class_const_set, phprt_class_prop_default. */
 enum { PHPCLASS_ABSTRACT = 1, PHPCLASS_FINAL = 2, PHPCLASS_INTERFACE = 4, PHPCLASS_TRAIT = 8, PHPCLASS_ENUM = 16,
-       PHPCLASS_READONLY = 32 };
+       PHPCLASS_READONLY = 32, PHPCLASS_DYNAMIC = 64 /* #[AllowDynamicProperties], kept by subclasses */ };
 enum { PHPM_PUBLIC = 1, PHPM_PROTECTED = 2, PHPM_PRIVATE = 4, PHPM_STATIC = 8, PHPM_ABSTRACT = 16, PHPM_FINAL = 32,
        PHPM_READONLY = 64 };
 PClass *phprt_class_begin(const char *name, const char *parent, int flags);

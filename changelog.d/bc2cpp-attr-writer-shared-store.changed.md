@@ -1,0 +1,1 @@
+- bc2cpp: a synthesized attr writer of an embedded mrb_value ivar stores through the shared embedded store helper (EMBED_STORE_OUTLINED), which now returns the stored value, instead of inlining the keep of the old value, the store and the write barrier. This saves 9.9 KB of code on the Wio (568 B internal flash, 9,320 B QSPI). `BC2CPP_EMBED_STORE_OUTLINED=0` inlines it again.

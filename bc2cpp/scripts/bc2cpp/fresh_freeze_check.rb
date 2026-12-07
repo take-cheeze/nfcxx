@@ -100,8 +100,10 @@ RUBY
 
 OWNERS = %w[FfTable].freeze
 FROZEN_TEST = 'mrb_frozen_p(mrb_obj_ptr(self))'
-# EMBED_STORE_OUTLINED: the frozen test lives in bc2cpp_embed_store; bc2cpp_embed_store_unfrozen has none.
-def frozen_test?(code) = code.include?(FROZEN_TEST) || code.include?('bc2cpp_embed_store(M,')
+# EMBED_STORE_OUTLINED: the frozen test lives in bc2cpp_embed_store(_at); the _unfrozen forms have none.
+def frozen_test?(code)
+  code.include?(FROZEN_TEST) || code.include?('bc2cpp_embed_store(M,') || code.include?('bc2cpp_embed_store_at(M,')
+end
 
 def generate(src)
   Dir.mktmpdir { |dir| Bc2cppFixtureRuntime.generate(src, dir, core: true, only_owners: OWNERS) }
@@ -116,7 +118,8 @@ at_exit { FileUtils.remove_entry(baseline_dir) }
 puts '-- generated code'
 code, baseline_err = Bc2cppFixtureRuntime.generate(SRC, baseline_dir, core: true, only_owners: OWNERS)
 bump = code_of(code, 'FfTable_bump')
-check.call('the store compiles to the embedded field', bump.include?('(FfTable_ivars*)DATA_PTR(self))->ivar_count'))
+check.call('the store compiles to the embedded field',
+           bump.include?('(FfTable_ivars*)DATA_PTR(self))->ivar_count') || bump.include?('offsetof(FfTable_ivars, ivar_count)'))
 check.call('a freeze of a core iterator result on a literal leaves no frozen check', !frozen_test?(code))
 check.call('no #error in the generated code', !code.include?('#error'))
 sealed, = generate(FROZEN_USER)

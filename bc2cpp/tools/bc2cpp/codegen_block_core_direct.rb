@@ -74,18 +74,23 @@ module BlockCoreDirectFallback
     exact = arms.select { |arm| arm[:class] == literal_class } if literal
     exact_class = !exact.empty?
     arms = exact if exact_class
-    sole_call = nil
+    sole_call = sole_why = nil
     branches = arms.map do |arm|
       args, = direct_call_args(arm[:target], argv, arm[:impl])
       args = stack_block_args(args, arm[:target])
       # YIELD_REACH: with a yield-free block and a body that cannot suspend a Fiber on its
       # own, no yield can cross the callee's frame, so the root-context test is not needed.
-      unguarded = block_core_arm_unguarded?(arm)
+      # ROOT_CONTEXT_ONLY: no Fiber, so the test always holds.
+      yield_free = block_core_arm_unguarded?(arm)
+      unguarded = yield_free || root_context_only?
       tests = []
       tests << 'M->c == M->root_c' unless unguarded
       tests << format(arm[:guard], r: recv) unless exact_class
       call = block_core_collect_call(arm, d, recv, args) || "r#{d} = #{arm[:impl]}(M, #{([recv] + args).join(', ')});"
-      sole_call = call if tests.empty? && exact_class && arms.size == 1 && block_arm_reach?
+      if tests.empty? && exact_class && arms.size == 1 && block_arm_reach?
+        sole_call = call
+        sole_why = yield_free ? 'yield-free block' : 'root context only'
+      end
       "if (#{tests.empty? ? 'true' : tests.join(' && ')}) {\n" \
         "    #{call}\n" \
         '  } else '
@@ -93,7 +98,7 @@ module BlockCoreDirectFallback
     # BLOCK_ARM_REACH: a proven class and a block that cannot reach a yield leave nothing
     # for the dynamic else to answer.
     if sole_call
-      return "// BLOCK_CORE_DIRECT :#{name} -- #{literal ? 'literal' : 'proven'} #{arms.first[:class]} receiver, yield-free block: " \
+      return "// BLOCK_CORE_DIRECT :#{name} -- #{literal ? 'literal' : 'proven'} #{arms.first[:class]} receiver, #{sole_why}: " \
              "calls the compiled core body, no dynamic send\n  #{sole_call}\n"
     end
 
@@ -141,8 +146,10 @@ module BlockCoreDirectFallback
     args = stack_block_args(args, arm[:target])
     call = "r#{d} = #{arm[:impl]}(M, #{([recv] + args).join(', ')});"
     note = "// BLOCK_CORE_DIRECT :#{name} -- implicit-self Kernel##{name} is the program's only definition"
-    if block_core_arm_unguarded?(arm) && block_arm_reach?
-      return "#{note}, yield-free block: calls the compiled core body, no dynamic send\n  #{call}\n"
+    yield_free = block_core_arm_unguarded?(arm)
+    if (yield_free || root_context_only?) && block_arm_reach?
+      return "#{note}, #{yield_free ? 'yield-free block' : 'root context only'}: calls the compiled core body, " \
+             "no dynamic send\n  #{call}\n"
     end
 
     "#{note}: at the root context calls the compiled core body with the block\n" \

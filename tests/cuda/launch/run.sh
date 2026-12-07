@@ -93,6 +93,15 @@ pass macro_targs.cu "macro targs: no error, 64 64"
 pass using_namespace.cu "using namespace: no error, 28 28"
 pass shared_align.cu "shared align launch: no error, 0 mismatches"
 pass shared_ptr_arg.cu "shared ptr arg: no error, 0 mismatches"
+pass restrict_nc.cu "restrict nc: no error, 0 mismatches"
+# its PTX: the 4 loads through const __restrict__ parameters are ld.global.nc, the 2 others (y through the merge, plain) are
+# ld.global (restrict_nc.cu says which)
+if [ -f "$out/restrict_nc.o" ]; then
+  ptx=$(cat "$(ruby "$root/scripts/nfcxx-cuda-device.rb" --cu-dir="$out/restrict_nc.o")"/*.groups/*.ptx 2>/dev/null)
+  nc=$(grep -c 'ld\.global\.nc\.' <<< "$ptx"); gl=$(grep -c 'ld\.global\.[fbsuv]' <<< "$ptx")
+  if [ "$nc" = 4 ] && [ "$gl" = 2 ]; then echo "ptx restrict_nc: ok (4 ld.global.nc, 2 ld.global)"
+  else echo "FAIL ptx restrict_nc: $nc ld.global.nc (want 4), $gl ld.global (want 2)"; fail=1; fi
+fi
 pass vec4_alignas.cu "vec4 alignas: no error, 0 mismatches"
 # Mutant: the sum drops its last element, so the check must see mismatches.
 if "$root/nfcxx" -c -I"$cuda/include" vec4_alignas_mutant.cu -o "$out/vm.o" > "$out/vm.log" 2>&1 \

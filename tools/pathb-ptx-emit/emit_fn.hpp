@@ -65,6 +65,8 @@ class Fn : public FnCtx {
   const std::map<std::string, AggShape> *aggs = nullptr;
   // Per parameter: the shape of a struct or union passed by value (the byval parameters), set for the hidden result too.
   std::vector<std::optional<AggShape>> agg_params;
+  // Per parameter: marked (noalias-ro) in the IR (a `const T *__restrict__`): a kernel's is read with ld.global.nc.
+  std::vector<bool> ro_params;
   // The shape of the struct the function returns through its hidden result (sret), which is its first parameter: the
   // result is a .param array of the device function (nvcc's func_retval0), set when the function returns a struct.
   std::optional<AggShape> sret;
@@ -173,7 +175,8 @@ std::map<const void *, std::pair<size_t, std::set<std::string>>> set_targets_;  
   void forward_store(const Node &s);
   bool known_int(const Node &o, long long &k);
   bool slot_taken(const std::string &slot);
-  // The state space a pointer register of the body points into: 'S' shared, 'G' global, or 0 when it is not known (see
+  // The state space a pointer register of the body points into: 'S' shared, 'G' global, 'R' global and read-only (a
+  // kernel's (noalias-ro) parameter), or 0 when it is not known (see
   // Fn::addr_space in emit_fn.cpp). A load or store through a register of a known space names it (FnCtx::space_of).
   char addr_space(const std::string &atom);
   bool addr_nonnull(const std::string &atom);

@@ -10,6 +10,7 @@
 #include "mrbrt.h"
 #if MRBBC_LIBUV
 #include "mrbrt_uv.h"
+#include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
 #endif
 
 #include <setjmp.h>
@@ -386,6 +387,11 @@ static int host_argc;
 static char **host_argv;
 static MV host_args, host_streams[3];
 static MV thread_current_v, thread_locals_v; /* Thread.current and its fiber-local variables (sys_send0) */
+static MV child_status_v; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
+static int status_obj(const MV *v);
+static void status_text(Buf *b, const MV *v, int inspect);
+static int64_t status_raw(const MV *v);
+static int sys_is(const MV *recv, const char *name);
 static int sys_name(const char *name);
 static MClass *sys_class(const char *name);
 static int sys_const(MV *dst, const MClass *c, const char *name);
@@ -3940,6 +3946,10 @@ static void inspect_value(Buf *b, const MV *v) {
         uri_inspect(b, v);
         break;
       }
+      if (id < 0 && status_obj(v)) {
+        status_text(b, v, 1);
+        break;
+      }
       if (id < 0 && obj_of(v)->cls->is_data) {
         data_inspect(b, v);
         break;
@@ -4073,11 +4083,11 @@ static int puts_value(Buf *b, const MV *v) {
  * the receiver. Returns 0 when $stdout is the standard output. */
 static int host_stream_fd(const MV *v);
 static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name);
-static int stdout_redirect(MV *argv, long argc, const char *name) {
-  MIvar *g = gvar_find("$stdout");
+static int stream_redirect(const char *gname, int default_fd, MV *argv, long argc, const char *name) {
+  MIvar *g = gvar_find(gname);
   MV ret, nil = nil_value();
   int fd, id;
-  if (g == NULL || host_stream_fd(&g->val) == 1) return 0;
+  if (g == NULL || host_stream_fd(&g->val) == default_fd) return 0;
   argv[0] = g->val;
   fd = host_stream_fd(&argv[0]);
   if (fd >= 0) {
@@ -4090,39 +4100,9 @@ static int stdout_redirect(MV *argv, long argc, const char *name) {
   return 1;
 }
 
-/* Kernel#warn of the arguments argv[1..n] (argv[0] is self, not printed): writes each to $stderr (or stderr). */
-void mrbbc_kernel_warn(MV *argv, long n) {
-  Buf b = BUF_INIT;
-  MIvar *g = gvar_find("$stderr");
-  FILE *out = stderr;
-  long i;
-  if (g != NULL && host_stream_fd(&g->val) != 2) {
-    int fd = host_stream_fd(&g->val);
-    if (fd == 1) out = stdout;
-    else {
-      MV ret, nil = nil_value();
-      int id;
-      argv[0] = g->val;
-      if (fd >= 0) {
-        stream_send(&ret, fd, argv, n, "puts");
-        return;
-      }
-      id = user_method(&argv[0], "puts", n);
-      if (id < 0) no_method("puts", &argv[0]);
-      mrbbc_user_call(id, &ret, argv, &nil, n);
-      return;
-    }
-  }
-  for (i = 1; i <= n; i++) {
-    if (!puts_value(&b, &argv[i])) {
-      buf_release(&b);
-      mrbbc_raise("NotImplementedError", "warn of this value is not lowered yet");
-    }
-  }
-  if (b.n > 0) fwrite(b.p, 1, b.n, out);
-  buf_release(&b);
+static int stdout_redirect(MV *argv, long argc, const char *name) {
+  return stream_redirect("$stdout", 1, argv, argc, name);
 }
-
 /* Kernel#puts of the arguments argv[1..n] (argv[0] is self, not printed). Each argument is written by puts_value; an object
  * is not lowered, so puts raises for it before anything is written. */
 void mrbbc_puts(MV *argv, long n) {
@@ -4137,6 +4117,22 @@ void mrbbc_puts(MV *argv, long n) {
   }
   if (n == 0) buf_char(&b, '\n');
   fwrite(b.p, 1, b.n, stdout);
+  buf_release(&b);
+}
+
+/* Kernel#warn of argv[1..n] to $stderr (0 args writes nothing, unlike puts). */
+void mrbbc_warn(MV *argv, long n) {
+  Buf b = BUF_INIT;
+  long i;
+  if (n == 0) return;
+  if (stream_redirect("$stderr", 2, argv, n, "puts")) return;
+  for (i = 1; i <= n; i++) {
+    if (!puts_value(&b, &argv[i])) {
+      buf_release(&b);
+      mrbbc_raise("NotImplementedError", "warn of this value is not lowered yet");
+    }
+  }
+  fwrite(b.p, 1, b.n, stderr);
   buf_release(&b);
 }
 
@@ -4199,6 +4195,11 @@ static int value_eq(const MV *a, const MV *b) {
     if (same_value(a, b)) return 1;
     id = user_method(a, "==", 1);
     if (id < 0 && is_uri_object(a)) return uri_eq(a, b);
+    if (id < 0 && status_obj(a)) {
+      /* Process::Status#==: other == to_i */
+      MV raw = int_value(status_raw(a));
+      return value_eq(b, &raw);
+    }
     if (id < 0 && is_set(a)) return set_eq(a, b);
     /* a Struct instance without a program == (Struct#==): the same class, and every member equal */
     if (id < 0) {
@@ -7389,6 +7390,13 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             r = uri_to_s_value(recv);
             break;
           }
+          if (id < 0 && status_obj(recv)) {
+            Buf b = BUF_INIT;
+            status_text(&b, recv, 0);
+            r = new_str_value(b.p ? b.p : "", (long)b.n);
+            buf_release(&b);
+            break;
+          }
           if (id < 0 && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
             Buf b = BUF_INIT;
             if (obj_of(recv)->cls->is_data) data_inspect(&b, recv);
@@ -7828,6 +7836,8 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
         r = flo_to_int(flt_of(recv));
       } else if (tag_of(recv) == MRBBC_STR) {
         str_to_i(&r, str_of(recv));
+      } else if (status_obj(recv)) {
+        r = int_value(status_raw(recv)); /* Process::Status#to_i: the wait status */
       } else {
         char msg[160];
         snprintf(msg, sizeof msg, "to_i of %s is not lowered yet", class_name(recv));
@@ -9746,12 +9756,16 @@ typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
   int plain, id;
-  if (ic->epoch == meth_epoch && same_value(&ic->recv, recv))
-    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
-  plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
-  if (plain && ic->cls == obj_of(recv)->cls && ic->epoch == meth_epoch) {
-    ic->recv = *recv;
-    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+  if (ic->epoch == meth_epoch) {
+    if (same_value(&ic->recv, recv))
+      return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
+    if (plain && ic->cls == obj_of(recv)->cls) {
+      ic->recv = *recv;
+      return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+    }
+  } else {
+    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
   }
   id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? mrbbc_find_send(recv, name, argc, kw)
                                                      : mrbbc_find_any(recv, name, argc, kw);
@@ -11070,6 +11084,28 @@ void mrbbc_str_chars(MV *dst, const MV *recv) {
   roots[1] = new_ary_value(0);
   for (i = 0; i < str_of(&roots[0])->len; i++) {
     roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
+/* String#each_line without a block: the newline-delimited Strings of the receiver, in order. */
+void mrbbc_str_lines(MV *dst, const MV *recv) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i = 0, len;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "each_line");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  len = str_of(&roots[0])->len;
+  while (i < len) {
+    const MStr *s = str_of(&roots[0]);
+    long start = i;
+    while (i < len && s->p[i] != '\n') i++;
+    if (i < len && s->p[i] == '\n') i++;
+    roots[2] = new_str_enc(s->enc, s->p + start, i - start);
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
   *dst = roots[1];
@@ -13374,6 +13410,36 @@ void mrbbc_exit(MV *dst, const MV *status) {
   exit(code);
 }
 
+/* Kernel#abort([msg]): writes String msg (with a trailing newline) to $stderr when given, then exits with status 1. */
+void mrbbc_abort(MV *dst, const MV *msg, long argc) {
+  *dst = nil_value();
+  if (argc == 1) {
+    MV argv[2];
+    if (tag_of(msg) != MRBBC_STR) {
+      char err[160];
+      snprintf(err, sizeof err, "no implicit conversion of %s into String", type_text(msg));
+      mrbbc_raise("TypeError", err);
+    }
+    argv[0] = nil_value();
+    argv[1] = *msg;
+    if (!stream_redirect("$stderr", 2, argv, 1, "puts") && !mrbbc_unwinding()) {
+      const MStr *s = str_of(msg);
+      fwrite(s->p, 1, (size_t)s->len, stderr);
+      if (s->len == 0 || s->p[s->len - 1] != '\n') fputc('\n', stderr);
+    }
+    if (mrbbc_unwinding()) return;
+  }
+  if (run_status_depth > 0) {
+    exit_pending = 1;
+    exit_bang = 0;
+    exit_code = 1;
+    mrbbc_raise("SystemExit", "abort");
+  }
+  fflush(stdout);
+  fflush(stderr);
+  exit(1);
+}
+
 /* Kernel#exit!(status): exit without the at_exit handlers or ensure clauses; the status defaults to false (1). argc is the
  * call's count (0 or 1; status is unused for 0). Under mrbbc_run it flushes stdout and ends the process with _Exit (the
  * C atexit handlers do not run either); under mrbbc_run_status it ends the run as exit does, except that no ensure clause
@@ -13823,8 +13889,11 @@ static MClass *host_class(const char *name) {
   MClass *c = find_class(name);
   if (c == NULL) {
     MClass *root = object_cls();
+    char *own = alloc(strlen(name) + 1);
+    strcpy(own, name);
     c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = name;
+    /* the name is the class's own: an Errno class's comes from a caller's buffer (host_error) */
+    c->key = c->name = c->owned_name = own;
     /* Errno::X (the host's errors) is a SystemCallError */
     c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
     meth_epoch++;
@@ -13882,13 +13951,15 @@ static int host_constant(MV *dst, const char *name) {
     cls_of(dst)->is_module = 1;
     return 1;
   }
-  if (strcmp(name, "File") != 0 && strcmp(name, "IO") != 0 && strcmp(name, "Dir") != 0 && strcmp(name, "FileUtils") != 0)
+  if (strcmp(name, "File") != 0 && strcmp(name, "IO") != 0 && strcmp(name, "Dir") != 0 && strcmp(name, "FileUtils") != 0 &&
+      strcmp(name, "Open3") != 0)
     return 0;
 #if MRBBC_LIBUV
   /* Class registry names must outlive a call, even when a caller supplies a temporary C string. */
-  name = strcmp(name, "File") == 0 ? "File" : strcmp(name, "Dir") == 0 ? "Dir" : strcmp(name, "FileUtils") == 0 ? "FileUtils" : "IO";
+  name = strcmp(name, "File") == 0 ? "File" : strcmp(name, "Dir") == 0 ? "Dir" : strcmp(name, "FileUtils") == 0 ? "FileUtils" :
+         strcmp(name, "Open3") == 0 ? "Open3" : "IO";
   set_obj(dst, MRBBC_CLS, host_class(name));
-  if (name[0] == 'F' && name[4] == 'U') cls_of(dst)->is_module = 1;  /* FileUtils is a module */
+  if ((name[0] == 'F' && name[4] == 'U') || name[0] == 'O') cls_of(dst)->is_module = 1;  /* FileUtils and Open3 are modules */
 #else
   /* File's path methods (extname, basename) need no host: the class is there, and its I/O raises in mrbbc_host_send */
   if (strcmp(name, "File") == 0) {
@@ -14206,6 +14277,10 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     *dst = int_value(0);
   } else if (strcmp(name, "flush") == 0 && argc == 0) {
     *dst = argv[0];  /* the writes are not buffered */
+  } else if (strcmp(name, "binmode") == 0 && argc == 0) {
+    *dst = argv[0];
+  } else if (strcmp(name, "sync=") == 0 && argc == 1) {
+    *dst = argv[1];
   } else {
     char msg[160];
     snprintf(msg, sizeof msg, "%s of a File open for writing is not lowered yet", name);
@@ -15634,6 +15709,12 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
   if (strcmp(name, "flush") == 0 && argc == 0) {
     if (fd == 1) fflush(stdout);
     *dst = argv[0];
+  } else if (strcmp(name, "binmode") == 0 && argc == 0) {
+    *dst = argv[0];
+  } else if (strcmp(name, "sync=") == 0 && argc == 1) {
+    if (fd == 1) fflush(stdout);
+    else if (fd == 2) fflush(stderr);
+    *dst = argv[1];
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
     *dst = int_value(fd);
   } else if (strcmp(name, "flock") == 0 || strcmp(name, "fsync") == 0 || strcmp(name, "chmod") == 0 ||
@@ -15787,6 +15868,474 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
 #endif
   }
+}
+
+/* ---- Child processes ----
+ * Kernel#` (backticks and %x()), Kernel#system and Kernel#spawn, Process.wait/wait2/waitpid/last_status/pid and
+ * Open3.capture2/capture2e/capture3 run on the libuv runtime (mrbbc_uv_child_*: uv_spawn, its pipes read on libuv's default
+ * loop until the child exits). A Process::Status is an instance of Process::Status with the child's pid and its wait status
+ * (ivars status_pid and status_raw: the exit code in bits 8..15, or the signal in bits 0..6). $? (mrbbc_child_status) is
+ * the status of the last child that backticks, system or a wait took, as CRuby's (Open3 does not set it: CRuby's waits in
+ * a thread of its own); it is nil before the first one, and always without the host. */
+static int status_obj(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && strcmp(obj_of(v)->cls->name, "Process::Status") == 0 && ivar_defined(v, "status_raw");
+}
+
+static int64_t status_raw(const MV *v) {
+  MV r = nil_value();
+  mrbbc_getiv(&r, v, "status_raw");
+  return int_of(&r);
+}
+
+static int64_t status_pid(const MV *v) {
+  MV r = nil_value();
+  mrbbc_getiv(&r, v, "status_pid");
+  return int_of(&r);
+}
+
+/* CRuby's pst_message ("pid 12 exit 3", "pid 12 SIGKILL (signal 9)"), inside "#<Process::Status: ...>" for inspect */
+static void status_text(Buf *b, const MV *v, int inspect) {
+  char h[96];
+  int64_t raw = status_raw(v);
+  const char *sig = NULL;
+  if (inspect) buf_str(b, "#<Process::Status: ");
+  snprintf(h, sizeof h, "pid %lld", (long long)status_pid(v));
+  buf_str(b, h);
+  if ((raw & 0x7f) == 0) {
+    snprintf(h, sizeof h, " exit %d", (int)((raw >> 8) & 0xff));
+  } else {
+#if MRBBC_LIBUV
+    sig = mrbbc_uv_signal_name((int)(raw & 0x7f));
+#endif
+    if (sig != NULL) snprintf(h, sizeof h, " SIG%s (signal %d)", sig, (int)(raw & 0x7f));
+    else snprintf(h, sizeof h, " signal %d", (int)(raw & 0x7f));
+  }
+  buf_str(b, h);
+  if (raw & 0x80) buf_str(b, " (core dumped)");
+  if (inspect) buf_char(b, '>');
+}
+
+/* $? and Process.last_status */
+void mrbbc_child_status(MV *dst) { *dst = child_status_v; }
+
+#if MRBBC_LIBUV
+static void status_new(MV *dst, int pid, int raw) {
+  MV roots[1], v;
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, roots, 1);
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = host_class("Process::Status");
+  o->ivars = NULL;
+  o->sdefs = NULL;
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  v = int_value(pid);
+  mrbbc_setiv(&roots[0], "status_pid", &v);
+  v = int_value(raw);
+  mrbbc_setiv(&roots[0], "status_raw", &v);
+  *dst = roots[0];
+  mrbbc_gc_leave(&frame);
+}
+
+static int child_truthy(const MV *v);
+
+/* A command of system, spawn, backticks or Open3: the program, its argv and environment, and the options (keywords) */
+typedef struct {
+  MrbbcUvChildOpts o;
+  char *shell[4];      /* sh -c CMD */
+  char **words;        /* the malloc'd words of a command line run without the shell */
+  char **env;          /* mrbbc_uv_env_merge's */
+  const char *name;    /* the program's name in an Errno message */
+  int exception;       /* system's exception: true */
+  int binmode;         /* Open3's binmode: true */
+  int has_stdin;       /* Open3's stdin_data: */
+  const MV *stdin_data;
+} ChildCmd;
+
+static void child_free(ChildCmd *cc) {
+  mrbbc_uv_env_free(cc->env);
+  if (cc->words != NULL) {
+    long i;
+    for (i = 0; cc->words[i] != NULL; i++) free(cc->words[i]);
+    free(cc->words);
+  }
+  if (cc->o.args != NULL && cc->o.args != cc->shell && cc->o.args != cc->words) free(cc->o.args);
+}
+
+static const char *child_string(const MV *v) {
+  char msg[200];
+  if (tag_of(v) != MRBBC_STR) {
+    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (memchr(str_of(v)->p, '\0', (size_t)str_of(v)->len) != NULL) mrbbc_raise("ArgumentError", "string contains null byte");
+  return str_of(v)->p;
+}
+
+/* Errno of a child that could not be started: "No such file or directory - nosuchcmd" */
+static void child_error(int code, const char *name) {
+  char cls[96], message[4096];
+  snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
+  snprintf(message, sizeof message, "%s - %s", host_errno_text(code), name);
+  host_class(cls);
+  mrbbc_raise(cls, message);
+}
+
+/* The command of args[0..n): an environment Hash first, then one command line (through /bin/sh -c when it has the shell's
+ * metacharacters: mrbbc_uv_needs_shell), or a program (a String, or [program, argv0]) and its arguments. The keywords
+ * (kwh, or NULL) are chdir: and unsetenv_others:, system's exception: (open3 1: Open3's stdin_data: and binmode:); any
+ * other is NotImplementedError. Everything that can raise runs before the first malloc; on return cc owns what child_free
+ * frees. Returns 0, or -ENOENT (UV_ENOENT) for a command line with no word (CRuby's exec of nothing). */
+static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int open3, const char *who) {
+  long i, first = 0, k, nenv = 0;
+  char msg[200];
+  int unsetenv = 0;
+  memset(cc, 0, sizeof *cc);
+  cc->o.in_mode = cc->o.out_mode = cc->o.err_mode = MRBBC_UV_INHERIT;
+  if (kwh != NULL && tag_of(kwh) == MRBBC_HASH) {
+    const MHash *h = hash_of(kwh);
+    for (i = 0; i < h->len; i++) {
+      const MV *key = &h->keys[i], *val = &h->vals[i];
+      const char *kn = tag_of(key) == MRBBC_SYM ? sym_of(key) : "";
+      if (strcmp(kn, "chdir") == 0) cc->o.cwd = child_string(val);
+      else if (strcmp(kn, "unsetenv_others") == 0) unsetenv = child_truthy(val);
+      else if (!open3 && strcmp(kn, "exception") == 0 && strcmp(who, "system") == 0) cc->exception = child_truthy(val);
+      else if (open3 && strcmp(kn, "stdin_data") == 0) {
+        cc->has_stdin = 1;
+        cc->stdin_data = val;
+        if (tag_of(val) != MRBBC_NIL) child_string(val);
+      } else if (open3 && strcmp(kn, "binmode") == 0) cc->binmode = child_truthy(val);
+      else {
+        Buf b = BUF_INIT;
+        inspect_value(&b, key);
+        snprintf(msg, sizeof msg, "%s option %.*s is not lowered yet", who, (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
+        buf_release(&b);
+        mrbbc_raise("NotImplementedError", msg);
+      }
+    }
+  }
+  if (n > 0 && tag_of(&args[0]) == MRBBC_HASH) {
+    const MHash *h = hash_of(&args[0]);
+    for (i = 0; i < h->len; i++) {
+      child_string(&h->keys[i]);
+      if (tag_of(&h->vals[i]) != MRBBC_NIL) child_string(&h->vals[i]);
+    }
+    nenv = h->len;
+    first = 1;
+  }
+  if (n - first < 1) {
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1+)", n - first);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (tag_of(&args[first]) == MRBBC_ARY) {
+    const MAry *a = ary_of(&args[first]);
+    if (a->len != 2) mrbbc_raise("ArgumentError", "wrong first argument");
+    child_string(&a->items[0]);
+    child_string(&a->items[1]);
+  } else child_string(&args[first]);
+  for (i = first + 1; i < n; i++) child_string(&args[i]);
+  /* nothing raises below */
+  if (nenv > 0 || unsetenv) {
+    const MHash *h = nenv > 0 ? hash_of(&args[0]) : NULL;
+    char **names = calloc((size_t)nenv + 1, sizeof *names), **values = calloc((size_t)nenv + 1, sizeof *values);
+    for (k = 0; names != NULL && values != NULL && k < nenv; k++) {
+      names[k] = str_of(&h->keys[k])->p;
+      values[k] = tag_of(&h->vals[k]) == MRBBC_NIL ? NULL : str_of(&h->vals[k])->p;
+    }
+    if (names != NULL && values != NULL) cc->env = mrbbc_uv_env_merge(names, values, nenv, unsetenv);
+    free(names);
+    free(values);
+    cc->o.env = cc->env;
+  }
+  if (n - first == 1 && tag_of(&args[first]) == MRBBC_STR) {
+    const char *line = str_of(&args[first])->p;
+    if (mrbbc_uv_needs_shell(line)) {
+      cc->shell[0] = (char *)"sh";
+      cc->shell[1] = (char *)"-c";
+      cc->shell[2] = (char *)line;
+      cc->shell[3] = NULL;
+      cc->o.file = "/bin/sh";
+      cc->o.args = cc->shell;
+      cc->name = line;
+      return 0;
+    } else {
+      /* the words at spaces and tabs */
+      long count = 0, w = 0;
+      const char *p = line;
+      while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        count++;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+      }
+      cc->name = line;
+      if (count == 0) return -ENOENT; /* libuv's UV_ENOENT on a POSIX host */
+      cc->words = calloc((size_t)count + 1, sizeof *cc->words);
+      if (cc->words == NULL) return -ENOMEM;
+      for (p = line; w < count;) {
+        const char *start;
+        while (*p == ' ' || *p == '\t') p++;
+        start = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        cc->words[w] = malloc((size_t)(p - start) + 1);
+        if (cc->words[w] == NULL) return -ENOMEM;
+        memcpy(cc->words[w], start, (size_t)(p - start));
+        cc->words[w][p - start] = '\0';
+        w++;
+      }
+      cc->o.file = cc->words[0];
+      cc->o.args = cc->words;
+      cc->name = cc->words[0];
+      return 0;
+    }
+  }
+  cc->o.args = calloc((size_t)(n - first) + 1, sizeof *cc->o.args);
+  if (cc->o.args == NULL) return -ENOMEM;
+  if (tag_of(&args[first]) == MRBBC_ARY) {
+    cc->o.file = str_of(&ary_of(&args[first])->items[0])->p;
+    cc->o.args[0] = str_of(&ary_of(&args[first])->items[1])->p;
+  } else {
+    cc->o.file = str_of(&args[first])->p;
+    cc->o.args[0] = str_of(&args[first])->p;
+  }
+  for (i = first + 1; i < n; i++) cc->o.args[i - first] = str_of(&args[i])->p;
+  cc->name = cc->o.file;
+  return 0;
+}
+
+/* system's RuntimeError of exception: true ("Command failed with exit 1: false"); cc is freed first */
+static void child_failed(const MV *status, ChildCmd *cc) {
+  Buf b = BUF_INIT, t = BUF_INIT;
+  char msg[4096];
+  const char *mid;
+  long i;
+  status_text(&t, status, 0);
+  mid = t.p != NULL ? strchr(t.p + 4, ' ') : NULL; /* past "pid N" */
+  buf_str(&b, "Command failed with");
+  if (mid != NULL) buf_str(&b, mid);
+  buf_str(&b, ": ");
+  if (cc->o.args == cc->shell) buf_str(&b, cc->shell[2]);
+  else {
+    for (i = 0; cc->o.args[i] != NULL; i++) {
+      if (i > 0) buf_char(&b, ' ');
+      buf_str(&b, cc->o.args[i]);
+    }
+  }
+  snprintf(msg, sizeof msg, "%.*s", (int)b.n, b.p ? b.p : "");
+  buf_release(&b);
+  buf_release(&t);
+  child_free(cc);
+  mrbbc_raise("RuntimeError", msg);
+}
+
+static int child_truthy(const MV *v) { return tag_of(v) != MRBBC_NIL && tag_of(v) != MRBBC_FALSE; }
+
+static int child_flush(void) {
+  fflush(stdout);
+  fflush(stderr);
+  return 0;
+}
+
+static void kernel_child(MV *dst, const MV *args, long n, const MV *kwh, const char *name) {
+  ChildCmd cc;
+  MrbbcUvCapture cap;
+  int pid = 0, raw = 0, err, which = name[0] == '`' ? 0 : name[1] == 'y' ? 1 : 2; /* `, system, spawn */
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (which == 0 && n != 1) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", n);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (which == 0) child_string(&args[0]);
+  err = child_cmd(&cc, args, n, kwh, 0, which == 2 ? "spawn" : "system");
+  if (which == 0) cc.o.out_mode = MRBBC_UV_CAPTURE;
+  child_flush();
+  if (err == 0) {
+    if (which == 2) err = mrbbc_uv_child_spawn(&cc.o, &pid);
+    else err = mrbbc_uv_child_run(&cc.o, &cap, &pid, &raw);
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  if (err != 0) {
+    char name_copy[2048];
+    int raise_it = which != 1 || cc.exception;
+    snprintf(name_copy, sizeof name_copy, "%s", cc.name != NULL ? cc.name : "");
+    child_free(&cc);
+    /* CRuby's child exits 127 when its exec fails; libuv reaps that child itself, without telling its pid */
+    status_new(&child_status_v, 0, 127 << 8);
+    mrbbc_gc_leave(&frame);
+    if (raise_it) child_error(err, name_copy);
+    *dst = nil_value();
+    return;
+  }
+  if (which == 2) {
+    child_free(&cc);
+    mrbbc_gc_leave(&frame);
+    *dst = int_value(pid);
+    return;
+  }
+  if (which == 0) {
+    roots[0] = new_str_value(cap.out != NULL ? cap.out : "", (long)cap.out_len);
+    free(cap.out);
+    free(cap.err);
+  }
+  status_new(&roots[1], pid, raw);
+  child_status_v = roots[1];
+  if (which == 0) *dst = roots[0];
+  else if ((raw & 0x7f) == 0 && (raw >> 8) == 0) *dst = bool_value(1);
+  else if (cc.exception) child_failed(&roots[1], &cc);
+  else *dst = bool_value(0);
+  child_free(&cc);
+  mrbbc_gc_leave(&frame);
+}
+
+/* Open3.capture2 ([stdout, status]), capture2e ([stdout and stderr, status]) and capture3 ([stdout, stderr, status]): the
+ * child's input is stdin_data (or nothing), and $? is not set */
+static void open3_capture(MV *dst, const MV *args, long n, const MV *kwh, const char *name) {
+  ChildCmd cc;
+  MrbbcUvCapture cap;
+  int pid = 0, raw = 0, err, three = strcmp(name, "capture3") == 0, merged = strcmp(name, "capture2e") == 0;
+  MV roots[4];
+  MrbbcGCFrame frame;
+  unsigned char enc;
+  err = child_cmd(&cc, args, n, kwh, 1, name);
+  cc.o.in_mode = MRBBC_UV_FEED;
+  if (cc.has_stdin && tag_of(cc.stdin_data) == MRBBC_STR) {
+    cc.o.in_data = str_of(cc.stdin_data)->p;
+    cc.o.in_len = (size_t)str_of(cc.stdin_data)->len;
+  }
+  cc.o.out_mode = MRBBC_UV_CAPTURE;
+  cc.o.err_mode = three ? MRBBC_UV_CAPTURE : merged ? MRBBC_UV_TO_OUT : MRBBC_UV_INHERIT;
+  enc = cc.binmode ? MRBBC_ENC_BINARY : MRBBC_ENC_UTF8;
+  child_flush();
+  if (err == 0) err = mrbbc_uv_child_run(&cc.o, &cap, &pid, &raw);
+  if (err != 0) {
+    char name_copy[2048];
+    snprintf(name_copy, sizeof name_copy, "%s", cc.name != NULL ? cc.name : "");
+    child_free(&cc);
+    child_error(err, name_copy);
+  }
+  child_free(&cc);
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = new_str_enc(enc, cap.out != NULL ? cap.out : "", (long)cap.out_len);
+  free(cap.out);
+  if (three) roots[1] = new_str_enc(enc, cap.err != NULL ? cap.err : "", (long)cap.err_len);
+  free(cap.err);
+  status_new(&roots[2], pid, raw);
+  roots[3] = new_ary_value(3);
+  mrbbc_ary_push(&roots[3], &roots[0]);
+  if (three) mrbbc_ary_push(&roots[3], &roots[1]);
+  mrbbc_ary_push(&roots[3], &roots[2]);
+  *dst = roots[3];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Process.wait, waitpid and wait2 ([pid, status]) of a child that spawn started: pid -1 (or none) is any; the flags are 0
+ * or Process::WNOHANG (nil while the child runs). No such child is Errno::ECHILD. */
+static void process_wait(MV *dst, const MV *args, long n, int pair) {
+  int64_t pid = -1, flags = 0;
+  int done = 0, raw = 0, r;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (n > 2) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..2)", n);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (n >= 1) pid = mrbbc_int_require(&args[0]);
+  if (n >= 2 && tag_of(&args[1]) != MRBBC_NIL) flags = mrbbc_int_require(&args[1]);
+  if (pid == 0 || pid < -1) mrbbc_raise("NotImplementedError", "Process.wait of a process group is not lowered yet");
+  if ((flags & ~(int64_t)1) != 0) mrbbc_raise("NotImplementedError", "Process.wait flags other than WNOHANG are not lowered yet");
+  r = mrbbc_uv_child_wait((int)pid, (int)flags, &done, &raw);
+  if (r != 0) {
+    host_class("Errno::ECHILD");
+    mrbbc_raise("Errno::ECHILD", "No child processes");
+  }
+  if (done == 0) {
+    child_status_v = nil_value();
+    *dst = nil_value();
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  status_new(&roots[0], done, raw);
+  child_status_v = roots[0];
+  if (pair) {
+    MV p = int_value(done);
+    roots[1] = new_ary_value(2);
+    mrbbc_ary_push(&roots[1], &p);
+    mrbbc_ary_push(&roots[1], &roots[0]);
+    *dst = roots[1];
+  } else *dst = int_value(done);
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
+/* The child process calls by name (the lowering's mrbbc_process_send): argv is the receiver then argc arguments, and the
+ * keyword hash after them when kw is 1. Kernel's ` (one String), system and spawn (self calls: the receiver is not looked
+ * at), Process's pid, last_status, wait, waitpid, wait2 and spawn, Open3's capture2, capture2e and capture3, and a
+ * Process::Status's success?, exitstatus, exited?, signaled?, termsig, stopped?, stopsig, coredump? and pid. Without the
+ * host a Process::Status is never made, and the rest is NotImplementedError. */
+void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name) {
+  const MV *recv = &argv[0], *kwh = kw ? &argv[argc + 1] : NULL;
+  char msg[160];
+  int kernel = strcmp(name, "`") == 0 || strcmp(name, "system") == 0 || strcmp(name, "spawn") == 0; /* Process.spawn too */
+  if (status_obj(recv) && argc == 0 && kw == 0) {
+    int64_t raw = status_raw(recv);
+    int exited = (raw & 0x7f) == 0, signaled = !exited && (raw & 0x7f) != 0x7f;
+    if (strcmp(name, "success?") == 0) *dst = exited ? bool_value(((raw >> 8) & 0xff) == 0) : nil_value();
+    else if (strcmp(name, "exitstatus") == 0) *dst = exited ? int_value((raw >> 8) & 0xff) : nil_value();
+    else if (strcmp(name, "exited?") == 0) *dst = bool_value(exited);
+    else if (strcmp(name, "signaled?") == 0) *dst = bool_value(signaled);
+    else if (strcmp(name, "termsig") == 0) *dst = signaled ? int_value(raw & 0x7f) : nil_value();
+    else if (strcmp(name, "stopped?") == 0) *dst = bool_value(0);
+    else if (strcmp(name, "stopsig") == 0) *dst = nil_value();
+    else if (strcmp(name, "coredump?") == 0) *dst = bool_value((raw & 0x80) != 0);
+    else if (strcmp(name, "pid") == 0) *dst = int_value(status_pid(recv));
+    else no_method(name, recv);
+    return;
+  }
+  if (!kernel) {
+    int process = tag_of(recv) == MRBBC_CLS && sys_is(recv, "Process");
+    int open3 = tag_of(recv) == MRBBC_CLS && strcmp(cls_of(recv)->name, "Open3") == 0;
+    if (!process && !open3) no_method(name, recv);
+    if (process && strcmp(name, "last_status") == 0 && argc == 0 && kw == 0) {
+      *dst = child_status_v;
+      return;
+    }
+    if (process && strcmp(name, "pid") != 0 && strcmp(name, "wait") != 0 && strcmp(name, "waitpid") != 0 &&
+        strcmp(name, "wait2") != 0)
+      no_method(name, recv);
+    if (open3 && strcmp(name, "capture2") != 0 && strcmp(name, "capture2e") != 0 && strcmp(name, "capture3") != 0)
+      no_method(name, recv);
+    if (kw != 0 && !open3) {
+      snprintf(msg, sizeof msg, "%s with keyword arguments is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  }
+#if MRBBC_LIBUV
+  if (kernel) {
+    kernel_child(dst, &argv[1], argc, kwh, name);
+    return;
+  }
+  if (strcmp(name, "pid") == 0) {
+    if (argc != 0) {
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    *dst = int_value(mrbbc_uv_getpid());
+    return;
+  }
+  if (strncmp(name, "capture", 7) == 0) {
+    open3_capture(dst, &argv[1], argc, kwh, name);
+    return;
+  }
+  process_wait(dst, &argv[1], argc, strcmp(name, "wait2") == 0);
+#else
+  (void)dst;
+  (void)kwh;
+  (void)msg;
+  mrbbc_raise("NotImplementedError", "host I/O requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
 }
 
 /* ---- the collector: mark and sweep (the design of lua54rt.c's collector) ----
@@ -16338,6 +16887,9 @@ static void mark_error_roots(const MrbbcGCFrame *top) {
   }
 }
 
+static MV *gc_registered = NULL;
+static size_t gc_registered_n = 0, gc_registered_cap = 0;
+
 static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
@@ -16360,7 +16912,9 @@ static void mark_roots(void) {
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   mark_value(&thread_current_v);
   mark_value(&thread_locals_v);
+  mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
+  for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
   if (entry_ret != NULL) mark_value(entry_ret);
   mark_error_roots(gc_top);
 #if MRBBC_GC_CONSERVATIVE
@@ -16462,6 +17016,27 @@ static void gc_collect(void) {
   if (!gc_forced) gc_threshold = auto_threshold();
   gc_allocated = 0;
   gc_busy = 0;
+}
+
+void mrbbc_gc_register(const MV *v) {
+  if (gc_registered_n == gc_registered_cap) {
+    size_t cap = gc_registered_cap ? gc_registered_cap * 2 : 16;
+    MV *p = realloc(gc_registered, cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    gc_registered = p;
+    gc_registered_cap = cap;
+  }
+  gc_registered[gc_registered_n++] = *v;
+}
+
+void mrbbc_gc_unregister(const MV *v) {
+  size_t i;
+  for (i = gc_registered_n; i > 0; i--) {
+    if (same_value(v, &gc_registered[i - 1])) {
+      gc_registered[i - 1] = gc_registered[--gc_registered_n];
+      return;
+    }
+  }
 }
 
 void mrbbc_gc_collect(void) { gc_collect(); }
@@ -21095,6 +21670,17 @@ static int sys_const(MV *dst, const MClass *c, const char *name) {
     return 0;
   }
   if (strcmp(c->name, "Process") != 0 || find_class("Process") != c) return 0;
+  /* Process::WNOHANG (the host's waitpid flag, Linux's 1), and with libuv Process::Status */
+  if (strcmp(name, "WNOHANG") == 0) {
+    *dst = int_value(1);
+    return 1;
+  }
+#if MRBBC_LIBUV
+  if (strcmp(name, "Status") == 0) {
+    set_obj(dst, MRBBC_CLS, host_class("Process::Status"));
+    return 1;
+  }
+#endif
   for (i = 0; i < sizeof clocks / sizeof clocks[0]; i++) {
     if (strcmp(clocks[i].name, name) == 0) {
       *dst = int_value(clocks[i].id);
