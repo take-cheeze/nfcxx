@@ -863,7 +863,38 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
     }
     case B_SUBSTR_REPLACE: {
       const PV *sv = deref(&args[0]);
-      if (sv->tag == PHP_ARRAY) return 0;
+      if (sv->tag == PHP_ARRAY) {
+        /* each string of the array; an array replace, offset or length gives the Nth to the Nth string (its
+           replacement "", offset 0, length the whole string past the end of it) */
+        PArr *in = arr(sv), *out = new_arr(in->n);
+        int64_t nth = 0;
+        for (int64_t e = 0; e < in->n; e++) {
+          if (in->vals[e].tag == PHP_UNDEF) continue;
+          PV a[4], er = {0};
+          int na = nargs > 3 ? 4 : 3;
+          a[0] = *deref(&in->vals[e]);
+          for (int i = 1; i < na; i++) {
+            const PV *x = deref(&args[i]);
+            if (x->tag != PHP_ARRAY) {
+              a[i] = *x;
+              continue;
+            }
+            int64_t seen = 0, f = -1;
+            for (int64_t j = 0; j < arr(x)->n && f < 0; j++)
+              if (arr(x)->vals[j].tag != PHP_UNDEF && seen++ == nth) f = j;
+            if (f >= 0) a[i] = *deref(&arr(x)->vals[f]);
+            else if (i == 1) set_pstr(&a[i], cstr(""));
+            else if (i == 2) set_long(&a[i], 0);
+            else set_null(&a[i]);
+          }
+          set_null(&er);
+          lib_builtin(B_SUBSTR_REPLACE, &er, a, na);
+          *arr_lookup_w(out, &in->keys[e]) = er;
+          nth++;
+        }
+        set_parr(r, out);
+        return 1;
+      }
       PStr *s = to_str(sv), *rep = to_str(deref(&args[1]));
       int64_t off = get_long(deref(&args[2]));
       if (off < 0) off = s->len + off < 0 ? 0 : s->len + off;
@@ -1405,7 +1436,38 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
     case B_STR_IREPLACE: {
       /* str_replace with case-insensitive search, for string subjects and string or array search/replace */
       const PV *sv = deref(&args[2]);
-      if (sv->tag == PHP_ARRAY) return 0;
+      if (sv->tag == PHP_ARRAY) {
+        /* each value of the array, as a string; the count is the sum */
+        PArr *in = arr(sv), *out = new_arr(in->n);
+        int64_t total = 0;
+        for (int64_t e = 0; e < in->n; e++) {
+          if (in->vals[e].tag == PHP_UNDEF) continue;
+          const PV *x = deref(&in->vals[e]);
+          PV er = {0}, a[4], c = {0};
+          PV xs = {0};
+          if (x->tag == PHP_ARRAY) {
+            to_str(x); /* "Array", with php's warning */
+            set_pstr(&xs, cstr("Array"));
+            x = &xs;
+          }
+          a[0] = args[0];
+          a[1] = args[1];
+          a[2] = *x;
+          set_null(&c);
+          a[3] = c;
+          set_null(&er);
+          lib_builtin(B_STR_IREPLACE, &er, a, 4);
+          total += get_long(&a[3]);
+          *arr_lookup_w(out, &in->keys[e]) = er;
+        }
+        if (nargs > 3) {
+          PV c = {0};
+          set_long(&c, total);
+          phprt_assign(W(&args[3]), &c);
+        }
+        set_parr(r, out);
+        return 1;
+      }
       PStr *subject = to_str(sv);
       const PV *se = deref(&args[0]), *re = deref(&args[1]);
       int64_t count = 0;
@@ -1443,7 +1505,6 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
       set_pstr(r, subject);
       return 1;
     }
-    case B_ARRAY_WALK_RECURSIVE: return 0;
     default: return 0;
   }
 }
