@@ -248,6 +248,8 @@ class CodeGen
 
     lcf = lcf_new_mask(irep, index, insn) if name == 'new'
     return lcf if lcf
+    lcf = lcf_field_mask(irep, index, insn, state) if name == 'field' && @lcf_rows
+    return lcf if lcf
 
     # A literal frozen in place: the kind of its slots.
     table = name == 'freeze' && insn.op == :SEND0 && frozen_table_freeze_site(irep, index)

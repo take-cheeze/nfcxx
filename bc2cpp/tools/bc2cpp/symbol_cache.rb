@@ -101,7 +101,32 @@ module SymbolCache
     # PROGRAM_OWNER_SITES: a helper's program-wide calls name no slot, but need the owner call and nomethod bodies.
     table.owner_call_used = true if code.include?('bc2cpp_owner_call_pw')
     table.nomethod_used = true if code.include?('bc2cpp_nomethod_pw(')
-    rewrite_interns(rewrite_funcalls(code, table), table)
+    rewrite_interns(rewrite_funcalls(rewrite_raise_lits(code), table), table)
+  end
+
+  # RAISE_LIT: `mrb_raise(M, mrb_exc_get_id(M, mrb_intern_lit(M, "Class")), "message")` with a class of
+  # RAISE_LIT_CLASSES becomes `bc2cpp_raise_Class(M, "message")`, a cold helper that makes the same call: the class
+  # lookup and its second call leave every site. BC2CPP_RAISE_LIT=0 keeps the call inline.
+  RAISE_LIT_CLASSES = %w[ArgumentError LocalJumpError RuntimeError TypeError].freeze
+  RAISE_LIT = /\bmrb_raise\(M, mrb_exc_get_id\(M, mrb_intern_lit\(M, "(#{RAISE_LIT_CLASSES.join('|')})"\)\), (#{STRING})\)/
+  private_constant :RAISE_LIT_CLASSES, :RAISE_LIT
+
+  def raise_lit? = ENV['BC2CPP_RAISE_LIT'] != '0'
+
+  def rewrite_raise_lits(code)
+    return code unless raise_lit? && code.include?('mrb_raise(M, mrb_exc_get_id(')
+
+    code.gsub(RAISE_LIT) { "bc2cpp_raise_#{Regexp.last_match(1)}(M, #{Regexp.last_match(2)})" }
+  end
+
+  # RAISE_LIT's helpers. Static and maybe_unused: a translation unit compiles only the ones it calls.
+  def raise_lit_source
+    return '' unless raise_lit?
+
+    RAISE_LIT_CLASSES.map do |name|
+      "[[noreturn, gnu::cold, gnu::noinline, maybe_unused]] static void bc2cpp_raise_#{name}(mrb_state* M, const char* msg) {\n" \
+        "  mrb_raise(M, mrb_exc_get_id(M, mrb_intern_lit(M, \"#{name}\")), msg);\n}\n"
+    end.join
   end
 
   def rewrite_interns(code, table)
@@ -969,7 +994,7 @@ static inline bool bc2cpp_owner_icache_hit(mrb_state* M, const bc2cpp_owner_set&
       }
       #{table.native_singleton_used ? NATIVE_SINGLETON : ''}#{table.native_slots.empty? ? '' : native_slot_source(table)}#{table.owner_call_used ? owner_call_source : ''}
       #{table.nomethod_used ? nomethod_source : ''}
-      #{GUARD_VIOLATION}#{table.hint_violation_used ? HINT_VIOLATION : ''}
+      #{raise_lit_source}#{GUARD_VIOLATION}#{table.hint_violation_used ? HINT_VIOLATION : ''}
       #{table.nil_receiver_used ? NIL_RECEIVER : ''}
     CPP
   end

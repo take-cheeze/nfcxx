@@ -231,7 +231,7 @@ class CodeGen
   # because calls_fiber_yield? reuses it for a plain SEND receiver.
   # FIBER_FREE_PLAIN: no Fiber call runs, so none is a Fiber site.
   def fiber_const_receiver?(irep, call_idx, dest_reg)
-    !fiber_free_plain? && const_receiver?(irep, call_idx, dest_reg, 'Fiber')
+    !(respond_to?(:fiber_free_plain?, true) && fiber_free_plain?) && const_receiver?(irep, call_idx, dest_reg, 'Fiber')
   end
 
   def array_const_receiver?(irep, call_idx, dest_reg)

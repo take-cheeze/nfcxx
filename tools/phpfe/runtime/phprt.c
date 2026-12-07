@@ -2039,14 +2039,17 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs);
 static int web_builtin(int id, PV *r, PV *args, int nargs);
 static FILE *php_input(void);
 static int http_header_builtin(int id, PV *r, PV *args, int nargs);
+static int session_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_json.inc"
 #include "phprt_builtins_pcre.inc"
+#include "phprt_highlight.inc"
 #include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
 #include "phprt_builtins_lib.inc"
 #include "phprt_builtins_web.inc"
 #include "phprt_builtins_ext.inc"
 #include "phprt_http.inc"
+#include "phprt_session.inc"
 
 /* The builtins are spread over dispatchers, each a switch over the ids it has that returns 0 for the others; they are
  * tried in this order, then phprt_builtin's own switch. The one that ran an id is remembered (builtin_owner), so a call
