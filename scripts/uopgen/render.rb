@@ -143,10 +143,11 @@ module UopGen
   class Renderer
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
-    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false)
+    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false)
       @g = graph
       @prefetch = prefetch && target == "hexagon"
-      @dma = dma && target == "hexagon"
+      @dma = (dma || udma) && target == "hexagon"
+      @udma = udma   # --dma=udma: nfc_dma_start / nfc_dma_wait on the user DMA engine (HVX.udma), not the copy shim
       @remap = nil
       @dma_bufs = []
       @loads = nil
@@ -905,7 +906,7 @@ module UopGen
         src << HEX_PRELUDE << HVX::PRELUDE
         src << HVX::PREFETCH if @prefetch
         src << HVX::VRMPY << @packs.join if @vrmpy_used
-        src << HVX::DMA << @dma_bufs.join unless @dma_bufs.empty?
+        src << (@udma ? HVX.udma(@dma_bufs.size + 2) : HVX::DMA) << @dma_bufs.join unless @dma_bufs.empty?
         src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
         src << "\n"
       else

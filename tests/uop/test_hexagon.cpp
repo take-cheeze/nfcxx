@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -335,6 +336,9 @@ static std::string first_difference(const std::string& a, const std::string& b) 
   return "line " + std::to_string(line) + ":\n    library: " + at(a) + "\n    uopgen:  " + at(b);
 }
 
+// inserted after the first line of a --dma=udma program that runs on the host or under qemu: the model of the DMA engine
+static const char* const kUdmaModel = "#define NFC_UDMA_MODEL 1   /* tests/uop/test_hexagon.cpp: qemu-hexagon cannot run dmstart */\n";
+
 static std::string after_first_line(const std::string& s) {
   const size_t nl = s.find('\n');
   return nl == std::string::npos ? std::string() : s.substr(nl + 1);
@@ -390,10 +394,13 @@ static void script_runs() {
   }
   CHECK(vrmpy == 2);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30
   // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
-  // streamed rows, the vector loads reading the copies. Both run like the rest
-  int prefetched = 0, overlapped = 0;
+  // streamed rows, the vector loads reading the copies. Both run like the rest. --dma=udma: the same copies as user DMA descriptors;
+  // qemu cannot run dmstart/dmwait, so these run the engine's model (NFC_UDMA_MODEL, targets/hvx.rb), which copies at the wait, and
+  // hexagon_runs also builds them without the model (compile, assemble, link only)
+  int prefetched = 0, overlapped = 0, udma = 0;
   for (size_t k = 0; k < n; k++) {
-    for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch"}) {
+    for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch", "--dma=udma",
+                            "--dma=udma --tile=2 --prefetch"}) {
       Batch t = batches[k];
       t.label = batches[k].label + ", uopgen " + opt;
       std::vector<std::string> a;
@@ -402,15 +409,32 @@ static void script_runs() {
       t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
       const bool dma = t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
       if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos && !dma) continue;
+      if (std::string(opt).find("udma") != std::string::npos) {
+        if (!dma) continue;
+        CHECK(t.prog.source.find("dmstart(%0)") != std::string::npos && t.prog.source.find("= dmwait") != std::string::npos);
+        t.prog.source.insert(t.prog.source.find('\n') + 1, kUdmaModel);
+        udma++;
+        // the model is not the shim: without the waits, the vector loads read copies that never arrived. (The model's trap on a
+        // descriptor reused before it is done would fire first, and CModule runs the program in this process: that check goes too.)
+        if (udma == 1) {
+          Batch nw = t;
+          for (const std::string call : {"  nfc_dma_wait();\n", "  nfc_udma_check(d);\n"})
+            for (size_t p; (p = nw.prog.source.find(call)) != std::string::npos;) nw.prog.source.replace(p, call.size(), "  /* removed */\n");
+          const std::vector<Array> got = CModule::compile(nw.prog)->run(nw.envs[0]);
+          bool differs = false;
+          for (size_t r = 0; r < nw.roots.size(); r++) differs = differs || !same(evaluate_array(nw.roots[r], nw.envs[0]), got[r]);
+          CHECK(differs);
+        }
+      }
       prefetched++;
       overlapped += dma;
       batches.push_back(t);
     }
   }
-  CHECK(prefetched >= 8 && overlapped >= 4);
+  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA), %d int8 matmuls in vrmpy\n", n, tiled,
-              prefetched, overlapped, vrmpy);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA), %d int8 matmuls in vrmpy\n",
+              n, tiled, prefetched, overlapped, udma, vrmpy);
 }
 
 static bool clang_has_hexagon(const std::string& clang);
@@ -538,7 +562,7 @@ static void hexagon_runs() {
   const HexagonToolchain tc = HexagonToolchain::from_env();
   if (!clang_has_hexagon(tc.clang)) { std::printf("SKIP hexagon: %s has no Hexagon target\n", tc.clang.c_str()); return; }
   if (!std::ifstream(tc.rt)) { std::printf("SKIP hexagon: no %s (scripts/setup-hexagon-rt.sh)\n", tc.rt.c_str()); return; }
-  int ran = 0;
+  int ran = 0, udma_built = 0;
   for (const Batch& b : batches) {
     std::shared_ptr<HexagonModule> m = HexagonModule::build(b.prog, tc);
     // the vector loop nests are HVX code: 128-byte vector loads and int32 lane arithmetic
@@ -548,10 +572,22 @@ static void hexagon_runs() {
             m->assembly().find(".w = vmax(") != std::string::npos);
     }
     if (b.prog.source.find("nfc_l2fetch(&") != std::string::npos) CHECK(m->assembly().find("l2fetch(") != std::string::npos);
+    // --dma=udma: the program as a device would run it, without the model: built (compiled, assembled, linked) but not run
+    if (const size_t at = b.prog.source.find(kUdmaModel); at != std::string::npos) {
+      CProgram dev = b.prog;
+      dev.source.erase(at, std::strlen(kUdmaModel));
+      std::shared_ptr<HexagonModule> d = HexagonModule::build(dev, tc);
+      CHECK(d->assembly().find("dmstart(") != std::string::npos && d->assembly().find("dmlink(") != std::string::npos);
+      CHECK(d->assembly().find(" = dmwait") != std::string::npos && d->assembly().find("):at") != std::string::npos);
+      CHECK(m->assembly().find("dmstart(") == std::string::npos && m->assembly().find("dmwait") == std::string::npos);
+      udma_built++;
+    }
     if (tc.qemu.empty()) continue;
     for (const Env& env : b.envs) compare(b, m->run(env), env, "qemu-hexagon");
     ran++;
   }
+  std::printf("  hexagon: %d user DMA programs built for a device (dmstart/dmlink/dmwait; not run: qemu cannot)\n", udma_built);
+  CHECK(udma_built >= 4);
   if (tc.qemu.empty()) std::printf("SKIP hexagon runs: $NFCUOP_HEXAGON_QEMU is not set (built %zu programs)\n", batches.size());
   else std::printf("  hexagon: %d programs run under %s\n", ran, tc.qemu.c_str());
 }
