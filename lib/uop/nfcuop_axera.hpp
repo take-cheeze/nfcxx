@@ -80,4 +80,15 @@ std::vector<uint8_t> axera_elementwise_two_input_params(
 // Computes the little-endian float32 TENG register bytes for "Relu" (1/sx, sx) or "Sqrt" (1/sx, sx, sy).
 std::vector<uint8_t> axera_elementwise_teng_floats(const std::string& op, float x_scale, float y_scale);
 
+// Predicts the npu_params uint32 words for a tiled Transpose on an [R, C] grid of elem_bytes-wide
+// elements (transpose_tiled_params.py). Throws Error outside the validated domain.
+std::vector<uint32_t> axera_transpose_tile_words(int64_t r, int64_t c, int elem_bytes = 4);
+
+// Decompresses an AX650 MCode short-unit LZ77 token stream (short_unit_codec.py: decode).
+std::vector<uint8_t> axera_short_unit_decode(const std::vector<uint8_t>& stream);
+
+// Compresses raw 8-byte MCode records into a short-unit LZ77 token stream within Pulsar2's
+// native envelope (short_unit_codec.py: encode).
+std::vector<uint8_t> axera_short_unit_encode(const std::vector<uint8_t>& raw);
+
 }  // namespace nfcuop

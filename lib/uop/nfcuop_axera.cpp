@@ -86,9 +86,8 @@ void validate_static_shape(const Shape& s, const std::string& what) {
   }
 }
 
-// Reproduces CPython 3's `list(set(k * stride for k in range(entries)))` iteration order
-// for non-negative uint64 keys (matches dma_tile_predict.py).
-std::vector<uint32_t> cpython_set_order(uint64_t stride, int entries) {
+// Reproduces CPython 3's `list(set(values))` iteration order for non-negative uint64 keys.
+std::vector<uint32_t> cpython_set_order(const std::vector<uint64_t>& values) {
   struct Slot {
     bool active = false;
     uint64_t key = 0;
@@ -97,25 +96,25 @@ std::vector<uint32_t> cpython_set_order(uint64_t stride, int entries) {
   std::vector<Slot> tab(cap);
   size_t used = 0;
 
-  auto insert_into = [](std::vector<Slot>& t, size_t mask, uint64_t key) {
+  auto insert_into = [](std::vector<Slot>& t, size_t mask, uint64_t key) -> bool {
     size_t i = static_cast<size_t>(key) & mask;
     uint64_t perturb = key;
     while (true) {
       if (!t[i].active) {
         t[i].active = true;
         t[i].key = key;
-        return;
+        return true;
       }
-      if (t[i].key == key) return;
+      if (t[i].key == key) return false;
       // CPython LINEAR_PROBES = 9 when i + 9 <= mask
       if (i + 9 <= mask) {
         for (size_t j = 1; j <= 9; j++) {
           if (!t[i + j].active) {
             t[i + j].active = true;
             t[i + j].key = key;
-            return;
+            return true;
           }
-          if (t[i + j].key == key) return;
+          if (t[i + j].key == key) return false;
         }
       }
       perturb >>= 5;
@@ -123,10 +122,8 @@ std::vector<uint32_t> cpython_set_order(uint64_t stride, int entries) {
     }
   };
 
-  for (int k = 0; k < entries; k++) {
-    uint64_t key = static_cast<uint64_t>(k) * stride;
-    insert_into(tab, cap - 1, key);
-    used++;
+  for (uint64_t key : values) {
+    if (insert_into(tab, cap - 1, key)) used++;
     if (used * 5 >= cap * 3) {
       size_t new_cap = cap;
       size_t target = used > 50000 ? used * 2 : used * 4;
@@ -141,7 +138,7 @@ std::vector<uint32_t> cpython_set_order(uint64_t stride, int entries) {
   }
 
   std::vector<uint32_t> out;
-  out.reserve(static_cast<size_t>(entries));
+  out.reserve(used);
   for (const Slot& sl : tab) {
     if (sl.active) out.push_back(static_cast<uint32_t>(sl.key));
   }
@@ -463,7 +460,10 @@ std::vector<uint32_t> axera_relu_tile_words(const Shape& nchw, int elem_bytes) {
     throw Error("axera_relu_tile_words: N*C does not divide evenly by required entry count");
 
   const uint64_t stride = static_cast<uint64_t>(chunk * row * elem_bytes);
-  std::vector<uint32_t> offsets = cpython_set_order(stride, static_cast<int>(entries));
+  std::vector<uint64_t> keys;
+  keys.reserve(static_cast<size_t>(entries));
+  for (int64_t k = 0; k < entries; k++) keys.push_back(static_cast<uint64_t>(k) * stride);
+  std::vector<uint32_t> offsets = cpython_set_order(keys);
   std::vector<uint32_t> out;
   out.reserve(offsets.size() * 10);
   for (int rep = 0; rep < 10; rep++) out.insert(out.end(), offsets.begin(), offsets.end());
@@ -513,6 +513,186 @@ std::vector<uint8_t> axera_elementwise_teng_floats(const std::string& op, float 
     return out;
   }
   throw Error("axera_elementwise_teng_floats: unsupported op " + op);
+}
+
+std::vector<uint32_t> axera_transpose_tile_words(int64_t r, int64_t c, int elem_bytes) {
+  if (r <= 0 || c <= 0 || elem_bytes <= 0) throw Error("axera_transpose_tile_words: non-positive dimension");
+  if (elem_bytes * r * c <= 65536) return std::vector<uint32_t>(10, 0);
+
+  if (c % 8 != 0) {
+    if (elem_bytes != 4) throw Error("axera_transpose_tile_words: R-tiled plan is only validated for 4-byte elements");
+    if (r % 8 != 0 || c <= 8 || c > 644)
+      throw Error("axera_transpose_tile_words: R-tiled plan is only validated for R % 8 == 0 and 8 < C <= 644");
+    int64_t tr = std::max<int64_t>(8, ((r / 4) / 8) * 8);
+    if (tr * c > 15680) throw Error("axera_transpose_tile_words: row tile too large");
+    int64_t k = (r + tr - 1) / tr;
+    std::vector<uint64_t> src, dst;
+    for (int64_t i = 0; i < k; i++) {
+      src.push_back(static_cast<uint64_t>(i * tr * 4 * c));
+      dst.push_back(static_cast<uint64_t>(i * tr * 4));
+    }
+    auto so = cpython_set_order(src), dso = cpython_set_order(dst);
+    std::vector<uint32_t> out;
+    out.reserve((so.size() + dso.size()) * 5);
+    for (int rep = 0; rep < 5; rep++) {
+      out.insert(out.end(), so.begin(), so.end());
+      out.insert(out.end(), dso.begin(), dso.end());
+    }
+    return out;
+  }
+
+  // C-tiled plan: element size rounded up to a power of two.
+  int64_t pad = 1;
+  while (pad < elem_bytes) pad <<= 1;
+  int64_t tc = std::max<int64_t>(8, ((c / 4) / 8) * 8);
+  int64_t k = 0, m = 1;
+  if (r * tc * pad <= 131072) {
+    k = (c + tc - 1) / tc;
+    m = 1;
+  } else {
+    if (c < 32 || (c & (c - 1)) != 0)
+      throw Error("axera_transpose_tile_words: multi-chunk plans only validated for C power of two >= 32");
+    bool found = false;
+    while (!found) {
+      for (int64_t cand_m = 1; cand_m <= 3; cand_m++) {
+        int64_t rr = (r + cand_m - 1) / cand_m;
+        if (rr * tc * pad <= 131072) {
+          k = c / tc;
+          m = cand_m;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        if (tc == 8) throw Error("axera_transpose_tile_words: more than three row chunks not decoded");
+        tc /= 2;
+      }
+    }
+  }
+  if (elem_bytes != 4 && m > 1)
+    throw Error("axera_transpose_tile_words: row chunking not validated for elements other than 4 bytes");
+  int64_t rr = (r + m - 1) / m;
+  std::vector<uint64_t> src, dst;
+  for (int64_t j = 0; j < k; j++) {
+    for (int64_t i = 0; i < m; i++) {
+      src.push_back(static_cast<uint64_t>(i * rr * elem_bytes * c + j * tc * elem_bytes));
+    }
+    dst.push_back(static_cast<uint64_t>(j * tc * elem_bytes * r));
+  }
+  auto so = cpython_set_order(src), dso = cpython_set_order(dst);
+  std::vector<uint32_t> out;
+  out.reserve((so.size() + dso.size()) * 5);
+  for (int rep = 0; rep < 5; rep++) {
+    out.insert(out.end(), so.begin(), so.end());
+    out.insert(out.end(), dso.begin(), dso.end());
+  }
+  return out;
+}
+
+std::vector<uint8_t> axera_short_unit_decode(const std::vector<uint8_t>& stream) {
+  std::vector<uint8_t> out;
+  size_t i = 0, n = stream.size();
+  while (i < n) {
+    uint8_t t = stream[i];
+    if (t < 0x80) {
+      size_t j = i + 1 + static_cast<size_t>(t) + 1;
+      if (j > n) throw Error("axera_short_unit_decode: literal run overruns stream");
+      out.insert(out.end(), stream.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                 stream.begin() + static_cast<std::ptrdiff_t>(j));
+      i = j;
+      continue;
+    }
+    if (i + 1 >= n) throw Error("axera_short_unit_decode: truncated back-reference");
+    size_t length = static_cast<size_t>(t & 0x1F) + 3;
+    size_t off = (static_cast<size_t>(stream[i + 1]) << 2) | ((t >> 5) & 3);
+    i += 2;
+    if ((t & 0x1F) == 0x1F) {
+      if (i >= n) throw Error("axera_short_unit_decode: missing length extension");
+      length += stream[i++];
+    }
+    if (off == 0 || off > out.size()) throw Error("axera_short_unit_decode: invalid offset");
+    size_t start = out.size() - off;
+    for (size_t k = 0; k < length; k++) out.push_back(out[start + k]);
+  }
+  return out;
+}
+
+std::vector<uint8_t> axera_short_unit_encode(const std::vector<uint8_t>& raw) {
+  constexpr size_t kMinMatch = 3;
+  constexpr size_t kMaxShort = 0x1E + kMinMatch;       // 33
+  constexpr size_t kMaxMatch = 0x1F + kMinMatch + 0xFF; // 289
+  constexpr size_t kMaxOffset = 0x3FF;                  // 1023
+  constexpr size_t kMaxLiteral = 0x80;                  // 128
+  constexpr size_t kNativeMinOffset = 25;
+  constexpr size_t kNativeMinMatch = 4;
+  constexpr size_t kNativeTailLiterals = 12;
+
+  std::vector<uint8_t> out, lit;
+  auto flush_lit = [&]() {
+    for (size_t k = 0; k < lit.size(); k += kMaxLiteral) {
+      size_t chunk = std::min(kMaxLiteral, lit.size() - k);
+      out.push_back(static_cast<uint8_t>(chunk - 1));
+      out.insert(out.end(), lit.begin() + static_cast<std::ptrdiff_t>(k),
+                 lit.begin() + static_cast<std::ptrdiff_t>(k + chunk));
+    }
+    lit.clear();
+  };
+
+  std::unordered_map<uint32_t, std::vector<size_t>> chains;
+  auto key4 = [&](size_t pos) -> uint32_t {
+    uint32_t k = 0;
+    std::memcpy(&k, raw.data() + pos, 4);
+    return k;
+  };
+
+  const size_t n = raw.size();
+  size_t i = 0;
+  while (i < n) {
+    size_t best_len = 0, best_off = 0;
+    if (i + kNativeMinMatch <= n) {
+      auto it = chains.find(key4(i));
+      if (it != chains.end()) {
+        const auto& vec = it->second;
+        for (size_t idx = vec.size(); idx-- > 0;) {
+          size_t p = vec[idx];
+          size_t off = i - p;
+          if (off < kNativeMinOffset) continue;
+          if (off > kMaxOffset) break;
+          size_t limit = std::min({kMaxMatch, n - i, off});
+          size_t len = kNativeMinMatch;
+          while (len < limit && raw[p + len] == raw[i + len]) len++;
+          if (len > best_len) {
+            best_len = len;
+            best_off = off;
+          }
+        }
+      }
+    }
+    if (n > kNativeTailLiterals + i) best_len = std::min(best_len, n - kNativeTailLiterals - i);
+    else best_len = 0;
+
+    size_t step = (best_len >= kNativeMinMatch) ? best_len : 1;
+    for (size_t p = i; p < i + step; p++) {
+      if (p + kNativeMinMatch <= n) chains[key4(p)].push_back(p);
+    }
+    if (step > 1) {
+      flush_lit();
+      uint8_t hi = static_cast<uint8_t>((best_off & 3) << 5);
+      if (best_len <= kMaxShort) {
+        out.push_back(static_cast<uint8_t>(0x80 | hi | (best_len - kMinMatch)));
+        out.push_back(static_cast<uint8_t>(best_off >> 2));
+      } else {
+        out.push_back(static_cast<uint8_t>(0x80 | hi | 0x1F));
+        out.push_back(static_cast<uint8_t>(best_off >> 2));
+        out.push_back(static_cast<uint8_t>(best_len - kMaxShort - 1));
+      }
+    } else {
+      lit.push_back(raw[i]);
+    }
+    i += step;
+  }
+  flush_lit();
+  return out;
 }
 
 }  // namespace nfcuop

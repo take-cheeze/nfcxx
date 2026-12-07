@@ -141,12 +141,50 @@ void test_tile_predictors() {
   g_checks++;
 }
 
+void test_transpose_and_short_unit() {
+  // Untiled Transpose
+  auto tu = axera_transpose_tile_words(32, 32);
+  assert(tu.size() == 10);
+  for (uint32_t v : tu) assert(v == 0);
+  g_checks++;
+
+  // C-tiled Transpose (128, 256) and multi-chunk (512, 256)
+  auto tc1 = axera_transpose_tile_words(128, 256);
+  assert(tc1.size() == 40);
+  assert(tc1[0] == 0 && tc1[1] == 256 && tc1[2] == 512 && tc1[3] == 768);
+  assert(tc1[4] == 0 && tc1[5] == 32768 && tc1[6] == 98304 && tc1[7] == 65536);
+
+  auto tc2 = axera_transpose_tile_words(512, 256);
+  assert(tc2.size() == 40);
+  assert(tc2[5] == 131072 && tc2[6] == 393216 && tc2[7] == 262144);
+  g_checks++;
+
+  // R-tiled Transpose (128, 130): 128*130*4 = 66560 > 65536
+  auto tr = axera_transpose_tile_words(128, 130);
+  assert(tr.size() == 40);
+  check_throws([&] { axera_transpose_tile_words(128, 130, 8); }, "R-tiled wide elem");
+  check_throws([&] { axera_transpose_tile_words(130, 130); }, "R and C unaligned");
+
+  // Short-unit LZ77 codec round-trip and compressed size
+  std::vector<uint8_t> raw(256);
+  for (size_t i = 0; i < 256; i++) raw[i] = static_cast<uint8_t>(i & 31);
+  auto enc = axera_short_unit_encode(raw);
+  assert(enc.size() == 54);
+  auto dec = axera_short_unit_decode(enc);
+  assert(dec == raw);
+  g_checks++;
+
+  check_throws([&] { axera_short_unit_decode({10, 1, 2}); }, "truncated literal");
+  check_throws([&] { axera_short_unit_decode({0x80, 1}); }, "invalid back-ref offset");
+}
+
 }  // namespace
 
 int main() {
   test_schedule_and_refusals();
   test_quantizers();
   test_tile_predictors();
+  test_transpose_and_short_unit();
   std::printf("%d checks passed\n", g_checks);
   return 0;
 }
