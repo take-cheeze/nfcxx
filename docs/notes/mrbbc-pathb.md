@@ -187,6 +187,15 @@ and `File.join(a, b)` was even `join`'s arity failure. Their values and errors a
   `Dir[...]` (a GETIDX too); `FileUtils.mkdir_p`/`makedirs`/`mkpath`, `rm_rf`/`rmtree`, `rm_r`, `rm_f`, `rm`/`remove`,
   `touch`, `mkdir` (a path or an Array of them; the list is the value), `mv`/`move` and `cp`/`copy` of one source (into a
   directory destination too; across file systems and of a directory: NotImplementedError), `pwd`.
+  `File.stat(path)` and `File.lstat(path)` are a File::Stat (an object of the runtime's class `File::Stat` whose ivars
+  `stat_size`, `stat_kind`, `stat_atime`, `stat_mtime` and `stat_ctime` hold what libuv's stat read, `file_stat_of`):
+  its `size` (String#size's call), `mtime`, `atime`, `ctime` (Time#ctime's call), `file?`, `directory?` and `symlink?`
+  (`mrbbc_stat_send`, lowered for a name the program does not define; another receiver is NoMethodError, a File's
+  `mtime` NotImplementedError). The times are local Times with the file system's nanoseconds, so `File.mtime(p) ==
+  File.stat(p).mtime`. `File.mtime(path)` and `File.atime(path)` are those Times. `File.utime(atime, mtime, *paths)` (each
+  a Time, an Integer, a Float or nil for now; anything else CRuby's `can't convert C into time`, a TypeError) sets them
+  through libuv's doubles (whole seconds and the fractions a double holds exactly are CRuby's; a Time's nanoseconds past
+  a double's precision are not) and is the count of paths.
   `Dir.glob` is the runtime's own (`glob_walk`, on libuv's scandir and fnmatch(3)): braces expanded first, each component
   matched against the directory's names sorted byte-wise as CRuby 3's sorted glob, a leading dot only by a dot (`.*`
   matches `.` but not `..`), `**/` every visible directory under it without following links, a trailing `/` directories
@@ -195,7 +204,7 @@ and `File.join(a, b)` was even `join`'s arity failure. Their values and errors a
 An Errno error names CRuby's C function and the path, as CRuby's messages do (`No such file or directory @ rb_file_s_size -
 m (Errno::ENOENT)`, `@ apply2files`, `@ dir_s_mkdir`, `@ dir_initialize`, `@ rb_file_s_rename - (a, b)`, ...). A name
 CRuby's class does not have either is NoMethodError in CRuby's wording (`File.exists?`, removed in Ruby 3.2: "undefined
-method 'exists?' for class File"); one CRuby has and the runtime does not (`File.stat`, `Dir.chdir`, `FileUtils.cp_r`, ...)
+method 'exists?' for class File"); one CRuby has and the runtime does not (`Dir.chdir`, `FileUtils.cp_r`, ...)
 stays a run-time NotImplementedError. `FileUtils` is a host constant (a module) like `Dir`, with libuv only; `require
 "fileutils"` is the closed world's no-op. `File::SEPARATOR`, `ALT_SEPARATOR` (nil) and `PATH_SEPARATOR` need no host;
 `File::RDONLY`, `WRONLY`, `RDWR`, `CREAT`, `EXCL`, `TRUNC`, `APPEND`, `NONBLOCK` and `LOCK_SH`/`EX`/`NB`/`UN` are the
@@ -211,8 +220,7 @@ finalizer: an unclosed File keeps its descriptor). The writing mode used to coll
 block returned; it is opened (created or truncated) before the block now, as CRuby's. `fileno` of a standard stream is its
 descriptor; `flock`, `fsync`, `chmod` and `readline` of one raise NotImplementedError. Not lowered: `reopen` (the six
 `$stdout.reopen`/`$stderr.reopen` of `lib/demon/base.rb` and `lib/temporary_db.rb`: redirecting the process's own streams,
-with `File.new` and `IO#dup`), `File.stat`/`lstat`/`mtime` and `File::Stat` (no Time objects in the runtime: the census's
-`lstat`, `mtime`, `mode`, `ino`, `dev`, `gid`, `nlink`), `IO.popen` (process spawning; its block's `pipe.readline` now
+with `File.new` and `IO#dup`), File::Stat's `mode`, `ino`, `dev`, `gid` and `nlink` and a File's own `mtime`/`stat`, `IO.popen` (process spawning; its block's `pipe.readline` now
 lowers, as `readline` of any File, and the popen itself stays a run-time refusal), and the sockets' `read_nonblock`,
 `write_nonblock`, `close_write` (`lib/discourse_vips/client.rb`, `lib/socket_server.rb`); `fileno` lowers as the standard
 streams' and a File's, so the four on `lib/discourse_vips/worker_process.rb`'s UNIXServer and IO.pipe ends are no longer
@@ -222,7 +230,8 @@ the other census names of the list are not File, Dir or IO: Pathname (`path.exis
 an IO's), zip entries (`entry.directory?`, `zipfile.mkdir`, `is.sysread`), ActiveRecord's `exists?`, `opts.entries`.
 `tests/mrbbc/lower/file_path_methods.rb` and `rterr/file_*` (CRuby's values and errors, without the host) and
 `tests/bc2cpp/mrbbc_uv.rb` (`host_fs`, run in a fresh working directory for CRuby and for each layout, which must be empty
-afterwards, and the `fs_errors`, CRuby's message and class) cover them.
+afterwards, and the `fs_errors`, CRuby's message and class: `rb_file_s_stat`, `rb_file_s_lstat`, `rb_file_s_mtime`,
+`rb_file_s_atime` and utime's `apply2files`) cover them; `rterr/file_stat_unhosted.rb` is File.stat without the host.
 
 ### Child processes
 
@@ -489,10 +498,20 @@ refusal; 14541 refusals in 4895 functions: 0 own forms, 747 mruby core, 2310 CRu
 `instance_exec`s, 9 of 11 `call` (keywords or a splat with keywords), 5 of 8 `rand` and 3 of 6 `push`. Left of those:
 `@random.rand` (a Random object), Thread::Queue's `push(item, force:)` (lib/scheduler/defer.rb) and an Array's
 `push(key: ...)` of keyword pairs (lib/onebox/mixins/git_blob_onebox.rb), a `call` with a block and a `call` defined in a
-block, and the class-body `prepend` of the rspec freedom patch (a class's prepend is not lowered). The census has no
+block, and the class-body `prepend` of the rspec freedom patch (a class's prepend was not lowered then; see below). The census has no
 function with two ensures. The rest of the section's top names are on program, Rails or gem objects (`options`, `log`,
 `name`, `exists?`, ActiveRecord `select` and `offset`, ActiveSupport `day`/`hour`/`year`/`truncate`, Concern `included`,
 MiniRacer/Redis `eval`, ...), which a closed world of lib/ does not define.
+Then a class's `prepend` and File.stat (see the `prepend` rule after `include`, and "File, Dir and FileUtils").
+Before (one census run): 209 files without a refusal; 14059 refusals in 4759 of 15755 functions: 0 own forms, 655 mruby
+core, 1920 CRuby core, 9122 Discourse, 2362 external (mrbbc's own: 655). After: 209 files without a refusal; 14051
+refusals in 4754 functions: 0 own forms, 647 mruby core, 1920 CRuby core, 9122 Discourse, 2362 external (mrbbc's own:
+647); no refusal is new. Gone: the rspec freedom patch's `class MethodDouble; prepend MethodDoubleExtensions; end`
+(lib/freedom_patches/rspec_mocks_from_described_class.rb), `stat.mtime` of a `file.stat` (lib/backup_restore/
+archive_writer.rb, whose File#stat, `dev`, `ino` and `nlink` stay refused), and six `directory?`/`file?` of zip entries (lib/compression/safe_zip_reader.rb, strategy.rb), which
+lower as mrbbc_stat_send's calls but would be NoMethodError on those objects (the closed world makes no zip entry; Time's
+names take any receiver the same way). The other `X.prepend(M)` sites (freedom patches on gem classes) lowered already, as
+Array#prepend's call; they are now `mrbbc_send_prepend`'s, still on constants the closed world does not define.
 Then File, Dir and FileUtils (see "File, Dir and FileUtils"). Before (one census run): 203 files without a refusal;
 14591 refusals in 4917 of 15755 functions: 0 own forms, 795 mruby core, 2312 CRuby core, 9122 Discourse, 2362 external
 (mrbbc's own: 795). After: 203 files without a refusal; 14579 refusals in 4909 functions: 0 own forms, 783 mruby core,
@@ -1617,6 +1636,24 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   (Object, then a Kernel module value, then BasicObject, as in mruby; refused for the builtin classes that include
   Comparable or Enumerable) answer from the same list. A constant is looked up in the lexical scopes, then the ancestors of
   the innermost class (its superclasses and included modules), then Object (`anc_const`); `C::X` also takes an ancestor's.
+- `prepend M1, M2` (a self call in a class or module body or a `Class.new` block, or `C.prepend(M)`;
+  `mrbbc_prepend`, and `mrbbc_send_prepend` for an explicit receiver, which is Array#prepend for anything but a class or
+  module) records the modules on the class (`MClass.pres`), the arguments from the last to the first as `include` does, so
+  the first is nearest the front and a later prepend comes before the earlier ones. The lookup (`find_chain`,
+  `find_in_pres_sym`) visits a class's prepends (the last prepended first, each after its own prepends and before the modules
+  it includes) before its own methods; a module included or prepended elsewhere brings its prepends along (`find_in_incs`,
+  `find_in_module`, `mro_expand`). `ancestors` (`mro_of`: the prepends, the class, its includes, per class), `is_a?`,
+  `===`, `Module#include?` and the cyclic check see them (`has_ancestor`). A `super` in a prepended module's method goes on
+  along those ancestors (`super_lookup`'s path for a module owner), so to the class's own method and then up its superclasses
+  and their modules. The same module prepended again is skipped (CRuby's), an include after a prepend of the module is
+  skipped (its ancestors have it), a module whose ancestors have self is `cyclic prepend detected` (ArgumentError), and an
+  argument that is not a module is `wrong argument type C (expected Module)` (TypeError); main has no prepend
+  (NoMethodError, as CRuby's). Not lowered: a prepend of a module the ancestors have through an include (the class's own or
+  a superclass's): CRuby lists it twice (`[M, C, B, M, ...]`), which the lowered `super` (the first place of its owner in the
+  ancestors) does not tell apart, so it is a run-time NotImplementedError; a superclass prepending a module after a
+  subclass did has the same ambiguity and is not detected. Refused: `prepend` in a `class << obj` body, and in a program that
+  defines a `prepended` hook (it is not called). (`class_prepend.rb`, `rterr/class_prepend_type.rb`, `_class`, `_cyclic`,
+  `_included`.) The singleton-class form is `mrbbc_prepend_singleton` (see "define_method and proc").
 - `extend M` of a class (a self call in its body, or `C.extend(M)`) puts the module's methods among its class methods
   (`MClass.exts`, read by `find_sdef_chain`, inherited by subclasses); `obj.extend(M)` among the object's singleton methods
   (`MObj.ext`, a hidden class whose `exts` lists them, read by `find_obj_sdef`). The value is the receiver.

@@ -72,6 +72,8 @@
 # Enumerator is not lowered (to_enum's each gives the method's value in both). instance_exec_kw and rterr/instance_exec_kw_arity
 # are CRuby's run and error too (instance_exec with keyword arguments), and so are singleton_class_prepend and
 # rterr/singleton_class_prepend_class (the pinned mruby has no singleton_class).
+# rterr/class_prepend_included is the closed world's NotImplementedError (a module prepended that the ancestors already
+# have), and rterr/file_stat_unhosted the host's (File.stat without the libuv runtime).
 # core_forms_more, rterr/ary_sample_negative and rterr/cvar_get_bad_name are CRuby's run and errors (the pinned mruby has no
 # Array#sample or class_variable_get, and its rand(2.5) is a Float where CRuby's Kernel#rand truncates the limit).
 # rescue_around_ensure and rescue_around_ensure_block are CRuby's run: the pinned mruby's $! is nil in a rescue clause whose

@@ -130,6 +130,40 @@ int mrbbc_uv_stat(const char *path, int follow, long long *size, int *kind) {
   return result;
 }
 
+/* stat (follow 1) or lstat of a path for File.stat and File::Stat: 0 with the size, the kind (as mrbbc_uv_stat's) and the
+ * access, modification and status change times (times: seconds and nanoseconds of each, in that order), or a negative error
+ * code. */
+int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind, long long times[6]) {
+  uv_fs_t req;
+  int result = follow ? uv_fs_stat(NULL, &req, path, NULL) : uv_fs_lstat(NULL, &req, path, NULL);
+  if (result == 0) {
+    unsigned long mode = (unsigned long)req.statbuf.st_mode;
+    *size = (long long)req.statbuf.st_size;
+    *kind = S_ISREG(mode) ? MRBBC_UV_FILE : S_ISDIR(mode) ? MRBBC_UV_DIR :
+#ifdef S_ISLNK
+            S_ISLNK(mode) ? MRBBC_UV_LINK :
+#endif
+            MRBBC_UV_OTHER;
+    times[0] = (long long)req.statbuf.st_atim.tv_sec;
+    times[1] = (long long)req.statbuf.st_atim.tv_nsec;
+    times[2] = (long long)req.statbuf.st_mtim.tv_sec;
+    times[3] = (long long)req.statbuf.st_mtim.tv_nsec;
+    times[4] = (long long)req.statbuf.st_ctim.tv_sec;
+    times[5] = (long long)req.statbuf.st_ctim.tv_nsec;
+  }
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
+/* utime of a path (File.utime): the access and modification times in seconds since the Epoch (libuv's doubles: whole
+ * seconds and the fractions a double holds are exact). 0 or a negative error code. */
+int mrbbc_uv_utime(const char *path, double atime, double mtime) {
+  uv_fs_t req;
+  int result = uv_fs_utime(NULL, &req, path, atime, mtime, NULL);
+  uv_fs_req_cleanup(&req);
+  return result;
+}
+
 /* unlink, rmdir, mkdir, rename, chmod and fchmod, fsync: 0 or a negative error code. */
 int mrbbc_uv_unlink(const char *path) {
   uv_fs_t req;

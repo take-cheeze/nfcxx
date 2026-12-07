@@ -281,6 +281,18 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     r << [x, File.read("w.txt"), File.open("w.txt", "wb") { |f| break 42 }, File.read("w.txt"), [File::SEPARATOR, File::ALT_SEPARATOR, File::PATH_SEPARATOR, File::LOCK_EX, File::LOCK_NB, File::CREAT, File::RDWR]]
     FileUtils.rm_rf(["lock", "w.txt"])
+    File.write("s.txt", "12345")
+    st = File.stat("s.txt")
+    r << [st.size, st.file?, st.directory?, st.symlink?, st.class.to_s, st.mtime.is_a?(Time), st.atime.is_a?(Time), st.ctime.is_a?(Time),
+          st.mtime == File.mtime("s.txt"), st.atime == File.atime("s.txt"), File.mtime("s.txt").is_a?(Time), File.mtime("s.txt").utc?,
+          File.stat(".").directory?, File.stat(".").file?, File.lstat("s.txt").symlink?, File.lstat("s.txt").size]
+    r << [File.utime(Time.at(1_000_000_000), Time.at(1_234_567_890), "s.txt"), File.mtime("s.txt") == Time.at(1_234_567_890),
+          File.mtime("s.txt").to_i, File.atime("s.txt").to_i, File.stat("s.txt").mtime.to_i, st.mtime == File.mtime("s.txt"),
+          File.utime(0, 86400.5, "s.txt", "s.txt"), File.mtime("s.txt").to_f, File.stat("s.txt").atime.to_i,
+          File.utime(nil, nil, "s.txt"), File.mtime("s.txt") > Time.at(1_234_567_890)]
+    File.write("s.txt", "123")
+    r << [File.stat("s.txt").size, File.mtime("s.txt") == File.stat("s.txt").mtime]
+    File.delete("s.txt")
     r << Dir.children(".")
     $stdout.write(r.inspect)
   RUBY
@@ -297,7 +309,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'open_dir' => 'File.open("d", "w")', 'readline_eof' => 'File.open("f") { |io| io.readline }',
     'write_reader' => 'File.open("f") { |io| io.write("x") }', 'read_writer' => 'File.open("n", "w") { |io| io.read }',
     'closed_write' => 'io = File.open("n", "w"); io.close; io.write("x")', 'exists' => 'File.exists?("f")',
-    'join_type' => 'File.join("a", nil)'
+    'join_type' => 'File.join("a", nil)', 'stat' => 'File.stat("m")', 'lstat' => 'File.lstat("m")',
+    'mtime' => 'File.mtime("m")', 'atime' => 'File.atime("m")', 'stat_type' => 'File.stat(3)',
+    'utime' => 'File.utime(0, 0, "f", "m")', 'utime_type' => 'File.utime("x", 0, "f")'
   }
   fs_tree = lambda do |path|
     FileUtils.rm_rf(path)
