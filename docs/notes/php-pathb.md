@@ -205,9 +205,18 @@ and exceptions; `phprt_int.h` what the two share.
   `crypt_rn`, argon2i and argon2id through libargon2, with php's defaults, option checks and messages.
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
-  connections and reads each request with http_parser (nodejs/http-parser); a complete request is answered by a
-  process forked from the loop after the preludes and the compiled files are registered, so every request starts from
-  the same state and nothing is freed. The path is found as php -S finds it (the file, a directory's `index.php` or
+  connections and reads each request with http_parser (nodejs/http-parser). A request for a script is answered by a
+  worker: a process forked after the preludes and the compiled files are registered and before the request came, so
+  every request starts from the same state and nothing is freed. The loop passes it the connection's socket and the
+  parsed request over a socket pair (`SCM_RIGHTS`); the worker runs the script, writes the response, says whether the
+  connection stays open and exits. Each waiting worker has forked a spare that becomes a worker (and forks its own
+  spare) when this one takes a request, so neither the loop nor a request waits on a fork; `PHP_CLI_SERVER_WORKERS`
+  (4 when unset) workers wait, twice that at most after a burst, and the loop forks one itself only when none waits.
+  Files and 404s the loop answers itself. Connections are kept (HTTP/1.1 keep-alive with a `Content-Length`,
+  pipelined requests answered in order, an idle one closed after 15 s) unless the client sends `Connection: close`,
+  HTTP/1.0 without keep-alive, or the response cannot say its length (a fatal error's `HTTP/1.0 500`, a script's own
+  `Transfer-Encoding`, `Connection: close` or wrong `Content-Length`): then the response is php -S's, which closes
+  every connection. The path is found as php -S finds it (the file, a directory's `index.php` or
   `index.html`, else the nearest `index.php` above with the rest as `PATH_INFO`; a missing name with a dot is a 404);
   a `.php` file runs (it must be one of the compiled files), any other is sent as it is. The script's output goes to
   a memory stream, and when the process ends (the script's end, `exit`, or a fatal error, which answers
