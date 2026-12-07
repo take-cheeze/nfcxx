@@ -68,6 +68,7 @@ extern bool g_unroll_loops;
 // its address came from.
 extern bool g_local_trace;
 extern bool g_addr_space;  // --addr-space: pointers derived from shared or global objects are accessed in their state space (emit_fn.cpp)
+extern bool g_nc;          // --nc: loads through a kernel's (noalias-ro) pointer parameters are ld.global.nc (needs --addr-space)
 
 // --struct-slots (default; --struct-slots=off turns it off): a struct slot whose every use is a field access, possibly
 // through the address of the slot handed to an inlined function, has a register per field (Fn::plan_struct_slots).
@@ -107,6 +108,10 @@ class FnCtx {
   // the registers that hold a generic address of global memory (a kernel's pointer parameter, offsets of it; see
   // Fn::addr_space): a load or store through one is ld.global or st.global of the converted address
   std::set<std::string> global_regs;
+  // the registers of global_regs made from a kernel's `const T *__restrict__` parameter (the IR's (noalias-ro), addr_space
+  // 'R'): nothing writes that memory during the launch, so a load through one is ld.global.nc, as nvcc's (LDG.E.CONSTANT:
+  // the read-only data cache, and ptxas may move the load across stores)
+  std::set<std::string> nc_regs;
   // [shared-state address] of a generic register in shared_regs, or "" (the access stays generic)
   std::string shared_access(const std::string &areg);
   // the registers that hold a generic address of the frame (a slot, and offsets and casts of it) => the register of the
@@ -119,6 +124,8 @@ class FnCtx {
   std::string local_access(const std::string &areg);
   // ".shared" or ".local" with its converted address in at, or "" with at the generic [areg]
   std::string space_of(const std::string &areg, std::string &at);
+  // space_of for a load: ".global.nc" for a register of nc_regs
+  std::string load_space_of(const std::string &areg, std::string &at);
   // register => the kernel parameter (its PTX name) and byte offset its address is: a byval parameter read in place, by
   // ld.param, instead of through a frame copy (Fn::compile, byval_param_in_place)
   std::map<std::string, std::pair<std::string, long long>> param_addr;

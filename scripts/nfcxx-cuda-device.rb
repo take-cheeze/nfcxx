@@ -501,6 +501,7 @@ class CudaDevicePlan
     inl << "--fmad=on" unless fmad == "0"
     inl << "--fast-math" if fast_math == "1"
     inl << "--checks=off" if device_checks == "0"
+    inl << "--nc=off" if read_only_cache == "0"
     with_span(-> { "pathb-ptx-emit --emit: #{File.basename(@src)} (#{groups_on_disk.size} groups)" }) do
       group do
         # the functions are compiled by NFCXX_EMIT_JOBS threads (default 4); the text does not depend on the count
@@ -555,6 +556,9 @@ class CudaDevicePlan
   def fast_math = env("NFCXX_CUDA_FAST_MATH", "0")
   # NFCXX_CUDA_CHECKS=0: no null-pointer and array-bounds traps in device code (as nvcc's); on by default
   def device_checks = env("NFCXX_CUDA_CHECKS", "1")
+  # NFCXX_CUDA_NC=0: loads through a kernel's `const T *__restrict__` parameters are plain ld.global, not ld.global.nc (the
+  # read-only data cache, as nvcc's); on by default
+  def read_only_cache = env("NFCXX_CUDA_NC", "1")
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -651,6 +655,7 @@ class CudaDevicePlan
     text << "inline #{env("NFCXX_INLINE_DEVICE", "1")}\n"
     text << "promote #{promote_slots}\n" << "unroll #{unroll}\n" << "struct-slots #{struct_slots}\n"
     text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
+    text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")

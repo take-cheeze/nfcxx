@@ -131,6 +131,8 @@ end
 sys_inc = isys.dup
 gnu_opts = []
 cuda_device_opts = cuda_device ? ["--cuda", "--no_exceptions"] : []
+# a device unit's `const T *__restrict__` parameters are marked (noalias-ro): the PTX emitter reads them with ld.global.nc
+ENV["NFCXX_IR_RESTRICT"] = "1" if cuda_device
 # Hosted, or --eh-runtime: the program links EDG's runtime; with per-thread EH state (the eh-tls marker), the EH variables are thread-local
 edg_build = ENV["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : ENV["EDG_BUILD"]
 eh_tls = []
