@@ -1555,6 +1555,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // A call whose result is scalar-only lands here and is copied to its slot, so the slot's address never escapes
   // to the callee (QBE keeps such a slot in a register).
   out << "  (slot \"cres\" long 8 8)\n";
+  // A raw constructor tag for the switch just after its ctag (raw_tag_switch).
+  out << "  (slot \"rtag\" long 8 8)\n";
   if (f.unboxed) out << "  (slot \"ubret\" long 8 8)\n";
   // Reuse tokens (one per constructor size): a dying constructor's cell handed to the next constructor of its size.
   for (int n = 1; n <= 4; ++n) out << "  (slot \"rtok" << n << "\" long 8 8)\n";
@@ -1737,6 +1739,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // A comparison read at once by the switch after it: the switch branches on the comparison's bool (an if) rather
   // than matching the tagged word stored for the slot.
   std::map<const Op *, std::string> fused_bool;
+  // A switch on a raw constructor tag (the ctag just before it, when the switch is the tag's last reader): it
+  // compares the raw case values, and the ctag skips boxing the tag.
+  std::set<const Op *> raw_tag_switch;
   // Within one straight run of ops: the bool register of a slot a fast comparison just set, and the value of a slot
   // a constant just set. A comparison of such a slot with the constant 1 (true) is that bool again.
   std::map<long, std::string> bool_of;
@@ -2468,7 +2473,18 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         refuse("pap of " + tgt.name + " with more captures than parameters not lowered yet");
       std::string dst = reg();
       locp(o.dst, dst);
-      if (o.args.size() >= 1 && o.args.size() <= 3) {
+      if (o.args.empty() && !std::getenv("LEAN_PATHB_NOSHARED_PAP")) {
+        // No captures: one closure per function, shared by every evaluation (made on first use, with a count
+        // that never reaches zero, as for string literals); applying a shared closure leaves it as it is.
+        const std::string gp = reg(), w = reg(), z = reg(), w2 = reg();
+        out << "  (let " << gp << " (ptr long) (offset @\"leanclo_" << o.a << "\" 0))\n";
+        out << "  (let " << w << " long (load long " << gp << "))\n";
+        out << "  (let " << z << " bool (eq long " << w << " (const long 0)))\n";
+        out << "  (if " << z << " (then (eval (call void &\"leanrt_closure_shared\" " << gp << " (const long " << o.a
+            << ") (const long " << tgt.params.size() << ")))))\n";
+        out << "  (let " << w2 << " long (load long " << gp << "))\n";
+        out << "  (store long " << dst << " " << w2 << ")\n";
+      } else if (o.args.size() >= 1 && o.args.size() <= 3) {
         std::vector<std::string> vals;
         vals.reserve(o.args.size());
         for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -2887,7 +2903,32 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         tb << "  (let " << tg << " long (and long " << tp << " (const long 4294967295)))\n";
         const std::string bw = emit_box(tb, reg, tg);
         tb << "  (store long " << dst << " " << bw << ")\n";
-        if (!g_shape_checks) {
+        bool raw = !g_shape_checks && !std::getenv("LEAN_PATHB_NORAWTAG") && idx + 1 < ops.size() &&
+                   ops[idx + 1].kind == Op::Kind::Switch && ops[idx + 1].a == o.dst && o.dst != o.a && o.dst >= 0 &&
+                   o.dst < nloc && idx + 2 < lin.size();
+        if (raw) {
+          // The switch must be the tag's last reader: no arm reads it (the slot may hold other values elsewhere,
+          // the coloring shares slots).
+          const Op &sw_op = ops[idx + 1];
+          auto reads = [&](const std::vector<Op> &arm) { return live_block(arm, lin[idx + 2]).count(o.dst) != 0; };
+          for (const auto &c : sw_op.cases) raw = raw && !reads(c.second);
+          raw = raw && !reads(sw_op.default_ops) && !lin[idx + 2].count(o.dst);
+        }
+        if (raw) {
+          // The tag itself, for the switch just after (its only reader): a scalar's payload, or the header's tag.
+          // It goes to the scratch slot rtag; the ctag's own slot, dead after the switch, gets a scalar.
+          raw_tag_switch.insert(&ops[idx + 1]);
+          out << "  (store long " << dst << " (const long 1))\n";
+          const std::string sv = reg(), pq = reg(), kq = reg(), hq = reg(), tq = reg(), gq = reg();
+          out << "  (if " << odd << " (then\n  (let " << sv << " long (cshr long " << sw << " (const long 1)))\n"
+              << "  (store long $\"rtag\" " << sv << ")\n  ) (else\n";
+          out << "  (let " << pq << " (ptr long) (i2p (ptr long) " << sw << "))\n";
+          out << "  (let " << kq << " (ptr long) (offset " << pq << " 8))\n";
+          out << "  (let " << hq << " long (load long " << kq << "))\n";
+          out << "  (let " << tq << " long (cshr long " << hq << " (const long 32)))\n";
+          out << "  (let " << gq << " long (and long " << tq << " (const long 4294967295)))\n";
+          out << "  (store long $\"rtag\" " << gq << ")\n  ))\n";
+        } else if (!g_shape_checks) {
           // Typed IR takes the tag only of a constructor (the runtime helper panics on anything else): a scalar is
           // its own tag word, a heap value is a constructor cell with the tag in its header, as in Lean's C code.
           const std::string pq = reg(), kq = reg(), hq = reg(), tq = reg(), gq = reg();
@@ -3072,14 +3113,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     } else if (o.kind == Op::Kind::Switch) {
       fused_bool.erase(&o);
       std::string sp = reg(), wv = reg();
-      locp(o.a, sp);
+      const bool sw_raw = raw_tag_switch.count(&o) != 0;
+      if (sw_raw) out << "  (let " << sp << " (ptr long) $\"rtag\")\n";
+      else locp(o.a, sp);
       out << "  (let " << wv << " long (load long " << sp << "))\n";
-      // A known scalar is matched on its tagged word (case K is the word 2K+1): no unboxing.
-      const bool sw_small = o.a >= 0 && o.a < nloc && small[(std::size_t)o.a];
+      // A known scalar is matched on its tagged word (case K is the word 2K+1): no unboxing. A raw tag (the ctag
+      // just before, in rtag) is matched as it is.
+      const bool sw_small = !sw_raw && o.a >= 0 && o.a < nloc && small[(std::size_t)o.a];
       for (const auto &c : o.cases)
         if (c.first < -(1L << 61) || c.first > (1L << 61)) refuse("switch case out of range");
       std::string av = wv;
-      if (!sw_small) {
+      if (!sw_small && !sw_raw) {
         std::string sc = emit_is_scalar(out, reg, wv);
         out << "  (if " << sc << " (then) (else (unreachable)))\n";
         av = emit_unbox(out, reg, wv);
@@ -4096,6 +4140,9 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
         << ir_escape(strings[k]) << "\\000\"))\n";    // The literal's one shared object, made on first use (leanrt_string_lit_shared).
     out << "(global \"leanlit_" << k << "\" long 8 8 (static) (init (scalar 0 long (const long 0))))\n";
   }
+  // The shared capture-free closure of each function (made on first use by a pap with no arguments).
+  for (std::size_t k = 0; k < mod.fns.size(); ++k)
+    out << "(global \"leanclo_" << k << "\" long 8 8 (static) (init (scalar 0 long (const long 0))))\n";
   bool noinline = std::getenv("LEAN_PATHB_NOINLINE") != nullptr;
   std::vector<Fun> colored_fns;
   colored_fns.reserve(mod.fns.size());

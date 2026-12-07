@@ -589,6 +589,14 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   every golden, best of 3, against the lake build: check 1578 vs 1793 ms, print 1030 vs 1252, ast 1237 vs 1353,
   roundtrip 1516 vs 1552; peak RSS on `thread_local_init.ir` 119 MB (Lean 124 MB).
 
+- **Raw-tag switches, shared capture-free closures.** A `ctag` whose only remaining reader is the switch right after
+  it hands the switch the raw tag (a scalar's payload or the header's tag, through the scratch slot `rtag`), so the
+  tag is neither boxed nor compared as a tagged word (`LEAN_PATHB_NORAWTAG=1` turns it off). A `pap` with no
+  captures (a function passed as a value, such as `render` to `List.map`) allocated a closure at every evaluation; it
+  now takes one shared closure per function (`leanclo_K`, made on first use with a count that never reaches zero,
+  like string literals; `LEAN_PATHB_NOSHARED_PAP=1` turns it off). `eval_order_calls.ir` roundtrip 1.48G → 1.42G,
+  check 1.50G → 1.46G.
+
 What remains of the gap to Lean AOT on the checker: the lowered code of the lexer and parser (`lexAtom`,
 `tokenize`, `lexString`, `parseItems`, `parseExpr`: about 0.6G instructions against Lean's 0.3G; every slot write
 still goes through memory and every value is a tagged word), while the runtime side (allocation, freeing, string

@@ -1571,6 +1571,19 @@ static inline __attribute__((always_inline)) Clo *fresh_clo(long fn_id, long ari
   return c;
 }
 
+/* A capture-free closure shared by every evaluation of its pap (the lowered code keeps it in a static slot and makes
+ * it on first use): its count never reaches zero, so it is never freed, and an apply of it takes the shared path. */
+void leanrt_closure_shared(LO *slot, long fn_id, long arity) {
+  Clo *c = calloc(1, sizeof(Clo));  /* kept for the whole run, outside the cell pools */
+  if (!c) leanrt_panic("out of memory");
+  c->h.rc = (int64_t)1 << 60;
+  c->h.kind = LEANRT_CLOSURE;
+  c->fn = fn_id;
+  c->arity = arity;
+  c->ncaps = 0;
+  *slot = (LO)(uintptr_t)c;
+}
+
 LO leanrt_pap1_v(long fn_id, long arity, LO a) {
   Clo *c = fresh_clo(fn_id, arity, 1);
   c->caps[0] = a;
