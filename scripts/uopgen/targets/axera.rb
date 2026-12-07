@@ -764,5 +764,74 @@ module UopGen
       hdr = (qx == qz ? [qx] : [qx, qz]).pack("v*")
       { bytes: hdr, shift_reg: shift_val }
     end
+
+    # Live-operand MatMul scale roles & npu_params (matmul_record_emit.py).
+    def self.matmul_scale_roles(sa, sb, sy)
+      a = f32_round(sa)
+      b = f32_round(sb)
+      y = f32_round(sy)
+      [a, b, y].each { |s| raise Error, "matmul_scale_roles: scale must be positive finite" unless s > 0 && s.finite? }
+      {
+        "1/s_A"       => f32_bits(1.0 / a),
+        "1/s_B"       => f32_bits(1.0 / b),
+        "s_Y"         => f32_bits(y),
+        "s_A*s_B/s_Y" => f32_bits((a * b) / y),
+        "1/s_Y"       => f32_bits(1.0 / y),
+        "s_A/s_Y"     => f32_bits(a / y),
+        "s_B/s_Y"     => f32_bits(b / y)
+      }
+    end
+
+    def self.matmul_retarget_lane(template_bits, old_scales, new_scales)
+      old_roles = matmul_scale_roles(*old_scales)
+      new_roles = matmul_scale_roles(*new_scales)
+      matches = old_roles.select { |_, bits| bits == template_bits }.keys
+      raise Error, "matmul_retarget_lane: template bits 0x#{template_bits.to_s(16)} match no role" if matches.empty?
+      targets = matches.map { |r| new_roles.fetch(r) }.uniq
+      raise Error, "matmul_retarget_lane: ambiguous roles #{matches.join(", ")} disagree" if targets.size > 1
+      targets[0]
+    end
+
+    def self.matmul_zero_point_ok?(old_zp, new_zp) = (old_zp.zero? == new_zp.zero?)
+
+    def self.matmul_npu_params(n_cols, sa, sb, sy, zp_y)
+      raise Error, "matmul_npu_params: n_cols must be positive" unless n_cols > 0
+      padded = ((n_cols + 15) / 16) * 16
+      m = f32_round(f32_round(sa) * f32_round(sb) / f32_round(sy))
+      z = f32_round(zp_y)
+      ((Array.new(n_cols, z) + Array.new(padded - n_cols, 0.0)) +
+       (Array.new(n_cols, m) + Array.new(padded - n_cols, 0.0))).pack("e*").b
+    end
+
+    # Exact degree <= 2 polynomial fit over Rational (reshape_record_emit.py).
+    # Returns [a0, a1, a2] (Rational) for y(x) = a0 + a1*x + a2*x^2, verified against all points.
+    def self.fit_poly_rational(xs, ys)
+      raise Error, "fit_poly_rational: need >= 4 points for degree <= 2 with slack" if xs.size != ys.size || xs.size < 4
+      rx = xs.map { |x| Rational(x) }
+      ry = ys.map { |y| Rational(y) }
+      # Fit through first 3 distinct points via Lagrange interpolation, then verify all points.
+      x0, x1, x2 = rx[0], rx[1], rx[2]
+      y0, y1, y2 = ry[0], ry[1], ry[2]
+      d0 = (x0 - x1) * (x0 - x2)
+      d1 = (x1 - x0) * (x1 - x2)
+      d2 = (x2 - x0) * (x2 - x1)
+      raise Error, "fit_poly_rational: duplicate x" if d0.zero? || d1.zero? || d2.zero?
+
+      a2 = y0 / d0 + y1 / d1 + y2 / d2
+      a1 = -y0 * (x1 + x2) / d0 - y1 * (x0 + x2) / d1 - y2 * (x0 + x1) / d2
+      a0 = y0 * (x1 * x2) / d0 + y1 * (x0 * x2) / d1 + y2 * (x0 * x1) / d2
+      coeffs = [a0, a1, a2]
+
+      rx.each_with_index do |x, i|
+        val = eval_poly_rational(coeffs, x)
+        raise Error, "fit_poly_rational: degree > 2 at index #{i}" unless val == ry[i]
+      end
+      coeffs
+    end
+
+    def self.eval_poly_rational(coeffs, x)
+      rx = Rational(x)
+      coeffs[0] + coeffs[1] * rx + coeffs[2] * rx * rx
+    end
   end
 end

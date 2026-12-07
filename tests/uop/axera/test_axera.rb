@@ -145,4 +145,19 @@ check(div_vals[2][:bits] == 0x3FD55555, "binary_op_values Div")
 q15 = A.binary_q15_header("Add", 0.6, 0.2, 0.3)
 check(q15[:shift_reg] == 13 && q15[:bytes].unpack("v2") == [16_384, 5_461], "binary_q15_header k=2")
 
+# 9. MatMul scale roles, npu_params, and Reshape rational polynomial fit
+new_lane = A.matmul_retarget_lane(A.f32_bits(1.0 / 0.1), [0.1, 0.2, 0.3], [0.25, 0.5, 0.75])
+check(new_lane == A.f32_bits(1.0 / 0.25), "matmul_retarget_lane 1/s_A")
+check_raises("matmul unknown role") { A.matmul_retarget_lane(0x12345678, [0.1, 0.2, 0.3], [0.2, 0.4, 0.6]) }
+check(A.matmul_zero_point_ok?(0, 0) && !A.matmul_zero_point_ok?(0, 1), "matmul_zero_point_ok?")
+mm_p = A.matmul_npu_params(10, 0.1, 0.2, 0.5, 128)
+check(mm_p.bytesize == 16 * 4 * 2, "matmul_npu_params padded to 16")
+
+xs = [40, 44, 56, 60, 64]
+ys = xs.map { |c| 3 * c * c + 5 * c + 7 }
+coeffs = A.fit_poly_rational(xs, ys)
+check(coeffs == [Rational(7), Rational(5), Rational(3)], "fit_poly_rational exact")
+check(A.eval_poly_rational(coeffs, 48) == 3 * 48 * 48 + 5 * 48 + 7, "eval_poly_rational")
+check_raises("degree > 2") { A.fit_poly_rational([1, 2, 3, 4], [1, 8, 27, 64]) }
+
 puts "#{$checks} checks passed"
