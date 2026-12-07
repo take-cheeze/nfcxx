@@ -21,6 +21,8 @@
 #       such as inspect is not kept by default in the closed build);
 #     - SUFFIX_BASES: a suffixed name stays for a reachable base only when the base was read as text (a naming
 #       macro's argument), and for every base once core Ruby holds a "=", "?" or "!" pool string;
+#   unmade_candidates
+#     - UNMADE_ENTRIES: every key of an unmade class's own and singleton tables, reachable or not; a shared key stays;
 #   header
 #     - one MRB_MT_EXCLUDE_<Class>_<presym C name> 1 per listed entry;
 #   ram_candidates
@@ -239,6 +241,13 @@ Dir.mktmpdir('core-native') do |dir|
   suite.check("only unreachable entries of their own class's tables are listed (#{listed.join(', ')})",
               listed == %w[Widget#alias_body_send Widget#dead_send Widget#defined_beside_alias Widget#defined_only
                            Widget#empty? Widget#inspect Widget#size= Widget#spin Widget_singleton#single_only])
+  unmade = CoreNativeCandidates.unmade_candidates(entries, ['Widget'])
+  suite.check("UNMADE_ENTRIES: an unmade class's own and singleton keys are listed, reachable names too (#{unmade.join(', ')})",
+              unmade.include?('Widget#called') && unmade.include?('Widget#live_send') &&
+              unmade.include?('Widget_singleton#single_only') && unmade.include?('Widget#spin'))
+  suite.check('UNMADE_ENTRIES: a key a table of another class shares stays, and no class lists nothing',
+              !unmade.include?('Widget#shared') && CoreNativeCandidates.unmade_candidates(entries, ['Gadget']).empty? &&
+              CoreNativeCandidates.unmade_candidates(entries, []).empty?)
   bang = [{ mt_class: 'Widget', kind: 'SYM_B', cname: 'called', name: 'called!', fn: 'w_called_bang', installed: 'Widget' }]
   suite.check('SUFFIX_BASES: a suffixed entry stays for a reachable base only when the base was read as text',
               names.include?('called') && CoreNativeCandidates.candidates(bang, names, fragments).empty? &&

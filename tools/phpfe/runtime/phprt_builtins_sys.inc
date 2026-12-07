@@ -43,7 +43,17 @@ static const char *ini_default(const char *name) {
       {"display_errors", ""}, {"error_reporting", "22527"}, {"memory_limit", "128M"}, {"precision", "14"},
       {"serialize_precision", "-1"}, {"date.timezone", "UTC"}, {"default_charset", "UTF-8"},
       {"max_execution_time", "0"}, {"log_errors", "1"}, {"html_errors", "0"}, {"zend.assertions", "-1"},
-      {"output_buffering", "0"}, {"short_open_tag", ""}, {"include_path", ".:/usr/share/php"},
+      {"output_buffering", "0"}, {"short_open_tag", "1"},
+      {"highlight.comment", "#FF8000"}, {"highlight.default", "#0000BB"}, {"highlight.html", "#000000"},
+      {"highlight.keyword", "#007700"}, {"highlight.string", "#DD0000"}, {"include_path", ".:/usr/share/php"},
+      /* sessions (phprt_session.inc); session.save_path "" is the system's temporary directory */
+      {"session.save_path", ""}, {"session.name", "PHPSESSID"}, {"session.use_cookies", "1"},
+      {"session.use_only_cookies", "1"}, {"session.use_strict_mode", "0"}, {"session.cookie_lifetime", "0"},
+      {"session.cookie_path", "/"}, {"session.cookie_domain", ""}, {"session.cookie_secure", "0"},
+      {"session.cookie_httponly", "0"}, {"session.cookie_samesite", ""}, {"session.gc_maxlifetime", "1440"},
+      {"session.cache_limiter", "nocache"}, {"session.cache_expire", "180"}, {"session.serialize_handler", "php"},
+      {"session.save_handler", "files"}, {"session.auto_start", "0"}, {"session.sid_length", "32"},
+      {"session.sid_bits_per_character", "4"}, {"session.lazy_write", "1"},
   };
   for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
     if (strcmp(defaults[i][0], name) == 0) return defaults[i][1];
@@ -52,8 +62,78 @@ static const char *ini_default(const char *name) {
 
 static int error_level = 22527; /* E_ALL & ~E_DEPRECATED & ~E_STRICT */
 
+static const char *ini_value(const char *name) {
+  int64_t e = ini ? arr_find_cstr(ini, name) : -1;
+  if (e >= 0) return to_str(&ini->vals[e])->s;
+  const char *d = ini_default(name);
+  return d ? d : "";
+}
+
+static int ini_on(const char *name) {
+  const char *v = ini_value(name);
+  return atoi(v) || !strcasecmp(v, "on") || !strcasecmp(v, "yes") || !strcasecmp(v, "true");
+}
+
 static int sys_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
+    case B_HIGHLIGHT_FILE:
+    case B_SHOW_SOURCE:
+    case B_HIGHLIGHT_STRING:
+    case B_PHP_STRIP_WHITESPACE: {
+      const char *fn = id == B_HIGHLIGHT_FILE   ? "highlight_file"
+                       : id == B_SHOW_SOURCE    ? "show_source"
+                       : id == B_HIGHLIGHT_STRING ? "highlight_string"
+                                                : "php_strip_whitespace";
+      PStr *src;
+      int64_t skip = 0;
+      if (id == B_HIGHLIGHT_STRING) {
+        src = to_str(deref(&args[0]));
+      } else {
+        PStr *p = arg_path(args, 0);
+        FILE *f = fopen(p->s, "rb");
+        struct stat st;
+        if (f && fstat(fileno(f), &st) == 0 && S_ISDIR(st.st_mode)) {
+          fclose(f);
+          f = NULL;
+          errno = EISDIR;
+        }
+        if (!f) {
+          stream_warn(fn, p->s);
+          if (id == B_PHP_STRIP_WHITESPACE) {
+            set_pstr(r, new_str("", 0));
+          } else {
+            warnf("%s(): Failed opening '%s' for highlighting", fn, p->s);
+            set_bool(r, 0);
+          }
+          return 1;
+        }
+        Buf b = {0};
+        char chunk[65536];
+        size_t k;
+        while ((k = fread(chunk, 1, sizeof chunk, f)) > 0) buf_put(&b, chunk, (int64_t)k);
+        fclose(f);
+        src = buf_str(&b);
+        skip = hl_shebang(src->s, src->len);
+      }
+      Buf o = {0};
+      if (id == B_PHP_STRIP_WHITESPACE) {
+        php_strip(&o, src->s + skip, src->len - skip, ini_on("short_open_tag"));
+        set_pstr(r, buf_str(&o));
+        return 1;
+      }
+      const char *colors[5] = {ini_value("highlight.html"), ini_value("highlight.comment"),
+                               ini_value("highlight.default"), ini_value("highlight.string"),
+                               ini_value("highlight.keyword")};
+      php_highlight(&o, src->s + skip, src->len - skip, ini_on("short_open_tag"), colors);
+      PStr *out = buf_str(&o);
+      if (nargs > 1 && phprt_truthy(deref(&args[1]))) {
+        set_pstr(r, out);
+      } else {
+        phprt_out(out->s, out->len);
+        set_bool(r, 1);
+      }
+      return 1;
+    }
     case B_BASENAME: basename_of(r, arg_path(args, 0), nargs > 1 ? arg_path(args, 1) : NULL); return 1;
     case B_DIRNAME: {
       PStr *p = arg_path(args, 0);

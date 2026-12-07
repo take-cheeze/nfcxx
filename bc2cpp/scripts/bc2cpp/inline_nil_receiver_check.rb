@@ -124,7 +124,7 @@ code, err = Bc2cppFixtureRuntime.generate(SRC, dir, core: true, only_owners: OWN
 check.call('no #error in the generated code', !code.include?('#error'))
 CASES.each do |fn, name|
   tripwires = method_code(code, fn).lines.grep(/receiver for inlined/)
-  nil_arm = %r{if \(mrb_nil_p\((\w+)\)\) bc2cpp_nil_receiver_id\(M, \d+(?:, 1, r\d+)?\); /\* CLOSED_WORLD nil-receiver: #{name} \*/ mrb_raise}
+  nil_arm = %r{if \(mrb_nil_p\((\w+)\)\) bc2cpp_nil_receiver_id\(M, \d+(?:, 1, r\d+)?\); /\* CLOSED_WORLD nil-receiver: #{name} \*/ (?:mrb_raise|bc2cpp_raise_TypeError)\(}
   check.call("#{fn}: each inline loop tests nil ahead of its tripwire",
              !tripwires.empty? && tripwires.all? { |line| line.match?(nil_arm) })
 end
@@ -133,16 +133,24 @@ check.call('InrBox_fold: the nil arm of an inlined inject(0) passes its argument
            method_code(code, 'InrBox_fold').match?(/bc2cpp_nil_receiver_id\(M, \d+, 1, r\d+\)/))
 check.call('COLD_RAISE: the nil-receiver and nomethod helpers are noreturn',
            code.include?(cold) && !code.include?('BC2CPP_NOIPA static mrb_value bc2cpp_nil_receiver'))
+raise_lit = 'bc2cpp_raise_TypeError(M, "bc2cpp: expected Array receiver for inlined #each");'
+check.call('RAISE_LIT: a tripwire calls the cold TypeError helper with its message',
+           method_code(code, 'InrBox_each_sum').include?(raise_lit) &&
+             code.include?("[[noreturn, gnu::cold, gnu::noinline, maybe_unused]] static void bc2cpp_raise_TypeError(mrb_state* M, const char* msg) {\n" \
+                           "  mrb_raise(M, mrb_exc_get_id(M, mrb_intern_lit(M, \"TypeError\")), msg);\n}"))
+off_keys = %w[BC2CPP_NIL_RECEIVER_ID BC2CPP_COLD_NORETURN BC2CPP_RAISE_LIT]
 off_code, = Dir.mktmpdir('bc2cpp-inline-nil-off') do |off_dir|
-  saved = ENV.to_h.slice('BC2CPP_NIL_RECEIVER_ID', 'BC2CPP_COLD_NORETURN')
-  ENV['BC2CPP_NIL_RECEIVER_ID'] = '0'
-  ENV['BC2CPP_COLD_NORETURN'] = '0'
+  saved = ENV.to_h.slice(*off_keys)
+  off_keys.each { |k| ENV[k] = '0' }
   begin
     Bc2cppFixtureRuntime.generate(SRC, off_dir, core: true, only_owners: OWNERS)
   ensure
-    %w[BC2CPP_NIL_RECEIVER_ID BC2CPP_COLD_NORETURN].each { |k| saved.key?(k) ? ENV[k] = saved[k] : ENV.delete(k) }
+    off_keys.each { |k| saved.key?(k) ? ENV[k] = saved[k] : ENV.delete(k) }
   end
 end
+check.call('BC2CPP_RAISE_LIT=0: the tripwire raises inline',
+           method_code(off_code.to_s, 'InrBox_each_sum').match?(/ mrb_raise\(M, mrb_exc_get_id\(M, [^;]*\), "bc2cpp: expected Array receiver for inlined #each"\);/) &&
+             !off_code.to_s.include?('bc2cpp_raise_TypeError('))
 check.call('BC2CPP_NIL_RECEIVER_ID=0 BC2CPP_COLD_NORETURN=0: the receiver and the returning head come back',
            method_code(off_code.to_s, 'InrBox_each_sum').match?(/if \(mrb_nil_p\((\w+)\)\) bc2cpp_nil_receiver\(M, \1, \d+\);/) &&
              !off_code.to_s.include?('bc2cpp_nil_receiver_id(M, ') &&
