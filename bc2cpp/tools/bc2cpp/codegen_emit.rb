@@ -1126,6 +1126,7 @@ class CodeGen
   # The writer's statements, storing `arg` through +field+ (an lvalue of the field's C type).
   def writer_impl_body(owner, ivar, type, field)
     ops = TYPE_OPS.fetch(type)
+    outlined = type == :value && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
     # NILABLE_EMBED_SUPPORT: a tagged field stores through its setter helper;
     # the check below still runs first, so a refused value leaves the field
     # unchanged and the assigned value (not the field) is returned.
@@ -1133,10 +1134,15 @@ class CodeGen
       if NULLABLE_TYPES.include?(type)
         "  bc2cpp_fixnum_or_nil_set(&#{field}, arg);\n"
       elsif type == :value
-        keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
-        "  #{keep}\n" \
-          "  #{field} = arg;\n" \
-          "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
+        # EMBED_STORE_OUTLINED: SETIV's shared store (its keep of an immediate old value is a tag test), returning arg.
+        if outlined
+          "  return bc2cpp_embed_store_unfrozen(M, self, &#{field}, arg);\n"
+        else
+          keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
+          "  #{keep}\n" \
+            "  #{field} = arg;\n" \
+            "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
+        end
       else
         "  #{field} = #{ops[:unbox]}(arg);\n"
       end
@@ -1152,7 +1158,7 @@ class CodeGen
     writer_frozen_check = if ENV['BC2CPP_WRITER_FROZEN_FREE'] == '0' then 'mrb_check_frozen(M, mrb_obj_ptr(self));'
                           else embedded_store_frozen_check('self') || '/* FROZEN_FREE */'
                           end
-    "  #{writer_frozen_check}\n  #{guard}\n#{store}  #{guard}\n  return arg;\n"
+    "  #{writer_frozen_check}\n  #{guard}\n#{store}  #{guard}\n#{'  return arg;' + "\n" unless outlined}"
   end
 
   # SHARED_WRITER (BC2CPP_SHARED_WRITER=0 turns it off): synthesized writers whose bodies are the same text but for

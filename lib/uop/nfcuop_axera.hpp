@@ -91,4 +91,40 @@ std::vector<uint8_t> axera_short_unit_decode(const std::vector<uint8_t>& stream)
 // native envelope (short_unit_codec.py: encode).
 std::vector<uint8_t> axera_short_unit_encode(const std::vector<uint8_t>& raw);
 
+// Parsed FlatBuffers segment from an AX650 MCode blob (mcode.py: segments / tail_tables).
+struct AxeraMCodeSegment {
+  size_t offset = 0;
+  size_t length = 0;            // 8 * words (field 2)
+  bool compressed = false;      // field 5 present
+  size_t compressed_len = 0;    // field 5 value (token stream length)
+};
+
+struct AxeraMCodeManifest {
+  size_t header_bytes = 0;
+  size_t tail_vector = 0;
+  size_t tail_padding = 0;
+  std::vector<AxeraMCodeSegment> segments;  // in stream order
+};
+
+// Parses the FlatBuffers tail-table manifest of an AX650 MCode blob. Throws Error on invalid layout.
+AxeraMCodeManifest axera_mcode_parse_manifest(const std::vector<uint8_t>& mcode);
+
+// Validates structural manifest & compressed-segment invariants (empty = valid).
+std::vector<std::string> axera_mcode_check_manifest(const std::vector<uint8_t>& mcode);
+
+// Mutable builder for AX650 MCode instruction records (mcode_builder.py: MCodeProgram).
+class AxeraMCodeProgram {
+ public:
+  AxeraMCodeProgram& verb(uint8_t verb, uint8_t field, uint8_t bank, const std::vector<uint8_t>& operand);
+  AxeraMCodeProgram& short_unit(int prefix_width, const std::vector<uint8_t>& payload,
+                                uint8_t tag, uint8_t reg, const std::vector<uint8_t>& extra = {});
+  AxeraMCodeProgram& bare(uint8_t tag, uint8_t reg);
+  AxeraMCodeProgram& raw(uint8_t byte);
+  std::vector<uint8_t> encode() const;
+  size_t record_count() const { return bytes_.size(); }
+
+ private:
+  std::vector<std::vector<uint8_t>> bytes_;
+};
+
 }  // namespace nfcuop
