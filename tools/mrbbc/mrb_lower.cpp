@@ -3242,7 +3242,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block, partition, sort_by!, max_by and min_by with a block, and Hash#each_pair (mrbbc_blk_misc)
-  const int blk_misc = (has_blk && k == 0 && !dispatch)
+  const bool zip_fallback = name == "zip";
+  const int blk_misc = (has_blk && k == 0 && (!dispatch || zip_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
          n <= 1 && name == "reduce" ? kBReduce :
@@ -3262,7 +3263,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (rectangular), dig, Array#at, Hash#except, slice (a Hash's keys, or an Array's or a String's []), values_at, !~,
   // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines and ceil
   // (mrbbc_send_more)
-  const int send_more = (!has_blk && k == 0 && !dispatch)
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
