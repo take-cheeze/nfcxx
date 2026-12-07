@@ -47,21 +47,28 @@ ref() { "$php" -n $exts -d error_reporting=22527 -d display_errors=0 -d log_erro
 
 fail=0
 n=0
-for f in "$dir"/run/*.php; do
-  base=$(basename "$f" .php)
-  if ! "$root/scripts/php-build.sh" "$f" -o "$work/$base" 2> "$work/$base.err"; then
-    echo "FAIL $base: $(head -3 "$work/$base.err")"
-    fail=1
-    continue
-  fi
-  n=$((n + 1))
-  (cd "$dir/run" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
-  (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
-  if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
-    echo "FAIL $base: status $gs (php $ws)"
-    diff -a "$work/$base.want" "$work/$base.got" | head -10
-    fail=1
-  fi
+# run/*.php, built as is and with --unbox (scalar local variables in registers): the output must be php's both times.
+nu=0
+for mode in plain unbox; do
+  flags=
+  [ "$mode" = unbox ] && flags=--unbox
+  for f in "$dir"/run/*.php; do
+    base=$(basename "$f" .php)
+    [ "$mode" = unbox ] && base=${base}_unbox
+    if ! "$root/scripts/php-build.sh" "$f" $flags -o "$work/$base" 2> "$work/$base.err"; then
+      echo "FAIL $base: $(head -3 "$work/$base.err")"
+      fail=1
+      continue
+    fi
+    if [ "$mode" = unbox ]; then nu=$((nu + 1)); else n=$((n + 1)); fi
+    (cd "$dir/run" && "$work/$base" > "$work/$base.got" 2> /dev/null); gs=$?
+    (cd "$dir/run" && ref "$f" > "$work/$base.want" 2> /dev/null); ws=$?
+    if [ "$gs" -ne "$ws" ] || ! cmp -s "$work/$base.want" "$work/$base.got"; then
+      echo "FAIL $base: status $gs (php $ws)"
+      diff -a "$work/$base.want" "$work/$base.got" | head -10
+      fail=1
+    fi
+  done
 done
 
 # progs/NAME/main.php: a program of several files (include, autoloading), every *.php under progs/NAME compiled in.
@@ -211,4 +218,4 @@ if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nt type checks, $nd driver checks"
+echo "phpfe: $n programs print what php prints ($nu with --unbox), $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nt type checks, $nd driver checks"

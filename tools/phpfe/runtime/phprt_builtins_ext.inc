@@ -2122,8 +2122,6 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       }
       return 1;
     }
-    default:
-      if (openssl_builtin(id, r, args, nargs) || password_builtin(id, r, args, nargs)) return 1;
-      return phprt_reflect_builtin(id, r, args, nargs);
+    default: return 0;  /* the next dispatcher of builtin_chain (phprt.c) */
   }
 }
