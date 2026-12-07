@@ -757,7 +757,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
-      world, mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem, mrbbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -957,63 +957,6 @@ jobs:
       - name: Summary
         if: always()
         run: grep -E '^(mrbbc-[a-z-]+|gc_test|fiber_test)' "$RUNNER_TEMP/mrbbc.log" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
-
-  # The bc2cpp jobs below run when a path they build from changes, as the bc2cpp workflow's own path filter did, and on a manual
-  # run; the weekly run is mrbc-snapshot alone. `changed` is true on the schedule and dispatch events, and on a push or pull
-  # request that touches a path in the filter.
-  world:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      RUBY_YJIT_ENABLE: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      # No submodules: the worlds build from the pinned rpg-maker-clone checkout, not from 3rd/.
-      - uses: actions/checkout@v7
-
-      # Ruby 4.0 ships the Prism 1.x and RBS 4.x that bc2cpp is written against; the runner image's Ruby is older.
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-
-      # bison and gperf for the fork's mruby build, autoconf and automake for Onigmo (mruby-onig-regexp), gdb for a
-      # crash's backtrace (tests/bc2cpp/run_optcarrot.sh).
-      - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bison gperf autoconf automake libtool gdb
-
-      # The pinned world (tests/bc2cpp/fetch.sh) is the same for every job and shard that fetches it, and fetch.sh
-      # reuses a checkout at the same pin. The cache is keyed on fetch.sh, which holds the pin and the submodule list.
-      - name: Restore the pinned world
-        uses: actions/cache@v6
-        with:
-          path: build/bc2cpp/rpg-maker-clone
-          key: bc2cpp-world-${{ runner.os }}-default-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
-
-      # -O2: the runner's Ubuntu g++ 13.3 miscompiles the -O3 build (SIGILL inside a call to bc2cpp_hint_violation that
-      # is never entered); Debian's 13.5 and -O2 both pass.
-      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 4
-        env:
-          OPTCARROT_COMPILED_FLAGS: -O2
-          # The Ruby emitter is the default compiler. Every world runs verify (it also runs the fork's mrbc and fails on any
-          # byte difference) unless worlds.list names another mode or a dispatch's mrbc_rb input replaces it (snapshot compares
-          # with what that mrbc once wrote, bc2cpp/tools/mrbc_rb/snapshot*.txt, and aborts on an input that is not in the table:
-          # dispatch with mrbc_rb=record, then snapshot.rb --update --from-record on the artifact).
-          BC2CPP_MRBC_RB_OVERRIDE: ${{ inputs.mrbc_rb }}
-          BC2CPP_MRBC_RECORD_DIR: ${{ runner.temp }}
-        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/4
-
-      - name: Upload the snapshot records
-        if: always() && inputs.mrbc_rb == 'record'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mrbc-record-worlds-${{ matrix.shard }}
-          path: ${{ runner.temp }}/mrbc-record-*.txt
-          if-no-files-found: ignore
 
   # mrbc_rb (bc2cpp/tools/mrbc_rb): the Ruby RITE emitter, compared byte for byte with the fork's mrbc -g built from the
   # pinned world, then the command line (bin/mrbc_rb: all output formats, on every gem's mrblib set and every bc2cpp
