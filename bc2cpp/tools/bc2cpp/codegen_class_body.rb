@@ -566,7 +566,8 @@ class CodeGen
     # the strict flag: a compiled call enters it without a frame (bc2cpp_yield_argv), anything else through the thunk.
     # Env: no self, the entry, the flag word; Bc2cppBlock::proc() makes the heap proc, so no new heap-proc site is counted.
     glue = "  {\n    mrb_value bc2cpp_free_env[] = { mrb_nil_value(), " \
-           "mrb_int_value(M, static_cast<mrb_int>(reinterpret_cast<uintptr_t>(&#{fn_name}_direct))), mrb_int_value(M, 0) };\n" \
+           "mrb_int_value(M, static_cast<mrb_int>(reinterpret_cast<uintptr_t>(&#{fn_name}_direct))), " \
+           "mrb_int_value(M, #{strict_arity_bits("#{fn_name}_direct")}) };\n" \
            "    Bc2cppBlock bc2cpp_free_block(M, 3, bc2cpp_free_env);\n" \
            "    struct RProc* bc2cpp_free_lambda = mrb_proc_ptr(bc2cpp_free_block.proc());\n" \
            "    bc2cpp_free_lambda->flags |= MRB_PROC_STRICT;\n    r#{insn.reg} = mrb_obj_value(bc2cpp_free_lambda);\n  }\n"

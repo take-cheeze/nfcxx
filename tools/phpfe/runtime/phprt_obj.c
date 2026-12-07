@@ -2578,6 +2578,7 @@ void phprt_shutdown(void) {
   }
   while (next < ndtor_objs) destruct(dtor_objs[next++]);
   phprt_ob_end_all();
+  phprt_session_shutdown();
 }
 
 static void m_exc_tostring(PV *ret, PV *args, int nargs, PObj *self, PClass *called);
@@ -2586,6 +2587,7 @@ static void uncaught(PObj *o) {
   if (phprt_user_exception(o)) {
     phprt_shutdown_functions();
     phprt_ob_end_all();
+    phprt_session_shutdown();
     fflush(stdout);
     exit(255);
   }
@@ -2603,6 +2605,7 @@ static void uncaught(PObj *o) {
   /* php runs the shutdown functions after a fatal error, but no destructor */
   phprt_shutdown_functions();
   phprt_ob_end_all();
+  phprt_session_shutdown();
   fflush(stdout);
   exit(255);
 }

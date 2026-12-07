@@ -1025,8 +1025,9 @@ jobs:
     needs: bc2cpp-changes
     if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
-    # Native integration plus the full emitter oracle suite: main runs take about 34 minutes, and a PR run on a slow
-    # runner was cancelled at 45 (its other jobs took about half as long again as on main).
+    # Native integration plus the full emitter oracle suite: main runs took about 34 minutes, and a PR run on a slow
+    # runner was cancelled at 45, then at 60 (its other jobs took about half as long again as on main). Most of the native
+    # tests' time was compiling the runtime for every program; it is now compiled once per flag set (MrbbcRuntimeCache).
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -1044,6 +1045,16 @@ jobs:
 
       - name: Self compilation artifacts and registration
         run: bundle exec ruby tests/bc2cpp/self_compile.rb
+
+      # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
+      # set and kept between runs. The key changes with any runtime file; the objects' own names hash the compiler, the flags
+      # and the sources, so an object restored for other sources is never linked.
+      - name: Restore the mrbbc runtime objects
+        uses: actions/cache@v6
+        with:
+          path: build/mrbbc/rt-cache
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
 
       - name: mrbbc backend lowering and runtime
         run: |

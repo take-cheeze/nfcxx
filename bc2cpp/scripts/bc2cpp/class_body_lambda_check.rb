@@ -78,8 +78,9 @@ suite.compile(FREE) do |ireps, root|
               code.include?("&#{fn}_direct") && code.include?('bc2cpp_free_lambda->flags |= MRB_PROC_STRICT;') &&
               !code.include?('mrb_proc_new_cfunc'))
   entry = code[/static mrb_value #{fn}_direct\(.*?\n\}\n/m].to_s
-  suite.check('the entry checks the strict arity and reads no env slot but the nil self',
-              entry.include?('if (bc2cpp_strict && bc2cpp_argc != 1) mrb_argnum_error(M, bc2cpp_argc, 1, 1);') &&
+  # STRICT_ARITY_FLAG: the thunk checks the count from the flag word, (1 + 1) << 4.
+  suite.check('the flag word carries the strict arity and the entry reads no env slot but the nil self',
+              code.include?("&#{fn}_direct))), mrb_int_value(M, 32) };") && !entry.include?('mrb_argnum_error') &&
               !entry.include?('stack[1]') && !entry.include?('mrb_proc_cfunc_env_get'))
   suite.check('the constant is set to the lambda value',
               code.include?('mrb_const_set(M, mrb_obj_value(bc2cpp_owner_class_0(M)), mrb_intern_cstr(M, "SCALE"), r1);'))

@@ -2485,6 +2485,12 @@ BC2CPP_MAIN = lambda do
     // The last env slot of a direct-entry block: bit 0 YIELD_FREE (ADR 0283), bit 1 the BLOCK_SELF_WORLD check.
     static const mrb_int BC2CPP_BLOCK_YIELD_FREE = 1;
     static const mrb_int BC2CPP_BLOCK_SELF_CHECK = 2;
+    // STRICT_ARITY_FLAG: bits 4..15 of the flag word are 1 + the mandatory count of an entry that leaves the strict
+    // (lambda) arity check to its caller; only this thunk and bc2cpp_yield_argv call an entry with strict possibly true.
+    [[gnu::noinline]] static void bc2cpp_block_strict_arity(mrb_state* M, const struct REnv* e, mrb_int argc) {
+      const mrb_int a = (mrb_integer(e->stack[MRB_ENV_LEN(e) - 1]) >> 4) & 0xfff;
+      if (a && argc != a - 1) mrb_argnum_error(M, argc, a - 1, a - 1);
+    }
     inline mrb_value bc2cpp_block_thunk(mrb_state* M, mrb_value self) {
       const struct RProc* p = M->c->ci->proc;
       const struct REnv* e = MRB_PROC_ENV(p);
@@ -2496,11 +2502,13 @@ BC2CPP_MAIN = lambda do
         mrb_value args[8];
         const mrb_int n = ci->n;
         for (mrb_int i = 0; i < n; ++i) args[i] = ci->stack[1 + i];
+        if (MRB_PROC_STRICT_P(p)) bc2cpp_block_strict_arity(M, e, n);
         return bc2cpp_block_entry(MRB_PROC_ENV(p))(M, MRB_PROC_ENV(p), MRB_PROC_STRICT_P(p), n, args);
       }
       mrb_value* argv;
       mrb_int argc;
       mrb_get_args(M, "*", &argv, &argc);
+      if (MRB_PROC_STRICT_P(p)) bc2cpp_block_strict_arity(M, e, argc);
       return bc2cpp_block_entry(MRB_PROC_ENV(p))(M, MRB_PROC_ENV(p), MRB_PROC_STRICT_P(p), argc, argv);
     }
     // The one place a compiled block site makes a heap RProc (an escaping block; Bc2cppBlock::proc is the lazy form).
@@ -2795,13 +2803,14 @@ BC2CPP_MAIN = lambda do
       }
       return false;
     }
-    // bc2cpp_yield_foreign, minus the frame when `blk` is a compiled block with a direct entry (a lambda's entry checks
-    // its arity, as the thunk's does). The arena is restored and the result protected as mrb_yield_with_class does.
+    // bc2cpp_yield_foreign, minus the frame when `blk` is a compiled block with a direct entry (a lambda's arity is checked
+    // here or by its entry, as in the thunk). The arena is restored and the result protected as mrb_yield_with_class does.
     static inline mrb_value bc2cpp_yield_argv(mrb_state* M, mrb_value blk, mrb_int argc, const mrb_value* argv) {
       if (mrb_type(blk) == MRB_TT_PROC) {
         struct RProc* p = mrb_proc_ptr(blk);
         if (bc2cpp_compiled_block_p(p)) {
           struct REnv* e = MRB_PROC_ENV(p);
+          if (MRB_PROC_STRICT_P(p)) bc2cpp_block_strict_arity(M, e, argc);
           int ai = mrb_gc_arena_save(M);
           return bc2cpp_arena_keep(M, ai, bc2cpp_block_entry(e)(M, e, MRB_PROC_STRICT_P(p), argc, argv));
         }
