@@ -52,7 +52,8 @@ private:
   int refs = 1;
 };
 
-// what the host keeps (not script properties: a namespace variable of a smart pointer type is left out)
+// what the host keeps (not global properties: a namespace variable of a smart pointer type is a pair of property accessors,
+// smartptrs2.cpp)
 inline std::shared_ptr<Node> held;
 inline nfcasbind::ref_ptr<Node> kept;
 inline std::vector<std::shared_ptr<Node>> stock;
@@ -83,10 +84,10 @@ inline void unkeep() { kept.reset(); }
 inline std::unique_ptr<Node> fresh(const std::string &n) { return std::make_unique<Node>(n); }
 inline std::unique_ptr<Node> no_fresh() { return nullptr; }
 inline void sink(std::unique_ptr<Node> p) { (void)p; }
-// also left out: a weak_ptr, a non-const reference to a shared_ptr, an optional of one, a std::array of them
+// also left out: a weak_ptr, a non-const reference to a shared_ptr, an optional of a unique_ptr, a std::array of them
 inline void watch(std::weak_ptr<Node> p) { (void)p; }
 inline void reseat(std::shared_ptr<Node> &p) { p.reset(); }
-inline std::optional<std::shared_ptr<Node>> maybe() { return std::nullopt; }
+inline std::optional<std::unique_ptr<Node>> maybe() { return std::nullopt; }
 inline std::array<std::shared_ptr<Node>, 1> one() { return {}; }
 
 // callbacks
