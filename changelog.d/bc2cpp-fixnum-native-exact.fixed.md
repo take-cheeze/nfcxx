@@ -1,0 +1,1 @@
+- bc2cpp: the Fixnum return proof takes a native result as a Fixnum only on a `:fixnum` fact, never on an `:integer` one (which may be a heap Integer).
