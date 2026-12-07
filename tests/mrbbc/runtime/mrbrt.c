@@ -253,7 +253,7 @@ static int lazy_value(const MV *v);
 static void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
 static void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
 static void lazy_of(MV *dst, const MV *recv);
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE };
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE };
 static void count_set(unsigned char table[256], const MStr *set);
 static long utf8_span(const char *p, long len);
 static int64_t utf8_decode(const unsigned char *p, long n, long *pos);
@@ -4083,6 +4083,39 @@ static int stdout_redirect(MV *argv, long argc, const char *name) {
   if (id < 0) no_method(name, &argv[0]);
   mrbbc_user_call(id, &ret, argv, &nil, argc);
   return 1;
+}
+
+/* Kernel#warn of the arguments argv[1..n] (argv[0] is self, not printed): writes each to $stderr (or stderr). */
+void mrbbc_kernel_warn(MV *argv, long n) {
+  Buf b = BUF_INIT;
+  MIvar *g = gvar_find("$stderr");
+  FILE *out = stderr;
+  long i;
+  if (g != NULL && host_stream_fd(&g->val) != 2) {
+    int fd = host_stream_fd(&g->val);
+    if (fd == 1) out = stdout;
+    else {
+      MV ret, nil = nil_value();
+      int id;
+      argv[0] = g->val;
+      if (fd >= 0) {
+        stream_send(&ret, fd, argv, n, "puts");
+        return;
+      }
+      id = user_method(&argv[0], "puts", n);
+      if (id < 0) no_method("puts", &argv[0]);
+      mrbbc_user_call(id, &ret, argv, &nil, n);
+      return;
+    }
+  }
+  for (i = 1; i <= n; i++) {
+    if (!puts_value(&b, &argv[i])) {
+      buf_release(&b);
+      mrbbc_raise("NotImplementedError", "warn of this value is not lowered yet");
+    }
+  }
+  if (b.n > 0) fwrite(b.p, 1, b.n, out);
+  buf_release(&b);
 }
 
 /* Kernel#puts of the arguments argv[1..n] (argv[0] is self, not printed). Each argument is written by puts_value; an object
@@ -11046,6 +11079,138 @@ static void ary_take_while(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Array#drop_while { |x| ... }: skips elements while block is truthy, returns the rest */
+static void ary_drop_while(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 6);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = new_ary_value(0);
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[5] = ary_of(&roots[0])->items[i];
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
+      long j;
+      for (j = i; j < ary_of(&roots[0])->len; j++) {
+        MV elem = ary_of(&roots[0])->items[j];
+        mrbbc_ary_push(&roots[2], &elem);
+      }
+      break;
+    }
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#slice_when { |a, b| ... }: splits between adjacent elements where the block is truthy */
+static void ary_slice_when(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[9];
+  MrbbcGCFrame frame;
+  long i, n;
+  if (tag_of(blk) != MRBBC_BLK) {
+    if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("NotImplementedError", "blockless Array iteration is not lowered yet");
+    mrbbc_raise("NotImplementedError", "Symbol block with two arguments is not lowered yet");
+  }
+  mrbbc_gc_enter(&frame, roots, 9);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = new_ary_value(0); /* out */
+  n = ary_of(&roots[0])->len;
+  if (n > 0) {
+    roots[3] = new_ary_value(1); /* current slice */
+    roots[4] = ary_of(&roots[0])->items[0];
+    mrbbc_ary_push(&roots[3], &roots[4]);
+    for (i = 1; i < n; i++) {
+      roots[7] = ary_of(&roots[0])->items[i - 1];
+      roots[8] = ary_of(&roots[0])->items[i];
+      mrbbc_yield(&roots[5], &roots[1], &roots[6], 2);
+      if (mrbbc_unwinding()) break;
+      if (tag_of(&roots[5]) != MRBBC_NIL && tag_of(&roots[5]) != MRBBC_FALSE) {
+        mrbbc_ary_push(&roots[2], &roots[3]);
+        roots[3] = new_ary_value(1);
+      }
+      roots[4] = ary_of(&roots[0])->items[i];
+      mrbbc_ary_push(&roots[3], &roots[4]);
+    }
+    if (!mrbbc_unwinding()) mrbbc_ary_push(&roots[2], &roots[3]);
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* Array#chunk { |x| ... }: groups consecutive elements with == block values; nil and :_separator drop, :_alone isolates */
+static void ary_chunk(MV *dst, const MV *recv, const MV *blk) {
+  MV roots[10];
+  MrbbcGCFrame frame;
+  long i;
+  int has_group = 0;
+  mrbbc_gc_enter(&frame, roots, 10);
+  roots[0] = *recv;
+  roots[1] = *blk;
+  roots[2] = new_ary_value(0); /* out */
+  /* roots[3] = cur_key, roots[4] = cur_items, roots[5] = pair */
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    roots[9] = ary_of(&roots[0])->items[i];
+    mrbbc_yield(&roots[6], &roots[1], &roots[8], 1);
+    if (mrbbc_unwinding()) break;
+    if (tag_of(&roots[6]) == MRBBC_NIL ||
+        (tag_of(&roots[6]) == MRBBC_SYM && strcmp(sym_of(&roots[6]), "_separator") == 0)) {
+      if (has_group) {
+        roots[5] = new_ary_value(2);
+        mrbbc_ary_push(&roots[5], &roots[3]);
+        mrbbc_ary_push(&roots[5], &roots[4]);
+        mrbbc_ary_push(&roots[2], &roots[5]);
+        has_group = 0;
+      }
+      continue;
+    }
+    if (tag_of(&roots[6]) == MRBBC_SYM && strcmp(sym_of(&roots[6]), "_alone") == 0) {
+      if (has_group) {
+        roots[5] = new_ary_value(2);
+        mrbbc_ary_push(&roots[5], &roots[3]);
+        mrbbc_ary_push(&roots[5], &roots[4]);
+        mrbbc_ary_push(&roots[2], &roots[5]);
+        has_group = 0;
+      }
+      roots[7] = new_ary_value(1);
+      roots[9] = ary_of(&roots[0])->items[i];
+      mrbbc_ary_push(&roots[7], &roots[9]);
+      roots[5] = new_ary_value(2);
+      mrbbc_ary_push(&roots[5], &roots[6]);
+      mrbbc_ary_push(&roots[5], &roots[7]);
+      mrbbc_ary_push(&roots[2], &roots[5]);
+      continue;
+    }
+    if (has_group && value_eq(&roots[3], &roots[6])) {
+      roots[9] = ary_of(&roots[0])->items[i];
+      mrbbc_ary_push(&roots[4], &roots[9]);
+    } else {
+      if (has_group) {
+        roots[5] = new_ary_value(2);
+        mrbbc_ary_push(&roots[5], &roots[3]);
+        mrbbc_ary_push(&roots[5], &roots[4]);
+        mrbbc_ary_push(&roots[2], &roots[5]);
+      }
+      roots[3] = roots[6];
+      roots[4] = new_ary_value(1);
+      roots[9] = ary_of(&roots[0])->items[i];
+      mrbbc_ary_push(&roots[4], &roots[9]);
+      has_group = 1;
+    }
+  }
+  if (!mrbbc_unwinding() && has_group) {
+    roots[5] = new_ary_value(2);
+    mrbbc_ary_push(&roots[5], &roots[3]);
+    mrbbc_ary_push(&roots[5], &roots[4]);
+    mrbbc_ary_push(&roots[2], &roots[5]);
+  }
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
@@ -11055,7 +11220,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
      * run it */
     int op = method == MRBBC_I_MAP ? LZ_MAP : method == MRBBC_I_SELECT || method == MRBBC_I_FILTER ? LZ_SELECT :
              method == MRBBC_I_REJECT ? LZ_REJECT : method == MRBBC_I_FILTER_MAP ? LZ_FILTER_MAP :
-             method == MRBBC_I_TAKE_WHILE ? LZ_TAKE_WHILE : -1;
+             method == MRBBC_I_TAKE_WHILE ? LZ_TAKE_WHILE : method == MRBBC_I_DROP_WHILE ? LZ_DROP_WHILE : -1;
     if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("ArgumentError", "tried to call lazy map without a block");
     if (op >= 0) {
       lazy_add(dst, recv, op, blk);
@@ -11109,7 +11274,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_FILTER ? "filter" : method == MRBBC_I_FLAT_MAP ? "flat_map" : method == MRBBC_I_FILTER_MAP ? "filter_map" :
                      method == MRBBC_I_ANY ? "any?" : method == MRBBC_I_GROUP_BY ? "group_by" :
                      method == MRBBC_I_TRANSFORM_VALUES ? "transform_values" : method == MRBBC_I_TO_H ? "to_h" :
-                     method == MRBBC_I_ALL ? "all?" : method == MRBBC_I_TAKE_WHILE ? "take_while" : method == MRBBC_I_EACH_KEY ? "each_key" : method == MRBBC_I_EACH_VALUE ? "each_value" : method == MRBBC_I_EACH_INDEX ? "each_index" :
+                     method == MRBBC_I_ALL ? "all?" : method == MRBBC_I_TAKE_WHILE ? "take_while" : method == MRBBC_I_DROP_WHILE ? "drop_while" :
+                     method == MRBBC_I_SLICE_WHEN ? "slice_when" : method == MRBBC_I_CHUNK ? "chunk" :
+                     method == MRBBC_I_EACH_KEY ? "each_key" : method == MRBBC_I_EACH_VALUE ? "each_value" : method == MRBBC_I_EACH_INDEX ? "each_index" :
                      method == MRBBC_I_DETECT ? "detect" : method == MRBBC_I_FIND_ALL ? "find_all" : method == MRBBC_I_TRANSFORM_KEYS ? "transform_keys" :
                      chars ? "each_char" : "each_byte";
   if (is_set(recv)) {
@@ -11155,7 +11322,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     mrbbc_raise("TypeError", message);
   }
   if (method == MRBBC_I_MAP || method == MRBBC_I_EACH || method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP ||
-      method == MRBBC_I_ANY || method == MRBBC_I_ALL || method == MRBBC_I_TAKE_WHILE) {
+      method == MRBBC_I_ANY || method == MRBBC_I_ALL || method == MRBBC_I_TAKE_WHILE || method == MRBBC_I_DROP_WHILE ||
+      method == MRBBC_I_CHUNK) {
     MV sp[3];
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 3);
@@ -11271,6 +11439,18 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     ary_take_while(dst, recv, blk);
     return;
   }
+  if (method == MRBBC_I_DROP_WHILE && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+    ary_drop_while(dst, recv, blk);
+    return;
+  }
+  if (method == MRBBC_I_SLICE_WHEN && tag_of(recv) == MRBBC_ARY) {
+    ary_slice_when(dst, recv, blk);
+    return;
+  }
+  if (method == MRBBC_I_CHUNK && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+    ary_chunk(dst, recv, blk);
+    return;
+  }
   if (method == MRBBC_I_ALL && tag_of(recv) == MRBBC_ARY && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     ary_all(dst, recv, blk);
     return;
@@ -11283,7 +11463,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     hash_transform_values(dst, recv, blk);
     return;
   }
-  if (tag_of(recv) == MRBBC_HASH && (method == MRBBC_I_FIND || method == MRBBC_I_ANY || method == MRBBC_I_ALL)) {
+  if (tag_of(recv) == MRBBC_HASH &&
+      (method == MRBBC_I_FIND || method == MRBBC_I_ANY || method == MRBBC_I_ALL || method == MRBBC_I_DROP_WHILE ||
+       method == MRBBC_I_SLICE_WHEN || method == MRBBC_I_CHUNK)) {
     /* Hash#find, any? and all?: the block gets each [key, value] pair, and the Array method decides on those pairs
      * (find's value is the pair itself, as in Ruby). */
     MV pairs[3];
@@ -17207,6 +17389,30 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       *dst = out;
       return;
     }
+    case MRBBC_S1_EACH_CONS: {
+      /* Array#each_cons(k) without a block: the Array of runs of k consecutive elements as new Arrays. */
+      MV out, slice;
+      int mark;
+      int64_t k;
+      if (tag_of(recv) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "each_cons of this receiver is not lowered yet");
+      if (tag_of(arg) != MRBBC_INT) mrbbc_raise("NotImplementedError", "each_cons of a size of this kind is not lowered yet");
+      k = int_of(arg);
+      if (k <= 0) mrbbc_raise("ArgumentError", "invalid size");
+      n = ary_of(recv)->len;
+      out = new_ary_value(k > n ? 0 : (long)(n - k + 1));
+      slice = nil_value();
+      mark = gc_protect(&out);
+      gc_protect(&slice);
+      for (i = 0; i + k <= ary_of(recv)->len; i++) {
+        long j;
+        slice = new_ary_value((long)k);
+        for (j = 0; j < k; j++) ary_of(&slice)->items[ary_of(&slice)->len++] = ary_of(recv)->items[i + j];
+        mrbbc_ary_push(&out, &slice);
+      }
+      gc_unprotect(mark);
+      *dst = out;
+      return;
+    }
     case MRBBC_S1_COVER:
       /* Range#cover? of an Integer: the bounds check of Range#=== */
       if (tag_of(recv) != MRBBC_RANGE) no_method("cover?", recv);
@@ -19426,6 +19632,19 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
         else if ((op == LZ_SELECT && truth) || (op == LZ_REJECT && !truth) || (op == LZ_TAKE_WHILE && truth))
           rc = lazy_push(run, i + 1, &roots[0]);
         else if (op == LZ_TAKE_WHILE) rc = LZ_END + (int)i;
+        break;
+      }
+      case LZ_DROP_WHILE: {
+        MV *done = &ary_of(&run->roots[3])->items[i];
+        if (int_of(done)) {
+          rc = lazy_push(run, i + 1, &roots[0]);
+        } else {
+          if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
+          if (!mrbbc_truthy_ptr(&roots[1])) {
+            *done = int_value(1);
+            rc = lazy_push(run, i + 1, &roots[0]);
+          }
+        }
         break;
       }
       case LZ_TAKE: {

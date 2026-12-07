@@ -484,7 +484,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, respond_to? and instance_of?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO, MRBBC_R_INSTANCE_OF };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG, MRBBC_I_DETECT, MRBBC_I_FIND_ALL, MRBBC_I_TRANSFORM_KEYS };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG, MRBBC_I_DETECT, MRBBC_I_FIND_ALL, MRBBC_I_TRANSFORM_KEYS, MRBBC_I_DROP_WHILE, MRBBC_I_SLICE_WHEN, MRBBC_I_CHUNK };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -571,7 +571,7 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
-                       MRBBC_S1_EACH_SLICE };
+                       MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
@@ -666,6 +666,8 @@ void mrbbc_set_bool(MV *dst, int truth);
 
 /* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
 void mrbbc_puts(MV *argv, long n);
+/* Kernel#warn of argv[1..n] (argv[0] is self): writes each message to $stderr (or stderr) and returns nil. */
+void mrbbc_kernel_warn(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 

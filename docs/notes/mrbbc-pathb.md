@@ -501,10 +501,14 @@ the lowered Object#hash is what a self call there means in it, as for any self c
 the rspec freedom patch's `respond_to?(:ruby2_keywords, true)`, false in the lowered program (the runtime has no
 ruby2_keywords; CRuby's Module answers true), whose `ruby2_keywords` call stays refused. The remaining `dirname`,
 `basename`, `expand_path` and `format` of the census are Pathname's and Rails's (`gemfile.dirname.basename`,
-`request.format`): `File.dirname(path[, level])` and the File class methods were lowered already. Left of the section's
-names that are core: `grapheme_clusters` (4, Unicode segmentation), `drop_while` and `each_cons` with a block,
-`slice_when` and `chunk`, Kernel `warn` (one site is Kernel's; two are a Faraday formatter's), `__dir__` and `sleep`
-without an argument.
+`request.format`): `File.dirname(path[, level])` and the File class methods were lowered already.
+Then `drop_while` (with a block, and as an `Enumerator::Lazy` stage), blockless `each_cons(n)`, `slice_when`, `chunk` and
+Kernel `warn` (`enum_discourse_more.rb`, `rterr/each_cons_zero.rb` and `rterr/each_cons_neg.rb`, matching CRuby 4.0):
+census refusals drop from 14024 in 4740 functions to 14017 in 4738 functions (mruby core 625 to 623, CRuby core 1974 to
+1969, mrbbc's own 625 to 623), clearing `lib/release_utils/version.rb`'s `drop_while`,
+`lib/upcoming_changes/status_report.rb`'s `each_cons(2)`, `lib/html_to_markdown.rb`'s `slice_when` and `chunk`,
+`lib/service/base/try_step.rb`'s `chunk` and `lib/stylesheet/watcher.rb`'s `warn`. Left of the section's names that are
+core: `grapheme_clusters` (4, Unicode segmentation), `__dir__` and `sleep` without an argument.
 
 ### Discourse boot discovery
 
