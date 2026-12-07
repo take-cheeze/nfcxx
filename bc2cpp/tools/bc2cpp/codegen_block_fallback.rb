@@ -229,8 +229,9 @@ class CodeGen
   # Matches a bare `GETCONST ... Fiber` in the receiver register, following
   # MOVEs only. A miss only means the site is treated as before. Generic name
   # because calls_fiber_yield? reuses it for a plain SEND receiver.
+  # FIBER_FREE_PLAIN: no Fiber call runs, so none is a Fiber site.
   def fiber_const_receiver?(irep, call_idx, dest_reg)
-    const_receiver?(irep, call_idx, dest_reg, 'Fiber')
+    !fiber_free_plain? && const_receiver?(irep, call_idx, dest_reg, 'Fiber')
   end
 
   def array_const_receiver?(irep, call_idx, dest_reg)
