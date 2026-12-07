@@ -51,14 +51,39 @@ static PRef *make_ref_at(PV *place) {
   return r;
 }
 
+
+/* A holder of the array A going away: the last one gives up what its elements hold, the references among them
+ * included (zend_array_destroy), so that a copy made of an array sharing such a reference no longer sees it held by
+ * the dead one (arr_copy) */
+static void drop_arr(PArr *a, int depth) {
+  if (a->rc > 1) {
+    a->rc--;
+    return;
+  }
+  if (a->rc != 1 || depth > 64) return;
+  a->rc = 0;
+  for (int64_t e = 0; e < a->n; e++) {
+    PV *x = &a->vals[e];
+    if (x->tag == PHP_REFERENCE) {
+      if (ref_of(x)->rc > 0) ref_of(x)->rc--;
+    } else if (x->tag == PHP_ARRAY) {
+      drop_arr(arr(x), depth + 1);
+    }
+  }
+}
+
 void phprt_release(PV *slot) {
-  if (slot->tag == PHP_REFERENCE && ref_of(slot)->rc > 0) ref_of(slot)->rc--;
+  if (slot->tag == PHP_REFERENCE) {
+    if (ref_of(slot)->rc > 0) ref_of(slot)->rc--;
+  } else if (slot->tag == PHP_ARRAY) {
+    drop_arr(arr(slot), 0);
+  }
   memset(slot, 0, sizeof *slot);
 }
 
 void phprt_frame_release(PV *frame, int n) {
   for (int i = 0; i < n; i++)
-    if (frame[i].tag == PHP_REFERENCE) phprt_release(&frame[i]);
+    if (frame[i].tag == PHP_REFERENCE || frame[i].tag == PHP_ARRAY) phprt_release(&frame[i]);
 }
 
 void phprt_assign_ref(PV *dst, PV *src) {
@@ -1489,11 +1514,36 @@ static int64_t prop_entry(PObj *o, const char *name, PClass *scope, int err) {
   return arr_find_cstr(o->props, name);
 }
 
+/* The guards of __get, __set, __isset and __unset, as Zend's: while one runs for an object's property, the same access
+ * to that property of that object inside it is a plain one (__set's $this->$name = $value creates the property). A
+ * throw out of the magic method drops the guards pushed since the try it lands in. */
+enum { MG_GET = 1, MG_SET = 2, MG_ISSET = 4, MG_UNSET = 8 };
+typedef struct {
+  PObj *o;
+  PStr *name;
+  int kind;
+} MagicGuard;
+static MagicGuard *mguards;
+static int nmguards, capmguards;
+
+static int magic_guarded(PObj *o, const char *name, int kind) {
+  for (int i = nmguards - 1; i >= 0; i--)
+    if (mguards[i].o == o && mguards[i].kind == kind && !strcmp(mguards[i].name->s, name)) return 1;
+  return 0;
+}
+
 static void magic_call1(PMethod *m, PObj *o, PV *ret, const char *name, const PV *extra) {
   PV args[2];
   set_pstr(&args[0], cstr(name));
   if (extra) args[1] = pv_copy(extra);
+  int kind = m == o->cls->get ? MG_GET : m == o->cls->set ? MG_SET : m == o->cls->isset ? MG_ISSET : MG_UNSET;
+  if (nmguards == capmguards) {
+    capmguards = capmguards ? capmguards * 2 : 16;
+    mguards = realloc(mguards, sizeof(MagicGuard) * (size_t)capmguards);
+  }
+  mguards[nmguards++] = (MagicGuard){o, str(&args[0]), kind};
   call_method(m, o, o->cls, ret, args, extra ? 2 : 1);
+  nmguards--;
 }
 
 void phprt_prop_r(PV *dst, const PV *ov, const char *name, PClass *scope, int quiet) {
@@ -1504,27 +1554,29 @@ void phprt_prop_r(PV *dst, const PV *ov, const char *name, PClass *scope, int qu
     return;
   }
   PObj *o = obj(x);
-  int64_t e = prop_entry(o, name, scope, !o->cls->get && !quiet);
+  int64_t e = prop_entry(o, name, scope, (!o->cls->get || magic_guarded(o, name, MG_GET)) && !quiet);
   if (e >= 0 && o->props->vals[e].tag != PHP_UNDEF) {
     phprt_assign(dst, &o->props->vals[e]);
     return;
   }
-  /* ?? and the like ask __isset first when there is one, else read through __get as a plain read does */
-  if (o->cls->get && (!quiet || !o->cls->isset)) {
-    PV r = {0};
-    magic_call1(o->cls->get, o, &r, name, NULL);
-    *W(dst) = r;
-    return;
-  }
-  if (o->cls->isset && quiet && o->cls->get) {
+  /* ?? and the like ask __isset first when there is one (zend_std_read_property's BP_VAR_IS), then __get */
+  int use_get = o->cls->get && !magic_guarded(o, name, MG_GET);
+  if (quiet && o->cls->isset && !magic_guarded(o, name, MG_ISSET)) {
     PV r = {0};
     magic_call1(o->cls->isset, o, &r, name, NULL);
-    if (phprt_truthy(&r)) {
+    if (!phprt_truthy(&r)) {
+      set_null(W(dst));
+      return;
+    }
+    if (use_get) {
       magic_call1(o->cls->get, o, &r, name, NULL);
       *W(dst) = r;
       return;
     }
-    set_null(W(dst));
+  } else if (use_get) {
+    PV r = {0};
+    magic_call1(o->cls->get, o, &r, name, NULL);
+    *W(dst) = r;
     return;
   }
   if (e == -2) {
@@ -1549,7 +1601,9 @@ static PV *prop_place(PObj *o, const char *name, PClass *scope, int for_write) {
   int64_t e = prop_entry(o, name, scope, 1);
   if (e < 0) {
     if (o->cls->flags & PHPCLASS_ENUM) fatalf("Error", "Cannot create dynamic property %s::$%s", o->cls->name->s, name);
-    if (strcmp(o->cls->name->s, "stdClass") != 0 && o->cls->native != 1)
+    int dynamic = 0;
+    for (PClass *k = o->cls; k && !dynamic; k = k->parent) dynamic = (k->flags & PHPCLASS_DYNAMIC) != 0;
+    if (!dynamic && strcmp(o->cls->name->s, "stdClass") != 0 && o->cls->native != 1)
       deprecatedf("Creation of dynamic property %s::$%s is deprecated", o->cls->name->s, name);
     PV *slot = arr_set_cstr(o->props, name);
     set_null(slot);
@@ -1587,7 +1641,7 @@ void phprt_prop_assign(PV *dst, PV *ov, const char *name, const PV *v, PClass *s
   if (x->tag != PHP_OBJECT) object_for(x, name, "assign");
   PObj *o = obj(x);
   PV val = pv_copy(v);
-  if (o->cls->set) {
+  if (o->cls->set && !magic_guarded(o, name, MG_SET)) {
     int64_t e = prop_entry(o, name, scope, 0);
     if (e < 0) {
       PV r = {0};
@@ -1616,7 +1670,7 @@ int phprt_isset_prop(const PV *ov, const char *name, PClass *scope) {
   PObj *o = obj(x);
   int64_t e = prop_entry(o, name, scope, 0);
   if (e >= 0) return phprt_isset(&o->props->vals[e]);
-  if (o->cls->isset) {
+  if (o->cls->isset && !magic_guarded(o, name, MG_ISSET)) {
     PV r = {0};
     magic_call1(o->cls->isset, o, &r, name, NULL);
     return phprt_truthy(&r);
@@ -1628,9 +1682,10 @@ void phprt_unset_prop(PV *ov, const char *name, PClass *scope) {
   PV *x = W(ov);
   if (x->tag != PHP_OBJECT) return;
   PObj *o = obj(x);
-  int64_t e = prop_entry(o, name, scope, 1);
+  int magic = o->cls->unset && !magic_guarded(o, name, MG_UNSET);
+  int64_t e = prop_entry(o, name, scope, !magic); /* an inaccessible one goes to __unset */
   if (e < 0) {
-    if (o->cls->unset) {
+    if (magic) {
       PV r = {0};
       magic_call1(o->cls->unset, o, &r, name, NULL);
     }
@@ -2135,7 +2190,9 @@ void phprt_call_spread(PCall *c, PV *ret, const PV *list) {
   for (int64_t e = 0; e < a->n; e++) {
     if (a->vals[e].tag == PHP_UNDEF) continue;
     if (a->keys[e].tag == PHP_STRING) continue;
-    args[n++] = pv_copy(deref(&a->vals[e]));
+    /* a reference the call put there for a by-reference parameter stays one */
+    if (a->vals[e].tag == PHP_REFERENCE && phprt_call_byref(c, n)) phprt_copy_ref(&args[n++], &a->vals[e]);
+    else args[n++] = pv_copy(deref(&a->vals[e]));
   }
   if (!nnamed) {
     phprt_call(c, ret, args, n);
@@ -2469,14 +2526,17 @@ static int nhandlers, caphandlers;
 static PV cur_exc;
 
 static int *handler_silence; /* phprt_silence when each handler was pushed (an exception out of @expr ends it) */
+static int *handler_guards;  /* nmguards then */
 
 void *phprt_try_push(void) {
   if (nhandlers == caphandlers) {
     caphandlers = caphandlers ? caphandlers * 2 : 16;
     handlers = realloc(handlers, sizeof(jmp_buf) * (size_t)caphandlers);
     handler_silence = realloc(handler_silence, sizeof(int) * (size_t)caphandlers);
+    handler_guards = realloc(handler_guards, sizeof(int) * (size_t)caphandlers);
   }
   handler_silence[nhandlers] = phprt_silence;
+  handler_guards[nhandlers] = nmguards;
   return &handlers[nhandlers++];
 }
 
@@ -2618,6 +2678,7 @@ void phprt_throw(const PV *v0) {
   cur_exc = *v;
   if (nhandlers == 0) uncaught(obj(v));
   phprt_silence = handler_silence[nhandlers - 1];
+  nmguards = handler_guards[nhandlers - 1];
   longjmp(handlers[--nhandlers], 1);
 }
 

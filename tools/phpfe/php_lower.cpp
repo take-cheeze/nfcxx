@@ -901,10 +901,16 @@ class Fn {
         << kPV << ") (param %2 \"nargs\" int) (param %3 \"self\" " << kPtr << ") (param %4 \"called\" " << kPtr
         << "))" << (d_->kind == FnDecl::Main ? "" : " (static)") << "\n";
     out << "  (slot \"frame\" (array " << n << " (struct \"PV\")) " << n * 16 << " 8)\n";
+    if (ncall_max_)
+      out << "  (slot \"calls\" (array " << ncall_max_ << " (struct \"PV\")) " << ncall_max_ * 16 << " 8)\n";
     if (ub_scratch_)
       out << "  (slot \"ubscratch\" (array " << ub_scratch_ << " (struct \"PV\")) " << ub_scratch_ * 16 << " 8)\n";
     out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
-    out << body_.str() << ")\n";
+    std::string text = body_.str();
+    const std::string fn = c_int(n);
+    for (size_t at = text.find(kFrameN); at != std::string::npos; at = text.find(kFrameN, at + fn.size()))
+      text.replace(at, std::strlen(kFrameN), fn);
+    out << text << ")\n";
     return out.str();
   }
 
@@ -1064,7 +1070,9 @@ class Fn {
   int next_reg_ = 5;  // %0 ret, %1 args, %2 nargs, %3 self, %4 called
   std::map<std::string, int> cv_;
   int ncv_ = 0;
+  static constexpr const char *kFrameN = "@FRAME_N@";
   int ntmp_cur_ = 0, ntmp_max_ = 0;
+  int ntmp_hw_ = 0;  // the temporaries an expression statement used: [its start, ntmp_hw_)
   int labels_ = 0;
   struct Loop {
     std::string brk, cont;
@@ -1454,6 +1462,11 @@ class Fn {
 
   // The address of value I of the frame. An unboxed variable's is a token that line() replaces (ub_line).
   std::string P(int i) {
+    if (i >= kCallBase && !ub_.count(i)) {  // a PCall: kept out of the frame, whose places are all values (phprt_frame_release)
+      std::string r = reg();
+      line("(let " + r + " " + kPV + " (offset $\"calls\" " + std::to_string((i - kCallBase) * 16) + "))");
+      return r;
+    }
     if (!ub_.empty() && ub_.count(i)) return "#U" + std::to_string(i) + "#";
     std::string r = reg();
     line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string(i * 16) + "))");
@@ -1497,6 +1510,17 @@ class Fn {
   int tmp() {
     int i = ncv_ + ntmp_cur_++;
     if (ntmp_cur_ > ntmp_max_) ntmp_max_ = ntmp_cur_;
+    if (ntmp_cur_ > ntmp_hw_) ntmp_hw_ = ntmp_cur_;
+    return i;
+  }
+  // The place of a PCall (PHPRT_CALL_SLOTS values' worth), in the function's "calls" memory: given back at the end of
+  // the statement that took it.
+  static constexpr int kCallBase = 1 << 28;  // above the unboxed pseudo indices (ub_next_)
+  int ncall_cur_ = 0, ncall_max_ = 0;
+  int call_slots() {
+    int i = kCallBase + ncall_cur_;
+    ncall_cur_ += PHPRT_CALL_SLOTS;
+    if (ncall_cur_ > ncall_max_) ncall_max_ = ncall_cur_;
     return i;
   }
   int tmp_n(int n) {
@@ -2231,6 +2255,14 @@ class Fn {
       call("phprt_symtab_add", {P(symtab_), cstr_ptr(kv.first), P(kv.second)});
     }
   }
+  // A variable bound to another reference (global, static, =&, foreach by reference): its entry in the function's
+  // symbol table follows, or compact() and the like would see the variable it was before.
+  void rebound(const Value &v) {
+    if (!needs_symtab_ || d_->kind == FnDecl::Main || !is_cv(v)) return;
+    const std::string name = N(v)->str("name");
+    if (name == "this" || is_superglobal(name)) return;
+    call("phprt_symtab_add", {P(symtab_), cstr_ptr(name), P(var(*N(v)))});
+  }
   // The symbol table of the code, as a PV * (NULL: the file's, the runtime's current one).
   std::string symtab_ptr() { return d_->kind == FnDecl::Main ? kNullPV : P(symtab_); }
 
@@ -2254,11 +2286,11 @@ class Fn {
     }
   }
 
-  // The way out of the function: the frame's references are released (not for the top-level code, whose variables
-  // are the globals), then return.
+  // The way out of the function: what the frame's variables and temporaries hold is released (not for the top-level
+  // code, whose variables are the globals), then return. The frame's size is known once the body is done: the
+  // placeholder is replaced then.
   void epilogue() {
-    if (d_->kind != FnDecl::Main && ncv_ > 0)
-      line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + c_int(ncv_) + "))");
+    if (d_->kind != FnDecl::Main) line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + std::string(kFrameN) + "))");
     line("(return)");
   }
 
@@ -2296,6 +2328,10 @@ class Fn {
     if (!sp) return;  // a literal as a statement (`1;`) does nothing
     const Node &s = *sp;
     int save = ntmp_cur_;
+    struct CallsBack {
+      int &n, at;
+      ~CallsBack() { n = at; }
+    } calls_back{ncall_cur_, ncall_cur_};
     at_line(s.line);
     // the statements of a loop are where the inline copies pay for their size
     struct Hot {
@@ -2472,6 +2508,7 @@ class Fn {
       const Node *v = s.node("var");
       if (!v || !v->is("VAR") || v->get("name").k != Value::Str) refuse("global of this expression", s.line);
       call("phprt_bind_global", {P(var(*v)), cstr_ptr(v->str("name"))});
+      rebound(s.get("var"));
     } else if (s.is("STATIC")) {
       const Node *v = s.node("var");
       if (!v || !v->is("VAR")) refuse("static of this expression", s.line);
@@ -2487,6 +2524,7 @@ class Fn {
       }
       put_label(lskip);
       call("phprt_assign_ref", {P(var(*v)), g});
+      rebound(s.get("var"));
     } else if (s.is("CONST_DECL")) {
       for (const Value *ev : s.list()) {
         const Node &el = *N(*ev);
@@ -2524,7 +2562,17 @@ class Fn {
     } else if (is_statement_only(s)) {
       refuse_node(s);
     } else {
-      expr(sv, true);  // an expression statement
+      // an expression statement; the arrays and references its temporaries hold are given up after it (php frees
+      // them there), so that a copy of an array sharing a reference with a dead one does not keep it a reference
+      int hw = ntmp_hw_;
+      ntmp_hw_ = save;
+      expr(sv, true);
+      if (ntmp_hw_ > save) {
+        std::string r = reg();
+        line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string((ncv_ + save) * 16) + "))");
+        call("phprt_frame_release", {r, c_int(ntmp_hw_ - save)});
+      }
+      if (hw > ntmp_hw_) ntmp_hw_ = hw;
     }
     ntmp_cur_ = save;
   }
@@ -2571,6 +2619,7 @@ class Fn {
     std::string kp = key.is_null() ? kNullPV : key_place ? P(ktmp) : P(var(*N(key)));
     if (byref) {
       branch(call_int("phprt_fe_fetch_ref", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
+      rebound(target_v);
     } else if (is_kind(target_v, "VAR")) {
       branch(call_int("phprt_fe_fetch", {P(iter), P(pos), kp, P(var(*N(target_v)))}), true, lend);
       if (key_place) assign_to(key, ktmp);
@@ -3192,6 +3241,7 @@ class Fn {
         keep_ref_node_ = nullptr;
         Target dst = target(lhs);
         call("phprt_assign_ref_or_value", {ptr(dst), P(v)});
+        rebound(lhs);
         // the call's slot must not keep the reference (a later write of the temporary would go through it)
         int r = tmp();
         call("phprt_copy", {P(r), P(v)});
@@ -3210,6 +3260,7 @@ class Fn {
         call("phprt_assign_ref", {ptr(dst), P(r)});
       }
       call("phprt_release", {P(r)});
+      rebound(lhs);
       return is_cv(lhs) ? var(*N(lhs)) : r;
     }
     if (k == "ASSIGN_OP") {
@@ -3831,11 +3882,27 @@ class Fn {
     keep_now_ = false;
     int list = tmp();
     call("phprt_new_array", {P(list)});
+    int pos = 0;  // the place of an argument before the first ...$xs: a by-reference parameter there gets a reference
     for (const Value *a : args) {
       int save = ntmp_cur_;
       if (is_kind(*a, "UNPACK")) {
+        pos = -1;
         int v = fresh(N(*a)->get("expr"));
         call("phprt_array_spread", {P(list), P(v)});
+      } else if (pos >= 0 && is_place(*a) && !is_kind(*a, "NAMED_ARG")) {
+        std::string lval = label(), ldone = label();
+        branch(call_int("phprt_call_byref", {P(cs), c_int(pos)}), true, lval);
+        Target tg = target(*a);
+        int r = tmp();
+        call("phprt_make_ref", {P(r), ptr(tg)});
+        call("phprt_array_add_ref", {P(list), kNullPV, P(r)});
+        call("phprt_release", {P(r)});
+        jump(ldone);
+        put_label(lval);
+        int v = fresh(*a);
+        call("phprt_array_add", {P(list), kNullPV, P(v)});
+        put_label(ldone);
+        pos++;
       } else if (is_kind(*a, "NAMED_ARG")) {
         int v = fresh(N(*a)->get("expr"));
         int k = str(N(*a)->str("name"));
@@ -3843,6 +3910,7 @@ class Fn {
       } else {
         int v = fresh(*a);
         call("phprt_array_add", {P(list), kNullPV, P(v)});
+        if (pos >= 0) pos++;
       }
       ntmp_cur_ = save;
     }
@@ -3874,8 +3942,10 @@ class Fn {
     const Node *callee = e.node("expr");
     if (!callee || !callee->is("NAME")) {
       // $f(...), (expr)(...)
-      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int cs = call_slots();
       int f = fresh(e.get("expr"));
+      // [$this, 'm'] sees the methods the calling code can see
+      line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + scope_cls() + ")");
       call("phprt_resolve_callable", {P(cs), P(f)});
       if (cc) {
         int t = tmp();
@@ -3924,7 +3994,7 @@ class Fn {
     if (fit == mod_.fns.end() && bit == builtins().end()) {
       if (!defer_missing && is_php_internal(name)) refuse("the function " + name + "() (not in the runtime)", e.line);
       // a function of another file, or declared when some code runs: found by name when the call runs
-      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int cs = call_slots();
       call("phprt_resolve_fn", {P(cs), cstr_ptr(qn.first), qn.second.empty() ? kNullStr : cstr_ptr(qn.second)});
       if (cc) {
         int t = tmp();
@@ -3937,7 +4007,7 @@ class Fn {
     }
     if (cc) {
       // strlen(...): a Closure of the function
-      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int cs = call_slots();
       int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
       call("phprt_resolve_callable", {P(cs), P(nm)});
       int t = tmp();
@@ -3945,7 +4015,7 @@ class Fn {
       return t;
     }
     if (has_unpack(args)) {
-      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int cs = call_slots();
       int nm = str(fit != mod_.fns.end() ? fit->second->name : name);
       call("phprt_resolve_callable", {P(cs), P(nm)});
       return keep_now_ = keep, spread_call(cs, args);
@@ -3967,15 +4037,24 @@ class Fn {
       return intdiv_inline(*args[0], *args[1], b, base, ret);
     if (n < b.min || (b.max >= 0 && n > b.max)) {
       // the runtime's call raises PHP's ArgumentCountError
-      int cs = tmp_n(PHPRT_CALL_SLOTS);
+      int cs = call_slots();
       int nm = str(name);
       call("phprt_resolve_callable", {P(cs), P(nm)});
       return keep_now_ = keep, dynamic_call(cs, args, base, ret);
     }
-    static const std::set<std::string> scoped = {"usort",  "uasort", "uksort", "array_map", "array_filter",
-                                                 "array_reduce", "array_walk", "array_walk_recursive", "call_user_func",
-                                                 "call_user_func_array", "is_callable", "get_object_vars",
-                                                 "iterator_to_array", "constant"};
+    // the builtins that see the caller's class: those taking a callable (visibility of [$this, 'm']), and these
+    static const std::set<std::string> scoped = [] {
+      std::set<std::string> m = {"is_callable", "get_object_vars", "iterator_to_array", "constant"};
+#define FN(name, ret, params) \
+  if (std::string(params).find("callable") != std::string::npos) m.insert(name);
+#define CLS(...)
+#define METH(...)
+#include "php_types.inc"
+#undef FN
+#undef CLS
+#undef METH
+      return m;
+    }();
     if (scoped.count(name)) line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + scope_cls() + ")");
     args_into(args, base, b.byref, -1);
     call("phprt_builtin", {c_int(b.id), P(ret), P(base), c_int(n)});
@@ -4013,7 +4092,7 @@ class Fn {
     int o = expr(e.get("expr"));
     if (e.is("NULLSAFE_METHOD_CALL")) nullsafe_check(o);
     std::string nm = name_op(e.get("method"));
-    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    int cs = call_slots();
     call("phprt_resolve_method", {P(cs), P(o), nm, scope_cls()});
     if (cc) {
       int t = tmp();
@@ -4030,7 +4109,7 @@ class Fn {
     bool cc;
     std::vector<const Value *> args = call_args(e, cc);
     int n = static_cast<int>(args.size());
-    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    int cs = call_slots();
     int kind;
     std::string c = class_ref(e.get("class"), kind);
     std::string nm = name_op(e.get("method"));
@@ -4061,7 +4140,7 @@ class Fn {
     if (cc) refuse("new with (...)", e.line);
     int n = static_cast<int>(args.size());
     int obj = tmp();
-    int cs = tmp_n(PHPRT_CALL_SLOTS);
+    int cs = call_slots();
     int kind;
     std::string c = anon ? class_by_name(anon->name) : class_ref(e.get("class"), kind);
     line("(store int @\"phprt_line\" " + c_int(e.line) + ")");
@@ -4233,6 +4312,13 @@ class Collector {
     if (s.flag("CLASS_TRAIT")) c.flags |= PHPCLASS_TRAIT;
     if (s.flag("CLASS_ENUM")) c.flags |= PHPCLASS_ENUM | PHPCLASS_FINAL;
     if (s.flag("CLASS_READONLY")) c.flags |= PHPCLASS_READONLY;
+    if (const Node *groups = N(s.get("attributes")))
+      for (const Value *gv : groups->list())
+        for (const Value *av : N(*gv)->list()) {
+          const Node *an = N(N(*av)->get("class"));
+          if (lower_ascii(resolve_class_name(ns, an->str("name"), an)) == "allowdynamicproperties")
+            c.flags |= PHPCLASS_DYNAMIC;
+        }
     c.backed = !s.get("type").is_null();
     const Node *ext = s.node("extends");
     if (ext && ext->is("NAME")) {
