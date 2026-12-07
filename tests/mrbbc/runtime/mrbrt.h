@@ -610,6 +610,10 @@ void mrbbc_match_global(MV *dst, int which);
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
 /* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
+/* prepend of the program modules argv[1..argc] in front of the class or module recv (argv[0]), Module#prepend; dst = recv. */
+void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc);
+/* recv.prepend(args[0..nargs)): a class's or module's (mrbbc_prepend), otherwise Array#prepend (unshift); dst = recv. */
+void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs);
 /* send, __send__ (pub 0) and public_send (pub 1) of a splat: ary is [name, args...]. The program method of the name on recv
  * runs with the other elements as its arguments and blk as its block, its value in *ret, and the result is 1; 0 when no
  * program method of recv has the name (the caller then tries the builtins, see mrbbc_splat_shift). */
@@ -814,6 +818,9 @@ void mrbbc_send_unknown_const(const MV *recv, const char *name);
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */
 void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+/* recv.mtime, atime, file?, directory? or symlink? of no argument (a name the program does not define): File::Stat's;
+ * NotImplementedError for a File's, NoMethodError for anything else. */
+void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
