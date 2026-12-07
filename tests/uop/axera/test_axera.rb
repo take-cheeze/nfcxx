@@ -121,4 +121,28 @@ bad = blob.dup
 bad.setbyte(16, 0)
 check(!A.mcode_check_manifest(bad).empty?, "mcode corruption caught")
 
+# 8. Conv scaffold arithmetic, bit-plane emitter, and binary_op_scale_emit
+offs, tot = A.conv_tile_offsets(128, 128, 3)
+check(offs.size == 4 && offs[0] == { channel: 0, width: 32, weight_start: 0, bias_start: 36_864, m_start: 36_992 } &&
+      tot == 148_480, "conv_tile_offsets 128->128")
+bt, ms = A.conv_scaffold_values(Array.new(2 * 27, 130), 0.1, 128, 0.2, 128, [0.05, 0.1], [0.5, -0.5], 2)
+check((bt[0] - -42.3).abs < 1e-4 && (bt[1] - -220.1).abs < 1e-4 && (ms[0] - 0.025).abs < 1e-6, "conv_scaffold_values")
+
+# bit-plane emit: reverse bit 0 of byte 0 and bit 7 of byte 1 from code[0]
+ref_tbl = [0b0000_0000, 0b0000_0000].pack("C2")
+bmap = [-1] * 16
+bmap[0] = 0       # dst byte 0 bit 0 <- code[0] bit 0
+bmap[8 + 7] = 7   # dst byte 1 bit 7 <- code[0] bit 7
+emitted = A.emit_bit_planes(ref_tbl, bmap, [0b1000_0001])
+check(emitted.unpack("C2") == [0b0000_0001, 0b1000_0000], "emit_bit_planes")
+
+mul_vals = A.binary_op_values("Mul", 0.1, 0.2, 0.3)
+check(mul_vals.map { |v| [v[:name], v[:bits], v[:regs].size] } ==
+      [["1/s_x", 0x41200000, 8], ["1/s_z", 0x40A00000, 8], ["s_y/(s_x*s_z)", 0x41700000, 8], ["s_y", 0x3E99999A, 8]],
+      "binary_op_values Mul")
+div_vals = A.binary_op_values("Div", 0.1, 0.2, 0.3)
+check(div_vals[2][:bits] == 0x3FD55555, "binary_op_values Div")
+q15 = A.binary_q15_header("Add", 0.6, 0.2, 0.3)
+check(q15[:shift_reg] == 13 && q15[:bytes].unpack("v2") == [16_384, 5_461], "binary_q15_header k=2")
+
 puts "#{$checks} checks passed"

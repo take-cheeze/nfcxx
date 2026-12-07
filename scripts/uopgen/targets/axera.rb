@@ -666,5 +666,103 @@ module UopGen
 
       def encode = @records.join.b
     end
+
+    # Conv requantisation tile layout & scaffold arithmetic (conv_scaffold_arithmetic.py).
+    CONV_TILE_BYTE_BUDGET = 36_864
+
+    def self.conv_tile_width(cin, k, cout, budget = CONV_TILE_BYTE_BUDGET)
+      per_channel = cin * k * k
+      [1, [cout, budget / per_channel].min].max
+    end
+
+    def self.conv_tile_offsets(cout, cin, k, budget = CONV_TILE_BYTE_BUDGET)
+      per_channel = cin * k * k
+      tw = conv_tile_width(cin, k, cout, budget)
+      offsets = []
+      pos = 0
+      ch = 0
+      while ch < cout
+        w = [tw, cout - ch].min
+        ws = pos
+        bs = ws + per_channel * w
+        ms = bs + 4 * w
+        offsets << { channel: ch, width: w, weight_start: ws, bias_start: bs, m_start: ms }
+        pos = ms + 4 * w
+        ch += w
+      end
+      [offsets, pos]
+    end
+
+    def self.f32_round(x) = [x.to_f].pack("e").unpack1("e")
+
+    def self.conv_scaffold_values(codes, x_scale, x_zero, y_scale, y_zero, w_scale, bias, out_channels)
+      raise Error, "conv_scaffold_values: invalid out_channels" if out_channels <= 0 || (codes.size % out_channels) != 0
+      inner = codes.size / out_channels
+      bt = Array.new(out_channels)
+      ms = Array.new(out_channels)
+      out_channels.times do |c|
+        q_sum = 0
+        base = c * inner
+        inner.times { |j| q_sum += codes[base + j] - 128 }
+        ws = w_scale.is_a?(Array) ? w_scale[c] : w_scale
+        b_val = bias.is_a?(Array) ? bias[c] : bias
+        m = f32_round(x_scale.to_f * ws.to_f / y_scale.to_f)
+        bt[c] = f32_round(y_zero.to_f - x_zero.to_f * q_sum * m + b_val.to_f / y_scale.to_f)
+        ms[c] = m
+      end
+      [bt, ms]
+    end
+
+    # Bit-plane npu_params emitter (emitter.py: emit).
+    # `bit_map` has `reference_table.bytesize * 8` entries: -1 = keep reference bit, >= 0 = source bit index.
+    def self.emit_bit_planes(reference_table, bit_map, codes)
+      ref = reference_table.b
+      raise Error, "emit_bit_planes: bit_map length mismatch" unless bit_map.size == ref.bytesize * 8
+      out = ref.bytes
+      bit_map.each_with_index do |src_bit, dst_bit|
+        next if src_bit < 0
+        byte_i = dst_bit >> 3
+        bit_i = dst_bit & 7
+        src_val = (codes[src_bit >> 3] >> (src_bit & 7)) & 1
+        out[byte_i] = (out[byte_i] & ~(1 << bit_i)) | (src_val << bit_i)
+      end
+      out.pack("C*")
+    end
+
+    # Binary elementwise TENG scale registers & generalized Q15 header (binary_op_scale_emit.py).
+    BINARY_SCALE_REGS = (0x0F50...0x0FD0).step(0x10).to_a.freeze
+    BINARY_DIVISOR_REGS = (0x0FD0...0x1050).step(0x10).to_a.freeze
+
+    def self.f32_bits(x) = [f32_round(x)].pack("e").unpack1("V")
+
+    def self.binary_op_values(op, x_scale, z_scale, y_scale)
+      raise Error, "binary_op_values: unsupported op #{op}" unless %w[Add Sub Mul Div].include?(op)
+      sx = f32_round(x_scale)
+      sz = f32_round(z_scale)
+      sy = f32_round(y_scale)
+      [sx, sz, sy].each { |s| raise Error, "binary_op_values: scale must be positive finite" unless s > 0 && s.finite? }
+      vals = [
+        { name: "1/s_x", bits: f32_bits(1.0 / sx), regs: BINARY_SCALE_REGS },
+        { name: "1/s_z", bits: f32_bits(1.0 / sz), regs: BINARY_SCALE_REGS }
+      ]
+      vals << { name: "s_y/(s_x*s_z)", bits: f32_bits(sy / (sx * sz)), regs: BINARY_DIVISOR_REGS } if op == "Mul"
+      vals << { name: "s_x/(s_y*s_z)", bits: f32_bits(sx / (sy * sz)), regs: BINARY_DIVISOR_REGS } if op == "Div"
+      vals << { name: "s_y", bits: f32_bits(sy), regs: BINARY_SCALE_REGS }
+      vals
+    end
+
+    def self.binary_q15_header(op, x_scale, z_scale, y_scale)
+      raise Error, "binary_q15_header: only Add/Sub carry a Q15 header" unless %w[Add Sub].include?(op)
+      rx = f32_round(x_scale) / f32_round(y_scale)
+      rz = f32_round(z_scale) / f32_round(y_scale)
+      k = 0
+      k += 1 while (rx * (2.0**-k) >= 1.0) || (rz * (2.0**-k) >= 1.0)
+      shift_val = 15 - k
+      scale = 2.0**shift_val
+      qx = (rx * scale).round(half: :even) & 0xFFFF
+      qz = (rz * scale).round(half: :even) & 0xFFFF
+      hdr = (qx == qz ? [qx] : [qx, qz]).pack("v*")
+      { bytes: hdr, shift_reg: shift_val }
+    end
   end
 end
