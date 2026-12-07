@@ -1,0 +1,33 @@
+# tests/gc7000/run.sh: each line is four dwords (hex) and the text form of that instruction. The test assembles the
+# text and must get the dwords, and disassembles the dwords and must get the text.
+# The first block is words of Mesa's etnaviv compiler (etna_shc's output for yakogl's tools/shaders, from yakogl's
+# tests/reference/vivante_blobs.rs); the second covers forms those shaders do not use, so its words are this
+# assembler's own and only pin them against change.
+01821009 00000004 00000000 00010028 | mov t2.xy__, void, void, t2.xyxx
+02021009 00000004 00000000 707f0008 | mov t2.__z_, void, void, #0x3f800:f20
+07811003 39001804 01480140 00000000 | mul t1.xyzw, t1.xyzw, t2.xyzz, void
+07811002 39001804 01540050 00390018 | mad t1.xyzw, u1.xyzw, t0.zzzz, t1.xyzw
+00000000 00000000 00000000 00000000 | nop.pack void, void, void, void
+0f811018 39001f20 00000000 00000000 | texld t1.xyzw, tex1.xyzw, t1.xyzw, void, void
+04021009 39001e00 00010040 7402100f | txf t2.___w, tex0.xxxw, t1.xyzw, #0x00000:f20, #0x01100:s20
+0781101b 39001f20 00000040 00000007 | texldl t1.xyzw, tex0.xyzw, t1.xyzw, #0x00000:f20, void
+010210f1 00002804 40aa0040 76ffdffa | cmp.ge.s32 t2._y__, t2.xxxx, u0.yyyy, #0xfffff:s20
+00000296 15602800 80000000 00000280 | branch_unary.not.u32 void, t2.yyyy, void, void, @5
+00000016 00000000 00000000 00000580 | branch void, void, void, void, @11
+0102103c 15402804 60000840 00000007 | imullo0.s32 t2._y__, t2.yyyy, #0x00010:u20, void
+07831032 15602804 80060040 00000002 | load.u32 t3.xyzw, t2.yyyy, u0.wxxx, void
+078112cf 00201804 80880040 2010400a | select.nz.u32 t1.xyzw, t1.xxxx, u0.xyxy, u0.yxxy
+00000017 00000004 00000000 00000000 | texkill void, void, void, void
+01811022 00000005 00000000 00000018 | sin.rtz t1.xy__, void, void, t1.xxxx
+00821090 00002804 000000c0 00000002 | set.lt t2.x___, t2.xxxx, u1.xxxx, void
+# forms the reference shaders do not use
+0a835801 c6c05886 0000001b c1390028 | add.sat.rtne.skphp.unk.hp.t1 t3[a.y].x_z_, -|uh5[a.z].wzyx|, void, th2.xyzw
+07ff9009 00200004 00000000 7f002018 | mov.f16.t01 t127[a.w].xyzw, void, void, #0x80001:f16
+01800033 00201d1c 80aa0040 0039002a | store.u32.local.denorm.ls3 mem.xy__, t1.xxxx, u0.yyyy, t2.xyzw
+ff811018 390018da 00000000 10000018 | texld.rmode2 t1.xyzw, tex31.wzyx, t1.xyzw, void, i1.xxxx
+00000096 00000800 40aa00c0 003fff80 | branch_binary.lt.s32 void, t0.xxxx, t1.yyyy, void, @32767
+008115b1 00000804 000000c0 00000028 | cmp.selmsb t1.x___, t0.xxxx, t1.xxxx, t2.xxxx
+00811571 00000804 000000c0 00000028 | cmp.cond21 t1.x___, t0.xxxx, t1.xxxx, t2.xxxx
+0081103f 00202804 80010000 780000b8 | bit_findlsb.u32 t1.x___, t2.xxxx, void, void
+0000a009 00000004 00000000 00000018 | mov void, void, void, t1.xxxx {DST=0x5}
+00000016 00000004 00000000 00000080 | branch void, void, void, void, @1 {stray=0x00000000000000000000000400000000}
