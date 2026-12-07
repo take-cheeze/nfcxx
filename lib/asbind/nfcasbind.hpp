@@ -63,7 +63,15 @@
 // per engine for each std::optional<T> a bound declaration uses: has_value(), value() (a script exception when empty),
 // value_or(), reset(), opAssign from T and from optional<T>, opEquals when T has ==; its objects are the std::optional<T>,
 // so a data member is a property, a std::optional<T> & parameter `optional<T> &inout` (asEP_ALLOW_UNSAFE_REFERENCES), and
-// one by value passes through a wrapper (opt_value, in memory whatever T). A converting wrapper
+// one by value passes through a wrapper (opt_value, in memory whatever T). A std::shared_ptr<T>, nfcasbind::ref_ptr<T> (an
+// intrusive pointer counting the object, below) or, as a result, std::unique_ptr<T> of a counted type T is T's plain handle
+// `T@` (`const T@` for one to const T): the object's own count is what keeps it alive, the handle counting there and each
+// shared_ptr made of one holding one reference through its control block (nfcasbind::counted_deleter), so either side may
+// hold the object as long as it likes; a unique_ptr result gives the script the reference it owned. A shared_ptr given to the
+// script must be backed by that count (nfcasbind::count_backed: made of a script handle, by nfcasbind::share or
+// nfcasbind::make_shared); one that is not (std::make_shared: its deleter would delete the object under the script's
+// handles) is refused with a script exception. Parameters, results, data members (property accessors), callbacks, factories
+// and std::vector<std::shared_ptr<T>> (array<T@>) alike; not a unique_ptr parameter, nor std::weak_ptr. A converting wrapper
 // converts every argument before the call, and does not call the function when one raised a script exception (a std::array
 // of another length, a dictionary value of another type). A callback converts these containers too, and takes a pointer to a
 // value type as the script function's `T &inout`. Namespaces in the bound one
@@ -131,6 +139,12 @@ inline constexpr script_template_t script_template{};
 
 // the C++ side of a script object implementing the script interface I (below)
 template <class I> class script_proxy;
+
+// an intrusive pointer to a counted reference type, counting the object itself (below); the tag of a constructor taking over
+// a reference the caller holds rather than counting one more
+template <class T> class ref_ptr;
+struct adopt_t {};
+inline constexpr adopt_t adopt{};
 
 // a script exception in a script method the host called through a proxy while no script was running (one called from a
 // script's call of a host function is passed on to that script instead)
@@ -607,11 +621,37 @@ consteval info vector_element(info t)
   return info{};
 }
 
+consteval info method_named(info t, std::string_view a, std::string_view b);
+// A smart pointer to a counted reference type T (type_kind 1, the count inside the object: add_ref()/release()), by value or
+// reference, is T's handle `T@` (`const T@` for one to const T): 1 std::shared_ptr<T>, 2 std::unique_ptr<T> with its default
+// deleter (a result only: the script takes over the reference it owned), 3 nfcasbind::ref_ptr<T>; 0 another type (a pointer
+// to another type, std::weak_ptr, a unique_ptr with another deleter)
+consteval int smart_kind(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  if (!is_class_type(t) || !has_template_arguments(t)) return 0;
+  info tm = template_of(t);
+  int k = tm == ^^std::shared_ptr ? 1 : tm == ^^std::unique_ptr ? 2 : tm == ^^ref_ptr ? 3 : 0;
+  if (k == 0) return 0;
+  info u = template_arguments_of(t)[0];
+  if (!is_type(u)) return 0;
+  u = dealias(u);
+  if (is_volatile_type(u) || type_kind(u) != 1 || base_type(remove_cv(u)).empty()) return 0;
+  // (the count reached through the class's add_ref()/release() or AddRef()/Release(): count_add, count_release)
+  if (method_named(remove_cv(u), "add_ref", "AddRef") == info{} || method_named(remove_cv(u), "release", "Release") == info{}) return 0;
+  if (k == 2 && !is_same_type(dealias(template_arguments_of(t)[1]), substitute(^^std::default_delete, {u}))) return 0;
+  return k;
+}
+// the T a smart pointer points to (const T for one to const)
+consteval info smart_target(info t) { return dealias(template_arguments_of(dealias(remove_cv(remove_reference(t))))[0]); }
+
 // The other containers, by value or reference: 1 std::array<T, N> and 2 std::span<E> of dynamic extent (array<T>, with the
 // array add-on), 3 std::map and std::unordered_map with std::string keys (dictionary, with the dictionary add-on), 4
-// std::optional<T *> of a reference type (its handle, null for nullopt); 0 another type. (std::vector is vector_element's.)
+// std::optional<T *> of a reference type (its handle, null for nullopt), 5 a smart pointer to a counted reference type (its
+// handle, smart_kind); 0 another type. (std::vector is vector_element's.)
 consteval int container_kind(info t)
 {
+  if (smart_kind(t) != 0) return 5;
   t = dealias(remove_cv(remove_reference(t)));
   if (!is_class_type(t) || !has_template_arguments(t)) return 0;
   info tm = template_of(t);
@@ -634,14 +674,20 @@ consteval info container_element(info t)
 }
 
 // "array<T>" for a std::vector<T> (or a std::array<T, N>, a std::span<E>) whose T is a script value type, "array<T@>" for a
-// std::vector<T *> whose T is a reference type (counted or not; not a pointer to const), or "" (a vector of reference type
-// objects is not mapped)
+// std::vector<T *> whose T is a reference type (counted or not; not a pointer to const) or a std::vector of shared_ptrs or
+// ref_ptrs to a counted type, or "" (a vector of reference type objects is not mapped)
 consteval std::string array_type(info t)
 {
   info el = vector_element(t);
   if (el == info{} && (container_kind(t) == 1 || container_kind(t) == 2)) el = container_element(t);
   if (el == info{}) return "";
   el = dealias(el);
+  // (a std::vector of shared_ptrs or ref_ptrs to a counted type: array<T@>, each handle counted; not a std::array or span)
+  if (int k = smart_kind(el); k != 0) {
+    info u = smart_target(el);
+    if (k == 2 || vector_element(t) == info{} || is_const_type(u)) return "";
+    return "array<" + base_type(u) + "@>";
+  }
   if (is_pointer_type(el)) {
     info u = remove_pointer(el);
     if (!has_handles(u) || is_const_type(u) || is_volatile_type(u)) return "";
@@ -699,6 +745,7 @@ consteval std::string type_word(info ty)
   }
   if (container_kind(u) == 3) return "dictionary";
   if (container_kind(u) == 4) return type_word(container_element(u));
+  if (container_kind(u) == 5) return type_word(add_pointer(smart_target(u)));
   if (optional_value(u) != info{}) {
     std::string w = optional_subtype(u).empty() ? "" : type_word(optional_value(u));
     return w.empty() ? "" : "optional_" + w;
@@ -718,7 +765,8 @@ consteval std::string funcdef(info t, bool name)
 {
   info rt = callback_ret(t);
   // (a container result by value only: the callback's result is a C++ object made of the script's)
-  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{} || type_kind(rt) == 3 ||
+  // (no std::unique_ptr result: the script's handle is not the one reference)
+  if (is_callback(rt) || is_cstring(rt) || is_string_view(rt) || iface_of(rt) != info{} || type_kind(rt) == 3 || smart_kind(rt) == 2 ||
       ((container_kind(rt) != 0 || vector_element(rt) != info{}) && is_reference_type(rt)))
     return "";
   std::string r = return_type(rt), n = "fn_", ps;
@@ -780,10 +828,19 @@ consteval bool dict_value(info v)
          is_copy_assignable_type(v);
 }
 
+// a smart pointer's handle (smart_kind): `T@`, not an auto handle, so the reference the handle holds goes with it (a parameter's
+// to the smart pointer, a result's to the script)
+consteval std::string smart_handle(info t)
+{
+  info u = smart_target(t);
+  return (is_const_type(u) ? "const " : "") + base_type(remove_cv(u)) + "@";
+}
+
 // a container's parameter type (container_kind): a std::array<T, N> is "const array<T> &in" (by value or const reference) or
 // "array<T> &inout" (a non-const reference, written back), its T default-constructible; a std::span<const T> "const array<T>
 // &in" and a std::span<T> "array<T> &inout" (the elements written back; by value or const reference only); a map "const
-// dictionary &in" or "dictionary &inout" (written back); a std::optional<T *> T's handle (by value or const reference)
+// dictionary &in" or "dictionary &inout" (written back); a std::optional<T *> T's handle (by value or const reference); a
+// shared_ptr or ref_ptr to a counted type its handle `T@` (by value, const or rvalue reference; not a unique_ptr)
 consteval std::string container_param(info t)
 {
   int k = container_kind(t);
@@ -806,10 +863,12 @@ consteval std::string container_param(info t)
     if (mut || !is_pointer_type(el)) return "";
     return handle_type(el);
   }
+  if (k == 5) return mut || smart_kind(t) == 2 ? "" : smart_handle(t);
   return "";
 }
 // a container's result type, by value or const reference: a std::array a new "array<T>@", a map a new "dictionary@", a
-// std::optional<T *> T's handle; a std::span none (what it views belongs to the function)
+// std::optional<T *> T's handle, a smart pointer to a counted type its handle `T@` (a unique_ptr by value only); a std::span
+// none (what it views belongs to the function)
 consteval std::string container_return(info t)
 {
   int k = container_kind(t);
@@ -820,12 +879,14 @@ consteval std::string container_return(info t)
   }
   if (k == 3) return dict_value(container_element(t)) ? "dictionary@" : "";
   if (k == 4) return is_pointer_type(container_element(t)) ? handle_type(container_element(t)) : "";
+  if (k == 5) return smart_kind(t) == 2 && is_reference_type(t) ? "" : smart_handle(t);
   return "";
 }
 
 // a parameter type: const T & is "const T &in", T & is "T &out", a reference to a reference type is &inout ("" when unmapped).
 // const char * and std::string_view are "const string &in"; std::vector<T> is "const array<T> &in", or "array<T> &inout" for
-// a non-const reference (written back after the call), array<T@> for a std::vector<T *>. A script interface with a proxy:
+// a non-const reference (written back after the call), array<T@> for a std::vector<T *> (or of shared_ptrs or ref_ptrs to a
+// counted type); a smart pointer to a counted type (smart_kind) by value or const reference `T@`. A script interface with a proxy:
 // I * and a std::shared_ptr<I> or std::unique_ptr<I> are "I@", I & is "I &inout".
 consteval std::string param_type(info t)
 {
@@ -1273,6 +1334,144 @@ template <class T> requires scoped_class<T> struct ret_conv<T> {
   static T *to(T &&r) { return new T(std::move(r)); }
 };
 
+// Smart pointers to a counted reference type T (smart_kind) are its handle `T@`. nfcasbind's counted types keep their count in
+// the object (add_ref()/release(), the type's asBEHAVE_ADDREF and _RELEASE), and the handles a script holds count there, so
+// a smart pointer is mapped where its lifetime is that count, and no further:
+// - std::shared_ptr<T>: its control block holds one reference of the object, released (counted_deleter) when its last copy
+//   goes. Made of a script handle (a parameter, a callback's result, an array's element) it takes over the handle's
+//   reference, and the host may keep it: the object lives while either side holds it. Given to the script (a result, a data
+//   member's getter, a callback's argument, a returned array's element) the handle counts once more, if the shared_ptr is
+//   count-backed (count_backed: its deleter counted_deleter, from a script handle, nfcasbind::share or
+//   nfcasbind::make_shared). Another one (std::make_shared, a default or other deleter) would delete the object when the
+//   host's last copy goes, whatever handles the script still holds: it is refused (a script exception and a null handle; a
+//   callback with such an argument is not run).
+// - nfcasbind::ref_ptr<T>: an intrusive pointer counting the object once per pointer; safe both ways.
+// - std::unique_ptr<T> (its default deleter) as a result: the script takes over the reference the unique_ptr owned (a new T
+//   starts counted once, by its constructor). Not as a parameter or a callback's argument or result (a handle is not the
+//   only reference: the unique_ptr would delete the object under the script's other handles).
+// std::weak_ptr is not mapped (a weak reference to a counted type is the weakref add-on's weakref<T>).
+template <class T> T *notify_gc(T *p);
+template <class T> void count_add(const T *p)
+{
+  using U = std::remove_cv_t<T>;
+  constexpr info m = method_named(self<U>(), "add_ref", "AddRef");
+  const_cast<U *>(p)->[:m:]();
+}
+template <class T> void count_release(const T *p)
+{
+  using U = std::remove_cv_t<T>;
+  constexpr info m = method_named(self<U>(), "release", "Release");
+  const_cast<U *>(p)->[:m:]();
+}
+} // namespace detail
+
+// the deleter of a std::shared_ptr to a counted reference type whose lifetime is the object's count: its control block holds
+// one reference of the object, released when the last copy goes (nfcasbind::share, nfcasbind::make_shared, and each
+// shared_ptr made of a script handle)
+struct counted_deleter {
+  template <class T> void operator()(T *p) const
+  {
+    if (p) detail::count_release(p);
+  }
+};
+// whether the lifetime of p's object is its count (p's deleter is counted_deleter), as a shared_ptr given to a script must be
+template <class T> bool count_backed(const std::shared_ptr<T> &p) { return std::get_deleter<counted_deleter>(p) != nullptr; }
+// a count-backed shared_ptr to the counted object p: counting it once more (the caller keeps its own reference), or with
+// adopt taking over a reference the caller holds (`share(new T(...), adopt)`, a new object being counted once)
+template <class T> std::shared_ptr<T> share(T *p)
+{
+  if (!p) return {};
+  detail::count_add(p);
+  return std::shared_ptr<T>(p, counted_deleter{});
+}
+template <class T> std::shared_ptr<T> share(T *p, adopt_t)
+{
+  if (!p) return {};
+  return std::shared_ptr<T>(p, counted_deleter{});
+}
+
+// An intrusive pointer to a counted reference type: each ref_ptr counts its object once (add_ref() when made or copied,
+// release() when destroyed or reassigned), as a script handle does, so either side may hold the object as long as it likes.
+// Made of a raw pointer it counts once more (the caller keeps its reference); with adopt it takes over one the caller holds.
+template <class T> class [[=nfcasbind::skip]] ref_ptr {
+public:
+  using element_type = T;
+  ref_ptr() noexcept = default;
+  ref_ptr(std::nullptr_t) noexcept {}
+  explicit ref_ptr(T *q) : p(q)
+  {
+    if (p) detail::count_add(p);
+  }
+  ref_ptr(T *q, adopt_t) noexcept : p(q) {}
+  ref_ptr(const ref_ptr &o) : ref_ptr(o.p) {}
+  ref_ptr(ref_ptr &&o) noexcept : p(o.detach()) {}
+  template <class U> requires std::is_convertible_v<U *, T *> ref_ptr(const ref_ptr<U> &o) : ref_ptr(o.get()) {}
+  template <class U> requires std::is_convertible_v<U *, T *> ref_ptr(ref_ptr<U> &&o) noexcept : p(o.detach()) {}
+  ~ref_ptr()
+  {
+    if (p) detail::count_release(p);
+  }
+  ref_ptr &operator=(ref_ptr o) noexcept
+  {
+    std::swap(p, o.p);
+    return *this;
+  }
+  T *get() const noexcept { return p; }
+  T &operator*() const noexcept { return *p; }
+  T *operator->() const noexcept { return p; }
+  explicit operator bool() const noexcept { return p != nullptr; }
+  // the pointer, its reference given to the caller (this ref_ptr empty)
+  T *detach() noexcept { return std::exchange(p, nullptr); }
+  void reset() noexcept { ref_ptr().swap(*this); }
+  void swap(ref_ptr &o) noexcept { std::swap(p, o.p); }
+  friend bool operator==(const ref_ptr &a, const ref_ptr &b) noexcept { return a.p == b.p; }
+  friend bool operator==(const ref_ptr &a, std::nullptr_t) noexcept { return !a.p; }
+
+private:
+  T *p = nullptr;
+};
+
+namespace detail {
+// a new T made by the host, counted once by its constructor (the collector told of a garbage collected one, as by a factory)
+template <class T, class... A> T *new_counted(A &&...a)
+{
+  T *p = new T(std::forward<A>(a)...);
+  if constexpr (is_gc(^^T)) notify_gc(p);
+  return p;
+}
+} // namespace detail
+// a new counted T in a count-backed shared_ptr (the one reference its constructor gave it), or in a ref_ptr
+template <class T, class... A> std::shared_ptr<T> make_shared(A &&...a) { return share(detail::new_counted<T>(std::forward<A>(a)...), adopt); }
+template <class T, class... A> ref_ptr<T> make_ref(A &&...a) { return ref_ptr<T>(detail::new_counted<T>(std::forward<A>(a)...), adopt); }
+
+namespace detail {
+// a smart pointer of smart_kind 1 or 3 (the ones that convert both ways), and the conversions between it and the handle:
+// from a handle (`T@`) whose reference it takes over, to one counted once more (null, and a script exception, for a
+// shared_ptr that is not count-backed: not_counted)
+template <class P> concept shared_handle = std::is_same_v<P, std::remove_cvref_t<P>> && (smart_kind(^^P) == 1 || smart_kind(^^P) == 3);
+inline bool conversion_failed();
+inline void not_counted()
+{
+  if (asIScriptContext *c = asGetActiveContext())
+    c->SetException("std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)");
+}
+template <class P> P smart_from(typename P::element_type *h)
+{
+  if constexpr (smart_kind(^^P) == 1) return h ? P(h, counted_deleter{}) : P();
+  else return P(h, adopt);
+}
+template <class P> typename P::element_type *smart_to(const P &p)
+{
+  if (!p) return nullptr;
+  if constexpr (smart_kind(^^P) == 1)
+    if (!count_backed(p)) {
+      not_counted();
+      return nullptr;
+    }
+  count_add(p.get());
+  return p.get();
+}
+
 // std::vector<E>: its E
 template <class T> struct vector_of : std::false_type {};
 template <class E> struct vector_of<std::vector<E>> : std::true_type { using elem = E; };
@@ -1293,11 +1492,19 @@ template <class T> asITypeInfo *array_info(asIScriptContext *c, asIScriptEngine 
 // for a T * (an array of handles) these copy the handles: from the array, the C++ side does not count them (like a `T@+`
 // parameter; the array keeps its references for the call); into it, SetValue counts each handle the array stores (and
 // releases the one it replaces), as for a `T@+` result
+// A shared_ptr or ref_ptr (array<T@>) is made of each handle, counting it once more; into the array each handle is counted by
+// SetValue (a shared_ptr that is not count-backed stored as null, with a script exception)
 template <class T> std::vector<T> from_array(const CScriptArray &a)
 {
   std::vector<T> v;
   v.reserve(a.GetSize());
-  for (asUINT i = 0; i < a.GetSize(); i++) v.push_back(*static_cast<const T *>(a.At(i)));
+  for (asUINT i = 0; i < a.GetSize(); i++) {
+    if constexpr (shared_handle<T>) {
+      auto *h = *static_cast<typename T::element_type *const *>(a.At(i));
+      if (h) count_add(h);
+      v.push_back(smart_from<T>(h));
+    } else v.push_back(*static_cast<const T *>(a.At(i)));
+  }
   return v;
 }
 
@@ -1305,8 +1512,18 @@ template <class T> void to_array(CScriptArray &a, const std::vector<T> &v)
 {
   a.Resize((asUINT)v.size());
   for (asUINT i = 0; i < v.size(); i++) {
-    T x = v[i]; // (a copy: std::vector<bool> has no element objects)
-    a.SetValue(i, &x);
+    if constexpr (shared_handle<T>) {
+      typename T::element_type *h = v[i].get();
+      if constexpr (smart_kind(^^T) == 1)
+        if (h && !count_backed(v[i])) {
+          not_counted();
+          h = nullptr;
+        }
+      a.SetValue(i, &h);
+    } else {
+      T x = v[i]; // (a copy: std::vector<bool> has no element objects)
+      a.SetValue(i, &x);
+    }
   }
 }
 
@@ -1342,6 +1559,11 @@ template <class T> struct ret_conv<std::vector<T>> {
     if (!t) return nullptr;
     CScriptArray *a = CScriptArray::Create(t);
     to_array(*a, v);
+    if constexpr (shared_handle<T>)
+      if (conversion_failed()) { // (an element not count-backed: no array, as for a single shared_ptr)
+        a->Release();
+        return nullptr;
+      }
     return a;
   }
 };
@@ -1635,6 +1857,28 @@ template <class T> struct ret_conv<std::optional<T *>> {
 };
 template <class T> struct ret_conv<const std::optional<T *> &> : ret_conv<std::optional<T *>> {};
 
+// a std::shared_ptr or nfcasbind::ref_ptr to a counted type (shared_handle): a parameter (by value, const or rvalue
+// reference) from the handle `T@`, taking over its reference (null: an empty one); a result (by value or const reference) the
+// handle `T@`, counted once more for the script (smart_to). A std::unique_ptr result: its pointer, the script taking over its
+// reference.
+template <class P> requires shared_handle<P> struct arg_conv<P> {
+  using script = typename P::element_type *;
+  static P from(script h) { return smart_from<P>(h); }
+};
+template <class P> requires shared_handle<P> struct arg_conv<const P> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct arg_conv<const P &> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct arg_conv<P &&> : arg_conv<P> {};
+template <class P> requires shared_handle<P> struct ret_conv<P> {
+  using script = typename P::element_type *;
+  static script to(const P &p) { return smart_to(p); }
+};
+template <class P> requires shared_handle<P> struct ret_conv<const P> : ret_conv<P> {};
+template <class P> requires shared_handle<P> struct ret_conv<const P &> : ret_conv<P> {};
+template <class T> requires(smart_kind(^^std::unique_ptr<T>) == 2) struct ret_conv<std::unique_ptr<T>> {
+  using script = T *;
+  static T *to(std::unique_ptr<T> p) { return p.release(); }
+};
+
 // std::optional<T> of a value type, by value: the script type optional<T> (bind_optional; its objects are the std::optional<T>
 // itself, so a data member is a property at its offset and a reference passes as it is) passed and returned as an opt_value<T>,
 // the std::optional<T> in a class that is not trivially copyable. A trivially copyable std::optional (of int, of double) would
@@ -1682,8 +1926,8 @@ template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
 // (`T &inout`, `const T &in`; false for a null pointer: a script reference cannot be null). after runs once the call is done:
 // a std::array the script resized or a dictionary value of another type is not copied back, and raises a script exception in
 // the calling script (when one runs) as the conversion of a parameter does.
-template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, asUINT i, std::remove_reference_t<A> &a,
-                                   std::vector<std::function<void()>> &after)
+template <class A> const char *set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, asUINT i, std::remove_reference_t<A> &a,
+                                          std::vector<std::function<void()>> &after)
 {
   using U = std::remove_cvref_t<A>;
   constexpr bool back = std::is_lvalue_reference_v<A> && !std::is_const_v<std::remove_reference_t<A>>;
@@ -1743,11 +1987,16 @@ template <class A> bool set_cb_arg(asIScriptContext *c, asIScriptFunction *sig, 
   }
 #endif
   else if constexpr (container_kind(^^U) == 4) set_arg<typename U::value_type>(c, i, a ? *a : nullptr);
-  else if constexpr (std::is_pointer_v<U> && value_pointer(^^U)) {
-    if (!a) return false;
+  else if constexpr (container_kind(^^U) == 5) {
+    // (the context counts the handle for the script function)
+    if constexpr (smart_kind(^^U) == 1)
+      if (a && !count_backed(a)) return "std::shared_ptr argument not backed by its object's count";
+    set_arg<typename U::element_type *>(c, i, a.get());
+  } else if constexpr (std::is_pointer_v<U> && value_pointer(^^U)) {
+    if (!a) return "null pointer for a callback's reference parameter";
     c->SetArgAddress(i, const_cast<void *>(static_cast<const void *>(a)));
   } else set_arg<A>(c, i, static_cast<A>(a));
-  return true;
+  return nullptr;
 }
 
 // the callback's result of type R from the context c that ran it: a vector, a std::array or a map converted from the array or
@@ -1781,6 +2030,11 @@ template <class R> R get_ret(asIScriptContext *c)
   else if constexpr (container_kind(^^R) == 4) {
     auto *p = static_cast<typename R::value_type>(c->GetReturnObject());
     return p ? R(p) : R();
+  } else if constexpr (container_kind(^^R) == 5) {
+    // (the handle is the context's until it is reused: counted once more for R)
+    auto *p = static_cast<typename R::element_type *>(c->GetReturnObject());
+    if (p) count_add(p);
+    return smart_from<R>(p);
   } else if constexpr (std::is_integral_v<R> && sizeof(R) == 1) return (R)c->GetReturnByte();
   else if constexpr (std::is_integral_v<R> && sizeof(R) == 2) return (R)c->GetReturnWord();
   else if constexpr ((std::is_integral_v<R> || std::is_enum_v<R>) && sizeof(R) == 4) return (R)c->GetReturnDWord();
@@ -1807,12 +2061,13 @@ template <class R, class... A> struct script_function {
     asIScriptFunction *sig = fn->GetFuncType() == asFUNC_DELEGATE ? fn->GetDelegateFunction() : fn.get();
     std::vector<std::function<void()>> after;
     asUINT i = 0;
-    bool ok = true;
-    ((ok = set_cb_arg<A>(c, sig, i++, a, after) && ok), ...);
-    int r = ok ? c->Execute() : asEXECUTION_ABORTED;
-    const char *why = !ok ? "null pointer for a callback's reference parameter"
-                      : c->GetExceptionString() ? c->GetExceptionString()
-                                                : "callback failed";
+    const char *bad = nullptr; // (an argument that cannot be passed: the first one's reason)
+    auto arg = [&](const char *w) {
+      if (!bad) bad = w;
+    };
+    (arg(set_cb_arg<A>(c, sig, i++, a, after)), ...);
+    int r = !bad ? c->Execute() : asEXECUTION_ABORTED;
+    const char *why = bad ? bad : c->GetExceptionString() ? c->GetExceptionString() : "callback failed";
     if constexpr (std::is_void_v<R>) {
       if (r != asEXECUTION_FINISHED && outer) outer->SetException(why);
       e->ReturnContext(c);
@@ -2304,14 +2559,16 @@ template <class T, class P> T *list_make(void *buf)
 }
 
 // the fields of t (and its bases) that hold references the garbage collector follows: pointers to counted reference types,
-// and std::vectors of them
+// nfcasbind::ref_ptrs to them (each counting its object once), and std::vectors of either. (Not a std::shared_ptr: its
+// copies share one reference, which the collector cannot tell apart from as many; a cycle through one is not collected.)
 consteval bool gc_reference(info f)
 {
   info t = dealias(remove_cv(f));
   if (is_pointer_type(t)) return type_kind(remove_pointer(t)) == 1;
+  if (smart_kind(t) == 3) return true;
   if (is_class_type(t) && has_template_arguments(t) && template_of(t) == ^^std::vector) {
     info el = dealias(remove_cv(template_arguments_of(t)[0]));
-    return is_pointer_type(el) && type_kind(remove_pointer(el)) == 1;
+    return (is_pointer_type(el) && type_kind(remove_pointer(el)) == 1) || smart_kind(el) == 3;
   }
   return false;
 }
@@ -2328,9 +2585,11 @@ template <class T> void gc_enum(T *s, asIScriptEngine *e)
   template for (constexpr info m : std::define_static_array(gc_fields(^^T))) {
     if constexpr (is_pointer_type(type_of(m))) {
       if (s->[:m:]) e->GCEnumCallback(s->[:m:]);
+    } else if constexpr (smart_kind(type_of(m)) == 3) {
+      if (s->[:m:]) e->GCEnumCallback(s->[:m:].get());
     } else {
-      for (auto *p : s->[:m:])
-        if (p) e->GCEnumCallback(p);
+      for (const auto &p : s->[:m:])
+        if (p) e->GCEnumCallback(&*p);
     }
   }
   if constexpr (requires { s->enum_refs(e); }) s->enum_refs(e);
@@ -2345,11 +2604,14 @@ template <class T> void gc_release(T *s, asIScriptEngine *e)
         s->[:m:] = nullptr;
         p->release();
       }
+    } else if constexpr (smart_kind(type_of(m)) == 3) {
+      auto p = std::move(s->[:m:]); // (released after the field is cleared)
     } else {
       auto v = std::move(s->[:m:]);
       s->[:m:].clear();
-      for (auto *p : v)
-        if (p) p->release();
+      if constexpr (std::is_pointer_v<typename decltype(v)::value_type>) // (ref_ptrs release theirs as v goes)
+        for (auto *p : v)
+          if (p) p->release();
     }
   }
   if constexpr (requires { s->release_refs(e); }) s->release_refs(e);
