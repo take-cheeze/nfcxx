@@ -138,7 +138,7 @@ typedef struct {
 } PHttpReq;
 extern int phprt_http_mode;
 void phprt_http_begin(const PHttpReq *q);
-int64_t phprt_http_respond(int fd, const char *body, size_t len, int status);
+int64_t phprt_http_respond(int fd, const char *body, size_t len, int status, int *keep);
 PV *phprt_global_slot(const char *name);
 void phprt_set_sapi(const char *sapi);
 void phprt_autoload_register(const PV *callable, int prepend);

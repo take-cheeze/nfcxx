@@ -11,10 +11,9 @@
 # and factories, a virtual base's postfix operators, wide enums, a reference type's opAssign), kinds.cpp (scoped and
 # nohandle reference types, weak references through the weakref add-on), conversions.cpp (functions, operators,
 # constructors and factories not called when an argument does not convert; containers and pointers to value types in
-# callbacks), templates.cpp (C++ class templates as script template types, each instance an explicit template
-# specialization) and optionals.cpp (std::optional<T> of value types as optional<T>, a specialization of the script
-# template optional<class T>, in parameters, results, data members, callbacks and arrays) are built with nfcxx -std=c++26
-# -freflection once per backend, run, and their output compared with expected.txt and <name>.expected.txt. Each is built twice per backend:
+# callbacks), templates.cpp (class templates), fntemplates.cpp (function templates) and optionals.cpp (optional value types)
+# are built with nfcxx -std=c++26 -freflection and compared with expected.txt and <name>.expected.txt.
+# Each is built twice per backend:
 # with native calls against libangelscript.a, and with -DAS_MAX_PORTABILITY (every registration through the generic
 # calling convention) against libangelscript-portable.a, which has no native calls, so a registration that is not generic
 # fails; the output must be the same.
@@ -33,7 +32,7 @@ for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates optionals; do
+  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates fntemplates optionals; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
     addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
