@@ -1,6 +1,9 @@
 /* The request side of `prog --serve` (driver.c): a request's superglobals, php://input, and the response's
- * status and headers as php's built-in server (php -S) sends them. The driver forks a process for each request, so this
- * state is the request's own; phprt_http_respond writes the response when the process ends. Included by phprt.c. */
+ * status and headers as php's built-in server (php -S) sends them. Each request runs in a process of its own, forked
+ * from the server before the request came, so this state is the request's own; phprt_http_respond writes the response
+ * when the process ends. Included by phprt.c. */
+
+#include <poll.h>
 
 int phprt_http_mode;
 static const char *http_body = "";
@@ -528,6 +531,11 @@ static void write_all(int fd, const char *p, size_t n) {
     ssize_t w = write(fd, p, n);
     if (w < 0) {
       if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) { /* the server's socket is non-blocking */
+        struct pollfd pf = {.fd = fd, .events = POLLOUT};
+        poll(&pf, 1, -1);
+        continue;
+      }
       return;
     }
     p += w;
@@ -536,8 +544,11 @@ static void write_all(int fd, const char *p, size_t n) {
 }
 
 /* The response: status line, php -S's own headers, the script's headers, then BODY (none for HEAD). A script that
- * ended with a fatal error (STATUS 255) before any output answers 500. Returns the status code. */
-int64_t phprt_http_respond(int fd, const char *body, size_t len, int status) {
+ * ended with a fatal error (STATUS 255) before any output answers 500. Returns the status code.
+ * *KEEP says whether the client asked to keep the connection: if it did and the response can say its length, the
+ * response says Connection: keep-alive and Content-Length, else Connection: close (php -S's only answer) and *KEEP
+ * becomes 0. */
+int64_t phprt_http_respond(int fd, const char *body, size_t len, int status, int *keep) {
   int64_t code = http_code;
   int fatal = status == 255 && !phprt_output_started;
   if (fatal) code = 500;
@@ -564,7 +575,27 @@ int64_t phprt_http_respond(int fd, const char *body, size_t len, int status) {
     buf_puts(&b, cookie_date((int64_t)now, d, sizeof d));
     buf_puts(&b, "\r\n");
   }
-  buf_puts(&b, "Connection: close\r\n");
+  int bodyless = (code >= 100 && code < 200) || code == 204 || code == 304, sized = 0;
+  if (fatal || !strncmp(line, "HTTP/1.0", 8) || (bodyless && len)) *keep = 0;
+  for (int i = 0; *keep && i < nhttp_hdrs; i++) {
+    const char *v = strchr(http_hdrs[i], ':');
+    v = v ? v + 1 + strspn(v + 1, " \t") : "";
+    if (hdr_name_is(http_hdrs[i], "Transfer-Encoding", 17)) *keep = 0;
+    else if (hdr_name_is(http_hdrs[i], "Connection", 10) && !strncasecmp(v, "close", 5)) *keep = 0;
+    else if (hdr_name_is(http_hdrs[i], "Content-Length", 14)) {
+      if (strtoull(v, NULL, 10) != len) *keep = 0;
+      sized = 1;
+    }
+  }
+  if (*keep) {
+    buf_puts(&b, "Connection: keep-alive\r\n");
+    if (!sized && !bodyless) {
+      snprintf(line, sizeof line, "Content-Length: %zu\r\n", len);
+      buf_puts(&b, line);
+    }
+  } else {
+    buf_puts(&b, "Connection: close\r\n");
+  }
   int has_type = 0;
   for (int i = 0; i < nhttp_hdrs; i++) {
     if (hdr_name_is(http_hdrs[i], "Content-Type", 12)) has_type = 1;

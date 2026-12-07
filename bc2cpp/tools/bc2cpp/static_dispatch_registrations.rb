@@ -1591,7 +1591,13 @@ module StaticDispatchRegistrations
     bases = core_suffix_bases(suffix_bases, suffix_text, core)
     ruby = CoreNativeCandidates.ruby_candidates(core, names, fragments, entries, proven, typed: typed, suffix_bases: bases)
     self.core_state = [entries, names, fragments, proven, typed, bases] if core_names
-    rom = CoreNativeCandidates.candidates(entries, names, fragments, proven, typed: typed, suffix_bases: bases)
+    named = CoreNativeCandidates.candidates(entries, names, fragments, proven, typed: typed, suffix_bases: bases)
+    # The fifth element is the rows run's [names, fragments] (ENGINE_ROWS), nil when it did not run; the sixth
+    # CORE_FIBER_FREE's result; the seventh the keys CLASS_REACH left out (an owner call names them on other owners).
+    left_out = (CoreNativeCandidates.ram_candidates(map, names, fragments, entries, proven, typed: typed, suffix_bases: bases) +
+                private_ruby + ruby).uniq.sort
+    fiber = fiber_free_proof(proof, native, left_out.to_set)
+    rom = (named + CoreNativeCandidates.unmade_candidates(entries, fiber.holds ? CoreFiberFree::UNMADE : [])).uniq.sort
     rows = []
     row_reach = nil
     if engine_dynamic
@@ -1608,15 +1614,11 @@ module StaticDispatchRegistrations
       rows = CoreNativeCandidates.candidates(entries, row_names, row_fragments, proven, operators: !proven.empty?) - rom
       row_reach = [row_names, row_fragments]
     end
-    # The fifth element is the rows run's [names, fragments] (ENGINE_ROWS), nil when it did not run; the sixth
-    # CORE_FIBER_FREE's result; the seventh the keys CLASS_REACH left out (an owner call names them on other owners).
-    left_out = (CoreNativeCandidates.ram_candidates(map, names, fragments, entries, proven, typed: typed, suffix_bases: bases) +
-                private_ruby + ruby).uniq.sort
     # An undef's removal changes what every owner below it answers, so a name an owner call spells counts there as any.
     undef_names = typed ? names | typed.keys : names
     [rom, left_out, rows, CoreNativeCandidates.undef_candidates(map, undef_names, fragments, undef_only), row_reach,
-     fiber_free_proof(proof, native, left_out.to_set),
-     (rom + left_out).select { |key| (name = key.split('#', 2).last) && typed&.key?(name) && !proven[name] }.sort]
+     fiber,
+     (named + left_out).select { |key| (name = key.split('#', 2).last) && typed&.key?(name) && !proven[name] }.sort]
   ensure
     @enumerator_free_proof = @enumerator_free_inputs = nil
   end
