@@ -294,6 +294,41 @@ The Laravel and WordPress census corpora: no error in Laravel's application (its
 `--vendor` and in WordPress, the errors found are PHPDoc that the code contradicts (`@param string` given an int,
 `@return array` returning a string).
 
+### Unboxed variables
+
+`--php-strict-types` also lowers with `php_lower --unbox` (`--unbox` of `scripts/php-build.sh` alone does that without
+the check): a local variable of a function whose every value can only be null, a bool, an int or a float lives in
+registers, its tag and its payload (a long, and a double for a float, so that float code stays in the FPU's registers),
+which QBE keeps in machine registers, rather than in the function's frame. The values are PHP's, as is the code run on
+them: the inline paths of the operators (section "Lowering") test the tags in the registers as they test them in
+memory, and every other use of the variable (a runtime call) gets its frame value written from the registers before
+the call and the registers read back after it, so the runtime sees what it always did, warnings for undefined variables
+included.
+
+- Which variables: the types come from the code's native types only, not from PHPDoc (a wrong PHPDoc must not change
+  what a program does): parameter types (with their defaults), literals, `true`/`false`/`null` and PHP's numeric
+  constants, the operators (arithmetic is int or float of such values; comparisons, `!`, `isset`, `empty` and
+  `instanceof` are bools; `<=>` an int), the `(int)`, `(float)` and `(bool)` casts, `?:` and `??`, the return types of
+  PHP's functions (`php_types.inc`) and of the file's functions. A variable is a union of what is written to it, to a
+  fixpoint over the function.
+- Whose address must stay in the frame: a variable bound by reference (`&`, a by-reference argument or one of a
+  function not known when compiling, `foreach` targets, `list()`), `global`, `static`, a closure's `use` or an arrow
+  function's, `isset`/`empty`/`unset`, an offset or property written (`$x[] =`), and every variable of a function with
+  `try`, `yield`, `$$name`, `extract`/`compact`/`get_defined_vars`, `include` or `eval`, and of the top-level code.
+- The same registers hold two more kinds of value in such functions: an integer or float literal operand of an
+  operator (constants, so `$i < 10` compares with an immediate), and the result of an operator whose operands are such
+  values, of a comparison, of `?:` of such values, and of `intdiv()` of two integers (inline: a division by 0 or -1
+  calls PHP's function).
+
+On `cvtsi2sd`: it writes only the low half of its register and so waits for the register's last writer; QBE's choice
+of register can make that a loop's critical path (the int-to-float conversion of `1.0 / $k` waiting for the previous
+division). `scripts/php-build.sh` zeroes the register before it (`xorps`), as C compilers do.
+
+Measured (the least of 5 runs; `tests/phpfe/run` has none of these): `$s += $i * 2` over 3e7 iterations 0.121 s
+without, 0.109 s with (php 0.214 s); `$h += 1.0 / $k` over 3e7 0.106 s and 0.092 s (php 0.264 s); the Collatz lengths
+of 1..3e5 (`intdiv`, `%`, `?:`) 2.16 s and 0.52 s (php 0.63 s). `tests/phpfe/run.sh` runs `run/*.php` with `--unbox`
+too.
+
 ## Known differences
 
 - Objects are never freed, so php's reuse of a freed object's id (`#3` in `var_dump`) is not reproduced: a program

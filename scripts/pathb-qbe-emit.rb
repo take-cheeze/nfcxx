@@ -1816,6 +1816,17 @@ end
 
 def r_bitcast(fn, x)
   pt = parse_type(x[1])
+  if pt[0] == "float" || pt[0] == "int"
+    # the bits of an integer as a float of the same size, or back (QBE cast)
+    v = fn.opnd(x[2])
+    cls = qcls(pt)
+    return Val.new(v.t, cls, pt) if v.cls == cls
+    ok = { "l" => "d", "d" => "l", "w" => "s", "s" => "w" }[v.cls] == cls
+    raise Refused, "bitcast between #{v.cls} and #{cls}" unless ok
+    t = fn.tmp
+    fn.emit("#{t} =#{cls} cast #{v.t}")
+    return Val.new(t, cls, pt)
+  end
   v = $safe && fn.sp_safe[fn.cur_let] ? fn.addr_opnd(x[2]) : fn.opnd(x[2], "l")
   Val.new(v.t, "l", pt)
 end
