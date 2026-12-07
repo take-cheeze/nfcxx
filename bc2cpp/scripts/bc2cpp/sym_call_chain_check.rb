@@ -73,8 +73,10 @@ Dir.mktmpdir('sym-call-chain') do |dir|
   loop_lines = mp[%r{// SYM_SITE .*?^    \}$}m].to_s.lines
   check.call('map(&:tag): the chain is indented past the loop brace',
              loop_lines.any? { |l| l.include?('SYM_CALL_CHAIN') } && loop_lines[0..-2].none? { |l| l.match?(/\A    \}\s*\z/) })
+  # The loop, not the tripwire's message: INLINE_RECEIVER_PROVEN drops the tripwire of a flow-proven receiver.
   %w[an al no].each do |name|
-    check.call("#{name}: the predicate loop is inlined", body.call(code, name).include?('inlined &:tag'))
+    pred = body.call(code, name)
+    check.call("#{name}: the predicate loop is inlined", pred.include?('// SYM_SITE') && pred.include?('bc2cpp_sym_i_'))
   end
   ea = body.call(code, 'ea')
   check.call('each(&:tag): SYM_CALL_CHAIN, result discarded', ea.include?('// SYM_CALL_CHAIN &:tag'))
