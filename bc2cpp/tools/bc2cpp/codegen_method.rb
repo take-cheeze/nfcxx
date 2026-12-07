@@ -1265,6 +1265,15 @@ class CodeGen
     @fiber_free = StaticDispatchLists.closed_build? && StaticDispatchLists.current.unmade_classes.include?('Fiber')
   end
 
+  # FIBER_FREE_PLAIN: with no Fiber made, nothing ever suspends, and a resumable form run outside a Fiber computes what the
+  # plain one does. So no method or block takes one (no Fiber site, no root, no block step), and the generated code has no
+  # fiber runtime. BC2CPP_FIBER_FREE_PLAIN=0 keeps them.
+  def fiber_free_plain?
+    return @fiber_free_plain if defined?(@fiber_free_plain)
+
+    @fiber_free_plain = ENV['BC2CPP_FIBER_FREE_PLAIN'] != '0' && fiber_free?
+  end
+
   def rsm_impl_name(d) = "#{cpp_name(d.owner, d.name)}#{RSM_SUFFIX}_impl"
 
   # The variant's code (its step, its entry and the helpers it uses), or '' when the method cannot take the resumable

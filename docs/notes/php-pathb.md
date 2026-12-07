@@ -149,8 +149,8 @@ them (Blade's compiled views) needs them written before the build and compiled i
 Two real programs are the yardstick, built with `--skip-refused --defer-missing --root` over their whole tree: a
 Laravel 13 application (about 11000 files; vendor included) whose artisan commands print what php prints (`--version`,
 `list`, `about`, `env`, `route:list`, `config:show`, `event:list`, `schedule:list`, `migrate:status`, `help`;
-`inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress, whose `index.php` prints
-the same "Requirements Not Met" page as `php -n index.php` (no mysqli). With the SQLite Database Integration plugin
+`inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress 6.9, whose posts REST
+endpoint reads from MariaDB through mysqli. With the SQLite Database Integration plugin
 (its `db.php` drop-in in `wp-content`), WordPress under `prog --serve` answers as `php -S` does (with
 `PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
 in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
@@ -209,6 +209,14 @@ A dispatcher must not decline an id it has.
   come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
   pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
   state is kept by object id in a static array, so `var_dump` shows what php's does.
+- **mysqli** (`runtime/mysqli.php` and `phprt_builtins_mysqli.inc`): MariaDB Connector/C handles TCP and
+  Unix socket connections to MySQL or MariaDB. The PHP objects expose the buffered query and result functions used
+  by WordPress's `wpdb`, including charset selection, escaping, connection and query errors, insert IDs, affected
+  rows, associative and object rows, and field metadata. Prepared statements, persistent connections, and unbuffered
+  results are outside the subset. Builds require the Connector/C development package (`libmariadb-dev` on Ubuntu).
+  `tests/phpfe/mysqli.sh` compares with PHP's mysqli extension against a live database using
+  `PHPFE_MYSQL_DATABASE`, `PHPFE_MYSQL_USER`, and `PHPFE_MYSQL_PASSWORD`. The optional host and port are
+  `PHPFE_MYSQL_HOST` and `PHPFE_MYSQL_PORT` and default to `127.0.0.1:3306`.
 - **openssl and xxh** (`phprt_builtins_openssl.inc`, libcrypto): `openssl_encrypt`/`openssl_decrypt` with the AEAD
   modes, php's IV and key padding and warnings, the cipher lengths, `openssl_digest`, `openssl_random_pseudo_bytes`,
   `openssl_error_string`; `hash()` knows `xxh32`, `xxh64`, `xxh3` and `xxh128` (libxxhash, header only).

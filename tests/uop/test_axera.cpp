@@ -178,6 +178,111 @@ void test_transpose_and_short_unit() {
   check_throws([&] { axera_short_unit_decode({0x80, 1}); }, "invalid back-ref offset");
 }
 
+void test_mcode_manifest_and_builder() {
+  // 1. AxeraMCodeProgram builder + validation
+  AxeraMCodeProgram prog;
+  prog.verb(0xA7, 0x00, 0x00, {0x01, 0x02, 0x03, 0x04})
+      .short_unit(1, {0x10, 0x20}, 0x81, 0x04)
+      .bare(0x82, 0x06)
+      .raw(0x00);
+  assert(prog.record_count() == 4);
+  auto bytes = prog.encode();
+  assert(bytes.size() == 8 + 5 + 2 + 1);
+  check_throws([&] { AxeraMCodeProgram().verb(0xFF, 0, 0, {1, 2, 3, 4}); }, "bad verb");
+  check_throws([&] { AxeraMCodeProgram().short_unit(2, {1, 2}, 0x81, 0); }, "bad short payload len");
+  check_throws([&] { AxeraMCodeProgram().short_unit(0, {1}, 0x9F, 0); }, "0x9f missing extra");
+  g_checks++;
+
+  // 2. Synthetic FlatBuffers MCode blob:
+  //    Header (16 bytes): u32 at offset 0 -> tail_vector (aligned 8)
+  //    Segment 0 (uncompressed, 16 bytes = 2 words): starts with a7 00 00
+  //    Segment 1 (compressed, 32 bytes = 4 words): short_unit_encode of 16 bytes starting with a7 00 00
+  auto push_u16 = [](std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+  };
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+  };
+
+  std::vector<uint8_t> raw_seg1(16, 0);
+  raw_seg1[0] = 0xA7;
+  auto comp_seg1 = axera_short_unit_encode(raw_seg1);
+  assert(comp_seg1.size() <= 32);
+
+  std::vector<uint8_t> blob(16, 0);  // header_bytes = 16
+  // Segment 0 at 16..32 (2 words)
+  blob.push_back(0xA7);
+  blob.resize(32, 0);
+  // Segment 1 at 32..64 (4 words, compressed)
+  blob.insert(blob.end(), comp_seg1.begin(), comp_seg1.end());
+  blob.resize(64, 0);
+
+  // Tail vector at offset 64 (8-byte aligned, pad = 0):
+  //   [0..4)  count = 2
+  //   [4..8)  rel_off[0] -> table 0 (in reverse stream order: seg 1 is table 0, seg 0 is table 1)
+  //   [8..12) rel_off[1] -> table 1
+  const size_t vec = 64;
+  // Write header pointer at offset 0 -> 64
+  blob[0] = 64;
+  push_u32(blob, 2);   // n = 2
+  push_u32(blob, 12);  // at 68: 68 + 12 = 80 (table 0: seg 1)
+  push_u32(blob, 32);  // at 72: 72 + 32 = 104 (table 1: seg 0)
+  push_u32(blob, 0);   // padding to 80
+
+  // Table 0 at 80 (vtable at 96 -> voff = -16, fields: 2=words(4), 5=compressed_len)
+  push_u32(blob, static_cast<uint32_t>(-16));  // 80: vtable at 80 - (-16) = 96
+  push_u32(blob, 4);                           // 84: field 2 = 4 words
+  push_u32(blob, static_cast<uint32_t>(comp_seg1.size()));  // 88: field 5 = compressed_len
+  push_u32(blob, 0);                           // 92: pad
+  // vtable 0 at 96 (vsz=16, tsz=12, f0=0, f1=0, f2=4, f3=0, f4=0, f5=8)
+  push_u16(blob, 16);
+  push_u16(blob, 12);
+  push_u16(blob, 0);
+  push_u16(blob, 0);
+  push_u16(blob, 4);
+  push_u16(blob, 0);
+  push_u16(blob, 0);
+  push_u16(blob, 8);
+  // Wait: vec + 4 + 4*1 = 72, 72 + 32 = 104, currently blob.size() = 112!
+  // Let's fix table 1 offset to blob.size() - 72!
+  const uint32_t t1_pos = static_cast<uint32_t>(blob.size());
+  const uint32_t t1_rel = t1_pos - 72;
+  blob[72] = static_cast<uint8_t>(t1_rel & 0xFF);
+  blob[73] = static_cast<uint8_t>((t1_rel >> 8) & 0xFF);
+  blob[74] = static_cast<uint8_t>((t1_rel >> 16) & 0xFF);
+  blob[75] = static_cast<uint8_t>((t1_rel >> 24) & 0xFF);
+
+  // Table 1 at t1_pos (vtable at t1_pos + 8 -> voff = -8, field 2 = 2 words)
+  push_u32(blob, static_cast<uint32_t>(-8));
+  push_u32(blob, 2);  // field 2 = 2 words
+  push_u16(blob, 10);
+  push_u16(blob, 8);
+  push_u16(blob, 0);
+  push_u16(blob, 0);
+  push_u16(blob, 4);
+
+  auto man = axera_mcode_parse_manifest(blob);
+  assert(man.header_bytes == 16);
+  assert(man.tail_vector == vec);
+  assert(man.segments.size() == 2);
+  assert(man.segments[0].offset == 16 && man.segments[0].length == 16 && !man.segments[0].compressed);
+  assert(man.segments[1].offset == 32 && man.segments[1].length == 32 && man.segments[1].compressed);
+  assert(man.segments[1].compressed_len == comp_seg1.size());
+  assert(axera_mcode_check_manifest(blob).empty());
+  g_checks++;
+
+  // Corrupt segment 0 header -> check_manifest catches it
+  auto bad = blob;
+  bad[16] = 0x00;
+  auto errs = axera_mcode_check_manifest(bad);
+  assert(!errs.empty());
+  g_checks++;
+}
+
 }  // namespace
 
 int main() {
@@ -185,6 +290,7 @@ int main() {
   test_quantizers();
   test_tile_predictors();
   test_transpose_and_short_unit();
+  test_mcode_manifest_and_builder();
   std::printf("%d checks passed\n", g_checks);
   return 0;
 }

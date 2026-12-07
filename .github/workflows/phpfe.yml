@@ -26,17 +26,32 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_RANDOM_ROOT_PASSWORD: "1"
+          MARIADB_DATABASE: phpfe
+          MARIADB_USER: phpfe
+          MARIADB_PASSWORD: phpfe-test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v7
 
       - name: Submodules (QBE and the mruby tool)
         run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
 
-      - name: Install php (with php-ast, the parser of the front end, and pdo_sqlite), ruby, rake and the runtime's libraries
+      - name: Install PHP with ast, pdo_sqlite and mysqli, Ruby, Rake and runtime libraries
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
-          sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 ruby rake \
-            libpcre2-dev libsqlite3-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl
+          sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 php-mysql ruby rake \
+            libpcre2-dev libsqlite3-dev libmariadb-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl
 
       - name: Build QBE and the mruby tool
         run: |
@@ -45,3 +60,11 @@ jobs:
 
       - name: PHP programs against php
         run: tests/phpfe/run.sh
+
+      - name: mysqli against MariaDB
+        env:
+          PHPFE_MYSQL_PORT: ${{ job.services.mariadb.ports[3306] }}
+          PHPFE_MYSQL_DATABASE: phpfe
+          PHPFE_MYSQL_USER: phpfe
+          PHPFE_MYSQL_PASSWORD: phpfe-test
+        run: tests/phpfe/mysqli.sh

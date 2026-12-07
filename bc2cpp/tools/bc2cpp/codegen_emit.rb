@@ -1081,15 +1081,21 @@ class CodeGen
       # NILABLE_EMBED_SUPPORT: a tagged field stores through its setter helper;
       # the check below still runs first, so a refused value leaves the field
       # unchanged and the assigned value (not the field) is returned.
+      outlined = type == :value && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
       store =
         if NULLABLE_TYPES.include?(type)
           "  bc2cpp_fixnum_or_nil_set(&((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}, arg);\n"
         elsif type == :value
           field = "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}"
-          keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
-          "  #{keep}\n" \
-            "  ((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)} = arg;\n" \
-            "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
+          # EMBED_STORE_OUTLINED: SETIV's shared store (its keep of an immediate old value is a tag test), returning arg.
+          if outlined
+            "  return bc2cpp_embed_store_unfrozen(M, self, &#{field}, arg);\n"
+          else
+            keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
+            "  #{keep}\n" \
+              "  ((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)} = arg;\n" \
+              "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
+          end
         else
           "  ((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)} = #{ops[:unbox]}(arg);\n"
         end
@@ -1123,7 +1129,7 @@ class CodeGen
           #{guard}
         #{store.chomp}
           #{guard}
-          return arg;
+          #{'return arg;' unless outlined}
         }
 
         static mrb_value #{entry}(mrb_state* M, mrb_value self) {
