@@ -1270,6 +1270,15 @@ class CodeGen
     @fiber_free_plain = ENV['BC2CPP_FIBER_FREE_PLAIN'] != '0' && fiber_free?
   end
 
+  # ROOT_CONTEXT_ONLY: under CORE_FIBER_FREE (which refutes any other native that sets M->c, core_fiber_free.rb) the
+  # context is always the root one, so the `M->c == M->root_c` tests in front of direct core calls are left out, with
+  # the else they guard. BC2CPP_ROOT_CONTEXT_ONLY=0 keeps them.
+  def root_context_only?
+    return @root_context_only if defined?(@root_context_only)
+
+    @root_context_only = ENV['BC2CPP_ROOT_CONTEXT_ONLY'] != '0' && fiber_free?
+  end
+
   def rsm_impl_name(d) = "#{cpp_name(d.owner, d.name)}#{RSM_SUFFIX}_impl"
 
   # The variant's code (its step, its entry and the helpers it uses), or '' when the method cannot take the resumable

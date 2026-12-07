@@ -156,7 +156,7 @@ class CodeGen
     test = format(GUARDED_INLINE_TESTS.fetch(klass), r: recv)
     "  // GUARDED_BLOCK_INLINE :#{BytecodeIR.for(irep).source_at(send_idx).sym} -- exact #{klass} receiver runs " \
       "the block body inline; any other receiver takes the send below\n" \
-      "  if (M->c == M->root_c && #{test}) {\n#{inlined}    goto #{label};\n  }\n"
+      "  if (#{root_context_only? ? '' : 'M->c == M->root_c && '}#{test}) {\n#{inlined}    goto #{label};\n  }\n"
   end
 
   # RegisterFlow::SEND_SKIP_LABEL reads the send's address back from this name.

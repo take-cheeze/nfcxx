@@ -461,11 +461,13 @@ suite.check('and the block\'s own value counts (a block that ends in an Array)',
                                                     block_returns: declared).holds)
 
 # --- CORE_FIBER_FREE (core_fiber_free.rb), which builds on this proof -------------------------------------------------
-fiber_free = lambda do |engine:, core: {}, native: INDEX_C, left_out: Set.new, native_name: 'native.c', defining: nil|
+fiber_free = lambda do |engine:, core: {}, native: INDEX_C, left_out: Set.new, native_name: 'native.c', defining: nil,
+                        context_setters: []|
   with_world(suite, engine: engine, core: core, native: native, native_name: native_name) do |w|
     inputs = inputs_of(w)
     enumerators = EF.prove(inputs)
-    CoreFiberFree.prove(inputs, enumerator_free: -> { enumerators.holds }, left_out: left_out, defining: defining)
+    CoreFiberFree.prove(inputs, enumerator_free: -> { enumerators.holds }, left_out: left_out, defining: defining,
+                                context_setters: context_setters)
   end
 end
 # Enumerator#next's shape: the one Fiber.new of mruby's Ruby.
@@ -509,6 +511,25 @@ Dir.mktmpdir('fiber_c_makers') do |dir|
   sdr = StaticDispatchRegistrations
   suite.check("fiber.c's definition and mruby.h's declaration call no mrb_fiber_new", sdr.fiber_c_makers([own, decl]).empty?)
   suite.check('another native that calls it does', sdr.fiber_c_makers([own, decl, call]) == [call])
+end
+# ROOT_CONTEXT_ONLY: the proof also says the context is always the root one, so a native that switches it refutes it.
+suite.check('a native that sets the state\'s context refutes it',
+            !fiber_free.call(engine: engine_ok, context_setters: ['mrbgems/mruby-task/src/task.c']).holds)
+Dir.mktmpdir('context_setters') do |dir|
+  write = ->(rel, text) { File.join(dir, rel).tap { |p| FileUtils.mkdir_p(File.dirname(p)) && File.write(p, text) } }
+  own = [write.call('3rd/mruby/src/state.c', "static void i(mrb_state *mrb) { mrb->c = mrb_malloc(mrb, 1); }\n"),
+         write.call('3rd/mruby/src/vm.c', "static void t(mrb_state *mrb, struct mrb_context *c) { mrb->c = c->prev; }\n"),
+         write.call('3rd/mruby/src/error.c', "void a(mrb_state *mrb) { struct mrb_context *c = mrb->c = mrb->root_c; }\n"),
+         write.call(fiber_src, "static void s(mrb_state *mrb, struct mrb_context *c) { mrb->c = c; }\n")]
+  task = write.call('mrbgems/mruby-task/src/task.c', "static void s(mrb_state *mrb, struct t *t) { mrb->c = &t->c; }\n")
+  named = write.call('src/host.c', "void h(mrb_state *st, struct mrb_context *x) { st->c = x; }\n")
+  reads = write.call('src/reads.c', "void k(mrb_state *mrb, mrb_value o, struct RClass *c) {\n" \
+                                    "  mrb_obj_ptr(o)->c = c;\n  if (mrb->c == mrb->root_c) mrb->c->status = 0;\n}\n")
+  comment = write.call('src/doc.c', "/* mrb->c = other; */\nint x;\n")
+  setters = ->(files) { CoreFiberFree.context_setters(files, StaticDispatchRegistrations.method(:strip_c_comments)) }
+  suite.check("mruby's own context code (state.c, vm.c, error.c) and fiber.c set no other context", setters.call(own).empty?)
+  suite.check('a task switch does, and so does a state under another name', setters.call(own + [task, named]) == [task, named])
+  suite.check("a class pointer, a comparison and a comment are no context set", setters.call([reads, comment]).empty?)
 end
 suite.check("value.h's type-name table does not",
             fiber_free.call(engine: engine_ok, native: fiber_c.call("return self;\n}\n#define T(f) f(MRB_TT_FIBER,       struct RFiber,      \"Fiber\")\nstatic void fx_x(void) {")).holds)
