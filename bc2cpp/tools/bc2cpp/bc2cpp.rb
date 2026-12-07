@@ -2105,16 +2105,18 @@ BC2CPP_MAIN = lambda do
     #endif
       mrb_iv_set(M, obj, id, v);
     }
-    // EMBED_STORE_OUTLINED (codegen_ivar_poly.rb ivar_set_code): an embedded mrb_value slot's store, the same frozen
-    // test, keep of the old value, store and write barrier as the inline form, in one out-of-line copy.
-    [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store_unfrozen(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
+    // EMBED_STORE_OUTLINED (codegen_ivar_poly.rb ivar_set_code, and the synthesized attr writers of codegen_emit.rb):
+    // an embedded mrb_value slot's store, the same frozen test, keep of the old value, store and write barrier as the
+    // inline form, in one out-of-line copy. It returns the stored value, so a writer returns through it.
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store_unfrozen(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
       if (!bc2cpp_stores_itself(*slot, v)) bc2cpp_keep_old(M, *slot);
       *slot = v;
       mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(obj), v);
+      return v;
     }
-    [[maybe_unused, gnu::noinline]] static void bc2cpp_embed_store(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
+    [[maybe_unused, gnu::noinline]] static mrb_value bc2cpp_embed_store(mrb_state* M, mrb_value obj, mrb_value* slot, mrb_value v) {
       if (mrb_unlikely(mrb_frozen_p(mrb_obj_ptr(obj)))) mrb_check_frozen(M, mrb_obj_ptr(obj));
-      bc2cpp_embed_store_unfrozen(M, obj, slot, v);
+      return bc2cpp_embed_store_unfrozen(M, obj, slot, v);
     }
     // EMBED_STORE_AT: the slot as obj's struct offset in alignof(mrb_value) units, value first (mostly the result of
     // the call just before, in the first argument register), so a site neither loads DATA_PTR nor moves the value.
