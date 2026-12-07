@@ -914,11 +914,11 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
       suite.check('a direct callee gives its arena back on return (CALLEE_ARENA)',
                   body_of.call(code, 'callee_store_kept').include?('GcRoot_reset_list_impl(') &&
                   body_of.call(code, 'reset_list').include?(exit_open))
+      n_body = ->(name) { code[/GcRoot_#{name}_impl\(mrb_state\* M, mrb_value self, mrb_value n\) \{.*?\n\}\n/m].to_s }
       suite.check('a forward-only body over a bounded callee keeps its arena; a recursive one keeps its exit (BOUNDED_CALLEE)',
                   body_of.call(code, 'bounded_caller').include?('GcRoot_bounded_mid_impl(') &&
-                  body_of.call(code, 'bounded_mid').include?('GcRoot_mark_all_impl(') &&
-                  !body_of.call(code, 'bounded_mid').include?(exit_open) &&
-                  code[/GcRoot_deep_impl\(mrb_state\* M, mrb_value self, mrb_value n\) \{.*?\n\}\n/m].to_s.include?(exit_open))
+                  n_body.call('bounded_mid').include?('GcRoot_mark_all_impl(') &&
+                  !n_body.call('bounded_mid').include?(exit_open) && n_body.call('deep').include?(exit_open))
       deep_growth = rooted['deep_flat'][:compiled].first.to_s[/=> \[(\d+), /, 1]&.to_i
       suite.check("a 300-deep recursion leaves the arena flat (grew #{deep_growth.inspect})",
                   rooted['deep_flat'][:ok] && rooted['deep_flat'][:compiled].first.to_s.end_with?(', "dx"]') &&
