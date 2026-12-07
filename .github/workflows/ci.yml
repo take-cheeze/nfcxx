@@ -604,7 +604,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
-      bc2cpp-changes, world, mrbc-rb, mrbbc-native, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      bc2cpp-changes, world, mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem-changes, cext2mrbgem, mrbbc-changes, mrbbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -1025,8 +1025,8 @@ jobs:
     needs: bc2cpp-changes
     if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
     runs-on: ubuntu-24.04
-    # The emitter oracle suite: the golden, CLI and integration tests against the fork's mrbc. The mrbbc native tests that
-    # ran here too (37 of a 42-minute job, and a slow runner's run hit the 60-minute limit) are the mrbbc-native job.
+    # Native integration plus the full emitter oracle suite: main runs take about 34 minutes, and a PR run on a slow
+    # runner was cancelled at 45 (its other jobs took about half as long again as on main).
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -1045,35 +1045,7 @@ jobs:
       - name: Self compilation artifacts and registration
         run: bundle exec ruby tests/bc2cpp/self_compile.rb
 
-      - name: Golden, CLI and integration tests against the fork's mrbc
-        run: tests/bc2cpp/run_mrbc_rb.sh
-
-  # The mrbbc native tests: the mrbbc native worlds and the tests/bc2cpp/mrbbc_* suites, built with the mrbbc backend. Three
-  # shards on three runners: shard k runs every third command of the list below (the lines that are not comments), starting
-  # with the k-th, so world shard k/3 and a third of the suites go to each, four at a time (run_parallel.sh). Every shard
-  # builds the same tools first. A new command goes anywhere in the list; raise the shard count here, in the awk filter and in
-  # the world lines' --shard when the shards outgrow the timeout.
-  mrbbc-native:
-    needs: bc2cpp-changes
-    if: github.event_name != 'schedule' && needs.bc2cpp-changes.outputs.changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2]
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-          bundler-cache: true
-
-      - name: Install build tools
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bison gperf autoconf automake libtool
-
-      - name: mrbbc backend lowering and runtime, shard ${{ matrix.shard }} of 3
+      - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
           git submodule update --init --depth 1 3rd/mruby-onig-regexp
@@ -1083,9 +1055,8 @@ jobs:
           bundle exec ruby scripts/setup-mrbbc-scripts.rb
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
-          awk -v shard=${{ matrix.shard }} '!/^[[:space:]]*(#|$)/ { if (n++ % 3 == shard) print }' <<'CMDS' | bash tests/bc2cpp/run_parallel.sh
-          # The native worlds run serially within a world shard and are the longest commands: one world shard per job
-          # shard (the first three lines), started first.
+          bash tests/bc2cpp/run_parallel.sh <<'CMDS'
+          # The native worlds run serially within a shard and are the longest commands: three shards, started first.
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/3
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/3
           bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/3
@@ -1150,6 +1121,9 @@ jobs:
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
           CMDS
+
+      - name: Golden, CLI and integration tests against the fork's mrbc
+        run: tests/bc2cpp/run_mrbc_rb.sh
 
   # mrbc-snapshot: the oracle-free verification. bc2cpp/tools/mrbc_rb/snapshot.txt (and snapshot_world.txt for the inputs of the pinned
   # world; the world commit in its header is informational, a pin bump alone does not fail: keys are content hashes) records, per input (content hash of the file
