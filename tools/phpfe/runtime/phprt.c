@@ -2020,7 +2020,9 @@ int builtin_lookup(const char *lname) {
   return -1;
 }
 
-const char *builtin_name(int id) { return builtin_info[id].name; }
+const char *builtin_name(int id) {
+  return id >= 0 && id < B_COUNT_ ? builtin_info[id].name : NULL;
+}
 int64_t builtin_byref(int id) { return builtin_info[id].byref; }
 
 /* A builtin called through a value (a callable): its argument count is checked here (the front end checks direct calls). */
