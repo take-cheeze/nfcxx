@@ -81,10 +81,27 @@ run_with() {
   cached=""; [ "$be" = host ] || cached=$(bin_cache_file "test_poly-$label" "NFCXX_BACKEND=$be" "${cc[@]}" "${args[@]}")
   if [ -n "$cached" ] && [ -x "$cached" ]; then
     cp -p "$cached" "$tmp/$label/test_poly"; echo "     $label uop/test_poly: compile skipped, program from $cached"
-  elif ! out=$(NFCXX_BACKEND=$be "${cc[@]}" "${args[@]}" -o "$tmp/$label/test_poly" 2>&1); then
-    echo "FAIL $label uop/test_poly (build)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; return
   else
-    [ -z "$cached" ] || bin_cache_store "$tmp/$label/test_poly" "$cached"
+    objdir="$tmp/$label/objs"; mkdir -p "$objdir"
+    jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+    all_srcs=(tests/uop/test_poly.cpp "${lib[@]}" "${srcs[@]}")
+    objs=(); pids=()
+    for f in "${all_srcs[@]}"; do
+      obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
+      objs+=("$obj")
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
+      (NFCXX_BACKEND=$be "${cc[@]}" -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1) &
+      pids+=($!)
+    done
+    cbad=0
+    for p in "${pids[@]}"; do wait "$p" || cbad=1; done
+    if [ "$cbad" = 1 ]; then
+      echo "FAIL $label uop/test_poly (build)"; cat "$objdir"/*.log | grep -v 'prelinker' | head -40; fail=1; return
+    elif ! out=$(NFCXX_BACKEND=$be "${cc[@]}" "${objs[@]}" "${libs[@]}" "${extra[@]}" -o "$tmp/$label/test_poly" 2>&1); then
+      echo "FAIL $label uop/test_poly (link)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; return
+    else
+      [ -z "$cached" ] || bin_cache_store "$tmp/$label/test_poly" "$cached"
+    fi
   fi
   [ -z "${UOP_POLY_OUT:-}" ] || { mkdir -p "$UOP_POLY_OUT" && cp "$tmp/$label/test_poly" "$UOP_POLY_OUT/test_poly-$label"; }
   if res=$("$tmp/$label/test_poly" "$tmp/$label/onnx" 2>&1); then

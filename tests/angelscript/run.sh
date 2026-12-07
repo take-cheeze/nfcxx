@@ -32,24 +32,40 @@ as=build/angelscript
 if { [ ! -f "$as/libangelscript.a" ] || [ ! -f "$as/libangelscript-portable.a" ] || [ ! -f "$as/scriptarray.o" ] || [ ! -f "$as/scriptdictionary.o" ] || [ ! -f "$as/weakref.o" ]; } && ! scripts/setup-angelscript.sh >"$tmp/setup.log" 2>&1; then
   echo "SKIP angelscript: scripts/setup-angelscript.sh failed (network?)"; tail -3 "$tmp/setup.log"; exit 0
 fi
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+ver=$(sed -n 's/^version: //p' "$as/MANIFEST")
 for be in $backends; do
+  pids=()
+  tags=()
   for mode in native generic; do
-  lib=$as/libangelscript.a; flags=
-  [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates fntemplates optionals smartptrs smartptrs2 containers2; do
-    want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
-    bin=$tmp/$prog-$be-$mode
-    addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
-    if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
-                 $addons "$lib" -lpthread -o "$bin" 2>&1); then
-      echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; fail=1; continue
-    fi
-    if "$bin" >"$bin.out" 2>&1 && diff -u "$want" "$bin.out" >"$bin.diff"; then
-      echo "ok   $be $mode angelscript $prog ($(sed -n 's/^version: //p' "$as/MANIFEST"))"
-    else
-      echo "FAIL $be $mode $prog: output"; head -30 "$bin.diff" "$bin.out"; fail=1
-    fi
+    lib=$as/libangelscript.a; flags=
+    [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
+    for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates fntemplates optionals smartptrs smartptrs2 containers2; do
+      tag="$be-$mode-$prog"
+      tags+=("$tag")
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
+      (
+        want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
+        bin=$tmp/$tag
+        addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
+        if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
+                     $addons "$lib" -lpthread -o "$bin" 2>&1); then
+          { echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; } > "$bin.msg"
+          touch "$bin.fail"
+        elif "$bin" >"$bin.out" 2>&1 && diff -u "$want" "$bin.out" >"$bin.diff"; then
+          echo "ok   $be $mode angelscript $prog ($ver)" > "$bin.msg"
+        else
+          { echo "FAIL $be $mode $prog: output"; head -30 "$bin.diff" "$bin.out"; } > "$bin.msg"
+          touch "$bin.fail"
+        fi
+      ) &
+      pids+=($!)
+    done
   done
+  for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  for tag in "${tags[@]}"; do
+    [ -f "$tmp/$tag.msg" ] && cat "$tmp/$tag.msg"
+    [ -f "$tmp/$tag.fail" ] && fail=1
   done
 done
 exit $fail

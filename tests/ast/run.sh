@@ -28,9 +28,11 @@ unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAS
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
+  jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   out=$tmp/$be; mkdir -p "$out"; objs=(); pids=(); bad=0
   for f in "${srcs[@]}" tests/ast/driver.cpp tests/ast/engine.cpp tests/ast/tier.cpp tests/ast/jit.cpp; do   # compile in parallel
     o=$out/$(basename "$f" .cpp).o; objs+=("$o")
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
     (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast "$f" -o "$o" > "$o.log" 2>&1) & pids+=($!)
   done
   for p in "${pids[@]}"; do wait "$p" || bad=1; done
@@ -119,6 +121,7 @@ for be in $backends; do
   cdir=$out/count; mkdir -p "$cdir"; cobjs=(); cpids=(); cbad=0
   for f in "${srcs[@]}" tests/ast/driver.cpp; do
     o=$cdir/$(basename "$f" .cpp).o; cobjs+=("$o")
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
     (NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast "$f" -o "$o" > "$o.log" 2>&1) & cpids+=($!)
   done
   for p in "${cpids[@]}"; do wait "$p" || cbad=1; done

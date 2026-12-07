@@ -25,6 +25,8 @@ rejects = lambda do |label, &test|
 end
 
 [%w[bc2cpp/tools/bc2cpp/bc2cpp.rb], %w[tests/bc2cpp/fetch.sh], %w[docs/notes/test.md],
+ %w[tools/mrbbc/mrb_lower.cpp], %w[tests/mrbbc/lower/a.rb],
+ %w[tools/cext2mrbgem/a.rb], %w[tests/cext2mrbgem/run.sh],
  %w[bc2cpp/new.rb docs/new.md tests/bc2cpp/new.sh], ["docs/notes/\nbe/x.md"],
  ["docs/\xff.md".b]].each do |paths|
   check.call("isolated PR: #{paths.inspect}") do
@@ -95,7 +97,7 @@ world_scripts = Dir[File.join(repo, 'tests/bc2cpp/run_*.sh')].flat_map do |file|
   File.read(file).scan(%r{(?<![\w/.-])scripts/([A-Za-z0-9_-]+\.rb)}).flatten
 end.uniq.select { |name| File.file?(File.join(repo, 'scripts', name)) }.sort
 ci_workflow = YAML.safe_load(workflow)
-bc2cpp_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('bc2cpp-changes').fetch('steps')
+bc2cpp_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
                                           .map { |step| step.fetch('with', {})['filters'] }.compact.first)
 listed = bc2cpp_filter.fetch('bc2cpp').grep(%r{\Ascripts/[^*/]+\.rb\z}).map { |path| path.delete_prefix('scripts/') }
 check.call('bc2cpp worlds name scripts') { world_scripts.length > 10 }
@@ -107,11 +109,11 @@ LEGS = ['cases (QBE and gcc backends)', 'uop core and numpy (QBE backend)'].free
 def outcomes(full, pathb, bc2cpp = false, cext = false, mrbbc = false)
   needs = { 'pathb-changes' => { 'result' => 'success', 'outputs' => {
     'full_ci' => full.to_s, 'changed' => pathb.to_s,
-    'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } })
-  } },
-            'bc2cpp-changes' => { 'result' => 'success', 'outputs' => { 'changed' => bc2cpp.to_s } },
-            'cext2mrbgem-changes' => { 'result' => 'success', 'outputs' => { 'changed' => cext.to_s } },
-            'mrbbc-changes' => { 'result' => 'success', 'outputs' => { 'changed' => mrbbc.to_s } } }
+    'test_matrix' => JSON.generate(LEGS.map { |name| { 'name' => name, 'run' => 'true' } }),
+    'bc2cpp_changed' => bc2cpp.to_s,
+    'cext2mrbgem_changed' => cext.to_s,
+    'mrbbc_changed' => mrbbc.to_s
+  } } }
   [[CiScope::FULL_JOBS, full], [CiScope::PATHB_JOBS, pathb], [CiScope::BC2CPP_JOBS, bc2cpp], [CiScope::CEXT_JOBS, cext],
    [CiScope::MRBBC_JOBS, mrbbc]].each do |names, enabled|
     names.each { |name| needs[name] = { 'result' => enabled ? 'success' : 'skipped' } }
@@ -148,17 +150,14 @@ needs['mrbbc']['result'] = 'success'
 rejects.call('no mrbbc change: a job that ran anyway is a selection mismatch') { CiScope.validate(needs, nil, 'pull_request') }
 ['', 'unknown', nil, true].each do |value|
   needs = outcomes(false, false, false, false, true)
-  needs['mrbbc-changes']['outputs']['changed'] = value
+  needs['pathb-changes']['outputs']['mrbbc_changed'] = value
   rejects.call("invalid mrbbc changed=#{value.inspect}") { CiScope.validate(needs) }
 end
-needs = outcomes(false, false, false, false, true)
-needs['mrbbc-changes']['result'] = 'failure'
-rejects.call('mrbbc selection failed') { CiScope.validate(needs) }
 
-# The mrbbc filter (ci.yml, mrbbc-changes) covers what the suites read: every repository path a tests/mrbbc/*/run.sh names as
+# The mrbbc filter (ci.yml, pathb-changes) covers what the suites read: every repository path a tests/mrbbc/*/run.sh names as
 # $root/PATH, and, for a build output, the scripts and submodules that build it. The job runs every suite, and the lowering
 # in each value layout and under GC stress.
-mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('mrbbc-changes').fetch('steps')
+mrbbc_filter = YAML.safe_load(ci_workflow.fetch('jobs').fetch('pathb-changes').fetch('steps')
                                          .map { |step| step.fetch('with', {})['filters'] }.compact.first).fetch('mrbbc')
 mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby-tool-config.rb scripts/mruby-ninja.rb
                                             3rd/mruby-onig-regexp 3rd/mruby-json],
@@ -234,7 +233,7 @@ end
 end
 ['', 'unknown', nil, true].each do |value|
   needs = outcomes(true, true, true)
-  needs['bc2cpp-changes']['outputs']['changed'] = value
+  needs['pathb-changes']['outputs']['bc2cpp_changed'] = value
   rejects.call("invalid bc2cpp changed=#{value.inspect}") { CiScope.validate(needs) }
 end
 rejects.call('inconsistent selection') { CiScope.validate(outcomes(false, true)) }
