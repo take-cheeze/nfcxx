@@ -11029,6 +11029,28 @@ void mrbbc_str_chars(MV *dst, const MV *recv) {
   mrbbc_gc_leave(&frame);
 }
 
+/* String#each_line without a block: the newline-delimited Strings of the receiver, in order. */
+void mrbbc_str_lines(MV *dst, const MV *recv) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i = 0, len;
+  if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "each_line");
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  len = str_of(&roots[0])->len;
+  while (i < len) {
+    const MStr *s = str_of(&roots[0]);
+    long start = i;
+    while (i < len && s->p[i] != '\n') i++;
+    if (i < len && s->p[i] == '\n') i++;
+    roots[2] = new_str_enc(s->enc, s->p + start, i - start);
+    mrbbc_ary_push(&roots[1], &roots[2]);
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 /* Array#all? { |x| ... }: false at the first falsy block result (the loop stops there), else true */
 static void ary_all(MV *dst, const MV *recv, const MV *blk) {
   MV roots[6];
@@ -13975,6 +13997,10 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     *dst = int_value(0);
   } else if (strcmp(name, "flush") == 0 && argc == 0) {
     *dst = argv[0];  /* the writes are not buffered */
+  } else if (strcmp(name, "binmode") == 0 && argc == 0) {
+    *dst = argv[0];
+  } else if (strcmp(name, "sync=") == 0 && argc == 1) {
+    *dst = argv[1];
   } else {
     char msg[160];
     snprintf(msg, sizeof msg, "%s of a File open for writing is not lowered yet", name);
@@ -15091,6 +15117,12 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
   if (strcmp(name, "flush") == 0 && argc == 0) {
     if (fd == 1) fflush(stdout);
     *dst = argv[0];
+  } else if (strcmp(name, "binmode") == 0 && argc == 0) {
+    *dst = argv[0];
+  } else if (strcmp(name, "sync=") == 0 && argc == 1) {
+    if (fd == 1) fflush(stdout);
+    else if (fd == 2) fflush(stderr);
+    *dst = argv[1];
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
     *dst = int_value(fd);
   } else if (strcmp(name, "flock") == 0 || strcmp(name, "fsync") == 0 || strcmp(name, "chmod") == 0 ||
