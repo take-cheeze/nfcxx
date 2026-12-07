@@ -1278,7 +1278,7 @@ class CodeGen
   # step (a synthetic method of the enclosing owner), so a suspendable method can CALL it instead of calling it from C. Its
   # env carries a frame maker (emit_rproc_construction); the block takes mandatory or rest-only parameters.
   def block_step_candidate?(region, owner_def, builder_upvars = nil)
-    return false unless owner_def && !@block_step_compile && !fiber_free_plain?
+    return false unless owner_def && !@block_step_compile && !(respond_to?(:fiber_free_plain?, true) && fiber_free_plain?)
 
     block = region[:block_irep]
     return false unless (region[:upvars] || []).empty? || block_step_upvars_ok?(region, owner_def, builder_upvars)
