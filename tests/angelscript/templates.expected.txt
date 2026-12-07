@@ -1,0 +1,24 @@
+registration failures: 0
+Box is a template: yes, Box<int> a value type: yes, Stack<string> a reference type: yes
+Stack<float> boxed() registered: no, Inventory properties: 3, unbound_result() registered: no
+script: Box(3) Box(5) Box('hi') Box((1f,2f))
+script: Box(8) Box('hi!') Box((4f,6f)) Box(16)
+script: inventory Box(7) Box('bag') Box((5f,6f))
+script: funcdef 42 2
+script: array 4 Box(3) 6
+script: pair 1=one 2=one one
+script: boxes live 12
+script: ints [1 2 3] top 3 size 3 boxed Box(3)
+script: total 6 size 0
+script: list [4 5 6] 6
+script: floats [1f]
+script: strings ['w0' 'w1' 'w2'] w2 Box('w1')
+script: vecs 3,4 size 0
+script: boxes [Box(8) Box(16)] Box(16)
+script: stacks live 6
+host: boxes live 0, stacks live 0
+wrong (1, 1) INFO: Compiling void f()
+wrong (1, 18) ERR: Attempting to instantiate invalid template type 'Stack<double>'
+Stack<double> builds: no
+host: after shutdown: boxes=0 stacks=0
+OK
