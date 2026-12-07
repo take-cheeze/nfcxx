@@ -349,7 +349,10 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
           return 1;
         }
       PV *cargs = xalloc(sizeof(PV) * (size_t)(a->n + 1));
-      for (int64_t e = 0; e < a->n; e++) cargs[e] = pv_copy(&a->vals[e]);
+      /* call_user_func_array('f', [&$x]): a reference in the array goes to a by-reference parameter as one */
+      for (int64_t e = 0; e < a->n; e++)
+        if (a->vals[e].tag == PHP_REFERENCE && phprt_call_byref(&c, (int)e)) phprt_copy_ref(&cargs[e], &a->vals[e]);
+        else cargs[e] = pv_copy(&a->vals[e]);
       cb_call(&c, r, cargs, (int)a->n);
       return 1;
     }

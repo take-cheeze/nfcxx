@@ -22,6 +22,9 @@ class CodeGen
 
     return NumericFlow::INT if fixnum_proof_entry_arg?(irep, reg, owner)
 
+    lcf_declared = declared_lcf_entry(irep, reg)
+    return lcf_declared if lcf_declared
+
     pooled = @entry_arg_numeric && @entry_arg_numeric[[irep.label, reg.to_i]]
     declared = declared_numeric_entry(irep, reg)
     return pooled.nil? ? declared : pooled & declared if declared

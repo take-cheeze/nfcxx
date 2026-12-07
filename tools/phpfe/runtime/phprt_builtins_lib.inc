@@ -401,6 +401,20 @@ static int natcmp(PStr *a, PStr *b, int fold) {
   return 0;
 }
 
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+
+/* hash()'s cryptographic algorithms beyond the runtime's own md5, sha1 and sha256, from OpenSSL (php's names). */
+static const EVP_MD *php_md(const char *algo) {
+  static const char *names[][2] = {{"md4", "md4"}, {"sha224", "sha224"}, {"sha384", "sha384"}, {"sha512", "sha512"},
+                                   {"sha512/224", "sha512-224"}, {"sha512/256", "sha512-256"}, {"sha3-224", "sha3-224"},
+                                   {"sha3-256", "sha3-256"}, {"sha3-384", "sha3-384"}, {"sha3-512", "sha3-512"},
+                                   {"ripemd160", "ripemd160"}, {"whirlpool", "whirlpool"}};
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (!strcasecmp(algo, names[i][0])) return EVP_get_digestbyname(names[i][1]);
+  return NULL;
+}
+
 static int lib_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     case B_ARRAY_REPLACE:
@@ -594,6 +608,8 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
         fatalf("TypeError", "%s(): Argument #1 ($array) must be of type array, %s given", names[id - B_RESET], type_name(v));
       }
       PArr *a = arr(v);
+      /* reset, end, next and prev move the pointer of their own array: one still shared is copied first */
+      if (id != B_CURRENT && id != B_KEY && args[0].tag == PHP_REFERENCE) a = separate(&ref_of(&args[0])->val);
       if (id == B_RESET) a->ipos = first_live(a, 0);
       else if (id == B_END) {
         int64_t e = a->n - 1;
@@ -738,6 +754,11 @@ static int lib_builtin(int id, PV *r, PV *args, int nargs) {
         uint32_t c = crc32_of(p, (size_t)s->len);
         unsigned char be[4] = {(unsigned char)(c >> 24), (unsigned char)(c >> 16), (unsigned char)(c >> 8), (unsigned char)c};
         digest_result(r, be, 4, raw);
+      } else if (php_md(algo->s)) {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int ml = 0;
+        EVP_Digest(s->s, (size_t)s->len, md, &ml, php_md(algo->s), NULL);
+        digest_result(r, md, (int)ml, raw);
       } else if (xxh_digest(algo->s, s->s, (size_t)s->len, d) > 0) {
         digest_result(r, d, xxh_digest(algo->s, s->s, (size_t)s->len, d), raw);
       } else {

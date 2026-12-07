@@ -1,0 +1,45 @@
+registration failures: 0
+optional is a template: yes, optional<int> a value type: yes, of 8 bytes
+hidden() registered: no, Profile properties: 5
+script: a none b 5 c 5 a==b false b==c true b==5 true
+script: a 7 c none value_or -1 7
+script: a 8
+script: caught: empty optional
+script: parse 42 none
+script: half 2.5 false
+script: or_zero 3 0
+script: describe 'hi' none
+script: bump 2
+script: mood angry calm unknown true
+script: bool false true int64 42 -2
+script: tag #x false true
+script: mid 2,1 false
+script: boxed 4 false IntBox::make 5
+script: maybe box 7 false none
+script: best 3
+script: implicit 6 9 's'
+script: range false true 5 true false
+script: unit none
+script: unit 4 4
+script: halver 4 none 3
+script: apply 8 none
+script: lambda 11
+script: through 20
+script: sparse 5 none 3 set 2
+script: count_set 4
+script: caught: empty optional
+script: profile neo 40 4 2.5 rule 9 none
+script: copy false hero true
+script: account 70 none
+script: acc 30
+script: caught: empty optional
+host: nick='neo' age=40 home=3,4 score=25 tag=hero rule(4)=16 limit=50
+script: geo 5 -1 app 11
+script: inside 4 4
+host: best=3 tags live 0 accounts live 0 units live 0
+wrong (1, 1) INFO: Compiling void f()
+wrong (1, 21) ERR: Attempting to instantiate invalid template type 'optional<float>'
+optional<float> builds: no
+host: after shutdown: tags=0 accounts=0 units=0
+second engine: registration failures: 0, parse: yes, bump: no, through: no
+OK

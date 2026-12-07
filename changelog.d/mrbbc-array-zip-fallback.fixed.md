@@ -1,0 +1,1 @@
+- mrbbc preserves Array#zip when the program links a Ruby zip method for other receivers.

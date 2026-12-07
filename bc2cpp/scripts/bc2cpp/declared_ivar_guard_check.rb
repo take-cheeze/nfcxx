@@ -18,6 +18,7 @@
 #   MRBC=path/to/mrbc ruby scripts/bc2cpp/declared_ivar_guard_check.rb
 require 'tmpdir'
 require 'fileutils'
+require 'open3'
 require_relative 'check_support'
 require_relative 'fixture_runtime'
 
@@ -576,6 +577,106 @@ if build
   ensure
     ENV.delete('BC2CPP_SIG_DIRS')
     ENV.delete('BC2CPP_CLASS_REACH_VERIFY')
+  end
+end
+
+# TRUST_DECLARED (BC2CPP_TRUST_DECLARED, bc2cpp.rb): a trusting build takes every check above as an assumption, so an
+# optimised compile leaves no call behind one: the Integer/nil-accepting forms are assumptions too, and the class test's
+# bc2cpp_is_owner is pure, so the call whose result only the assumption reads goes. On a fixture, with and without
+# COMPACT_LABELS: the trusting -Os build runs right stores as the interpreter does, and its checked stores and
+# parameter call nothing but the store.
+TRUST_SOURCE = <<~RUBY
+  class Peer
+    def name; 'peer'; end
+  end
+  class Gauge
+    def initialize; @level = 0; @opt = nil; @peer = Peer.new; @maybe = nil; nil; end
+    def set(v); @level = v; nil; end
+    def set_opt(v); @opt = v; nil; end
+    def set_peer(p); @peer = p; nil; end
+    def set_maybe(p); @maybe = p; nil; end
+    def take(p); p.name; end
+    def level; @level; end
+  end
+RUBY
+TRUST_SIGS = <<~RBS
+  class Gauge
+    @level: Integer
+    @opt: Integer?
+    @peer: Peer
+    @maybe: Peer?
+    def take: (Peer p) -> String
+  end
+RBS
+TRUST_OWNERS = %w[Peer Gauge].freeze
+TRUST_DRIVER = <<~'RUBY'
+  g = Gauge.new
+  g.set(3)
+  g.set_opt(nil)
+  g.set_opt(4)
+  g.set_peer(Peer.new)
+  g.set_maybe(nil)
+  g.set_maybe(Peer.new)
+  puts g.take(Peer.new), g.level
+  puts 'end'
+RUBY
+TRUST_CHECKED = %w[set set_opt set_peer set_maybe take].freeze
+
+trust_objdump = %w[objdump llvm-objdump].find { |t| system(t, '--version', out: File::NULL, err: File::NULL) }
+
+# The calls each checked method's compiled body makes, by callee name.
+calls_of = lambda do |binary|
+  out, = Open3.capture2(trust_objdump, '-d', '-C', '--no-show-raw-insn', binary)
+  TRUST_CHECKED.to_h do |m|
+    body = out[/^\h+ <Gauge_#{m}_impl\(mrb_state\*[^>]*>:\n(.*?)(?=\n\n|\z)/m, 1].to_s
+    [m, body.scan(/\b(?:call|bl)q?\s+\h+ <([^(>]+)/).flatten]
+  end
+end
+
+if build
+  cxxflags = ENV.fetch('BC2CPP_CXXFLAGS', '')
+  %w[1 0].each do |labels|
+    puts "-- BC2CPP_COMPACT_LABELS=#{labels}: a trusting -Os build"
+    Dir.mktmpdir('trusted_declared') do |dir|
+      sig = File.join(dir, 'sig')
+      FileUtils.mkdir_p(sig)
+      File.write(File.join(sig, 'gauge.rbs'), TRUST_SIGS)
+      ENV['BC2CPP_SIG_DIRS'] = sig
+      ENV['BC2CPP_COMPACT_LABELS'] = labels
+      ENV['BC2CPP_PRESYM_HEADER'] = File.join(build, 'include/mruby/presym/id.h')
+      ENV['BC2CPP_CXXFLAGS'] = "#{cxxflags} -Os -DBC2CPP_TRUST_DECLARED"
+      code, err = Bc2cppFixtureRuntime.generate(TRUST_SOURCE, dir, only_owners: TRUST_OWNERS)
+      check.call('the stores and the parameter are checked',
+                 %w[@level @opt @peer @maybe].all? { |iv| code.include?("DECLARED_IVAR_GUARD Gauge##{iv}") } &&
+                   code.include?('DECLARED_PARAM_GUARD Gauge#take arg 1'))
+      scenario = <<~CPP
+        static int scenario(mrb_state* M) {
+          std::fflush(stdout);
+          mrb_load_string(M, R"APD(#{TRUST_DRIVER})APD");
+          std::fflush(stdout);
+          if (M->exc) { mrb_print_error(M); M->exc = nullptr; return 1; }
+          return 0;
+        }
+      CPP
+      built, output = Bc2cppFixtureRuntime.run(dir, err, TRUST_OWNERS, scenario, build: build, full: true)
+      sections = Bc2cppFixtureRuntime.sections(output)
+      first = ->(lines) { lines && (i = lines.index('end')) ? lines[0..i] : lines }
+      interpreted = first.call(sections['interpreted'])
+      compiled = first.call(sections['compiled'])
+      check.call('it builds, and the compiled run prints what the interpreted one does',
+                 built && interpreted&.last == 'end' && interpreted == compiled)
+      puts output.lines.last(30).join unless built && interpreted == compiled
+      next puts('  SKIP the call listing: no objdump') unless trust_objdump && built
+
+      calls = calls_of.call(File.join(dir, 'fixture'))
+      check.call('each checked method has a compiled body', calls.values.none?(&:empty?))
+      left = calls.transform_values { |c| c.grep(/is_owner|violation|owner_class_at/) }.reject { |_, c| c.empty? }
+      check.call('no checked store or parameter calls bc2cpp_is_owner or a violation helper', left.empty?)
+      puts "    left: #{left}" unless left.empty?
+    ensure
+      %w[BC2CPP_SIG_DIRS BC2CPP_COMPACT_LABELS BC2CPP_PRESYM_HEADER].each { |k| ENV.delete(k) }
+      cxxflags.empty? ? ENV.delete('BC2CPP_CXXFLAGS') : ENV['BC2CPP_CXXFLAGS'] = cxxflags
+    end
   end
 end
 

@@ -1,0 +1,92 @@
+registration failures: 0
+name_of: string name_of(Node@)
+make_owned: Node@ make_owned(const string&in)
+take_loose: missing
+get_current: Node@ get_current()
+set_current: void set_current(Node@)
+get_mine: Node@ get_mine()
+get_nobody: Node@ get_nobody()
+set_nobody: missing
+get_maybe_current: Node@ get_maybe_current()
+get_solo: missing
+opt_cref: string opt_cref(Node@)
+opt_ref: Node@ opt_ref(int)
+slot_text: string slot_text(const Slot<Node@>&in)
+shared_slot: missing
+seven: Fixed<const int> seven()
+host_slot: Slot<const Node@> host_slot()
+Chooser: Node@ Chooser::choose(Node@, Node@)
+Chooser: Node@ Chooser::wrap(Node@)
+Chooser: string Chooser::label(Node@)
+Holder: Node@ Holder::get_slot() const
+Holder: Node@ Holder::get_link() const
+Holder: Node@ Holder::get_extra() const
+Slot<Node@>: 6 methods
+Slot<const Node@>: 3 methods
+Fixed<const int>: 1 methods
+script: held a#3 kept is a true name_of a null
+script: script dropped a: a#2 live 1
+host: ~Node a
+script: host dropped a: live 0
+script: make_counted c#2 uses_of 2 0
+script: make_owned o#2
+script: pair_of 3 c#4 null total_uses 10
+script: visit c#6 null
+script: produce 1 produced#2
+host: ~Node produced
+host: ~Node c
+host: ~Node o
+script: live 0
+script: start: current null pinned null mine null maybe nullopt nobody null
+script: set: current cur#2 pinned cur#2 mine mine#2 maybe mine#2
+script: read cur#3 cur true mine#3
+script: cleared: current null pinned cur#1 mine mine#1 maybe nullopt
+script: caught: std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)
+host: ~Node foreign
+host: ~Node cur
+host: ~Node mine
+script: live 0
+host: after variables(): current null pinned null mine null maybe nullopt, live 0
+script: opt_desc n nullopt opt_cref n nullopt
+host: ~Node opt
+script: opt_ref null null opt#1
+host: ~Node opt foreign
+script: caught: std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)
+host: ~Node made
+host: ~Node made
+host: ~Node opt
+script: opt_callback made made opt
+script: holder nullopt/null/null null
+script: holder n/n/x n#4 x#2
+script: copy n/n/x nullopt/n/x n#5
+host: ~Node x
+host: ~Node n
+host: after optionals(): live 0
+script: choose ca#3 cb#3
+host: ~Node cb
+host: ~Node ca
+script: ask ca#2 backed yes
+script: choose null null
+script: ask null
+host: ~Node cforeign
+script: caught: std::shared_ptr argument not backed by its object's count
+host: ~Node l
+host: ~Node w
+host: ~Node wrapped
+script: ask wrapped w label l#3
+script: live 0
+script: slot true empty null
+script: slot false s s#2
+host: ~Node s
+script: slot t#3 copy t#3
+script: host_slot host#2
+script: fixed 7
+host: ~Node t
+host: after templates(): live 1, host node uses 1
+host: ~Node host
+host: cells after cells(): 2
+host: cells after a full cycle: 0
+host: after shutdown: current null pinned late#1 mine null maybe nullopt
+host: ~Node late
+host: in the end: nodes 0 cells 0
+OK

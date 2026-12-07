@@ -249,6 +249,7 @@ class CodeGen
     lcf = lcf_new_mask(irep, index, insn) if name == 'new'
     return lcf if lcf
     lcf = lcf_field_mask(irep, index, insn, state) if name == 'field' && @lcf_rows
+    lcf = lcf_blank_record_mask(irep, index, insn) if name == 'blank_record' && @lcf_rows
     return lcf if lcf
 
     # A literal frozen in place: the kind of its slots.

@@ -254,7 +254,7 @@ struct Shared {
   std::set<std::string> defined;                 // the names a TDEF of the program defines
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
-  std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils) the send's receiver is, or ""
+  std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils, Process, Open3) the send's receiver is, or ""
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -2606,7 +2606,7 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
   return false;
 }
 
-// The host constant (File, Dir, IO or FileUtils) that R[reg] holds at insns[idx], or "": the instruction that last wrote
+// The host constant (File, Dir, IO, FileUtils, Process or Open3) that R[reg] holds at insns[idx], or "": the instruction that last wrote
 // R[reg], found back in the same straight-line code as unknown_const_value finds it, is a GETCONST of that name (which the
 // program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
 // (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
@@ -2627,7 +2627,7 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     }
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
     const std::string name = sym_at(irep, w.args.at(1), w.pc);
-    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils") return "";
+    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3") return "";
     if (sh.const_names.count(name) != 0) return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
@@ -3248,7 +3248,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // sub, gsub, sub!, gsub! and scan of a pattern with a block (each match yielded, $~ set) and zip(*others) with a block
   // grep and grep_v with a block, fill with a block (no argument, a start, a start and a length, or a Range), and uniq and
   // uniq! with a block, partition, sort_by!, max_by and min_by with a block, and Hash#each_pair (mrbbc_blk_misc)
-  const int blk_misc = (has_blk && k == 0 && !dispatch)
+  const bool zip_fallback = name == "zip";
+  const int blk_misc = (has_blk && k == 0 && (!dispatch || zip_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
          n <= 1 && name == "reduce" ? kBReduce :
@@ -3268,7 +3269,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (rectangular), dig, Array#at, Hash#except, slice (a Hash's keys, or an Array's or a String's []), values_at, !~,
   // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines and ceil
   // (mrbbc_send_more)
-  const int send_more = (!has_blk && k == 0 && !dispatch)
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
@@ -3339,10 +3340,22 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge") && !dispatch;
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
+  const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
   const bool time_send = !has_blk && time_method(name, n, k);
+  // the child process calls (mrbbc_process_send): a Process::Status's queries on any receiver (a NoMethodError at run time
+  // for another one), and on the constant Process (host_const_name) pid, last_status, wait, waitpid, wait2 and spawn, on
+  // Open3 capture2, capture2e and capture3 (keywords are their options)
+  const bool proc_send = !has_blk && mode == SendMode::kDirect &&
+      ((n == 0 && k == 0 &&
+        (name == "success?" || name == "exitstatus" || name == "exited?" || name == "signaled?" || name == "termsig" ||
+         name == "stopped?" || name == "stopsig" || name == "coredump?" || name == "pid")) ||
+       (sh.host_const_recv == "Process" &&
+        ((name == "last_status" && n == 0 && k == 0) || ((name == "wait" || name == "waitpid" || name == "wait2") && n <= 2 && k == 0) ||
+         (name == "spawn" && n >= 1))) ||
+       (sh.host_const_recv == "Open3" && (name == "capture2" || name == "capture2e" || name == "capture3") && n >= 1));
   // File::Stat's mtime, atime, file?, directory? and symlink? (mrbbc_stat_send), of a name the program does not define; a
   // File::Stat's size and ctime are String#size's and Time#ctime's calls, which answer it too
   const bool stat_send = !has_blk && n == 0 && k == 0 && !dispatch && !time_send &&
@@ -3375,7 +3388,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
+       name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
+       (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
        // an open File's flock(op), fsync, fileno and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
        (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno")) || (name == "chmod" && n == 1) ||
        (name == "readline" && n == 0 && mode != SendMode::kSelf));
@@ -3389,9 +3403,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !uri && !set_send)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -3407,12 +3421,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !uri) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice and values_at take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt;
-  if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !str_any)
+  // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
+  if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any)
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && !is_new && n == 15 && k != 0) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
@@ -3739,6 +3754,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (chars_plain) {
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (lines_plain) {
+    c.line("(eval (call void &\"mrbbc_str_lines\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (eql_one) {
     c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (between) {
@@ -3853,6 +3870,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // the digits are R[a+1] when given; a call with none passes R[a] (not read)
     c.line("(eval (call void &\"mrbbc_round\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + "))");
+  } else if (proc_send) {
+    // the child process call of the name (mrbbc_process_send), the keyword hash after the arguments; no program code runs
+    const CallArgs ca = emit_call_args(c, "procargv" + pc, c.reg(a), a, n, k);
+    c.line("(eval (call void &\"mrbbc_process_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
+           symbol_data(sh, name) + "\"))");
   } else if (stat_send) {
     // File::Stat's method of the name (mrbbc_stat_send)
     c.line("(eval (call void &\"mrbbc_stat_send\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
@@ -6100,7 +6122,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // print or puts (Serial.print of the Arduino binding) is reached with a receiver only: a self call of the name stays
         // Kernel#print or puts (below) unless the program defines it.
         if (sh.native_names.count(name) != 0 &&
-            !((name == "puts" || name == "print") && sh.defined.count(name) == 0)) {
+            !((name == "puts" || name == "print" || name == "warn") && sh.defined.count(name) == 0)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -6343,7 +6365,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         // A receiver's print/puts overrides Kernel output only on that receiver; once $stdout is set to a program value,
         // they dispatch to its puts/print (a program method: the unwind check follows).
-        if ((name == "puts" || name == "print") && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+        if ((name == "puts" || name == "print" || name == "warn") && k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const bool dispatch = sh.defined.count(name) != 0;
           if (dispatch) {
@@ -6356,8 +6378,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + missing + " (then");
           }
-          c.line("(eval (call void &\"" + std::string(name == "puts" ? "mrbbc_puts" : "mrbbc_kernel_print") + "\" " + ca.argv + " " +
-                 ca.argc + "))");
+          const char *fn = name == "puts" ? "mrbbc_puts" : name == "warn" ? "mrbbc_warn" : "mrbbc_kernel_print";
+          c.line("(eval (call void &\"" + std::string(fn) + "\" " + ca.argv + " " + ca.argc + "))");
           emit_unwind_check(c);
           store_tag(c, c.reg(x[0]), kTagNil);
           if (dispatch) c.line("))");
@@ -6552,10 +6574,24 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
         }
+        // Kernel#` (backticks and %x()), system and spawn of a program that defines none of them (mrbbc_process_send, the
+        // libuv runtime's child processes): their arguments are Strings (no program code runs), the keywords are options
+        if (sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB &&
+            ((name == "`" && n == 1 && k == 0) || ((name == "system" || name == "spawn") && n >= 1))) {
+          const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_process_send\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + " " + ca.kw +
+                 " @\"" + symbol_data(sh, name) + "\"))");
+          break;
+        }
         // exit / exit(status) of a program that does not define exit: mrbbc_exit ends the process at once (or, under
         // mrbbc_run_status, the run)
         if (name == "exit" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           c.line("(eval (call void &\"mrbbc_exit\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + "))");
+          break;
+        }
+        if (name == "abort" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
+          c.line("(eval (call void &\"mrbbc_abort\" " + c.reg(x[0]) + " " + c.reg(n == 0 ? 0 : x[0] + 1) + " (const long " +
+                 num(n) + ")))");
           break;
         }
         // exit! / exit!(status) of a program that does not define exit!: mrbbc_exit_bang (the status defaults to 1)
@@ -6845,13 +6881,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
         // Hash of with to_h (`KEYS.each_char.with_index.to_h`), consumes it too: the three are the [char, index] pairs
         // and their Hash (char_index_sites, enum_pairs).
-        if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+        if ((name == "each_char" || name == "each_line") && in.op == mrb::OP_SEND0 && n == 0 && k == 0 &&
+            sh.defined.count(name) == 0) {
           bool consumed = false;
           auto send0_on = [&](std::size_t j, const char *want) {
             return j < insns.size() && insns[j].op == mrb::OP_SEND0 && insns[j].args.size() >= 2 &&
                    insns[j].args[0] == x[0] && method_name(insns[j].args[1]) == want && sh.defined.count(want) == 0;
           };
-          if ((send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) && send0_on(idx + 2, "to_h")) {
+          if (name == "each_char" && (send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) &&
+              send0_on(idx + 2, "to_h")) {
             bool landing = false;
             for (const mrb::Insn &jmp : insns) {
               if (!is_jump_op(jmp.op)) continue;
@@ -6867,11 +6905,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
           for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
             const mrb::Insn &nx = insns[j];
-            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE) continue;
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL) continue;
             if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
                 nx.args[0] == x[0]) {
               const std::string nn = method_name(nx.args[1]);
-              consumed = nn == "all?" || nn == "map" || nn == "select";
+              consumed = nn == "all?" || nn == "map" || nn == "select" ||
+                         (name == "each_line" && (nn == "any?" || nn == "each" || nn == "find" || nn == "to_a"));
             }
             break;
           }
@@ -6935,10 +6974,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_errinfo_get\" " + c.reg(x[0]) + "))");
           break;
         }
-        // $? is the status of the last child process the thread waited for, nil before any: a lowered program starts no
-        // process (no system, spawn, popen or backticks in the closed world), so it is always nil, CRuby's value then
+        // $? is the status of the last child process the thread waited for (backticks, system, Process.wait), nil before
+        // any and always without the host (mrbbc_child_status)
         if (name == "$?") {
-          store_tag(c, c.reg(x[0]), kTagNil);
+          c.line("(eval (call void &\"mrbbc_child_status\" " + c.reg(x[0]) + "))");
           break;
         }
         // the last match's globals ($~ and $1..$9, $&, $`, $', $+; mrbbc_match_global)

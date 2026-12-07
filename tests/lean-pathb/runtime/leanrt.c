@@ -116,11 +116,14 @@ typedef struct FreeCell {
 } FreeCell;
 FreeCell *leanrt_pool_ctor[CELL_MAX_SLOTS + 1];  /* exported: the lowered code pops cells from it inline */
 static FreeCell *g_free_clo[CELL_MAX_SLOTS + 1];
-/* Small strings (a 32-byte header and up to STR_POOL_CAP bytes) come from a cell class of their own: the lexer builds
- * one per token, and malloc, realloc and free cost several times a pool push and pop. A pooled string has
- * h.nfields == 1 (every string allocation goes through str_alloc, which sets it). */
-#define STR_POOL_CAP 32
-static FreeCell *g_free_str[1];
+/* Small and medium strings (a 32-byte header and up to STR_POOL_CAP bytes) come from cell classes of their own,
+ * of 32, 128 and 480 bytes: the lexer builds one per token and the printer grows its lines by doubling, and malloc,
+ * realloc and free cost several times a pool push and pop. A pooled string has h.nfields == its class + 1, a
+ * malloc'd one 0 (every string allocation goes through str_alloc, which sets it). */
+#define STR_NCLASS 3
+#define STR_POOL_CAP 480
+static const long g_str_class_cap[STR_NCLASS] = {32, 128, 480};
+static FreeCell *g_free_str[STR_NCLASS];
 
 typedef struct CellPage {
   FreeCell *free;              /* this page's free cells (not used while the page is its class's current page) */
@@ -138,7 +141,7 @@ typedef struct CellClass {
 #ifndef CELL_HOT_FREES
 #define CELL_HOT_FREES 0
 #endif
-static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1], g_class_str[1];
+static CellClass g_class_ctor[CELL_MAX_SLOTS + 1], g_class_clo[CELL_MAX_SLOTS + 1], g_class_str[STR_NCLASS];
 
 typedef struct CellChunk {     /* keeps every chunk reachable (valgrind counts the pages as still reachable) */
   struct CellChunk *next;
@@ -217,8 +220,12 @@ static inline __attribute__((always_inline)) void *cell_alloc(FreeCell **lists, 
 static inline __attribute__((always_inline)) void cell_free_in(FreeCell **head, CellClass *k, void *p) {
   FreeCell *c = p;
   CellPage *pg = page_of(p);
+#if CELL_HOT_FREES > 0
   if (pg == k->cur || k->head_frees < CELL_HOT_FREES) {
     k->head_frees += pg != k->cur;
+#else
+  if (pg == k->cur) {
+#endif
     c->next = *head;
     *head = c;
     return;
@@ -250,10 +257,12 @@ static Ctor *ctor_cell(long n) {
 /* A string with room for cap bytes (the NUL included), rc 1, len 0. */
 static Str *str_alloc(long cap) {
   Str *s;
-  int pooled = cap <= STR_POOL_CAP;
-  if (pooled) {
-    s = cell_alloc(g_free_str, sizeof(Str) + STR_POOL_CAP, 0);
-    cap = STR_POOL_CAP;
+  int pooled = 0;
+  if (cap <= STR_POOL_CAP) {
+    int k = cap <= g_str_class_cap[0] ? 0 : cap <= g_str_class_cap[1] ? 1 : 2;
+    cap = g_str_class_cap[k];
+    s = cell_alloc(g_free_str, sizeof(Str) + (size_t)cap, (size_t)k);
+    pooled = k + 1;
   } else {
     s = malloc(sizeof(Str) + (size_t)cap);
     if (!s) leanrt_panic("out of memory");
@@ -268,7 +277,8 @@ static Str *str_alloc(long cap) {
 }
 
 static void str_free(Str *s) {
-  if (s->h.nfields) cell_free_in(&g_free_str[0], &g_class_str[0], s);
+  long k = (long)s->h.nfields - 1;
+  if (k >= 0) cell_free_in(&g_free_str[k], &g_class_str[k], s);
   else free(s);
 }
 
@@ -414,8 +424,8 @@ static LO str_append_owned(LO a, const char *b, long n) {
      * every power of two from 1. */
     long cap = need > 2 * s->cap ? need : 2 * s->cap;
     if (cap < 32) cap = 32;
-    if (s->h.nfields) {  /* pooled: move to a malloc'd string */
-      Str *r = str_alloc(cap > STR_POOL_CAP ? cap : STR_POOL_CAP + 1);
+    if (s->h.nfields) {  /* pooled: move to a larger class, or to a malloc'd string */
+      Str *r = str_alloc(cap);
       r->len = s->len;
       memcpy(r->chars, s->chars, (size_t)s->len);
       str_free(s);
@@ -735,7 +745,9 @@ static Arr *arr_unshare(Arr *a, long need) {
 void leanrt_array_mk_empty(LO *dst, LO *argv) {
   long cap = arr_index(argv[0]);
   leanrt_dec(&argv[0]);
-  if (cap < 0) cap = 0;
+  /* Room for a few pushes from the start: an empty array is almost always pushed onto, and a realloc from glibc
+   * costs a few hundred instructions (most arrays here stay short). */
+  if (cap < 8) cap = 8;
   *dst = (LO)(uintptr_t)arr_new(cap);
 }
 
@@ -817,6 +829,23 @@ void leanrt_array_get_opt(LO *dst, LO *argv) {
     *dst = LEANRT_BOX(0);
   }
   leanrt_dec(&argv[0]);
+}
+
+/* Array.get? taken apart (fuse_get_opt in lean_lower.cpp): whether the index is in bounds (a Bool word), and the
+ * element at an index known to be in bounds (a fresh reference). Both borrow the array. */
+LO leanrt_arr_inbounds_v(LO arr, LO idx) {
+  Arr *a = arr_of(arr);
+  long i = arr_index(idx);
+  return LEANRT_BOX(i >= 0 && i < a->size);
+}
+
+LO leanrt_arr_fget_v(LO arr, LO idx) {
+  Arr *a = arr_of(arr);
+  long i = arr_index(idx);
+  if (!(i >= 0 && i < a->size)) leanrt_panic("array index out of bounds");
+  LO e = a->data[i];
+  leanrt_inc(&e);
+  return e;
 }
 
 void leanrt_array_getd(LO *dst, LO *argv) {
@@ -1542,6 +1571,19 @@ static inline __attribute__((always_inline)) Clo *fresh_clo(long fn_id, long ari
   return c;
 }
 
+/* A capture-free closure shared by every evaluation of its pap (the lowered code keeps it in a static slot and makes
+ * it on first use): its count never reaches zero, so it is never freed, and an apply of it takes the shared path. */
+void leanrt_closure_shared(LO *slot, long fn_id, long arity) {
+  Clo *c = calloc(1, sizeof(Clo));  /* kept for the whole run, outside the cell pools */
+  if (!c) leanrt_panic("out of memory");
+  c->h.rc = (int64_t)1 << 60;
+  c->h.kind = LEANRT_CLOSURE;
+  c->fn = fn_id;
+  c->arity = arity;
+  c->ncaps = 0;
+  *slot = (LO)(uintptr_t)c;
+}
+
 LO leanrt_pap1_v(long fn_id, long arity, LO a) {
   Clo *c = fresh_clo(fn_id, arity, 1);
   c->caps[0] = a;
@@ -1570,6 +1612,14 @@ LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
 }
 
 void leanf_apply(long fn_id, LO *dst, LO *argv);
+/* The module's dispatch table (entry k: leanf_k, or a wrapper releasing what leanf_k borrows). Weak: a module
+ * without one goes through leanf_apply. */
+extern void (*const leanf_apply_tab[])(LO *, LO *) __attribute__((weak));
+
+static inline __attribute__((always_inline)) void apply_fid(long fid, LO *dst, LO *argv) {
+  if (leanf_apply_tab) leanf_apply_tab[fid](dst, argv);
+  else leanf_apply(fid, dst, argv);
+}
 
 /* Apply a closure to nargs arguments, taking ownership of the closure and of the arguments (Lean's lean_apply_n
  * convention; the lowered IR moves a value that dies at the apply and incs any other). The captures move out of an
@@ -1598,6 +1648,23 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
     return;
   }
   LO buf[16];
+  if (nargs == need && arity <= 16) {
+    /* The common case: exactly saturated. Copied word by word (a memcpy call costs more for a few captures). */
+    for (long i = 0; i < ncaps; i++) {
+      LO v = c->caps[i];
+      if (!excl && LEANRT_IS_HEAP(v)) hdr_of(v)->rc++;
+      buf[i] = v;
+      __asm__("" ::: "memory");  /* keeps the loop a loop (no memcpy call) */
+    }
+    if (excl) cell_free(g_free_clo, c, ncaps > 0 ? (size_t)ncaps : 1);
+    else c->h.rc--;
+    for (long i = 0; i < need; i++) {
+      buf[ncaps + i] = args[i];
+      __asm__("" ::: "memory");
+    }
+    apply_fid(fid, dst, buf);
+    return;
+  }
   LO *full = arity <= 16 ? buf : malloc((size_t)arity * sizeof(LO));
   if (!full && arity > 0) leanrt_panic("out of memory");
   for (long i = 0; i < ncaps; i++) {
@@ -1608,7 +1675,7 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
   else c->h.rc--;
   for (long i = 0; i < need; i++) full[ncaps + i] = args[i];
   LO r = 0;
-  leanf_apply(fid, &r, full);
+  apply_fid(fid, &r, full);
   if (arity > 16) free(full);
   if (nargs == need) {
     *dst = r;

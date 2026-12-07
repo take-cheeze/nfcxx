@@ -46,6 +46,7 @@ extern void php_file_reflection(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_date(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_dom(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_random(PV *, PV *, int, PObj *, PClass *);
+extern void php_file_mysqli(PV *, PV *, int, PObj *, PClass *);
 extern void phprt_shutdown(void);
 
 /* ---------------------------------------------------------------- the server */
@@ -561,6 +562,13 @@ static void worker_main(int ctl) {
   FILE *mem = open_memstream(&out_buf, &out_len);
   if (mem) stdout = mem;
   on_exit(worker_done, NULL);
+  /* php -S runs a script in its own directory (relative paths, file_exists('x.php'), are from there) */
+  char *dir = strdup(file), *slash = strrchr(dir, '/');
+  if (slash) {
+    *(slash == dir ? slash + 1 : slash) = 0;
+    if (chdir(dir) != 0) log_line("chdir %s: %s", dir, strerror(errno));
+  }
+  free(dir);
   char *av[] = {file, NULL};
   phprt_init_globals(1, av, file);
   phprt_http_begin(&q);
@@ -968,6 +976,7 @@ int main(int argc, char **argv) {
   phprt_run_prelude(php_file_date);
   phprt_run_prelude(php_file_dom);
   phprt_run_prelude(php_file_random);
+  phprt_run_prelude(php_file_mysqli);
   phprt_files_init();
   if (argc >= 3 && !strcmp(argv[1], "--serve")) {
     char root[PATH_MAX];

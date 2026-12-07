@@ -427,6 +427,7 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 /* String#each_char without a block: an Array of the one-byte Strings of recv */
 void mrbbc_str_chars(MV *dst, const MV *recv);
+void mrbbc_str_lines(MV *dst, const MV *recv);
 /* the case mappings with CRuby option arguments (argv: the receiver and argc - 1 options; which: enum mrbbc_str_mut) */
 void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
@@ -666,6 +667,8 @@ void mrbbc_set_bool(MV *dst, int truth);
 
 /* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
 void mrbbc_puts(MV *argv, long n);
+/* Kernel#warn of argv[1..n] (argv[0] is self, replaced by $stderr once the program set it): see mrbbc_warn in mrbrt.c. */
+void mrbbc_warn(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
@@ -698,6 +701,8 @@ int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
+void mrbbc_gc_register(const MV *v);
+void mrbbc_gc_unregister(const MV *v);
 
 #ifdef __cplusplus
 }
@@ -788,6 +793,8 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 /* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
 void mrbbc_exit(MV *dst, const MV *status);
+/* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
+void mrbbc_abort(MV *dst, const MV *msg, long argc);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
@@ -824,6 +831,9 @@ void mrbbc_send_unknown_const(const MV *recv, const char *name);
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */
 void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+/* child processes: Kernel#` system spawn, Process.pid wait wait2 waitpid last_status, Open3.capture*, Process::Status; $? */
+void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+void mrbbc_child_status(MV *dst);
 /* recv.mtime, atime, file?, directory? or symlink? of no argument (a name the program does not define): File::Stat's;
  * NotImplementedError for a File's, NoMethodError for anything else. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);

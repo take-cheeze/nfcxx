@@ -1,0 +1,1 @@
+- bc2cpp: a compiled block's strict (`lambda`) argument count check is made once, by the block thunk and `bc2cpp_yield_argv`, from a count in the block's flag word, instead of in each block's entry. This saves 2.4 KB of code on the Wio (96 B internal flash, 2,344 B QSPI). `BC2CPP_STRICT_ARITY_FLAG=0` keeps the per-entry check.
