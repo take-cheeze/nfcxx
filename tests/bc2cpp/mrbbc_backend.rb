@@ -8,6 +8,7 @@ require 'open3'
 require 'rbconfig'
 require 'tmpdir'
 require_relative '../../bc2cpp/tools/bc2cpp/backend'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -55,9 +56,15 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     asm_path = File.join(dir, "#{name}.s")
     File.write(asm_path, asm)
     binary = File.join(dir, name)
-    _, error, status = Open3.capture3(ENV.fetch('CC', 'cc'), '-std=c99', "-DMRBBC_VALUE=#{value}",
-      '-DMRBBC_GC_THRESHOLD=1', asm_path, File.join(root, 'tests/mrbbc/runtime/mrbrt.c'),
-      File.join(root, 'tests/mrbbc/runtime/driver.c'), "-I#{onig_inc}", onig_lib, '-lm', '-o', binary)
+    cc = ENV.fetch('CC', 'cc')
+    cflags = ['-std=c99', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1', "-I#{onig_inc}"]
+    runtime = begin
+      MrbbcRuntimeCache.object(cc, 'mrbrt.c', cflags)
+    rescue MrbbcRuntimeCache::Error => e
+      check.call("runtime build failed: #{e.message}", false)
+    end
+    _, error, status = Open3.capture3(cc, *cflags, asm_path, runtime,
+      File.join(root, 'tests/mrbbc/runtime/driver.c'), onig_lib, '-lm', '-o', binary)
     check.call("runtime link failed: #{error}", status.success?)
     output, error, status = Open3.capture3(binary)
     check.call("runtime status #{status.exitstatus}, expected #{expected_status}: #{error}", status.exitstatus == expected_status)
@@ -141,7 +148,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String (FrozenError)"))
   end
   refused = File.join(dir, 'refused.rb')
-  File.write(refused, "`echo no_shell`\n")
+  File.write(refused, "binding\n")
   output, error, status = run.call(['--backend=mrbbc', refused])
   check.call('unsupported code did not refuse atomically', status.exitstatus == 3 && output.empty? && error.start_with?('refused:'))
 
