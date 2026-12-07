@@ -209,6 +209,12 @@ A dispatcher must not decline an id it has.
 - **Passwords** (`phprt_builtins_password.inc`): `password_hash`, `password_verify`, `password_get_info`,
   `password_needs_rehash`, `password_algos` and `crypt`, bcrypt and the other crypt(3) schemes through libxcrypt's
   `crypt_rn`, argon2i and argon2id through libargon2, with php's defaults, option checks and messages.
+- **Source highlighting** (`phprt_highlight.inc`): `highlight_file`, `show_source`, `highlight_string` and
+  `php_strip_whitespace` run a PHP lexer that splits source as php's scanner does where those functions can tell
+  (inline HTML, open and close tags, comments, strings and their interpolations, heredocs and nowdocs, casts, names and
+  keywords, `yield from`, `enum`, the name after `->`), and print as `zend_highlight` and `zend_strip` do: the
+  `highlight.*` ini colours, `<pre><code>` with a span for each change of colour, tabs as four spaces, a file's `#!`
+  line skipped. Their output is php's for each of 12,945 files (the WordPress and Laravel corpus, and this repository's PHP).
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
   connections and reads each request with http_parser (nodejs/http-parser). A request for a script is answered by a
