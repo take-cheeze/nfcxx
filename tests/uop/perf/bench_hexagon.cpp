@@ -7,7 +7,8 @@
 //
 //   NFCUOP_HEXAGON_QEMU=build/hexagon/qemu/usr/bin/qemu-hexagon-static NFCUOP_HEXAGON_CC=clang-18 bench_hexagon [quick]
 //
-// Variants: scalar (scripts/uopgen --no-vector), hvx (render_hexagon), and scripts/uopgen --tile=2|4 where it tiles something.
+// Variants: scalar (scripts/uopgen --no-vector), hvx (render_hexagon), scripts/uopgen --tile=2|4 where it tiles something, and
+// scripts/uopgen --prefetch (its cost only: qemu has no cache).
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,18 @@ static Array ints(const Shape& s, unsigned seed) {
   for (int64_t k = 0; k < numel(s); k++) {
     x = x * 6364136223846793005ull + 1442695040888963407ull;
     a.data.push_back(Scalar::from_int(i32, static_cast<int64_t>((x >> 33) % 201) - 100));
+  }
+  return a;
+}
+
+static Array int8s(const Shape& s, unsigned seed) {
+  Array a;
+  a.dtype = DType::Int8;
+  a.shape = s;
+  unsigned long long x = seed;
+  for (int64_t k = 0; k < numel(s); k++) {
+    x = x * 6364136223846793005ull + 1442695040888963407ull;
+    a.data.push_back(Scalar::from_int(DType::Int8, static_cast<int64_t>((x >> 33) % 256) - 128));
   }
   return a;
 }
@@ -101,6 +114,14 @@ int main(int argc, char** argv) {
                      static_cast<double>(M * K * N), "MAC"});
   }
   {
+    // int8 operands, int32 products and sums (a quantized model's MatMulInteger)
+    const int64_t M = 16, K = 128, N = quick ? 128 : 256;
+    const UOp* a = g.var("qa", DType::Int8, {M, K});
+    const UOp* b = g.var("qb", DType::Int8, {K, N});
+    cases.push_back({"int8 matmul [16,128]@[128," + std::to_string(N) + "]", {matmul(g, g.cast(a, i32), g.cast(b, i32))},
+                     {{"qa", int8s({M, K}, 11)}, {"qb", int8s({K, N}, 12)}}, static_cast<double>(M * K * N), "MAC"});
+  }
+  {
     using namespace nfcuop::np;
     static Session np;
     const int64_t N = quick ? 128 : 256;
@@ -142,6 +163,22 @@ int main(int argc, char** argv) {
       bool tiled = false;
       for (const std::string& k : p.kernel_names) tiled = tiled || k.find("[tile ") != std::string::npos;
       if (tiled) variants.push_back({"tile " + std::to_string(t), p});
+    }
+    {
+      // int8 matmuls in vrmpy (scripts/uopgen's default; render_hexagon keeps them scalar)
+      CProgram p = render_script(c.roots, script, ScriptOptions{"hexagon", {}});
+      if (p.source.find("nfc_vrmpy_acc(vacc") != std::string::npos) variants.push_back({"vrmpy", p});
+    }
+    {
+      // double-buffered copies (--overlap=dma): under qemu the copies are memcpy calls, counted in full; on a device the DMA engine
+      // would do them beside the compute
+      CProgram p = render_script(c.roots, script, ScriptOptions{"hexagon", {"--overlap=dma"}});
+      if (p.source.find("nfc_dma_start(nfc_dma") != std::string::npos) variants.push_back({"dma", p});
+    }
+    {
+      // l2fetch one outer iteration ahead: qemu has no cache, so this measures only what the prefetches cost in packets
+      CProgram p = render_script(c.roots, script, ScriptOptions{"hexagon", {"--prefetch"}});
+      if (p.source.find("nfc_l2fetch(&") != std::string::npos) variants.push_back({"prefetch", p});
     }
     double scalar = 0;
     for (const auto& v : variants) {

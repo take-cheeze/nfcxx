@@ -149,7 +149,7 @@ std::string stderr_text(const std::string& err_file) {
 
 size_t elem_size(DType d) {
   switch (d) {
-    case DType::Bool: return 1;
+    case DType::Bool: case DType::Int8: return 1;
     case DType::Int32: case DType::Float32: return 4;
     case DType::Int64: case DType::Float64: return 8;
   }
@@ -165,6 +165,7 @@ std::string to_bytes(const Array& a) {
       case DType::Bool: { *p = s.i ? 1 : 0; break; }
       case DType::Int32: { int32_t v = static_cast<int32_t>(s.i); std::memcpy(p, &v, 4); break; }
       case DType::Int64: { int64_t v = s.i; std::memcpy(p, &v, 8); break; }
+      case DType::Int8: { int8_t v = static_cast<int8_t>(s.i); std::memcpy(p, &v, 1); break; }
       case DType::Float32: { float v = static_cast<float>(s.f); std::memcpy(p, &v, 4); break; }
       case DType::Float64: { double v = s.f; std::memcpy(p, &v, 8); break; }
     }
@@ -182,6 +183,7 @@ Array from_bytes(DType d, const Shape& shape, const std::string& bytes) {
       case DType::Bool: v.push_back(Scalar::from_int(d, *p)); break;
       case DType::Int32: { int32_t x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_int(d, x)); break; }
       case DType::Int64: { int64_t x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_int(d, x)); break; }
+      case DType::Int8: { int8_t x; std::memcpy(&x, p, 1); v.push_back(Scalar::from_int(d, x)); break; }
       case DType::Float32: { float x; std::memcpy(&x, p, 4); v.push_back(Scalar::from_double(d, x)); break; }
       case DType::Float64: { double x; std::memcpy(&x, p, 8); v.push_back(Scalar::from_double(d, x)); break; }
     }

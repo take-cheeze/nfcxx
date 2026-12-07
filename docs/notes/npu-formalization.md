@@ -96,9 +96,12 @@ nfcuop already has the hardest piece, an exact oracle (the interpreter `evaluate
    - its **asynchronous engines** (DMA start and wait).
 
    The HVX operations of `render.rb` (`nfc_vadd`, `vmul`, `vsel`, `vlt`, `vmax`, and the splat and vector-load rules) are the first table.
+   **Done** for the operations: `scripts/uopgen/targets/hvx.rb`, 18 forms; `render.rb` selects from it
+   (`docs/notes/uop-kernel-script.md`, "The HVX target as data"). Memories and engines are not in it yet.
 2. **A check of each instruction against the interpreter.** Evaluate each instruction's Ruby semantics on random and edge values
    against the same UOp evaluated by `evaluate_array`, then compile the emitted C and compare that too. This is Hydride's "semantics as
-   oracle", with an oracle nfcuop already trusts.
+   oracle", with an oracle nfcuop already trusts. **Done**: `target_forms` in `tests/uop/test_hexagon.cpp`, on the host and under
+   qemu-hexagon.
 3. **Instruction selection from the table.** Keep the current greedy classification. Rewrite-based matching (equality saturation in
    the style of Glenside or Act) pays only for fused instructions: HVX `vrmpy` dot products, multiply-accumulate, HMX tiles.
 4. **Mapping search from the memory table.** Tile sizes, the number of stages and where data lives (DDR, L2, VTCM) come from an
