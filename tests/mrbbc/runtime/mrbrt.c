@@ -4078,11 +4078,11 @@ static int puts_value(Buf *b, const MV *v) {
  * the receiver. Returns 0 when $stdout is the standard output. */
 static int host_stream_fd(const MV *v);
 static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name);
-static int stdout_redirect(MV *argv, long argc, const char *name) {
-  MIvar *g = gvar_find("$stdout");
+static int stream_redirect(const char *gname, int default_fd, MV *argv, long argc, const char *name) {
+  MIvar *g = gvar_find(gname);
   MV ret, nil = nil_value();
   int fd, id;
-  if (g == NULL || host_stream_fd(&g->val) == 1) return 0;
+  if (g == NULL || host_stream_fd(&g->val) == default_fd) return 0;
   argv[0] = g->val;
   fd = host_stream_fd(&argv[0]);
   if (fd >= 0) {
@@ -4093,6 +4093,10 @@ static int stdout_redirect(MV *argv, long argc, const char *name) {
   if (id < 0) no_method(name, &argv[0]);
   mrbbc_user_call(id, &ret, argv, &nil, argc);
   return 1;
+}
+
+static int stdout_redirect(MV *argv, long argc, const char *name) {
+  return stream_redirect("$stdout", 1, argv, argc, name);
 }
 
 /* Kernel#puts of the arguments argv[1..n] (argv[0] is self, not printed). Each argument is written by puts_value; an object
@@ -4109,6 +4113,22 @@ void mrbbc_puts(MV *argv, long n) {
   }
   if (n == 0) buf_char(&b, '\n');
   fwrite(b.p, 1, b.n, stdout);
+  buf_release(&b);
+}
+
+/* Kernel#warn of argv[1..n] to $stderr (0 args writes nothing, unlike puts). */
+void mrbbc_warn(MV *argv, long n) {
+  Buf b = BUF_INIT;
+  long i;
+  if (n == 0) return;
+  if (stream_redirect("$stderr", 2, argv, n, "puts")) return;
+  for (i = 1; i <= n; i++) {
+    if (!puts_value(&b, &argv[i])) {
+      buf_release(&b);
+      mrbbc_raise("NotImplementedError", "warn of this value is not lowered yet");
+    }
+  }
+  fwrite(b.p, 1, b.n, stderr);
   buf_release(&b);
 }
 
@@ -13092,6 +13112,36 @@ void mrbbc_exit(MV *dst, const MV *status) {
   }
   fflush(stdout);
   exit(code);
+}
+
+/* Kernel#abort([msg]): writes String msg (with a trailing newline) to $stderr when given, then exits with status 1. */
+void mrbbc_abort(MV *dst, const MV *msg, long argc) {
+  *dst = nil_value();
+  if (argc == 1) {
+    MV argv[2];
+    if (tag_of(msg) != MRBBC_STR) {
+      char err[160];
+      snprintf(err, sizeof err, "no implicit conversion of %s into String", type_text(msg));
+      mrbbc_raise("TypeError", err);
+    }
+    argv[0] = nil_value();
+    argv[1] = *msg;
+    if (!stream_redirect("$stderr", 2, argv, 1, "puts") && !mrbbc_unwinding()) {
+      const MStr *s = str_of(msg);
+      fwrite(s->p, 1, (size_t)s->len, stderr);
+      if (s->len == 0 || s->p[s->len - 1] != '\n') fputc('\n', stderr);
+    }
+    if (mrbbc_unwinding()) return;
+  }
+  if (run_status_depth > 0) {
+    exit_pending = 1;
+    exit_bang = 0;
+    exit_code = 1;
+    mrbbc_raise("SystemExit", "abort");
+  }
+  fflush(stdout);
+  fflush(stderr);
+  exit(1);
 }
 
 /* Kernel#exit!(status): exit without the at_exit handlers or ensure clauses; the status defaults to false (1). argc is the
