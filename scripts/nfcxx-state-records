@@ -8,6 +8,7 @@ case $backend in auto|ruby|mrbbc) ;; *) echo 'NFCXX_STATE_RECORDS_BACKEND must b
 fresh=1
 [ -x "$exe" ] || fresh=0
 for source in scripts/nfcxx-state.rb scripts/nfcxx-state-records.rb scripts/nfcxx-state-records-main.rb scripts/setup-mrbbc-scripts.rb \
+              scripts/pathb-qbe-emit.rb tests/mrbbc/runtime/mrbbc_builtin_names.inc \
               bc2cpp/tools/script_world/mrbbc_build.rb \
               tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h tests/mrbbc/runtime/mrbrt_uv.c \
               tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c build/mrbbc/mrbbc_lower; do

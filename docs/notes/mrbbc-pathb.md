@@ -1019,6 +1019,31 @@ and 1 (usage error). `tests/driver-sanitize/run.sh` compares both backend modes 
 selection and freshness behavior. The 43-case sanitizer world compares the shared native entry with the Ruby CLI.
 Sanitizer option tokens are text; the native world's existing malformed-UTF-8 boundary remains unchanged.
 
+### The driver runs the compiled helpers
+
+`./nfcxx` uses the three executables above when they are built and fresh, through `scripts/nfcxx-mrbbc.rb`:
+
+- `-fsanitize=` validation (`NfcxxSetup.sanitize_message` in `scripts/nfcxx-setup.rb`) runs `nfcxx-sanitize check`;
+- the `--emit-hip` route's option filter (`NfcxxBody.hip_options`) runs `nfcxx-emit-hip plan`;
+- the state records the body hands to the modules planner and the eccp planner (`NfcxxBody.state_records`) come from
+  `nfcxx-state-records`.
+
+Otherwise the driver does the same work in-process, as before, so a checkout that never ran
+`scripts/setup-mrbbc-scripts.rb` is unchanged. It does not go through the bash launchers, whose fallback would start a
+second Ruby. Freshness is the launchers' check: the executable must be newer than every listed source. Each launcher has its
+own copy of the list, and `tests/driver-mrbbc/run.rb` checks that each copy matches the driver's. The lists now also name
+`scripts/pathb-qbe-emit.rb` and `mrbbc_builtin_names.inc` for all three helpers, because every build uses them. They do not
+name the bc2cpp compiler tree or the QBE binary. `NFCXX_SANITIZE_BACKEND`, `NFCXX_EMIT_HIP_BACKEND` and
+`NFCXX_STATE_RECORDS_BACKEND` apply to the driver as to the launchers: `ruby` keeps the in-process code, and `mrbbc` refuses
+(status 1) when the executable is missing or stale. If the state records cannot go through argv (a value is the separator
+byte 0x1e, or the list is too long to exec), the driver writes them itself, except in forced `mrbbc` mode, where it refuses.
+
+This moves the work into a separate process; it does not make the driver faster. Spawning a helper costs about 2 ms,
+where the in-process Ruby took microseconds. A compile writes the state records twice, so it costs about 5 ms more, and
+`-fsanitize=` or `--emit-hip` one call more each. Compared with the CRuby driver's own startup and the Ruby planners it
+spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
+in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
+
 ### Rescue, exception objects, Struct and File.open
 
 `begin`/`rescue` regions of a method or the main program lower (catch table entries of type 0). Each region has a handler
