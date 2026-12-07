@@ -1,0 +1,1 @@
+- mrbbc resolves Kernel Enumerator factories on primitive receivers and recognizes supported size methods in reflection.
