@@ -50,6 +50,8 @@ Options (experiments; none changes a value):
 - `--no-vector` (Hexagon): every loop nest scalar.
 - `--prefetch` (Hexagon): `l2fetch` in the HVX loop nests (below).
 - `--overlap=dma` (Hexagon): double-buffered copies of the streamed data (below).
+- `--dma=udma` (Hexagon, v68+): the same copies on the user DMA engine (`dmstart`/`dmlink`/`dmwait`), with a model of the engine
+  for the host and qemu (below). `--dma=shim` (the default) is the copy shim.
 
 An int8 matmul is rendered with `vrmpy` without an option (below).
 
@@ -119,7 +121,60 @@ which half, when) is checked bit for bit on the host and under qemu. The overlap
 - Hexagon's user DMA (`dmstart`, `dmlink`, `dmwait`, v68+) with descriptors built per copy;
 - the copies placed in VTCM, which a device allocates through HAP/QuRT, not as static arrays.
 
-Neither is written: qemu cannot run `dmstart`, so that code could not be checked here.
+The first is written as `--dma=udma` (below); the second is not.
+
+### The user DMA engine (`--dma=udma`)
+
+`--dma=udma` implies `--overlap=dma` and keeps its call sites: only the definitions of `nfc_dma_start` and `nfc_dma_wait` change
+(`HVX.udma` in `targets/hvx.rb`; `--dma=shim`, the default, is the copy above). So the schedule is the same, and the copy of
+iteration `i + 1` runs on the engine while iteration `i` computes:
+
+- `nfc_dma_start` fills a type-0 (linear) descriptor in a static ring (`NFC_UDMA_RING` = the program's DMA buffers + 2, 32-byte
+  aligned slots) and hands it over: `dmstart` for the first descriptor of the program, then `dmlink(tail, desc)` (TVM's
+  `HexagonUserDMA::Copy` does the same; llama.cpp only ever uses `dmlink`, which also starts an idle engine). A `release(desc):at`
+  fence comes first, as in llama.cpp.
+- `nfc_dma_wait` is `dmwait`, which returns when every descriptor handed over is done; it traps if the DM0 status says error.
+- The inline asm has a `"memory"` clobber, so clang does not move the loads of a copy above the wait. clang-19 refuses the
+  `Y6_dm*` builtins below v68, and the generated C has an `#error` there.
+
+The descriptor (4 words, at least 16-byte aligned):
+
+| Word | Bits | Field |
+|---|---|---|
+| 0 | 31:4, 3:0 | next descriptor (0 ends the chain); state (0 = ready) |
+| 1 | 23:0 | length in bytes (the generator's limit is 64 KB) |
+| 1 | 25:24, 26, 27 | type (0 = linear, 1 = 2-D); dst and src compression |
+| 1 | 28, 29, 30, 31 | dst and src cache bypass; order; done (set by the engine) |
+| 2, 3 | | source address, destination address |
+
+A type-1 (2-D) descriptor adds four words: cache allocation and padding, ROI width and height, source and destination strides, and
+width offsets, each 16 bits wide. The generator does not use type 1. Sources: TVM's `src/runtime/hexagon/hexagon_user_dma_descriptors.h`
+and `hexagon_user_dma_instructions.h` (v0.18.0), and llama.cpp's `ggml-hexagon/htp/hex-dma.h`. llama.cpp notes that type 1 changed on
+v75 (24-bit strides, desc type 9). The Hexagon v68 Programmer's Reference Manual has the format, but it was not consulted here.
+
+What was checked, and how:
+
+- **clang-19** accepts `__builtin_HEXAGON_Y6_dmstart`, `_dmlink`, `_dmpoll`, `_dmwait`, `_dmpause` and `_dmresume` with `-mv68`
+  through `-mv73` (it has no `-mv75`), and refuses them with `-mv66`. It also assembles the mnemonics and `release(Rs):at`.
+- **qemu-hexagon 8.2.2** cannot decode them. A program with only `dmpoll`, only `dmwait`, or `dmstart` + `dmwait` aborts in
+  `decode_packet` (an assertion, not SIGILL), with `-cpu v68` and with `-cpu v73`.
+- So the program also has a **model** of the engine. It is used off Hexagon and on Hexagon with `NFC_UDMA_MODEL` defined, and it works
+  on the same descriptors. `nfc_dma_start` links the chain the way `dmlink` would. `nfc_dma_wait` walks the chain, checks each
+  descriptor's type and flags, copies it, and sets its done bit. A descriptor reused before it is done traps. Because the copy happens
+  only at the wait, a read of a copy before its wait sees stale data. (The shim copies at the start, so it cannot catch that.)
+- `script_runs` renders every batch with `--dma=udma` and `--dma=udma --tile=2 --prefetch`. It adds `#define NFC_UDMA_MODEL`, and the
+  programs then run against the interpreter on the host and under qemu like the rest. Once, with the waits removed, the model's
+  results must differ from the interpreter's. `hexagon_runs` also builds each of these programs without the model: compiled,
+  assembled and linked with flatlink, with `dmstart`, `dmlink`, `dmwait` and `release` in the assembly. They are not run.
+  Linking needed one more instruction form in `tests/hexagon/flatlink.rb` and its oracle. The form is `R_HEX_6_X` on a predicated
+  absolute load (`if (!p0) Rd = memw(##addr)`, with `v[0]` in bit 8 and `v[5:1]` in bits 20:16). It was checked against llvm-mc's
+  encodings, and by a qemu program that loads from addresses with each of the low 6 bits set.
+
+Not verified: everything the engine itself does. No device run has been made, so it is unknown whether `dmlink` to an idle engine
+starts it, whether the fence is needed, and how fast any of this is. One risk is coherence. The copies are static arrays in cached
+memory, not VTCM, and the descriptors do not bypass the cache. Whether the core's L1 can hold stale lines of a copy that the engine
+rewrote (in L2) is open. TVM and llama.cpp copy into VTCM, which is not cached. A device version should place the copies in VTCM
+(HAP/QuRT allocation, with source bypass set) or invalidate the copy's lines before reading.
 
 ### Alignment
 
@@ -188,7 +243,8 @@ names, counts and arena size. Each batch is also rendered with `--tile=2`, `3` a
 graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches: run on the host against the interpreter bit for bit, and
 built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. Each batch is also rendered with
 `--prefetch`, `--prefetch --tile=2`, `--overlap=dma` and `--overlap=dma --tile=2 --prefetch`; those that prefetch or copy something
-join the batches too (an `l2fetch` in their assembly where they prefetch). An
+join the batches too (an `l2fetch` in their assembly where they prefetch). So do `--dma=udma` and `--dma=udma --tile=2 --prefetch`,
+with the engine's model, and each is also built without it ("The user DMA engine", above). An
 unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 

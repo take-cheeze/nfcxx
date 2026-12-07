@@ -105,6 +105,84 @@ module UopGen
       #endif
     C
 
+    # The same two calls on Hexagon's user DMA engine (render.rb --dma=udma, v68+): nfc_dma_start fills a type-0 (linear) descriptor
+    # in a static ring and hands it to the engine (dmstart for the first, dmlink to the previous one after that); nfc_dma_wait is
+    # dmwait, which returns when every descriptor handed over is done. The call sites, and so the schedule, are the shim's: the copy of
+    # iteration i + 1 is started after the wait for i and runs while i computes.
+    #
+    # The descriptor (Hexagon v68 user DMA; the same layout in TVM's src/runtime/hexagon/hexagon_user_dma_descriptors.h and in llama.cpp's
+    # ggml-hexagon/htp/hex-dma.h): 4 words, 16-byte aligned at least (32 here, a type-1 descriptor's size).
+    #   word 0  next descriptor (bits 31:4; 0 ends the chain), state (bits 3:0; 0 = ready)
+    #   word 1  length (bits 23:0), type (25:24; 0 = linear), dst/src compression (26, 27), dst/src cache bypass (28, 29),
+    #           order (30), done (31; the engine sets it)
+    #   word 2  source address; word 3  destination address
+    # Like llama.cpp, a release(desc):at fence precedes dmstart/dmlink, so the descriptor's stores are visible to the engine.
+    #
+    # qemu-hexagon 8.2.2 cannot decode dmstart, dmlink, dmpoll or dmwait (it aborts in decode_packet), and the host has no engine. So
+    # off Hexagon, and on Hexagon with NFC_UDMA_MODEL defined, the instructions are a model of the engine over the same descriptors:
+    # the chain is walked and copied only at the wait, so a read of a copy before its wait sees stale data, and a descriptor reused
+    # while still in flight traps. The test runs that under qemu; the instructions themselves need a v68+ device.
+    def self.udma(ring)
+      <<~C
+        #define NFC_UDMA_RING #{ring}   /* > the copies in flight at once (one per streamed buffer of a kernel) */
+        typedef struct nfc_udma_desc {
+          struct nfc_udma_desc* next;   /* word 0: next | state (pointers are 32-bit on Hexagon) */
+          uint32_t ctl;                 /* word 1: length | type << 24 | ... | order << 30 | done << 31 */
+          const void* src;              /* word 2 */
+          void* dst;                    /* word 3 */
+        } __attribute__((aligned(32))) nfc_udma_desc;
+        static nfc_udma_desc nfc_udma_ring[NFC_UDMA_RING];
+        static uint32_t nfc_udma_n;              /* descriptors filled so far */
+        static nfc_udma_desc* nfc_udma_tail;     /* the last one handed to the engine; 0 before the first */
+        #define NFC_UDMA_LINEAR (0u << 24)
+        #define NFC_UDMA_ORDER (1u << 30)
+        #define NFC_UDMA_DONE (1u << 31)
+        #if defined(__hexagon__) && !defined(NFC_UDMA_MODEL)
+        #if __HEXAGON_ARCH__ < 68
+        #error "--dma=udma needs -mv68 or later (dmstart, dmlink, dmwait)"
+        #endif
+        static inline void nfc_udma_go(nfc_udma_desc* tail, nfc_udma_desc* d) {
+          if (tail) __asm__ volatile("release(%0):at\\n\\tdmlink(%1, %0)" : : "r"(d), "r"(tail) : "memory");
+          else __asm__ volatile("release(%0):at\\n\\tdmstart(%0)" : : "r"(d) : "memory");
+        }
+        static inline void nfc_dma_wait(void) {
+          uint32_t dm0;
+          __asm__ volatile("%0 = dmwait" : "=r"(dm0) : : "memory");
+          if ((dm0 & 3) == 2) __builtin_trap();   /* DM0 status: 0 idle, 1 run, 2 error */
+        }
+        static inline void nfc_udma_check(const nfc_udma_desc* d) { (void)d; }
+        #else
+        static nfc_udma_desc* nfc_udma_head;     /* model: the first descriptor not yet copied */
+        static inline void nfc_udma_go(nfc_udma_desc* tail, nfc_udma_desc* d) {
+          if (tail) tail->next = d;              /* what dmlink does to the tail */
+          if (!nfc_udma_head) nfc_udma_head = d;
+        }
+        static inline void nfc_dma_wait(void) {
+          for (nfc_udma_desc* d = nfc_udma_head; d; d = d->next) {
+            if ((d->ctl & ~0x00ffffffu) != (NFC_UDMA_LINEAR | NFC_UDMA_ORDER)) __builtin_trap();
+            uint8_t* dst = (uint8_t*)d->dst;
+            const uint8_t* src = (const uint8_t*)d->src;
+            for (uint32_t k = 0; k < (d->ctl & 0x00ffffffu); k++) dst[k] = src[k];
+            d->ctl |= NFC_UDMA_DONE;
+          }
+          nfc_udma_head = 0;
+        }
+        /* a descriptor is reused only once done (the ring is large enough) */
+        static inline void nfc_udma_check(const nfc_udma_desc* d) { if (d->ctl && !(d->ctl & NFC_UDMA_DONE)) __builtin_trap(); }
+        #endif
+        static inline void nfc_dma_start(void* dst, const void* src, uint32_t bytes) {
+          nfc_udma_desc* d = &nfc_udma_ring[nfc_udma_n++ % NFC_UDMA_RING];
+          nfc_udma_check(d);
+          d->next = 0;
+          d->ctl = bytes | NFC_UDMA_LINEAR | NFC_UDMA_ORDER;   /* done clear; no bypass: source and copy are cached memory */
+          d->src = src;
+          d->dst = dst;
+          nfc_udma_go(nfc_udma_tail, d);
+          nfc_udma_tail = d;
+        }
+      C
+    end
+
     # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes and the sum of its signed bytes, the packing of 4 rows of B
     # (with 128 added to each byte), and vrmpy(Vu.ub, Rt.b) with accumulation.
     VRMPY = <<~'C'

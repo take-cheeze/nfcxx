@@ -20,6 +20,9 @@
 #   --prefetch              hexagon: l2fetch the data each vector loop nest streams, one outer iteration ahead (a hint: no value changes)
 #   --overlap=dma           hexagon: double-buffer the data each vector loop nest streams, copying the next outer iteration's while
 #                           this one computes (nfc_dma_start / nfc_dma_wait: a memcpy off a device, so the values are checked anywhere)
+#   --dma=shim|udma         hexagon: what nfc_dma_start / nfc_dma_wait are; shim (the default) copies at the start, udma (implies
+#                           --overlap=dma) fills descriptors for the v68+ user DMA engine (dmstart / dmlink / dmwait), or for a model
+#                           of it off Hexagon and with -DNFC_UDMA_MODEL (qemu-hexagon cannot run the instructions)
 #   --describe-target=hexagon   instead of a graph: the vector forms of targets/hvx.rb with cases to check them by, and a C program that
 #                           computes them (see describe below)
 #   --c                     write only the C source (to read it)
@@ -62,15 +65,16 @@ def describe
   $stdout.write(head + "source\n" + src)
 end
 
-opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false }
+opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false }
 begin
   OptionParser.new do |o|
-    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--c] [--describe-target=hexagon] [graph.json]"
+    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--c] [--describe-target=hexagon] [graph.json]"
     o.on("--target=T", %w[host hexagon]) { |v| opts[:target] = v }
     o.on("--tile=N", Integer) { |v| opts[:tile] = v }
     o.on("--no-vector") { opts[:vector] = false }
     o.on("--prefetch") { opts[:prefetch] = true }
     o.on("--overlap=KIND", %w[dma]) { opts[:dma] = true }
+    o.on("--dma=ENGINE", %w[shim udma]) { |v| opts[:udma] = v == "udma" }
     o.on("--describe-target=T", %w[hexagon]) { opts[:describe] = true }
     o.on("--c") { opts[:c] = true }
   end.parse!(ARGV)
@@ -79,7 +83,8 @@ begin
     exit 0
   end
   graph = ARGV.empty? ? UopGen::Graph.load($stdin) : File.open(ARGV[0]) { |f| UopGen::Graph.load(f) }
-  r = UopGen::Renderer.new(graph, target: opts[:target], tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma]).run
+  r = UopGen::Renderer.new(graph, target: opts[:target], tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma],
+                               udma: opts[:udma]).run
 rescue OptionParser::ParseError, UopGen::RenderError, ArgumentError, KeyError, JSON::ParserError => e
   warn "uopgen: #{e.message}"
   exit 1
