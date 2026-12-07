@@ -15,7 +15,9 @@
 # specialization), optionals.cpp (std::optional<T> of value types as optional<T>, a specialization of the script
 # template optional<class T>, in parameters, results, data members, callbacks and arrays) and smartptrs.cpp (std::shared_ptr,
 # nfcasbind::ref_ptr and std::unique_ptr results of counted reference types as plain handles, the object's count keeping it
-# alive for every holder; a shared_ptr not backed by that count refused) are built with nfcxx -std=c++26
+# alive for every holder; a shared_ptr not backed by that count refused) and containers2.cpp (std::deque, std::list and the
+# sets as array<T>, fixed-extent spans, containers of containers, std::pair as pair<A, B>, maps with other keys than
+# std::string as map<K, V>) are built with nfcxx -std=c++26
 # -freflection once per backend, run, and their output compared with expected.txt and <name>.expected.txt. Each is built twice per backend:
 # with native calls against libangelscript.a, and with -DAS_MAX_PORTABILITY (every registration through the generic
 # calling convention) against libangelscript-portable.a, which has no native calls, so a registration that is not generic
@@ -35,7 +37,7 @@ for be in $backends; do
   for mode in native generic; do
   lib=$as/libangelscript.a; flags=
   [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates optionals smartptrs; do
+  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates optionals smartptrs containers2; do
     want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
     bin=$tmp/$prog-$be-$mode
     addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"

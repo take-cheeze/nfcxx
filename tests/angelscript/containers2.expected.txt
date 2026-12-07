@@ -1,0 +1,72 @@
+registration failures: 0
+pair is a template: yes
+map is a template: yes
+unordered_map is a template: yes
+script: spots: [a] 2 total=13
+script: kinds: 1 3 4
+script: dq_sum: 6 empty=0
+script: dq_words: [w2,w1,w0]
+script: dq_wrap: [0,5,6,99]
+script: halve: 2 0.5 1.5
+script: list_reverse: [c,b,a]
+script: uniq: [1,2,3]
+script: count_set: 2
+script: add_word: [a,b,c]
+script: uset_sum: 6 squares: [1,4,9,16]
+script: twice: [1,1,2,2,2,2]
+script: list_values: 21
+script: list_keep: 1 b count(b)=2
+script: span3: 123
+script: span2_swap: [2,1]
+script: caught: std::span of 3 elements given an array of 2
+script: caught: std::span of 2 elements given an array of 3
+script: kept: [1,2,3] calls=2
+script: const_values: 7
+script: const_first: 1 ca count(a)=3
+script: grid: 2 [0,1,2] [10,11,12] sum=36
+script: grid_shape: [2,0,1] sum=6
+script: transpose: 3 [1,4] [2,5] [3,6]
+script: chunks: 3 [a,b] [e]
+script: pairs_sum: 26
+script: caught: std::array of 2 elements given an array of 1 calls=3
+script: tallies: 2 [b,c] c=3 total=6
+script: groups: [even,odd] odd=[1,3,5] total=15
+script: group_total: 39
+script: group_add: [x,y,z] x=[10,20,30] z=[7]
+script: caught: dictionary value 's' is not of the map's value type calls=5
+script: caught: dictionary value 'x' is not of the map's value type calls=5
+script: nested: [x,y] [b,c] total=6
+script: make_tag: 3 three show=3/three
+script: show: 4/three! 5/five
+script: psum: 42
+script: halves: 1.5 2.5
+script: bump: 2 0
+script: equals: true false less: true false
+script: ranks: 2 gold=1 silver=2
+script: colored: 2 3,-3
+script: nest: 1 2 3
+script: maybe_pair: true 9 false
+script: numbers: 3 two exists(3)=true exists(4)=false
+script: keys: [1,2,3,4] values: [one!,two,three,four] name_at(1)=one! name_at(9)=?
+script: delete: true false size=3
+script: renumber: [10,30,40]
+script: const: one! equal=true
+script: caught: key not in map
+script: clear: true 0 equal=false
+script: count_all: 8 size=2
+script: points: 3 2,4
+script: array of maps: 2 3 true
+script: apply_grid: 44 4
+script: through_set: 0123
+script: each_pair: seven#7,eight#8
+script: fill_map: 0=zero! 5=five 
+script: deque_back: 91
+script: map_maker: [0,1,2,3] [0,1,4,9]
+script: groups_cb: 9
+script: bag: queue=[3,2,1] ids=[1,5] grid=2 groups=[k] fixed=[a,b]
+script: bag: queue 3 2 1 | words x y | ids 1 5 | grid 2 | groups k=3 | tag 9 nine | names 7:seven 8:eight | counts 1:4
+script: links: 1 y
+host: queue 3 2 1 | words x y | ids 1 5 | grid 2 | groups k=3 | tag 9 nine | names 7:seven 8:eight | counts 1:4
+host: nodes live after collecting 0
+host: live items=0 nodes=0
+OK
