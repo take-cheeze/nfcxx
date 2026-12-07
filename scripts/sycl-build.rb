@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # Build a SYCL program (lib/sycl, docs/notes/sycl-webgpu.md) for the host CPU or for WebGPU.
 #
-#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
+#   scripts/sycl-build.rb [--cpu] [--backend=webgpu|vulkan|opencl|level-zero|shokado] [--keep-ir] [--ndebug] [--no-div-trap] [-I dir] [-D mac] [--cxx=CMD]
 #                         [-L dir] [-l lib] [-Wl,...] [-rpath dir] prog.cpp -o prog
 #
 # WebGPU (the default): a device pass compiles prog.cpp with -D__NFCXX_SYCL_DEVICE__ through the Path B front end
@@ -10,6 +10,10 @@
 # prog.man; at run time the program finds them through NFCXX_SYCL_IMAGE (default: the output path, baked in). The
 # server that executes them is tests/sycl/server.cjs (Node + Playwright's Chromium; see rt_pipe.hpp).
 # --cpu: the host path only, no WGSL (the kernels are C++ loops).
+# --backend=shokado (docs/notes/sycl-shokado.md): scripts/pathb-bento-emit.rb lowers the kernels to Bento, the shading language of
+# Shokado (3rd/shokado, built by scripts/setup-shokado.sh), written as prog.bento. It is compiled here once to SPIR-V and
+# checked by spirv-val (NFCXX_SHOKADO_TARGETS=spirv,dxil,air,glsl compiles it for those targets too, unchecked); at run time
+# lib/sycl/include/sycl/rt_shokado.hpp compiles it for each work-group size and runs it on a Vulkan device.
 # Link flags (-L, -l, -Wl,..., -rpath dir; -rpath becomes -Wl,-rpath,dir) go to the host compile only, after the source and
 # -o; the device pass never sees them.
 # -c, -fPIC: a host object instead of a program (OpenCL and Level Zero). The TU's image is written next to the object
@@ -123,8 +127,8 @@ while (a = args.shift)
   when "--cpu" then mode = "cpu"
   when /\A--backend=/
     backend = a.delete_prefix("--backend=")
-    unless %w[webgpu vulkan opencl level-zero].include?(backend)
-      usage_exit "sycl-build: --backend must be webgpu, vulkan, opencl or level-zero"
+    unless %w[webgpu vulkan opencl level-zero shokado].include?(backend)
+      usage_exit "sycl-build: --backend must be webgpu, vulkan, opencl, level-zero or shokado"
     end
   when "--keep-ir" then keep = 1
   when "--ndebug"
@@ -240,6 +244,9 @@ elsif backend == "opencl" || backend == "level-zero"
   st = run_status({}, [pathb.call("spirv-emit.rb"), "--kernel-cl"] + emitopts + ["--manifest=#{absout}.man", dev_ir],
                   out: "#{absout}.cl.spv")
   rc = st unless st.zero?
+elsif backend == "shokado"
+  st = run_status({}, [rb, pathb.call("pathb-bento-emit.rb"), "--manifest=#{absout}.man", dev_ir], out: "#{absout}.bento")
+  rc = st unless st.zero?
 else
   st = run_status({}, [pathb.call("mrb.rb"), pathb.call("pathb-wgsl-emit.rb"), "--manifest=#{absout}.man", dev_ir],
                   out: "#{absout}.wgsl")
@@ -247,7 +254,7 @@ else
 end
 FileUtils.rm_f(dev_ir) unless keep == 1
 if rc != 0
-  %w[wgsl spv cl.spv man].each { |e| FileUtils.rm_f("#{absout}.#{e}") }
+  %w[wgsl spv cl.spv man bento].each { |e| FileUtils.rm_f("#{absout}.#{e}") }
   warn "sycl-build: the device code of #{src} was refused (exit #{rc})"
   exit rc
 end
@@ -268,6 +275,39 @@ if backend == "vulkan"
     usage_exit "sycl-build: the SPIR-V of #{src} does not validate", 1
   end
   exec_argv(cxx_words + ["-std=#{std}"] + optflag + ["-DNFCXX_SYCL_VULKAN", "-DNFCXX_SYCL_IMAGE_PREFIX=\"#{absout}\"",
+                                                     "-I#{inc}"] + opts + [src, "-o", out, "-lvulkan"] + link)
+end
+
+if backend == "shokado"
+  # compile the template once with placeholder sizes: Bento's checks (types, uniformity) and spirv-val run at build time, so a
+  # program that builds also compiles at run time for any work-group size
+  shokado = File.expand_path(envd("NFCXX_SHOKADO", File.join(ROOT, "build/shokado")))
+  unless File.executable?(File.join(shokado, "bin/bto-c"))
+    usage_exit "sycl-build: Shokado is not built (scripts/setup-shokado.sh, or set NFCXX_SHOKADO)", 1
+  end
+  probe = "#{absout}.check"
+  text = File.read("#{absout}.bento").gsub(/@WG[XYZ]@/, "64").gsub("@WG_WORDS@", "1").gsub("@STATIC_BASE@", "0")
+  File.write("#{probe}.bento", text)
+  st = run_status({}, [File.join(shokado, "bin/bto-c"), "-i", shokado, "-o", "#{probe}.sbc", "#{probe}.bento"])
+  if st.zero?
+    kernels = File.readlines("#{absout}.man").map { |l| l.split("\t")[0] }.select { |k| k.to_s.match?(/\Ak[0-9]+\z/) }
+    envd("NFCXX_SHOKADO_TARGETS", "spirv").split(",").product(kernels).each do |t, k|
+      out_k = "#{probe}.#{k}.#{t}"
+      st = run_status({}, [File.join(shokado, "bin/skd-llc"), "--target=#{t}", "--opt", "--entry=#{k}", "-o", out_k, "#{probe}.sbc"])
+      break unless st.zero?
+      next unless t == "spirv"
+      unless spirv_ok?(out_k, "vulkan1.1", "#{absout}.val.log")
+        cat_to_stderr("#{absout}.val.log")
+        st = 1
+        break
+      end
+    end
+  end
+  Dir.glob("#{probe}.*").each { |f| FileUtils.rm_f(f) } unless keep == 1
+  usage_exit "sycl-build: Shokado does not compile the Bento of #{src} (#{absout}.bento)", 1 unless st.zero?
+  exec_argv(cxx_words + ["-std=#{std}"] + optflag + ["-DNFCXX_SYCL_WEBGPU", "-DNFCXX_SYCL_SHOKADO",
+                                                     "-DNFCXX_SHOKADO_DIR=\"#{shokado}\"",
+                                                     "-DNFCXX_SYCL_IMAGE_PREFIX=\"#{absout}\"",
                                                      "-I#{inc}"] + opts + [src, "-o", out, "-lvulkan"] + link)
 end
 

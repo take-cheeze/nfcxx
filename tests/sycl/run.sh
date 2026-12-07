@@ -164,6 +164,35 @@ else
   echo "SKIP: level-zero: needs spirv-val, the Level Zero headers (/usr/include/level_zero) and libze_loader.so.1"
 fi
 
+# ---- Shokado path (scripts/pathb-bento-emit.rb, lib/sycl/include/sycl/rt_shokado.hpp; docs/notes/sycl-shokado.md): the kernels
+# lowered to Bento and compiled by Shokado (build/shokado, scripts/setup-shokado.sh) to SPIR-V, run on a Vulkan device (lavapipe
+# in CI). Skips when Shokado, the Vulkan loader and headers, spirv-val or a device is missing.
+sk_ok=0
+if [ $have_nfcxx = 1 ] && [ -x "$root/build/shokado/bin/bto-c" ] && command -v spirv-val >/dev/null && [ -n "$libvk" ] && [ -f /usr/include/vulkan/vulkan.h ]; then sk_ok=1; fi
+if [ $sk_ok = 1 ]; then
+  skbuild() { "$root/scripts/sycl-build.rb" --backend=shokado --cxx="$nfcxx" "$1.cpp" -o "$out/sk_$1" > "$out/sk_$1.log" 2>&1; }
+  skprobe=1
+  for t in vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom slices mulhi std_array calculate_offset usm_align big_tables vulkan_slab slab_inner slab_wide this_work_item fnptr_constexpr fattn_shim host_only_reach half2_ops vec_half kernel_properties fnptr_template_arg local_id_2d dispatch_cost bf16_to_half; do
+    if ! skbuild $t; then echo "shokado    $t: FAIL (build)"; grep -v prelinker "$out/sk_$t.log" | head -3; fail=1; continue; fi
+    "$out/sk_$t" > "$out/sk_$t.out" 2> "$out/sk_$t.err"; rc=$?
+    if [ $rc = 70 ] && grep -qE "Shokado runtime: (vkCreate|no Vulkan|no compute)" "$out/sk_$t.err"; then skprobe=0; break; fi
+    if [ "$(tail -1 "$out/sk_$t.out")" = "$t ok" ]; then echo "shokado    $t: ok"; else echo "shokado    $t: FAIL (exit $rc)"; cat "$out/sk_$t.err" "$out/sk_$t.out" | tail -3; fail=1; fi
+  done
+  if [ $skprobe = 0 ]; then
+    echo "SKIP: shokado: no usable Vulkan device ($(head -c 120 "$out/sk_vecadd.err" 2>/dev/null))"
+  else
+    if skbuild trap_div; then
+      "$out/sk_trap_div" > /dev/null 2> "$out/sk_trap_div.err"; rc=$?
+      if [ $rc = 71 ] && grep -q "division by zero" "$out/sk_trap_div.err"; then echo "shokado    trap_div: trapped (exit 71)"; else echo "shokado    trap_div: FAIL (exit $rc)"; cat "$out/sk_trap_div.err"; fail=1; fi
+    else echo "shokado    trap_div: FAIL (build)"; fail=1; fi
+    # a refusal: double (Bento has no f64)
+    rc=0; "$root/scripts/sycl-build.rb" --backend=shokado --cxx="$nfcxx" refuse_double.cpp -o "$out/sk_refuse_double" > "$out/sk_refuse.log" 2>&1 || rc=$?
+    if [ $rc = 3 ] && grep -q "double" "$out/sk_refuse.log"; then echo "shokado    refuse_double: refused (exit 3)"; else echo "shokado    refuse_double: FAIL (exit $rc)"; cat "$out/sk_refuse.log"; fail=1; fi
+  fi
+else
+  echo "SKIP: shokado: needs the nfcxx build, build/shokado (scripts/setup-shokado.sh), spirv-val and the Vulkan loader and headers"
+fi
+
 # ---- WebGPU path
 if [ ! -x "$root/build/pathb/cmake/bin/cpfe" ] || [ $have_nfcxx = 0 ] || ! command -v node >/dev/null || ! node server.cjs --probe >/dev/null 2>&1; then
   echo "SKIP: sycl webgpu: needs the Path B harness, the nfcxx build, node, Playwright and a Chromium with WebGPU"

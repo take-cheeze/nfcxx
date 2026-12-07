@@ -696,9 +696,10 @@ jobs:
           # backend with -fsanitize=address is Path B too (and --backend=gcc with it is refused).
           - name: AddressSanitizer on Path B (heap checks; tests/asan/pathb-pending.txt lists the later milestones)
             run: ASAN_BACKEND=pathb tests/asan/run.sh
-          - name: SYCL on WebGPU and Vulkan (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan)
+          - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V)
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
+              scripts/setup-shokado.sh
               npm install --prefix "$RUNNER_TEMP/pw" playwright
               "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$RUNNER_TEMP/pw/node_modules/playwright" tests/sycl/run.sh
