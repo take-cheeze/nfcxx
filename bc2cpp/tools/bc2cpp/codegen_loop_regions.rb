@@ -69,6 +69,7 @@ class CodeGen
     core_bits = RETURN_CORE_CLASS.keys.reduce(0, :|)
     if mask.is_a?(Integer) && mask.positive? && (mask & ~core_bits).zero?
       proven = RETURN_CORE_CLASS[mask]
+      note_inline_receiver_proven(irep, insn) if proven == klass
       return proven == klass if proven || !guarded_inline_sites?
     end
 
@@ -80,6 +81,18 @@ class CodeGen
 
     # GUARDED_BLOCK_INLINE: an unproven receiver is asked at run time (guarded_inline_receiver?).
     !traced && guarded_inline_receiver?(insn, klass)
+  end
+
+  # INLINE_RECEIVER_PROVEN: the flow's set at the send is exactly the region's class bit, so the receiver is never nil
+  # nor another class and inline_receiver_guard's tripwire cannot fire. BC2CPP_INLINE_RECEIVER_PROVEN=0 keeps it.
+  def note_inline_receiver_proven(irep, insn)
+    return if ENV['BC2CPP_INLINE_RECEIVER_PROVEN'] == '0'
+
+    (@inline_receiver_proven ||= Set.new) << [irep.label, insn.addr]
+  end
+
+  def inline_receiver_proven?(irep, region)
+    !@inline_receiver_proven.nil? && !region[:ssendb] && @inline_receiver_proven.include?([irep.label, region[:sendb_addr]])
   end
 
   # The recognizers' layouts read only the instruction, so each is built once.

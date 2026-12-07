@@ -486,8 +486,9 @@ if MrbcRbDefault.from_env
     check.call('`(h[k] || {}).each` walks a Hash only behind an exact-Hash test',
                loop_starts.call(orhash, 'bc2cpp_heach_i').any? && unguarded_loops.call(orhash, 'bc2cpp_heach_i').empty? &&
                  orhash.include?('GUARDED_BLOCK_INLINE :each -- exact Hash receiver'))
+    # INLINE_RECEIVER_PROVEN drops the tripwire of a flow-proven receiver, so the loop itself is what shows.
     check.call('an array built on the straight path is still inlined',
-               body_of.call(code, 'JdProbe_straight').include?('inlined #each'))
+               loop_starts.call(body_of.call(code, 'JdProbe_straight'), 'bc2cpp_each_i').any?)
     check.call('`x = h[k] || Foo.new; x.bar` is not an unguarded exact-class call',
                !body_of.call(code, 'JdProbe_orfoo').include?('CLOSED_WORLD_EXACT_CLASS'))
     check.call('a class picked on one branch is not an unguarded exact-class call',
