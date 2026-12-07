@@ -366,6 +366,7 @@ FN("mktime", "int|false", "int:hour ?int:minute= ?int:second= ?int:month= ?int:d
 FN("gmmktime", "int|false", "int:hour ?int:minute= ?int:second= ?int:month= ?int:day= ?int:year=")
 FN("checkdate", "bool", "int:month int:day int:year")
 FN("strtotime", "int|false", "string:datetime ?int:baseTimestamp=")
+FN("gethostbyname", "string", "string:hostname")
 FN("ip2long", "int|false", "string:ip")
 FN("long2ip", "string|false", "int:ip")
 FN("filter_var", "mixed", "mixed:value int:filter= array|int:options=")
