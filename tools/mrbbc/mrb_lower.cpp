@@ -3340,6 +3340,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge") && !dispatch;
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
+  const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
   const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
@@ -3376,7 +3377,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ((name == "read" && n <= 1) || (name == "write" && n >= 1) || (name == "binread" && n == 1) ||
        (name == "binwrite" && n == 2) ||
        (n == 1 && (name == "exist?" || name == "file?" || name == "directory?" || name == "executable?" || name == "readable?")) ||
-       name == "puts" || name == "print" || (name == "flush" && n == 0) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
+       name == "puts" || name == "print" || (name == "flush" && n == 0) || (name == "binmode" && n == 0) ||
+       (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
        // an open File's flock(op), fsync, fileno and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
        (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno")) || (name == "chmod" && n == 1) ||
        (name == "readline" && n == 0 && mode != SendMode::kSelf));
@@ -3390,7 +3392,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !uri && !set_send)
   {
@@ -3740,6 +3742,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (chars_plain) {
     c.line("(eval (call void &\"mrbbc_str_chars\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (lines_plain) {
+    c.line("(eval (call void &\"mrbbc_str_lines\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (eql_one) {
     c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (between) {
@@ -6846,13 +6850,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // blockless each_with_index or with_index (no offset) right after it, whose Enumerator the next instruction makes a
         // Hash of with to_h (`KEYS.each_char.with_index.to_h`), consumes it too: the three are the [char, index] pairs
         // and their Hash (char_index_sites, enum_pairs).
-        if (name == "each_char" && in.op == mrb::OP_SEND0 && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+        if ((name == "each_char" || name == "each_line") && in.op == mrb::OP_SEND0 && n == 0 && k == 0 &&
+            sh.defined.count(name) == 0) {
           bool consumed = false;
           auto send0_on = [&](std::size_t j, const char *want) {
             return j < insns.size() && insns[j].op == mrb::OP_SEND0 && insns[j].args.size() >= 2 &&
                    insns[j].args[0] == x[0] && method_name(insns[j].args[1]) == want && sh.defined.count(want) == 0;
           };
-          if ((send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) && send0_on(idx + 2, "to_h")) {
+          if (name == "each_char" && (send0_on(idx + 1, "with_index") || send0_on(idx + 1, "each_with_index")) &&
+              send0_on(idx + 2, "to_h")) {
             bool landing = false;
             for (const mrb::Insn &jmp : insns) {
               if (!is_jump_op(jmp.op)) continue;
@@ -6868,11 +6874,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           // the next send (past the block literal of an all? { } and any moves): its receiver must be this register
           for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 4 && !consumed; ++j) {
             const mrb::Insn &nx = insns[j];
-            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE) continue;
+            if (nx.op == mrb::OP_BLOCK || nx.op == mrb::OP_MOVE || nx.op == mrb::OP_LOADSYM || nx.op == mrb::OP_SYMBOL) continue;
             if ((nx.op == mrb::OP_SEND0 || nx.op == mrb::OP_SEND || nx.op == mrb::OP_SENDB) && nx.args.size() >= 2 &&
                 nx.args[0] == x[0]) {
               const std::string nn = method_name(nx.args[1]);
-              consumed = nn == "all?" || nn == "map" || nn == "select";
+              consumed = nn == "all?" || nn == "map" || nn == "select" ||
+                         (name == "each_line" && (nn == "any?" || nn == "each" || nn == "find" || nn == "to_a"));
             }
             break;
           }
