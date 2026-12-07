@@ -209,11 +209,26 @@ A dispatcher must not decline an id it has.
 - **Passwords** (`phprt_builtins_password.inc`): `password_hash`, `password_verify`, `password_get_info`,
   `password_needs_rehash`, `password_algos` and `crypt`, bcrypt and the other crypt(3) schemes through libxcrypt's
   `crypt_rn`, argon2i and argon2id through libargon2, with php's defaults, option checks and messages.
+- **Source highlighting** (`phprt_highlight.inc`): `highlight_file`, `show_source`, `highlight_string` and
+  `php_strip_whitespace` run a PHP lexer that splits source as php's scanner does where those functions can tell
+  (inline HTML, open and close tags, comments, strings and their interpolations, heredocs and nowdocs, casts, names and
+  keywords, `yield from`, `enum`, the name after `->`), and print as `zend_highlight` and `zend_strip` do: the
+  `highlight.*` ini colours, `<pre><code>` with a span for each change of colour, tabs as four spaces, a file's `#!`
+  line skipped. Their output is php's for each of 12,945 files (the WordPress and Laravel corpus, and this repository's PHP).
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
-  connections and reads each request with http_parser (nodejs/http-parser); a complete request is answered by a
-  process forked from the loop after the preludes and the compiled files are registered, so every request starts from
-  the same state and nothing is freed. The path is found as php -S finds it (the file, a directory's `index.php` or
+  connections and reads each request with http_parser (nodejs/http-parser). A request for a script is answered by a
+  worker: a process forked after the preludes and the compiled files are registered and before the request came, so
+  every request starts from the same state and nothing is freed. The loop passes it the connection's socket and the
+  parsed request over a socket pair (`SCM_RIGHTS`); the worker runs the script, writes the response, says whether the
+  connection stays open and exits. Each waiting worker has forked a spare that becomes a worker (and forks its own
+  spare) when this one takes a request, so neither the loop nor a request waits on a fork; `PHP_CLI_SERVER_WORKERS`
+  (4 when unset) workers wait, twice that at most after a burst, and the loop forks one itself only when none waits.
+  Files and 404s the loop answers itself. Connections are kept (HTTP/1.1 keep-alive with a `Content-Length`,
+  pipelined requests answered in order, an idle one closed after 15 s) unless the client sends `Connection: close`,
+  HTTP/1.0 without keep-alive, or the response cannot say its length (a fatal error's `HTTP/1.0 500`, a script's own
+  `Transfer-Encoding`, `Connection: close` or wrong `Content-Length`): then the response is php -S's, which closes
+  every connection. The path is found as php -S finds it (the file, a directory's `index.php` or
   `index.html`, else the nearest `index.php` above with the rest as `PATH_INFO`; a missing name with a dot is a 404);
   a `.php` file runs (it must be one of the compiled files), any other is sent as it is. The script's output goes to
   a memory stream, and when the process ends (the script's end, `exit`, or a fatal error, which answers
@@ -293,6 +308,41 @@ before the program runs what PHP would throw when it ran that code, or what the 
 The Laravel and WordPress census corpora: no error in Laravel's application (its vendor/ gives the declarations); with
 `--vendor` and in WordPress, the errors found are PHPDoc that the code contradicts (`@param string` given an int,
 `@return array` returning a string).
+
+### Unboxed variables
+
+`--php-strict-types` also lowers with `php_lower --unbox` (`--unbox` of `scripts/php-build.sh` alone does that without
+the check): a local variable of a function whose every value can only be null, a bool, an int or a float lives in
+registers, its tag and its payload (a long, and a double for a float, so that float code stays in the FPU's registers),
+which QBE keeps in machine registers, rather than in the function's frame. The values are PHP's, as is the code run on
+them: the inline paths of the operators (section "Lowering") test the tags in the registers as they test them in
+memory, and every other use of the variable (a runtime call) gets its frame value written from the registers before
+the call and the registers read back after it, so the runtime sees what it always did, warnings for undefined variables
+included.
+
+- Which variables: the types come from the code's native types only, not from PHPDoc (a wrong PHPDoc must not change
+  what a program does): parameter types (with their defaults), literals, `true`/`false`/`null` and PHP's numeric
+  constants, the operators (arithmetic is int or float of such values; comparisons, `!`, `isset`, `empty` and
+  `instanceof` are bools; `<=>` an int), the `(int)`, `(float)` and `(bool)` casts, `?:` and `??`, the return types of
+  PHP's functions (`php_types.inc`) and of the file's functions. A variable is a union of what is written to it, to a
+  fixpoint over the function.
+- Whose address must stay in the frame: a variable bound by reference (`&`, a by-reference argument or one of a
+  function not known when compiling, `foreach` targets, `list()`), `global`, `static`, a closure's `use` or an arrow
+  function's, `isset`/`empty`/`unset`, an offset or property written (`$x[] =`), and every variable of a function with
+  `try`, `yield`, `$$name`, `extract`/`compact`/`get_defined_vars`, `include` or `eval`, and of the top-level code.
+- The same registers hold two more kinds of value in such functions: an integer or float literal operand of an
+  operator (constants, so `$i < 10` compares with an immediate), and the result of an operator whose operands are such
+  values, of a comparison, of `?:` of such values, and of `intdiv()` of two integers (inline: a division by 0 or -1
+  calls PHP's function).
+
+On `cvtsi2sd`: it writes only the low half of its register and so waits for the register's last writer; QBE's choice
+of register can make that a loop's critical path (the int-to-float conversion of `1.0 / $k` waiting for the previous
+division). `scripts/php-build.sh` zeroes the register before it (`xorps`), as C compilers do.
+
+Measured (the least of 5 runs; `tests/phpfe/run` has none of these): `$s += $i * 2` over 3e7 iterations 0.121 s
+without, 0.109 s with (php 0.214 s); `$h += 1.0 / $k` over 3e7 0.106 s and 0.092 s (php 0.264 s); the Collatz lengths
+of 1..3e5 (`intdiv`, `%`, `?:`) 2.16 s and 0.52 s (php 0.63 s). `tests/phpfe/run.sh` runs `run/*.php` with `--unbox`
+too.
 
 ## Known differences
 
