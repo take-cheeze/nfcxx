@@ -1,0 +1,19 @@
+{
+    "name": "phpfe-test/app",
+    "description": "tests/phpfe/run.sh: a Composer project built with scripts/php-build.sh --composer",
+    "type": "project",
+    "license": "MIT",
+    "version": "1.0.0",
+    "require": {
+        "phpfe-test/greet": "^2.1",
+        "phpfe-test/legacy": "^0.3"
+    },
+    "autoload": {
+        "psr-4": {"App\\": "src/"}
+    },
+    "bin": ["bin/app"],
+    "repositories": [
+        {"type": "path", "url": "../packages/*", "options": {"symlink": false}},
+        {"packagist.org": false}
+    ]
+}

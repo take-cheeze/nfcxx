@@ -364,8 +364,7 @@ trait __PhprtDateTimeImpl {
     public function getMicrosecond(): int { return $this->__us; }
     public function getTimezone(): DateTimeZone|false { return $this->__tz; }
     public function getOffset(): int { return $this->__tz->offsetAt($this->__ts); }
-    public function getLastErrors(): array|false { return false; }
-    public static function getLastErrorsStatic(): array|false { return false; }
+    public static function getLastErrors(): array|false { return false; }
 
     public function setTimestamp(int $timestamp): static { return $this->__with($timestamp, 0); }
     public function setMicrosecond(int $microsecond): static { return $this->__with($this->__ts, $microsecond); }

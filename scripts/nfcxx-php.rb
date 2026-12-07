@@ -6,19 +6,26 @@
 #   --keep-intermediates       keep the IR, QBE IL and assembly in a directory named on stderr (NFCXX_KEEP_INTERMEDIATES=1 too)
 #   --php-strict-types         check the program's types first (tools/phpfe/php_check.cpp); a type error fails the build (status 4)
 #   -O0 -O1 -O2 -O3 -Os -g -w  taken and ignored, so build systems that pass them work
+# A composer.json input is a Composer project, installed (vendor/autoload.php): `nfcxx composer.json [entry.php] -o prog`
+# builds it with its packages (php-build.sh --composer, "Composer projects" in docs/notes/php-pathb.md), from the entry
+# named, else the first "bin" of composer.json.
 # A .php input with another input, or with -c, -S, -E or -shared, is refused (status 2): the program is linked with the PHP
 # runtime as a whole, and there is no separate object or library form yet.
 require "tmpdir"
 
 module NfcxxPhp
-  Plan = Struct.new(:input, :output, :emit_ir, :keep, :strict_types)
+  Plan = Struct.new(:input, :output, :emit_ir, :keep, :strict_types, :composer)
 
   IGNORED = %w[-O0 -O1 -O2 -O3 -Os -g -w].freeze
 
   module_function
 
   def php_input?(arg)
-    !arg.start_with?("-") && arg.end_with?(".php")
+    !arg.start_with?("-") && (arg.end_with?(".php") || composer_input?(arg))
+  end
+
+  def composer_input?(arg)
+    File.basename(arg) == "composer.json"
   end
 
   # The plan of these arguments, nil when no input is a .php file, or [:refuse, message].
@@ -45,10 +52,14 @@ module NfcxxPhp
       end
       i += 1
     end
-    if inputs.length != 1
-      return [:refuse, "nfcxx: a .php input is built alone: one PHP file and no other input (given: #{inputs.join(' ')})"]
+    composer, files = inputs.partition { |a| composer_input?(a) }
+    if composer.length > 1 || files.length > 1 || (composer.empty? && files.length != 1) ||
+       files.any? { |f| !f.end_with?(".php") }
+      return [:refuse, "nfcxx: a .php input is built alone: one PHP file (and a composer.json) and no other input " \
+                       "(given: #{inputs.join(' ')})"]
     end
-    p.input = inputs.first
+    p.composer = composer.first
+    p.input = files.first
     p.output ||= "a.out" unless p.emit_ir
     p
   end
@@ -60,18 +71,21 @@ module NfcxxPhp
       return 2
     end
     build = File.join(root, "scripts", "php-build.sh")
-    unless File.exist?(plan.input)
-      $stderr.puts("nfcxx: #{plan.input}: No such file or directory")
+    [plan.composer, plan.input].compact.each do |f|
+      next if File.exist?(f)
+      $stderr.puts("nfcxx: #{f}: No such file or directory")
       return 1
     end
+    project = plan.composer ? ["--composer", File.dirname(plan.composer)] : []
+    inputs = [*(plan.input ? [plan.input] : []), *project]
     if plan.emit_ir
       out = plan.output ? File.open(plan.output, "w") : $stdout
-      pid = Process.spawn(build, "--emit-ir", *(plan.strict_types ? ["--php-strict-types"] : []), plan.input, out: out)
+      pid = Process.spawn(build, "--emit-ir", *(plan.strict_types ? ["--php-strict-types"] : []), *inputs, out: out)
       Process.wait(pid)
       out.close if plan.output
       return $?.exitstatus || 128 + $?.termsig
     end
-    cmd = [build, plan.input, "-o", plan.output]
+    cmd = [build, *inputs, "-o", plan.output]
     cmd << "--php-strict-types" if plan.strict_types
     if plan.keep
       dir = Dir.mktmpdir("nfcxx-php.")
