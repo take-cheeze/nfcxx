@@ -775,8 +775,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
-            --jq '.jobs[] | {name, conclusion}' | jq -s . > "$RUNNER_TEMP/jobs.json"
+          # The gate needs every job of the run. A failed API call (GitHub answers 502 now and then) must not leave a
+          # partial list behind, or the gate reports a leg that ran as "did not run": retry, and fail the step otherwise.
+          set -o pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | {name, conclusion}' | jq -s . > "$RUNNER_TEMP/jobs.json.tmp"; then
+              mv "$RUNNER_TEMP/jobs.json.tmp" "$RUNNER_TEMP/jobs.json"
+              exit 0
+            fi
+            echo "::warning::listing the jobs of this run failed (attempt $attempt of 5); retrying"
+            sleep $((attempt * 10))
+          done
+          echo "::error::could not list the jobs of this run" >&2
+          exit 1
 
       - name: Require every selected build and test job, and every leg of the test matrix, to pass
         env:
