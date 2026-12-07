@@ -191,6 +191,18 @@ class DateTimeZone {
     }
     public static function listIdentifiers(int $timezoneGroup = DateTimeZone::ALL, ?string $countryCode = null): array {
         $out = [];
+        // php's list: the zones of zone.tab (no backward-compatible links) and UTC
+        $tab = @file('/usr/share/zoneinfo/zone.tab', FILE_IGNORE_NEW_LINES);
+        if ($tab) {
+            foreach ($tab as $l) {
+                if ($l === '' || $l[0] === '#') continue;
+                $f = explode("\t", $l);
+                if (isset($f[2])) $out[] = $f[2];
+            }
+            $out[] = 'UTC';
+            sort($out);
+            return $out;
+        }
         $walk = function ($dir, $prefix) use (&$walk, &$out) {
             foreach (scandir($dir) ?: [] as $e) {
                 if ($e[0] == '.' || $e == 'posix' || $e == 'right' || $e == 'Etc' || $e == 'SystemV') continue;
