@@ -160,4 +160,23 @@ check(coeffs == [Rational(7), Rational(5), Rational(3)], "fit_poly_rational exac
 check(A.eval_poly_rational(coeffs, 48) == 3 * 48 * 48 + 5 * 48 + 7, "eval_poly_rational")
 check_raises("degree > 2") { A.fit_poly_rational([1, 2, 3, 4], [1, 8, 27, 64]) }
 
+# 10. Misc ops (ReduceSum/ReduceMean/Softmax/Log/Neg) and Memory ops (Slice/Gather)
+rm_roles = A.misc_op_scale_roles("ReduceMean", 0.2, 0.5, 49)
+check(rm_roles["s_x/(s_y*N)"] == A.f32_bits(A.f32_round(0.2) / (A.f32_round(0.5) * 49.0)), "ReduceMean role")
+check(A.neg_zp_y(128) == 127, "neg_zp_y")
+lut = A.log_lut_entries(0.1, 128, 0.05, 128)
+check(lut.size == 258 && lut[0].zero? && lut[256] == lut[255] && lut[257].zero?, "log_lut_entries")
+
+# ReduceSum zp=128/128 elides requant 0x1b10; zp=64/0 elides output 0x1b10
+w_sym = A.reducesum_zp_stage_writes(128, 128, 4)
+check(w_sym == [[0x1A90, 0], [0x1B10, 128], [0x1A90, 512], [0x1A90, 128], [0x1B10, 0]], "reducesum sym elision")
+w_asym = A.reducesum_zp_stage_writes(64, 0, 4)
+check(w_asym == [[0x1A90, 0], [0x1B10, 64], [0x1A90, 256], [0x1B10, 0], [0x1A90, 0]], "reducesum asym elision")
+check_raises("zp_x == 0") { A.reducesum_zp_stage_writes(0, 128, 4) }
+
+sl = A.slice_npu_params(2, 4)
+check(sl.bytesize == 40 && sl.unpack("Q<5") == [8, 8, 8, 8, 8], "slice_npu_params")
+gt = A.gather_npu_params([0, 2, 4, 6])
+check(gt.bytesize == 16 && gt.unpack("V4") == [0, 2, 4, 6], "gather_npu_params")
+
 puts "#{$checks} checks passed"
