@@ -9,10 +9,12 @@
 #                               round trip for each), the Array API functions (sort, searchsorted, einsum, tensordot, roll, tril, ... with values
 #                               worked out by hand), the graph, the ONNX export; it also writes models
 #   - tests/uop/test_nn.cpp     the forward operators Gemm, Gather, Erf, Conv, MaxPool, AveragePool, BatchNormalization, InstanceNormalization,
-#                               LayerNormalization (nfcuop_hir.cpp, nfcuop_lower.cpp): shape inference and refusals, values against direct
+#                               LayerNormalization and the int8 quantization operators QuantizeLinear, DequantizeLinear, MatMulInteger,
+#                               QLinearMatMul (nfcuop_hir.cpp, nfcuop_lower.cpp): shape inference and refusals, values against direct
 #                               references, export/import round trips, the C backend's bits, and models for onnx_check.py
 #   - tests/uop/test_onnx.cpp   the ONNX reader (hir::Graph::from_onnx / merge_onnx): export -> import -> export bytes equal, models made by
-#                               the onnx package (tests/uop/onnx_import_gen.py) equal to onnxruntime, merging, name collisions, errors, Pad
+#                               the onnx package (tests/uop/onnx_import_gen.py) equal to onnxruntime (also a quantized one; uint8 refused),
+#                               merging, name collisions, errors, Pad
 #   - tests/uop/test_sym.cpp    symbolic dimensions in hir (ONNX dim_param): an MLP with a batch symbol evaluated at two batch sizes against
 #                               values worked out by hand (hir::Evaluator, cached per binding), shape inference and its refusals,
 #                               Graph::bind, the exported dim_param and its reader; it writes two models for onnx_check.py

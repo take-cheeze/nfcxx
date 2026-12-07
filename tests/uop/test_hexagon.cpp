@@ -269,6 +269,36 @@ static void int8_graphs() {
     int8_batches.push_back(batch);
     batches.push_back(batch);
   }
+  {
+    // a quantized model's operators (hir, nfcuop_lower.cpp): MatMulInteger lowers to the plain int8 matmul, QLinearMatMul to it plus
+    // the zero points' corrections and the requantization, and a QuantizeLinear feeds another MatMulInteger. The first two reach the
+    // script's vrmpy (script_runs counts them); all three run against the interpreter like the other batches
+    static hir::Graph hg;
+    static ut::Session us;
+    using hir::Attribute;
+    const int a = hg.add_input("ha", i8, {6, 64}), b = hg.add_input("hb", i8, {64, 100}), a2 = hg.add_input("ha2", i8, {6, 64});
+    const int x = hg.add_input("hx", f32, {6, 64});
+    auto F = [&](double v) { return hg.add_initializer("", Array::from_doubles(f32, {}, {v})); };
+    auto Z = [&](double v) { return hg.add_initializer("", Array::from_doubles(i8, {}, {v})); };
+    const int mi = hg.add_node("MatMulInteger", {a, b});
+    const int ql = hg.add_node("QLinearMatMul", {a2, F(0.02), Z(7), b, F(0.0125), Z(-3), F(0.7), Z(-5)});
+    const int xq = hg.add_node("QuantizeLinear", {x, F(0.01), Z(0)});
+    const int mx = hg.add_node("MatMulInteger", {xq, b, hg.add_input("hza", i8, {}), -1});
+    hir::Lowerer low(hg, us);
+    Batch batch{"int8 quantized operators (hir)", {}, {}, {}};
+    for (int v : {mi, ql, mx}) batch.roots.push_back(low.get(v).uop());
+    for (int t = 0; t < 3; t++) {
+      Array xa;
+      xa.dtype = f32;
+      xa.shape = {6, 64};
+      for (int k = 0; k < 6 * 64; k++) xa.data.push_back(Scalar::from_double(f32, (static_cast<double>(rnd(4001)) - 2000.0) / 1000.0));
+      batch.envs.push_back(Env{{"ha", int8s({6, 64}, rnd, t >= 1)}, {"hb", int8s({64, 100}, rnd, t >= 1)}, {"ha2", int8s({6, 64}, rnd, t >= 1)},
+                               {"hx", xa}, {"hza", int8s({}, rnd, t >= 1)}});
+    }
+    batch.prog = render_hexagon(batch.roots);
+    int8_batches.push_back(batch);
+    batches.push_back(batch);
+  }
   // the interpreter's int8: wrapping and numpy's shift rule at width 8
   CHECK(eval_op(Op::Add, i8, {Scalar::from_int(i8, 100), Scalar::from_int(i8, 100)}).i == -56);
   CHECK(eval_op(Op::IDiv, i8, {Scalar::from_int(i8, -128), Scalar::from_int(i8, -1)}).i == -128);
@@ -388,7 +418,10 @@ static void script_runs() {
     for (const std::string& k : t.prog.kernel_names) vrmpy += k.find("[hvx vrmpy]") != std::string::npos;
     batches.push_back(t);
   }
-  CHECK(vrmpy == 2);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30
+  // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30. From hir: MatMulInteger
+  // and QLinearMatMul (with its zero points' corrections); not the MatMulInteger of a QuantizeLinear's output, which the script fuses
+  // into the matmul's loop (an int8 operand computed there, not read from a buffer)
+  CHECK(vrmpy == 4);
   // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
   // streamed rows, the vector loads reading the copies. Both run like the rest
   int prefetched = 0, overlapped = 0;

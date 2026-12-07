@@ -17,7 +17,7 @@ os.makedirs(out, exist_ok=True)
 rng = np.random.RandomState(7)
 
 def arr_json(a):
-    names = {np.dtype("bool"): "bool", np.dtype("int32"): "int32", np.dtype("int64"): "int64", np.dtype("float32"): "float32", np.dtype("float64"): "float64"}
+    names = {np.dtype("bool"): "bool", np.dtype("int8"): "int8", np.dtype("uint8"): "uint8", np.dtype("int32"): "int32", np.dtype("int64"): "int64", np.dtype("float32"): "float32", np.dtype("float64"): "float64"}
     return {"dtype": names[a.dtype], "shape": list(a.shape), "data": [None if (isinstance(x, float) and x != x) else (bool(x) if a.dtype == np.bool_ else x.item()) for x in a.reshape(-1)]}
 
 def vi(name, dt, shape):
@@ -152,3 +152,39 @@ g = h.make_graph(
                  nh.from_array(rng.uniform(-1, 1, (4, 2)).astype(f32), "w2"), nh.from_array(np.array([0.25, -0.5], dtype=f32), "c2"),
                  nh.from_array(np.array([1, 0], dtype=np.int64), "gidx")])
 save("imp_fwd_pool_norm", g, 18, {"x": xp, "a": rng.uniform(-1, 1, (3, 4)).astype(f32)})
+
+# 6. the int8 quantization operators as the onnx package writes them (opset 18): QuantizeLinear per tensor and per axis,
+#    DequantizeLinear, MatMulInteger with zero points (and the Cast and Mul a dynamic quantizer puts after it), QLinearMatMul with B
+#    per column; int8 initializers in raw_data (numpy_helper) and in int32_data (helper.make_tensor)
+i8 = np.int8
+xq = rng.uniform(-2, 2, (3, 8)).astype(f32)
+xq[0, :4] = [0.0225, 0.0675, -0.0225, 0.1125]   # x / 0.015 is 1.5, 4.5, -1.5 and 7.5 (ties) up to float32 rounding
+wq = rng.randint(-128, 128, (8, 5)).astype(i8)
+g = h.make_graph(
+    [
+        h.make_node("QuantizeLinear", ["x", "xs", "xz"], ["xq"]),
+        h.make_node("MatMulInteger", ["xq", "w", "xz", "wz"], ["acc"]),
+        h.make_node("Cast", ["acc"], ["accf"], to=TP.FLOAT),
+        h.make_node("Mul", ["accf", "accs"], ["y"]),
+        h.make_node("QLinearMatMul", ["xq", "xs", "xz", "w", "wsc", "wzc", "ys", "yz"], ["yq"]),
+        h.make_node("DequantizeLinear", ["yq", "ys", "yz"], ["yd"]),
+        h.make_node("QuantizeLinear", ["x", "rs", "rz"], ["xr"], axis=0),
+        h.make_node("DequantizeLinear", ["xr", "rs", "rz"], ["xrd"], axis=0),
+    ],
+    "quant", [vi("x", TP.FLOAT, [3, 8])],
+    [vi("acc", TP.INT32, [3, 5]), vi("y", TP.FLOAT, [3, 5]), vi("yq", TP.INT8, [3, 5]), vi("yd", TP.FLOAT, [3, 5]), vi("xr", TP.INT8, [3, 8]),
+     vi("xrd", TP.FLOAT, [3, 8])],
+    initializer=[nh.from_array(np.array(0.015, dtype=f32), "xs"), h.make_tensor("xz", TP.INT8, [], [3]), nh.from_array(wq, "w"),
+                 h.make_tensor("wz", TP.INT8, [], [-2]), nh.from_array(np.array(0.015 * 0.01, dtype=f32), "accs"),
+                 nh.from_array(np.array([0.01, 0.02, 0.005, 0.03, 0.0125], dtype=f32), "wsc"), nh.from_array(np.array([-2, 0, 5, -7, 1], dtype=i8), "wzc"),
+                 nh.from_array(np.array(0.4, dtype=f32), "ys"), nh.from_array(np.array(-4, dtype=i8), "yz"),
+                 nh.from_array(np.array([0.01, 0.02, 0.03], dtype=f32), "rs"), h.make_tensor("rz", TP.INT8, [3], [0, -100, 100])])
+save("imp_quant", g, 18, {"x": xq})
+
+# 7. uint8 quantization (QuantizeLinear without a zero point gives uint8; a uint8 tensor): the importer refuses both, naming the type
+g = h.make_graph([h.make_node("QuantizeLinear", ["x", "xs"], ["xq"])], "quant_uint8", [vi("x", TP.FLOAT, [3, 8])], [vi("xq", TP.UINT8, [3, 8])],
+                 initializer=[nh.from_array(np.array(0.015, dtype=f32), "xs")])
+save("imp_quant_uint8", g, 18, {"x": xq})
+g = h.make_graph([h.make_node("DequantizeLinear", ["q", "qs", "qz"], ["d"])], "dequant_uint8", [vi("q", TP.UINT8, [4])], [vi("d", TP.FLOAT, [4])],
+                 initializer=[nh.from_array(np.array(0.5, dtype=f32), "qs"), nh.from_array(np.array(128, dtype=np.uint8), "qz")])
+save("imp_dequant_uint8", g, 18, {"q": np.array([0, 1, 128, 255], dtype=np.uint8)})

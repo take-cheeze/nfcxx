@@ -16,7 +16,9 @@
 // And Or Xor BitwiseAnd BitwiseOr BitwiseXor Equal Less Greater LessOrEqual GreaterOrEqual Where Clip MatMul Gemm
 // Transpose Reshape Squeeze Unsqueeze Expand ReduceSum ReduceMean ReduceMax ReduceMin Softmax LogSoftmax Slice Concat Pad (mode constant)
 // Pow Floor Ceil IsNaN IsInf CumSum ReduceProd ArgMax ArgMin Tile Gather Conv MaxPool AveragePool BatchNormalization (inference)
-// InstanceNormalization LayerNormalization (see the operator notes in nfcuop_lower.cpp for their lowering and cost). A dimension may be
+// InstanceNormalization LayerNormalization, and the int8 quantization operators QuantizeLinear DequantizeLinear (per tensor and per
+// axis) MatMulInteger QLinearMatMul (ONNX's versions 13 and 10; uint8 is refused: nfcuop has no uint8 dtype) (see the operator
+// notes in nfcuop_lower.cpp for their lowering and cost). A dimension may be
 // a symbol (ONNX dim_param, e.g. "N"): see Dim, Graph::bind and Evaluator below. Everything is static once the symbols are bound.
 // See docs/notes/uop.md.
 #pragma once
@@ -101,7 +103,7 @@ struct Node {
 using nfcuop::to_string;  // the Shape overload stays visible in hir
 std::string to_string(const Dims& d);  // "[N,4]": a symbol by its name
 
-// ONNX TensorProto.DataType of a dtype (FLOAT 1, INT32 6, INT64 7, BOOL 9, DOUBLE 11).
+// ONNX TensorProto.DataType of a dtype (FLOAT 1, INT8 3, INT32 6, INT64 7, BOOL 9, DOUBLE 11).
 int onnx_dtype(DType d);
 // Whether `op` is an operator of the ONNX standard (the operators the hir names with ONNX's names). False for the operators with no
 // ONNX counterpart: Log2 Log10 Expm1 Log1p Atan2 BitwiseLeftShift BitwiseRightShift. The reader refuses them, to_onnx refuses them.
