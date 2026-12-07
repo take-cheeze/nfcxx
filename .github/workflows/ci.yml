@@ -857,6 +857,8 @@ jobs:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -964,10 +966,12 @@ jobs:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      RUBY_YJIT_ENABLE: "1"
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     steps:
       # No submodules: the worlds build from the pinned rpg-maker-clone checkout, not from 3rd/.
       - uses: actions/checkout@v7
@@ -992,7 +996,7 @@ jobs:
 
       # -O2: the runner's Ubuntu g++ 13.3 miscompiles the -O3 build (SIGILL inside a call to bc2cpp_hint_violation that
       # is never entered); Debian's 13.5 and -O2 both pass.
-      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 3
+      - name: bc2cpp worlds, shard ${{ matrix.shard }} of 4
         env:
           OPTCARROT_COMPILED_FLAGS: -O2
           # The Ruby emitter is the default compiler. Every world runs verify (it also runs the fork's mrbc and fails on any
@@ -1001,7 +1005,7 @@ jobs:
           # dispatch with mrbc_rb=record, then snapshot.rb --update --from-record on the artifact).
           BC2CPP_MRBC_RB_OVERRIDE: ${{ inputs.mrbc_rb }}
           BC2CPP_MRBC_RECORD_DIR: ${{ runner.temp }}
-        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/3
+        run: ruby tests/bc2cpp/run_worlds.rb --shard ${{ matrix.shard }}/4
 
       - name: Upload the snapshot records
         if: always() && inputs.mrbc_rb == 'record'
@@ -1023,6 +1027,8 @@ jobs:
     # runner was cancelled at 45, then at 60 (its other jobs took about half as long again as on main). Most of the native
     # tests' time was compiling the runtime for every program; it is now compiled once per flag set (MrbbcRuntimeCache).
     timeout-minutes: 60
+    env:
+      RUBY_YJIT_ENABLE: "1"
     steps:
       - uses: actions/checkout@v7
 
@@ -1149,6 +1155,8 @@ jobs:
     if: needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
     permissions:
       contents: write
     steps:
@@ -1335,6 +1343,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      RUBY_YJIT_ENABLE: "1"
       SCCACHE_GHA_ENABLED: "true"
       CMAKE_C_COMPILER_LAUNCHER: sccache
       CMAKE_CXX_COMPILER_LAUNCHER: sccache

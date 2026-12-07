@@ -9699,12 +9699,16 @@ typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
   SendIC *ic = cell;
   int plain, id;
-  if (ic->epoch == meth_epoch && same_value(&ic->recv, recv))
-    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
-  plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
-  if (plain && ic->cls == obj_of(recv)->cls && ic->epoch == meth_epoch) {
-    ic->recv = *recv;
-    return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+  if (ic->epoch == meth_epoch) {
+    if (same_value(&ic->recv, recv))
+      return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
+    if (plain && ic->cls == obj_of(recv)->cls) {
+      ic->recv = *recv;
+      return finder == 1 ? visible_arity(ic->def, recv, name, argc, kw) : check_arity(ic->def, argc, kw);
+    }
+  } else {
+    plain = tag_of(recv) == MRBBC_OBJ && obj_of(recv)->sdefs == NULL && obj_of(recv)->ext == NULL;
   }
   id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? mrbbc_find_send(recv, name, argc, kw)
                                                      : mrbbc_find_any(recv, name, argc, kw);

@@ -1043,12 +1043,11 @@ class CodeGen
   # drop_unsafe_embeddings: once registered, every access path is
   # struct-aware). Built with the same box/check/unbox code as GETIV/SETIV.
   # Returns a `compiled`-shaped Hash so it needs no special-casing downstream.
-  def emit_ivar_accessor_pair(owner, ivar, which)
+  def emit_ivar_accessor_pair(owner, ivar, which, shared: nil)
     type = embed_type(owner, ivar)
     return nil unless type
 
     sname = struct_name(owner)
-    ops = TYPE_OPS.fetch(type)
     base = "#{sanitize(owner)}_#{sanitize(ivar)}"
 
     case which
@@ -1078,60 +1077,38 @@ class CodeGen
       # for every embedded ivar with both attr_reader and attr_writer. The
       # `_eq` suffix is the convention the writer entries already use (base_eq/base_eq_impl).
       entry = "#{base}_eq"
-      # NILABLE_EMBED_SUPPORT: a tagged field stores through its setter helper;
-      # the check below still runs first, so a refused value leaves the field
-      # unchanged and the assigned value (not the field) is returned.
-      outlined = type == :value && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
-      store =
-        if NULLABLE_TYPES.include?(type)
-          "  bc2cpp_fixnum_or_nil_set(&((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}, arg);\n"
-        elsif type == :value
-          field = "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}"
-          # EMBED_STORE_OUTLINED: SETIV's shared store (its keep of an immediate old value is a tag test), returning arg.
-          if outlined
-            "  return bc2cpp_embed_store_unfrozen(M, self, &#{field}, arg);\n"
-          else
-            keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
-            "  #{keep}\n" \
-              "  ((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)} = arg;\n" \
-              "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
-          end
-        else
-          "  ((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)} = #{ops[:unbox]}(arg);\n"
-        end
-      guard = if type == :value
-                ''
-              else
-                "if (!#{ops[:check]}(arg)) mrb_raise(M, mrb_exc_get_id(M, mrb_intern_lit(M, \"TypeError\")), " \
-                  "\"@#{ivar}: expected #{ops[:err]}\");"
+      # SHARED_WRITER: one member of a shape group defines nothing; its name is a macro for the representative's.
+      member = shared && shared[:rep] != [owner, ivar]
+      field = if shared then shared_writer_field(owner, ivar, type)
+              else "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}"
               end
-      # DECLARED_IVAR_GUARD: the declared kind is checked before the store, as at a SETIV (declared_ivar_writers_guarded?).
-      store = declared_ivar_store_guard(owner, ivar, 'arg') + store
-      # WRITER_FROZEN_FREE: the SETIV store's frozen test (embedded_store_frozen_check), also for an outside caller.
-      writer_frozen_check = if ENV['BC2CPP_WRITER_FROZEN_FREE'] == '0' then 'mrb_check_frozen(M, mrb_obj_ptr(self));'
-                            else embedded_store_frozen_check('self') || '/* FROZEN_FREE */'
-                            end
-      code = <<~CPP
-        // #{owner}##{ivar}= -- synthesized attr_writer override (@#{ivar} is
-        // embedded; this replaces the plain native accessor -- see
-        // drop_unsafe_embeddings' own ATTR_STRUCT_DEVIRT comment). Same
-        // guarded check-then-store as SETIV's own embedded-ivar codegen
-        // (compile_insn's own SETIV case) -- the whole-program analysis
-        // proved every *compiled* write site is this type, but an
-        // external caller (this accessor's own whole reason to exist) is
-        // exactly the case that analysis can't see, so this checks rather
-        // than blindly trusting it. Returns the assigned value, never the
-        // struct field read back -- real attr_writer's own behavior
-        // (3rd/mruby/src/class.c: `mrb_iv_set(...); return val;`, see
-        // MethodDef's own kind: :ivar_accessor comment for the citation).
-        mrb_value #{impl}(mrb_state* M, mrb_value self, mrb_value arg) {
-          #{writer_frozen_check}
-          #{guard}
-        #{store.chomp}
-          #{guard}
-          #{'return arg;' unless outlined}
-        }
+      body = writer_impl_body(owner, ivar, type, field)
+      impl_code = if member
+                    rep_owner, rep_ivar = shared[:rep]
+                    "// #{owner}##{ivar}= -- SHARED_WRITER: #{shared[:impl]} stores at the same offset.\n" \
+                      "static_assert(offsetof(#{sname}, #{ivar_field_name(ivar)}) == " \
+                      "offsetof(#{struct_name(rep_owner)}, #{ivar_field_name(rep_ivar)}), \"SHARED_WRITER layout\");\n\n"
+                  else
+                    <<~CPP
+                      // #{owner}##{ivar}= -- synthesized attr_writer override (@#{ivar} is
+                      // embedded; this replaces the plain native accessor -- see
+                      // drop_unsafe_embeddings' own ATTR_STRUCT_DEVIRT comment). Same
+                      // guarded check-then-store as SETIV's own embedded-ivar codegen
+                      // (compile_insn's own SETIV case) -- the whole-program analysis
+                      // proved every *compiled* write site is this type, but an
+                      // external caller (this accessor's own whole reason to exist) is
+                      // exactly the case that analysis can't see, so this checks rather
+                      // than blindly trusting it. Returns the assigned value, never the
+                      // struct field read back -- real attr_writer's own behavior
+                      // (3rd/mruby/src/class.c: `mrb_iv_set(...); return val;`, see
+                      // MethodDef's own kind: :ivar_accessor comment for the citation).
+                      mrb_value #{impl}(mrb_state* M, mrb_value self, mrb_value arg) {
+                      #{body}}
 
+                    CPP
+                  end
+      code = <<~CPP
+        #{impl_code.chomp}
         static mrb_value #{entry}(mrb_state* M, mrb_value self) {
           mrb_value arg;
           mrb_get_args(M, "o", &arg);
@@ -1141,8 +1118,74 @@ class CodeGen
       CPP
 
       { label: "synth:#{owner}##{ivar}=", owner: owner, name: "#{ivar}=", entry: entry, impl: impl,
-        arity: 1, arg_c_types: ['mrb_value'], aspec: 'MRB_ARGS_REQ(1)', code: code, visibility: :public }
+        arity: 1, arg_c_types: ['mrb_value'], aspec: 'MRB_ARGS_REQ(1)', code: code, visibility: :public,
+        shared_impl: member ? shared[:impl] : nil }
     end
+  end
+
+  # The writer's statements, storing `arg` through +field+ (an lvalue of the field's C type).
+  def writer_impl_body(owner, ivar, type, field)
+    ops = TYPE_OPS.fetch(type)
+    outlined = type == :value && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
+    # NILABLE_EMBED_SUPPORT: a tagged field stores through its setter helper;
+    # the check below still runs first, so a refused value leaves the field
+    # unchanged and the assigned value (not the field) is returned.
+    store =
+      if NULLABLE_TYPES.include?(type)
+        "  bc2cpp_fixnum_or_nil_set(&#{field}, arg);\n"
+      elsif type == :value
+        # EMBED_STORE_OUTLINED: SETIV's shared store (its keep of an immediate old value is a tag test), returning arg.
+        if outlined
+          "  return bc2cpp_embed_store_unfrozen(M, self, &#{field}, arg);\n"
+        else
+          keep = immediate_old_slot?(owner, ivar) ? '/* IMMEDIATE_OLD */' : "bc2cpp_keep_old(M, #{field});"
+          "  #{keep}\n" \
+            "  #{field} = arg;\n" \
+            "  mrb_field_write_barrier_value(M, (struct RBasic*)mrb_obj_ptr(self), arg);\n"
+        end
+      else
+        "  #{field} = #{ops[:unbox]}(arg);\n"
+      end
+    guard = if type == :value
+              ''
+            else
+              "if (!#{ops[:check]}(arg)) mrb_raise(M, mrb_exc_get_id(M, mrb_intern_lit(M, \"TypeError\")), " \
+                "\"@#{ivar}: expected #{ops[:err]}\");"
+            end
+    # DECLARED_IVAR_GUARD: the declared kind is checked before the store, as at a SETIV (declared_ivar_writers_guarded?).
+    store = declared_ivar_store_guard(owner, ivar, 'arg') + store
+    # WRITER_FROZEN_FREE: the SETIV store's frozen test (embedded_store_frozen_check), also for an outside caller.
+    writer_frozen_check = if ENV['BC2CPP_WRITER_FROZEN_FREE'] == '0' then 'mrb_check_frozen(M, mrb_obj_ptr(self));'
+                          else embedded_store_frozen_check('self') || '/* FROZEN_FREE */'
+                          end
+    "  #{writer_frozen_check}\n  #{guard}\n#{store}  #{guard}\n#{'  return arg;' + "\n" unless outlined}"
+  end
+
+  # SHARED_WRITER (BC2CPP_SHARED_WRITER=0 turns it off): synthesized writers whose bodies are the same text but for
+  # the field, a field of the same C type behind the same leading field types (so at the same offset in every ABI,
+  # static_assert'ed at each member), are one function: the first by name; the others' `_impl` names are macros for
+  # it. No table holds an `_impl`, so no address tells them apart; each keeps its own entry wrapper and method row.
+  # Returns { [owner, ivar] => { rep: [owner, ivar], impl: } } for the writers of groups of two or more.
+  def shared_writer_groups(writers)
+    return {} if ENV['BC2CPP_SHARED_WRITER'] == '0'
+
+    groups = writers.group_by do |owner, ivar|
+      type = embed_type(owner, ivar)
+      layout = @ivar_layout[embed_storage_owner(owner)].to_a
+      prefix = layout.take(layout.index { |name, _| name == ivar } + 1).map { |_, t| t }
+      [prefix, writer_impl_body(owner, ivar, type, 'BC2CPP_SHARED_FIELD')]
+    end
+    groups.values.select { |members| members.size > 1 }.each_with_object({}) do |members, out|
+      rep = members.first
+      impl = "#{sanitize(rep[0])}_#{sanitize(rep[1])}_eq_impl"
+      members.each { |key| out[key] = { rep: rep, impl: impl } }
+    end
+  end
+
+  # SHARED_WRITER: the field read and written through its offset, an lvalue of the field's own type, never of the
+  # struct (another member's instance is not one).
+  def shared_writer_field(owner, ivar, type)
+    "(*(#{C_TYPE.fetch(type)}*)((char*)DATA_PTR(self) + offsetof(#{struct_name(owner)}, #{ivar_field_name(ivar)})))"
   end
 
   # Every synthesized accessor, built after compile_all. A nil from
@@ -1152,7 +1195,10 @@ class CodeGen
   def emit_synthesized_accessors(only_owners: nil)
     pairs = @synthesize_accessor_for.to_a
     pairs = pairs.select { |owner, _, _| only_owners.include?(owner) } if only_owners
-    pairs.sort.filter_map { |owner, ivar, which| emit_ivar_accessor_pair(owner, ivar, which) }
+    pairs = pairs.sort
+    writers = pairs.filter_map { |owner, ivar, which| [owner, ivar] if which == :writer && embed_type(owner, ivar) }
+    shared = shared_writer_groups(writers)
+    pairs.filter_map { |owner, ivar, which| emit_ivar_accessor_pair(owner, ivar, which, shared: shared[[owner, ivar]]) }
   end
 
   RDATA_IVAR_HASH_EMPTY = 0xFFFF
@@ -1197,6 +1243,14 @@ class CodeGen
     #endif
   CPP
 
+  SHARED_IVARS_FREE = <<~CPP
+    // As a struct's own dfree, less the destructor call (SHARED_IVARS_FREE).
+    inline void bc2cpp_trivial_ivars_free(mrb_state* mrb, void* p) {
+      if (!p) return;
+      mrb_free(mrb, p);
+    }
+  CPP
+
   # One slot + mrb_data_type marker per statically named ivar. The marker lets
   # mruby's normal ivar APIs and GC find slots; dynamic names remain in RData's
   # ordinary iv_tbl.
@@ -1204,6 +1258,10 @@ class CodeGen
     out = String.new
     out << emit_nullable_structs
     out << IVAR_SYM_FALLBACK unless @ivar_layout.empty?
+    # SHARED_IVARS_FREE (BC2CPP_SHARED_IVARS_FREE=0 turns it off): every C_TYPE is trivially destructible today
+    # (static_assert'ed per struct); mruby only calls a dfree, never compares one.
+    shared_free = ENV['BC2CPP_SHARED_IVARS_FREE'] != '0' && !@ivar_layout.empty?
+    out << SHARED_IVARS_FREE if shared_free
     @ivar_layout.each do |owner, ivars|
       # As compile_all's only_owners filter: no struct for a class this run does not
       # emit (it would be dead code and an unused-static warning).
@@ -1233,11 +1291,18 @@ class CodeGen
       # skips them because the sweep's liveness test never sees them; free_heap
       # frees every non-MRB_TT_FREE slot unconditionally). Same `if (!p) return;`
       # the hand-written DataType<T>::free_obj already uses(mruby-rgss/src/lib.cxx).
-      out << "static void #{sanitize(owner)}_ivars_free(mrb_state* mrb, void* p) {\n"
-      out << "  if (!p) return;\n"
-      out << "  static_cast<#{struct_name(owner)}*>(p)->~#{struct_name(owner)}();\n"
-      out << "  mrb_free(mrb, p);\n"
-      out << "}\n"
+      free_fn = "#{sanitize(owner)}_ivars_free"
+      if shared_free
+        # SHARED_IVARS_FREE: a trivially destructible struct needs no destructor call, so every one shares one dfree.
+        free_fn = 'bc2cpp_trivial_ivars_free'
+        out << "static_assert(std::is_trivially_destructible<#{struct_name(owner)}>::value, \"SHARED_IVARS_FREE\");\n"
+      else
+        out << "static void #{free_fn}(mrb_state* mrb, void* p) {\n"
+        out << "  if (!p) return;\n"
+        out << "  static_cast<#{struct_name(owner)}*>(p)->~#{struct_name(owner)}();\n"
+        out << "  mrb_free(mrb, p);\n"
+        out << "}\n"
+      end
       out << "static const mrb_data_ivar #{sanitize(owner)}_bc2cpp_ivar_slot_table[] = {\n"
       # Typed fields are listed with their kind: the runtime boxes a raw C value on
       # read and type-checks a store, so instance_variable_get/set,
@@ -1265,7 +1330,7 @@ class CodeGen
         end
       end
       out << "static const mrb_data_type #{type_var(owner)} = " \
-             "{ \"#{struct_name(owner)}\", #{sanitize(owner)}_ivars_free, " \
+             "{ \"#{struct_name(owner)}\", #{free_fn}, " \
              "#{sanitize(owner)}_bc2cpp_ivar_slot_table, #{slots.size}, sizeof(#{struct_name(owner)}), " \
              "#{hash_fields} };\n\n"
     end
@@ -1803,7 +1868,7 @@ class CodeGen
   def emit_forward_decls(compiled)
     out = String.new
     compiled.each do |m|
-      out << "#{decl_line(m)};\n"
+      out << decl_or_alias(m)
       out << "#{m[:mr_decl]};\n" if m[:mr_decl]
       # The entry wrapper stays static: only this gem's registration calls it. An entry the build leaves out of the
       # tables (StaticDispatchLists#for_build) is reached only by direct `_impl` calls, so it can go unused.
@@ -1820,7 +1885,7 @@ class CodeGen
     out = String.new
     out << "#pragma once\n"
     out << "#include <mruby.h>\n\n"
-    compiled.each { |m| out << "#{decl_line(m)};\n" }
+    compiled.each { |m| out << decl_or_alias(m) }
     compiled.each { |m| out << "mrb_value #{cross_unit_thunk_name(m[:entry])}(mrb_state*, mrb_value);\n" if cross_unit_thunk?(m) }
     out << "\n"
     out
@@ -1871,6 +1936,13 @@ class CodeGen
 
     { owner: owner, name: name, entry: cross_unit_thunk_name(cpp_name(owner, name)), aspec: aspec,
       visibility: d.visibility }
+  end
+
+  # SHARED_WRITER: a member's `_impl` is a macro for its representative's, so each call names that one function.
+  def decl_or_alias(m)
+    return "#{decl_line(m)};\n" unless m[:shared_impl]
+
+    "#define #{m[:impl]}(...) #{m[:shared_impl]}(__VA_ARGS__)\n"
   end
 
   # `m[:arg_c_types]`: each mandatory position's C++ type (mrb_value, or
