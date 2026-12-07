@@ -188,6 +188,17 @@ static void define_natives(void) {
   mrb_define_method(&M, box_cls, "payload", box_payload, MRB_ARGS_NONE());
 }
 
+static mrb_value protect_ok(mrb_state *mrb, void *ud) {
+  (void)mrb;
+  return mrb_fixnum_value(*(int *)ud + 1);
+}
+
+static mrb_value protect_raise(mrb_state *mrb, void *ud) {
+  (void)ud;
+  mrb_raise(mrb, mrb_class_get(mrb, "RuntimeError"), "protected failure");
+  return mrb_nil_value();
+}
+
 static void entry(MV *ret) {
   mrb_value c, c2, out, u, s, sum, box, third;
   /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
@@ -347,6 +358,19 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_hash_fetch(&M, mrb_hash_new(&M), mrb_fixnum_value(1), mrb_fixnum_value(4))) == 4,
         "mrb_hash_fetch returns the default for a missing key");
 
+  {
+    mrb_state *core = mrb_open_core();
+    check(core != NULL && core->exc == NULL, "mrb_open_core allocates initialized state");
+    core->gc.step_ratio = 200;
+    core->gc.interval_ratio = 200;
+    int arg = 41;
+    mrb_bool failed = 1;
+    mrb_value okv = mrb_protect_error(core, protect_ok, &arg, &failed);
+    check(!failed && mrb_fixnum(okv) == 42, "mrb_protect_error returns body result when no error");
+    mrb_value errv = mrb_protect_error(core, protect_raise, NULL, &failed);
+    check(failed && !mrb_nil_p(errv), "mrb_protect_error catches raised error");
+    free(core);
+  }
   *ret = mrb_nil_value();
 }
 

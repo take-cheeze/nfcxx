@@ -40,7 +40,10 @@ typedef struct mrb_state {
     size_t live;
     int disabled;
     int iterating;
+    int step_ratio;
+    int interval_ratio;
   } gc;
+  RObject *exc;
   RClass *nomem_err, *eStandardError_class;
   /* the symbol table of the fork: this layer keeps its symbols in the runtime, so the table is empty */
   mrb_sym symidx;

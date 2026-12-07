@@ -582,6 +582,40 @@ static inline mrb_int mrb_obj_id(mrb_value v) { return (mrb_int)(intptr_t)mrbbc_
 /* native mrbgems: method registration, mrb_get_args, yield, C data (see mruby_native.h) */
 #include "mruby_native.h"
 
+typedef mrb_value mrb_protect_error_func(mrb_state *mrb, void *userdata);
+struct nfcx_protect_ctx {
+  mrb_state *mrb;
+  mrb_protect_error_func *body;
+  void *userdata;
+  mrb_value result;
+};
+static inline void nfcx_protect_trampoline(void *p) {
+  struct nfcx_protect_ctx *ctx = (struct nfcx_protect_ctx *)p;
+  ctx->result = ctx->body(ctx->mrb, ctx->userdata);
+}
+static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error) {
+  struct nfcx_protect_ctx ctx = {mrb, body, userdata, mrb_nil_value()};
+  MrbbcCallError err;
+  memset(&err, 0, sizeof err);
+  if (mrbbc_protect(nfcx_protect_trampoline, &ctx, &err)) {
+    if (error) *error = 0;
+    return ctx.result;
+  }
+  if (error) *error = 1;
+  if (!mrb_nil_p(err.exception)) return err.exception;
+  mrb_value msg = mrb_str_new_cstr(mrb, err.message);
+  const char *kname = err.kind[0] ? err.kind : "RuntimeError";
+  RClass *k = mrb_class_defined(mrb, kname) ? mrb_class_get(mrb, kname) : mrb->object_class;
+  mrb_value obj = mrb_obj_value(mrb_data_object_alloc(mrb, k, NULL, NULL));
+  mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@mesg"), msg);
+  return obj;
+}
+static inline mrb_state *mrb_open_core(void) {
+  mrb_state *M = (mrb_state *)calloc(1, sizeof *M);
+  if (M) nfcx_state_init(M);
+  return M;
+}
+
 #endif /* C++ declarations */
 
 #endif /* __cplusplus */
