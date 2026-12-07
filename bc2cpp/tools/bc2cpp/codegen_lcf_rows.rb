@@ -174,6 +174,30 @@ class CodeGen
     end
   end
 
+  # DECLARED_LCF_ENTRY: a parameter declared (RBS) as an exact LCF file class holds that class's FILE kind on entry,
+  # whatever its numeric pool says: DECLARED_PARAM_GUARD raises for anything else before the body runs, and such a
+  # body is never inlined (see declared_numeric_entry). `T?` adds nil. An optional one is checked only when given and
+  # holds nil until its default code runs (which the flow models), so it adds nil too. nil when the parameter has no
+  # such declaration; BC2CPP_DECLARED_LCF_ENTRY=0 drops the rule.
+  def declared_lcf_entry(irep, reg)
+    return nil unless @lcf_rows && ENV['BC2CPP_DECLARED_LCF_ENTRY'] != '0'
+
+    kept = declared_params_kept
+    @declared_lcf_entries = [kept, declared_lcf_entries(kept)] unless @declared_lcf_entries&.first.equal?(kept)
+    @declared_lcf_entries[1][[irep.label, reg.to_i]]
+  end
+
+  def declared_lcf_entries(kept)
+    files = exact_lcf_file_classes.to_h
+    kept.each_with_object({}) do |(label, guards), out|
+      guards.each do |pos, cls, _key, _text, kind = :class, nilable = false, optional = nil|
+        next unless kind == :class && files.key?(cls)
+
+        out[[label, pos + 1]] = files[cls] | (nilable || optional ? NumericFlow::NIL : 0)
+      end
+    end
+  end
+
   # LCF_FIELD_FLOW: the class set of `LCF.field(obj, :name[, default])`. Its body (pinned by LCF_FLOW_BODIES) is
   # `field?(obj, name) ? obj[name] : default`, so the result is what `obj[:name]` gives (the transfer GETIDX uses)
   # or the default. A nil obj takes the default: nil[] raises (or, when nil may answer `[]`, the model says OTHER).
@@ -222,20 +246,88 @@ class CodeGen
 
     tables = @lcf_rows.kinds.select { |k| k.role == :table && recv[k.position] == 1 }
     nil_ok = numeric_nil_raises?('each')
-    return nil if tables.empty? || (recv & ~tables.sum(&:bit) & ~(nil_ok ? NumericFlow::NIL : 0)).nonzero?
+    rest = recv & ~tables.sum(&:bit) & ~(nil_ok ? NumericFlow::NIL : 0)
+    rest = 0 if rest == NumericFlow::ARR && lcf_each_empty_array_arm?(parent, block_idx + 1, send.reg.to_i, states)
+    return nil if tables.empty? || rest.nonzero?
     return NumericFlow::INT if reg.to_i == 1
 
     @lcf_rows.index(tables.sum(&:bit), nil, nil_raises: true) & ~NumericFlow::NIL
   end
 
-  # LCF_FLOW_BODIES: the bodies LCF_FIELD_FLOW and LCF_EACH_ROWS describe, as written in lcf.rb. Each must be the one
-  # definition of its name on its owner and appear verbatim, or the rule is off.
+  # LCF_BLANK_RECORD_ROWS: `LCF::Array1D.blank_record(LCF::Schema::X)` is a fresh Array1D over X's elements (pinned
+  # body: `Array1D.new '', { elements: elements }`), so it is ROW(X). The argument must read the one definition of X,
+  # schema.rb's: its constant group has a single SETCONST site there and no outside definer. nil when the send is not
+  # that call; BC2CPP_LCF_BLANK_RECORD_ROWS=0 leaves it OTHER.
+  def lcf_blank_record_mask(irep, index, insn)
+    return nil unless insn.op == :SEND && insn.plain_fixed_argc? && insn.argc == 1
+    return nil unless lcf_flow_body?('blank_record')
+    return nil if devirt_blocked_name?('blank_record') || constant_object_name_rebound?('blank_record')
+
+    owner = numeric_owner_of(irep)&.owner
+    recv = constant_object_owner(irep, index, insn.reg.to_i, owner, through_handlers: true)
+    target = recv == LcfRowFlow::ROW_OWNER && constant_object_singleton_def('blank_record', recv)
+    return nil unless target && target.owner == "#{recv}.singleton" && target.irep
+
+    const = lcf_schema_constant(irep, index, insn.reg.to_i + 1)
+    const && @lcf_rows.top_row_bit(const)
+  end
+
+  # The schema constant name X a register holds when its one reaching definition reads LCF::Schema::X and that
+  # constant's only definition is schema.rb's, else nil.
+  def lcf_schema_constant(irep, index, reg)
+    defs = BytecodeIR.reaching_definitions(irep, index, reg, through_handlers: true, shared: true)
+    return nil unless defs && defs.size == 1 && !defs.first.entry?
+
+    read = BytecodeIR.for(irep).source_at(defs.first.index)
+    return nil unless %i[GETCONST GETMCNST].include?(read.op)
+
+    key = const_group_key(read)
+    group = key && @numeric_const_groups && @numeric_const_groups[key]
+    return nil unless group && !group.structural && group.sites.size == 1
+
+    site_irep, = group.sites.first
+    return nil unless site_irep.file.to_s.end_with?('/schema.rb')
+
+    name = key.delete_prefix('LCF::Schema::')
+    name if name.match?(/\A[A-Z][A-Z0-9_]*\z/) && (key.start_with?('LCF::Schema::') || !lexical_consts_enabled?)
+  end
+
+  # LCF_EACH_EMPTY_ARM: `(tbl || []).each { ... }`. The Array the receiver may be is a fresh empty literal with
+  # nothing but jumps, moves and the BLOCK between it and the send, and core Array#each (array_each_core?) yields
+  # nothing for it; every other definition of the receiver carries no Array. BC2CPP_LCF_EACH_EMPTY_ARM=0 refuses.
+  def lcf_each_empty_array_arm?(parent, send_idx, reg, states)
+    return false if ENV['BC2CPP_LCF_EACH_EMPTY_ARM'] == '0' || !array_each_core?
+
+    defs = BytecodeIR.reaching_definitions(parent, send_idx, reg, shared: true)
+    return false unless defs && !defs.empty? && defs.none?(&:entry?)
+
+    program = BytecodeIR.for(parent)
+    defs.all? do |d|
+      insn = program.source_at(d.index)
+      if insn.op == :ARRAY && insn.reg.to_i == d.reg.to_i
+        three = insn.src_and_literal
+        (three ? three[1].to_i : insn.uint_operand.to_i).zero? &&
+          ((d.index + 1)...send_idx).all? { |k| %i[JMP MOVE BLOCK].include?(program.source_at(k)&.op) }
+      else
+        after = states[d.index + 1]
+        mask = after && after[d.reg.to_i]
+        !mask.nil? && !mask.anybits?(NumericFlow::ARR)
+      end
+    end
+  end
+
+  # LCF_FLOW_BODIES: the bodies LCF_FIELD_FLOW, LCF_EACH_ROWS and LCF_BLANK_RECORD_ROWS describe, as written in
+  # lcf.rb. Each must be the one definition of its name on its owner and appear verbatim, or the rule is off.
   LCF_FLOW_BODIES = {
     'field' => ['LCF.singleton', "  def self.field obj, name, default = nil\n" \
                                  "    field?(obj, name) ? obj[name] : default\n  end\n"],
     'each' => ['LCF::Array2D', "    def each\n      expand\n      @data.size.times do |i|\n        v = self[i]\n" \
-                               "        yield i, v unless v.nil?\n      end\n    end\n"]
+                               "        yield i, v unless v.nil?\n      end\n    end\n"],
+    'blank_record' => ['LCF::Array1D.singleton',
+                       "    def self.blank_record elements\n      Array1D.new '', { elements: elements }\n    end\n"]
   }.freeze
+  LCF_FLOW_SWITCHES = { 'field' => 'BC2CPP_LCF_FIELD_FLOW', 'each' => 'BC2CPP_LCF_EACH_ROWS',
+                        'blank_record' => 'BC2CPP_LCF_BLANK_RECORD_ROWS' }.freeze
 
   def lcf_flow_body?(name)
     @lcf_flow_bodies ||= {}
@@ -247,7 +339,7 @@ class CodeGen
     irep = @ireps[irep] unless irep.nil? || irep == false || irep.respond_to?(:file)
     # The file the definition was compiled from (a build may compile a stripped copy of lcf.rb).
     path = irep.respond_to?(:file) && irep.file.to_s.end_with?('/lcf.rb') ? irep.file : nil
-    ok = !@lcf_rows.nil? && ENV["BC2CPP_LCF_#{name == 'field' ? 'FIELD_FLOW' : 'EACH_ROWS'}"] != '0' &&
+    ok = !@lcf_rows.nil? && ENV[LCF_FLOW_SWITCHES.fetch(name)] != '0' &&
          path && File.exist?(path) && File.read(path).include?(text) &&
          !symbol_installed_names.nil? && !symbol_installed_names.include?(name) && !devirt_blocked_name?(name)
     @lcf_flow_bodies[name] = ok ? true : false

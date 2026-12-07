@@ -352,7 +352,8 @@ class CodeGen
                         call_receiver: "r#{receiver_reg}", call_arguments: ["r#{index_reg}", "r#{value_reg}"],
                         trace_idx: idx, trace_reg_offset: reg_offset,
                         trace_receiver_reg: receiver_reg, typed_fallback: fallback_code)
-    return code if code.include?('TYPED :[]= ->')
+    # LCF_ROW_FLOW: an exact row's `[]=` (a blank_record row being filled) is the same direct call as its `[]`.
+    return code if code.include?('TYPED :[]= ->') || code.include?('LCF_ROW_FLOW :[]= ->')
 
     @elem_class_hint = saved_hint
     nil
