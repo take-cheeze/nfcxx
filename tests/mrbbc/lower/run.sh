@@ -264,34 +264,51 @@ wide_sdef=$work/wide_sdef.rb
   echo "[T.t0(1), T.t255(1), T.t299(1), T::LAST]"
 } > "$wide_sdef"
 
-fail=0
-n=0
-for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
+jobs=${MRBBC_JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+case $jobs in ''|*[!0-9]*|0) jobs=1 ;; esac
+running=0
+wait_slot() {
+  if [ "$jobs" -le 1 ]; then
+    wait
+    running=0
+    return
+  fi
+  while [ "$running" -ge "$jobs" ]; do
+    if [ "${BASH_VERSINFO[0]:-0}" -ge 5 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+      wait -n || true
+      running=$((running - 1))
+    else
+      wait
+      running=0
+    fi
+  done
+}
+
+run_value() {
+  local rb=$1 res=$2 base msg report got want
   base=$(basename "$rb" .rb)
-  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
+  if ! msg=$(build "$rb" "$base"); then printf 'FAIL %s: %s\n' "$base" "$msg" > "$res"; return 0; fi
   value_ref "$rb" "$work/$base.ref.rb"
   if ! report=$("$work/lower" --report-all "$work/$base.rite" 2> /dev/null) || [ -n "$report" ]; then
-    echo "FAIL $base: --report-all lists [$(echo "$report" | head -n 1)]"; fail=1; continue
+    printf 'FAIL %s: --report-all lists [%s]\n' "$base" "$(echo "$report" | head -n 1)" > "$res"; return 0
   fi
-  got=$($RUN "$work/$base") || { echo "FAIL $base: the program exited with status $?"; fail=1; continue; }
+  got=$($RUN "$work/$base") || { printf 'FAIL %s: the program exited with status %s\n' "$base" "$?" > "$res"; return 0; }
   if [ -f "${rb%.rb}.want" ]; then
     want=$(cat "${rb%.rb}.want")
   else
-    want=$("$MRUBY" "$work/$base.ref.rb") || { echo "FAIL $base: the reference failed"; fail=1; continue; }
+    want=$("$MRUBY" "$work/$base.ref.rb") || { printf 'FAIL %s: the reference failed\n' "$base" > "$res"; return 0; }
   fi
-  n=$((n + 1))
   if [ "$got" != "$want" ]; then
-    echo "FAIL $base: got [$got], mruby gives [$want]"
-    fail=1
+    printf 'FAIL %s: got [%s], mruby gives [%s]\n' "$base" "$got" "$want" > "$res"
+  else
+    printf 'OK\n' > "$res"
   fi
-done
+}
 
-nr=0
-for rb in "$dir"/rterr/*.rb; do
+run_rterr() {
+  local rb=$1 res=$2 base msg status mstatus want got
   base=rterr_$(basename "$rb" .rb)
-  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  if ! msg=$(build "$rb" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
+  if ! msg=$(build "$rb" "$base"); then printf 'FAIL %s: %s\n' "$base" "$msg" > "$res"; return 0; fi
   $RUN "$work/$base" > "$work/$base.out" 2> "$work/$base.stderr"; status=$?
   if [ -f "${rb%.rb}.want" ]; then
     mstatus=1
@@ -301,32 +318,81 @@ for rb in "$dir"/rterr/*.rb; do
     want=$(tail -n 1 "$work/$base.mstderr" | sed -E 's/.*: //')
   fi
   got=$(tail -n 1 "$work/$base.stderr" | sed -E 's/.*: //')
-  nr=$((nr + 1))
   if [ "$status" -ne 1 ] || [ "$mstatus" -ne 1 ] || [ "$got" != "$want" ] || [ -s "$work/$base.out" ]; then
-    echo "FAIL $base: got [$got] (status $status), mruby gives [$want] (status $mstatus)"
-    fail=1
+    printf 'FAIL %s: got [%s] (status %s), mruby gives [%s] (status %s)\n' "$base" "$got" "$status" "$want" "$mstatus" > "$res"
+  else
+    printf 'OK\n' > "$res"
   fi
-done
+}
 
-ne=0
-for rb in "$dir"/err/*.rb; do
+run_err() {
+  local rb=$1 res=$2 base status first
   base=err_$(basename "$rb" .rb)
-  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $base: mrbc refused the program"; fail=1; continue; }
+  "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { printf 'FAIL %s: mrbc refused the program\n' "$base" > "$res"; return 0; }
   "$work/lower" "$work/$base.rite" > "$work/$base.out" 2> "$work/$base.err"; status=$?
-  ne=$((ne + 1))
   if [ "$status" -ne 3 ] || ! grep -q '^refused: ' "$work/$base.err" || [ -s "$work/$base.out" ]; then
-    echo "FAIL $base: status $status, stderr [$(head -n 1 "$work/$base.err")]"
-    fail=1
-    continue
+    printf 'FAIL %s: status %s, stderr [%s]\n' "$base" "$status" "$(head -n 1 "$work/$base.err")" > "$res"
+    return 0
   fi
   "$work/lower" --report-all "$work/$base.rite" > "$work/$base.report" 2> /dev/null; status=$?
   first=$(head -n 1 "$work/$base.report" | sed -E 's/^[^:]*: //')
   if [ "$status" -ne 3 ] || [ "$first" != "$(head -n 1 "$work/$base.err")" ]; then
-    echo "FAIL $base: --report-all status $status, first [$first]"
-    fail=1
-  elif [ -f "${rb%.rb}.report" ] && ! diff -u "${rb%.rb}.report" "$work/$base.report"; then
-    echo "FAIL $base: --report-all differs from $(basename "${rb%.rb}").report"
+    printf 'FAIL %s: --report-all status %s, first [%s]\n' "$base" "$status" "$first" > "$res"
+  elif [ -f "${rb%.rb}.report" ] && ! diff -u "${rb%.rb}.report" "$work/$base.report" > "$work/$base.diff"; then
+    {
+      cat "$work/$base.diff"
+      printf 'FAIL %s: --report-all differs from %s.report\n' "$base" "$(basename "${rb%.rb}")"
+    } > "$res"
+  else
+    printf 'OK\n' > "$res"
+  fi
+}
+
+fail=0
+n=0
+val_res=()
+for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
+  base=$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  res=$work/res_val_$n
+  val_res+=("$res")
+  n=$((n + 1))
+  wait_slot
+  run_value "$rb" "$res" &
+  running=$((running + 1))
+done
+
+nr=0
+rterr_res=()
+for rb in "$dir"/rterr/*.rb; do
+  base=rterr_$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  res=$work/res_rterr_$nr
+  rterr_res+=("$res")
+  nr=$((nr + 1))
+  wait_slot
+  run_rterr "$rb" "$res" &
+  running=$((running + 1))
+done
+
+ne=0
+err_res=()
+for rb in "$dir"/err/*.rb; do
+  base=err_$(basename "$rb" .rb)
+  [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  res=$work/res_err_$ne
+  err_res+=("$res")
+  ne=$((ne + 1))
+  wait_slot
+  run_err "$rb" "$res" &
+  running=$((running + 1))
+done
+wait
+
+for res in "${val_res[@]}" "${rterr_res[@]}" "${err_res[@]}"; do
+  [ -f "$res" ] || { echo "FAIL: missing result $res"; fail=1; continue; }
+  if [ "$(cat "$res")" != "OK" ]; then
+    cat "$res"
     fail=1
   fi
 done

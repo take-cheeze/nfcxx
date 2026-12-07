@@ -849,7 +849,15 @@ jobs:
           command -v ninja || { sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build; }
           scripts/setup-mruby.sh
 
+      - name: Restore QBE
+        id: qbe
+        uses: actions/cache@v6
+        with:
+          path: build/qbe
+          key: qbe-${{ runner.os }}-${{ hashFiles('3rd/qbe', 'scripts/setup-qbe.sh', 'scripts/qbe-*.patch') }}
+
       - name: Build QBE
+        if: steps.qbe.outputs.cache-hit != 'true'
         run: scripts/setup-qbe.sh
 
       - name: mrbbc ${{ matrix.name }}
