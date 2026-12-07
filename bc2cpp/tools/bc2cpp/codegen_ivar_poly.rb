@@ -276,7 +276,13 @@ class CodeGen
         # EMBED_STORE_OUTLINED: an IMMEDIATE_BARRIER store has no barrier to share, so it stays inline.
         if !immediate && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
           helper = frozen ? 'bc2cpp_embed_store' : 'bc2cpp_embed_store_unfrozen'
-          return "#{indent}#{helper}(M, #{recv}, &#{field}, #{src});#{tail}"
+          if ENV['BC2CPP_EMBED_STORE_AT'] == '0'
+            return "#{indent}#{helper}(M, #{recv}, &#{field}, #{src});#{tail}"
+          end
+
+          # EMBED_STORE_AT (bc2cpp.rb). BC2CPP_EMBED_STORE_AT=0 passes the slot's address.
+          at = "offsetof(#{struct_name(klass)}, #{ivar_field_name(ivar)}) / alignof(mrb_value)"
+          return "#{indent}#{helper.sub('store', 'store_at')}(M, #{src}, #{recv}, #{at});#{tail}"
         end
         # BC2CPP_IMMEDIATE_BARRIER=verify aborts where the proof would be wrong instead, for a sweep.
         barrier = if immediate && ENV['BC2CPP_IMMEDIATE_BARRIER'] == 'verify'

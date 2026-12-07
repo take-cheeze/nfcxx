@@ -124,7 +124,7 @@ run_one() {
   local f=$1 mode=$2 n name ir ssa s obj exe want got gcc_rc rc msg std flags
   std=$(std_of "$f"); flags=$(flags_of "$f")
   total=$((total + 1))
-  n=$(basename "$f" .cpp); name=${f#tests/}
+  n=${f#tests/}; n=${n//\//_}; n=${n%.cpp}; name=${f#tests/}
   ir=$tmp/$n.ir; ssa=$tmp/$n.ssa; s=$tmp/$n.s; obj=$tmp/$n.o; exe=$tmp/$n.exe
   # `// SANITIZE: undefined` (or `// TRAP-SANITIZE:` in traps/) builds as `nfcxx -fsanitize=` does (NFCXX_IR_SANITIZE,
   # docs/notes/ubsan.md): signed overflow is checked and a failing check reports its place on stderr before it aborts.
@@ -344,13 +344,35 @@ fi
 
 # PATHB_QBE_ONLY=<grep -E pattern>: run only the programs whose path matches (a quick check of one probe).
 selected() { [ -z "${PATHB_QBE_ONLY:-}" ] || printf '%s\n' "$1" | grep -qE "$PATHB_QBE_ONLY"; }
+jobs=${PATHB_QBE_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+mkdir -p "$tmp/res"
+idx=0
+pids=()
+launch_task() {
+  local kind=$1 arg=$2 my_idx=$idx
+  idx=$((idx + 1))
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  (
+    total=0; built=0; ran=0; match=0; refused=0; failed=0; trapped=0; na=0; lines=()
+    if [ "$kind" = multi ]; then run_multi "$arg"; else run_one "$arg" "$kind"; fi
+    printf '%s %s %s %s %s %s %s %s\n' "$total" "$built" "$ran" "$match" "$trapped" "$na" "$refused" "$failed" > "$tmp/res/$my_idx.counts"
+    printf '%s\n' "${lines[@]}" > "$tmp/res/$my_idx.lines"
+  ) &
+  pids+=($!)
+}
 for f in tests/pathb-qbe/cases/*.cpp tests/cases/*.cpp; do
-  [ -e "$f" ] && selected "$f" && run_one "$f" exit
+  [ -e "$f" ] && selected "$f" && launch_task exit "$f"
 done
-for f in tests/pathb-qbe/traps/*.cpp; do [ -e "$f" ] && selected "$f" && run_one "$f" trap; done
-for d in tests/pathb-qbe/multi/*/; do [ -d "$d" ] && selected "$d" && run_multi "${d%/}"; done
-
-for l in "${lines[@]}"; do echo "$l"; done
+for f in tests/pathb-qbe/traps/*.cpp; do [ -e "$f" ] && selected "$f" && launch_task trap "$f"; done
+for d in tests/pathb-qbe/multi/*/; do [ -d "$d" ] && selected "$d" && launch_task multi "${d%/}"; done
+for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+for ((i = 0; i < idx; i++)); do
+  read -r c_tot c_bld c_ran c_mat c_trp c_na c_ref c_fld < "$tmp/res/$i.counts"
+  total=$((total + c_tot)); built=$((built + c_bld)); ran=$((ran + c_ran))
+  match=$((match + c_mat)); trapped=$((trapped + c_trp)); na=$((na + c_na))
+  refused=$((refused + c_ref)); failed=$((failed + c_fld))
+  [ -s "$tmp/res/$i.lines" ] && cat "$tmp/res/$i.lines"
+done
 echo
 echo "pathb-qbe: $total programs: $built built, $ran ran, $match match EXPECT, $trapped trapped as required, $na not applicable on this host, $refused refused, $failed failed"
 [ $failed = 0 ] || { echo "pathb-qbe: FAILED"; exit 1; }
