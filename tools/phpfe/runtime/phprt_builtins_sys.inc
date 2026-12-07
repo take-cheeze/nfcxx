@@ -408,7 +408,7 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_MEMORY_GET_USAGE: set_long(r, 2097152); return 1;
     case B_EXTENSION_LOADED: {
       static const char *exts[] = {"core", "standard", "spl", "date", "pcre", "json", "ctype", "mbstring", "tokenizer", "hash",
-                                    "reflection", "random", "iconv", "filter", NULL};
+                                    "reflection", "random", "iconv", "filter", "mysqli", NULL};
       PStr *n = to_str(deref(&args[0]));
       int found = 0;
       for (int i = 0; exts[i]; i++) found |= strcasecmp(exts[i], n->s) == 0;

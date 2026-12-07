@@ -844,6 +844,7 @@ static int select_keep(PV *v, fd_set *set) {
 }
 
 #include "phprt_builtins_sqlite.inc"
+#include "phprt_builtins_mysqli.inc"
 #include "phprt_builtins_openssl.inc"
 #include "phprt_builtins_password.inc"
 
@@ -2106,6 +2107,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       set_long(r, strtoll(s->s, NULL, 10));
       return 1;
     }
+    case B_PHPRT_MYSQLI: return mysqli_builtin(r, args, nargs);
     case B_PHPRT_SQLITE: return sqlite_builtin(r, args, nargs);
     case B_PHPRT_REF_ID: {
       /* ReflectionReference::fromArrayElement: the reference's address as a string, null for a plain value, false

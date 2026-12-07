@@ -46,6 +46,7 @@ extern void php_file_reflection(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_date(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_dom(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_random(PV *, PV *, int, PObj *, PClass *);
+extern void php_file_mysqli(PV *, PV *, int, PObj *, PClass *);
 extern void phprt_shutdown(void);
 
 /* ---------------------------------------------------------------- the server */
@@ -968,6 +969,7 @@ int main(int argc, char **argv) {
   phprt_run_prelude(php_file_date);
   phprt_run_prelude(php_file_dom);
   phprt_run_prelude(php_file_random);
+  phprt_run_prelude(php_file_mysqli);
   phprt_files_init();
   if (argc >= 3 && !strcmp(argv[1], "--serve")) {
     char root[PATH_MAX];

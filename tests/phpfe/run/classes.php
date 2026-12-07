@@ -104,6 +104,24 @@ var_dump(isset($m->color));
 echo $m->doThing(1, 2), " ", Magic::other(), " ", $m(21), "\n";
 echo implode(",", array_map($m, [1, 2])), "\n";
 
+#[AllowDynamicProperties]
+class ForwardingSet {
+    public function __set($name, $value) {
+        echo "forward $name\n";
+        if ($value === null) throw new RuntimeException("missing value");
+        if ($name === "first") $this->second = $value + 1;
+        $this->$name = $value;
+    }
+}
+$forwarding = new ForwardingSet;
+try {
+    $forwarding->first = null;
+} catch (RuntimeException $error) {
+    echo $error->getMessage(), "\n";
+}
+$forwarding->first = 42;
+var_dump($forwarding->first, $forwarding->second);
+
 class Counter implements Countable, IteratorAggregate {
     private $items = [];
     public function add($x): self { $this->items[] = $x; return $this; }

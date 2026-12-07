@@ -1582,19 +1582,47 @@ PV *phprt_prop_w(PV *ov, const char *name, PClass *scope) {
   return p;
 }
 
+typedef struct PMagicSet {
+  const char *name;
+  struct PMagicSet *next;
+} PMagicSet;
+
+/* Writing the same property again from __set uses the ordinary property handler. */
+static int magic_set(PObj *o, const char *name, const PV *value) {
+  for (PMagicSet *g = o->setting; g; g = g->next)
+    if (!strcmp(g->name, name)) return 0;
+
+  PMagicSet *guard = xalloc(sizeof *guard);
+  *guard = (PMagicSet){name, o->setting};
+  o->setting = guard;
+  int threw = 0;
+  if (setjmp(*(jmp_buf *)phprt_try_push()) == 0) {
+    PV ignored = {0};
+    magic_call1(o->cls->set, o, &ignored, name, value);
+    phprt_try_pop();
+  } else {
+    threw = 1;
+  }
+  PMagicSet **slot = &o->setting;
+  while (*slot != guard) slot = &(*slot)->next;
+  *slot = guard->next;
+  free(guard);
+  if (threw) {
+    PV exception = {0};
+    phprt_exc_take(&exception);
+    phprt_throw(&exception);
+  }
+  return 1;
+}
+
 void phprt_prop_assign(PV *dst, PV *ov, const char *name, const PV *v, PClass *scope) {
   PV *x = W(ov);
   if (x->tag != PHP_OBJECT) object_for(x, name, "assign");
   PObj *o = obj(x);
   PV val = pv_copy(v);
-  if (o->cls->set) {
-    int64_t e = prop_entry(o, name, scope, 0);
-    if (e < 0) {
-      PV r = {0};
-      magic_call1(o->cls->set, o, &r, name, &val);
-      if (dst) *dst = val;
-      return;
-    }
+  if (o->cls->set && prop_entry(o, name, scope, 0) < 0 && magic_set(o, name, &val)) {
+    if (dst) *dst = val;
+    return;
   }
   PV *p = prop_place(o, name, scope, 1);
   int i = prop_visible(o->cls, name, scope);

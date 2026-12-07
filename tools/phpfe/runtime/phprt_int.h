@@ -104,6 +104,7 @@ struct PObj {
   int64_t id;
   PArr *props;          /* name -> value, declared properties first; UNDEF: uninitialized */
   void *native;         /* Closure: PClosure */
+  struct PMagicSet *setting; /* active __set calls on this object */
   int destructed;       /* its __destruct has run */
 };
 
