@@ -1,0 +1,1 @@
+- bc2cpp: a compiled method whose body only jumps forward and calls compiled methods that give their GC arena entries back, or are bounded the same way, keeps its arena instead of saving and restoring it (BOUNDED_CALLEE; `BC2CPP_CALLEE_ARENA_BOUNDED=0` restores every exit).
