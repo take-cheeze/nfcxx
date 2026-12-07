@@ -1,0 +1,1 @@
+PHP front end: sessions. `session_start()` and the other `session_*` functions with the default `files` handler and `php` serializer (flock-ed files in `session.save_path` or the temporary directory, the `PHPSESSID` cookie and cache headers under `--serve`, the session written at the end of the program), compared with php and php -S.

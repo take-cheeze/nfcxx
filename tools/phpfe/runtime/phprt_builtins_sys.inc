@@ -44,6 +44,14 @@ static const char *ini_default(const char *name) {
       {"serialize_precision", "-1"}, {"date.timezone", "UTC"}, {"default_charset", "UTF-8"},
       {"max_execution_time", "0"}, {"log_errors", "1"}, {"html_errors", "0"}, {"zend.assertions", "-1"},
       {"output_buffering", "0"}, {"short_open_tag", ""}, {"include_path", ".:/usr/share/php"},
+      /* sessions (phprt_session.inc); session.save_path "" is the system's temporary directory */
+      {"session.save_path", ""}, {"session.name", "PHPSESSID"}, {"session.use_cookies", "1"},
+      {"session.use_only_cookies", "1"}, {"session.use_strict_mode", "0"}, {"session.cookie_lifetime", "0"},
+      {"session.cookie_path", "/"}, {"session.cookie_domain", ""}, {"session.cookie_secure", "0"},
+      {"session.cookie_httponly", "0"}, {"session.cookie_samesite", ""}, {"session.gc_maxlifetime", "1440"},
+      {"session.cache_limiter", "nocache"}, {"session.cache_expire", "180"}, {"session.serialize_handler", "php"},
+      {"session.save_handler", "files"}, {"session.auto_start", "0"}, {"session.sid_length", "32"},
+      {"session.sid_bits_per_character", "4"}, {"session.lazy_write", "1"},
   };
   for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
     if (strcmp(defaults[i][0], name) == 0) return defaults[i][1];

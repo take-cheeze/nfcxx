@@ -224,6 +224,8 @@ void phprt_gen_traverse(PObj *o);
 void noticef(const char *fmt, ...);
 void phprt_init_std_streams(void);
 void phprt_ob_end_all(void);
+/* The end of the program: the active session is written (phprt_session.inc). */
+void phprt_session_shutdown(void);
 void phprt_register_shutdown(const PV *fn, PV *args, int nargs);
 void phprt_shutdown_functions(void);
 PArr *phprt_cur_symtab(void);

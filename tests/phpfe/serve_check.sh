@@ -9,9 +9,10 @@ shift 2
 sd="$(cd "$(dirname "$0")" && pwd)/serve"
 port=$((20000 + $$ % 20000))
 pport=$((port + 1))
-"$@" -S "127.0.0.1:$pport" -t "$sd" > "$work/serve_ref.log" 2>&1 &
+mkdir -p "$work/sess_ref" "$work/sess_got"
+"$@" -d session.save_path="$work/sess_ref" -S "127.0.0.1:$pport" -t "$sd" > "$work/serve_ref.log" 2>&1 &
 rpid=$!
-"$prog" --serve "127.0.0.1:$port" -t "$sd" > "$work/serve_got.log" 2>&1 &
+TMPDIR="$work/sess_got" "$prog" --serve "127.0.0.1:$port" -t "$sd" > "$work/serve_got.log" 2>&1 &
 spid=$!
 trap 'kill $rpid $spid 2> /dev/null' EXIT
 up() { curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$1/style.css"; }
@@ -27,7 +28,8 @@ req() {
   shift
   for pt in "$pport" "$port"; do
     curl -g -s --noproxy '*' -i "$@" "http://127.0.0.1:$pt$p" |
-      sed -e '/^Date:/d' -e "s/127\.0\.0\.1:$pt/HOST/g" -e "s/\"$pt\"/\"PORT\"/g" > "$work/serve.$pt"
+      sed -e '/^Date:/d' -e "s/127\.0\.0\.1:$pt/HOST/g" -e "s/\"$pt\"/\"PORT\"/g" \
+        -e 's/=[0-9a-f]\{32\}; path=/=SID; path=/' > "$work/serve.$pt"
   done
   n=$((n + 1))
   if ! cmp -s "$work/serve.$pport" "$work/serve.$port"; then
@@ -53,6 +55,15 @@ req /style.css
 req /missing.css
 req /style.css -I
 for c in '' redirect created status code type json exit late throw clear; do req "/headers.php?case=$c"; done
+# sessions: a cookie of the test's own id (each server keeps its sessions in its own directory), a new id (its
+# cookie's value hidden), regenerated, written early, destroyed, another session name
+sid="t$$x$(date +%s)"
+for q in 'tag=a' 'tag=b' 'tag=c&close=1' 'tag=d' 'regen=1' 'tag=e&destroy=1' 'tag=f'; do
+  req "/session.php?$q" -H "Cookie: PHPSESSID=$sid"
+done
+req '/session.php?tag=new'
+req '/session.php?name=OTHER&tag=o' -H "Cookie: OTHER=$sid; PHPSESSID=nothing"
+req '/session.php?tag=bad' -H 'Cookie: PHPSESSID=bad!id'
 req /api/upload.php -F 'name=value' -F 'list[]=1' -F "doc=@$sd/style.css;type=text/css" -F 'empty=@/dev/null'
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "$n"
