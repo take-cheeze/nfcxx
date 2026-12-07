@@ -16,6 +16,9 @@ require_relative 'core_enumerator_free'
 #   - a constant looked up by a computed name: any `const_get` send, a Symbol `:const_get` that reaches a lookup, or a
 #     native that spells const_get outside its registration.
 #
+# ROOT_CONTEXT_ONLY: the proof also refutes a native that sets the state's context (`mrb->c = ...`) other than mruby's
+# own context code (CONTEXT_SRCS) and fiber.c, so where it holds the context is always the root one (M->c == M->root_c).
+#
 # Premises, the closed-list proof's (docs/bc2cpp-unregistered-methods.md): the Ruby the binary runs is the world's own,
 # natives look a name up only by spelling it, and every lookup by Symbol takes a literal (StaticDispatchSymbolUses).
 module CoreFiberFree
@@ -24,6 +27,9 @@ module CoreFiberFree
   # The class whose instances CORE_FIBER_FREE proves are never made (StaticDispatchLists' unmade_classes).
   UNMADE = [CONSTANT].freeze
   FIBER_SRC = '/mrbgems/mruby-fiber/src/fiber.c'
+  # state.c makes the root context, error.c's atexit returns to it, and vm.c's fiber_terminate leaves a Fiber's context
+  # (it runs only in one): none enters a context other than the root while no Fiber exists.
+  CONTEXT_SRCS = %r{/mruby/src/(?:state|error|vm)\.c\z}
   Result = Struct.new(:holds, :unproven, keyword_init: true)
 
   module_function
@@ -33,8 +39,9 @@ module CoreFiberFree
   # +defining+: the native file that defines the class (mruby-fiber's fiber.c, when the world links it) and the natives
   # that could call its C constructor. Its own spellings are the definition and mrb_fiber_new, which makes a Fiber only
   # for a C caller, so they make none when no other native of the world calls mrb_fiber_new.
-  def prove(inputs, enumerator_free:, left_out: Set.new, defining: nil)
-    unproven = []
+  # +context_setters+: the natives that set the state's context (context_setters).
+  def prove(inputs, enumerator_free:, left_out: Set.new, defining: nil, context_setters: [])
+    unproven = context_setters.map { |f| "native #{f} sets the state's context (mrb->c)" }
     [inputs.engine, *inputs.core].each { |g| group_conditions(g, enumerator_free, left_out, unproven) }
     inputs.native_spelled.each do |name, files|
       next unless name == CONSTANT || CONST_LOOKUPS.include?(name)
@@ -49,6 +56,21 @@ module CoreFiberFree
       (lookups & CONST_LOOKUPS).each { |name| unproven << "Symbol :#{name} reaches a lookup" }
     end
     Result.new(holds: unproven.empty?, unproven: unproven)
+  end
+
+  # ROOT_CONTEXT_ONLY: the files of +native+ outside CONTEXT_SRCS and fiber.c that assign `->c` of an mrb_state
+  # (named `mrb`, `M`, or by an `mrb_state *` declaration of that file). +strip+ removes comments.
+  def context_setters(native, strip)
+    native.select do |f|
+      next false if f.end_with?(FIBER_SRC) || f.match?(CONTEXT_SRCS)
+
+      text = File.read(f, encoding: 'BINARY')
+      next false unless text.match?(/->\s*c\s*=/)
+
+      text = strip.call(text)
+      names = %w[mrb M] | text.scan(/\bmrb_state\s*\*\s*(\w+)/).flatten
+      text.match?(/\b(?:#{names.map { |n| Regexp.escape(n) }.join('|')})\s*->\s*c\s*=(?!=)/)
+    end
   end
 
   def group_conditions(group, enumerator_free, left_out, unproven)

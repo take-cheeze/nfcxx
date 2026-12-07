@@ -1791,7 +1791,8 @@ module StaticDispatchRegistrations
   def fiber_free_proof(proof, native, left_out = Set.new)
     result = proof.call
     fiber = CoreFiberFree.prove(@enumerator_free_inputs, enumerator_free: -> { result.holds }, left_out: left_out,
-                                defining: -> { fiber_c_makers(native).empty? })
+                                defining: -> { fiber_c_makers(native).empty? },
+                                context_setters: CoreFiberFree.context_setters(native, method(:strip_c_comments)))
     warn "CORE_FIBER_FREE unproven: #{fiber.unproven.first(10).join('; ')}" unless fiber.holds
     fiber
   end
