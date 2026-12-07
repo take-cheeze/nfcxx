@@ -105,17 +105,40 @@ module UopGen
       #endif
     C
 
-    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes, the packing of 4 rows of B, and vrmpy with accumulation.
+    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes and the sum of its signed bytes, the packing of 4 rows of B
+    # (with 128 added to each byte), and vrmpy(Vu.ub, Rt.b) with accumulation.
     VRMPY = <<~'C'
       static inline int32_t nfc_ld4(const int8_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
       /* p is 4-byte aligned: a buffer's start is (the arena, the harness's inputs: 128 bytes) and its offset is a multiple of 4 */
       static inline int32_t nfc_ld4a(const int8_t* p) { int32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 4); return v; }
-      /* dst[c * 4 + q] = src[q * stride + c] for c < n, q < 4: 4 rows of bytes interleaved. With HVX, 128 columns at a time in
-         two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two results); vshuff(u, v, -1) puts v's
-         elements first (checked under qemu-hexagon). */
+      /* the sum of the k signed bytes at p (k a multiple of 4; p 4-byte aligned when `aligned`), wrapping. On Hexagon 8 bytes per
+         vrmpybsu with accumulation (the signed bytes of the first operand times the unsigned bytes of the second, here ones: two sums
+         of 4 bytes, one per word) */
+      #if defined(__hexagon__)
+      static inline unsigned long long nfc_ldw(const int8_t* p, int aligned) { return (uint32_t)(aligned ? nfc_ld4a(p) : nfc_ld4(p)); }
+      static inline uint32_t nfc_asum(const int8_t* p, int32_t k, int aligned) {
+        const long long ones = 0x0101010101010101LL;
+        long long s = 0;
+        int32_t r = 0;
+        for (; r + 8 <= k; r += 8) s = __builtin_HEXAGON_M5_vrmacbsu(s, (long long)(nfc_ldw(p + r + 4, aligned) << 32 | nfc_ldw(p + r, aligned)), ones);
+        if (r < k) s = __builtin_HEXAGON_M5_vrmacbsu(s, (long long)nfc_ldw(p + r, aligned), ones);
+        return (uint32_t)s + (uint32_t)((unsigned long long)s >> 32);
+      }
+      #else
+      static inline uint32_t nfc_asum(const int8_t* p, int32_t k, int aligned) {
+        (void)aligned;
+        uint32_t s = 0;
+        for (int32_t r = 0; r < k; r++) s += (uint32_t)(int32_t)p[r];
+        return s;
+      }
+      #endif
+      /* dst[c * 4 + q] = src[q * stride + c] ^ 0x80 (the signed byte + 128, unsigned) for c < n, q < 4: 4 rows of bytes interleaved.
+         With HVX, 128 columns at a time in two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two
+         results); vshuff(u, v, -1) puts v's elements first (checked under qemu-hexagon). */
       #if defined(__HVX__) && __HVX_LENGTH__ == 128
       typedef int32_t nfc_vp32 __attribute__((vector_size(256)));
-      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+      static inline void nfc_pack4(uint8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        const nfc_vi32 flip = nfc_vsplat((int32_t)0x80808080u);
         int32_t c = 0;
         for (; c + 128 <= n; c += 128) {
           nfc_vi32 r0, r1, r2, r3;
@@ -123,6 +146,10 @@ module UopGen
           __builtin_memcpy(&r1, src + stride + c, 128);
           __builtin_memcpy(&r2, src + 2 * stride + c, 128);
           __builtin_memcpy(&r3, src + 3 * stride + c, 128);
+          r0 ^= flip;
+          r1 ^= flip;
+          r2 ^= flip;
+          r3 ^= flip;
           nfc_vp32 p01 = __builtin_HEXAGON_V6_vshuffvdd_128B(r1, r0, -1);
           nfc_vp32 p23 = __builtin_HEXAGON_V6_vshuffvdd_128B(r3, r2, -1);
           nfc_vp32 lo = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_lo_128B(p23), __builtin_HEXAGON_V6_lo_128B(p01), -2);
@@ -131,23 +158,24 @@ module UopGen
           __builtin_memcpy(dst + c * 4 + 256, &hi, 256);
         }
         for (; c < n; c++)
-          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = (uint8_t)src[q * stride + c] ^ 0x80;
       }
       #else
-      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+      static inline void nfc_pack4(uint8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
         for (int32_t c = 0; c < n; c++)
-          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = (uint8_t)src[q * stride + c] ^ 0x80;
       }
       #endif
+      /* lane i: acc + sum_q u.ub[4 * i + q] * t.b[q], with t's byte q its bits 8q..8q+7 (checked under qemu-hexagon) */
       #if defined(__HVX__) && __HVX_LENGTH__ == 128
-      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) { return __builtin_HEXAGON_V6_vrmpybv_acc_128B(acc, u, v); }
+      static inline nfc_vi32 nfc_vrmpybus_acc(nfc_vi32 acc, nfc_vi32 u, int32_t t) { return __builtin_HEXAGON_V6_vrmpybus_acc_128B(acc, u, t); }
       #else
-      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) {
-        int8_t a[128], b[128];
+      static inline nfc_vi32 nfc_vrmpybus_acc(nfc_vi32 acc, nfc_vi32 u, int32_t t) {
+        uint8_t a[128];
         nfc_vi32 s;
         __builtin_memcpy(a, &u, sizeof a);
-        __builtin_memcpy(b, &v, sizeof b);
-        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * b[4 * i] + a[4 * i + 1] * b[4 * i + 1] + a[4 * i + 2] * b[4 * i + 2] + a[4 * i + 3] * b[4 * i + 3];
+        const int32_t t0 = (int8_t)t, t1 = (int8_t)(t >> 8), t2 = (int8_t)(t >> 16), t3 = (int8_t)(t >> 24);
+        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * t0 + a[4 * i + 1] * t1 + a[4 * i + 2] * t2 + a[4 * i + 3] * t3;
         return nfc_vadd(acc, s);
       }
       #endif

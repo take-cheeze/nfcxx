@@ -45,7 +45,7 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | dma | 36,003 | 0.069 / MAC | 16.8× |
 | int8 matmul, same sizes (int8 `a`, `b`; int32 products and sums) | scalar | 604,547 | 1.153 / MAC | 1.00× |
 | | hvx (`render_hexagon`: scalar for int8) | 602,470 | 1.149 / MAC | 1.00× |
-| | vrmpy | **9,033** | 0.017 / MAC | **66.9×** |
+| | vrmpy | **6,756** | 0.013 / MAC | **89.5×** |
 | numpy `relu(x @ w + bias)`, same sizes | scalar | 608,907 | 1.161 / MAC | 1.00× |
 | | hvx | 52,862 | 0.101 / MAC | 11.5× |
 | | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
@@ -83,21 +83,28 @@ So for an int32 matmul:
 - **It does help the numpy layer's matmul** (52.9k → 38.0k packets with `--tile=2`). The two programs reduce the same product, but
   the numpy graph's reduction loop came out less well scheduled untiled. Why was not investigated.
 
-The int8, dma and vrmpy rows were measured with clang-19. The int32 rows are the same with clang-19, except tile 4 (37,619 and
+The int8, dma and vrmpy rows were measured with clang-19 (vrmpy: `vrmpy(Vu.ub, Rt.b)`; with `vrmpybv` and a splat of `A` it was
+9,033). The int32 rows are the same with clang-19, except tile 4 (37,619 and
 36,887).
 
 ## int8 in `vrmpy`
 
-**9,033 packets: 3.9× fewer than the same matmul in int32 HVX, 67× fewer than scalar.** The profile:
+**6,756 packets: 5.3× fewer than the same matmul in int32 HVX, 89× fewer than scalar.** The profile:
 
-- **The reduction loop** is unrolled 8×: 8 `vrmpy` in 14 packets.
-- **Each `vrmpy`** has one vector load of packed `B`, one word load of `A`, and one `vsplat`. The `vsplat`s are now the limit
-  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy", for the way around them).
-- **Packing `B`** (32 KB, `vshuff`) is a small part. It was the largest part while it was a byte loop (16.2k packets in all), and so
-  was the `A` word while clang built it from 4 byte loads.
+- **The reduction loop** is unrolled 8×: 8 `vrmpy` in 9 packets, 51% of the packets.
+- **Each `vrmpy`** is `vrmpy(Vu.ub, Rt.b)`: one vector load of packed `B` (stored as `B + 128`) and the word of `A` as the scalar
+  operand, both loaded in the packet before. There is no splat (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy").
+- **The rest** is the loop over the lanes (entry, exit, store) and, per row, the correction `-128 * sum_k A[i, k]` (16 `vrmpybsu` of 8
+  bytes each).
+- **Packing `B`** (32 KB, `vshuff`, now with a `vxor` per row) is a small part. It was the largest part while it was a byte loop (16.2k
+  packets in all), and so was the `A` word while clang built it from 4 byte loads.
 
-So the gain from int8 that this note predicted is real in packets. It is smaller than the 8× the instruction counts suggest because of
-the splats.
+The steps, in packets: `vrmpybv` with a splat per `vrmpy`, 9,033; `vrmpybus` with the row sum in a scalar loop of byte extracts,
+7,922; with the row sum by `vrmpybsu` per word, 7,127; per 8 bytes, 6,756.
+
+So the gain from int8 that this note predicted is real in packets. In the reduction loops alone it is 7.5× (0.28 packets per 32
+products against 2.1 for int32), near the 8× the instruction counts suggest; the whole program's 5.3× includes the loop overheads,
+the packing and the correction.
 
 ## What double buffering costs under qemu
 
@@ -137,8 +144,8 @@ larger layers, or several layers in a row, which miss in L2.
 
 ## What follows
 
-- **int8: done for the matmul** (above). Next: no `vsplat` per `vrmpy` (the unsigned-times-signed form with an offset); the
-  quantization operators in `hir`, so models produce int8 nodes; int16.
+- **int8: done for the matmul** (above), one `vrmpy` per packet in its loop. Next: the quantization operators in `hir`, so models
+  produce int8 nodes; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
   data no longer fits in cache. Packet counts cannot show it; a device can.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.
