@@ -1191,6 +1191,18 @@ class CodeGen
     #endif
   CPP
 
+  # UNSET_NIL: whether mrb_calloc's zeroed mrb_value is nil (word boxing's MRB_Qnil), so a fresh slot needs no store.
+  NIL_ZEROED = <<~CPP
+    #ifndef BC2CPP_NIL_ZEROED
+    #ifdef MRB_WORD_BOXING
+    static_assert(MRB_Qnil == 0, "UNSET_NIL: a zeroed mrb_value is nil");
+    #define BC2CPP_NIL_ZEROED 1
+    #else
+    #define BC2CPP_NIL_ZEROED 0
+    #endif
+    #endif
+  CPP
+
   # One slot + mrb_data_type marker per statically named ivar. The marker lets
   # mruby's normal ivar APIs and GC find slots; dynamic names remain in RData's
   # ordinary iv_tbl.
@@ -1198,6 +1210,7 @@ class CodeGen
     out = String.new
     out << emit_nullable_structs
     out << IVAR_SYM_FALLBACK unless @ivar_layout.empty?
+    out << NIL_ZEROED unless @ivar_layout.empty? || !unset_nil?
     @ivar_layout.each do |owner, ivars|
       # As compile_all's only_owners filter: no struct for a class this run does not
       # emit (it would be dead code and an unused-static warning).

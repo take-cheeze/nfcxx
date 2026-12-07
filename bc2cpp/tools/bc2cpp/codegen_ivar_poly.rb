@@ -222,7 +222,7 @@ class CodeGen
     if self_of_klass
       field = "((#{struct_name(klass)}*)DATA_PTR(#{recv}))->#{ivar_field_name(ivar)}"
       value = if type != :value then "#{TYPE_OPS.fetch(type)[:box]}(#{field})"
-              elsif irep_label && slot_read_assured?(klass, ivar, irep_label) then field
+              elsif unset_nil? || (irep_label && slot_read_assured?(klass, ivar, irep_label)) then field
               else "(mrb_undef_p(#{field}) ? mrb_nil_value() : #{field})"
               end
       "#{dst} = #{value};"
@@ -249,7 +249,7 @@ class CodeGen
     type = embed_type(owner, ivar)
     field = "((#{struct_name(owner)}*)DATA_PTR(#{recv}))->#{ivar_field_name(ivar)}"
     if type != :value then "#{TYPE_OPS.fetch(type)[:box]}(#{field})"
-    elsif slot_reader_assured?(owner, ivar) then field
+    elsif unset_nil? || slot_reader_assured?(owner, ivar) then field
     else "(mrb_undef_p(#{field}) ? mrb_nil_value() : #{field})"
     end
   end
