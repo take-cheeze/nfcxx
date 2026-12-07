@@ -29,7 +29,8 @@ typedef struct RClass RClass;
 /* c is the object's class: a placeholder here (the object's class is its program class; setting it is not supported yet) */
 typedef struct RBasic { MV v; RClass *c; int tt; } RBasic;  /* tt: the object's type tag (mrb_type) */
 struct mrb_data_type;
-typedef struct RData { MV v; void *data; const struct mrb_data_type *type; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
+typedef struct RData { MV v; void *data; const struct mrb_data_type *type; RBasic *mesg; } RObject;  /* the object header; RData is the same type under its own tag. data mirrors the C pointer of C data (DATA_PTR) at allocation */
+typedef RObject RException;
 typedef struct mrb_state {
   RClass *object_class, *string_class, *array_class, *hash_class, *integer_class, *symbol_class,
          *nil_class, *true_class, *false_class;

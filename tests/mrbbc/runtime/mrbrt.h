@@ -698,6 +698,8 @@ int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
+void mrbbc_gc_register(const MV *v);
+void mrbbc_gc_unregister(const MV *v);
 
 #ifdef __cplusplus
 }

@@ -16213,6 +16213,9 @@ static void mark_error_roots(const MrbbcGCFrame *top) {
   }
 }
 
+static MV *gc_registered = NULL;
+static size_t gc_registered_n = 0, gc_registered_cap = 0;
+
 static void mark_roots(void) {
   size_t i;
   mark_obj(object_cls());
@@ -16237,6 +16240,7 @@ static void mark_roots(void) {
   mark_value(&thread_locals_v);
   mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
+  for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
   if (entry_ret != NULL) mark_value(entry_ret);
   mark_error_roots(gc_top);
 #if MRBBC_GC_CONSERVATIVE
@@ -16338,6 +16342,27 @@ static void gc_collect(void) {
   if (!gc_forced) gc_threshold = auto_threshold();
   gc_allocated = 0;
   gc_busy = 0;
+}
+
+void mrbbc_gc_register(const MV *v) {
+  if (gc_registered_n == gc_registered_cap) {
+    size_t cap = gc_registered_cap ? gc_registered_cap * 2 : 16;
+    MV *p = realloc(gc_registered, cap * sizeof *p);
+    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    gc_registered = p;
+    gc_registered_cap = cap;
+  }
+  gc_registered[gc_registered_n++] = *v;
+}
+
+void mrbbc_gc_unregister(const MV *v) {
+  size_t i;
+  for (i = gc_registered_n; i > 0; i--) {
+    if (same_value(v, &gc_registered[i - 1])) {
+      gc_registered[i - 1] = gc_registered[--gc_registered_n];
+      return;
+    }
+  }
 }
 
 void mrbbc_gc_collect(void) { gc_collect(); }

@@ -369,6 +369,19 @@ static void entry(MV *ret) {
     check(!failed && mrb_fixnum(okv) == 42, "mrb_protect_error returns body result when no error");
     mrb_value errv = mrb_protect_error(core, protect_raise, NULL, &failed);
     check(failed && !mrb_nil_p(errv), "mrb_protect_error catches raised error");
+    RBasic *mesg = mrb_exc_ptr(errv)->mesg;
+    check(mesg != NULL && mesg->tt == MRB_TT_STRING && strcmp(RSTRING_PTR(mrb_obj_value(mesg)), "protected failure") == 0,
+          "mrb_exc_ptr->mesg exposes exception message");
+    check(!MRB_EXC_EXIT_P(mrb_obj_ptr(errv)), "MRB_EXC_EXIT_P is false for RuntimeError");
+    mrb_value reg = mrb_str_new_cstr(core, "pinned-by-gc-register");
+    mrb_gc_register(core, reg);
+    reg = mrb_nil_value();
+    mrbbc_gc_collect();
+    mrb_gc_unregister(core, mrb_nil_value());
+    mrb_gv_set(core, mrb_intern_lit(core, "$compat_gv"), mrb_fixnum_value(77));
+    MV gv_out = mrb_nil_value();
+    mrbbc_getglobal(&gv_out, "$compat_gv");
+    check(mrb_fixnum(gv_out) == 77, "mrb_gv_set sets runtime global");
     free(core);
   }
   *ret = mrb_nil_value();

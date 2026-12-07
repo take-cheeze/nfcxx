@@ -610,6 +610,30 @@ static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func
   mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@mesg"), msg);
   return obj;
 }
+static inline RException *mrb_exc_ptr(mrb_value e) {
+  static RException exc_buf;
+  static RBasic mesg_buf;
+  mrb_value m = mrb_iv_get(nfcx_M, e, mrb_intern_lit(nfcx_M, "@mesg"));
+  if (mrb_string_p(m)) {
+    mesg_buf.v = m;
+    mesg_buf.tt = MRB_TT_STRING;
+    exc_buf.mesg = &mesg_buf;
+  } else {
+    exc_buf.mesg = NULL;
+  }
+  exc_buf.v = e;
+  return &exc_buf;
+}
+#define MRB_EXC_EXIT_P(exc) (strcmp(mrb_class(NULL, mrb_obj_value(exc))->name, "SystemExit") == 0)
+static inline void mrb_gc_register(mrb_state *M, mrb_value v) { (void)M; mrbbc_gc_register(&v); }
+static inline void mrb_gc_unregister(mrb_state *M, mrb_value v) { (void)M; mrbbc_gc_unregister(&v); }
+static inline void mrb_gv_set(mrb_state *M, mrb_sym sym, mrb_value v) { (void)M; mrbbc_setglobal(nfcx_sym_name(sym), &v); }
+static inline RClass *mrb_class_get_under(mrb_state *M, RClass *outer, const char *name) {
+  return mrb_class_get_under_id(M, outer, mrb_intern_cstr(M, name));
+}
+static inline RClass *mrb_module_get_under(mrb_state *M, RClass *outer, const char *name) {
+  return mrb_class_get_under(M, outer, name);
+}
 static inline mrb_state *mrb_open_core(void) {
   mrb_state *M = (mrb_state *)calloc(1, sizeof *M);
   if (M) nfcx_state_init(M);
