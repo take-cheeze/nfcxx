@@ -2428,6 +2428,13 @@ BC2CPP_MAIN = lambda do
       if (mrb_nil_p(value) || mrb_bigint_p(value)) return;
       bc2cpp_declared_ivar_violation(M, value, ivar, declared);
     }
+    // TRUST_DECLARED: these forms return for nil or a Bignum alone; any other value is a violation too.
+    #ifdef BC2CPP_TRUST_DECLARED
+    #define bc2cpp_declared_ivar_nil_violation(m, v, ...) (mrb_nil_p(v) ? (void)0 : __builtin_unreachable())
+    #define bc2cpp_declared_ivar_int_violation(m, v, ...) (mrb_bigint_p(v) ? (void)0 : __builtin_unreachable())
+    #define bc2cpp_declared_ivar_int_nil_violation(m, v, ...) \
+      ((mrb_nil_p(v) || mrb_bigint_p(v)) ? (void)0 : __builtin_unreachable())
+    #endif
     // Kernel#lambda flags a copy of the RProc strict after the block was built.
     static inline bool bc2cpp_proc_strict_p(mrb_state* M) {
       const struct RProc* p = M->c->ci->proc;
