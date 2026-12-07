@@ -152,14 +152,26 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   output, error, status = run.call(['--backend=mrbbc', refused])
   check.call('unsupported code did not refuse atomically', status.exitstatus == 3 && output.empty? && error.start_with?('refused:'))
 
+  c_out, error, status = run.call(['--backend=mrbbc', '--mrbbc-value=4', '--mrbbc-pointer=4', '--mrbbc-emit=c', source])
+  check.call("C99 emission failed: #{error}", status.success? && c_out.include?('mrb_irep_0(') && c_out.include?('sizeof(void *) == 4'))
+
+  native_src = File.join(dir, 'native_call.rb')
+  File.write(native_src, "foo(1)\n")
+  output, error, status = run.call(['--backend=mrbbc', '--mrbbc-native=foo', native_src])
+  check.call("native-method flag failed: #{error}", status.success? && output.start_with?('(ir-module '))
+
   bad_args = [[], ['--mrbbc-value=7', source], ['--mrbbc-value=8', '--mrbbc-value=4', source],
+              ['--mrbbc-pointer=2', source], ['--mrbbc-pointer=8', '--mrbbc-pointer=4', source],
+              ['--mrbbc-emit=asm', source], ['--mrbbc-emit=ir', '--mrbbc-emit=c', source],
+              ['--mrbbc-native=', source],
               ['--annotated', source], ['--units', 'plan.json', source]]
   bad_args.each do |args|
     output, error, status = run.call(['--backend=mrbbc', *args])
     check.call("invalid mrbbc arguments accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end
   [['--backend=unknown', source], ['--backend'], ['--backend=cpp', '--backend=mrbbc', source],
-   ['--mrbbc-value=8', source]].each do |args|
+   ['--mrbbc-value=8', source], ['--mrbbc-pointer=4', source], ['--mrbbc-emit=c', source],
+   ['--mrbbc-native=foo', source]].each do |args|
     output, error, status = run.call(args)
     check.call("invalid backend selector accepted: #{args.inspect}", status.exitstatus == 2 && output.empty? && error.start_with?('bc2cpp:'))
   end
