@@ -115,8 +115,9 @@ module Bc2cppBackend
     symbol = ENV['OUT_SYMBOL'] || File.basename(sources.first, '.rb').gsub(/[^a-zA-Z0-9_]/, '_')
     out_dir = ENV['OUT_DIR'] || File.dirname(sources.first)
     FileUtils.mkdir_p(out_dir)
-    # mrbbc compiles CRuby programs: a block's `it` is CRuby 3.4's implicit parameter (run_mrbc's it_param).
-    run_mrbc(sources, symbol, out_dir, it_param: true)
+    # mrbbc compiles CRuby programs: a block's `it` is CRuby 3.4's implicit parameter (run_mrbc's it_param), and `"#@a"`
+    # interpolates @a (embedded_vars), as in CRuby and mruby 4.1.
+    run_mrbc(sources, symbol, out_dir, it_param: true, embedded_vars: true)
 
     # BC2CPP_MRBBC_NATIVE=name,name: methods a native mrbgem provides (the lowerer's --native-method)
     natives = (ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?) | cli_natives)
