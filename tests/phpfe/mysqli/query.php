@@ -73,7 +73,27 @@ $result->data_seek(0);
 var_dump(mysqli_fetch_all($result));
 $result->data_seek(2);
 var_dump($result->fetch_all(MYSQLI_BOTH));
+$iterator = $result->getIterator();
+var_dump($result instanceof IteratorAggregate, $iterator->valid(), $iterator->key(), $iterator->current());
+$iterator->next();
+var_dump($iterator->key(), bin2hex($iterator->current()['payload']));
+$iterator->rewind();
+var_dump($iterator->key(), $iterator->current());
+foreach ($result as $key => $row) {
+    var_dump($key, $row);
+    if ($key === 0) break;
+}
+var_dump($result->fetch_column(), array_column(iterator_to_array($result), 'id'), $result->fetch_assoc());
 $result->free();
+try {
+    $iterator->next();
+} catch (Error $error) {
+    echo $error->getMessage(), "\n";
+}
+$empty = $db->query('SELECT 1 AS id WHERE FALSE');
+$iterator = $empty->getIterator();
+var_dump($iterator->valid(), $iterator->key(), $iterator->current(), iterator_to_array($empty));
+$empty->free();
 
 $db->query("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'");
 $literal = mysqli_real_escape_string($db, $bytes);
