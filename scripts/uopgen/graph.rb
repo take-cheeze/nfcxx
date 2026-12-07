@@ -5,7 +5,7 @@
 require "json"
 
 module UopGen
-  DTYPES = %w[bool int32 int64 float32 float64].freeze
+  DTYPES = %w[bool int8 int32 int64 float32 float64].freeze
   MOVEMENT = %w[RESHAPE PERMUTE EXPAND SHRINK PAD FLIP].freeze
   REDUCE = %w[REDUCE_SUM REDUCE_MAX].freeze
 

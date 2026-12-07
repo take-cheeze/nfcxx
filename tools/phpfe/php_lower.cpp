@@ -3451,7 +3451,7 @@ class Fn {
       return keep_now_ = keep, dynamic_call(cs, args, base, ret);
     }
     static const std::set<std::string> scoped = {"usort",  "uasort", "uksort", "array_map", "array_filter",
-                                                 "array_reduce", "array_walk", "call_user_func",
+                                                 "array_reduce", "array_walk", "array_walk_recursive", "call_user_func",
                                                  "call_user_func_array", "is_callable", "get_object_vars",
                                                  "iterator_to_array", "constant"};
     if (scoped.count(name)) line("(store " + std::string(kPtr) + " @\"phprt_scope\" " + scope_cls() + ")");

@@ -17,11 +17,12 @@ const char* name(DType d) {
     case DType::Int64: return "int64";
     case DType::Float32: return "float32";
     case DType::Float64: return "float64";
+    case DType::Int8: return "int8";
   }
   return "?";
 }
 bool is_float(DType d) { return d == DType::Float32 || d == DType::Float64; }
-bool is_int(DType d) { return d == DType::Int32 || d == DType::Int64; }
+bool is_int(DType d) { return d == DType::Int32 || d == DType::Int64 || d == DType::Int8; }
 
 static const char* const kOpNames[] = {"CONST", "VAR", "NEG", "SQRT", "EXP2", "LOG2", "SIN", "ACOS", "ACOSH", "ASIN",
                                        "ASINH", "ATAN", "ATANH", "COSH", "SINH", "TAN", "EXPM1", "LOG1P", "LOG10", "ROUND",
@@ -100,6 +101,7 @@ Scalar Scalar::from_int(DType d, int64_t v) {
     case DType::Bool: s.i = v != 0; break;
     case DType::Int32: s.i = static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(v))); break;
     case DType::Int64: s.i = v; break;
+    case DType::Int8: s.i = static_cast<int8_t>(static_cast<uint8_t>(static_cast<uint64_t>(v))); break;
     case DType::Float32: s.f = static_cast<float>(v); break;
     case DType::Float64: s.f = static_cast<double>(v); break;
   }
@@ -113,6 +115,10 @@ Scalar Scalar::from_double(DType d, double v) {
   if (d == DType::Float64) { s.f = v; return s; }
   if (d == DType::Bool) { s.i = v != 0; return s; }
   // ints: truncate toward zero, saturate, NaN -> 0
+  if (d == DType::Int8) {
+    s.i = std::isnan(v) ? 0 : v >= 127.0 ? 127 : v <= -128.0 ? -128 : static_cast<int64_t>(v);
+    return s;
+  }
   double lo = d == DType::Int32 ? -2147483648.0 : -9223372036854775808.0;
   double hi = d == DType::Int32 ? 2147483647.0 : 9223372036854775808.0;  // 2^63 is exact; INT64_MAX is not
   if (std::isnan(v)) s.i = 0;
@@ -131,7 +137,7 @@ std::string to_string(const Scalar& s) {
   char buf[64];
   switch (s.dtype) {
     case DType::Bool: return s.i ? "true" : "false";
-    case DType::Int32: case DType::Int64: std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(s.i)); break;
+    case DType::Int8: case DType::Int32: case DType::Int64: std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(s.i)); break;
     case DType::Float32: std::snprintf(buf, sizeof buf, "%.9g", s.f); break;
     case DType::Float64: std::snprintf(buf, sizeof buf, "%.17g", s.f); break;
   }
@@ -818,7 +824,7 @@ Scalar eval_op(Op op, DType out, const std::vector<Scalar>& a) {
     case Op::Shl: case Op::Shr: {
       // numpy's rule: a count below 0 or at least the width gives 0 for a left shift, and for a right shift the sign fill (0 or -1).
       // Shr is arithmetic: the values are sign extended, and C++20 defines >> on negative values as arithmetic.
-      const int64_t width = out == DType::Int32 ? 32 : 64, count = a[1].i;
+      const int64_t width = out == DType::Int8 ? 8 : out == DType::Int32 ? 32 : 64, count = a[1].i;
       if (op == Op::Shl)
         return Scalar::from_int(out, count < 0 || count >= width ? 0 : static_cast<int64_t>(static_cast<uint64_t>(a[0].i) << count));
       return Scalar::from_int(out, count < 0 || count >= width ? (a[0].i < 0 ? -1 : 0) : a[0].i >> count);

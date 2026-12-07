@@ -408,6 +408,6 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_SET_TIME_LIMIT: set_bool(r, 1); return 1;
-    default: return pcre_builtin(id, r, args, nargs) || json_builtin(id, r, args, nargs) || lib_builtin(id, r, args, nargs) || web_builtin(id, r, args, nargs);
+    default: return 0;  /* the next dispatcher of builtin_chain (phprt.c) */
   }
 }

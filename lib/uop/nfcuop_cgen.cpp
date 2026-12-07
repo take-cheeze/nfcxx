@@ -35,7 +35,7 @@ std::string planner_name(size_t t) {
 
 int64_t dtype_bytes(DType d) {
   switch (d) {
-    case DType::Bool: return 1;
+    case DType::Bool: case DType::Int8: return 1;
     case DType::Int32: case DType::Float32: return 4;
     case DType::Int64: case DType::Float64: return 8;
   }
@@ -49,6 +49,7 @@ const char* ctype(DType d) {
     case DType::Int64: return "int64_t";
     case DType::Float32: return "float";
     case DType::Float64: return "double";
+    case DType::Int8: return "int8_t";
   }
   return "?";
 }
@@ -60,6 +61,7 @@ const char* sfx(DType d) {
     case DType::Int64: return "i64";
     case DType::Float32: return "f32";
     case DType::Float64: return "f64";
+    case DType::Int8: return "i8";
   }
   return "?";
 }
@@ -71,6 +73,7 @@ std::string lit(const Scalar& s) {
     case DType::Int32:
       if (s.i == INT32_MIN) return "(-2147483647 - 1)";
       return "((int32_t)" + std::to_string(s.i) + ")";
+    case DType::Int8: return "((int8_t)" + std::to_string(s.i) + ")";
     case DType::Int64:
       if (s.i == INT64_MIN) return "(-9223372036854775807LL - 1)";
       return "((int64_t)" + std::to_string(s.i) + "LL)";
@@ -401,9 +404,11 @@ std::string Renderer::cast(const UOp* n, const std::string& a) {
   if (is_float(from)) {
     if (to == DType::Int32) return "nfc_f2i32((double)(" + a + "))";
     if (to == DType::Int64) return "nfc_f2i64((double)(" + a + "))";
+    if (to == DType::Int8) return "nfc_f2i8((double)(" + a + "))";
     return "((" + T + ")(" + a + "))";
   }
   if (to == DType::Int32 && from == DType::Int64) return "nfc_wrap32(" + a + ")";
+  if (to == DType::Int8 && from != DType::Bool) return "nfc_wrap8(" + a + ")";
   return "((" + T + ")(" + a + "))";
 }
 
@@ -1023,7 +1028,18 @@ CProgram Renderer::run(const std::vector<const UOp*>& roots) {
       << "static inline int64_t nfc_mod_i64(int64_t a, int64_t b) { return (b == 0 || b == -1) ? 0 : a % b; }\n"
       << "static inline int32_t nfc_wrap32(int64_t v) { return (int32_t)(uint32_t)(uint64_t)v; }\n"
       << "static inline int32_t nfc_f2i32(double v) { if (v != v) return 0; if (v >= 2147483647.0) return INT32_MAX; if (v <= -2147483648.0) return INT32_MIN; return (int32_t)v; }\n"
-      << "static inline int64_t nfc_f2i64(double v) { if (v != v) return 0; if (v >= 9223372036854775808.0) return INT64_MAX; if (v <= -9223372036854775808.0) return INT64_MIN; return (int64_t)v; }\n\n";
+      << "static inline int64_t nfc_f2i64(double v) { if (v != v) return 0; if (v >= 9223372036854775808.0) return INT64_MAX; if (v <= -9223372036854775808.0) return INT64_MIN; return (int64_t)v; }\n";
+  // Int8 (quantized data): its helpers only in programs that have an Int8 node, so the others are unchanged
+  if (std::any_of(order_.begin(), order_.end(), [](const UOp* u) { return u->dtype == DType::Int8; })) src
+      << "static inline int8_t nfc_max_i8(int8_t a, int8_t b) { return a > b ? a : b; }\n"
+      << "static inline int8_t nfc_idiv_i8(int8_t a, int8_t b) { return b == 0 ? 0 : (int8_t)(uint8_t)(uint32_t)(a / b); }\n"
+      << "static inline int8_t nfc_mod_i8(int8_t a, int8_t b) { return (b == 0 || b == -1) ? 0 : (int8_t)(a % b); }\n"
+      << "static inline int8_t nfc_shl_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? 0 : (int8_t)(uint8_t)((uint32_t)a << c); }\n"
+      << "static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }\n"
+      << "static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }\n"
+      << "static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }\n"
+      ;
+  src << "\n";
   if (profile_) {
     // one start and end per kernel, overwritten by each run; nfcuop_prof_read copies them out for the host
     const int n = std::max(1, prog_.kernels);
@@ -1139,7 +1155,7 @@ namespace {
 
 // raw storage of an Array in the C types
 std::vector<unsigned char> to_raw(const Array& a) {
-  size_t sz = a.dtype == DType::Bool ? 1 : (a.dtype == DType::Int32 || a.dtype == DType::Float32) ? 4 : 8;
+  size_t sz = static_cast<size_t>(dtype_bytes(a.dtype));
   std::vector<unsigned char> raw(sz * a.data.size() + 8);  // never empty
   for (size_t k = 0; k < a.data.size(); k++) {
     const Scalar& s = a.data[k];
@@ -1148,6 +1164,7 @@ std::vector<unsigned char> to_raw(const Array& a) {
       case DType::Bool: *p = s.i ? 1 : 0; break;
       case DType::Int32: { int32_t v = static_cast<int32_t>(s.i); std::memcpy(p, &v, 4); break; }
       case DType::Int64: { int64_t v = s.i; std::memcpy(p, &v, 8); break; }
+      case DType::Int8: { int8_t v = static_cast<int8_t>(s.i); std::memcpy(p, &v, 1); break; }
       case DType::Float32: { float v = static_cast<float>(s.f); std::memcpy(p, &v, 4); break; }
       case DType::Float64: { double v = s.f; std::memcpy(p, &v, 8); break; }
     }
@@ -1159,13 +1176,14 @@ Array from_raw(DType d, const Shape& shape, const unsigned char* raw) {
   Array a;
   a.dtype = d;
   a.shape = shape;
-  size_t sz = d == DType::Bool ? 1 : (d == DType::Int32 || d == DType::Float32) ? 4 : 8;
+  size_t sz = static_cast<size_t>(dtype_bytes(d));
   for (int64_t k = 0; k < numel(shape); k++) {
     const unsigned char* p = raw + static_cast<size_t>(k) * sz;
     switch (d) {
       case DType::Bool: a.data.push_back(Scalar::from_int(d, *p != 0)); break;
       case DType::Int32: { int32_t v; std::memcpy(&v, p, 4); a.data.push_back(Scalar::from_int(d, v)); break; }
       case DType::Int64: { int64_t v; std::memcpy(&v, p, 8); a.data.push_back(Scalar::from_int(d, v)); break; }
+      case DType::Int8: { int8_t v; std::memcpy(&v, p, 1); a.data.push_back(Scalar::from_int(d, v)); break; }
       case DType::Float32: { float v; std::memcpy(&v, p, 4); a.data.push_back(Scalar::from_double(d, v)); break; }
       case DType::Float64: { double v; std::memcpy(&v, p, 8); a.data.push_back(Scalar::from_double(d, v)); break; }
     }
@@ -1255,7 +1273,7 @@ std::vector<Array> CModule::run(const std::map<std::string, Array>& feeds) const
         if (!v) throw Error("CModule: cannot evaluate the shape of an output at " + sizes_text(value));
         shape[k] = *v;
       }
-    size_t sz = o.dtype == DType::Bool ? 1 : (o.dtype == DType::Int32 || o.dtype == DType::Float32) ? 4 : 8;
+    size_t sz = static_cast<size_t>(dtype_bytes(o.dtype));
     out_raw.emplace_back(sz * static_cast<size_t>(numel(shape)) + 8);
     out_ptr.push_back(out_raw.back().data());
     out_shape.push_back(shape);
@@ -1282,11 +1300,12 @@ std::string env_or(const char* name, const std::string& fallback) {
   return v && *v ? std::string(v) : fallback;
 }
 
-int64_t elem_bytes(DType d) { return d == DType::Bool ? 1 : (d == DType::Int32 || d == DType::Float32) ? 4 : 8; }
+int64_t elem_bytes(DType d) { return dtype_bytes(d); }
 
 // The freestanding entry of a Hexagon program (Linux user mode, no libc): the inputs are read from stdin in the order of
 // CProgram::inputs, the outputs written to stdout in order, and the exit status is nfcuop_run's (101: stdin ended early,
-// 102: stdout failed). memcpy and memset are what clang calls for copies it does not inline.
+// 102: stdout failed). memcpy and memset (and __hexagon_memcpy_likely_aligned_min32bytes_mult8bytes) are what clang calls for copies it
+// does not inline.
 std::string hexagon_harness(const CProgram& p) {
   std::ostringstream h;
   h << "\n/* ---- harness (HexagonModule) ---- */\n"
@@ -1296,6 +1315,8 @@ std::string hexagon_harness(const CProgram& p) {
     << "  __asm__ volatile(\"trap0(#0)\" : \"+r\"(r0) : \"r\"(r6), \"r\"(r1), \"r\"(r2) : \"memory\");\n  return r0;\n}\n"
     << "void* memcpy(void* d, const void* s, __SIZE_TYPE__ n) { char* p = d; const char* q = s; while (n--) *p++ = *q++; return d; }\n"
     << "void* memset(void* d, int c, __SIZE_TYPE__ n) { char* p = d; while (n--) *p++ = (char)c; return d; }\n"
+    // what clang calls for a large copy between buffers it knows are aligned (compiler-rt's, which rt.s does not have)
+    << "void* __hexagon_memcpy_likely_aligned_min32bytes_mult8bytes(void* d, const void* s, unsigned n) { return memcpy(d, s, n); }\n"
     << "static int nfc_io(long sys, int fd, uint8_t* p, long n) {\n"
     << "  while (n > 0) { long r = nfc_sys3(sys, fd, (long)p, n); if (r <= 0) return 1; p += r; n -= r; }\n  return 0;\n}\n";
   for (size_t k = 0; k < p.inputs.size(); k++)
