@@ -13018,6 +13018,40 @@ void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value)
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t idx, len;
+  if (tag_of(recv) == MRBBC_STR) {
+    char msg[128];
+    int64_t orig_idx;
+    long vlen;
+    if (tag_of(index) != MRBBC_INT) mrbbc_raise("NotImplementedError", "String#insert with an index of this kind is not lowered yet");
+    if (tag_of(value) != MRBBC_STR) {
+      snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(value));
+      mrbbc_raise("TypeError", msg);
+    }
+    check_mutable(recv);
+    len = str_of(recv)->len;
+    orig_idx = int_of(index);
+    idx = orig_idx < 0 ? len + orig_idx + 1 : orig_idx;
+    if (idx < 0 || idx > len) {
+      snprintf(msg, sizeof msg, "index %lld out of string", (long long)orig_idx);
+      mrbbc_raise("IndexError", msg);
+    }
+    mrbbc_gc_enter(&frame, roots, 3);
+    roots[0] = *recv;
+    roots[1] = *value;
+    vlen = str_of(&roots[1])->len;
+    if (vlen > 0) {
+      char *copy = (char *)malloc((size_t)vlen);
+      if (copy == NULL) mrbbc_raise("NoMemoryError", "out of memory");
+      memcpy(copy, str_of(&roots[1])->p, (size_t)vlen);
+      mrbbc_str_resize(&roots[0], (long)len + vlen);
+      memmove(str_of(&roots[0])->p + idx + vlen, str_of(&roots[0])->p + idx, (size_t)(len - idx));
+      memcpy(str_of(&roots[0])->p + idx, copy, (size_t)vlen);
+      free(copy);
+    }
+    *dst = roots[0];
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) mrbbc_no_method(recv, "insert");
   if (tag_of(index) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#insert with an index of this kind is not lowered yet");
   mrbbc_gc_enter(&frame, roots, 3);
