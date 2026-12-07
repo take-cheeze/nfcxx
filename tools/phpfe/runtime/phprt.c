@@ -2055,6 +2055,7 @@ static int http_header_builtin(int id, PV *r, PV *args, int nargs);
 static int session_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_builtins_json.inc"
 #include "phprt_builtins_pcre.inc"
+#include "phprt_highlight.inc"
 #include "phprt_builtins_sys.inc"
 #include "phprt_builtins_more.inc"
 #include "phprt_builtins_lib.inc"
