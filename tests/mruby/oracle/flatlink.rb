@@ -162,6 +162,10 @@ def apply_abs(image, place, typ, v, where)
   elsif typ == R_HEX_6_X && top == 0xad
     # memb|memh|memw(Ru<<#u2+##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0xd7
+    # Rd = add(##u32,mpyi(Rs,Rt)) (clang-19 emits it): split as for 0xdb, [7:5] = v[2:0], [13] = v[3], [22:21] = v[5:4]
+    # (checked against llvm-mc encodings of each low bit).
+    w = ins(ins(ins(w, 5, 3, v & 7), 13, 1, (v >> 3) & 1), 21, 2, (v >> 4) & 3)
   elsif typ == R_HEX_6_X && top == 0xdb
     # Rd = add(Rs,add(Ru,##s32)): [7:5] = v[2:0], [13] = v[3], [22:21] = v[5:4].
     w = ins(ins(ins(w, 5, 3, v & 7), 13, 1, (v >> 3) & 1), 21, 2, (v >> 4) & 3)

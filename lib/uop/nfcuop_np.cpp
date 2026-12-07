@@ -142,7 +142,7 @@ std::string fmt(const Scalar& s) {
   char buf[64];
   switch (s.dtype) {
     case DType::Bool: return s.i ? "True" : "False";
-    case DType::Int32: case DType::Int64: std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(s.i)); return buf;
+    case DType::Int8: case DType::Int32: case DType::Int64: std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(s.i)); return buf;
     case DType::Float32: std::snprintf(buf, sizeof buf, "%.8g", s.f); break;
     case DType::Float64: std::snprintf(buf, sizeof buf, "%.16g", s.f); break;
   }

@@ -89,9 +89,11 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
   could only be checked on a device. qf32 is not IEEE: results would differ from the interpreter in the last bits and need a tolerance
   and a flag, the way `-fassociative-math` gates float vectorization in QBE. onnxsim's TVM Hexagon notes show the gain: LLVM converts
   between qf32 and IEEE around every operation, and a chain of qf32 operations with one conversion at the end halved a ConvTranspose.
-- **int8 and int16.** Quantized models need `vrmpy` (u8 x i8 dot products into int32 lanes, already probed in `tests/hexagon/hvx_vrmpy*.c`
-  and `scripts/pathb-hvx-emit.rb`), but nfcuop's `DType` has no 8- or 16-bit integers yet, and `hir` has no QuantizeLinear,
-  DequantizeLinear, MatMulInteger or QLinearMatMul. Both come before an int8 matmul.
+- **int8: done in the core and the script generator; int16 and the operators not yet.** `DType::Int8` is in the interpreter and both C
+  renderers (scalar code). `scripts/uopgen` renders an int8 matmul (`sum_k int32(a) * int32(b)` over int8 `a` and `b`) with `vrmpy`
+  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy"). It takes 9,033 packets under qemu, against 35,550 for the same matmul in
+  int32 HVX (`docs/notes/uop-hexagon-measure.md`). `render_hexagon` keeps int8 scalar. `hir` has no QuantizeLinear, DequantizeLinear,
+  MatMulInteger or QLinearMatMul yet, so a model cannot produce int8 nodes.
 - **Tiling and layout.** `render_hexagon`'s matmul keeps one accumulator per 32 outputs. Register tiling (several accumulators,
   unroll-and-jam over `m`) exists in the script generator (`scripts/uopgen --tile=N`, `docs/notes/uop-kernel-script.md`), not yet in the
   library; an NHWC layout for convolutions is the next step. Packets executed under qemu, not time: `docs/notes/uop-hexagon-measure.md`.

@@ -90,13 +90,18 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
 
 1. **`--overlap=l2fetch`.** Before computing row block *i* of a vector loop nest, `l2fetch` block *i+1* of each operand it streams
    (the generator already classifies every load). It cannot change a value, so the bit-exact tests and qemu still check it. Its gain can
-   only be measured on a device.
+   only be measured on a device. **Done** as `--prefetch` (`docs/notes/uop-kernel-script.md`, "Prefetch"): the range each buffer is read
+   at per outer iteration comes from evaluating the recorded load indices at the corners of the loop ranges. Its cost in packets is in
+   `docs/notes/uop-hexagon-measure.md`.
 2. **`--overlap=dma`.** Two VTCM buffers per streamed operand. The steady state is: `dmstart` tile *k+1*, compute tile *k*, `dmwait`,
    with the output written back by DMA as a third stage (RFC 0077's shape).
    - The tile size comes from `max(T_dma, T_compute)` and the VTCM budget. The static arena planner can place the buffers, since their
      lifetimes are known.
    - A shim `nfc_dma_start` / `nfc_dma_wait` is a `memcpy` on the host and under qemu, and `dmstart` / `dmlink` / `dmwait` on a device.
      The schedule is then checked bit for bit everywhere, and only the DMA itself needs a device.
+   - **Done** as `--overlap=dma`, with the copy shim: two copies per streamed buffer, the copy of iteration `i + 1` started right after
+     the wait for `i` (`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap"). The tile is one outer iteration (at most 64 KB),
+     not chosen by a cost model. The device side (descriptors, `dmstart`/`dmwait`, VTCM) is not written.
 3. **Prefetch across kernels**, XLA-style, once a model has several kernels and device timings give a cost model.
 
 The measurements in `docs/notes/uop-hexagon-measure.md` show which of these is worth doing first. The int32 matmul is bound by the

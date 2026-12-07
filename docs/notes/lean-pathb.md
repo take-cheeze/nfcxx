@@ -536,6 +536,21 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   slower: the runtime's page bookkeeping keeps allocation sequential; with a page check it was neutral), and
   switching on a comparison's 0/1 directly (more instructions after QBE).
 
-What remains of the gap to Lean AOT on the checker (about 1.7x): freeing (`free_obj`, 15%: the `String.toList` cells,
+- **`String.push` inline, cleared slots known empty.** A push of an ASCII char onto a string the op owns outright
+  (the slot dies there) with room left stores the byte inline; a shared string, a full one or a wider char takes
+  `leanrt_string_push`. A slot cleared by a move or a release counts as holding nothing until its next definition,
+  so the release before a later write or at a self tail call is skipped. `eval_order_calls.ir`: 3.65G → 3.57G
+  instructions. Tried and dropped: inlining small scalar functions with branches (`isSpace`) at their call sites:
+  the join after the inlined body gave up the deferred projection counts (+0.2G instructions).
+- **Freeing.** Dead pure ops are dropped before lowering (`drop_dead_ops`; `LEAN_PATHB_NODCE=1` keeps them): a
+  closure, constant, literal, constructor, copy, comparison or tag read whose slot is never read, and an unused call
+  of a builder function (straight-line, made of such ops). parseExpr and parseItems built two closures per call and
+  never used them (a bounds test and the GetElem instance): 1.4M closures allocated and freed on a 2 MB input.
+  Strings up to 32 bytes come from a cell class of their own instead of malloc (`str_alloc`/`str_free`; a pooled
+  string has `h.nfields == 1` and moves to malloc when it outgrows the cell). `leanrt_ctor_free_keep_v` handles
+  the usual case (every field taken, a pooled cell) as a leaf, and `free_obj` returns closure cells inline. Arrays
+  grow to at least 8 slots, and `String.data` skips the UTF-8 decoder for ASCII bytes. `eval_order_calls.ir`:
+  3.57G → 2.79G instructions; `thread_local_init.ir`: about 360 → 292 ms (Lean: 209 ms).
+What remains of the gap to Lean AOT on the checker (about 1.4x): freeing (`free_obj`, 15%: the `String.toList` cells,
 one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
 (every slot lives in memory and every value carries its tag tests).
