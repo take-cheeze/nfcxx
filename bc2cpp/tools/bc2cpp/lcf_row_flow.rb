@@ -67,6 +67,9 @@ module LcfRowFlow
         @tables[f.path] ||= alloc.call(:table, f.path, TABLE_OWNER)
         @rows[f.path] ||= alloc.call(:row, f.path, ROW_OWNER)
       end
+      # LCF_BLANK_RECORD_ROWS: a row over a top-level schema constant itself (`Array1D.blank_record(Schema::X)`), whose
+      # fields are the ones the dump lists under path X.
+      @fields.keys.reject { |parent| parent.include?('/') }.sort.each { |top| @rows[top] ||= alloc.call(:row, top, ROW_OWNER) }
       @by_bit = @kinds.to_h { |k| [k.bit, k] }
       @mask = @kinds.sum(&:bit)
       # The kind table is fixed, so foreign-class predicates can share these complements.
@@ -81,6 +84,11 @@ module LcfRowFlow
 
     def kind(bit)
       @by_bit[bit]
+    end
+
+    # The ROW kind bit of a top-level schema constant (LCF_BLANK_RECORD_ROWS), nil when the schema has no such constant.
+    def top_row_bit(const)
+      @rows[const]&.bit if @fields.key?(const)
     end
 
     def lcf_bits(mask)
