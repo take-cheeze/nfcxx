@@ -1,0 +1,1 @@
+- bc2cpp: synthesized attribute writers that compile to the same code at the same field offset are one function, and every embedded-ivar struct shares one free function. `BC2CPP_SHARED_WRITER=0` and `BC2CPP_SHARED_IVARS_FREE=0` turn them off.
