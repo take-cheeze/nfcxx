@@ -148,7 +148,7 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
     check.call('FSTRING mutation did not raise FrozenError', errors.include?("can't modify frozen String (FrozenError)"))
   end
   refused = File.join(dir, 'refused.rb')
-  File.write(refused, "`echo no_shell`\n")
+  File.write(refused, "binding\n")
   output, error, status = run.call(['--backend=mrbbc', refused])
   check.call('unsupported code did not refuse atomically', status.exitstatus == 3 && output.empty? && error.start_with?('refused:'))
 
