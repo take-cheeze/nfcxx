@@ -3,6 +3,7 @@
  * functions. Included in phprt.c after phprt_builtins_lib.inc. */
 #include <dirent.h>
 #include <glob.h>
+#include <netdb.h>
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <utime.h>
@@ -1239,6 +1240,78 @@ static const PV *filter_opt(PV *opts, const char *name) {
   return e < 0 ? NULL : deref(&arr(deref(opts))->vals[e]);
 }
 
+enum {
+  FILTER_IP_V4 = 1 << 20,
+  FILTER_IP_V6 = 1 << 21,
+  FILTER_IP_NO_RESERVED = 1 << 22,
+  FILTER_IP_NO_PRIVATE = 1 << 23,
+  FILTER_IP_GLOBAL = 1 << 28,
+};
+
+/* Return the flags that reject each special-purpose range in PHP 8.3.6's IP filter. */
+static int filter_ipv4_range(const unsigned char ip[4]) {
+  const unsigned a = ip[0], b = ip[1], c = ip[2];
+  if (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168))
+    return FILTER_IP_NO_PRIVATE | FILTER_IP_GLOBAL;
+  if (a == 0 || a == 127 || (a == 169 && b == 254) || a >= 240)
+    return FILTER_IP_NO_RESERVED | FILTER_IP_GLOBAL;
+  if ((a == 100 && b >= 64 && b <= 127) ||
+      (a == 192 && b == 0 && (c == 0 || c == 2)) ||
+      (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) ||
+      (a == 203 && b == 0 && c == 113))
+    return FILTER_IP_GLOBAL;
+  return 0;
+}
+
+static int filter_ipv6_range(const unsigned char ip[16], int dotted) {
+  static const unsigned char zero[16] = {0};
+  const unsigned a = ip[0] * 256u + ip[1], b = ip[2] * 256u + ip[3];
+  /* PHP 8.3.6 classifies a dotted IPv4 suffix as mapped for the range checks. */
+  if (dotted) return FILTER_IP_GLOBAL;
+  if ((ip[0] & 0xfe) == 0xfc) return FILTER_IP_NO_PRIVATE | FILTER_IP_GLOBAL;
+  if (!memcmp(ip, zero, 10) && ip[10] == 0xff && ip[11] == 0xff)
+    return FILTER_IP_GLOBAL;
+  if ((!memcmp(ip, zero, 15) && ip[15] <= 1) || a == 0x005f || a == 0x3ff3 ||
+      (a >= 0xfe80 && a <= 0xfebf) ||
+      (a == 0x2001 && (b == 0x0db8 || (b >= 0x0010 && b <= 0x001f))))
+    return FILTER_IP_NO_RESERVED | FILTER_IP_GLOBAL;
+  if ((a == 0x0100 && !memcmp(ip + 2, zero, 6)) ||
+      (a == 0x2001 && b <= 0x01ff))
+    return FILTER_IP_GLOBAL;
+  return 0;
+}
+
+static int filter_valid_ip(const PStr *s, int flags) {
+  if (memchr(s->s, '\0', s->len)) return 0;
+  const int family = flags & (FILTER_IP_V4 | FILTER_IP_V6);
+  unsigned char ip[16];
+  if (family != FILTER_IP_V6 && inet_pton(AF_INET, s->s, ip) == 1)
+    return !(flags & filter_ipv4_range(ip));
+  if (family != FILTER_IP_V4 && inet_pton(AF_INET6, s->s, ip) == 1)
+    return !(flags & filter_ipv6_range(ip, strchr(s->s, '.') != NULL));
+  return 0;
+}
+
+static int filter_valid_domain(const PStr *s, int hostname) {
+  size_t len = s->len;
+  if (len > 0 && s->s[len - 1] == '.') len--;
+  if (len > 253 || s->s[0] == '.' || (hostname && !isalnum((unsigned char)s->s[0])))
+    return 0;
+  size_t label_len = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = s->s[i];
+    if (c == '.') {
+      if (s->s[i + 1] == '.' ||
+          (hostname && (!isalnum((unsigned char)s->s[i - 1]) || !isalnum((unsigned char)s->s[i + 1]))))
+        return 0;
+      label_len = 0;
+    } else if (++label_len > 63 || (hostname && !isalnum(c) && c != '-')) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int web_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     /* ---- output buffering */
@@ -2279,6 +2352,27 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     /* ---- network, filters */
+    case B_GETHOSTBYNAME: {
+      PStr *host = to_str(deref(&args[0]));
+      if (memchr(host->s, '\0', host->len))
+        fatalf("ValueError", "gethostbyname(): Argument #1 ($hostname) must not contain any null bytes");
+      if (host->len > 255) {
+        warnf("gethostbyname(): Host name cannot be longer than 255 characters");
+        set_pstr(r, host);
+        return 1;
+      }
+      const struct hostent *entry = gethostbyname(host->s);
+      if (!entry || !entry->h_addr_list[0]) {
+        set_pstr(r, host);
+        return 1;
+      }
+      struct in_addr address;
+      memcpy(&address, entry->h_addr_list[0], sizeof address);
+      char ip[INET_ADDRSTRLEN];
+      const char *result = inet_ntop(AF_INET, &address, ip, sizeof ip);
+      set_pstr(r, result ? cstr(result) : host);
+      return 1;
+    }
     case B_IP2LONG: {
       struct in_addr a;
       PStr *s = to_str(deref(&args[0]));
@@ -2372,15 +2466,14 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
           set_pstr(&out, t);
           break;
         }
-        case 275: { /* FILTER_VALIDATE_IP */
-          unsigned char buf[16];
-          int v4 = inet_pton(AF_INET, t->s, buf) == 1, v6 = inet_pton(AF_INET6, t->s, buf) == 1;
-          if (flags & 1048576) v6 = 0; /* FILTER_FLAG_IPV4 */
-          if (flags & 2097152) v4 = 0; /* FILTER_FLAG_IPV6 */
-          ok = v4 || v6;
-          set_pstr(&out, t);
+        case 275: /* FILTER_VALIDATE_IP */
+          ok = filter_valid_ip(s, flags);
+          set_pstr(&out, s);
           break;
-        }
+        case 277: /* FILTER_VALIDATE_DOMAIN */
+          ok = filter_valid_domain(s, flags & (1 << 20)); /* FILTER_FLAG_HOSTNAME */
+          set_pstr(&out, s);
+          break;
         default: /* FILTER_DEFAULT and the rest: the string */
           ok = 1;
           set_pstr(&out, s);
