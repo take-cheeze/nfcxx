@@ -17,7 +17,8 @@
 #     - & | ^ are word operations in the default world, and a world that reopens Integer#& keeps its send;
 #     - CMP_NUM_OUTLINE and INT_BOX_OUTLINE (int_box_outline.rb): the compares past the Fixnum pair call one shared
 #       helper, Integer#/ of a pair, an Array size and a block's register addresses take their helpers, and the
-#       switches set to 0 give the inline forms back.
+#       switches set to 0 give the inline forms back; mrb_as_int of a Fixnum the compiler sees (AS_INT_CONST) is read
+#       without the helper call.
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
 #     - interpreted and compiled runs print the same at the fixnum edges (FIXNUM_MAX/MIN +- 1, the heap Integers
 #       up to 2**63, bigints, overflow to bigint and back), for Floats, mixed and non-numeric operands, in the default
@@ -108,6 +109,31 @@ if Bc2cppFixtureRuntime.compiler?
     else
       puts '  SKIP 32-bit word: neither g++ -m32 nor clang++ --target=i386-linux-gnu compiles here'
     end
+    # AS_INT_CONST: a Fixnum the compiler can see is read inline; any other operand, and the switch off, keep the call.
+    as_int_asm = lambda do |runtime|
+      src = File.join(dir, 'as_int.cpp')
+      File.write(src, <<~CPP)
+        #include <mruby.h>
+        #{runtime}
+        extern "C" mrb_int as_int_lit(mrb_state* M) { return mrb_as_int(M, mrb_fixnum_value(-7)); }
+        extern "C" mrb_int as_int_var(mrb_state* M, mrb_value v) { return mrb_as_int(M, v); }
+      CPP
+      out, status = Open3.capture2e(HostCxx.pick('g++'), '-std=c++17', '-O2', '-S', '-o', '-', '-DMRB_PRESYM_SCANNING',
+                                    "-I#{ROOT}/3rd/mruby/include", src)
+      next out unless status.success?
+
+      %w[as_int_lit as_int_var].to_h { |fn| [fn, out[/^#{fn}:.*?(?=^\s*\.size\s+#{fn}\b|\z)/m].to_s.include?('bc2cpp_as_int')] }
+    end
+    saved = ENV.fetch('BC2CPP_AS_INT_CONST', nil)
+    with_const = as_int_asm.call(IntBoxOutline.as_int_runtime)
+    ENV['BC2CPP_AS_INT_CONST'] = '0'
+    without = as_int_asm.call(IntBoxOutline.as_int_runtime)
+    saved.nil? ? ENV.delete('BC2CPP_AS_INT_CONST') : ENV['BC2CPP_AS_INT_CONST'] = saved
+    check.call('AS_INT_CONST: a literal Fixnum reads inline, a register still calls bc2cpp_as_int',
+               with_const == { 'as_int_lit' => false, 'as_int_var' => true })
+    check.call('AS_INT_CONST: BC2CPP_AS_INT_CONST=0 calls bc2cpp_as_int for the literal too',
+               without == { 'as_int_lit' => true, 'as_int_var' => true })
+    puts with_const, without unless with_const.is_a?(Hash) && without.is_a?(Hash)
   end
 else
   puts '  SKIP: no g++'
