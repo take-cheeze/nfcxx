@@ -11258,10 +11258,13 @@ static void ary_chunk(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+static int iter_find_found = 0;
+
 void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   MV roots[7];
   MrbbcGCFrame frame;
   long i, original_len;
+  iter_find_found = 0;
   if (lazy_value(recv)) {
     /* Enumerator::Lazy: map, select (filter), reject, filter_map and take_while add a stage; each and find (detect)
      * run it */
@@ -11614,6 +11617,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       mrbbc_ary_push(&roots[2], &roots[3]);
     if (method == MRBBC_I_FIND && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
       roots[2] = roots[3];
+      iter_find_found = 1;
       break;
     }
     if (method == MRBBC_I_ANY && tag_of(&roots[4]) != MRBBC_NIL && tag_of(&roots[4]) != MRBBC_FALSE) {
@@ -11631,7 +11635,28 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
   MV roots[9];
   MrbbcGCFrame frame;
   long i;
-  (void)method;
+  if (method == MRBBC_I_FIND || method == MRBBC_I_DETECT) {
+    MV ifnone_roots[1];
+    MrbbcGCFrame ifnone_frame;
+    mrbbc_gc_enter(&ifnone_frame, ifnone_roots, 1);
+    ifnone_roots[0] = *extra;
+    mrbbc_iter(dst, recv, blk, MRBBC_I_FIND);
+    if (!mrbbc_unwinding() && !iter_find_found && tag_of(&ifnone_roots[0]) != MRBBC_NIL) {
+      if (tag_of(&ifnone_roots[0]) == MRBBC_BLK) {
+        mrbbc_blk_call(dst, &ifnone_roots[0], 0);
+      } else {
+        int cid = user_method(&ifnone_roots[0], "call", 0);
+        if (cid >= 0) {
+          MV nblk = nil_value();
+          mrbbc_user_call(cid, dst, &ifnone_roots[0], &nblk, 0);
+        } else {
+          no_method("call", &ifnone_roots[0]);
+        }
+      }
+    }
+    mrbbc_gc_leave(&ifnone_frame);
+    return;
+  }
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_iter2(dst, set_ary_, blk, extra, method));
     return;

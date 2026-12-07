@@ -3196,8 +3196,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           name == "flat_map" || name == "filter_map" || name == "select" || name == "each_byte" || name == "each_char" ||
                           name == "any?" || name == "detect" || name == "find_all" || name == "transform_keys" ||
                           name == "drop_while" || name == "slice_when" || name == "chunk");
-  // each_with_object takes its object (n == 1) and yields it with each element (mrbbc_iter2)
-  const bool iterate2 = has_blk && k == 0 && n == 1 && name == "each_with_object";
+  // each_with_object, find and detect take one object (n == 1) and pass/call it (mrbbc_iter2)
+  const bool iterate2 = has_blk && k == 0 && n == 1 && (name == "each_with_object" || name == "find" || name == "detect");
   // reverse_each and each_with_index of an Array take a block and return the receiver (mrbbc_reverse_each, mrbbc_each_with_index)
   const bool reverse_each = has_blk && n == 0 && k == 0 && name == "reverse_each";
   // with_index(offset) and each_with_index with a block that a blockless map, each, select, ... was fused into (its kind;
@@ -3679,9 +3679,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (iterate2) {
-    // each_with_object passes its argument (R[a+1]) with each element
+    // each_with_object passes its argument (R[a+1]) with each element; find/detect calls R[a+1].call when none matched
+    const int method = name == "each_with_object" ? 9 : 1;
     c.line("(eval (call void &\"mrbbc_iter2\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + c.reg(a + 1) +
-           " (const int " + num(9) + ")))");
+           " (const int " + num(method) + ")))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (reverse_each || each_with_index) {
     c.line("(eval (call void &\"" + std::string(reverse_each ? "mrbbc_reverse_each" : "mrbbc_each_with_index") + "\" " +
