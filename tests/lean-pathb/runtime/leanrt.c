@@ -217,8 +217,12 @@ static inline __attribute__((always_inline)) void *cell_alloc(FreeCell **lists, 
 static inline __attribute__((always_inline)) void cell_free_in(FreeCell **head, CellClass *k, void *p) {
   FreeCell *c = p;
   CellPage *pg = page_of(p);
+#if CELL_HOT_FREES > 0
   if (pg == k->cur || k->head_frees < CELL_HOT_FREES) {
     k->head_frees += pg != k->cur;
+#else
+  if (pg == k->cur) {
+#endif
     c->next = *head;
     *head = c;
     return;

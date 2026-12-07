@@ -2049,7 +2049,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           out << "  (let " << y << " long (wadd long " << x << " " << x << "))\n";
           out << "  (let " << z << " long (or long " << y << " (const long 1)))\n";
           out << "  (store long " << dst << " " << z << ")\n";
-          if (fuse_on && idx + 1 < ops.size() && ops[idx + 1].kind == Op::Kind::Switch && ops[idx + 1].a == o.dst)
+          if (fuse_on && idx + 1 < ops.size() &&
+              (ops[idx + 1].kind == Op::Kind::Switch || ops[idx + 1].kind == Op::Kind::If) && ops[idx + 1].a == o.dst)
             fused_bool[&ops[idx + 1]] = c;
           if (o.dst < nloc) {
             small[(std::size_t)o.dst] = 1;
@@ -2105,7 +2106,34 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         const std::string wa = reg(), wb = reg(), wr = reg();
         out << "  (let " << wa << " long (load long " << lhs << "))\n";
         out << "  (let " << wb << " long (load long " << rhs << "))\n";
-        if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) {
+        // The other operand a small constant c just set (const_of): work on the tagged word, whose payload is n in
+        // 2n+1 (mod 2^64). Adding 2c carries out of the word exactly when n + c reaches 2^63; subtracting stays at
+        // or above the word 1 (payload 0) exactly when the word exceeds 2c.
+        long kc = -1;
+        if (fuse_on && (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) && const_of.count(o.b) &&
+            const_of[o.b] >= 0 && const_of[o.b] < (1L << 60))
+          kc = const_of[o.b];
+        if (kc > 0) {
+          const std::string lo = reg(), odd = reg(), r = reg(), in = reg(), ok = reg(), res = reg(), slow = reg();
+          out << "  (let " << lo << " long (and long " << wa << " (const long 1)))\n";
+          out << "  (let " << odd << " bool (ne long " << lo << " (const long 0)))\n";
+          out << "  (let " << res << " long (const long 0))\n";
+          if (o.kind == Op::Kind::Add) {
+            out << "  (let " << r << " long (wadd long " << wa << " (const long " << 2 * kc << ")))\n";
+            out << "  (let " << in << " bool (lt.u long " << wa << " " << r << "))\n";
+            out << "  (let " << ok << " bool (and bool " << odd << " " << in << "))\n";
+            out << "  (if " << ok << " (then (set " << res << " " << r << ")) (else (let " << slow
+                << " long (call long &\"leanrt_nat_add_v\" " << wa << " " << wb << ")) (set " << res << " " << slow
+                << ")))\n";
+          } else {
+            out << "  (let " << r << " long (wsub long " << wa << " (const long " << 2 * kc << ")))\n";
+            out << "  (let " << in << " bool (lt.u long (const long " << 2 * kc << ") " << wa << "))\n";
+            out << "  (if " << odd << " (then (if " << in << " (then (set " << res << " " << r << ")) (else (set "
+                << res << " (const long 1))))) (else (let " << slow << " long (call long &\"leanrt_nat_sub_v\" "
+                << wa << " " << wb << ")) (set " << res << " " << slow << ")))\n";
+          }
+          out << "  (store long " << dst << " " << res << ")\n";
+        } else if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) {
           // Inline small-Nat fast path (lean.h does the same): both operands scalars, payloads x = w >> 1 are
           // non-negative and below 2^63. Add overflows past 2^63 exactly when the signed sum is negative;
           // Sub saturates at 0 (a comparison). Anything else takes the runtime helper, which keeps the
@@ -2525,7 +2553,39 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       locp(o.args[1], pi);
       out << "  (let " << wa << " long (load long " << pa << "))\n";
       out << "  (let " << wi << " long (load long " << pi << "))\n";
-      out << "  (let " << r << " long (call long &\"" << o.ext << "_v\" " << wa << " " << wi << "))\n";
+      if (g_shape_checks) {
+        out << "  (let " << r << " long (call long &\"" << o.ext << "_v\" " << wa << " " << wi << "))\n";
+      } else if (o.ext == "leanrt_arr_inbounds") {
+        // Inline on the Arr layout (leanrt.h: size at 16, elements at 32): a scalar index below the size.
+        const std::string n = reg(), sp = reg(), sz = reg(), lt = reg(), lo = reg(), odd = reg(), c = reg(), x = reg(),
+                          y = reg();
+        out << "  (let " << n << " long (cshr long " << wi << " (const long 1)))\n";
+        const std::string sa = reg();
+        out << "  (let " << sa << " long (wadd long " << wa << " (const long 16)))\n";
+        out << "  (let " << sp << " (ptr long) (i2p (ptr long) " << sa << "))\n";
+        out << "  (let " << sz << " long (load long " << sp << "))\n";
+        out << "  (let " << lt << " bool (lt.s long " << n << " " << sz << "))\n";
+        out << "  (let " << lo << " long (and long " << wi << " (const long 1)))\n";
+        out << "  (let " << odd << " bool (ne long " << lo << " (const long 0)))\n";
+        out << "  (let " << c << " bool (and bool " << lt << " " << odd << "))\n";
+        out << "  (let " << x << " long (iconv long " << c << "))\n";
+        out << "  (let " << y << " long (wadd long " << x << " " << x << "))\n";
+        out << "  (let " << r << " long (or long " << y << " (const long 1)))\n";
+        if (fuse_on && idx + 1 < ops.size() &&
+            (ops[idx + 1].kind == Op::Kind::Switch || ops[idx + 1].kind == Op::Kind::If) && ops[idx + 1].a == o.dst)
+          fused_bool[&ops[idx + 1]] = c;
+      } else {
+        // The element at an index the bounds test just passed, with a count of its own.
+        const std::string n = reg(), off = reg(), ad = reg(), ep = reg();
+        out << "  (let " << n << " long (cshr long " << wi << " (const long 1)))\n";
+        out << "  (let " << off << " long (wmul long " << n << " (const long 8)))\n";
+        out << "  (let " << ad << " long (wadd long " << wa << " " << off << "))\n";
+        const std::string ea = reg();
+        out << "  (let " << ea << " long (wadd long " << ad << " (const long 32)))\n";
+        out << "  (let " << ep << " (ptr long) (i2p (ptr long) " << ea << "))\n";
+        out << "  (let " << r << " long (load long " << ep << "))\n";
+        emit_rc_val(out, r, true, reg, true);
+      }
       out << "  (store long " << dst << " " << r << ")\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = o.ext == "leanrt_arr_inbounds";
     } else if (o.kind == Op::Kind::Extern) {
@@ -2927,15 +2987,28 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         std::string sc = emit_is_scalar(out, reg, wv);
         out << "  (if " << sc << " (then) (else (unreachable)))\n";
       }
-      std::string av = emit_unbox(out, reg, wv);
       std::string cb = reg();
-      out << "  (let " << cb << " bool (ne long " << av << " (const long 0)))\n";
+      if (fused_bool.count(&o)) {
+        cb = fused_bool[&o];  // the comparison just before (fused_bool)
+      } else if (o.a >= 0 && o.a < nloc && small[(std::size_t)o.a]) {
+        out << "  (let " << cb << " bool (ne long " << wv << " (const long 1)))\n";  // a scalar is 0 as the word 1
+      } else {
+        std::string av = emit_unbox(out, reg, wv);
+        out << "  (let " << cb << " bool (ne long " << av << " (const long 0)))\n";
+      }
+      fused_bool.erase(&o);
       // Flush: nested arms share slots, so drop unboxed knowledge across branches
       // (a slot set small in one arm is not small after the join). Simplest sound
       // rule: invalidate all. (A join-aware lattice is a follow-up.)
       // Each arm starts from what is known before the branch: one arm's writes (a slot the coloring reuses there)
       // say nothing about the other's.
-      const std::vector<char> small_in = small, isctor_in = isctor;
+      std::vector<char> small_in = small, isctor_in = isctor;
+      // A test of a constructor tag (ctag just before): as for a switch on it, the arms' projections read a
+      // constructor in well-typed IR.
+      if (idx > 0 && ops[idx - 1].kind == Op::Kind::Ctag && ops[idx - 1].dst == o.a && ops[idx - 1].a != o.a &&
+          ops[idx - 1].a >= 0 && ops[idx - 1].a < nloc && !g_shape_checks)
+        isctor_in[(std::size_t)ops[idx - 1].a] = 1;
+      isctor = isctor_in;
       const auto pend_in = pend;
       const auto pend_of_in = pend_of;
       out << "  (if " << cb << " (then";

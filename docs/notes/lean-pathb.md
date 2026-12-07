@@ -570,6 +570,13 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   instructions (Lean: 1.58G); `thread_local_init.ir`: 317 → 244 ms (Lean: 229 ms, so about 1.07x). Tried and
   dropped: freeing an exclusive cell inline when it lies in its class's current page (most freed list cells lie in
   older pages: more instructions).
+- **Tag tests, inline array reads, tagged constant arithmetic.** An `if` on a constructor tag (the inlined
+  `Except.bind`) gets the same facts as a switch on it: a tagged-word test and projections without the shape test;
+  a comparison read at once by an `if` branches on its bool. The fused `arr[i]?` reads the Arr layout inline (size
+  at 16, elements at 32). `n + c` and `n - c` with a small constant `c` just set work on the tagged word (a carry
+  out of the word, or a word at most 2c, takes the helper or saturates). With `CELL_HOT_FREES` 0 the free path no
+  longer keeps the hot-free count. `eval_order_calls.ir`: 1.80G → 1.69G instructions; `thread_local_init.ir`:
+  308 → 224 ms against Lean's 218 ms in the same run (about 1.03x).
 
 What remains of the gap to Lean AOT on the checker: the lowered code of the lexer and parser (`lexAtom`,
 `tokenize`, `lexString`, `parseItems`, `parseExpr`: about 0.6G instructions against Lean's 0.3G; every slot write
