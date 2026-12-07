@@ -31,10 +31,10 @@ mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 # The reference runs without a php.ini, so its settings are the defaults the runtime follows (display_errors off,
 # precision 14, serialize_precision -1).
-# mbstring, ctype, iconv, dom, pdo and pdo_sqlite are shared modules on most installs: -n drops them, so they are loaded
+# mbstring, ctype, iconv, dom, pdo, pdo_sqlite and fileinfo are shared modules on most installs: -n drops them, so they are loaded
 # by name when php has them (pdo_sqlite after pdo).
 exts=
-for e in mbstring ctype iconv dom pdo pdo_sqlite; do
+for e in mbstring ctype iconv dom pdo pdo_sqlite fileinfo; do
   if ! "$php" -n $exts -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null &&
     "$php" -n $exts -d extension=$e -r "exit(extension_loaded('$e') ? 0 : 1);" 2> /dev/null; then
     exts="$exts -d extension=$e"

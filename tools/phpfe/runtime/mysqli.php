@@ -112,6 +112,75 @@ class mysqli {
         return is_resource($result) ? new mysqli_result($result) : $result;
     }
 
+    private function transactionQuery(string $query, ?string $report = null): bool {
+        $ok = __phprt_mysqli('query', $this->connection(), $query);
+        if (!$ok && $report !== null) self::reportError($report, $this->errorInfo());
+        return $ok;
+    }
+
+    private static function transactionComment(?string $name): string {
+        if ($name === null) return '';
+        $name = explode("\0", $name, 2)[0];
+        // The label is a SQL comment. Keep comment delimiters out of user-supplied names.
+        $safe = preg_replace('/[^A-Za-z0-9 _=\x2d]/', '', $name);
+        if ($safe !== $name) {
+            trigger_error('Transaction name has been truncated because it contains unsupported characters', E_USER_WARNING);
+        }
+        return ' /*' . $safe . '*/';
+    }
+
+    public function autocommit(bool $enable): bool {
+        return $this->transactionQuery($enable ? 'SET AUTOCOMMIT=1' : 'SET AUTOCOMMIT=0', 'mysqli_autocommit');
+    }
+
+    public function begin_transaction(int $flags = 0, ?string $name = null): bool {
+        if ($flags < 0) {
+            throw new ValueError('mysqli::begin_transaction(): Argument #1 ($flags) must be one of the MYSQLI_TRANS_* constants');
+        }
+        if ($name === '') throw new ValueError('mysqli::begin_transaction(): Argument #2 ($name) cannot be empty');
+        $options = [];
+        if ($flags & MYSQLI_TRANS_START_WITH_CONSISTENT_SNAPSHOT) $options[] = 'WITH CONSISTENT SNAPSHOT';
+        if ($flags & MYSQLI_TRANS_START_READ_WRITE) {
+            $options[] = 'READ WRITE';
+        } elseif ($flags & MYSQLI_TRANS_START_READ_ONLY) {
+            $options[] = 'READ ONLY';
+        }
+        return $this->transactionQuery('START TRANSACTION' . self::transactionComment($name) . ' ' . implode(', ', $options));
+    }
+
+    private function finishTransaction(string $command, int $flags, ?string $name, string $report): bool {
+        $chain = $flags & (MYSQLI_TRANS_COR_AND_CHAIN | MYSQLI_TRANS_COR_AND_NO_CHAIN);
+        $release = $flags & (MYSQLI_TRANS_COR_RELEASE | MYSQLI_TRANS_COR_NO_RELEASE);
+        $query = $command . self::transactionComment($name);
+        if ($chain === MYSQLI_TRANS_COR_AND_CHAIN) $query .= ' AND CHAIN';
+        elseif ($chain === MYSQLI_TRANS_COR_AND_NO_CHAIN) $query .= ' AND NO CHAIN';
+        if ($release === MYSQLI_TRANS_COR_RELEASE) $query .= ' RELEASE';
+        elseif ($release === MYSQLI_TRANS_COR_NO_RELEASE) $query .= ' NO RELEASE';
+        return $this->transactionQuery($query, $report);
+    }
+
+    public function commit(int $flags = 0, ?string $name = null): bool {
+        return $this->finishTransaction('COMMIT', $flags, $name, 'mysqli_commit');
+    }
+
+    public function rollback(int $flags = 0, ?string $name = null): bool {
+        return $this->finishTransaction('ROLLBACK', $flags, $name, 'mysqli_rollback');
+    }
+
+    private static function savepointIdentifier(string $name): string {
+        return '`' . str_replace('`', '``', explode("\0", $name, 2)[0]) . '`';
+    }
+
+    public function savepoint(string $name): bool {
+        if ($name === '') throw new ValueError('mysqli::savepoint(): Argument #1 ($name) cannot be empty');
+        return $this->transactionQuery('SAVEPOINT ' . self::savepointIdentifier($name));
+    }
+
+    public function release_savepoint(string $name): bool {
+        if ($name === '') throw new ValueError('mysqli::release_savepoint(): Argument #1 ($name) cannot be empty');
+        return $this->transactionQuery('RELEASE SAVEPOINT ' . self::savepointIdentifier($name));
+    }
+
     public function set_charset(string $charset): bool {
         $ok = __phprt_mysqli('charset', $this->connection(), $charset);
         if (!$ok) {
@@ -202,6 +271,40 @@ class mysqli_result {
     public function fetch_assoc(): ?array { return $this->fetch_array(MYSQLI_ASSOC); }
     public function fetch_row(): ?array { return $this->fetch_array(MYSQLI_NUM); }
 
+    public function fetch_all(int $mode = MYSQLI_NUM): array {
+        if ($mode !== MYSQLI_NUM && $mode !== MYSQLI_ASSOC && $mode !== MYSQLI_BOTH) {
+            $this->field_count;
+            throw new ValueError('mysqli_result::fetch_all(): Argument #1 ($mode) must be one of MYSQLI_NUM, MYSQLI_ASSOC, or MYSQLI_BOTH');
+        }
+        $rows = [];
+        while (($row = __phprt_mysqli('row', $this->handle, $mode)) !== null) $rows[] = $row;
+        return $rows;
+    }
+
+    public function fetch_column(int $column = 0): mixed {
+        $count = $this->field_count;
+        if ($column < 0) {
+            throw new ValueError('mysqli_result::fetch_column(): Argument #1 ($column) must be greater than or equal to 0');
+        }
+        if ($column >= $count) {
+            throw new ValueError('mysqli_result::fetch_column(): Argument #1 ($column) must be less than the number of fields for this result set');
+        }
+        return __phprt_mysqli('column', $this->handle, $column);
+    }
+
+    public function data_seek(int $offset): bool {
+        if ($offset < 0) throw new ValueError('mysqli_result::data_seek(): Argument #1 ($offset) must be greater than or equal to 0');
+        return __phprt_mysqli('data_seek', $this->handle, $offset);
+    }
+
+    public function field_seek(int $index): bool {
+        if ($index < 0) throw new ValueError('mysqli_result::field_seek(): Argument #1 ($index) must be greater than or equal to 0');
+        if (!__phprt_mysqli('field_seek', $this->handle, $index)) {
+            throw new ValueError('mysqli_result::field_seek(): Argument #1 ($index) must be less than the number of fields for this result set');
+        }
+        return true;
+    }
+
     public function fetch_object(): ?object {
         $row = $this->fetch_assoc();
         return $row === null ? null : (object)$row;
@@ -209,6 +312,17 @@ class mysqli_result {
 
     public function fetch_field(): object|false {
         $field = __phprt_mysqli('field', $this->handle);
+        return $field === false ? false : (object)$field;
+    }
+
+    public function fetch_field_direct(int $index): object|false {
+        if ($index < 0) {
+            throw new ValueError('mysqli_result::fetch_field_direct(): Argument #1 ($index) must be greater than or equal to 0');
+        }
+        if ($index >= $this->field_count) {
+            throw new ValueError('mysqli_result::fetch_field_direct(): Argument #1 ($index) must be less than the number of fields for this result set');
+        }
+        $field = __phprt_mysqli('field_direct', $this->handle, $index);
         return $field === false ? false : (object)$field;
     }
 
@@ -224,6 +338,8 @@ class mysqli_result {
         switch ($property) {
             case 'num_rows': return __phprt_mysqli('num_rows', $this->handle);
             case 'field_count': return __phprt_mysqli('num_fields', $this->handle);
+            case 'current_field': return __phprt_mysqli('field_tell', $this->handle);
+            case 'lengths': return __phprt_mysqli('lengths', $this->handle) ?: null;
         }
         trigger_error('Undefined property: mysqli_result::$' . $property, E_USER_WARNING);
         return null;
@@ -248,6 +364,24 @@ function mysqli_close(mysqli $mysql): bool { return $mysql->close(); }
 function mysqli_query(mysqli $mysql, string $query, int $result_mode = MYSQLI_STORE_RESULT): mysqli_result|bool {
     return $mysql->query($query, $result_mode);
 }
+function mysqli_autocommit(mysqli $mysql, bool $enable): bool { return $mysql->autocommit($enable); }
+function mysqli_begin_transaction(mysqli $mysql, int $flags = 0, ?string $name = null): bool {
+    if ($flags < 0) {
+        throw new ValueError('mysqli_begin_transaction(): Argument #2 ($flags) must be one of the MYSQLI_TRANS_* constants');
+    }
+    if ($name === '') throw new ValueError('mysqli_begin_transaction(): Argument #3 ($name) cannot be empty');
+    return $mysql->begin_transaction($flags, $name);
+}
+function mysqli_commit(mysqli $mysql, int $flags = 0, ?string $name = null): bool { return $mysql->commit($flags, $name); }
+function mysqli_rollback(mysqli $mysql, int $flags = 0, ?string $name = null): bool { return $mysql->rollback($flags, $name); }
+function mysqli_savepoint(mysqli $mysql, string $name): bool {
+    if ($name === '') throw new ValueError('mysqli_savepoint(): Argument #2 ($name) cannot be empty');
+    return $mysql->savepoint($name);
+}
+function mysqli_release_savepoint(mysqli $mysql, string $name): bool {
+    if ($name === '') throw new ValueError('mysqli_release_savepoint(): Argument #2 ($name) cannot be empty');
+    return $mysql->release_savepoint($name);
+}
 function mysqli_set_charset(mysqli $mysql, string $charset): bool { return $mysql->set_charset($charset); }
 function mysqli_select_db(mysqli $mysql, string $database): bool { return $mysql->select_db($database); }
 function mysqli_real_escape_string(mysqli $mysql, string $string): string { return $mysql->real_escape_string($string); }
@@ -267,6 +401,45 @@ function mysqli_num_rows(mysqli_result $result): int|string { return $result->nu
 function mysqli_fetch_array(mysqli_result $result, int $mode = MYSQLI_BOTH): ?array { return $result->fetch_array($mode); }
 function mysqli_fetch_assoc(mysqli_result $result): ?array { return $result->fetch_assoc(); }
 function mysqli_fetch_row(mysqli_result $result): ?array { return $result->fetch_row(); }
+function mysqli_fetch_all(mysqli_result $result, int $mode = MYSQLI_NUM): array {
+    if ($mode !== MYSQLI_NUM && $mode !== MYSQLI_ASSOC && $mode !== MYSQLI_BOTH) {
+        $result->field_count;
+        throw new ValueError('mysqli_fetch_all(): Argument #2 ($mode) must be one of MYSQLI_NUM, MYSQLI_ASSOC, or MYSQLI_BOTH');
+    }
+    return $result->fetch_all($mode);
+}
+function mysqli_fetch_column(mysqli_result $result, int $column = 0): mixed {
+    $count = $result->field_count;
+    if ($column < 0) {
+        throw new ValueError('mysqli_fetch_column(): Argument #2 ($column) must be greater than or equal to 0');
+    }
+    if ($column >= $count) {
+        throw new ValueError('mysqli_fetch_column(): Argument #2 ($column) must be less than the number of fields for this result set');
+    }
+    return $result->fetch_column($column);
+}
 function mysqli_fetch_object(mysqli_result $result): ?object { return $result->fetch_object(); }
 function mysqli_fetch_field(mysqli_result $result): object|false { return $result->fetch_field(); }
+function mysqli_fetch_field_direct(mysqli_result $result, int $index): object|false {
+    if ($index < 0) {
+        throw new ValueError('mysqli_fetch_field_direct(): Argument #2 ($index) must be greater than or equal to 0');
+    }
+    if ($index >= $result->field_count) {
+        throw new ValueError('mysqli_fetch_field_direct(): Argument #2 ($index) must be less than the number of fields for this result set');
+    }
+    return $result->fetch_field_direct($index);
+}
 function mysqli_fetch_fields(mysqli_result $result): array { return $result->fetch_fields(); }
+function mysqli_fetch_lengths(mysqli_result $result): array|false { return $result->lengths ?? false; }
+function mysqli_field_tell(mysqli_result $result): int { return $result->current_field; }
+function mysqli_data_seek(mysqli_result $result, int $offset): bool {
+    if ($offset < 0) throw new ValueError('mysqli_data_seek(): Argument #2 ($offset) must be greater than or equal to 0');
+    return $result->data_seek($offset);
+}
+function mysqli_field_seek(mysqli_result $result, int $index): bool {
+    if ($index < 0) throw new ValueError('mysqli_field_seek(): Argument #2 ($index) must be greater than or equal to 0');
+    if ($index >= $result->field_count) {
+        throw new ValueError('mysqli_field_seek(): Argument #2 ($index) must be less than the number of fields for this result set');
+    }
+    return $result->field_seek($index);
+}

@@ -1,0 +1,136 @@
+# frozen_string_literal: true
+# Hexagon HMX QDQ grid lowering & DSP multi-kernel graph bundler in Ruby.
+#
+# Ports the core lowering and graph-packaging logic from onnxsim/tinygrad
+# (tinygrad/nn/onnx_qdq.py and tinygrad/runtime/support/dsp_graph.py) onto UopGen:
+#   - 32-channel-block (C/32, L, 32) padded grid sizing (r64, need_rows, grid_layout)
+#   - ORT-exact fp32 QLinearAdd constants (add_consts) and Conv requant M (conv_requant_m)
+#   - QDQ graph validation (Conv kxk s=1/2 pad=k//2 group=1, Add, MaxPool 3x3 s2 p1)
+#   - dsp_graph.py C header bundler (emit_graph_h: G_NBUF, G_BYTES, G_OFF, g_run)
+require_relative "../graph"
+
+module UopGen
+  module HexagonQDQ
+    class Error < StandardError; end
+
+    QT = Struct.new(:name, :c, :h, :w, :scale, :zp, keyword_init: true)
+
+    def self.f32(x) = [x.to_f].pack("e").unpack1("e")
+    def self.r64(n) = (n + 63) / 64 * 64
+    def self.r128(n) = (n + 127) / 128 * 128
+
+    # Rows a k x k / s window over a padded grid reads (output grid Ho x Wp padded to 64).
+    def self.need_rows(h, w, pad, k, s, wp = nil)
+      wp ||= w + 2 * pad
+      ho = (h - 1) / s + 1
+      (pad - k / 2) * (wp + 1) + s * (r64(ho * wp) - 1) + (k - 1) * wp + k
+    end
+
+    # ORT's QLinearAdd (MLAS) constants in fp32: ra = sa/sy, rb = sb/sy, fixed = zy - (ra*za + rb*zb).
+    def self.add_consts(ta, tb, ty)
+      ra = f32(f32(ta.scale) / f32(ty.scale))
+      rb = f32(f32(tb.scale) / f32(ty.scale))
+      fixed = f32(f32(ty.zp) - f32(f32(ra * f32(ta.zp)) + f32(rb * f32(tb.zp))))
+      [ra, rb, fixed]
+    end
+
+    # ORT's Conv requantization multiplier: M = fp32(fp32(sx * sw) / sy).
+    def self.conv_requant_m(sx, sw, sy)
+      f32(f32(f32(sx) * f32(sw)) / f32(sy))
+    end
+
+    # Validates a sequence of QDQ ops and plans their 32-channel-blocked (Cb, L, 32) grids.
+    # Each op is a Hash:
+    #   { op: :conv, x: QT, y: QT, k:, s:, pad:, group: }
+    #   { op: :add,  a: QT, b: QT, y: QT }
+    #   { op: :maxpool, x: QT, y: QT, k: [3,3], s: [2,2], pads: [1,1,1,1] }
+    def self.plan_qdq_grid(ops)
+      raise Error, "plan_qdq_grid: empty ops" if ops.empty?
+      grids = []
+      ops.each_with_index do |op, idx|
+        case op[:op]
+        when :conv
+          k = op.fetch(:k)
+          s = op.fetch(:s)
+          pad = op.fetch(:pad, k / 2)
+          grp = op.fetch(:group, 1)
+          unless [1, 2].include?(s) && pad == k / 2 && grp == 1 && k >= 1 && k.odd?
+            raise Error, "Conv #{idx}: unsupported k=#{k} s=#{s} pad=#{pad} group=#{grp}"
+          end
+          x = op.fetch(:x)
+          y = op.fetch(:y)
+          cb_in = (x.c + 31) / 32
+          cb_out = (y.c + 31) / 32
+          rows = need_rows(x.h, x.w, pad, k, s)
+          grids << { op: :conv, cb_in: cb_in, cb_out: cb_out, rows_in: rows,
+                     in_bytes: cb_in * rows * 32, out_bytes: cb_out * r64(y.h * (y.w + 2)) * 32 }
+        when :add
+          a = op.fetch(:a)
+          b = op.fetch(:b)
+          y = op.fetch(:y)
+          raise Error, "Add #{idx}: shape mismatch" unless [a.c, a.h, a.w] == [b.c, b.h, b.w]
+          ra, rb, fixed = add_consts(a, b, y)
+          cb = (y.c + 31) / 32
+          grids << { op: :add, cb: cb, ra: ra, rb: rb, fixed: fixed, bytes: cb * y.h * y.w * 32 }
+        when :maxpool
+          k = op.fetch(:k, [3, 3])
+          s = op.fetch(:s, [2, 2])
+          pads = op.fetch(:pads, [1, 1, 1, 1])
+          raise Error, "MaxPool #{idx}: unsupported #{k} #{s} #{pads}" unless k == [3, 3] && s == [2, 2] && pads[0] == 1
+          x = op.fetch(:x)
+          y = op.fetch(:y)
+          raise Error, "MaxPool #{idx}: requantizing MaxPool unsupported" unless x.scale == y.scale && x.zp == y.zp
+          cb = (x.c + 31) / 32
+          rows = need_rows(x.h, x.w, 1, 3, 2)
+          grids << { op: :maxpool, cb: cb, rows_in: rows, bytes: cb * rows * 32 }
+        else
+          raise Error, "unsupported QDQ op #{op[:op]}"
+        end
+      end
+      grids
+    end
+
+    # Emits graph.h (matching tinygrad/runtime/support/dsp_graph.py: emit).
+    # `calls`: [{ name:, kernel:, buf_ids: [...] }]
+    # `buf_sizes`: Hash { buf_id => nbytes }
+    # `const_offsets`: Hash { buf_id => blob_offset } (absent for non-constant buffers)
+    def self.emit_graph_h(calls:, buf_sizes:, const_offsets:, input_id:, output_id:, blob_bytes:, vtcm_kb: 256)
+      order = []
+      seen = {}
+      calls.each do |c|
+        c[:buf_ids].each do |b|
+          next if seen[b]
+          seen[b] = true
+          order << b
+        end
+      end
+      idx = {}
+      order.each_with_index { |b, i| idx[b] = i }
+      kernels = calls.map { |c| c[:kernel] }.uniq
+
+      rnd = ->(n) { r128(n) + 128 } # + 128 slack for HMX A packer unaligned row loads
+      g_bytes = order.map { |b| rnd[buf_sizes.fetch(b)] }
+      g_off = order.map { |b| const_offsets.fetch(b, -1) }
+      lines = calls.each_with_index.map do |c, i|
+        args = c[:buf_ids].map { |b| "B[#{idx.fetch(b)}]" }.join(", ")
+        "  #{c[:kernel]}(#{args}); G_PROF(#{i + 1});  /* #{c[:name]} */"
+      end
+
+      [
+        "/* generated by UopGen::HexagonQDQ: #{calls.size} kernel calls, #{kernels.size} distinct kernels, #{order.size} buffers */",
+        "#define G_NBUF #{order.size}",
+        "#define G_INPUT #{idx.fetch(input_id)}",
+        "#define G_OUTPUT #{idx.fetch(output_id)}",
+        "#define G_BLOB_BYTES #{blob_bytes}",
+        "#define G_VTCM_KB #{vtcm_kb}",
+        "static const unsigned G_BYTES[G_NBUF] = {#{g_bytes.join(", ")}};",
+        "static const int G_OFF[G_NBUF] = {#{g_off.join(", ")}};",
+        *kernels.map { |k| "void #{k}();" },
+        "#ifndef G_PROF\n#define G_PROF(i)\n#endif  /* per-call timing hook: G_PROF(call index) after each call */",
+        "static void g_run(unsigned char** B) {",
+        *lines,
+        "}"
+      ].join("\n") + "\n"
+    end
+  end
+end
