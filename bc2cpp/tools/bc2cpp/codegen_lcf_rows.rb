@@ -174,6 +174,95 @@ class CodeGen
     end
   end
 
+  # LCF_FIELD_FLOW: the class set of `LCF.field(obj, :name[, default])`. Its body (pinned by LCF_FLOW_BODIES) is
+  # `field?(obj, name) ? obj[name] : default`, so the result is what `obj[:name]` gives (the transfer GETIDX uses)
+  # or the default. A nil obj takes the default: nil[] raises (or, when nil may answer `[]`, the model says OTHER).
+  # nil when the send is not that call; BC2CPP_LCF_FIELD_FLOW=0 leaves it OTHER.
+  def lcf_field_mask(irep, index, insn, state)
+    return nil unless insn.op == :SEND && insn.plain_fixed_argc? && [2, 3].include?(insn.argc)
+    return nil unless lcf_flow_body?('field') && lcf_field_receiver?(irep, index, insn)
+
+    obj = state[insn.reg.to_i + 1]
+    default = insn.argc == 3 ? state[insn.reg.to_i + 3] : NumericFlow::NIL
+    return nil unless obj && default
+    # No value yet (the fixpoint grows from empty): the result must not be OTHER, which never shrinks.
+    return 0 if obj.zero?
+    return nil unless @lcf_rows.lcf_bits(obj).nonzero?
+
+    key = lcf_literal_key(irep, index, insn.reg.to_i + 2)
+    @lcf_rows.index(obj, key, nil_raises: numeric_nil_raises?('[]')) | default
+  end
+
+  # LCF_EACH_ROWS: a block passed straight to `tbl.each` (`BLOCK Rb` then `SENDB Ra :each n=0`, b = a+1) where
+  # the flow proves tbl is only LCF tables (or nil, whose `each` raises). Array2D#each (pinned) yields
+  # `i, self[i]` for each non-nil row, so a block of one or two plain parameters receives an Integer and a ROW of
+  # the table's path. Nothing else calls the block: it is a fresh literal handed to that one send. nil when the
+  # block is not such a site; BC2CPP_LCF_EACH_ROWS=0 refuses every one.
+  def lcf_each_block_entry(irep, reg)
+    return nil unless @lcf_rows && ENV['BC2CPP_LCF_EACH_ROWS'] != '0' && [1, 2].include?(reg.to_i)
+
+    fields = irep.enter&.enter_fields
+    return nil unless fields && fields.size >= 7 && [1, 2].include?(fields[0].to_i) &&
+                      fields[1..].all? { |f| f.to_i.zero? } && reg.to_i <= fields[0].to_i
+
+    parent, block_idx = numeric_block_parents[irep.label]
+    return nil unless parent
+
+    program = BytecodeIR.for(parent)
+    block = program.source_at(block_idx)
+    send = program.source_at(block_idx + 1)
+    return nil unless block&.op == :BLOCK && send&.op == :SENDB && send.sym == 'each' && send.argc.to_i.zero? &&
+                      send.plain_fixed_argc? && send.reg.to_i + 1 == block.reg.to_i
+    return nil unless lcf_flow_body?('each') && lcf_exact_target('each', LcfRowFlow::TABLE_OWNER)
+
+    states = numeric_states_for(parent)
+    recv = states && states[block_idx + 1] && states[block_idx + 1][send.reg.to_i]
+    return nil unless recv
+    return 0 if recv.zero?
+
+    tables = @lcf_rows.kinds.select { |k| k.role == :table && recv[k.position] == 1 }
+    nil_ok = numeric_nil_raises?('each')
+    return nil if tables.empty? || (recv & ~tables.sum(&:bit) & ~(nil_ok ? NumericFlow::NIL : 0)).nonzero?
+    return NumericFlow::INT if reg.to_i == 1
+
+    @lcf_rows.index(tables.sum(&:bit), nil, nil_raises: true) & ~NumericFlow::NIL
+  end
+
+  # LCF_FLOW_BODIES: the bodies LCF_FIELD_FLOW and LCF_EACH_ROWS describe, as written in lcf.rb. Each must be the one
+  # definition of its name on its owner and appear verbatim, or the rule is off.
+  LCF_FLOW_BODIES = {
+    'field' => ['LCF.singleton', "  def self.field obj, name, default = nil\n" \
+                                 "    field?(obj, name) ? obj[name] : default\n  end\n"],
+    'each' => ['LCF::Array2D', "    def each\n      expand\n      @data.size.times do |i|\n        v = self[i]\n" \
+                               "        yield i, v unless v.nil?\n      end\n    end\n"]
+  }.freeze
+
+  def lcf_flow_body?(name)
+    @lcf_flow_bodies ||= {}
+    return @lcf_flow_bodies[name] if @lcf_flow_bodies.key?(name)
+
+    owner, text = LCF_FLOW_BODIES.fetch(name)
+    defs = @registry.fetch(name, []).select { |d| d.owner == owner }
+    irep = defs.one? && defs.first.irep
+    irep = @ireps[irep] unless irep.nil? || irep == false || irep.respond_to?(:file)
+    # The file the definition was compiled from (a build may compile a stripped copy of lcf.rb).
+    path = irep.respond_to?(:file) && irep.file.to_s.end_with?('/lcf.rb') ? irep.file : nil
+    ok = !@lcf_rows.nil? && ENV["BC2CPP_LCF_#{name == 'field' ? 'FIELD_FLOW' : 'EACH_ROWS'}"] != '0' &&
+         path && File.exist?(path) && File.read(path).include?(text) &&
+         !symbol_installed_names.nil? && !symbol_installed_names.include?(name) && !devirt_blocked_name?(name)
+    @lcf_flow_bodies[name] = ok ? true : false
+  end
+
+  # The receiver of a `field` send is the LCF module (a stable constant), and mruby's singleton lookup from it reaches
+  # the one `def self.field` (CLOSED_WORLD_CONSTANT_OBJECT's walk: no mixin on the way, nothing installs the name).
+  def lcf_field_receiver?(irep, index, insn)
+    return false if @closed_world.nil? || devirt_blocked_name?('field') || constant_object_name_rebound?('field')
+
+    owner = constant_object_owner(irep, index, insn.reg.to_i, numeric_owner_of(irep)&.owner, through_handlers: true)
+    target = owner == 'LCF' && constant_object_singleton_def('field', 'LCF')
+    target ? target.owner == 'LCF.singleton' && !target.irep.nil? : false
+  end
+
   private
 
   def lcf_rows_refusal_reason
@@ -209,12 +298,19 @@ class CodeGen
   # The literal Symbol a GETIDX key register holds, nil when there is not exactly one definition.
   # LCF_KEY_HANDLERS: the walk crosses handler edges (every value a raise can leave counts), so a read inside a
   # `rescue`-protected body keeps its key. BC2CPP_LCF_KEY_HANDLERS=0 refuses there again.
+  # LCF_INT_KEYS: a non-negative Integer literal is a chunk id (`save[101]`), which the model reads like its name, as
+  # it already does GETIDX0's 0. BC2CPP_LCF_INT_KEYS=0 leaves it unknown.
   def lcf_literal_key(irep, index, key_reg)
     through = ENV['BC2CPP_LCF_KEY_HANDLERS'] != '0'
     defs = BytecodeIR.reaching_definitions(irep, index, key_reg, through_handlers: through, shared: true)
     return nil unless defs && defs.size == 1 && !defs.first.entry?
 
     writer = BytecodeIR.for(irep).source_at(defs.first.index)
-    writer.op == :LOADSYM ? writer.sym&.to_sym : nil
+    return writer.sym&.to_sym if writer.op == :LOADSYM
+    return nil if ENV['BC2CPP_LCF_INT_KEYS'] == '0'
+    return BytecodeIR::Ops::LOADI_SLOT_VALUE[writer.op] if BytecodeIR::Ops::LOADI_SLOT.include?(writer.op)
+
+    value = %i[LOADI8 LOADI16 LOADI32].include?(writer.op) ? writer.imm_operand : nil
+    value.is_a?(Integer) && value >= 0 ? value : nil
   end
 end

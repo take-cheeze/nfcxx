@@ -1,0 +1,23 @@
+registration failures: 0
+twice: 5 overloads, twice(double) registered: no, describe: 3, max_of: 0, biggest: 2
+hidden: 0, quiet: 0, scaled_by: 2, global properties (no instances variable): 2
+Bag methods: 7, Box<int> methods: 5
+host twice(1.5): 3
+script: twice 42 2.5 abab <(2f,4f)> Box(8)
+script: describe <Green> <(3f,4f)> <Box(5)>
+script: convert 2 0.5
+script: biggest 9 pear
+script: scaled_by 15 50
+script: label n:7 c:Red
+script: sum 6 abc
+script: apply 3 hey!!
+script: operator <(3f,6f)> <(1f,3f)>
+script: clamp 10 0
+script: vec2 11 <(2f,4f)> <(1f,3f)> <(7f,7f)> <(4f,2f)>
+script: box Box(7f) Box(7) Box(2) Box(2f)
+script: bag [1 'two' (3f,3f) Green] 4 16
+script: item item#2 item#'x'
+script: boxes live 2, bags live 1
+host: boxes live 0, bags live 0
+host: after shutdown: boxes=0 bags=0
+OK

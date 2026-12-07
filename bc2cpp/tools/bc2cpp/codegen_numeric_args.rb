@@ -26,7 +26,7 @@ class CodeGen
     declared = declared_numeric_entry(irep, reg)
     return pooled.nil? ? declared : pooled & declared if declared
 
-    pooled.nil? ? (lcf_entry_class_pool(irep, reg) || NumericFlow::OTHER) : pooled
+    pooled.nil? ? (lcf_entry_class_pool(irep, reg) || lcf_each_block_entry(irep, reg) || NumericFlow::OTHER) : pooled
   end
 
   # DECLARED_NUMERIC_ENTRY: a mandatory parameter declared Integer or Float (`T?` too) holds that on entry, because the

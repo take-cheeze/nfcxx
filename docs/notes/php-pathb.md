@@ -209,6 +209,12 @@ A dispatcher must not decline an id it has.
 - **Passwords** (`phprt_builtins_password.inc`): `password_hash`, `password_verify`, `password_get_info`,
   `password_needs_rehash`, `password_algos` and `crypt`, bcrypt and the other crypt(3) schemes through libxcrypt's
   `crypt_rn`, argon2i and argon2id through libargon2, with php's defaults, option checks and messages.
+- **Source highlighting** (`phprt_highlight.inc`): `highlight_file`, `show_source`, `highlight_string` and
+  `php_strip_whitespace` run a PHP lexer that splits source as php's scanner does where those functions can tell
+  (inline HTML, open and close tags, comments, strings and their interpolations, heredocs and nowdocs, casts, names and
+  keywords, `yield from`, `enum`, the name after `->`), and print as `zend_highlight` and `zend_strip` do: the
+  `highlight.*` ini colours, `<pre><code>` with a span for each change of colour, tabs as four spaces, a file's `#!`
+  line skipped. Their output is php's for each of 12,945 files (the WordPress and Laravel corpus, and this repository's PHP).
 - **HTTP** (`prog --serve HOST:PORT [-t DOCROOT]`, `runtime/driver.c` and `phprt_http.inc`): the program answers as
   `php -S HOST:PORT -t DOCROOT` does (DOCROOT defaults to the entry file's directory). A libuv loop accepts the
   connections and reads each request with http_parser (nodejs/http-parser). A request for a script is answered by a
@@ -231,6 +237,16 @@ A dispatcher must not decline an id it has.
   `Location` 302, default_charset on a text type), then the body. `$_SERVER`, `$_GET`, `$_POST` (urlencoded and
   multipart), `$_COOKIE`, `$_FILES` (uploads in temporary files), `$_REQUEST`, `php://input`, `php_sapi_name()` and
   `PHP_SAPI` are php -S's (`PHP_SAPI` is not folded for that reason). Each request is logged to stderr.
+- **Sessions** (`phprt_session.inc`): ext/session with its default `files` handler and `php` serializer.
+  `session_start()` reads `SAVE_PATH/sess_ID` (`session.save_path`, "" the system's temporary directory) into
+  `$_SESSION` and holds an exclusive `flock` on the file until the session is written (`session_write_close()`,
+  `session_regenerate_id()`, or the program's end after the destructors), so the processes of `--serve` share
+  sessions as php's do. The id is the cookie's (`session.name`) or a new one of 32 hex digits, sent under `--serve`
+  as php sends it, with the `nocache` cache limiter's headers. The other `session_*` functions (id, name, abort,
+  reset, unset, destroy, regenerate_id, create_id, encode, decode, cookie params, save path, cache limiter and
+  expire) and the `session.*` ini values are php's; `tests/phpfe/run/session.php` and the session requests of
+  `serve_check.sh` compare them with php and php -S. Not done: `session_set_save_handler`, garbage collection of old
+  files, `session.use_strict_mode`, ids in URLs.
 
 ## The subset
 
