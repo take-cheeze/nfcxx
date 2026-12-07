@@ -411,6 +411,7 @@ void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
 void mrbbc_str_any_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang);
 void mrbbc_str_codepoints(MV *dst, const MV *recv);
+void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv);
 /* The chomp family (mrbbc_str_chomp; the codes of mrb_lower.cpp): chomp, chomp!, chop and chop! of recv, with the
  * separator arg when n is 1. The no-argument strip/lstrip/rstrip and case mappings, and their bang forms, are
  * mrbbc_str_mut; byteslice, index and rindex (one or two arguments) are mrbbc_str_idx. dst may alias recv. */

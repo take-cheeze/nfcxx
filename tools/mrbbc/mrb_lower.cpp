@@ -3134,6 +3134,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // squeeze and squeeze! of any number of character sets (mrbbc_str_squeeze), and codepoints (mrbbc_str_codepoints)
   const bool str_squeeze = !has_blk && k == 0 && n != 15 && (name == "squeeze" || name == "squeeze!");
   const bool str_codepoints = !has_blk && k == 0 && n == 0 && name == "codepoints";
+  const bool str_grapheme_clusters = !has_blk && k == 0 && n == 0 && name == "grapheme_clusters";
   // chomp and chomp! take zero or one argument, chop and chop! none (mrbbc_str_chomp, by its code)
   const bool str_chomp = !has_blk && k == 0 && str_chomp_method(name, which) &&
                          (which == kStrChomp || which == kStrChompBang ? n <= 1 : n == 0);
@@ -3409,7 +3410,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
-      !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
+      !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !uri && !set_send)
@@ -3531,6 +3532,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            ") (const int " + num(name == "squeeze!" ? 1 : 0) + ")))");
   } else if (str_codepoints) {
     c.line("(eval (call void &\"mrbbc_str_codepoints\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (str_grapheme_clusters) {
+    c.line("(eval (call void &\"mrbbc_str_grapheme_clusters\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (str_any) {
     // start_with? and end_with? of R[a] with any number of prefixes: the arguments go in a vector of their own, self
     // first (as a call's does); the count is the vector's (self and the prefixes). Each prefix must be a String (a

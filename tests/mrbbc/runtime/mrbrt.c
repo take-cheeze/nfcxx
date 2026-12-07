@@ -8646,6 +8646,48 @@ void mrbbc_str_codepoints(MV *dst, const MV *recv) {
   mrbbc_gc_leave(&frame);
 }
 
+/* String#grapheme_clusters: UAX #29 extended grapheme clusters (\X in UTF-8 via Onigmo, single bytes on invalid UTF-8
+ * or BINARY/US-ASCII). */
+void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
+  static OnigRegex grapheme_rx = NULL;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i = 0;
+  if (tag_of(recv) != MRBBC_STR) no_method("grapheme_clusters", recv);
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *recv;
+  roots[1] = new_ary_value(0);
+  if (str_of(&roots[0])->enc == MRBBC_ENC_UTF8 && str_of(&roots[0])->len > 0) {
+    OnigRegion *reg;
+    if (grapheme_rx == NULL) {
+      OnigErrorInfo einfo;
+      int st = onig_new(&grapheme_rx, (const OnigUChar *)"\\X", (const OnigUChar *)"\\X" + 2, ONIG_OPTION_NONE,
+                        ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
+      if (st != ONIG_NORMAL) mrbbc_raise("RuntimeError", "failed to compile grapheme cluster regexp");
+    }
+    reg = onig_region_new();
+    while (i < str_of(&roots[0])->len) {
+      const MStr *s = str_of(&roots[0]);
+      const OnigUChar *p = (const OnigUChar *)s->p;
+      int r = onig_match(grapheme_rx, p, p + s->len, p + i, reg, ONIG_OPTION_NONE);
+      long span = r > 0 ? (long)r : 1;
+      MV cl = new_str_enc(MRBBC_ENC_UTF8, s->p + i, span);
+      mrbbc_ary_push(&roots[1], &cl);
+      i += span;
+    }
+    onig_region_free(reg, 1);
+  } else {
+    while (i < str_of(&roots[0])->len) {
+      const MStr *s = str_of(&roots[0]);
+      MV cl = new_str_enc(s->enc, s->p + i, 1);
+      mrbbc_ary_push(&roots[1], &cl);
+      i++;
+    }
+  }
+  *dst = roots[1];
+  mrbbc_gc_leave(&frame);
+}
+
 /* method_defined? and const_defined? (lower_send's mod_query): whether the class or module has the instance method
  * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */

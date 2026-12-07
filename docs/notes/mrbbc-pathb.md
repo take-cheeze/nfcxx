@@ -512,7 +512,7 @@ Also lowered: `Base64` (`encode64`, `strict_encode64`, `urlsafe_encode64` with o
 `strict_decode64`, `urlsafe_decode64`; 26 sites in Discourse `lib/`) and `SecureRandom` (`random_bytes`, `hex`, `base64`,
 `urlsafe_base64`, `alphanumeric` with optional `chars:`, `uuid`, `random_number`; 45 sites in Discourse `lib/`),
 verified by `base64.rb`, `securerandom.rb`, `rterr/base64_invalid.rb` and `rterr/securerandom_negative.rb`.
-Left of the section's names that are core: `grapheme_clusters` (4, Unicode segmentation), `__dir__` and `sleep` without an argument.
+Also lowered: `String#grapheme_clusters` (`grapheme_clusters.rb`, via Onigmo `\X` on UTF-8 and single bytes on BINARY/US-ASCII) and `Kernel#__dir__` (`kernel_dir.rb`, from the RITE `DBG` file table). Left of the section's names that are core: `sleep` without an argument.
 
 ### Discourse boot discovery
 
