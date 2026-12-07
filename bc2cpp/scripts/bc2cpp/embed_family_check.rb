@@ -97,6 +97,8 @@ SRC = <<~'RUBY'
     def initialize; @y = 2; super; end
     def y; @y; end
   end
+  # The driver lists ivars, so the world names instance_variables and the slots stay undef (UNSET_NIL).
+  $ef_x.instance_variables if $ef_never
 RUBY
 
 OWNERS = %w[EfBase EfLeft EfRight EfPlain EfKw EfArg EfKwCallBase EfKwCall EfLateBase EfLate].freeze

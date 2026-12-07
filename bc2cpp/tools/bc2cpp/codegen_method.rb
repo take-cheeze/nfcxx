@@ -403,8 +403,12 @@ class CodeGen
         sname = struct_name(d.owner)
         out << "  {\n"
         out << "    #{sname}* embedded = (#{sname}*)mrb_calloc(M, 1, sizeof(#{sname}));\n"
-        if embedded_ivars.size >= EMBED_UNDEF_LOOP_MIN && embedded_ivars.each_value.all?(:value) &&
-           ENV['BC2CPP_EMBED_UNDEF_LOOP'] != '0'
+        if unset_nil?
+          # UNSET_NIL: mrb_calloc's zeroes are every typed slot's unset state, and nil where BC2CPP_NIL_ZEROED.
+          stores = embedded_ivars.filter_map { |ivar, type| "embedded->#{ivar_field_name(ivar)} = mrb_nil_value();" if type == :value }
+          out << "    if (!BC2CPP_NIL_ZEROED) { #{stores.join(' ')} }\n" unless stores.empty?
+        elsif embedded_ivars.size >= EMBED_UNDEF_LOOP_MIN && embedded_ivars.each_value.all?(:value) &&
+              ENV['BC2CPP_EMBED_UNDEF_LOOP'] != '0'
           # EMBED_UNDEF_LOOP: a struct of mrb_value slots only is an mrb_value array (the static_assert), so one loop
           # leaves every slot unset, as the per-field stores below do.
           n = embedded_ivars.size

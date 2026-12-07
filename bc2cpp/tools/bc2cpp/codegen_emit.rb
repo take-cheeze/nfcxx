@@ -1243,6 +1243,18 @@ class CodeGen
     #endif
   CPP
 
+  # UNSET_NIL: whether mrb_calloc's zeroed mrb_value is nil (word boxing's MRB_Qnil), so a fresh slot needs no store.
+  NIL_ZEROED = <<~CPP
+    #ifndef BC2CPP_NIL_ZEROED
+    #ifdef MRB_WORD_BOXING
+    static_assert(MRB_Qnil == 0, "UNSET_NIL: a zeroed mrb_value is nil");
+    #define BC2CPP_NIL_ZEROED 1
+    #else
+    #define BC2CPP_NIL_ZEROED 0
+    #endif
+    #endif
+  CPP
+
   SHARED_IVARS_FREE = <<~CPP
     // As a struct's own dfree, less the destructor call (SHARED_IVARS_FREE).
     inline void bc2cpp_trivial_ivars_free(mrb_state* mrb, void* p) {
@@ -1258,6 +1270,7 @@ class CodeGen
     out = String.new
     out << emit_nullable_structs
     out << IVAR_SYM_FALLBACK unless @ivar_layout.empty?
+    out << NIL_ZEROED unless @ivar_layout.empty? || !unset_nil?
     # SHARED_IVARS_FREE (BC2CPP_SHARED_IVARS_FREE=0 turns it off): every C_TYPE is trivially destructible today
     # (static_assert'ed per struct); mruby only calls a dfree, never compares one.
     shared_free = ENV['BC2CPP_SHARED_IVARS_FREE'] != '0' && !@ivar_layout.empty?
