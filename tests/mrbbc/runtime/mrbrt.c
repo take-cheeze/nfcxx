@@ -2032,7 +2032,13 @@ static int core_name(const char *name) {
 
 static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native) {
   MClass *outer = object_cls(), *c, *sup = NULL;
-  if (!native && (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0))
+  if (tag_of(cbase) == MRBBC_CLS) {
+    outer = cls_of(cbase);
+  } else if (tag_of(target) == MRBBC_CLS) {
+    outer = cls_of(target);
+  }
+  if (!native && outer == object_cls() &&
+      (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0))
     mrbbc_raise("NotImplementedError", "reopening a host class is not lowered yet");
   if (tag_of(super) != MRBBC_NIL) {
     char msg[160];
@@ -2073,10 +2079,20 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       }
     }
   }
+  if (!is_module && !native && outer == object_cls() && find_full(name) == NULL) {
+    if (strcmp(name, "NameError") == 0 && (sup == NULL || sup == builtin_cls(BC_STANDARD_ERROR))) {
+      set_obj(dst, MRBBC_CLS, builtin_cls(BC_NAME_ERROR));
+      return;
+    }
+    if (strcmp(name, "NoMethodError") == 0 && (sup == NULL || sup == builtin_cls(BC_NAME_ERROR))) {
+      set_obj(dst, MRBBC_CLS, builtin_cls(BC_NO_METHOD_ERROR));
+      return;
+    }
+  }
   /* the class of the name in the outer scope (its full name, A::B), not another scope's class of the plain name: optcarrot's
    * CPU::OptimizedCodeBuilder and PPU::OptimizedCodeBuilder are two classes */
   if (outer == object_cls()) {
-    c = strcmp(name, "Kernel") == 0 ? kernel_module() : find_full(name);
+    c = strcmp(name, "Object") == 0 ? object_cls() : strcmp(name, "Kernel") == 0 ? kernel_module() : find_full(name);
   } else {
     char full[512];
     size_t a = strlen(outer->name), m = strlen(name);
@@ -2095,8 +2111,12 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
     /* Enumerable is loaded from Ruby; the other core types remain runtime-owned. */
-    if (core_name(name) && !(native && strcmp(name, "IO") == 0) &&
-        !(is_module && outer == object_cls() && strcmp(name, "Enumerable") == 0)) mrbbc_raise("NotImplementedError", "reopening a core class is not lowered yet");
+    if (outer == object_cls() && core_name(name) && !(native && strcmp(name, "IO") == 0) &&
+        !(is_module && strcmp(name, "Enumerable") == 0)) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "reopening a core class %s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
     c = gc_alloc(GC_CLS, sizeof *c);
     c->key = name;
     if (outer == object_cls()) {
