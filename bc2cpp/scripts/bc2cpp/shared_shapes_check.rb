@@ -9,9 +9,14 @@
 #       (through the field's offset), the other's name is a macro for it, static_assert'ed at the same offset;
 #     - a writer behind other leading fields keeps its own function;
 #     - each struct's data type names bc2cpp_trivial_ivars_free;
-#     - BC2CPP_SHARED_WRITER=0 and BC2CPP_SHARED_IVARS_FREE=0 give each its own again.
+#     - BC2CPP_SHARED_WRITER=0 and BC2CPP_SHARED_IVARS_FREE=0 give each its own again;
+#     - GUARDED_WRITER_SHARE: a writer whose DECLARED_IVAR_GUARD is its only difference is a macro for an unguarded
+#       one, or one of the same guard condition, under BC2CPP_TRUST_DECLARED alone, and keeps its checked definition
+#       otherwise; BC2CPP_GUARDED_WRITER_SHARE=0 gives it its own in both.
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
-#     - interpreted and compiled runs print the same, through direct calls and by-name sends of the writers.
+#     - interpreted and compiled runs print the same, through direct calls and by-name sends of the writers;
+#     - the guarded writers too, with and without BC2CPP_TRUST_DECLARED; without it a wrong store still raises the
+#       violation naming the ivar.
 #
 # Usage: MRBC=path/to/mrbc [BC2CPP_MRUBY_FULL=dir | BC2CPP_FULL_BUILD_DIR=dir] ruby scripts/bc2cpp/shared_shapes_check.rb
 
@@ -90,6 +95,90 @@ check.call('BC2CPP_SHARED_WRITER=0 defines every writer',
 check.call('BC2CPP_SHARED_IVARS_FREE=0 gives each struct its own dfree',
            off.include?('static void SsA_ivars_free(') && !off.include?('bc2cpp_trivial_ivars_free'))
 
+GUARDED_SRC = <<~'RUBY'
+  class SgA
+    attr_accessor :n, :m
+    def initialize; @n = 0; @m = 0; end
+  end
+  class SgB
+    attr_accessor :k, :j
+    def initialize; @k = 0; @j = 0; end
+  end
+  class SgC
+    attr_accessor :u
+    def initialize; @u = 'u'; end
+  end
+  class SgD
+    attr_accessor :s
+    def initialize; @s = :s; end
+  end
+  class SgE
+    attr_accessor :t
+    def initialize; @t = :e; end
+  end
+  class SgF
+    attr_accessor :w
+    def initialize; @w = :f; end
+  end
+  def sg_drive(objs)
+    a, b, c, d, e, f = objs
+    a.n = 1; b.k = 2; c.u = 'x'; d.s = :t; e.t = :u; f.w = :v; a.m = 3; b.j = 4
+    [a.n, b.k, c.u, d.s, e.t, f.w, a.m, b.j]
+  end
+RUBY
+GUARDED_SIGS = <<~RBS
+  class SgA
+    @n: Integer
+    @m: Integer
+  end
+  class SgB
+    @k: Integer
+    @j: Integer
+  end
+  class SgE
+    @t: Symbol
+  end
+  class SgF
+    @w: Symbol
+  end
+RBS
+GUARDED_OWNERS = %w[SgA SgB SgC SgD SgE SgF Object].freeze
+
+def generate_guarded(dir)
+  sig = File.join(dir, 'sig')
+  FileUtils.mkdir_p(sig)
+  File.write(File.join(sig, 'sg.rbs'), GUARDED_SIGS)
+  ENV['BC2CPP_SIG_DIRS'] = sig
+  Bc2cppFixtureRuntime.generate(GUARDED_SRC, dir, core: true, only_owners: GUARDED_OWNERS)
+ensure
+  ENV['BC2CPP_SIG_DIRS'] = ''
+end
+
+def trusted_alias(member, rep) = "#ifdef BC2CPP_TRUST_DECLARED\n#define #{member}_eq_impl(...) #{rep}_eq_impl(__VA_ARGS__)\n#else\n"
+
+guarded_dir = Dir.mktmpdir('bc2cpp-guarded-writers')
+at_exit { FileUtils.remove_entry(guarded_dir) }
+guarded, guarded_err = generate_guarded(guarded_dir)
+check.call('guarded: no #error in the generated code', !guarded.include?('#error'))
+check.call('guarded: the writers are checked', %w[SgA#@n SgA#@m SgB#@k SgB#@j SgE#@t SgF#@w].all? { |iv| guarded.include?("DECLARED_IVAR_GUARD #{iv} */") })
+check.call('guarded: an Integer-declared writer is a macro for the unguarded one under TRUST_DECLARED alone',
+           guarded.include?(trusted_alias('SgA_m', 'SgC_u')) && guarded.include?(trusted_alias('SgB_j', 'SgC_u')))
+check.call('... and keeps its checked definition otherwise',
+           defined_impl?(guarded, 'SgA_m_eq_impl') && defined_impl?(guarded, 'SgC_u_eq_impl'))
+check.call('guarded writers of another condition share it too',
+           guarded.include?(trusted_alias('SgE_t', 'SgC_u')) && guarded.include?(trusted_alias('SgF_w', 'SgC_u')))
+check.call('with no unguarded writer of the shape, a guarded one of the same condition is the representative',
+           guarded.include?(trusted_alias('SgB_k', 'SgA_n')) && defined_impl?(guarded, 'SgA_n_eq_impl'))
+check.call('an unguarded writer of the shape stays a plain macro',
+           guarded.include?("#define SgD_s_eq_impl(...) SgC_u_eq_impl(__VA_ARGS__)\n") &&
+             !guarded.include?(trusted_alias('SgD_s', 'SgC_u')))
+ENV['BC2CPP_GUARDED_WRITER_SHARE'] = '0'
+guarded_off, = Dir.mktmpdir { |dir| generate_guarded(dir) }
+ENV.delete('BC2CPP_GUARDED_WRITER_SHARE')
+check.call('BC2CPP_GUARDED_WRITER_SHARE=0 gives each guarded writer its own definition',
+           %w[SgA_n SgA_m SgB_k SgB_j SgE_t SgF_w].all? { |b| defined_impl?(guarded_off, "#{b}_eq_impl") } &&
+             !guarded_off.include?('#ifdef BC2CPP_TRUST_DECLARED\n#define'))
+
 DRIVER = <<~'RUBY'
   objs = [SsA.new, SsB.new, SsC.new]
   p ss_drive(objs)
@@ -99,6 +188,21 @@ DRIVER = <<~'RUBY'
   GC.start
   p [a.x, b.p, b.q.x]
   puts 'end'
+RUBY
+
+GUARDED_DRIVER = <<~'RUBY'
+  objs = [SgA.new, SgB.new, SgC.new, SgD.new, SgE.new, SgF.new]
+  p sg_drive(objs)
+  a, b, c, d, e, f = objs
+  a.send(:n=, 7); b.send(:k=, 8); c.send(:u=, :y); d.send(:s=, 'z'); e.send(:t=, :w); f.send(:w=, :q); b.send(:j=, 9)
+  p [a.n, b.k, c.u, d.s, e.t, f.w, a.m, b.j]
+  GC.start
+  puts 'end'
+  [-> { a.n = 'bad' }, -> { b.k = :bad }].each do |bad|
+    bad.call
+  rescue Exception => ex
+    puts "#{ex.class}: #{ex.message}"
+  end
 RUBY
 
 if ENV['CC_GENERATED_ONLY'] == '1'
@@ -131,6 +235,37 @@ else
       interpreted.zip(compiled).reject { |a, b| a == b }.first(10).each { |a, b| puts "    interpreted: #{a}\n    compiled:    #{b}" }
     end
     puts output.lines.last(30).join unless built && interpreted && compiled
+
+    guarded_body = <<~CPP
+      static int scenario(mrb_state* M) {
+        std::fflush(stdout);
+        mrb_load_string(M, R"SSZ(#{GUARDED_DRIVER})SSZ");
+        std::fflush(stdout);
+        if (M->exc) { mrb_print_error(M); M->exc = nullptr; return 1; }
+        return 0;
+      }
+    CPP
+    cxxflags = ENV.fetch('BC2CPP_CXXFLAGS', '')
+    [false, true].each do |trust|
+      what = trust ? 'with BC2CPP_TRUST_DECLARED' : 'checked'
+      puts "-- guarded writers, #{what}"
+      ENV['BC2CPP_CXXFLAGS'] = trust ? "#{cxxflags} -DBC2CPP_TRUST_DECLARED" : cxxflags
+      built, output = Bc2cppFixtureRuntime.run(guarded_dir, guarded_err, GUARDED_OWNERS, guarded_body, build: build, full: true)
+      sections = Bc2cppFixtureRuntime.sections(output)
+      upto_end = ->(lines) { lines && (i = lines.index('end')) ? lines[0..i] : lines }
+      interpreted = upto_end.call(sections['interpreted'])
+      compiled_all = sections['compiled']
+      check.call("guarded (#{what}): it builds, and the compiled run prints what the interpreted one does",
+                 built && interpreted&.last == 'end' && interpreted == upto_end.call(compiled_all))
+      unless trust
+        check.call('guarded (checked): a wrong store raises the violation naming the ivar',
+                   %w[SgA#@n SgB#@k].all? do |iv|
+                     compiled_all.to_a.drop_while { |l| l != 'end' }.any? { |l| l.include?(iv) && l.include?('Integer') }
+                   end)
+      end
+      puts output.lines.last(30).join unless built && interpreted
+    end
+    cxxflags.empty? ? ENV.delete('BC2CPP_CXXFLAGS') : ENV['BC2CPP_CXXFLAGS'] = cxxflags
   end
 end
 
