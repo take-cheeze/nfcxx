@@ -66,7 +66,8 @@ module KeepSummary
   # appends, which unlink nothing.
   STORES = Set[
     'bc2cpp_keep_old', 'bc2cpp_keep_olds2', 'bc2cpp_keep_olds3', 'bc2cpp_keep_old_range', 'bc2cpp_keep_removed',
-    'bc2cpp_iv_set', 'bc2cpp_gv_set', 'bc2cpp_embed_store', 'bc2cpp_embed_store_unfrozen', 'bc2cpp_ary_set',
+    'bc2cpp_iv_set', 'bc2cpp_gv_set', 'bc2cpp_embed_store', 'bc2cpp_embed_store_unfrozen',
+    'bc2cpp_embed_store_at', 'bc2cpp_embed_store_at_unfrozen', 'bc2cpp_ary_set',
     'bc2cpp_raw_ary_set', 'bc2cpp_mrb_ary_set', 'bc2cpp_mrb_ary_splice', 'bc2cpp_mrb_ary_clear',
     'bc2cpp_mrb_ary_replace', 'bc2cpp_mrb_ary_pop', 'bc2cpp_mrb_ary_shift', 'mrb_ary_set', 'mrb_ary_splice',
     'mrb_ary_clear', 'mrb_ary_replace', 'mrb_ary_pop', 'mrb_ary_shift', 'bc2cpp_ary_push', 'mrb_ary_push'
