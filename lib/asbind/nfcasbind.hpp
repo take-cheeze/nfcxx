@@ -35,7 +35,9 @@
 //                                  (`using IntStack = Stack<int>;`), each registered by bind_namespace (or bind_type<
 //                                  Stack<int>>) as an explicit template specialization (`Stack<int>`) with the instance's
 //                                  members and kind (the template's annotations apply to every instance); its template
-//                                  callback refuses the other subtypes a script names (`Stack<double>` does not build)
+//                                  callback refuses the other subtypes a script names (`Stack<double>` does not build);
+//                                  an instance's static member functions are global functions in the namespace of its
+//                                  alias (`IntStack::make()`)
 // A counted type with a weakref_flag() (or GetWeakRefFlag()) member returning the asILockableSharedBool * it owns takes
 // weak references (asBEHAVE_GET_WEAKREF_FLAG: the weakref add-on's weakref<T>, const_weakref<T>); nfcasbind::weakref_counted
 // is a base with add_ref(), release() and the flag, set when the count drops to zero, and gc_counted has it too.
@@ -55,7 +57,13 @@
 // `Bag@ b = {1, 2};`; up to NFCASBIND_LIST_MAX values for an initializer_list). std::array<T, N> is array<T> too (another length is a script exception), a std::span<const T>
 // parameter `const array<T> &in` (a std::span<T> one `array<T> &inout`, written back), std::map / std::unordered_map<std::string,
 // V> the dictionary add-on's dictionary (with <scriptdictionary.h> on the include path), std::optional<T *> of a reference type
-// T's handle; a data member of a container type is a pair of property accessors converting a copy. A converting wrapper
+// T's handle; a data member of a container type is a pair of property accessors converting a copy. std::optional<T> of a
+// value type (a primitive, an enum, string, a bound value class, a script template's instance) is the value type
+// optional<T>, an explicit specialization of the script template `optional<class T>` (global, as array<T>), registered once
+// per engine for each std::optional<T> a bound declaration uses: has_value(), value() (a script exception when empty),
+// value_or(), reset(), opAssign from T and from optional<T>, opEquals when T has ==; its objects are the std::optional<T>,
+// so a data member is a property, a std::optional<T> & parameter `optional<T> &inout` (asEP_ALLOW_UNSAFE_REFERENCES), and
+// one by value passes through a wrapper (opt_value, in memory whatever T). A converting wrapper
 // converts every argument before the call, and does not call the function when one raised a script exception (a std::array
 // of another length, a dictionary value of another type). A callback converts these containers too, and takes a pointer to a
 // value type as the script function's `T &inout`. Namespaces in the bound one
@@ -388,6 +396,27 @@ consteval bool is_cstring(info t)
   return is_pointer_type(t) && is_same_type(dealias(remove_pointer(t)), ^^const char);
 }
 
+consteval std::string subtype_name(info a);
+
+// std::optional<T> of a value type (not a pointer: a std::optional<T *> of a reference type is T's handle, container_kind 4),
+// by value or reference: its T, or a null reflection
+consteval info optional_value(info t)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  if (!is_class_type(t) || !has_template_arguments(t) || template_of(t) != ^^std::optional) return info{};
+  info a = dealias(template_arguments_of(t)[0]);
+  return is_pointer_type(a) ? info{} : a;
+}
+// the subtype of the script type `optional<T>` that a std::optional<T> of a value type is (an explicit specialization of the
+// script template `optional<class T>`, bind_optional): T's subtype spelling (a primitive, an enum, string, a bound value
+// class, a script template's instance), T copyable; "" when it has none (no script type)
+consteval std::string optional_subtype(info t)
+{
+  info a = optional_value(t);
+  if (a == info{} || !is_copy_constructible_type(a) || !is_destructible_type(a)) return "";
+  return subtype_name(a);
+}
+
 // the script spelling of a type without reference or cv ("" when there is none)
 consteval std::string base_type(info t)
 {
@@ -407,6 +436,10 @@ consteval std::string base_type(info t)
   if (t == ^^float) return "float";
   if (t == ^^double) return "double";
   if (t == dealias(^^std::string)) return "string";
+  if (optional_value(t) != info{}) {
+    std::string s = optional_subtype(t);
+    return s.empty() ? "" : "optional<" + s + ">";
+  }
   if (is_enum_type(t) && wide_enum(t)) return ""; // (bind_enum refuses it)
   if ((is_class_type(t) || is_enum_type(t)) && !skipped(t) && !in_std(t)) return type_name(t);
   return "";
@@ -424,7 +457,9 @@ consteval bool has_handles(info t)
 // Stack<int>;`): each one is registered as an explicit template specialization of the script template (`Stack<int>`, a
 // type of its own with the C++ instance's members, flags and kind), and the template's callback refuses every other subtype
 // when a script names it (`Stack<double>`). An instance's annotations are the template's (instantiated with it), so
-// [[=nfcasbind::ref]] and the others on the template apply to every instance.
+// [[=nfcasbind::ref]] and the others on the template apply to every instance. An instance's static member functions are
+// global functions in the script namespace of its (first) alias's name (`IntStack::make()`), there being no namespace
+// `Stack<int>`.
 
 // t with its class template specialization instantiated, when its template is defined (EDG: annotations_of a
 // specialization not yet instantiated gives none), for one of a template outside the standard library
@@ -503,6 +538,13 @@ consteval bool bound_instance(info t)
   info ns = parent_of(template_of(t));
   return is_namespace(ns) && instance_alias(ns, t) != info{} && !instance_name(t).empty();
 }
+// the name of the type alias registering the bound instance t (IntBox for Box<int>): the namespace of its static member
+// functions
+consteval std::string instance_alias_name(info t)
+{
+  t = dealias(remove_cv(t));
+  return bound_instance(t) ? std::string(identifier_of(instance_alias(parent_of(template_of(t)), t))) : "";
+}
 // a declaration's name for an instance: its script template's namespace marked as type_name's ("\x01game\x02Stack<int>"),
 // "" for one not bound
 consteval std::string instance_type_name(info t)
@@ -527,6 +569,16 @@ consteval bool value_pointer(info t)
   if (is_volatile_type(u) || is_pointer_type(u) || type_kind(u) != 0 || is_interface(u) || is_cstring(t)) return false;
   u = dealias(remove_cv(u));
   return !is_same_type(u, ^^void) && !base_type(u).empty();
+}
+
+// a parameter that is a script reference `T &inout` to a value type, which the engine takes only with
+// asEP_ALLOW_UNSAFE_REFERENCES (unsafe_refs; the function is left out without it): a T * to a value type (value_pointer, not
+// to const) and a non-const std::optional<T> & (`optional<T> &inout`: the function may read the optional and write it)
+consteval bool is_mutable_ref(info t);
+consteval bool unsafe_ref(info t)
+{
+  if (value_pointer(t)) return !is_const_type(remove_pointer(dealias(t)));
+  return is_mutable_ref(t) && optional_value(t) != info{} && !optional_subtype(t).empty();
 }
 
 // a pointer to a reference type: its handle (`T@+`, or `T@` for one the host owns; `const T@+` for a pointer to const);
@@ -570,7 +622,8 @@ consteval int container_kind(info t)
 #ifdef NFCASBIND_DICTIONARY
   if ((tm == ^^std::map || tm == ^^std::unordered_map) && dealias(template_arguments_of(t)[0]) == dealias(^^std::string)) return 3;
 #endif
-  if (tm == ^^std::optional) return 4;
+  // (std::optional<T> of a value type: the script type optional<T>, optional_value)
+  if (tm == ^^std::optional) return is_pointer_type(dealias(template_arguments_of(t)[0])) ? 4 : 0;
   return 0;
 }
 // a container's element type (a std::span's without cv; a map's value type)
@@ -630,8 +683,8 @@ consteval std::string return_type(info t);
 consteval bool is_mutable_ref(info t);
 
 // a type's part of a funcdef name: its base type (unqualified), array_T for a vector (a std::array, a std::span), dictionary
-// for a map, T_h for a handle (a std::optional<T *> too), T for a pointer to a value type (its script reference), string for
-// const char * and std::string_view; "" for another type
+// for a map, T_h for a handle (a std::optional<T *> too), T for a pointer to a value type (its script reference), optional_T
+// for a std::optional<T> of a value type, string for const char * and std::string_view; "" for another type
 consteval std::string type_word(info ty)
 {
   info u = dealias(remove_cv(remove_reference(ty)));
@@ -646,6 +699,10 @@ consteval std::string type_word(info ty)
   }
   if (container_kind(u) == 3) return "dictionary";
   if (container_kind(u) == 4) return type_word(container_element(u));
+  if (optional_value(u) != info{}) {
+    std::string w = optional_subtype(u).empty() ? "" : type_word(optional_value(u));
+    return w.empty() ? "" : "optional_" + w;
+  }
   if (value_pointer(u)) return type_word(remove_pointer(u));
   if (is_pointer_type(u)) {
     std::string w = type_word(remove_pointer(u));
@@ -684,7 +741,7 @@ consteval std::string funcdef(info t, bool name)
     if (pt.empty()) return "";
     std::string_view sv = pt;
     std::string suffix = sv.ends_with("&in")                             ? "_in"
-                         : value_pointer(a) && sv.ends_with("&inout")     ? "_inout"
+                         : unsafe_ref(a) && sv.ends_with("&inout")        ? "_inout"
                          : sv.ends_with("&out") || sv.ends_with("&inout") ? "_out"
                                                                           : "";
     n += "_" + word(a, pt, suffix);
@@ -698,11 +755,11 @@ consteval std::string funcdef(info t, bool name)
 
 // a type that goes through a wrapper converting it (conv_call): const char *, std::string_view, std::vector, std::function,
 // a script interface (the script object to a proxy), a scoped reference type by value, a pointer to a value type (the
-// reference's address), the other containers (container_kind)
+// reference's address), the other containers (container_kind), a std::optional<T> of a value type by value (opt_value)
 consteval bool converted(info t)
 {
   return is_cstring(t) || is_string_view(t) || vector_element(t) != info{} || is_callback(t) || iface_of(t) != info{} ||
-         type_kind(t) == 3 || value_pointer(t) || container_kind(t) != 0;
+         type_kind(t) == 3 || value_pointer(t) || container_kind(t) != 0 || (optional_value(t) != info{} && !is_reference_type(t));
 }
 
 consteval bool is_mutable_ref(info t) { return is_lvalue_reference_type(t) && !is_const_type(remove_reference(t)); }
@@ -811,6 +868,7 @@ consteval std::string param_type(info t)
       return b + " &inout";
     }
     if (is_const_type(u) || is_rvalue_reference_type(t)) return "const " + b + " &in";
+    if (unsafe_ref(t)) return b + " &inout"; // (a std::optional<T> &: the function may read it as well)
     return b + " &out";
   }
   if (value_pointer(t)) {
@@ -936,7 +994,8 @@ consteval int scalar_kind(info t, int seen)
   if (is_floating_point_type(t)) return seen == 0 || seen == 1 ? 1 : 3;
   if (is_integral_type(t) || is_enum_type(t) || is_pointer_type(t)) return seen == 0 || seen == 2 ? 2 : 3;
   if (is_array_type(t)) return scalar_kind(remove_all_extents(t), seen);
-  if (is_class_type(t)) {
+  // (a union's members as a class's: std::optional<int>'s payload, an int or an empty byte, is all integral)
+  if (is_class_type(t) || is_union_type(t)) {
     for (info b : bases_of(t, all())) seen = scalar_kind(type_of(b), seen);
     for (info m : nonstatic_data_members_of(t, all())) seen = scalar_kind(type_of(m), seen);
     return seen;
@@ -1095,21 +1154,20 @@ consteval bool needs_conversion(info f)
   return false;
 }
 
-// a function with a T * parameter to a value type (`T &inout`, value_pointer): the engine takes its declaration only with
-// asEP_ALLOW_UNSAFE_REFERENCES set (unsafe_refs; else it is left out, as an unmapped one is)
-consteval bool unsafe_pointer(info t) { return value_pointer(t) && !is_const_type(remove_pointer(dealias(t))); }
+// a function with a T * parameter to a value type or a std::optional<T> & (`T &inout`, unsafe_ref): the engine takes its
+// declaration only with asEP_ALLOW_UNSAFE_REFERENCES set (unsafe_refs; else it is left out, as an unmapped one is)
 // a callback type with such a parameter (the funcdef's `T &inout`, which needs the property as well)
 consteval bool callback_unsafe(info t)
 {
   if (!is_callback(t)) return false;
   for (info a : callback_params(t))
-    if (unsafe_pointer(a)) return true;
+    if (unsafe_ref(a)) return true;
   return false;
 }
 consteval bool needs_unsafe(info f)
 {
   for (info p : parameters_of(f))
-    if (unsafe_pointer(type_of(p)) || callback_unsafe(type_of(p))) return true;
+    if (unsafe_ref(type_of(p)) || callback_unsafe(type_of(p))) return true;
   return !is_constructor(f) && callback_unsafe(return_type_of(f));
 }
 inline bool unsafe_refs(asIScriptEngine *e) { return e->GetEngineProperty(asEP_ALLOW_UNSAFE_REFERENCES) != 0; }
@@ -1577,6 +1635,30 @@ template <class T> struct ret_conv<std::optional<T *>> {
 };
 template <class T> struct ret_conv<const std::optional<T *> &> : ret_conv<std::optional<T *>> {};
 
+// std::optional<T> of a value type, by value: the script type optional<T> (bind_optional; its objects are the std::optional<T>
+// itself, so a data member is a property at its offset and a reference passes as it is) passed and returned as an opt_value<T>,
+// the std::optional<T> in a class that is not trivially copyable. A trivially copyable std::optional (of int, of double) would
+// go in registers, as g++ classifies its payload and flag (a double and a bool: one SSE and one integer register), which the
+// engine's native calls cannot describe (asOBJ_APP_CLASS_ALLINTS or _ALLFLOATS only); opt_value goes in memory, as the
+// type's flags (asOBJ_APP_CLASS_CDAK) say, for every T alike.
+template <class T> struct opt_value {
+  std::optional<T> v;
+  opt_value() {}
+  opt_value(std::optional<T> o) : v(std::move(o)) {}
+  opt_value(const opt_value &o) : v(o.v) {}
+  ~opt_value() {}
+};
+template <class T> requires(!std::is_pointer_v<T>) struct arg_conv<std::optional<T>> {
+  using script = opt_value<T>;
+  static std::optional<T> from(script a) { return std::move(a.v); }
+};
+template <class T> requires(!std::is_pointer_v<T>) struct arg_conv<const std::optional<T>> : arg_conv<std::optional<T>> {};
+template <class T> requires(!std::is_pointer_v<T>) struct ret_conv<std::optional<T>> {
+  using script = opt_value<T>;
+  static script to(std::optional<T> r) { return script(std::move(r)); }
+};
+template <class T> requires(!std::is_pointer_v<T>) struct ret_conv<const std::optional<T>> : ret_conv<std::optional<T>> {};
+
 // argument i of a script function the host calls (a callback, a script interface's method), of a type passed as it is
 template <class T> void set_arg(asIScriptContext *c, asUINT i, T &&a)
 {
@@ -2028,11 +2110,12 @@ template <class T, info F, std::size_t... I> struct prefix_method<T, F, std::ind
   }
 };
 
-// the field M of a virtual base of T, as property accessors called with the object first (get_x, set_x)
+// the field M of a virtual base of T, as property accessors called with the object first (get_x, set_x; a std::optional<T>
+// by value as opt_value, as for a parameter or result)
 template <class T, info M> struct field_access {
   using F = typename[:remove_cv(type_of(M)):];
-  static F get(T *s) { return s->[:M:]; }
-  static void set(T *s, F v) { s->[:M:] = v; }
+  static script_ret<F> get(T *s) { return ret_conv<F>::to(s->[:M:]); }
+  static void set(T *s, script_arg<F> v) { s->[:M:] = arg_conv<F>::from(v); }
 };
 // a std::function field M of T (or of a base) as property accessors called with the object first: get_x returns the funcdef
 // handle (as a std::function result does), set_x takes one (as a std::function parameter does)
@@ -2785,6 +2868,170 @@ template <class T> int bind_script_template(asIScriptEngine *e)
   r = e->RegisterObjectBehaviour(tn, asBEHAVE_TEMPLATE_CALLBACK, "bool f(int &in, bool &out)", NFCASBIND_FN(cdecl_, (&template_callback)));
   return r < 0 ? 1 : 0;
 }
+
+// std::optional<T> of a value type: the script type optional<T>, an explicit specialization of the script template
+// `optional<class T>` (in the global namespace, as array<T> is; its callback is the script templates' own, so a script naming
+// an optional<T> the C++ side has not, `optional<double>`, does not build), a value type whose objects are the
+// std::optional<T> (asOBJ_VALUE | asOBJ_APP_CLASS_CDAK: passed by value as an opt_value<T>, in memory) with
+//   optional<T>()  optional<T>(const T &in)  optional<T>(const optional<T> &in)
+//   optional<T> &opAssign(const optional<T> &in)  optional<T> &opAssign(const T &in)
+//   bool has_value() const  T &value()  const T &value() const  T value_or(const T &in) const  void reset()
+//   bool opEquals(const optional<T> &in) const  bool opEquals(const T &in) const   (when T has ==)
+// value() of an empty one is a script exception ("empty optional"), not undefined behaviour.
+template <class O> struct optional_fns {
+  using T = typename O::value_type;
+  static void make(void *mem) { new (mem) O(); }
+  static void make_value(void *mem, const T &v) { new (mem) O(v); }
+  static O &assign_value(O *s, const T &v)
+  {
+    *s = v;
+    return *s;
+  }
+  static bool has_value(const O *s) { return s->has_value(); }
+  static bool empty(const O *s)
+  {
+    if (s->has_value()) return false;
+    if (asIScriptContext *c = asGetActiveContext()) c->SetException("empty optional");
+    return true;
+  }
+  static T &value(O *s) { return empty(s) ? not_called<T &>() : **s; }
+  static const T &cvalue(const O *s) { return empty(s) ? not_called<const T &>() : **s; }
+  static T value_or(const O *s, const T &d) { return s->has_value() ? **s : d; }
+  static void reset(O *s) { s->reset(); }
+  static bool equals(const O *s, const O &o) { return *s == o; }
+  static bool equals_value(const O *s, const T &v) { return s->has_value() && **s == v; }
+};
+
+// the optional<T> types nfcasbind registered in an engine (its user data, freed with it), each one once however many
+// namespaces and classes use it: the std::optional<T> (its tag) with its subtype's script type (the subtype's full script
+// name, as a C++ class bound into two script namespaces is two script types)
+template <class O> inline constexpr char optional_tag = 0;
+inline char optional_registry_tag;
+using optional_registry = std::vector<std::pair<const void *, std::string>>;
+inline void free_optional_registry(asIScriptEngine *e)
+{
+  delete static_cast<optional_registry *>(e->GetUserData((asPWORD)&optional_registry_tag));
+}
+inline bool first_registration(asIScriptEngine *e, const void *tag, const std::string &subtype)
+{
+  auto key = (asPWORD)&optional_registry_tag;
+  auto *v = static_cast<optional_registry *>(e->GetUserData(key));
+  if (!v) {
+    v = new optional_registry;
+    e->SetUserData(v, key);
+    e->SetEngineUserDataCleanupCallback(&free_optional_registry, key);
+  }
+  for (const auto &p : *v)
+    if (p.first == tag && p.second == subtype) return false;
+  v->push_back({tag, subtype});
+  return true;
+}
+
+// the default namespace set to ns (from the global one), for the duration of a registration
+struct at_namespace {
+  asIScriptEngine *e;
+  std::string prev;
+  at_namespace(asIScriptEngine *e, const std::string &ns) : e(e), prev(e->GetDefaultNamespace()) { e->SetDefaultNamespace(ns.c_str()); }
+  ~at_namespace() { e->SetDefaultNamespace(prev.c_str()); }
+};
+
+// the script type optional<T> of the std::optional<T> O, once per engine and subtype (first_registration): the template and
+// the specialization in the global namespace (the engine registers a specialization in its template's namespace only), the
+// subtype named there in full (`optional<geo::Point>`: a template argument is looked up from the namespace of the
+// declaration; declarations elsewhere spell it as array<T>'s, `optional<Point>` from geo); a class or enum outside the bound
+// namespace in the current default namespace, where it was registered
+template <class O> void bind_optional(asIScriptEngine *e, counter &c)
+{
+  using T = typename O::value_type;
+  using F = optional_fns<O>;
+  static constexpr const char *marked = cstr(base_type(^^T)); // (with type_name's namespace marks)
+  constexpr bool named = (is_class_type(dealias(^^T)) || is_enum_type(dealias(^^T))) && !in_std(dealias(^^T));
+  std::string t = qualify(marked).s, cur = e->GetDefaultNamespace();
+  int depth = 0;
+  bool qualified = false;
+  for (char ch : t) {
+    depth += ch == '<' ? 1 : ch == '>' ? -1 : 0;
+    if (depth == 0 && ch == ':') qualified = true;
+  }
+  if (named && !qualified && !cur.empty()) t = cur + "::" + t;
+  if (!first_registration(e, &optional_tag<O>, named ? t : std::string())) return;
+  at_namespace global(e, "");
+  c.failed += bind_script_template<O>(e);
+  std::string o = "optional<" + t + ">";
+  const char *n = o.c_str();
+  specializing = true;
+  int id = e->RegisterObjectType(n, (int)sizeof(O), asOBJ_VALUE | asOBJ_APP_CLASS_CDAK);
+  specializing = false;
+  c(id);
+  if (id < 0) return;
+  type_infos<O>::set(e, e->GetTypeInfoById(id)); // (a dictionary value's type id)
+  auto beh = [&](asEBehaviours b, const std::string &d, fn_ref f) { c(e->RegisterObjectBehaviour(n, b, d.c_str(), f.ptr, f.conv)); };
+  auto method = [&](const std::string &d, fn_ref f) { c(e->RegisterObjectMethod(n, d.c_str(), f.ptr, f.conv)); };
+  beh(asBEHAVE_CONSTRUCT, "void f()", fn<conv::objfirst, &F::make>());
+  beh(asBEHAVE_CONSTRUCT, "void f(const " + t + " &in)", fn<conv::objfirst, &F::make_value>());
+  beh(asBEHAVE_CONSTRUCT, "void f(const " + o + " &in)", fn<conv::objfirst, &copy_construct<O>>());
+  beh(asBEHAVE_DESTRUCT, "void f()", fn<conv::objfirst, &destruct<O>>());
+  if constexpr (std::is_copy_assignable_v<O>) {
+    method(o + " &opAssign(const " + o + " &in)", fn<conv::objfirst, &assign<O>>());
+    method(o + " &opAssign(const " + t + " &in)", fn<conv::objfirst, &F::assign_value>());
+  }
+  method("bool has_value() const", fn<conv::objfirst, &F::has_value>());
+  method(t + " &value()", fn<conv::objfirst, &F::value>());
+  method("const " + t + " &value() const", fn<conv::objfirst, &F::cvalue>());
+  method(t + " value_or(const " + t + " &in) const", fn<conv::objfirst, &F::value_or>());
+  method("void reset()", fn<conv::objfirst, &F::reset>());
+  if constexpr (requires(const T &a) { { a == a } -> std::convertible_to<bool>; }) {
+    method("bool opEquals(const " + o + " &in) const", fn<conv::objfirst, &F::equals>());
+    method("bool opEquals(const " + t + " &in) const", fn<conv::objfirst, &F::equals_value>());
+  }
+}
+
+// The std::optional<T> of value types the declarations use, each registered (bind_optional) before them: the type t, or what
+// it holds (a container's elements, a std::function's parameters and result), added to v once each, an optional of an
+// optional after the inner one
+consteval void optionals_in_type(info t, std::vector<info> &v)
+{
+  t = dealias(remove_cv(remove_reference(t)));
+  if (!is_class_type(t)) return;
+  if (optional_value(t) != info{}) {
+    if (optional_subtype(t).empty()) return;
+    optionals_in_type(optional_value(t), v);
+    for (info o : v)
+      if (o == t) return;
+    v.push_back(t);
+  } else if (vector_element(t) != info{}) {
+    optionals_in_type(vector_element(t), v);
+  } else if (int k = container_kind(t); k >= 1 && k <= 3) {
+    optionals_in_type(container_element(t), v);
+  } else if (is_callback(t)) {
+    optionals_in_type(callback_ret(t), v);
+    for (info a : callback_params(t)) optionals_in_type(a, v);
+  }
+}
+consteval void optionals_in_function(info f, std::vector<info> &v)
+{
+  for (info p : parameters_of(f)) optionals_in_type(type_of(p), v);
+  if (!is_constructor(f) && !is_destructor(f)) optionals_in_type(return_type_of(f), v);
+}
+// of the members of the class t that bind_members registers (its classes' too)
+consteval void optionals_in_class(info t, std::vector<info> &v)
+{
+  for (info m : all_members(t)) {
+    if (is_type(m)) {
+      if (nested_type(t, m) && is_class_type(m)) optionals_in_class(m, v);
+    } else if (is_function(m)) {
+      if (is_public(m) && !skipped(m) && !is_template(m) && !is_deleted(m)) optionals_in_function(m, v);
+    } else if (is_nonstatic_data_member(m)) {
+      if (is_public(m) && !skipped(m)) optionals_in_type(type_of(m), v);
+    }
+  }
+}
+consteval std::vector<info> class_optionals(info t)
+{
+  std::vector<info> v;
+  optionals_in_class(t, v);
+  return v;
+}
 } // namespace detail
 
 // (a class; an instance of a script template as a specialization of it)
@@ -2866,9 +3113,11 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
   using namespace detail;
   counter c;
   static constexpr const char *tname = cstr(class_name(self<T>()));
-  // (an instance of a script template has no namespace of its name: no nested types, no static member functions)
+  // (an instance of a script template has no namespace of its name: no nested types; its static member functions go in the
+  // namespace of its alias)
   static constexpr bool instance = script_template_instance(self<T>());
   if constexpr (instance && tname[0] == '\0') return 0;
+  static constexpr const char *static_namespace = instance ? cstr(instance_alias_name(self<T>())) : tname;
   static constexpr int kind = type_kind(self<T>());
   static constexpr bool pod = (type_flags<T>() & asOBJ_POD) != 0;
 
@@ -2984,12 +3233,11 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
         static constexpr const char *d = cstr(declaration(m, script_name(m), false, 0));
         if (needs_unsafe(m) && !unsafe_refs(e)) return; // (T * to a value type: `T &inout`)
         if constexpr (d[0] != '\0') {
-          if constexpr (is_static_member(m) && instance) {
-            // (left out: no namespace "Stack<int>")
-          } else if constexpr (is_static_member(m)) {
+          if constexpr (is_static_member(m)) {
             // a static member function is a global function in the class's namespace (Vec2::unit_x()), under the
-            // engine's current default namespace
-            in_namespace ns(e, tname);
+            // engine's current default namespace; an instance's in the namespace of its alias (IntBox::make(5): there is
+            // no namespace "Box<int>")
+            in_namespace ns(e, static_namespace);
             bind_funcdefs<m>(e, c);
             if constexpr (needs_conversion(m)) c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&conv_call<&[:m:]>::call))));
             else c(e->RegisterGlobalFunction(qualify(d), NFCASBIND_FN(cdecl_, (&[:m:]))));
@@ -3062,8 +3310,12 @@ template <class T> int detail::bind_class_members(asIScriptEngine *e)
 
 template <class T> int bind_members(asIScriptEngine *e)
 {
-  if constexpr (detail::is_interface(detail::self<T>())) return detail::bind_interface_members<T>(e);
-  else return detail::bind_class_members<T>(e);
+  // the optional<T> types the members use, first (once per engine)
+  detail::counter c;
+  template for (constexpr std::meta::info o : std::define_static_array(detail::class_optionals(detail::self<T>())))
+    detail::bind_optional<typename[:o:]>(e, c);
+  if constexpr (detail::is_interface(detail::self<T>())) return c.failed + detail::bind_interface_members<T>(e);
+  else return c.failed + detail::bind_class_members<T>(e);
 }
 
 template <class T> int bind_type(asIScriptEngine *e) { return bind_type_name<T>(e) + bind_members<T>(e); }
@@ -3119,6 +3371,45 @@ consteval std::vector<info> bound_instances(info ns)
   return v;
 }
 
+// the std::optional<T> types of value types that the namespace ns (and its namespaces) uses in what it binds: its functions,
+// variables, classes and script template instances (an instance's template arguments too: `Box<optional<int>>`)
+consteval void optionals_in_namespace(info ns, std::vector<info> &v)
+{
+  for (info t : bound_instances(ns)) {
+    for (info a : template_arguments_of(t)) optionals_in_type(a, v);
+    optionals_in_class(t, v);
+  }
+  for (info m : namespace_members(ns)) {
+    if (is_type(m)) {
+      if (has_identifier(m) && !skipped(m) && is_class_type(m) && is_complete_type(m) && !is_proxy(m)) optionals_in_class(m, v);
+    } else if (is_function(m)) {
+      if (!skipped(m) && !is_template(m) && !is_deleted(m)) optionals_in_function(m, v);
+    } else if (is_variable(m)) {
+      if (!skipped(m) && !is_template(m) && has_identifier(m)) optionals_in_type(type_of(m), v);
+    } else if (child_namespace(m)) {
+      optionals_in_namespace(m, v);
+    }
+  }
+}
+// whether the subtype of the std::optional o is (an optional of) a script template's instance
+consteval bool optional_of_instance(info o)
+{
+  for (info a = optional_value(o);; a = optional_value(a)) {
+    if (script_template_instance(a)) return true;
+    if (optional_value(a) == info{}) return false;
+  }
+}
+// those of the optionals ns uses whose subtypes are instances (after the instances, late true), or the others (before the
+// instances, which may have them as subtypes, late false)
+consteval std::vector<info> namespace_optionals(info ns, bool late)
+{
+  std::vector<info> v, r;
+  optionals_in_namespace(ns, v);
+  for (info o : v)
+    if (optional_of_instance(o) == late) r.push_back(o);
+  return r;
+}
+
 // then the instances of its script templates (after all names: a subtype may be any class of the namespaces), in its
 // namespaces too
 template <info NS> void bind_namespace_instances(asIScriptEngine *e, counter &c)
@@ -3171,7 +3462,10 @@ template <std::meta::info NS> int bind_namespace(asIScriptEngine *e)
   root = {path, e->GetDefaultNamespace()};
   // names first, so that members can use any class of the namespaces
   bind_namespace_names<NS>(e, c);
+  // then the optional<T> types its declarations use (after the names: their subtypes), an instance's after the instances
+  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, false))) bind_optional<typename[:o:]>(e, c);
   bind_namespace_instances<NS>(e, c);
+  template for (constexpr info o : std::define_static_array(namespace_optionals(NS, true))) bind_optional<typename[:o:]>(e, c);
   bind_namespace_members<NS>(e, c);
   root = prev;
   return c.failed;
