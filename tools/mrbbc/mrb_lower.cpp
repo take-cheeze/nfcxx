@@ -2627,7 +2627,8 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     }
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
     const std::string name = sym_at(irep, w.args.at(1), w.pc);
-    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils") return "";
+    if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Base64" && name != "SecureRandom")
+      return "";
     if (sh.const_names.count(name) != 0) return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
@@ -2642,8 +2643,20 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
 // (15: a splat). The other forms of these names (File.basename of one argument, File.read, exist?, ...) are lowered
 // elsewhere, and a name not here is a run-time refusal (mrbbc_send_unknown_const, NoMethodError for a name CRuby's class
 // does not have either).
-bool host_class_method(const std::string &cls, const std::string &name, unsigned n) {
+bool host_class_method(const std::string &cls, const std::string &name, unsigned n, unsigned k) {
   const bool any = n >= 1;  // one or more paths, or a splat
+  if (cls == "Base64") {
+    return (k == 0 && n == 1 && (name == "encode64" || name == "strict_encode64" || name == "decode64" ||
+                                 name == "strict_decode64" || name == "urlsafe_decode64")) ||
+           (k <= 1 && n == 1 && name == "urlsafe_encode64");
+  }
+  if (cls == "SecureRandom") {
+    return (k == 0 && n <= 1 && (name == "hex" || name == "random_bytes" || name == "base64" || name == "random_number")) ||
+           (k == 0 && n <= 2 && name == "urlsafe_base64") ||
+           (k <= 1 && n <= 1 && name == "alphanumeric") ||
+           (k == 0 && n == 0 && name == "uuid");
+  }
+  if (k != 0) return false;
   if (cls == "File") {
     return (name == "dirname" && (n == 1 || n == 2)) || (name == "basename" && n == 2) || name == "join" ||
            (name == "split" && n == 1) || ((name == "expand_path" || name == "absolute_path") && (n == 1 || n == 2)) ||
@@ -2910,12 +2923,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool dispatch = sh.defined.count(name) != 0 || native;
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
   // arguments' conversions run no program code (a path is a String), so there is no unwind check.
-  if (!dispatch && !has_blk && k == 0 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
-      host_class_method(sh.host_const_recv, name, n)) {
+  if (!dispatch && !has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
+      host_class_method(sh.host_const_recv, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     sh.shadow.insert(name);
-    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    if (k == 0) {
+      c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
+             symbol_data(sh, name) + "\"))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+             c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
+    }
     return;
   }
   if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {

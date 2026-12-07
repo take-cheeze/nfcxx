@@ -13788,6 +13788,12 @@ static int host_constant(MV *dst, const char *name) {
     *dst = host_args;
     return 1;
   }
+  if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0) {
+    name = strcmp(name, "Base64") == 0 ? "Base64" : "SecureRandom";
+    set_obj(dst, MRBBC_CLS, host_class(name));
+    cls_of(dst)->is_module = 1;
+    return 1;
+  }
   if (strcmp(name, "File") != 0 && strcmp(name, "IO") != 0 && strcmp(name, "Dir") != 0 && strcmp(name, "FileUtils") != 0)
     return 0;
 #if MRBBC_LIBUV
@@ -14963,11 +14969,323 @@ void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
 /* The class methods of File, Dir and FileUtils that the lowering sends here (mrb_lower.cpp, host_class_method): argv[0] is
  * the receiver, argv[1..argc] the arguments. The receiver is the constant itself (the lowering saw it), unless the
  * constant has been reassigned: any other receiver is NoMethodError. */
+/* ---- Base64 and SecureRandom (CRuby stdlib) ---- */
+static const MStr *b64_str_arg(const MV *v) {
+  char msg[128];
+  if (tag_of(v) == MRBBC_STR) return str_of(v);
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
+  mrbbc_raise("TypeError", msg);
+}
+
+static MV b64_encode(const char *p, long len, int urlsafe, int wrap60, int padding) {
+  static const char std_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static const char url_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const char *tbl = urlsafe ? url_tbl : std_tbl;
+  Buf b = BUF_INIT;
+  long i = 0, col = 0;
+  MV res;
+  while (i < len) {
+    long avail = len - i;
+    uint32_t o0 = (unsigned char)p[i];
+    uint32_t o1 = avail > 1 ? (unsigned char)p[i + 1] : 0;
+    uint32_t o2 = avail > 2 ? (unsigned char)p[i + 2] : 0;
+    uint32_t tri = (o0 << 16) | (o1 << 8) | o2;
+    char out4[4];
+    int nout = 4, j;
+    out4[0] = tbl[(tri >> 18) & 0x3f];
+    out4[1] = tbl[(tri >> 12) & 0x3f];
+    out4[2] = avail > 1 ? tbl[(tri >> 6) & 0x3f] : '=';
+    out4[3] = avail > 2 ? tbl[tri & 0x3f] : '=';
+    if (!padding) {
+      if (avail == 1) nout = 2;
+      else if (avail == 2) nout = 3;
+    }
+    for (j = 0; j < nout; j++) {
+      buf_char(&b, out4[j]);
+      if (wrap60 && ++col == 60) {
+        buf_char(&b, '\n');
+        col = 0;
+      }
+    }
+    i += 3;
+  }
+  if (wrap60 && len > 0 && col > 0) buf_char(&b, '\n');
+  res = new_str_enc(MRBBC_ENC_USASCII, b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+  return res;
+}
+
+static int b64_val(unsigned char c, int urlsafe) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+' || (urlsafe && c == '-')) return 62;
+  if (c == '/' || (urlsafe && c == '_')) return 63;
+  return -1;
+}
+
+static MV b64_decode(const char *p, long len, int mode) {
+  /* mode 0: decode64 (lenient), mode 1: strict_decode64, mode 2: urlsafe_decode64 */
+  Buf b = BUF_INIT;
+  MV res;
+  if (mode == 0) {
+    uint32_t acc = 0;
+    int bits = 0;
+    long i;
+    for (i = 0; i < len; i++) {
+      unsigned char c = (unsigned char)p[i];
+      int v;
+      if (c == '=') break;
+      v = b64_val(c, 0);
+      if (v < 0) continue;
+      acc = (acc << 6) | (uint32_t)v;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        buf_char(&b, (char)((acc >> bits) & 0xff));
+      }
+    }
+  } else {
+    long i = 0, pad = 0;
+    long effective_len = len;
+    if (mode == 2 && (len % 4) != 0) {
+      if ((len % 4) == 1) mrbbc_raise("ArgumentError", "invalid base64");
+      /* check if any '=' already present when unpadded */
+      for (i = 0; i < len; i++) {
+        if (p[i] == '=') mrbbc_raise("ArgumentError", "invalid base64");
+      }
+      effective_len = len + (4 - (len % 4));
+    } else if ((len % 4) != 0) {
+      mrbbc_raise("ArgumentError", "invalid base64");
+    }
+    if (len > 0) {
+      if (p[len - 1] == '=') pad++;
+      if (len > 1 && p[len - 2] == '=') pad++;
+    }
+    for (i = 0; i < len - pad; i++) {
+      if (b64_val((unsigned char)p[i], mode == 2) < 0) {
+        buf_release(&b);
+        mrbbc_raise("ArgumentError", "invalid base64");
+      }
+    }
+    for (i = 0; i < effective_len; i += 4) {
+      int v0 = b64_val((unsigned char)p[i], mode == 2);
+      int v1 = b64_val((unsigned char)p[i + 1], mode == 2);
+      int has2 = (i + 2 < len) && p[i + 2] != '=';
+      int has3 = (i + 3 < len) && p[i + 3] != '=';
+      int v2 = has2 ? b64_val((unsigned char)p[i + 2], mode == 2) : 0;
+      int v3 = has3 ? b64_val((unsigned char)p[i + 3], mode == 2) : 0;
+      uint32_t tri = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) | ((uint32_t)v2 << 6) | (uint32_t)v3;
+      buf_char(&b, (char)((tri >> 16) & 0xff));
+      if (has2) buf_char(&b, (char)((tri >> 8) & 0xff));
+      if (has3) buf_char(&b, (char)(tri & 0xff));
+    }
+  }
+  res = new_str_enc(MRBBC_ENC_BINARY, b.p ? b.p : "", (long)b.n);
+  buf_release(&b);
+  return res;
+}
+
+static void sr_fill_bytes(unsigned char *buf, size_t n) {
+  size_t got = 0;
+#if defined(__unix__) || defined(__APPLE__)
+  FILE *f = fopen("/dev/urandom", "rb");
+  if (f != NULL) {
+    got = fread(buf, 1, n, f);
+    fclose(f);
+  }
+#endif
+  while (got < n) {
+    uint32_t r = (uint32_t)rand();
+    buf[got++] = (unsigned char)(r ^ (r >> 8));
+  }
+}
+
+static long sr_len_arg(const MV *args, long argc) {
+  int64_t n;
+  if (argc == 0 || tag_of(&args[0]) == MRBBC_NIL) return 16;
+  if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+  n = int_of(&args[0]);
+  if (n < 0) mrbbc_raise("ArgumentError", "negative string size (or size too big)");
+  return (long)n;
+}
+
+static void sr_alphanumeric(MV *dst, long n, const MV *chars_arg) {
+  static const char dflt[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const char *pool_bytes = dflt;
+  long pool_len = 62, i;
+  Buf out = BUF_INIT;
+  MV *ary_items = NULL;
+  if (chars_arg != NULL && tag_of(chars_arg) != MRBBC_NIL) {
+    if (tag_of(chars_arg) == MRBBC_ARY) {
+      ary_items = ary_of(chars_arg)->items;
+      pool_len = ary_of(chars_arg)->len;
+      if (pool_len == 0) mrbbc_raise("ArgumentError", "chars is empty");
+    } else if (tag_of(chars_arg) == MRBBC_STR) {
+      pool_bytes = str_of(chars_arg)->p;
+      pool_len = str_of(chars_arg)->len;
+      if (pool_len == 0) mrbbc_raise("ArgumentError", "chars is empty");
+    } else {
+      mrbbc_raise("TypeError", "no implicit conversion into Array");
+    }
+  }
+  for (i = 0; i < n; i++) {
+    uint64_t r = 0;
+    sr_fill_bytes((unsigned char *)&r, sizeof r);
+    long idx = (long)(r % (uint64_t)pool_len);
+    if (ary_items != NULL) {
+      const MStr *s = b64_str_arg(&ary_items[idx]);
+      buf_put(&out, s->p, (size_t)s->len);
+    } else {
+      buf_char(&out, pool_bytes[idx]);
+    }
+  }
+  *dst = new_str_enc(MRBBC_ENC_USASCII, out.p ? out.p : "", (long)out.n);
+  buf_release(&out);
+}
+
+static void sr_random_number(MV *dst, const MV *args, long argc) {
+  uint64_t r = 0;
+  sr_fill_bytes((unsigned char *)&r, sizeof r);
+  if (argc == 0 || tag_of(&args[0]) == MRBBC_NIL) {
+    double f = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    *dst = flt_value(f);
+    return;
+  }
+  if (tag_of(&args[0]) == MRBBC_INT) {
+    int64_t n = int_of(&args[0]);
+    if (n <= 0) {
+      double f = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+      *dst = flt_value(f);
+    } else {
+      *dst = int_value((int64_t)(r % (uint64_t)n));
+    }
+    return;
+  }
+  if (tag_of(&args[0]) == MRBBC_FLT) {
+    double max = flt_of(&args[0]);
+    double f = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    *dst = flt_value(max > 0.0 ? f * max : f);
+    return;
+  }
+  if (tag_of(&args[0]) == MRBBC_RANGE) {
+    const MRange *rng = (const MRange *)ptr_of(&args[0]);
+    if (tag_of(&rng->first) == MRBBC_INT && tag_of(&rng->last) == MRBBC_INT) {
+      int64_t lo = int_of(&rng->first), hi = int_of(&rng->last) - (rng->exclude ? 1 : 0);
+      if (hi < lo) mrbbc_raise("ArgumentError", "invalid argument");
+      *dst = int_value(lo + (int64_t)(r % (uint64_t)(hi - lo + 1)));
+      return;
+    }
+  }
+  mrbbc_raise("NotImplementedError", "SecureRandom.random_number of this argument is not lowered yet");
+}
+
+static void sr_dispatch(MV *dst, const MV *recv, const MV *args, long argc, const MV *kw_key, const MV *kw_val, const char *name) {
+  if (strcmp(name, "random_bytes") == 0) {
+    long n = sr_len_arg(args, argc);
+    unsigned char *buf = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+    if (n > 0 && buf == NULL) mrbbc_raise("NoMemoryError", "out of memory");
+    if (n > 0) sr_fill_bytes(buf, (size_t)n);
+    *dst = new_str_enc(MRBBC_ENC_BINARY, buf ? (const char *)buf : "", n);
+    free(buf);
+  } else if (strcmp(name, "hex") == 0) {
+    static const char hex[] = "0123456789abcdef";
+    long n = sr_len_arg(args, argc), i;
+    unsigned char *buf = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+    char *out = n > 0 ? (char *)malloc((size_t)(2 * n)) : NULL;
+    if (n > 0 && (buf == NULL || out == NULL)) { free(buf); free(out); mrbbc_raise("NoMemoryError", "out of memory"); }
+    if (n > 0) sr_fill_bytes(buf, (size_t)n);
+    for (i = 0; i < n; i++) {
+      out[2 * i] = hex[buf[i] >> 4];
+      out[2 * i + 1] = hex[buf[i] & 0xf];
+    }
+    *dst = new_str_enc(MRBBC_ENC_USASCII, out ? out : "", 2 * n);
+    free(buf);
+    free(out);
+  } else if (strcmp(name, "base64") == 0) {
+    long n = sr_len_arg(args, argc);
+    unsigned char *buf = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+    if (n > 0 && buf == NULL) mrbbc_raise("NoMemoryError", "out of memory");
+    if (n > 0) sr_fill_bytes(buf, (size_t)n);
+    *dst = b64_encode(buf ? (const char *)buf : "", n, 0, 0, 1);
+    free(buf);
+  } else if (strcmp(name, "urlsafe_base64") == 0) {
+    long n = sr_len_arg(args, argc);
+    int padding = argc > 1 && tag_of(&args[1]) != MRBBC_NIL && tag_of(&args[1]) != MRBBC_FALSE;
+    unsigned char *buf = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+    if (n > 0 && buf == NULL) mrbbc_raise("NoMemoryError", "out of memory");
+    if (n > 0) sr_fill_bytes(buf, (size_t)n);
+    *dst = b64_encode(buf ? (const char *)buf : "", n, 1, 0, padding);
+    free(buf);
+  } else if (strcmp(name, "alphanumeric") == 0) {
+    long n = sr_len_arg(args, argc);
+    const MV *chars_arg = NULL;
+    if (kw_key != NULL) {
+      if (tag_of(kw_key) != MRBBC_SYM || strcmp(sym_of(kw_key), "chars") != 0)
+        mrbbc_raise("ArgumentError", "unknown keyword");
+      chars_arg = kw_val;
+    }
+    sr_alphanumeric(dst, n, chars_arg);
+  } else if (strcmp(name, "uuid") == 0) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char b[16];
+    char out[36];
+    int p = 0, i;
+    sr_fill_bytes(b, 16);
+    b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
+    b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
+    for (i = 0; i < 16; i++) {
+      if (i == 4 || i == 6 || i == 8 || i == 10) out[p++] = '-';
+      out[p++] = hex[b[i] >> 4];
+      out[p++] = hex[b[i] & 0xf];
+    }
+    *dst = new_str_enc(MRBBC_ENC_USASCII, out, 36);
+  } else if (strcmp(name, "random_number") == 0) {
+    sr_random_number(dst, args, argc);
+  } else {
+    no_method(name, recv);
+  }
+}
+
+void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, const MV *kw_val, const char *name) {
+  const MV *recv = &argv[0], *args = &argv[1];
+  const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
+  if (strcmp(cls, "Base64") == 0 && strcmp(name, "urlsafe_encode64") == 0) {
+    const MStr *s = b64_str_arg(&args[0]);
+    int padding = 1;
+    if (tag_of(kw_key) != MRBBC_SYM || strcmp(sym_of(kw_key), "padding") != 0)
+      mrbbc_raise("ArgumentError", "unknown keyword");
+    padding = tag_of(kw_val) != MRBBC_NIL && tag_of(kw_val) != MRBBC_FALSE;
+    *dst = b64_encode(s->p, s->len, 1, 0, padding);
+    return;
+  }
+  if (strcmp(cls, "SecureRandom") == 0) {
+    sr_dispatch(dst, recv, args, argc, kw_key, kw_val, name);
+    return;
+  }
+  no_method(name, recv);
+}
+
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   const MV *recv = &argv[0], *args = &argv[1];
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
   MV roots[3];
   MrbbcGCFrame frame;
+  if (strcmp(cls, "Base64") == 0) {
+    const MStr *s = b64_str_arg(&args[0]);
+    if (strcmp(name, "encode64") == 0) *dst = b64_encode(s->p, s->len, 0, 1, 1);
+    else if (strcmp(name, "strict_encode64") == 0) *dst = b64_encode(s->p, s->len, 0, 0, 1);
+    else if (strcmp(name, "urlsafe_encode64") == 0) *dst = b64_encode(s->p, s->len, 1, 0, 1);
+    else if (strcmp(name, "decode64") == 0) *dst = b64_decode(s->p, s->len, 0);
+    else if (strcmp(name, "strict_decode64") == 0) *dst = b64_decode(s->p, s->len, 1);
+    else if (strcmp(name, "urlsafe_decode64") == 0) *dst = b64_decode(s->p, s->len, 2);
+    else no_method(name, recv);
+    return;
+  }
+  if (strcmp(cls, "SecureRandom") == 0) {
+    sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   roots[0] = *recv;
   if (strcmp(cls, "File") == 0) {

@@ -507,8 +507,12 @@ Kernel `warn` (`enum_discourse_more.rb`, `rterr/each_cons_zero.rb` and `rterr/ea
 census refusals drop from 14024 in 4740 functions to 14017 in 4738 functions (mruby core 625 to 623, CRuby core 1974 to
 1969, mrbbc's own 625 to 623), clearing `lib/release_utils/version.rb`'s `drop_while`,
 `lib/upcoming_changes/status_report.rb`'s `each_cons(2)`, `lib/html_to_markdown.rb`'s `slice_when` and `chunk`,
-`lib/service/base/try_step.rb`'s `chunk` and `lib/stylesheet/watcher.rb`'s `warn`. Left of the section's names that are
-core: `grapheme_clusters` (4, Unicode segmentation), `__dir__` and `sleep` without an argument.
+`lib/service/base/try_step.rb`'s `chunk` and `lib/stylesheet/watcher.rb`'s `warn`.
+Also lowered: `Base64` (`encode64`, `strict_encode64`, `urlsafe_encode64` with optional `padding:`, `decode64`,
+`strict_decode64`, `urlsafe_decode64`; 26 sites in Discourse `lib/`) and `SecureRandom` (`random_bytes`, `hex`, `base64`,
+`urlsafe_base64`, `alphanumeric` with optional `chars:`, `uuid`, `random_number`; 45 sites in Discourse `lib/`),
+verified by `base64.rb`, `securerandom.rb`, `rterr/base64_invalid.rb` and `rterr/securerandom_negative.rb`.
+Left of the section's names that are core: `grapheme_clusters` (4, Unicode segmentation), `__dir__` and `sleep` without an argument.
 
 ### Discourse boot discovery
 

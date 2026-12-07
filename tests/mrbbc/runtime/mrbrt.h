@@ -244,10 +244,9 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
-/* argv[0].name(argv[1..argc]) of File, Dir or FileUtils itself (the lowering's host_class_method names): File's path methods
- * (dirname, basename with a suffix, join, split, expand_path, absolute_path, absolute_path?), and with MRBBC_LIBUV=1 the
- * file system's (File.size, delete, rename, chmod, readlines, Dir.entries, glob, mkdir, FileUtils.mkdir_p, rm_rf, ...). */
+/* argv[0].name(argv[1..argc]) of File, Dir, FileUtils, Base64 or SecureRandom itself (the lowering's host_class_method names). */
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
+void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, const MV *kw_val, const char *name);
 /* URI (CRuby's uri library): Kernel#URI (argv[0] self, argv[1] the argument), and the URI builtins by name (argv[0] the
  * receiver, argv[1..argc] the arguments): URI.parse and the module's methods, URI::DEFAULT_PARSER's, a URI's readers and
  * setters */
