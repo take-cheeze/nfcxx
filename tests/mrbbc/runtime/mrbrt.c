@@ -1724,8 +1724,9 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
-  /* an exception's builtin message and to_s (a module prepended to its singleton class, or a subclass, overriding them) */
-  if (tag_of(self) == MRBBC_OBJ && exception_class(obj_of(self)->cls) && (strcmp(name, "message") == 0 || strcmp(name, "to_s") == 0)) {
+  /* an exception's builtin initialize, message and to_s (a module prepended to its singleton class, or a subclass, overriding them) */
+  if (tag_of(self) == MRBBC_OBJ && exception_class(obj_of(self)->cls) &&
+      (strcmp(name, "initialize") == 0 || strcmp(name, "message") == 0 || strcmp(name, "to_s") == 0)) {
     super_builtin_name = name;
     return -1;
   }
@@ -1882,6 +1883,36 @@ static const char *type_text(const MV *v);
 
 static int exception_class(MClass *c);
 
+static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
+  MClass *c;
+  long given = argc + (kw == 1);
+  MV roots[2];
+  MrbbcGCFrame frame;
+  for (c = obj_of(obj)->cls; c != NULL; c = c->super) {
+    if (c == builtin_cls(BC_NAME_ERROR) || c == builtin_cls(BC_SYSTEM_CALL_ERROR))
+      mrbbc_raise("NotImplementedError", "specialized exception initializer is not lowered yet");
+  }
+  if (given > 1) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (given == 1 && tag_of(arg) != MRBBC_STR && tag_of(arg) != MRBBC_NIL)
+    mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = *obj;
+  if (given == 0) {
+    const char *name = obj_of(obj)->cls->name;
+    mrbbc_str_new(&roots[1], name, (long)strlen(name));
+  } else if (tag_of(arg) == MRBBC_NIL) {
+    mrbbc_str_new(&roots[1], "", 0);
+  } else {
+    roots[1] = *arg;
+  }
+  mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
   MDef *d;
   if (tag_of(obj) == MRBBC_STR) {
@@ -1933,33 +1964,7 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     return -1;
   }
   if (exception_class(obj_of(obj)->cls)) {
-    MClass *c;
-    long given = argc + (kw == 1);
-    MV roots[2];
-    MrbbcGCFrame frame;
-    for (c = obj_of(obj)->cls; c != NULL; c = c->super) {
-      if (c == builtin_cls(BC_NAME_ERROR) || c == builtin_cls(BC_SYSTEM_CALL_ERROR))
-        mrbbc_raise("NotImplementedError", "specialized exception initializer is not lowered yet");
-    }
-    if (given > 1) {
-      char msg[128];
-      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    if (given == 1 && tag_of(&obj[1]) != MRBBC_STR && tag_of(&obj[1]) != MRBBC_NIL)
-      mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
-    mrbbc_gc_enter(&frame, roots, 2);
-    roots[0] = *obj;
-    if (given == 0) {
-      const char *name = obj_of(obj)->cls->name;
-      mrbbc_str_new(&roots[1], name, (long)strlen(name));
-    } else if (tag_of(&obj[1]) == MRBBC_NIL) {
-      mrbbc_str_new(&roots[1], "", 0);
-    } else {
-      roots[1] = obj[1];
-    }
-    mrbbc_setiv(&roots[0], "mesg", &roots[1]);
-    mrbbc_gc_leave(&frame);
+    exception_init(obj, &obj[1], argc, kw);
     return -1;
   }
   if (obj_of(obj)->cls->is_struct) {
@@ -12753,6 +12758,11 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   super_builtin_name = NULL;
   if (name == NULL) {
     *dst = nil_value();
+    return;
+  }
+  if (strcmp(name, "initialize") == 0) {
+    exception_init(&argv[0], &argv[1], argc, kw);
+    *dst = argv[0];
     return;
   }
   if (argc + (kw == 1) != ((strcmp(name, "==") == 0 || strcmp(name, "eql?") == 0) ? 1 : 0)) {

@@ -12,6 +12,7 @@
     "gaps.rb": "ed1c8a390273400ed037ab963354dde4bd4a63d910e5ee76562af4091e1146a7",
     "text_cleaner.rb": "e73dc8243165796b620773e7e41316d54e56923155a6e4b6cfbbeee3b93ccdc4",
     "browser_detection.rb": "0dd7936ace2d89809cc8bfad827276231261783df8bb9c103f5ca7f6c79e3d38",
-    "content_buffer.rb": "d8e1411f3b473b1a6b980ebdebd90a8ae73e53a93269c47141da89c7d6e3dd6a"
+    "content_buffer.rb": "d8e1411f3b473b1a6b980ebdebd90a8ae73e53a93269c47141da89c7d6e3dd6a",
+    "onpdiff.rb": "c91371f9ecb3e59b615640ff16e8335ff4b37fb4e52ce82e44f612c282c67800"
   }
 }
