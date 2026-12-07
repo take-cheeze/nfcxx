@@ -1314,11 +1314,15 @@ static void remap_slots(std::vector<Op> &ops, const std::vector<long> &color) {
   }
 }
 
-// Slots whose every definition is a scalar (see the use in lower_fun): constants, comparisons, constructor tags,
-// and copies of such slots. Params are excluded.
+// Shape tests the typed IR makes redundant (a projection or tag of a non-constructor): off unless
+// LEAN_PATHB_PROJ_CHECK asks for them back (the runtime helpers then panic as before).
+static const bool g_shape_checks = std::getenv("LEAN_PATHB_PROJ_CHECK") != nullptr;
+
 // Per fun index: every return hands back a scalar (set by compute_ret_small; empty means unknown).
 static std::vector<char> g_ret_small;
 
+// Slots whose every definition is a scalar (see the use in lower_fun): constants, comparisons, constructor tags,
+// calls of funs that return only scalars, bounds tests, and copies of such slots. Params are excluded.
 static std::vector<char> compute_always_small(const Fun &f, long nloc) {
   std::vector<char> always_small(nloc > 0 ? (std::size_t)nloc : 1, 0);
   {
@@ -1733,6 +1737,16 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // A comparison read at once by the switch after it: the switch branches on the comparison's bool (an if) rather
   // than matching the tagged word stored for the slot.
   std::map<const Op *, std::string> fused_bool;
+  // Within one straight run of ops: the bool register of a slot a fast comparison just set, and the value of a slot
+  // a constant just set. A comparison of such a slot with the constant 1 (true) is that bool again.
+  std::map<long, std::string> bool_of;
+  std::map<long, long> const_of;
+  // Transparent labels (Fun::transparent_labels): the pending projections every edge into each carries. They must
+  // agree; the label then starts from them instead of a flush.
+  std::map<long, std::pair<std::map<long, std::vector<std::pair<long, long>>>, std::map<long, long>>> tl_state;
+  auto transparent = [&](const Op &x) {
+    return (x.kind == Op::Kind::Goto || x.kind == Op::Kind::Label) && f.transparent_labels.count(x.a) > 0;
+  };
   const bool fuse_on = !std::getenv("LEAN_PATHB_NOFUSE");
   std::set<int> tok_live;
   const bool reuse_on = !std::getenv("LEAN_PATHB_NOREUSE");
@@ -1904,9 +1918,31 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     emit_rc(tmp, di, true, reg);
     b << tmp.str();
   };
+  bool_of.clear();
+  const_of.clear();
   for (std::size_t idx = 0; idx < ops.size(); ++idx) {
   const Op &o = ops[idx];
   if (o.dst >= 0 && o.dst < nloc) isctor[(std::size_t)o.dst] = 0;  // over-clears (Inc/Dec): harmless
+  {
+    // The facts hold in one straight run: forget them at control flow (and after a branch, whose arms set their
+    // own), and for every slot this op writes.
+    auto ctl = [](const Op &x) {
+      return x.kind == Op::Kind::Label || x.kind == Op::Kind::Goto || x.kind == Op::Kind::Return ||
+             x.kind == Op::Kind::If || x.kind == Op::Kind::Switch || x.kind == Op::Kind::Loop ||
+             x.kind == Op::Kind::Break || x.kind == Op::Kind::Continue;
+    };
+    if (ctl(o) || (idx > 0 && ctl(ops[idx - 1]))) {
+      bool_of.clear();
+      const_of.clear();
+    } else {
+      SlotSet dd;
+      op_defs(o, dd);
+      for (long x : dd) {
+        bool_of.erase(x);
+        const_of.erase(x);
+      }
+    }
+  }
   // The previous op's dying slots are released before this op (a block ends in a terminator, so the
   // last op never needs this). A self tail call releases its own dying slots before its jump. A label is only
   // reached by its gotos (the op before it is a terminator), so nothing is released in front of it.
@@ -1918,7 +1954,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   }
   if (!pend_of.empty()) {
     // Pending projections (see pend): emit the deferred incs this op needs first.
-    const bool flush = o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto || o.kind == Op::Kind::Return ||
+    const bool flush = ((o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto) && !transparent(o)) ||
+                       o.kind == Op::Kind::Return ||
                        o.kind == Op::Kind::Loop || o.kind == Op::Kind::Break || o.kind == Op::Kind::Continue ||
                        ((o.kind == Op::Kind::If || o.kind == Op::Kind::Switch) && !terminal_op(o)) ||
                        (o.kind == Op::Kind::Call && self_tail_call(o, ops)) || o.kind == Op::Kind::Inc ||
@@ -1964,6 +2001,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // Scalar word (n << 1) | 1 for Nat, Bool and Unit alike (Unit and false are 0, true is 1).
       if (o.value < 0 || o.value > (long)((1L << 62) - 1)) refuse("constant wider than 62 bits not lowered yet");
       out << "  (store long " << p << " (const long " << ((o.value << 1) | 1L) << "))\n";
+      const_of[o.dst] = o.value;
       if (o.dst < nloc) {  // Nat, Bool and Unit constants are all scalar words
         small[(std::size_t)o.dst] = 1;
         if (lloc_shadow) {
@@ -1993,9 +2031,20 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           // One side is a known scalar (a literal, a comparison result): a Nat equals it exactly when the words are
           // equal, since bignums are normalized above the scalar range and so never equal one. Two known scalars
           // order as their payloads do, so `<` compares the tagged words. No guard, no helper.
-          const std::string c = reg(), x = reg(), y = reg(), z = reg();
-          out << "  (let " << c << " bool (" << (o.kind == Op::Kind::Eq ? "eq" : "lt.s") << " long " << wa << " "
-              << wb << "))\n";
+          std::string c = reg();
+          const std::string x = reg(), y = reg(), z = reg();
+          auto fwd = [&](long flag, long other) {
+            auto bi = bool_of.find(flag);
+            auto ci = const_of.find(other);
+            return bi != bool_of.end() && ci != const_of.end() && ci->second == 1 ? bi->second : std::string();
+          };
+          std::string same = o.kind == Op::Kind::Eq && fuse_on ? fwd(o.a, o.b) : std::string();
+          if (same.empty() && o.kind == Op::Kind::Eq && fuse_on) same = fwd(o.b, o.a);
+          if (!same.empty()) c = same;  // flag == true is the flag
+          else
+            out << "  (let " << c << " bool (" << (o.kind == Op::Kind::Eq ? "eq" : "lt.s") << " long " << wa << " "
+                << wb << "))\n";
+          if (fuse_on) bool_of[o.dst] = c;
           out << "  (let " << x << " long (iconv long " << c << "))\n";
           out << "  (let " << y << " long (wadd long " << x << " " << x << "))\n";
           out << "  (let " << z << " long (or long " << y << " (const long 1)))\n";
@@ -2098,13 +2147,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Call && self_tail_call(o, ops)) {
-      // Self tail call (the call's result is returned at once): stage the new arguments in argv (unless
-      // unchanged or borrowed), release the old parameters, move the staged values into the parameter slots,
-      // and jump back to ltail. Dying non-param args used once are moved without inc/dec.
-      std::string av = reg();
-      out << "  (let " << av << " (ptr (struct \"LO\")) $\"argv\")\n";
+      // Self tail call (the call's result is returned at once): load the new arguments (unless unchanged or
+      // borrowed), release the old parameters, store the loaded values into the parameter slots, and jump back to
+      // ltail. Dying non-param args used once are moved without inc/dec.
+      // The new arguments are loaded into registers first (a parallel assignment), so the staging needs no memory.
+      std::vector<std::string> nw(o.args.size());
       std::vector<char> move_arg(o.args.size(), 0);
-      // Parameter slots whose value moved into the staging area (cleared there): nothing to release below.
+      // Parameter slots whose value moved into a new argument (cleared there): nothing to release below.
       std::vector<char> param_moved(f.params.size(), 0);
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         if (o.args[i] == (long)i || is_borrowed((long)i)) continue;
@@ -2117,30 +2166,30 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           for (long x : o.args) uses += x == a;
           if (uses == 1) move_arg[i] = 1;
         }
-        std::string src = reg(), dst = reg();
+        std::string src = reg(), w = reg();
         locp(a, src);
-        out << "  (let " << dst << " (ptr (struct \"LO\")) (offset " << av << " " << i * kLoBytes << "))\n";
-        out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+        out << "  (let " << w << " long (load long " << src << "))\n";
+        nw[i] = w;
         if (move_arg[i] && a < (long)f.params.size()) {
           std::string t = reg();
           out << "  (let " << t << " (ptr long) (offset " << src << " 0))\n";
           out << "  (store long " << t << " (const long 0))\n";
           param_moved[(std::size_t)a] = 1;
         }
-        if (!move_arg[i] && !a_small) emit_rc(out, dst, true, reg, true);
+        if (!move_arg[i] && !a_small) emit_rc_val(out, w, true, reg, true);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
-        if (o.args[i] == (long)i || is_borrowed((long)i) || param_moved[i]) continue;
+        // A parameter known to hold nothing or a scalar (moved out, released, or cleared) has nothing to drop.
+        if (o.args[i] == (long)i || is_borrowed((long)i) || param_moved[i] || small[i]) continue;
         std::string p = reg();
         locp((long)i, p);
         emit_rc(out, p, false, reg);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         if (o.args[i] == (long)i || is_borrowed((long)i)) continue;
-        std::string src = reg(), dst = reg();
-        out << "  (let " << src << " (ptr (struct \"LO\")) (offset " << av << " " << i * kLoBytes << "))\n";
+        std::string dst = reg();
         locp((long)i, dst);
-        out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+        out << "  (store long " << dst << " " << nw[i] << ")\n";
       }
       if (rc_live) {
         // Params were released by the overwrite loop above; the other arg slots die here.
@@ -2543,7 +2592,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << heap << " bool (eq long " << lo << " (const long 0)))\n";
         out << "  (let " << nz << " bool (ne long " << ws << " (const long 0)))\n";
         out << "  (let " << h2 << " bool (and bool " << heap << " " << nz << "))\n";
-        out << "  (if " << h2 << " (then\n";
+        // Typed IR passes a String (a heap Str) and a Char (a scalar): only the count, the room and ASCII-ness need
+        // a test, unless LEAN_PATHB_PROJ_CHECK asks for the shape tests too.
+        if (g_shape_checks) out << "  (if " << h2 << " (then\n";
         const std::string b = reg(), rc = reg(), kp = reg(), kd = reg(), kk = reg(), lp = reg(), len = reg(),
                           cpp = reg(), cap = reg(), l2 = reg(), c1 = reg(), c2 = reg(), c3 = reg(), c4 = reg(),
                           c5 = reg(), a1 = reg(), a2 = reg(), a3 = reg(), a4 = reg();
@@ -2565,10 +2616,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << wl << " long (and long " << wc << " (const long 1)))\n";
         out << "  (let " << c4 << " bool (ne long " << wl << " (const long 0)))\n";
         out << "  (let " << c5 << " bool (lt.u long " << wc << " (const long 257)))\n";
-        out << "  (let " << a1 << " bool (and bool " << c1 << " " << c2 << "))\n";
-        out << "  (let " << a2 << " bool (and bool " << c3 << " " << c4 << "))\n";
-        out << "  (let " << a3 << " bool (and bool " << a1 << " " << a2 << "))\n";
-        out << "  (let " << a4 << " bool (and bool " << a3 << " " << c5 << "))\n";
+        if (g_shape_checks) {
+          out << "  (let " << a1 << " bool (and bool " << c1 << " " << c2 << "))\n";
+          out << "  (let " << a2 << " bool (and bool " << c3 << " " << c4 << "))\n";
+          out << "  (let " << a3 << " bool (and bool " << a1 << " " << a2 << "))\n";
+          out << "  (let " << a4 << " bool (and bool " << a3 << " " << c5 << "))\n";
+        } else {
+          out << "  (let " << a1 << " bool (and bool " << c1 << " " << c3 << "))\n";
+          out << "  (let " << a4 << " bool (and bool " << a1 << " " << c5 << "))\n";
+        }
         out << "  (if " << a4 << " (then\n";
         const std::string cv = reg(), ch = reg(), bp = reg(), bp1 = reg(), off = reg(), off1 = reg(),
                           ia = reg();
@@ -2587,9 +2643,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  ) (else\n";
         emit_generic();
         out << "  ))\n";
-        out << "  ) (else\n";
-        emit_generic();
-        out << "  ))\n";
+        if (g_shape_checks) {
+          out << "  ) (else\n";
+          emit_generic();
+          out << "  ))\n";
+        }
       } else {
         emit_generic();
       }
@@ -2769,6 +2827,21 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         tb << "  (let " << tg << " long (and long " << tp << " (const long 4294967295)))\n";
         const std::string bw = emit_box(tb, reg, tg);
         tb << "  (store long " << dst << " " << bw << ")\n";
+        if (!g_shape_checks) {
+          // Typed IR takes the tag only of a constructor (the runtime helper panics on anything else): a scalar is
+          // its own tag word, a heap value is a constructor cell with the tag in its header, as in Lean's C code.
+          const std::string pq = reg(), kq = reg(), hq = reg(), tq = reg(), gq = reg();
+          std::ostringstream hb;
+          hb << "  (let " << pq << " (ptr long) (i2p (ptr long) " << sw << "))\n";
+          hb << "  (let " << kq << " (ptr long) (offset " << pq << " 8))\n";
+          hb << "  (let " << hq << " long (load long " << kq << "))\n";
+          hb << "  (let " << tq << " long (cshr long " << hq << " (const long 32)))\n";
+          hb << "  (let " << gq << " long (and long " << tq << " (const long 4294967295)))\n";
+          const std::string bq = emit_box(hb, reg, gq);
+          hb << "  (store long " << dst << " " << bq << ")\n";
+          out << "  (if " << odd << " (then\n  (store long " << dst << " " << sw << ")\n  ) (else\n" << hb.str()
+              << "  ))\n";
+        } else {
         out << "  (if " << odd << " (then\n  (store long " << dst << " " << sw << ")\n  ) (else\n";
         out << "  (let " << nz << " bool (ne long " << sw << " (const long 0)))\n";
         out << "  (if " << nz << " (then\n";
@@ -2781,6 +2854,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (if " << okc << " (then\n" << tb.str() << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ))\n";
+        }
       }
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
@@ -2938,7 +3012,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         av = emit_unbox(out, reg, wv);
       }
       out << "  (switch " << av << " (body";
-      const std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
+      std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
+      // A match on a constructor tag (ctag just before): a projection in any arm reads a constructor in well-typed
+      // IR (a nullary arm has no projection), so the arms skip the shape test, as Lean's own C code does.
+      if (idx > 0 && ops[idx - 1].kind == Op::Kind::Ctag && ops[idx - 1].dst == o.a && ops[idx - 1].a != o.a &&
+          ops[idx - 1].a >= 0 && ops[idx - 1].a < nloc && !g_shape_checks)
+        isctor_in[(std::size_t)ops[idx - 1].a] = 1;
       const auto pend_in = pend;
       const auto pend_of_in = pend_of;
       for (const auto &c : o.cases) {
@@ -2983,6 +3062,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "))\n";
       if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Goto) {
+      if (transparent(o)) {
+        auto st = std::make_pair(pend, pend_of);
+        auto it = tl_state.find(o.a);
+        if (it == tl_state.end()) tl_state[o.a] = st;
+        else if (it->second != st) refuse("pending projections differ on the edges of an inlined label in " + f.name);
+      }
       out << "  (goto \"l" << o.a << "\")\n";
       // What is known at the goto holds at the label (nothing runs between them): the label keeps the facts true
       // on every edge into it.
@@ -2993,6 +3078,16 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Label) {
       out << "  (label \"l" << o.a << "\")\n";
+      if (transparent(o)) {
+        auto it = tl_state.find(o.a);
+        const bool falls_in = idx > 0 && !terminal_op(ops[idx - 1]);
+        if (it != tl_state.end()) {
+          if (falls_in && (it->second.first != pend || it->second.second != pend_of))
+            refuse("pending projections differ on the edges of an inlined label in " + f.name);
+          pend = it->second.first;
+          pend_of = it->second.second;
+        }
+      }
       // Every goto to it already emitted (forward jumps only) and its facts recorded: keep their meet, with the
       // fall-through edge's when the op before can fall through. Otherwise forget everything.
       auto it = label_small.find(o.a);
@@ -3688,8 +3783,152 @@ static void fuse_get_opt(std::vector<Op> &ops, const std::map<long, long> &menti
   }
 }
 
+// A pure decision tree: an unboxed fun made only of constants, comparisons, copies and branches on them, writing no
+// parameter. Its call can be inlined without touching anything the caller counts.
+static bool pure_tree(const Fun &f) {
+  if (!f.unboxed || f.ops.empty()) return false;
+  const long P = (long)f.params.size();
+  std::size_t n = 0;
+  bool ok = true;
+  std::function<void(const std::vector<Op> &)> walk = [&](const std::vector<Op> &ops) {
+    for (const Op &o : ops) {
+      ++n;
+      switch (o.kind) {
+        case Op::Kind::Const: case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Copy: case Op::Kind::Switch:
+        case Op::Kind::Label: case Op::Kind::Goto: case Op::Kind::Return: case Op::Kind::Unreachable:
+          break;
+        default:
+          ok = false;
+      }
+      SlotSet d;
+      op_defs(o, d);
+      for (long x : d)
+        if (x < P) ok = false;
+      if (!o.default_ops.empty() || !o.then_ops.empty() || !o.else_ops.empty() || !o.body_ops.empty()) {
+        if (o.kind != Op::Kind::Switch) ok = false;
+        walk(o.default_ops);
+      }
+      for (const auto &c : o.cases) walk(c.second);
+    }
+  };
+  walk(f.ops);
+  return ok && n <= 48;
+}
+
+// The callee's ops for one call site: params read the call's args, locals move to base.., labels to fresh ids, and
+// each return copies into dst and jumps to join.
+static void remap_pure(std::vector<Op> &ops, long P, const std::vector<long> &args, long base,
+                       std::map<long, long> &lab, long &next_label, long dst, long join) {
+  auto sl = [&](long x) { return x < P ? args[(std::size_t)x] : base + x; };
+  auto lb = [&](long l) {
+    auto it = lab.find(l);
+    if (it != lab.end()) return it->second;
+    return lab[l] = next_label++;
+  };
+  std::vector<Op> out;
+  for (Op o : ops) {
+    switch (o.kind) {
+      case Op::Kind::Const: o.dst = sl(o.dst); break;
+      case Op::Kind::Eq: case Op::Kind::Lt: o.dst = sl(o.dst); o.a = sl(o.a); o.b = sl(o.b); break;
+      case Op::Kind::Copy: o.dst = sl(o.dst); o.a = sl(o.a); break;
+      case Op::Kind::Switch:
+        o.a = sl(o.a);
+        for (auto &c : o.cases) remap_pure(c.second, P, args, base, lab, next_label, dst, join);
+        remap_pure(o.default_ops, P, args, base, lab, next_label, dst, join);
+        break;
+      case Op::Kind::Label: case Op::Kind::Goto: o.a = lb(o.a); break;
+      case Op::Kind::Return: {
+        Op c;
+        c.kind = Op::Kind::Copy;
+        c.dst = dst;
+        c.a = sl(o.dst);
+        out.push_back(c);
+        Op g;
+        g.kind = Op::Kind::Goto;
+        g.a = join;
+        out.push_back(g);
+        continue;
+      }
+      default: break;
+    }
+    out.push_back(o);
+  }
+  ops = out;
+}
+
+static void uses_defs_all(const std::vector<Op> &ops, SlotSet &u, SlotSet &d) {
+  for (const Op &o : ops) {
+    op_uses(o, u);
+    op_defs(o, d);
+    uses_defs_all(o.then_ops, u, d);
+    uses_defs_all(o.else_ops, u, d);
+    uses_defs_all(o.default_ops, u, d);
+    uses_defs_all(o.body_ops, u, d);
+    uses_defs_all(o.step_ops, u, d);
+    for (const auto &c : o.cases) uses_defs_all(c.second, u, d);
+  }
+}
+
+// Inline calls of pure decision trees (pure_tree) whose arguments are never written after the call. An argument
+// that dies in the inlined code is released on every path before its jump to the join, so the edges into each of
+// its labels agree on what is pending, and the labels can be transparent (lower_fun checks it).
+static void inline_pure(std::vector<Op> &ops, Fun &f, std::size_t self, const std::vector<Fun> &all,
+                        const std::vector<char> &pure, long &next_label) {
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    Op &o = ops[i];
+    inline_pure(o.then_ops, f, self, all, pure, next_label);
+    inline_pure(o.else_ops, f, self, all, pure, next_label);
+    inline_pure(o.default_ops, f, self, all, pure, next_label);
+    inline_pure(o.body_ops, f, self, all, pure, next_label);
+    inline_pure(o.step_ops, f, self, all, pure, next_label);
+    for (auto &c : o.cases) inline_pure(c.second, f, self, all, pure, next_label);
+    if (o.kind != Op::Kind::Call || o.a < 0 || (std::size_t)o.a >= all.size() || (std::size_t)o.a == self ||
+        !pure[(std::size_t)o.a])
+      continue;
+    const Fun &callee = all[(std::size_t)o.a];
+    if (o.args.size() != callee.params.size()) continue;
+    bool ok = o.dst >= 0;
+    SlotSet u, d;
+    std::vector<Op> rest(ops.begin() + (long)i + 1, ops.end());
+    uses_defs_all(rest, u, d);
+    for (long a : o.args)
+      if (a < 0 || d.count(a) || a == o.dst) ok = false;
+    if (!ok) continue;
+    const long base = f.nlocals;
+    f.nlocals += std::max<long>(callee.nlocals, (long)callee.params.size());
+    const long join = next_label++;
+    std::map<long, long> lab;
+    std::vector<Op> body = callee.ops;
+    const long dst = o.dst;
+    const std::vector<long> args = o.args;
+    remap_pure(body, (long)callee.params.size(), args, base, lab, next_label, dst, join);
+    for (const auto &l : lab) f.transparent_labels.insert(l.second);
+    f.transparent_labels.insert(join);
+    Op jl;
+    jl.kind = Op::Kind::Label;
+    jl.a = join;
+    body.push_back(jl);
+    ops.erase(ops.begin() + (long)i);
+    ops.insert(ops.begin() + (long)i, body.begin(), body.end());
+    i += body.size() - 1;
+  }
+}
+
 void inline_small_calls(Lcnf &mod) {
   drop_dead_ops(mod);
+  if (!getenv("LEAN_PATHB_NOINLINE_PURE")) {
+    std::vector<char> pure(mod.fns.size(), 0);
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) pure[k] = pure_tree(mod.fns[k]);
+    const std::vector<Fun> orig = mod.fns;
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      Fun &f = mod.fns[k];
+      if (f.unboxed) continue;
+      long lmax = -1;
+      max_label(f.ops, lmax);
+      long next_label = lmax + 1;
+      inline_pure(f.ops, f, k, orig, pure, next_label);
+    }
+  }
   if (!getenv("LEAN_PATHB_NOFUSE_GETOPT"))
     for (Fun &f : mod.fns) {
       std::map<long, long> m;

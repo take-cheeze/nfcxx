@@ -551,6 +551,28 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   the usual case (every field taken, a pooled cell) as a leaf, and `free_obj` returns closure cells inline. Arrays
   grow to at least 8 slots, and `String.data` skips the UTF-8 decoder for ASCII bytes. `eval_order_calls.ir`:
   3.57G → 2.79G instructions; `thread_local_init.ir`: about 360 → 292 ms (Lean: 209 ms).
-What remains of the gap to Lean AOT on the checker (about 1.4x): freeing (`free_obj`, 15%: the `String.toList` cells,
-one per input byte, about 40 instructions each), the boxed call path, and the generic word-level code for each op
-(every slot lives in memory and every value carries its tag tests).
+- **Scalar results, cell reuse, fused tests, inlined predicates.** A fun whose every return is scalar-only is found
+  module-wide (`compute_ret_small`), so its call results are scalar-only slots too; such a result goes through a
+  scratch slot (`cres`), so the slot's address never escapes and QBE keeps it in a register, and the raw `lr`
+  shadow slots of boxed bodies (never read) are gone. A dying constructor whose fields were all taken hands its cell
+  to the next constructor of its size in the same run of ops (Lean's reset/reuse; `rtok<n>`, checked at run time:
+  rc 1 and the field count; `LEAN_PATHB_NOREUSE=1` turns it off). `arr[i]?` matched at once (`get_opt`, `ctag`,
+  `switch`, `proj`) becomes a bounds test and a get that borrow the array (`fuse_get_opt`): no Option cell, no
+  inc/dec of the array. A comparison read at once by a switch, or a comparison of such a flag with `true`, branches
+  on its bool (`LEAN_PATHB_NOFUSE=1`). Every non-parameter slot is known empty at the loop head, a self tail call
+  stages its arguments in registers and skips releasing an emptied parameter. In a `ctag` switch the arms trust the
+  typed IR: a projection skips the shape test, `ctag` reads the header without checking the kind, and the inline
+  `String.push` tests only the count, the room and ASCII-ness, as Lean's C code does (`LEAN_PATHB_PROJ_CHECK=1`
+  restores the tests). Unboxed funs made only of constants, comparisons, copies and branches (`isSpace`) are
+  inlined at their calls (`inline_pure`; `LEAN_PATHB_NOINLINE_PURE=1`); their labels are transparent: the
+  deferred projections around them stay deferred, and the lowering checks that every edge into such a label
+  carries the same ones (the earlier attempt flushed them at the join). `eval_order_calls.ir`: 2.79G → 1.80G
+  instructions (Lean: 1.58G); `thread_local_init.ir`: 317 → 244 ms (Lean: 229 ms, so about 1.07x). Tried and
+  dropped: freeing an exclusive cell inline when it lies in its class's current page (most freed list cells lie in
+  older pages: more instructions).
+
+What remains of the gap to Lean AOT on the checker: the lowered code of the lexer and parser (`lexAtom`,
+`tokenize`, `lexString`, `parseItems`, `parseExpr`: about 0.6G instructions against Lean's 0.3G; every slot write
+still goes through memory and every value is a tagged word), while the runtime side (allocation, freeing, string
+building) now costs less than Lean's (`lean_dec_ref_cold`, `lean_free_small` and `lean_alloc_small` alone are
+0.58G there).

@@ -37,6 +37,7 @@
 #define NFCXX_LEAN_LEAN_LOWER_HPP
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,9 @@ struct Fun {
   long nlocals = 0;
   bool unboxed = false;  // all params + result are small-Nat: emit leanf_K_ub too
   std::vector<Op> ops;
+  // Labels of an inlined pure callee (and its join): reached only through scalar ops, so the deferred
+  // projections of the code around it stay deferred across them (lower_fun checks every edge agrees).
+  std::set<long> transparent_labels;
 };
 
 struct Lcnf {
