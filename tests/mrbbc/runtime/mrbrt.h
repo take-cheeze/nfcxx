@@ -409,6 +409,9 @@ enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MR
  * prefixes from argv[1..argc-1] (argv[0] is the receiver). dst may alias recv. */
 void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which);
 void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
+void mrbbc_str_any_splat(MV *dst, const MV *recv, const MV *ary, int which);
+void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang);
+void mrbbc_str_codepoints(MV *dst, const MV *recv);
 /* The chomp family (mrbbc_str_chomp; the codes of mrb_lower.cpp): chomp, chomp!, chop and chop! of recv, with the
  * separator arg when n is 1. The no-argument strip/lstrip/rstrip and case mappings, and their bang forms, are
  * mrbbc_str_mut; byteslice, index and rindex (one or two arguments) are mrbbc_str_idx. dst may alias recv. */
@@ -608,6 +611,7 @@ void mrbbc_match_global(MV *dst, int which);
  * answers for a name the program defines (true, as mruby's public top-level defs are) and is an error for any other name,
  * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
+void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
 /* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
 /* prepend of the program modules argv[1..argc] in front of the class or module recv (argv[0]), Module#prepend; dst = recv. */
@@ -759,6 +763,8 @@ void mrbbc_fiber_alive(MV *dst, const MV *recv);
 void mrbbc_array_new_blk(MV *dst, const MV *cls, const MV *count, const MV *blk);
 /* Kernel#Integer(value) or Integer(string, base): argv[0] is self, argv[1] the value, argv[2] the base when given */
 void mrbbc_kernel_integer(MV *dst, MV *argv, long argc);
+void mrbbc_kernel_conv_kw(MV *dst, MV *argv, long argc, const MV *key, const MV *flag, int which);
+void mrbbc_kernel_putc(MV *dst, const MV *arg);
 /* Kernel#Float(value): argv[0] is self, argv[1] the value. A String must be a whole decimal number; an out-of-range
  * value (CRuby warns on stderr) and a NaN or infinity word are not lowered. */
 void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
