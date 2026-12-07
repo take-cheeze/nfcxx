@@ -9,10 +9,17 @@ class A {
         $this->el($o, 'c');
         return $o;
     }
+    public function forward($args) {
+        return spread_receiver($this, ...$args);
+    }
+}
+function spread_receiver($receiver, ...$args) {
+    return get_class($receiver) . ': ' . implode(',', $args);
 }
 function f(&$o, ...$r) { $o .= implode(',', $r); }
 $s = ''; f($s, ...[1, 2]); echo $s, "\n";
 echo (new A)->go([['k' => 1]]), "\n";
+echo (new A)->forward(['x', 'y']), "\n";
 function byval($x, ...$r) { $x[] = 9; return count($x) + count($r); }
 $arr = ['k' => [1, 2]];
 echo byval($arr['k'], ...[1, 2]), "\n";

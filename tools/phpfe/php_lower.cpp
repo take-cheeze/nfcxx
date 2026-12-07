@@ -521,16 +521,21 @@ bool is_php_internal(const std::string &lname) {
   static const std::set<std::string> prelude = {"date_create", "date_create_immutable", "date_create_from_format",
       "date_create_immutable_from_format", "date_diff", "date_format", "date_timestamp_get", "date_interval_format",
       "timezone_open", "timezone_identifiers_list",
+      "finfo_open", "finfo_close", "finfo_file", "finfo_buffer", "finfo_set_flags", "mime_content_type",
       "mysqli_init", "mysqli_report", "mysqli_connect",
       "mysqli_real_connect", "mysqli_connect_errno", "mysqli_connect_error",
       "mysqli_close", "mysqli_query", "mysqli_set_charset",
+      "mysqli_autocommit", "mysqli_begin_transaction", "mysqli_commit",
+      "mysqli_rollback", "mysqli_savepoint", "mysqli_release_savepoint",
       "mysqli_select_db", "mysqli_real_escape_string", "mysqli_character_set_name",
       "mysqli_get_server_info", "mysqli_errno", "mysqli_error",
       "mysqli_sqlstate", "mysqli_affected_rows", "mysqli_insert_id",
       "mysqli_more_results", "mysqli_next_result", "mysqli_store_result", "mysqli_free_result",
       "mysqli_num_fields", "mysqli_num_rows", "mysqli_fetch_array",
       "mysqli_fetch_assoc", "mysqli_fetch_row", "mysqli_fetch_object",
-      "mysqli_fetch_field", "mysqli_fetch_fields",
+      "mysqli_fetch_all", "mysqli_fetch_column", "mysqli_fetch_field_direct",
+      "mysqli_fetch_field", "mysqli_fetch_fields", "mysqli_fetch_lengths",
+      "mysqli_field_tell", "mysqli_data_seek", "mysqli_field_seek",
   };
   return names.count(lname) != 0 && !prelude.count(lname);
 }
@@ -3823,14 +3828,20 @@ class Fn {
 
   // ---------------------------------------------------------------- calls
 
+  static bool is_argument_place(const Value &arg) {
+    if (!is_place(arg)) return false;
+    const Node *node = N(arg);
+    return !node->is("VAR") || node->get("name").k != Value::Str ||
+           (node->str("name") != "this" && node->str("name") != "GLOBALS");
+  }
+
   // The arguments ARGS into the consecutive values from BASE. BYREF (when known) says which are by reference; with CS
   // (a PCall resolved at run time) the runtime says it for each argument that is a variable or an element.
   void args_into(const std::vector<const Value *> &args, int base, int64_t byref, int cs) {
     for (std::size_t i = 0; i < args.size(); ++i) {
       int save = ntmp_cur_;
       const Value &a = *args[i];
-      bool place = is_place(a) && !(is_kind(a, "VAR") && N(a)->get("name").k == Value::Str &&
-                                    (N(a)->str("name") == "this" || N(a)->str("name") == "GLOBALS"));
+      bool place = is_argument_place(a);
       if (cs >= 0 && place) {
         std::string lval = label(), lend = label();
         branch(call_int("phprt_call_byref", {P(cs), c_int(static_cast<long long>(i))}), true, lval);
@@ -3869,7 +3880,7 @@ class Fn {
   // After a call: the argument slots that may hold references are emptied.
   void release_args(const std::vector<const Value *> &args, int base, int64_t byref, bool dynamic) {
     for (std::size_t i = 0; i < args.size(); ++i)
-      if ((dynamic && is_place(*args[i])) || (!dynamic && i < 64 && ((byref >> i) & 1)))
+      if ((dynamic && is_argument_place(*args[i])) || (!dynamic && i < 64 && ((byref >> i) & 1)))
         call("phprt_release", {P(base + static_cast<int>(i))});
   }
 
@@ -3900,7 +3911,7 @@ class Fn {
         pos = -1;
         int v = fresh(N(*a)->get("expr"));
         call("phprt_array_spread", {P(list), P(v)});
-      } else if (pos >= 0 && is_place(*a) && !is_kind(*a, "NAMED_ARG")) {
+      } else if (pos >= 0 && is_argument_place(*a)) {
         std::string lval = label(), ldone = label();
         branch(call_int("phprt_call_byref", {P(cs), c_int(pos)}), true, lval);
         Target tg = target(*a);
