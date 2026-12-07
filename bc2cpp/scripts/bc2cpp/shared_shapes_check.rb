@@ -11,8 +11,8 @@
 #     - each struct's data type names bc2cpp_trivial_ivars_free;
 #     - BC2CPP_SHARED_WRITER=0 and BC2CPP_SHARED_IVARS_FREE=0 give each its own again;
 #     - GUARDED_WRITER_SHARE: a writer whose DECLARED_IVAR_GUARD is its only difference is a macro for an unguarded
-#       one, or one of the same guard condition, under BC2CPP_TRUST_DECLARED alone, and keeps its checked definition
-#       otherwise; BC2CPP_GUARDED_WRITER_SHARE=0 gives it its own in both.
+#       one, or one of the same guard condition, under BC2CPP_TRUST_DECLARED alone, and for its own
+#       checked definition otherwise; BC2CPP_GUARDED_WRITER_SHARE=0 gives it its own in both.
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
 #     - interpreted and compiled runs print the same, through direct calls and by-name sends of the writers;
 #     - the guarded writers too, with and without BC2CPP_TRUST_DECLARED; without it a wrong store still raises the
@@ -163,8 +163,9 @@ check.call('guarded: no #error in the generated code', !guarded.include?('#error
 check.call('guarded: the writers are checked', %w[SgA#@n SgA#@m SgB#@k SgB#@j SgE#@t SgF#@w].all? { |iv| guarded.include?("DECLARED_IVAR_GUARD #{iv} */") })
 check.call('guarded: an Integer-declared writer is a macro for the unguarded one under TRUST_DECLARED alone',
            guarded.include?(trusted_alias('SgA_m', 'SgC_u')) && guarded.include?(trusted_alias('SgB_j', 'SgC_u')))
-check.call('... and keeps its checked definition otherwise',
-           defined_impl?(guarded, 'SgA_m_eq_impl') && defined_impl?(guarded, 'SgC_u_eq_impl'))
+check.call('... and names its checked definition otherwise',
+           guarded.include?("#else\n#define SgA_m_eq_impl(...) SgA_m_eq_guarded_impl(__VA_ARGS__)\n#endif") &&
+             defined_impl?(guarded, 'SgA_m_eq_guarded_impl') && defined_impl?(guarded, 'SgC_u_eq_impl'))
 check.call('guarded writers of another condition share it too',
            guarded.include?(trusted_alias('SgE_t', 'SgC_u')) && guarded.include?(trusted_alias('SgF_w', 'SgC_u')))
 check.call('with no unguarded writer of the shape, a guarded one of the same condition is the representative',

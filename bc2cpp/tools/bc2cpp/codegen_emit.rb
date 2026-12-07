@@ -1083,21 +1083,16 @@ class CodeGen
               else "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}"
               end
       body = writer_impl_body(owner, ivar, type, field)
-      own_def = lambda do
-        own_body = writer_impl_body(owner, ivar, type, "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}")
-        <<~CPP
-          mrb_value #{impl}(mrb_state* M, mrb_value self, mrb_value arg) {
-          #{own_body}}
-
-        CPP
-      end
+      # GUARDED_WRITER_SHARE: the checked writer, which `impl` names unless BC2CPP_TRUST_DECLARED (decl_or_alias).
+      guarded_impl = "#{base}_eq_guarded_impl" if member && shared[:trusted]
       impl_code = if member
                     rep_owner, rep_ivar = shared[:rep]
                     alias_code = "// #{owner}##{ivar}= -- SHARED_WRITER: #{shared[:impl]} stores at the same offset.\n" \
                                  "static_assert(offsetof(#{sname}, #{ivar_field_name(ivar)}) == " \
                                  "offsetof(#{struct_name(rep_owner)}, #{ivar_field_name(rep_ivar)}), \"SHARED_WRITER layout\");\n\n"
-                    # GUARDED_WRITER_SHARE: only an assumption tells this writer from its representative there.
-                    shared[:trusted] ? "#ifdef BC2CPP_TRUST_DECLARED\n#{alias_code}#else\n#{own_def.call}#endif\n" : alias_code
+                    guarded_code = guarded_impl ? "mrb_value #{guarded_impl}(mrb_state* M, mrb_value self, mrb_value arg) {\n" \
+                                               "#{writer_impl_body(owner, ivar, type, "((#{sname}*)DATA_PTR(self))->#{ivar_field_name(ivar)}")}}\n\n" : ''
+                    alias_code + guarded_code
                   else
                     <<~CPP
                       // #{owner}##{ivar}= -- synthesized attr_writer override (@#{ivar} is
@@ -1129,7 +1124,7 @@ class CodeGen
 
       { label: "synth:#{owner}##{ivar}=", owner: owner, name: "#{ivar}=", entry: entry, impl: impl,
         arity: 1, arg_c_types: ['mrb_value'], aspec: 'MRB_ARGS_REQ(1)', code: code, visibility: :public,
-        shared_impl: member ? shared[:impl] : nil, shared_trusted: member && shared[:trusted] }
+        shared_impl: member ? shared[:impl] : nil, guarded_impl: guarded_impl }
     end
   end
 
@@ -1984,8 +1979,11 @@ class CodeGen
     return "#{decl_line(m)};\n" unless m[:shared_impl]
 
     alias_line = "#define #{m[:impl]}(...) #{m[:shared_impl]}(__VA_ARGS__)\n"
-    # GUARDED_WRITER_SHARE: the alias holds only where the guard is an assumption.
-    m[:shared_trusted] ? "#ifdef BC2CPP_TRUST_DECLARED\n#{alias_line}#else\n#{decl_line(m)};\n#endif\n" : alias_line
+    return alias_line unless m[:guarded_impl]
+
+    # GUARDED_WRITER_SHARE: the alias holds only where the guard is an assumption; elsewhere the name is the checked one.
+    "#{decl_line(m.merge(impl: m[:guarded_impl]))};\n#ifdef BC2CPP_TRUST_DECLARED\n#{alias_line}#else\n" \
+      "#define #{m[:impl]}(...) #{m[:guarded_impl]}(__VA_ARGS__)\n#endif\n"
   end
 
   # `m[:arg_c_types]`: each mandatory position's C++ type (mrb_value, or
