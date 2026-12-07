@@ -695,4 +695,249 @@ std::vector<uint8_t> axera_short_unit_encode(const std::vector<uint8_t>& raw) {
   return out;
 }
 
+namespace {
+
+uint16_t read_u16_le(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint16_t>(b[off]) | (static_cast<uint16_t>(b[off + 1]) << 8);
+}
+
+uint32_t read_u32_le(const std::vector<uint8_t>& b, size_t off) {
+  return static_cast<uint32_t>(b[off]) | (static_cast<uint32_t>(b[off + 1]) << 8) |
+         (static_cast<uint32_t>(b[off + 2]) << 16) | (static_cast<uint32_t>(b[off + 3]) << 24);
+}
+
+int32_t read_i32_le(const std::vector<uint8_t>& b, size_t off) {
+  uint32_t u = read_u32_le(b, off);
+  int32_t s = 0;
+  std::memcpy(&s, &u, 4);
+  return s;
+}
+
+bool parse_tables_at(const std::vector<uint8_t>& mc, size_t vec,
+                     std::vector<std::map<int, uint32_t>>& out_tables) {
+  if (vec + 4 > mc.size()) return false;
+  uint32_t n = read_u32_le(mc, vec);
+  if (n < 1 || n > 64 || vec + 4 + 4 * static_cast<size_t>(n) > mc.size()) return false;
+  out_tables.clear();
+  out_tables.reserve(n);
+  for (uint32_t k = 0; k < n; k++) {
+    size_t p = vec + 4 + 4 * static_cast<size_t>(k);
+    uint32_t rel = read_u32_le(mc, p);
+    if (p + rel + 4 > mc.size()) return false;
+    size_t tpos = p + rel;
+    int32_t voff = read_i32_le(mc, tpos);
+    if (voff > static_cast<int32_t>(tpos)) return false;
+    int64_t vt_s = static_cast<int64_t>(tpos) - static_cast<int64_t>(voff);
+    if (vt_s < 0 || static_cast<size_t>(vt_s) + 4 > mc.size()) return false;
+    size_t vt = static_cast<size_t>(vt_s);
+    uint16_t vsz = read_u16_le(mc, vt);
+    uint16_t tsz = read_u16_le(mc, vt + 2);
+    if (vsz < 4 || vt + vsz > mc.size() || tpos + tsz > mc.size()) return false;
+    std::map<int, uint32_t> fields;
+    for (int f = 0; f < (vsz - 4) / 2; f++) {
+      uint16_t foff = read_u16_le(mc, vt + 4 + 2 * static_cast<size_t>(f));
+      if (foff == 0) continue;
+      if (tpos + foff + 2 > mc.size()) return false;
+      if (foff + 4 <= tsz && tpos + foff + 4 <= mc.size())
+        fields[f] = read_u32_le(mc, tpos + foff);
+      else
+        fields[f] = read_u16_le(mc, tpos + foff);
+    }
+    out_tables.push_back(std::move(fields));
+  }
+  return true;
+}
+
+bool tiling_ok(const std::vector<uint8_t>& mc, size_t vec) {
+  std::vector<std::map<int, uint32_t>> tables;
+  if (!parse_tables_at(mc, vec, tables)) return false;
+  uint64_t sum_words = 0;
+  for (const auto& t : tables) {
+    auto it = t.find(2);
+    if (it != t.end()) sum_words += it->second;
+  }
+  size_t pad = vec % 8;
+  if (pad != 0 && pad != 4) return false;
+  if (vec < pad + 8 * sum_words) return false;
+  return true;
+}
+
+size_t find_tail_vector(const std::vector<uint8_t>& mc) {
+  if (mc.size() < 16) throw Error("axera_mcode_parse_manifest: blob too small");
+  // Anchor on 0xa1 0x00 0x40 0x02 or fallback to 297.
+  size_t first_verb = 297;
+  for (size_t i = 0; i + 4 <= mc.size(); i++) {
+    if (mc[i] == 0xA1 && mc[i + 1] == 0x00 && mc[i + 2] == 0x40 && mc[i + 3] == 0x02) {
+      if (i > 0) first_verb = i;
+      break;
+    }
+  }
+  if (first_verb > mc.size()) first_verb = mc.size();
+
+  auto check_candidate = [&](size_t t) -> bool {
+    if (t + 4 > mc.size() - 4) return false;
+    uint32_t n = read_u32_le(mc, t);
+    if (n < 1 || n > 64 || t + 4 + 4 * static_cast<size_t>(n) > mc.size()) return false;
+    uint32_t prev = 0;
+    for (uint32_t k = 0; k < n; k++) {
+      uint32_t off = read_u32_le(mc, t + 4 + 4 * static_cast<size_t>(k));
+      if (off == 0 || off >= 8192 || off < prev) return false;
+      prev = off;
+    }
+    return true;
+  };
+
+  for (size_t o = 0; o + 3 < first_verb; o += 4) {
+    uint64_t t = static_cast<uint64_t>(o) + read_u32_le(mc, o);
+    if (t > first_verb && t < mc.size() - 8 && check_candidate(static_cast<size_t>(t))) {
+      return static_cast<size_t>(t);
+    }
+  }
+  for (size_t o = 0; o + 64 < mc.size(); o += 4) {
+    uint64_t t = static_cast<uint64_t>(o) + read_u32_le(mc, o);
+    if (t > 0 && t < mc.size() - 8 && check_candidate(static_cast<size_t>(t)) &&
+        tiling_ok(mc, static_cast<size_t>(t))) {
+      return static_cast<size_t>(t);
+    }
+  }
+  throw Error("axera_mcode_parse_manifest: no header word points at a tail table vector");
+}
+
+}  // namespace
+
+AxeraMCodeManifest axera_mcode_parse_manifest(const std::vector<uint8_t>& mc) {
+  size_t vec = find_tail_vector(mc);
+  std::vector<std::map<int, uint32_t>> tables;
+  if (!parse_tables_at(mc, vec, tables))
+    throw Error("axera_mcode_parse_manifest: invalid FlatBuffers tail tables");
+  size_t pad = vec % 8;
+  if (pad != 0 && pad != 4)
+    throw Error("axera_mcode_parse_manifest: tail vector is not 4-byte aligned");
+  if (vec < pad) throw Error("axera_mcode_parse_manifest: invalid tail padding");
+  for (size_t i = vec - pad; i < vec; i++) {
+    if (mc[i] != 0) throw Error("axera_mcode_parse_manifest: non-zero tail padding");
+  }
+  uint64_t total_bytes = 0;
+  for (const auto& t : tables) {
+    auto it = t.find(2);
+    total_bytes += 8ULL * (it == t.end() ? 0ULL : it->second);
+  }
+  if (vec - pad < total_bytes)
+    throw Error("axera_mcode_parse_manifest: segment lengths exceed tail vector offset");
+
+  AxeraMCodeManifest m;
+  m.header_bytes = vec - pad - static_cast<size_t>(total_bytes);
+  m.tail_vector = vec;
+  m.tail_padding = pad;
+  size_t pos = m.header_bytes;
+  for (size_t k = tables.size(); k-- > 0;) {
+    const auto& t = tables[k];
+    size_t len = 8ULL * (t.count(2) ? t.at(2) : 0ULL);
+    bool comp = t.count(5) != 0;
+    size_t clen = comp ? t.at(5) : 0;
+    m.segments.push_back(AxeraMCodeSegment{pos, len, comp, clen});
+    pos += len;
+  }
+  return m;
+}
+
+std::vector<std::string> axera_mcode_check_manifest(const std::vector<uint8_t>& mc) {
+  std::vector<std::string> bad;
+  AxeraMCodeManifest m;
+  try {
+    m = axera_mcode_parse_manifest(mc);
+  } catch (const Error& e) {
+    bad.push_back(std::string("tail: ") + e.what());
+    return bad;
+  }
+  if (m.segments.empty()) {
+    bad.push_back("segments: empty manifest");
+    return bad;
+  }
+  size_t end = m.segments.back().offset + m.segments.back().length;
+  if (end != m.tail_vector - m.tail_padding) {
+    bad.push_back("segments: do not tile to tail vector");
+  }
+  for (size_t i = 0; i < m.segments.size(); i++) {
+    const auto& seg = m.segments[i];
+    if (seg.length % 8 != 0) bad.push_back("segment " + std::to_string(i) + ": length not multiple of 8");
+    if (seg.offset < m.header_bytes || seg.offset + seg.length > mc.size()) {
+      bad.push_back("segment " + std::to_string(i) + ": leaves blob");
+      continue;
+    }
+    if (seg.compressed) {
+      if (seg.compressed_len > seg.length) {
+        bad.push_back("segment " + std::to_string(i) + ": compressed_len exceeds segment length");
+        continue;
+      }
+      if (seg.compressed_len < 4 || mc[seg.offset] >= 0x80 ||
+          mc[seg.offset + 1] != 0xA7 || mc[seg.offset + 2] != 0x00 || mc[seg.offset + 3] != 0x00) {
+        bad.push_back("segment " + std::to_string(i) + ": missing compressed a7 00 00 header");
+      }
+      try {
+        std::vector<uint8_t> stream(mc.begin() + static_cast<std::ptrdiff_t>(seg.offset),
+                                    mc.begin() + static_cast<std::ptrdiff_t>(seg.offset + seg.compressed_len));
+        std::vector<uint8_t> raw = axera_short_unit_decode(stream);
+        if (raw.size() % 8 != 0)
+          bad.push_back("segment " + std::to_string(i) + ": decompressed size not multiple of 8");
+      } catch (const Error& e) {
+        bad.push_back("segment " + std::to_string(i) + ": short_unit_decode failed: " + e.what());
+      }
+    } else if (seg.length >= 3) {
+      if (mc[seg.offset] != 0xA7 || mc[seg.offset + 1] != 0x00 || mc[seg.offset + 2] != 0x00) {
+        bad.push_back("segment " + std::to_string(i) + ": missing uncompressed a7 00 00 header");
+      }
+    }
+  }
+  return bad;
+}
+
+AxeraMCodeProgram& AxeraMCodeProgram::verb(uint8_t verb, uint8_t field, uint8_t bank,
+                                           const std::vector<uint8_t>& operand) {
+  if (verb != 0xA1 && verb != 0xA2 && verb != 0xA3 && verb != 0xA7 && verb != 0xA8 && verb != 0xA9)
+    throw Error("AxeraMCodeProgram::verb: unsupported verb");
+  if (operand.size() != 3 && operand.size() != 4)
+    throw Error("AxeraMCodeProgram::verb: operand must be 3 or 4 bytes");
+  std::vector<uint8_t> rec{verb, 0x00, field, bank};
+  rec.insert(rec.end(), operand.begin(), operand.end());
+  bytes_.push_back(std::move(rec));
+  return *this;
+}
+
+AxeraMCodeProgram& AxeraMCodeProgram::short_unit(int prefix_width, const std::vector<uint8_t>& payload,
+                                                 uint8_t tag, uint8_t reg, const std::vector<uint8_t>& extra) {
+  if (prefix_width < 0 || prefix_width > 4)
+    throw Error("AxeraMCodeProgram::short_unit: width must be 0..4");
+  if (payload.size() != static_cast<size_t>(prefix_width) + 1)
+    throw Error("AxeraMCodeProgram::short_unit: payload length must equal width + 1");
+  if (tag == 0x9F && extra.size() != 1)
+    throw Error("AxeraMCodeProgram::short_unit: tag 0x9f requires 1 extra byte");
+  if (tag != 0x9F && !extra.empty())
+    throw Error("AxeraMCodeProgram::short_unit: only tag 0x9f supports extra byte");
+  std::vector<uint8_t> rec;
+  rec.push_back(static_cast<uint8_t>(prefix_width));
+  rec.insert(rec.end(), payload.begin(), payload.end());
+  rec.push_back(tag);
+  rec.push_back(reg);
+  rec.insert(rec.end(), extra.begin(), extra.end());
+  bytes_.push_back(std::move(rec));
+  return *this;
+}
+
+AxeraMCodeProgram& AxeraMCodeProgram::bare(uint8_t tag, uint8_t reg) {
+  bytes_.push_back({tag, reg});
+  return *this;
+}
+
+AxeraMCodeProgram& AxeraMCodeProgram::raw(uint8_t byte) {
+  bytes_.push_back({byte});
+  return *this;
+}
+
+std::vector<uint8_t> AxeraMCodeProgram::encode() const {
+  std::vector<uint8_t> out;
+  for (const auto& rec : bytes_) out.insert(out.end(), rec.begin(), rec.end());
+  return out;
+}
+
 }  // namespace nfcuop
