@@ -10,6 +10,7 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 
 root = File.expand_path('../..', __dir__)
 dir = File.join(root, 'tests/mrbbc/native_kwargs')
@@ -43,10 +44,10 @@ Dir.mktmpdir('mrbbc-native-kwargs') do |work|
                                       "--mrbbc-value=#{value}", File.join(dir, 'app.rb')))
     File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
     File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))
-    run.call(cc, '-std=c99', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1', '-DMRBBC_GC_THRESHOLD=1', *extra,
-             "-I#{onig_inc}", '-c', File.join(rt, 'mrbrt.c'), '-o', "#{base}-rt.o")
+    runtime = MrbbcRuntimeCache.object(cc, 'mrbrt.c', ['-std=c99', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1',
+                                                      '-DMRBBC_GC_THRESHOLD=1', *extra, "-I#{onig_inc}"])
     run.call(cxx, '-std=c++17', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1', *extra, "-I#{onig_inc}",
-             "-I#{File.join(rt, 'mruby_compat')}", File.join(dir, 'driver.cpp'), "#{base}.s", "#{base}-rt.o", onig_lib, '-lm',
+             "-I#{File.join(rt, 'mruby_compat')}", File.join(dir, 'driver.cpp'), "#{base}.s", runtime, onig_lib, '-lm',
              '-o', base)
     out = run.call(base)
     abort "layout #{value}: the output differs from expected.txt:\n#{out}" unless out == expected

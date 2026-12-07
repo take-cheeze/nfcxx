@@ -5,6 +5,7 @@ require 'open3'
 require 'rbconfig'
 require 'shellwords'
 require 'tmpdir'
+require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 
 root = File.expand_path('../..', __dir__)
 onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
@@ -39,19 +40,22 @@ Dir.mktmpdir('mrbbc-call') do |dir|
     File.write("#{path}.ir", ir)
     File.write("#{path}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{path}.ir"))
     File.write("#{path}.s", run.call(qbe, "#{path}.ssa"))
-    rt = File.join(root, 'tests/mrbbc/runtime')
-    run.call(ENV.fetch('CC', 'cc'), '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', "-DMRBBC_VALUE=#{value}",
-             '-DMRBBC_GC_THRESHOLD=1', *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "#{path}.s",
-             File.join(rt, 'mrbrt.c'), File.join(rt, 'mrbrt_call.c'), File.join(root, 'tests/mrbbc/call/driver.c'),
-             "-I#{onig_inc}", onig_lib, '-lm', '-o', path)
+    cc = ENV.fetch('CC', 'cc')
+    cflags = ['-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_THRESHOLD=1',
+              *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}"]
+    # The runtime's objects come from the cache (mrbbc_runtime_cache.rb), shared by both links of this layout.
+    objects = begin
+      %w[mrbrt.c mrbrt_call.c].map { |source| MrbbcRuntimeCache.object(cc, source, cflags) }
+    rescue MrbbcRuntimeCache::Error => e
+      abort e.message
+    end
+    run.call(cc, *cflags, "#{path}.s", *objects, File.join(root, 'tests/mrbbc/call/driver.c'), onig_lib, '-lm', '-o', path)
     output = run.call(path)
     check.call(output.match?(/boxed\/direct call ABI: \d+ checks passed/), "missing runtime checks: #{output}")
     puts "layout #{value}: #{output.strip}"
     values_exe = File.join(dir, "values#{value}")
-    run.call(ENV.fetch('CC', 'cc'), '-std=c99', '-Wall', '-Wextra', '-Werror', '-O2', "-DMRBBC_VALUE=#{value}",
-             '-DMRBBC_GC_THRESHOLD=1', *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "#{path}.s",
-             File.join(rt, 'mrbrt.c'), File.join(rt, 'mrbrt_call.c'), File.join(root, 'tests/mrbbc/call/values_driver.c'),
-             "-I#{onig_inc}", onig_lib, '-lm', '-o', values_exe)
+    run.call(cc, *cflags, "#{path}.s", *objects, File.join(root, 'tests/mrbbc/call/values_driver.c'), onig_lib, '-lm',
+             '-o', values_exe)
     puts "layout #{value}: #{run.call(values_exe).strip}"
   end
   {
