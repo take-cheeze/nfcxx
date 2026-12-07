@@ -517,10 +517,21 @@ bool is_php_internal(const std::string &lname) {
   static const std::set<std::string> names = {
 #include "php_internal_functions.inc"
   };
-  // the functions runtime/date.php defines in PHP are there
+  // These functions are registered by the PHP runtime preludes.
   static const std::set<std::string> prelude = {"date_create", "date_create_immutable", "date_create_from_format",
       "date_create_immutable_from_format", "date_diff", "date_format", "date_timestamp_get", "date_interval_format",
-      "timezone_open", "timezone_identifiers_list"};
+      "timezone_open", "timezone_identifiers_list",
+      "mysqli_init", "mysqli_report", "mysqli_connect",
+      "mysqli_real_connect", "mysqli_connect_errno", "mysqli_connect_error",
+      "mysqli_close", "mysqli_query", "mysqli_set_charset",
+      "mysqli_select_db", "mysqli_real_escape_string", "mysqli_character_set_name",
+      "mysqli_get_server_info", "mysqli_errno", "mysqli_error",
+      "mysqli_sqlstate", "mysqli_affected_rows", "mysqli_insert_id",
+      "mysqli_more_results", "mysqli_next_result", "mysqli_store_result", "mysqli_free_result",
+      "mysqli_num_fields", "mysqli_num_rows", "mysqli_fetch_array",
+      "mysqli_fetch_assoc", "mysqli_fetch_row", "mysqli_fetch_object",
+      "mysqli_fetch_field", "mysqli_fetch_fields",
+  };
   return names.count(lname) != 0 && !prelude.count(lname);
 }
 
