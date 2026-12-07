@@ -1314,8 +1314,15 @@ static void remap_slots(std::vector<Op> &ops, const std::vector<long> &color) {
   }
 }
 
+// Shape tests the typed IR makes redundant (a projection or tag of a non-constructor): off unless
+// LEAN_PATHB_PROJ_CHECK asks for them back (the runtime helpers then panic as before).
+static const bool g_shape_checks = std::getenv("LEAN_PATHB_PROJ_CHECK") != nullptr;
+
+// Per fun index: every return hands back a scalar (set by compute_ret_small; empty means unknown).
+static std::vector<char> g_ret_small;
+
 // Slots whose every definition is a scalar (see the use in lower_fun): constants, comparisons, constructor tags,
-// and copies of such slots. Params are excluded.
+// calls of funs that return only scalars, bounds tests, and copies of such slots. Params are excluded.
 static std::vector<char> compute_always_small(const Fun &f, long nloc) {
   std::vector<char> always_small(nloc > 0 ? (std::size_t)nloc : 1, 0);
   {
@@ -1353,6 +1360,12 @@ static std::vector<char> compute_always_small(const Fun &f, long nloc) {
           case Op::Kind::Copy:
             ok = o.dst == x && o.a >= 0 && o.a < nloc && always_small[(std::size_t)o.a];
             break;
+          case Op::Kind::Call:
+            ok = o.dst == x && o.a >= 0 && (std::size_t)o.a < g_ret_small.size() && g_ret_small[(std::size_t)o.a];
+            break;
+          case Op::Kind::Extern:
+            ok = o.dst == x && o.ext == "leanrt_arr_inbounds";
+            break;
           default:
             break;
         }
@@ -1364,6 +1377,45 @@ static std::vector<char> compute_always_small(const Fun &f, long nloc) {
     }
   }
   return always_small;
+}
+
+static void collect_returns(const std::vector<Op> &ops, std::vector<long> &rets) {
+  for (const Op &o : ops) {
+    if (o.kind == Op::Kind::Return) rets.push_back(o.dst);
+    collect_returns(o.then_ops, rets);
+    collect_returns(o.else_ops, rets);
+    collect_returns(o.default_ops, rets);
+    collect_returns(o.body_ops, rets);
+    collect_returns(o.step_ops, rets);
+    for (const auto &c : o.cases) collect_returns(c.second, rets);
+  }
+}
+
+// Greatest fixpoint: a fun returns only scalars when each return slot is scalar-only, counting calls
+// to such funs as scalar defs (sound by induction on the terminating run).
+static void compute_ret_small(const std::vector<Fun> &fns) {
+  g_ret_small.assign(fns.size(), 0);
+  if (std::getenv("LEAN_PATHB_NORETSMALL")) return;
+  std::vector<std::vector<long>> rets(fns.size());
+  for (std::size_t k = 0; k < fns.size(); ++k) {
+    collect_returns(fns[k].ops, rets[k]);
+    g_ret_small[k] = !rets[k].empty();
+  }
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t k = 0; k < fns.size(); ++k) {
+      if (!g_ret_small[k]) continue;
+      const Fun &f = fns[k];
+      long nloc = std::max<long>(f.nlocals, (long)f.params.size());
+      std::vector<char> sm = compute_always_small(f, nloc);
+      for (long r : rets[k])
+        if (r < 0 || r >= nloc || !sm[(std::size_t)r]) {
+          g_ret_small[k] = 0;
+          changed = true;
+          break;
+        }
+    }
+  }
 }
 
 // The fun with its slots colored, or the fun itself when the liveness scheme does not apply to it.
@@ -1493,10 +1545,21 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // Scratch for dummy values (erased pap captures).
   out << "  (slot \"tmp\" (struct \"LO\") " << kLoBytes << " 8)\n";
   bool use_lloc = f.unboxed || any_ub_callee;
-  if (use_lloc) {
+  // Raw shadows of scalar slots (lr<i>) are never read in a boxed body: an unboxed call's raw result goes through
+  // the one ubres slot and is boxed into its slot at once. LEAN_PATHB_LLOC_SHADOW keeps the old shadow stores.
+  const bool lloc_shadow = use_lloc && std::getenv("LEAN_PATHB_LLOC_SHADOW");
+  if (lloc_shadow) {
     for (long i = 0; i < std::max<long>(nloc, 1); ++i) out << "  (slot \"lr" << i << "\" long 8 8)\n";
   }
+  if (use_lloc) out << "  (slot \"ubres\" long 8 8)\n";
+  // A call whose result is scalar-only lands here and is copied to its slot, so the slot's address never escapes
+  // to the callee (QBE keeps such a slot in a register).
+  out << "  (slot \"cres\" long 8 8)\n";
+  // A raw constructor tag for the switch just after its ctag (raw_tag_switch).
+  out << "  (slot \"rtag\" long 8 8)\n";
   if (f.unboxed) out << "  (slot \"ubret\" long 8 8)\n";
+  // Reuse tokens (one per constructor size): a dying constructor's cell handed to the next constructor of its size.
+  for (int n = 1; n <= 4; ++n) out << "  (slot \"rtok" << n << "\" long 8 8)\n";
   if (max_uargs > 0)
     out << "  (slot \"uargv\" long " << max_uargs * 8 << " 8)\n";
   int next_reg = 3;
@@ -1619,7 +1682,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     for (long s : srcs) {
       if (s == dst) return;
     }
-    if (dst < 0 || dst >= nloc) return;
+    if (dst < 0 || dst >= nloc || small[(std::size_t)dst]) return;
     std::string dp = reg();
     locp(dst, dp);
     emit_rc(out, dp, false, reg);
@@ -1666,6 +1729,32 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   // pending D released first drops nothing (its reference was never counted, X's field still holds it).
   std::map<long, std::vector<std::pair<long, long>>> pend;  // X -> (field index, D)
   std::map<long, long> pend_of;                              // D -> X
+  // Constructor reuse (Lean's reset/reuse): when a split release frees a cell whose every field was kept, and a
+  // constructor of the same size follows in the same straight-line run of ops, the cell goes to that constructor
+  // through rtok<n> (0 when the cell turned out unfit at run time) instead of the free list. reuse_scan names the
+  // ops that follow the release point; reuse_target maps each constructor op that takes a token to its size.
+  const std::vector<Op> *reuse_scan = nullptr;
+  std::size_t reuse_from = 0;
+  std::map<const Op *, int> reuse_target;
+  // A comparison read at once by the switch after it: the switch branches on the comparison's bool (an if) rather
+  // than matching the tagged word stored for the slot.
+  std::map<const Op *, std::string> fused_bool;
+  // A switch on a raw constructor tag (the ctag just before it, when the switch is the tag's last reader): it
+  // compares the raw case values, and the ctag skips boxing the tag.
+  std::set<const Op *> raw_tag_switch;
+  // Within one straight run of ops: the bool register of a slot a fast comparison just set, and the value of a slot
+  // a constant just set. A comparison of such a slot with the constant 1 (true) is that bool again.
+  std::map<long, std::string> bool_of;
+  std::map<long, long> const_of;
+  // Transparent labels (Fun::transparent_labels): the pending projections every edge into each carries. They must
+  // agree; the label then starts from them instead of a flush.
+  std::map<long, std::pair<std::map<long, std::vector<std::pair<long, long>>>, std::map<long, long>>> tl_state;
+  auto transparent = [&](const Op &x) {
+    return (x.kind == Op::Kind::Goto || x.kind == Op::Kind::Label) && f.transparent_labels.count(x.a) > 0;
+  };
+  const bool fuse_on = !std::getenv("LEAN_PATHB_NOFUSE");
+  std::set<int> tok_live;
+  const bool reuse_on = !std::getenv("LEAN_PATHB_NOREUSE");
   auto materialize_d = [&](long d) {
     auto it = pend_of.find(d);
     if (it == pend_of.end()) return;
@@ -1709,8 +1798,43 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     out << "  (let " << cp << " (ptr long) (i2p (ptr long) " << w << "))\n";
     out << "  (let " << rc << " long (load long " << cp << "))\n";
     out << "  (let " << ex << " bool (eq long " << rc << " (const long 1)))\n";
+    int reuse_n = 0;
+    if (reuse_on && reuse_scan) {
+      for (std::size_t j = reuse_from; j < reuse_scan->size(); ++j) {
+        const Op &q = (*reuse_scan)[j];
+        const Op::Kind k = q.kind;
+        if (k == Op::Kind::Label || k == Op::Kind::Goto || k == Op::Kind::Return || k == Op::Kind::Unreachable ||
+            k == Op::Kind::Break || k == Op::Kind::Continue || k == Op::Kind::If || k == Op::Kind::Switch ||
+            k == Op::Kind::Loop || (k == Op::Kind::Call && self_tail_call(q, *reuse_scan)))
+          break;
+        if (k != Op::Kind::Ctor || q.args.empty() || q.args.size() > 4) continue;
+        const int n = (int)q.args.size();
+        if (reuse_target.count(&q) || tok_live.count(n)) continue;
+        if ((keep & ((1L << n) - 1)) != (1L << n) - 1) continue;
+        reuse_n = n;
+        reuse_target[&q] = n;
+        tok_live.insert(n);
+        break;
+      }
+    }
+    if (reuse_n) {
+      // Fit: rc 1 and exactly reuse_n fields (all kept, so nothing inside is dropped). Unfit cells take the
+      // usual free; the token stays 0 and the constructor allocates.
+      std::string hp = reg(), hw = reg(), nf = reg(), nf2 = reg(), fit = reg();
+      out << "  (store long $\"rtok" << reuse_n << "\" (const long 0))\n";
+      out << "  (if " << ex << " (then\n";
+      out << "  (let " << hp << " (ptr long) (offset " << cp << " 8))\n";
+      out << "  (let " << hw << " long (load long " << hp << "))\n";
+      out << "  (let " << nf << " long (cshr long " << hw << " (const long 16)))\n";
+      out << "  (let " << nf2 << " long (and long " << nf << " (const long 65535)))\n";
+      out << "  (let " << fit << " bool (eq long " << nf2 << " (const long " << reuse_n << ")))\n";
+      out << "  (if " << fit << " (then (store long $\"rtok" << reuse_n << "\" " << w
+          << ")) (else (eval (call void &\"leanrt_ctor_free_keep_v\" " << w << " (const long " << keep << ")))))";
+      out << ") (else\n";
+    } else {
     out << "  (if " << ex << " (then (eval (call void &\"leanrt_ctor_free_keep_v\" " << w << " (const long " << keep
         << ")))) (else\n";
+    }
     for (const auto &fd : fds) {
       std::string fp = reg(), fw = reg();
       out << "  (let " << fp << " (ptr long) (offset " << cp << " " << kCtorFields + 8 * fd.first << "))\n";
@@ -1799,18 +1923,44 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
     emit_rc(tmp, di, true, reg);
     b << tmp.str();
   };
+  bool_of.clear();
+  const_of.clear();
   for (std::size_t idx = 0; idx < ops.size(); ++idx) {
   const Op &o = ops[idx];
   if (o.dst >= 0 && o.dst < nloc) isctor[(std::size_t)o.dst] = 0;  // over-clears (Inc/Dec): harmless
+  {
+    // The facts hold in one straight run: forget them at control flow (and after a branch, whose arms set their
+    // own), and for every slot this op writes.
+    auto ctl = [](const Op &x) {
+      return x.kind == Op::Kind::Label || x.kind == Op::Kind::Goto || x.kind == Op::Kind::Return ||
+             x.kind == Op::Kind::If || x.kind == Op::Kind::Switch || x.kind == Op::Kind::Loop ||
+             x.kind == Op::Kind::Break || x.kind == Op::Kind::Continue;
+    };
+    if (ctl(o) || (idx > 0 && ctl(ops[idx - 1]))) {
+      bool_of.clear();
+      const_of.clear();
+    } else {
+      SlotSet dd;
+      op_defs(o, dd);
+      for (long x : dd) {
+        bool_of.erase(x);
+        const_of.erase(x);
+      }
+    }
+  }
   // The previous op's dying slots are released before this op (a block ends in a terminator, so the
   // last op never needs this). A self tail call releases its own dying slots before its jump. A label is only
   // reached by its gotos (the op before it is a terminator), so nothing is released in front of it.
   if (rc_live && idx > 0 && o.kind != Op::Kind::Label && !self_tail_call(ops[idx - 1], ops)) {
+    reuse_scan = &ops;
+    reuse_from = idx;
     release_dying(ops[idx - 1], lin[idx]);
+    reuse_scan = nullptr;
   }
   if (!pend_of.empty()) {
     // Pending projections (see pend): emit the deferred incs this op needs first.
-    const bool flush = o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto || o.kind == Op::Kind::Return ||
+    const bool flush = ((o.kind == Op::Kind::Label || o.kind == Op::Kind::Goto) && !transparent(o)) ||
+                       o.kind == Op::Kind::Return ||
                        o.kind == Op::Kind::Loop || o.kind == Op::Kind::Break || o.kind == Op::Kind::Continue ||
                        ((o.kind == Op::Kind::If || o.kind == Op::Kind::Switch) && !terminal_op(o)) ||
                        (o.kind == Op::Kind::Call && self_tail_call(o, ops)) || o.kind == Op::Kind::Inc ||
@@ -1856,9 +2006,10 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       // Scalar word (n << 1) | 1 for Nat, Bool and Unit alike (Unit and false are 0, true is 1).
       if (o.value < 0 || o.value > (long)((1L << 62) - 1)) refuse("constant wider than 62 bits not lowered yet");
       out << "  (store long " << p << " (const long " << ((o.value << 1) | 1L) << "))\n";
+      const_of[o.dst] = o.value;
       if (o.dst < nloc) {  // Nat, Bool and Unit constants are all scalar words
         small[(std::size_t)o.dst] = 1;
-        if (use_lloc) {
+        if (lloc_shadow) {
           std::string lp = reg();
           llocp(o.dst, lp);
           out << "  (store long " << lp << " (const long " << o.value << "))\n";
@@ -1885,16 +2036,30 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           // One side is a known scalar (a literal, a comparison result): a Nat equals it exactly when the words are
           // equal, since bignums are normalized above the scalar range and so never equal one. Two known scalars
           // order as their payloads do, so `<` compares the tagged words. No guard, no helper.
-          const std::string c = reg(), x = reg(), y = reg(), z = reg();
-          out << "  (let " << c << " bool (" << (o.kind == Op::Kind::Eq ? "eq" : "lt.s") << " long " << wa << " "
-              << wb << "))\n";
+          std::string c = reg();
+          const std::string x = reg(), y = reg(), z = reg();
+          auto fwd = [&](long flag, long other) {
+            auto bi = bool_of.find(flag);
+            auto ci = const_of.find(other);
+            return bi != bool_of.end() && ci != const_of.end() && ci->second == 1 ? bi->second : std::string();
+          };
+          std::string same = o.kind == Op::Kind::Eq && fuse_on ? fwd(o.a, o.b) : std::string();
+          if (same.empty() && o.kind == Op::Kind::Eq && fuse_on) same = fwd(o.b, o.a);
+          if (!same.empty()) c = same;  // flag == true is the flag
+          else
+            out << "  (let " << c << " bool (" << (o.kind == Op::Kind::Eq ? "eq" : "lt.s") << " long " << wa << " "
+                << wb << "))\n";
+          if (fuse_on) bool_of[o.dst] = c;
           out << "  (let " << x << " long (iconv long " << c << "))\n";
           out << "  (let " << y << " long (wadd long " << x << " " << x << "))\n";
           out << "  (let " << z << " long (or long " << y << " (const long 1)))\n";
           out << "  (store long " << dst << " " << z << ")\n";
+          if (fuse_on && idx + 1 < ops.size() &&
+              (ops[idx + 1].kind == Op::Kind::Switch || ops[idx + 1].kind == Op::Kind::If) && ops[idx + 1].a == o.dst)
+            fused_bool[&ops[idx + 1]] = c;
           if (o.dst < nloc) {
             small[(std::size_t)o.dst] = 1;
-            if (use_lloc) {
+            if (lloc_shadow) {
               std::string lp = reg();
               llocp(o.dst, lp);
               out << "  (store long " << lp << " " << x << ")\n";
@@ -1923,7 +2088,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         // Both paths produce a 0/1 scalar: usable as an if condition or ub arg.
         if (o.dst < nloc) {
           small[(std::size_t)o.dst] = 1;
-          if (use_lloc) {
+          if (lloc_shadow) {
             std::string lp = reg(), wv = reg();
             llocp(o.dst, lp);
             out << "  (let " << wv << " long (load long " << dst << "))\n";
@@ -1946,7 +2111,34 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         const std::string wa = reg(), wb = reg(), wr = reg();
         out << "  (let " << wa << " long (load long " << lhs << "))\n";
         out << "  (let " << wb << " long (load long " << rhs << "))\n";
-        if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) {
+        // The other operand a small constant c just set (const_of): work on the tagged word, whose payload is n in
+        // 2n+1 (mod 2^64). Adding 2c carries out of the word exactly when n + c reaches 2^63; subtracting stays at
+        // or above the word 1 (payload 0) exactly when the word exceeds 2c.
+        long kc = -1;
+        if (fuse_on && (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) && const_of.count(o.b) &&
+            const_of[o.b] >= 0 && const_of[o.b] < (1L << 60))
+          kc = const_of[o.b];
+        if (kc > 0) {
+          const std::string lo = reg(), odd = reg(), r = reg(), in = reg(), ok = reg(), res = reg(), slow = reg();
+          out << "  (let " << lo << " long (and long " << wa << " (const long 1)))\n";
+          out << "  (let " << odd << " bool (ne long " << lo << " (const long 0)))\n";
+          out << "  (let " << res << " long (const long 0))\n";
+          if (o.kind == Op::Kind::Add) {
+            out << "  (let " << r << " long (wadd long " << wa << " (const long " << 2 * kc << ")))\n";
+            out << "  (let " << in << " bool (lt.u long " << wa << " " << r << "))\n";
+            out << "  (let " << ok << " bool (and bool " << odd << " " << in << "))\n";
+            out << "  (if " << ok << " (then (set " << res << " " << r << ")) (else (let " << slow
+                << " long (call long &\"leanrt_nat_add_v\" " << wa << " " << wb << ")) (set " << res << " " << slow
+                << ")))\n";
+          } else {
+            out << "  (let " << r << " long (wsub long " << wa << " (const long " << 2 * kc << ")))\n";
+            out << "  (let " << in << " bool (lt.u long (const long " << 2 * kc << ") " << wa << "))\n";
+            out << "  (if " << odd << " (then (if " << in << " (then (set " << res << " " << r << ")) (else (set "
+                << res << " (const long 1))))) (else (let " << slow << " long (call long &\"leanrt_nat_sub_v\" "
+                << wa << " " << wb << ")) (set " << res << " " << slow << ")))\n";
+          }
+          out << "  (store long " << dst << " " << res << ")\n";
+        } else if (o.kind == Op::Kind::Add || o.kind == Op::Kind::Sub) {
           // Inline small-Nat fast path (lean.h does the same): both operands scalars, payloads x = w >> 1 are
           // non-negative and below 2^63. Add overflows past 2^63 exactly when the signed sum is negative;
           // Sub saturates at 0 (a comparison). Anything else takes the runtime helper, which keeps the
@@ -1988,13 +2180,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
     } else if (o.kind == Op::Kind::Call && self_tail_call(o, ops)) {
-      // Self tail call (the call's result is returned at once): stage the new arguments in argv (unless
-      // unchanged or borrowed), release the old parameters, move the staged values into the parameter slots,
-      // and jump back to ltail. Dying non-param args used once are moved without inc/dec.
-      std::string av = reg();
-      out << "  (let " << av << " (ptr (struct \"LO\")) $\"argv\")\n";
+      // Self tail call (the call's result is returned at once): load the new arguments (unless unchanged or
+      // borrowed), release the old parameters, store the loaded values into the parameter slots, and jump back to
+      // ltail. Dying non-param args used once are moved without inc/dec.
+      // The new arguments are loaded into registers first (a parallel assignment), so the staging needs no memory.
+      std::vector<std::string> nw(o.args.size());
       std::vector<char> move_arg(o.args.size(), 0);
-      // Parameter slots whose value moved into the staging area (cleared there): nothing to release below.
+      // Parameter slots whose value moved into a new argument (cleared there): nothing to release below.
       std::vector<char> param_moved(f.params.size(), 0);
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         if (o.args[i] == (long)i || is_borrowed((long)i)) continue;
@@ -2007,30 +2199,30 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           for (long x : o.args) uses += x == a;
           if (uses == 1) move_arg[i] = 1;
         }
-        std::string src = reg(), dst = reg();
+        std::string src = reg(), w = reg();
         locp(a, src);
-        out << "  (let " << dst << " (ptr (struct \"LO\")) (offset " << av << " " << i * kLoBytes << "))\n";
-        out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+        out << "  (let " << w << " long (load long " << src << "))\n";
+        nw[i] = w;
         if (move_arg[i] && a < (long)f.params.size()) {
           std::string t = reg();
           out << "  (let " << t << " (ptr long) (offset " << src << " 0))\n";
           out << "  (store long " << t << " (const long 0))\n";
           param_moved[(std::size_t)a] = 1;
         }
-        if (!move_arg[i] && !a_small) emit_rc(out, dst, true, reg, true);
+        if (!move_arg[i] && !a_small) emit_rc_val(out, w, true, reg, true);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
-        if (o.args[i] == (long)i || is_borrowed((long)i) || param_moved[i]) continue;
+        // A parameter known to hold nothing or a scalar (moved out, released, or cleared) has nothing to drop.
+        if (o.args[i] == (long)i || is_borrowed((long)i) || param_moved[i] || small[i]) continue;
         std::string p = reg();
         locp((long)i, p);
         emit_rc(out, p, false, reg);
       }
       for (std::size_t i = 0; i < o.args.size(); ++i) {
         if (o.args[i] == (long)i || is_borrowed((long)i)) continue;
-        std::string src = reg(), dst = reg();
-        out << "  (let " << src << " (ptr (struct \"LO\")) (offset " << av << " " << i * kLoBytes << "))\n";
+        std::string dst = reg();
         locp((long)i, dst);
-        out << "  (copy " << kLoBytes << " " << dst << " " << src << ")\n";
+        out << "  (store long " << dst << " " << nw[i] << ")\n";
       }
       if (rc_live) {
         // Params were released by the overwrite loop above; the other arg slots die here.
@@ -2072,7 +2264,22 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (a < 0) take_ub = false;
       }
       std::string dst = reg(), argp = reg();
-      locp(o.dst, dst);
+      std::string real_dst;
+      const bool via_cres = o.dst >= 0 && o.dst < nloc && always_small[(std::size_t)o.dst] &&
+                            !std::getenv("LEAN_PATHB_NOCRES");
+      if (via_cres) {
+        real_dst = reg();
+        locp(o.dst, real_dst);
+        out << "  (let " << dst << " (ptr (struct \"LO\")) $\"cres\")\n";
+      } else {
+        locp(o.dst, dst);
+      }
+      auto finish_dst = [&]() {
+        if (!via_cres) return;
+        const std::string v = reg();
+        out << "  (let " << v << " long (load long " << dst << "))\n";
+        out << "  (store long " << real_dst << " " << v << ")\n";
+      };
       bool do_inline = take_ub && can_inline_ub(callee, noinline);
       // Per-site labels for the inline bail/join.
       int lin_id = -1;
@@ -2119,7 +2326,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         // (if allok (then ub-call; if ok materialize else boxed-path) (else boxed-path)).
         // The boxed path is emitted by a helper lambda to avoid duplication.
         std::string ures = reg(), ok = reg(), okb = reg();
-        llocp(o.dst, ures);
+        out << "  (let " << ures << " (ptr long) $\"ubres\")\n";
         // boxedPath emits statements (multi-line form, ends without newline).
         auto boxedPath = [&](const std::string &pad) {
           std::ostringstream b;
@@ -2183,7 +2390,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           out << ") (else (goto \"" << bail << "\")))";
           out << " (label \"" << bail << "\")" << boxedPath(" ");
           out << " (label \"" << join << "\")\n";
-          if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+          finish_dst();
+          if (o.dst < nloc) small[(std::size_t)o.dst] = always_small[(std::size_t)o.dst];
           continue;
         }
         out << "  (if " << allok << " (then";
@@ -2195,7 +2403,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << " " << materialize(" ", uv);
         out << ") (else" << boxedPath(" ") << "))";
         out << ") (else" << boxedPath(" ") << "))\n";
-        if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+        finish_dst();
+        if (o.dst < nloc) small[(std::size_t)o.dst] = always_small[(std::size_t)o.dst];
       } else {
         if (o.args.empty()) {
           // Zero-arg callee: pass the frame base (unused).
@@ -2229,7 +2438,8 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         // Tier dispatch (mirrors nfcast tier_dispatch): count, try the C-tier version,
         // fall back to the generic leanf_F when it reports a guard miss (0).
         emit_tier_dispatch(out, "  ", o.a, dst, argp, reg, ops_tier_eligible(callee.ops));
-        if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+        finish_dst();
+        if (o.dst < nloc) small[(std::size_t)o.dst] = always_small[(std::size_t)o.dst];
       }
     } else if (o.kind == Op::Kind::Return) {
       // Ownership moves to the caller: copy out, inc the returned slot (its new
@@ -2263,7 +2473,18 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         refuse("pap of " + tgt.name + " with more captures than parameters not lowered yet");
       std::string dst = reg();
       locp(o.dst, dst);
-      if (o.args.size() >= 1 && o.args.size() <= 3) {
+      if (o.args.empty() && !std::getenv("LEAN_PATHB_NOSHARED_PAP")) {
+        // No captures: one closure per function, shared by every evaluation (made on first use, with a count
+        // that never reaches zero, as for string literals); applying a shared closure leaves it as it is.
+        const std::string gp = reg(), w = reg(), z = reg(), w2 = reg();
+        out << "  (let " << gp << " (ptr long) (offset @\"leanclo_" << o.a << "\" 0))\n";
+        out << "  (let " << w << " long (load long " << gp << "))\n";
+        out << "  (let " << z << " bool (eq long " << w << " (const long 0)))\n";
+        out << "  (if " << z << " (then (eval (call void &\"leanrt_closure_shared\" " << gp << " (const long " << o.a
+            << ") (const long " << tgt.params.size() << ")))))\n";
+        out << "  (let " << w2 << " long (load long " << gp << "))\n";
+        out << "  (store long " << dst << " " << w2 << ")\n";
+      } else if (o.args.size() >= 1 && o.args.size() <= 3) {
         std::vector<std::string> vals;
         vals.reserve(o.args.size());
         for (std::size_t i = 0; i < o.args.size(); ++i) {
@@ -2338,6 +2559,51 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "  (eval (call void &\"leanrt_apply_own\" " << dst << " " << fnw << " (const long " << o.args.size() << ") "
           << argp << "))\n";
       if (o.dst < nloc) small[(std::size_t)o.dst] = 0;
+    } else if (o.kind == Op::Kind::Extern && (o.ext == "leanrt_arr_inbounds" || o.ext == "leanrt_arr_fget") &&
+               o.args.size() == 2 && o.args[0] >= 0 && o.args[1] >= 0) {
+      // The halves of a fused Array.get? (fuse_get_opt): by-value helpers that borrow both arguments.
+      dec_before_write(o.dst, o.args);
+      std::string dst = reg(), pa = reg(), pi = reg(), wa = reg(), wi = reg(), r = reg();
+      locp(o.dst, dst);
+      locp(o.args[0], pa);
+      locp(o.args[1], pi);
+      out << "  (let " << wa << " long (load long " << pa << "))\n";
+      out << "  (let " << wi << " long (load long " << pi << "))\n";
+      if (g_shape_checks) {
+        out << "  (let " << r << " long (call long &\"" << o.ext << "_v\" " << wa << " " << wi << "))\n";
+      } else if (o.ext == "leanrt_arr_inbounds") {
+        // Inline on the Arr layout (leanrt.h: size at 16, elements at 32): a scalar index below the size.
+        const std::string n = reg(), sp = reg(), sz = reg(), lt = reg(), lo = reg(), odd = reg(), c = reg(), x = reg(),
+                          y = reg();
+        out << "  (let " << n << " long (cshr long " << wi << " (const long 1)))\n";
+        const std::string sa = reg();
+        out << "  (let " << sa << " long (wadd long " << wa << " (const long 16)))\n";
+        out << "  (let " << sp << " (ptr long) (i2p (ptr long) " << sa << "))\n";
+        out << "  (let " << sz << " long (load long " << sp << "))\n";
+        out << "  (let " << lt << " bool (lt.s long " << n << " " << sz << "))\n";
+        out << "  (let " << lo << " long (and long " << wi << " (const long 1)))\n";
+        out << "  (let " << odd << " bool (ne long " << lo << " (const long 0)))\n";
+        out << "  (let " << c << " bool (and bool " << lt << " " << odd << "))\n";
+        out << "  (let " << x << " long (iconv long " << c << "))\n";
+        out << "  (let " << y << " long (wadd long " << x << " " << x << "))\n";
+        out << "  (let " << r << " long (or long " << y << " (const long 1)))\n";
+        if (fuse_on && idx + 1 < ops.size() &&
+            (ops[idx + 1].kind == Op::Kind::Switch || ops[idx + 1].kind == Op::Kind::If) && ops[idx + 1].a == o.dst)
+          fused_bool[&ops[idx + 1]] = c;
+      } else {
+        // The element at an index the bounds test just passed, with a count of its own.
+        const std::string n = reg(), off = reg(), ad = reg(), ep = reg();
+        out << "  (let " << n << " long (cshr long " << wi << " (const long 1)))\n";
+        out << "  (let " << off << " long (wmul long " << n << " (const long 8)))\n";
+        out << "  (let " << ad << " long (wadd long " << wa << " " << off << "))\n";
+        const std::string ea = reg();
+        out << "  (let " << ea << " long (wadd long " << ad << " (const long 32)))\n";
+        out << "  (let " << ep << " (ptr long) (i2p (ptr long) " << ea << "))\n";
+        out << "  (let " << r << " long (load long " << ep << "))\n";
+        emit_rc_val(out, r, true, reg, true);
+      }
+      out << "  (store long " << dst << " " << r << ")\n";
+      if (o.dst < nloc) small[(std::size_t)o.dst] = o.ext == "leanrt_arr_inbounds";
     } else if (o.kind == Op::Kind::Extern) {
       // Direct extern call with the runtime-helper convention NAME(dst, args...).
       // Borrowed args, fresh dst (helpers must not retain args without incing).
@@ -2402,7 +2668,9 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << heap << " bool (eq long " << lo << " (const long 0)))\n";
         out << "  (let " << nz << " bool (ne long " << ws << " (const long 0)))\n";
         out << "  (let " << h2 << " bool (and bool " << heap << " " << nz << "))\n";
-        out << "  (if " << h2 << " (then\n";
+        // Typed IR passes a String (a heap Str) and a Char (a scalar): only the count, the room and ASCII-ness need
+        // a test, unless LEAN_PATHB_PROJ_CHECK asks for the shape tests too.
+        if (g_shape_checks) out << "  (if " << h2 << " (then\n";
         const std::string b = reg(), rc = reg(), kp = reg(), kd = reg(), kk = reg(), lp = reg(), len = reg(),
                           cpp = reg(), cap = reg(), l2 = reg(), c1 = reg(), c2 = reg(), c3 = reg(), c4 = reg(),
                           c5 = reg(), a1 = reg(), a2 = reg(), a3 = reg(), a4 = reg();
@@ -2424,10 +2692,15 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << wl << " long (and long " << wc << " (const long 1)))\n";
         out << "  (let " << c4 << " bool (ne long " << wl << " (const long 0)))\n";
         out << "  (let " << c5 << " bool (lt.u long " << wc << " (const long 257)))\n";
-        out << "  (let " << a1 << " bool (and bool " << c1 << " " << c2 << "))\n";
-        out << "  (let " << a2 << " bool (and bool " << c3 << " " << c4 << "))\n";
-        out << "  (let " << a3 << " bool (and bool " << a1 << " " << a2 << "))\n";
-        out << "  (let " << a4 << " bool (and bool " << a3 << " " << c5 << "))\n";
+        if (g_shape_checks) {
+          out << "  (let " << a1 << " bool (and bool " << c1 << " " << c2 << "))\n";
+          out << "  (let " << a2 << " bool (and bool " << c3 << " " << c4 << "))\n";
+          out << "  (let " << a3 << " bool (and bool " << a1 << " " << a2 << "))\n";
+          out << "  (let " << a4 << " bool (and bool " << a3 << " " << c5 << "))\n";
+        } else {
+          out << "  (let " << a1 << " bool (and bool " << c1 << " " << c3 << "))\n";
+          out << "  (let " << a4 << " bool (and bool " << a1 << " " << c5 << "))\n";
+        }
         out << "  (if " << a4 << " (then\n";
         const std::string cv = reg(), ch = reg(), bp = reg(), bp1 = reg(), off = reg(), off1 = reg(),
                           ia = reg();
@@ -2446,9 +2719,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  ) (else\n";
         emit_generic();
         out << "  ))\n";
-        out << "  ) (else\n";
-        emit_generic();
-        out << "  ))\n";
+        if (g_shape_checks) {
+          out << "  ) (else\n";
+          emit_generic();
+          out << "  ))\n";
+        }
       } else {
         emit_generic();
       }
@@ -2491,6 +2766,17 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
           out << "  (store long " << sp << " (const long 0))\n";
           small[(std::size_t)sl] = 1;  // holds nothing now: no release
         }
+        const auto rt = reuse_target.find(&o);
+        const bool reuse = rt != reuse_target.end();
+        if (reuse) {
+          // A cell handed over by a split release just before (see reuse_target), when it was fit.
+          const std::string tk = reg(), ht = reg();
+          out << "  (let " << tk << " long (load long $\"rtok" << n << "\"))\n";
+          out << "  (let " << ht << " bool (ne long " << tk << " (const long 0)))\n";
+          out << "  (if " << ht << " (then (store long " << dst << " " << tk << ")) (else\n";
+          tok_live.erase(rt->second);
+          reuse_target.erase(rt);
+        }
         const std::string hp = reg(), head = reg(), has = reg(), hn = reg();
         out << "  (let " << hp << " (ptr long) (offset @\"leanrt_pool_ctor\" " << n * 8 << "))\n";
         out << "  (let " << head << " long (load long " << hp << "))\n";
@@ -2506,6 +2792,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (let " << hn << " long (call long &\"leanrt_ctor_cell_v\" (const long " << n << ")))\n";
         out << "  (store long " << dst << " " << hn << ")\n";
         out << "  ))\n";
+        if (reuse) out << "  ))\n";
         const std::string cw = reg(), cell = reg();
         out << "  (let " << cw << " long (load long " << dst << "))\n";
         out << "  (let " << cell << " (ptr long) (i2p (ptr long) " << cw << "))\n";
@@ -2616,6 +2903,46 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         tb << "  (let " << tg << " long (and long " << tp << " (const long 4294967295)))\n";
         const std::string bw = emit_box(tb, reg, tg);
         tb << "  (store long " << dst << " " << bw << ")\n";
+        bool raw = !g_shape_checks && !std::getenv("LEAN_PATHB_NORAWTAG") && idx + 1 < ops.size() &&
+                   ops[idx + 1].kind == Op::Kind::Switch && ops[idx + 1].a == o.dst && o.dst != o.a && o.dst >= 0 &&
+                   o.dst < nloc && idx + 2 < lin.size();
+        if (raw) {
+          // The switch must be the tag's last reader: no arm reads it (the slot may hold other values elsewhere,
+          // the coloring shares slots).
+          const Op &sw_op = ops[idx + 1];
+          auto reads = [&](const std::vector<Op> &arm) { return live_block(arm, lin[idx + 2]).count(o.dst) != 0; };
+          for (const auto &c : sw_op.cases) raw = raw && !reads(c.second);
+          raw = raw && !reads(sw_op.default_ops) && !lin[idx + 2].count(o.dst);
+        }
+        if (raw) {
+          // The tag itself, for the switch just after (its only reader): a scalar's payload, or the header's tag.
+          // It goes to the scratch slot rtag; the ctag's own slot, dead after the switch, gets a scalar.
+          raw_tag_switch.insert(&ops[idx + 1]);
+          out << "  (store long " << dst << " (const long 1))\n";
+          const std::string sv = reg(), pq = reg(), kq = reg(), hq = reg(), tq = reg(), gq = reg();
+          out << "  (if " << odd << " (then\n  (let " << sv << " long (cshr long " << sw << " (const long 1)))\n"
+              << "  (store long $\"rtag\" " << sv << ")\n  ) (else\n";
+          out << "  (let " << pq << " (ptr long) (i2p (ptr long) " << sw << "))\n";
+          out << "  (let " << kq << " (ptr long) (offset " << pq << " 8))\n";
+          out << "  (let " << hq << " long (load long " << kq << "))\n";
+          out << "  (let " << tq << " long (cshr long " << hq << " (const long 32)))\n";
+          out << "  (let " << gq << " long (and long " << tq << " (const long 4294967295)))\n";
+          out << "  (store long $\"rtag\" " << gq << ")\n  ))\n";
+        } else if (!g_shape_checks) {
+          // Typed IR takes the tag only of a constructor (the runtime helper panics on anything else): a scalar is
+          // its own tag word, a heap value is a constructor cell with the tag in its header, as in Lean's C code.
+          const std::string pq = reg(), kq = reg(), hq = reg(), tq = reg(), gq = reg();
+          std::ostringstream hb;
+          hb << "  (let " << pq << " (ptr long) (i2p (ptr long) " << sw << "))\n";
+          hb << "  (let " << kq << " (ptr long) (offset " << pq << " 8))\n";
+          hb << "  (let " << hq << " long (load long " << kq << "))\n";
+          hb << "  (let " << tq << " long (cshr long " << hq << " (const long 32)))\n";
+          hb << "  (let " << gq << " long (and long " << tq << " (const long 4294967295)))\n";
+          const std::string bq = emit_box(hb, reg, gq);
+          hb << "  (store long " << dst << " " << bq << ")\n";
+          out << "  (if " << odd << " (then\n  (store long " << dst << " " << sw << ")\n  ) (else\n" << hb.str()
+              << "  ))\n";
+        } else {
         out << "  (if " << odd << " (then\n  (store long " << dst << " " << sw << ")\n  ) (else\n";
         out << "  (let " << nz << " bool (ne long " << sw << " (const long 0)))\n";
         out << "  (if " << nz << " (then\n";
@@ -2628,10 +2955,11 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         out << "  (if " << okc << " (then\n" << tb.str() << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ) (else\n" << slowCtag() << "  ))\n";
         out << "  ))\n";
+        }
       }
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
-        if (use_lloc) {
+        if (lloc_shadow) {
           std::string lp = reg(), ap = reg(), lv = reg();
           llocp(o.dst, lp);
           std::string wv = reg();
@@ -2682,7 +3010,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       }
       if (o.dst < nloc) {
         small[(std::size_t)o.dst] = 1;
-        if (use_lloc) {
+        if (lloc_shadow) {
           std::string lp = reg(), wv = reg();
           llocp(o.dst, lp);
           out << "  (let " << wv << " long (load long " << dp << "))\n";
@@ -2700,48 +3028,113 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         std::string sc = emit_is_scalar(out, reg, wv);
         out << "  (if " << sc << " (then) (else (unreachable)))\n";
       }
-      std::string av = emit_unbox(out, reg, wv);
       std::string cb = reg();
-      out << "  (let " << cb << " bool (ne long " << av << " (const long 0)))\n";
+      if (fused_bool.count(&o)) {
+        cb = fused_bool[&o];  // the comparison just before (fused_bool)
+      } else if (o.a >= 0 && o.a < nloc && small[(std::size_t)o.a]) {
+        out << "  (let " << cb << " bool (ne long " << wv << " (const long 1)))\n";  // a scalar is 0 as the word 1
+      } else {
+        std::string av = emit_unbox(out, reg, wv);
+        out << "  (let " << cb << " bool (ne long " << av << " (const long 0)))\n";
+      }
+      fused_bool.erase(&o);
       // Flush: nested arms share slots, so drop unboxed knowledge across branches
       // (a slot set small in one arm is not small after the join). Simplest sound
       // rule: invalidate all. (A join-aware lattice is a follow-up.)
       // Each arm starts from what is known before the branch: one arm's writes (a slot the coloring reuses there)
       // say nothing about the other's.
-      const std::vector<char> small_in = small, isctor_in = isctor;
+      std::vector<char> small_in = small, isctor_in = isctor;
+      // A test of a constructor tag (ctag just before): as for a switch on it, the arms' projections read a
+      // constructor in well-typed IR.
+      if (idx > 0 && ops[idx - 1].kind == Op::Kind::Ctag && ops[idx - 1].dst == o.a && ops[idx - 1].a != o.a &&
+          ops[idx - 1].a >= 0 && ops[idx - 1].a < nloc && !g_shape_checks)
+        isctor_in[(std::size_t)ops[idx - 1].a] = 1;
+      isctor = isctor_in;
       const auto pend_in = pend;
       const auto pend_of_in = pend_of;
       out << "  (if " << cb << " (then";
-      if (rc_live) arm_releases(lin[idx], o.then_ops, lin[idx + 1]);
+      if (rc_live) {
+        reuse_scan = &o.then_ops;
+        reuse_from = 0;
+        arm_releases(lin[idx], o.then_ops, lin[idx + 1]);
+        reuse_scan = nullptr;
+      }
       emit_ops(o.then_ops, lin[idx + 1]);
       out << ") (else";
       small = small_in;
       isctor = isctor_in;
       pend = pend_in;
       pend_of = pend_of_in;
-      if (rc_live) arm_releases(lin[idx], o.else_ops, lin[idx + 1]);
+      if (rc_live) {
+        reuse_scan = &o.else_ops;
+        reuse_from = 0;
+        arm_releases(lin[idx], o.else_ops, lin[idx + 1]);
+        reuse_scan = nullptr;
+      }
       emit_ops(o.else_ops, lin[idx + 1]);
       out << "))\n";
       pend.clear();  // a non-terminal branch had nothing pending before it, and each arm flushed its own at its end
       pend_of.clear();
       if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
       // Re-learn consts? No: arms may have overwritten them. Stay invalidated.
+    } else if (o.kind == Op::Kind::Switch && fused_bool.count(&o) &&
+               std::all_of(o.cases.begin(), o.cases.end(), [](const auto &c) { return c.first == 0 || c.first == 1; }) &&
+               (o.cases.size() == 2 || o.default_ops.empty())) {
+      // The bool of the comparison just before (fused_bool): case 1 is the then arm, case 0 the else arm; a missing
+      // case takes the default.
+      const std::string cb = fused_bool[&o];
+      fused_bool.erase(&o);
+      const std::vector<Op> *arm1 = &o.default_ops, *arm0 = &o.default_ops;
+      for (const auto &c : o.cases) (c.first == 1 ? arm1 : arm0) = &c.second;
+      const std::vector<char> small_in = small, isctor_in = isctor;
+      const auto pend_in = pend;
+      const auto pend_of_in = pend_of;
+      auto arm = [&](const std::vector<Op> &ops_arm) {
+        small = small_in;
+        isctor = isctor_in;
+        pend = pend_in;
+        pend_of = pend_of_in;
+        if (rc_live) {
+          reuse_scan = &ops_arm;
+          reuse_from = 0;
+          arm_releases(lin[idx], ops_arm, lin[idx + 1]);
+          reuse_scan = nullptr;
+        }
+        emit_ops(ops_arm, lin[idx + 1]);
+      };
+      out << "  (if " << cb << " (then";
+      arm(*arm1);
+      out << ") (else";
+      arm(*arm0);
+      out << "))\n";
+      pend.clear();
+      pend_of.clear();
+      if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Switch) {
+      fused_bool.erase(&o);
       std::string sp = reg(), wv = reg();
-      locp(o.a, sp);
+      const bool sw_raw = raw_tag_switch.count(&o) != 0;
+      if (sw_raw) out << "  (let " << sp << " (ptr long) $\"rtag\")\n";
+      else locp(o.a, sp);
       out << "  (let " << wv << " long (load long " << sp << "))\n";
-      // A known scalar is matched on its tagged word (case K is the word 2K+1): no unboxing.
-      const bool sw_small = o.a >= 0 && o.a < nloc && small[(std::size_t)o.a];
+      // A known scalar is matched on its tagged word (case K is the word 2K+1): no unboxing. A raw tag (the ctag
+      // just before, in rtag) is matched as it is.
+      const bool sw_small = !sw_raw && o.a >= 0 && o.a < nloc && small[(std::size_t)o.a];
       for (const auto &c : o.cases)
         if (c.first < -(1L << 61) || c.first > (1L << 61)) refuse("switch case out of range");
       std::string av = wv;
-      if (!sw_small) {
+      if (!sw_small && !sw_raw) {
         std::string sc = emit_is_scalar(out, reg, wv);
         out << "  (if " << sc << " (then) (else (unreachable)))\n";
         av = emit_unbox(out, reg, wv);
       }
       out << "  (switch " << av << " (body";
-      const std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
+      std::vector<char> small_in = small, isctor_in = isctor;  // each arm starts from what is known before the branch
+      // A match on a constructor tag (ctag just before): a projection in any arm reads a constructor in well-typed
+      // IR (a nullary arm has no projection), so the arms skip the shape test, as Lean's own C code does.
+      if (idx > 0 && ops[idx - 1].kind == Op::Kind::Ctag && ops[idx - 1].dst == o.a && ops[idx - 1].a != o.a &&
+          ops[idx - 1].a >= 0 && ops[idx - 1].a < nloc && !g_shape_checks)
+        isctor_in[(std::size_t)ops[idx - 1].a] = 1;
       const auto pend_in = pend;
       const auto pend_of_in = pend_of;
       for (const auto &c : o.cases) {
@@ -2750,7 +3143,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         isctor = isctor_in;
         pend = pend_in;
         pend_of = pend_of_in;
-        if (rc_live) arm_releases(lin[idx], c.second, lin[idx + 1]);
+        if (rc_live) {
+        reuse_scan = &c.second;
+        reuse_from = 0;
+        arm_releases(lin[idx], c.second, lin[idx + 1]);
+        reuse_scan = nullptr;
+      }
         emit_ops(c.second, lin[idx + 1]);
         // C fallthrough: no break emitted, matching the dump's C semantics.
       }
@@ -2760,7 +3158,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         isctor = isctor_in;
         pend = pend_in;
         pend_of = pend_of_in;
-        if (rc_live) arm_releases(lin[idx], o.default_ops, lin[idx + 1]);
+        if (rc_live) {
+        reuse_scan = &o.default_ops;
+        reuse_from = 0;
+        arm_releases(lin[idx], o.default_ops, lin[idx + 1]);
+        reuse_scan = nullptr;
+      }
         emit_ops(o.default_ops, lin[idx + 1]);
       }
       out << "))\n";
@@ -2776,6 +3179,12 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       out << "))\n";
       if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Goto) {
+      if (transparent(o)) {
+        auto st = std::make_pair(pend, pend_of);
+        auto it = tl_state.find(o.a);
+        if (it == tl_state.end()) tl_state[o.a] = st;
+        else if (it->second != st) refuse("pending projections differ on the edges of an inlined label in " + f.name);
+      }
       out << "  (goto \"l" << o.a << "\")\n";
       // What is known at the goto holds at the label (nothing runs between them): the label keeps the facts true
       // on every edge into it.
@@ -2786,6 +3195,16 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
       if (nloc > 0) { small = always_small; std::fill(isctor.begin(), isctor.end(), 0); }
     } else if (o.kind == Op::Kind::Label) {
       out << "  (label \"l" << o.a << "\")\n";
+      if (transparent(o)) {
+        auto it = tl_state.find(o.a);
+        const bool falls_in = idx > 0 && !terminal_op(ops[idx - 1]);
+        if (it != tl_state.end()) {
+          if (falls_in && (it->second.first != pend || it->second.second != pend_of))
+            refuse("pending projections differ on the edges of an inlined label in " + f.name);
+          pend = it->second.first;
+          pend_of = it->second.second;
+        }
+      }
       // Every goto to it already emitted (forward jumps only) and its facts recorded: keep their meet, with the
       // fall-through edge's when the op before can fall through. Otherwise forget everything.
       auto it = label_small.find(o.a);
@@ -2817,7 +3236,7 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
         if (!src_small) emit_rc(out, dst, true, reg);
         if (o.dst < nloc) {
           small[(std::size_t)o.dst] = src_small;  // a copy of a known scalar is one too
-          if (src_small && use_lloc) {
+          if (src_small && lloc_shadow) {
             std::string lp = reg(), sp = reg(), v = reg();
             llocp(o.a, sp);
             llocp(o.dst, lp);
@@ -2844,7 +3263,13 @@ static std::string lower_fun(const Fun &f, int k, const std::vector<Fun> &all, b
   }
   // Self tail calls jump here (after the param copies above), see the Call branch.
   out << "  (label \"ltail\")\n";
+  // Every slot but the parameters holds nothing or a scalar here: zeroed at entry, and released (or cleared, or
+  // left with a scalar) where it died before a self tail call jumps back. So the body's first write to one needs
+  // no release of an old value.
+  if (rc_live && !std::getenv("LEAN_PATHB_NOEMPTY_ENTRY"))
+    for (long i = (long)f.params.size(); i < nloc; ++i) small[(std::size_t)i] = 1;
   emit_ops(f.ops, SlotSet{});
+  if (!reuse_target.empty()) refuse("constructor reuse target not emitted in " + f.name);
   out << ")\n";
   return out.str();
 }
@@ -3435,8 +3860,198 @@ void drop_dead_ops(Lcnf &mod) {
 
 void inline_tail_binds(Lcnf &mod);
 
+// Array.get? matched at once: (extern X get_opt A I) (ctag T X) (switch T ... (case 1 (proj Y X 0) ...)), with X
+// and T named nowhere else, becomes (extern T arr_inbounds A I) (switch T ... (case 1 (extern Y arr_fget A I) ...)):
+// no Option cell is made and freed, and the array is borrowed rather than handed over.
+static void fuse_get_opt(std::vector<Op> &ops, const std::map<long, long> &mentions) {
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    Op &o = ops[i];
+    fuse_get_opt(o.then_ops, mentions);
+    fuse_get_opt(o.else_ops, mentions);
+    fuse_get_opt(o.default_ops, mentions);
+    fuse_get_opt(o.body_ops, mentions);
+    fuse_get_opt(o.step_ops, mentions);
+    for (auto &c : o.cases) fuse_get_opt(c.second, mentions);
+    if (o.kind != Op::Kind::Extern || o.ext != "leanrt_array_get_opt" || o.args.size() != 2 || i + 2 >= ops.size())
+      continue;
+    const long x = o.dst, a = o.args[0], ix = o.args[1];
+    if (a < 0 || ix < 0 || a == x || ix == x) continue;
+    const Op &ct = ops[i + 1];
+    Op &sw = ops[i + 2];
+    if (ct.kind != Op::Kind::Ctag || ct.a != x || ct.dst == x || sw.kind != Op::Kind::Switch || sw.a != ct.dst) continue;
+    const long t = ct.dst;
+    auto cnt = [&](long s) { auto it = mentions.find(s); return it == mentions.end() ? 0L : it->second; };
+    if (cnt(x) != 3 || cnt(t) != 2) continue;
+    std::vector<Op> *some = nullptr;
+    for (auto &c : sw.cases)
+      if (c.first == 1) some = &c.second;
+    if (!some || some->empty()) continue;
+    Op &pr = (*some)[0];
+    if (pr.kind != Op::Kind::Proj || pr.a != x || pr.b != 0 || pr.dst == a || pr.dst == ix) continue;
+    o.ext = "leanrt_arr_inbounds";
+    o.dst = t;
+    const long y = pr.dst;
+    pr = Op{};
+    pr.kind = Op::Kind::Extern;
+    pr.dst = y;
+    pr.ext = "leanrt_arr_fget";
+    pr.args = {a, ix};
+    ops.erase(ops.begin() + (long)i + 1);
+  }
+}
+
+// A pure decision tree: an unboxed fun made only of constants, comparisons, copies and branches on them, writing no
+// parameter. Its call can be inlined without touching anything the caller counts.
+static bool pure_tree(const Fun &f) {
+  if (!f.unboxed || f.ops.empty()) return false;
+  const long P = (long)f.params.size();
+  std::size_t n = 0;
+  bool ok = true;
+  std::function<void(const std::vector<Op> &)> walk = [&](const std::vector<Op> &ops) {
+    for (const Op &o : ops) {
+      ++n;
+      switch (o.kind) {
+        case Op::Kind::Const: case Op::Kind::Eq: case Op::Kind::Lt: case Op::Kind::Copy: case Op::Kind::Switch:
+        case Op::Kind::Label: case Op::Kind::Goto: case Op::Kind::Return: case Op::Kind::Unreachable:
+          break;
+        default:
+          ok = false;
+      }
+      SlotSet d;
+      op_defs(o, d);
+      for (long x : d)
+        if (x < P) ok = false;
+      if (!o.default_ops.empty() || !o.then_ops.empty() || !o.else_ops.empty() || !o.body_ops.empty()) {
+        if (o.kind != Op::Kind::Switch) ok = false;
+        walk(o.default_ops);
+      }
+      for (const auto &c : o.cases) walk(c.second);
+    }
+  };
+  walk(f.ops);
+  return ok && n <= 48;
+}
+
+// The callee's ops for one call site: params read the call's args, locals move to base.., labels to fresh ids, and
+// each return copies into dst and jumps to join.
+static void remap_pure(std::vector<Op> &ops, long P, const std::vector<long> &args, long base,
+                       std::map<long, long> &lab, long &next_label, long dst, long join) {
+  auto sl = [&](long x) { return x < P ? args[(std::size_t)x] : base + x; };
+  auto lb = [&](long l) {
+    auto it = lab.find(l);
+    if (it != lab.end()) return it->second;
+    return lab[l] = next_label++;
+  };
+  std::vector<Op> out;
+  for (Op o : ops) {
+    switch (o.kind) {
+      case Op::Kind::Const: o.dst = sl(o.dst); break;
+      case Op::Kind::Eq: case Op::Kind::Lt: o.dst = sl(o.dst); o.a = sl(o.a); o.b = sl(o.b); break;
+      case Op::Kind::Copy: o.dst = sl(o.dst); o.a = sl(o.a); break;
+      case Op::Kind::Switch:
+        o.a = sl(o.a);
+        for (auto &c : o.cases) remap_pure(c.second, P, args, base, lab, next_label, dst, join);
+        remap_pure(o.default_ops, P, args, base, lab, next_label, dst, join);
+        break;
+      case Op::Kind::Label: case Op::Kind::Goto: o.a = lb(o.a); break;
+      case Op::Kind::Return: {
+        Op c;
+        c.kind = Op::Kind::Copy;
+        c.dst = dst;
+        c.a = sl(o.dst);
+        out.push_back(c);
+        Op g;
+        g.kind = Op::Kind::Goto;
+        g.a = join;
+        out.push_back(g);
+        continue;
+      }
+      default: break;
+    }
+    out.push_back(o);
+  }
+  ops = out;
+}
+
+static void uses_defs_all(const std::vector<Op> &ops, SlotSet &u, SlotSet &d) {
+  for (const Op &o : ops) {
+    op_uses(o, u);
+    op_defs(o, d);
+    uses_defs_all(o.then_ops, u, d);
+    uses_defs_all(o.else_ops, u, d);
+    uses_defs_all(o.default_ops, u, d);
+    uses_defs_all(o.body_ops, u, d);
+    uses_defs_all(o.step_ops, u, d);
+    for (const auto &c : o.cases) uses_defs_all(c.second, u, d);
+  }
+}
+
+// Inline calls of pure decision trees (pure_tree) whose arguments are never written after the call. An argument
+// that dies in the inlined code is released on every path before its jump to the join, so the edges into each of
+// its labels agree on what is pending, and the labels can be transparent (lower_fun checks it).
+static void inline_pure(std::vector<Op> &ops, Fun &f, std::size_t self, const std::vector<Fun> &all,
+                        const std::vector<char> &pure, long &next_label) {
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    Op &o = ops[i];
+    inline_pure(o.then_ops, f, self, all, pure, next_label);
+    inline_pure(o.else_ops, f, self, all, pure, next_label);
+    inline_pure(o.default_ops, f, self, all, pure, next_label);
+    inline_pure(o.body_ops, f, self, all, pure, next_label);
+    inline_pure(o.step_ops, f, self, all, pure, next_label);
+    for (auto &c : o.cases) inline_pure(c.second, f, self, all, pure, next_label);
+    if (o.kind != Op::Kind::Call || o.a < 0 || (std::size_t)o.a >= all.size() || (std::size_t)o.a == self ||
+        !pure[(std::size_t)o.a])
+      continue;
+    const Fun &callee = all[(std::size_t)o.a];
+    if (o.args.size() != callee.params.size()) continue;
+    bool ok = o.dst >= 0;
+    SlotSet u, d;
+    std::vector<Op> rest(ops.begin() + (long)i + 1, ops.end());
+    uses_defs_all(rest, u, d);
+    for (long a : o.args)
+      if (a < 0 || d.count(a) || a == o.dst) ok = false;
+    if (!ok) continue;
+    const long base = f.nlocals;
+    f.nlocals += std::max<long>(callee.nlocals, (long)callee.params.size());
+    const long join = next_label++;
+    std::map<long, long> lab;
+    std::vector<Op> body = callee.ops;
+    const long dst = o.dst;
+    const std::vector<long> args = o.args;
+    remap_pure(body, (long)callee.params.size(), args, base, lab, next_label, dst, join);
+    for (const auto &l : lab) f.transparent_labels.insert(l.second);
+    f.transparent_labels.insert(join);
+    Op jl;
+    jl.kind = Op::Kind::Label;
+    jl.a = join;
+    body.push_back(jl);
+    ops.erase(ops.begin() + (long)i);
+    ops.insert(ops.begin() + (long)i, body.begin(), body.end());
+    i += body.size() - 1;
+  }
+}
+
 void inline_small_calls(Lcnf &mod) {
   drop_dead_ops(mod);
+  if (!getenv("LEAN_PATHB_NOINLINE_PURE")) {
+    std::vector<char> pure(mod.fns.size(), 0);
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) pure[k] = pure_tree(mod.fns[k]);
+    const std::vector<Fun> orig = mod.fns;
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      Fun &f = mod.fns[k];
+      if (f.unboxed) continue;
+      long lmax = -1;
+      max_label(f.ops, lmax);
+      long next_label = lmax + 1;
+      inline_pure(f.ops, f, k, orig, pure, next_label);
+    }
+  }
+  if (!getenv("LEAN_PATHB_NOFUSE_GETOPT"))
+    for (Fun &f : mod.fns) {
+      std::map<long, long> m;
+      slot_mentions(f.ops, m);
+      fuse_get_opt(f.ops, m);
+    }
   if (getenv("LEAN_PATHB_NOINLINE_SMALL")) return;
   const std::vector<Fun> orig = mod.fns;
   for (std::size_t k = 0; k < mod.fns.size(); ++k) inline_ops(mod.fns[k].ops, mod.fns[k], k, orig);
@@ -3525,9 +4140,13 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
         << ir_escape(strings[k]) << "\\000\"))\n";    // The literal's one shared object, made on first use (leanrt_string_lit_shared).
     out << "(global \"leanlit_" << k << "\" long 8 8 (static) (init (scalar 0 long (const long 0))))\n";
   }
+  // The shared capture-free closure of each function (made on first use by a pap with no arguments).
+  for (std::size_t k = 0; k < mod.fns.size(); ++k)
+    out << "(global \"leanclo_" << k << "\" long 8 8 (static) (init (scalar 0 long (const long 0))))\n";
   bool noinline = std::getenv("LEAN_PATHB_NOINLINE") != nullptr;
   std::vector<Fun> colored_fns;
   colored_fns.reserve(mod.fns.size());
+  compute_ret_small(mod.fns);
   for (const Fun &f : mod.fns) colored_fns.push_back(color_fun(f));
   g_param_borrowed = infer_param_borrowed(colored_fns);
   for (std::size_t k = 0; k < mod.fns.size(); ++k) {
@@ -3556,6 +4175,27 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
     // Closes: default, body, switch; then the function itself.
     apply << " (default (unreachable))))\n)\n";
     out << "\n" << apply.str() << "\n";
+    // The same dispatch as a table the runtime indexes (one indirect call in place of the switch's compare chain):
+    // entry k is leanf_k itself when it borrows nothing, else a small wrapper that releases the borrowed arguments.
+    std::ostringstream tab;
+    tab << "(global \"leanf_apply_tab\" (array " << mod.fns.size() << " long) " << mod.fns.size() * 8 << " 8 (init";
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      bool any = false;
+      for (std::size_t i = 0; i < mod.fns[k].params.size(); ++i) any = any || param_is_borrowed((long)k, i);
+      std::string target = "leanf_" + std::to_string(k);
+      if (any) {
+        target = "leanf_ap_" + std::to_string(k);
+        out << "\n(function \"" << target << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"LO\"))) (param %1 \"argv\" (ptr (struct \"LO\"))))\n"
+            << "  (eval (call void &\"leanf_" << k << "\" %0 %1))";
+        for (std::size_t i = 0; i < mod.fns[k].params.size(); ++i)
+          if (param_is_borrowed((long)k, i))
+            out << " (eval (call void &\"leanrt_dec\" (offset %1 " << i * kLoBytes << ")))";
+        out << "\n)\n";
+      }
+      tab << " (addr " << k * 8 << " long &\"" << target << "\" 0)";
+    }
+    tab << "))\n";
+    out << "\n" << tab.str();
   }
   return out.str();
 }

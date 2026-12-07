@@ -1,0 +1,81 @@
+registration failures: 0
+held_node: Node@ held_node(), sink: no, held property: no, Shelf owned: no
+watch: no, reseat: no, maybe: no, one: no
+funcdefs: string fn_string_Node_h(Node@) Node@ fn_Node_h_string_in(const string&in) Node@ fn_Node_h_Node_h(Node@)
+script: made a#2
+script: held a#3 backed true use_count 1
+script: held_node is a true a#4
+script: cref a#4 name_of a null a
+script: script dropped a: live 2 held a#2
+host: ~Node a
+script: host dropped a: live 1
+script: null held null nothing null
+script: make_counted c#2
+script: held c c#3
+script: live 2 held c#2
+script: host dropped c: c#2 live 2
+host: ~Node c
+script: script dropped c: live 1
+host: ~Node f
+script: caught: std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)
+script: share_host host#3 live 1
+host: after shared(): live 1, host node uses 1
+host: ~Node host
+script: make_kept k#2
+script: kept k#3 kept_node is k true
+script: script dropped k: k#2 live 1
+script: host dropped k: k#2
+host: ~Node k
+script: live 0
+script: kept null null
+script: fresh u#2 no_fresh null
+host: ~Node u
+script: live 0
+script: visit v#3 (none)
+host: ~Node foreign arg
+script: caught: std::shared_ptr argument not backed by its object's count
+host: ~Node v
+script: produce p backed yes p#2
+host: ~Node p
+script: produce null null live 0
+host: ~Node r
+script: swap_ref 2 2 r2#2
+host: ~Node r2
+script: with_raw w
+script: twin w'#2 null
+host: ~Node w
+script: live 1 (t)
+host: ~Node w'
+host: after callbacks(): live 0
+script: all_nodes x#3 null s1#3 null s2#3
+script: count_kept 9 refs_of 5 x#3
+host: ~Node s1
+host: ~Node s2
+host: ~Node x
+script: live 0
+host: ~Node m1
+host: ~Node m2
+script: caught: std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)
+script: live 0
+script: shelf front front#3 back null
+script: back back#2 items 2 first i1#2
+host: ~Node i1
+host: ~Node sp
+script: items i2#2 spawn sp#1
+script: front null n front#2
+script: caught: std::shared_ptr not backed by its object's count (make it with nfcasbind::share or nfcasbind::make_shared)
+script: label <lab> <>
+host: ~Node i2
+host: ~Node back
+host: ~Node spoiled
+script: live 2 (n)
+host: ~Node lab
+host: ~Node front
+host: after members(): live 0 shelves 0
+host: cells after cells(): 2
+host: cells after a full cycle: 0
+host: after shutdown: live 2 held late kept later
+host: ~Node late
+host: ~Node later
+host: in the end: nodes 0 shelves 0 cells 0
+OK

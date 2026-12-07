@@ -148,6 +148,7 @@ ruby scripts/bc2cpp/optional_param_block_check.rb
 ruby scripts/bc2cpp/nested_lambda_check.rb
 ruby scripts/bc2cpp/implicit_superclass_zsuper_check.rb
 ruby scripts/bc2cpp/strict_mixed_rest_check.rb
+ruby scripts/bc2cpp/strict_arity_flag_check.rb
 ruby scripts/bc2cpp/lambda_rest_check.rb
 ruby scripts/bc2cpp/keyword_yield_check.rb
 ruby scripts/bc2cpp/optional_region_yield_check.rb

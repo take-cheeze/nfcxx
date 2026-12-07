@@ -50,7 +50,7 @@ template <class T> struct [[=nfcasbind::script_template]] Box {
   void set(const T &v) { value = v; }
   Box with(const T &v) const { return Box(v); } // a result of its own instance
   std::string describe() const { return "Box(" + fmt::text(value) + ")"; }
-  static Box made() { return Box(); } // (an instance has no namespace for its static member functions: left out)
+  static Box made() { return Box(); } // (a global function in the namespace of the instance's alias: IntBox::made())
 };
 inline std::string box_text(const Box<int> &b) { return b.describe(); }
 namespace [[=nfcasbind::skip]] fmt {
