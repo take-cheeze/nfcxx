@@ -92,14 +92,35 @@ run_one() { # SRC trap|case
 }
 
 pat=eh_; [ "${1:-}" = --all ] && pat=
+jobs=${PATHB_EH_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+mkdir -p "$tmp/res"
+idx=0
+pids=()
+launch_eh() {
+  local f=$1 mode=$2 my_idx=$idx
+  idx=$((idx + 1))
+  while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.02; done
+  (
+    total=0; pass=0; failed=0; skipped=0; lines=()
+    run_one "$f" "$mode"
+    printf '%s %s %s %s\n' "$total" "$pass" "$failed" "$skipped" > "$tmp/res/$my_idx.counts"
+    printf '%s\n' "${lines[@]}" > "$tmp/res/$my_idx.lines"
+  ) &
+  pids+=($!)
+}
 for f in tests/pathb-eh-tables/cases/*.cpp tests/pathb-qbe/cases/$pat*.cpp tests/cases/$pat*.cpp; do
   case $f in *.helper.cpp) continue ;; esac
-  [ -f "$f" ] && run_one "$f" case
+  [ -f "$f" ] && launch_eh "$f" case
 done
 for f in tests/pathb-eh-tables/traps/*.cpp tests/pathb-qbe/traps/eh_*.cpp; do
   case $f in *.helper.cpp) continue ;; esac
-  [ -f "$f" ] && run_one "$f" trap
+  [ -f "$f" ] && launch_eh "$f" trap
 done
-printf '%s\n' "${lines[@]}"
+for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+for ((i = 0; i < idx; i++)); do
+  read -r c_tot c_pas c_fld c_skp < "$tmp/res/$i.counts"
+  total=$((total + c_tot)); pass=$((pass + c_pas)); failed=$((failed + c_fld)); skipped=$((skipped + c_skp))
+  [ -s "$tmp/res/$i.lines" ] && cat "$tmp/res/$i.lines"
+done
 echo "pathb-eh-tables: $total programs, $pass pass, $failed fail, $skipped skipped"
 [ "$failed" = 0 ]

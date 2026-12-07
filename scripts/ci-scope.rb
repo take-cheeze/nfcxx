@@ -7,9 +7,9 @@ require 'yaml'
 
 # Select CI coverage and validate the required aggregate check.
 module CiScope
-  # These trees have their own bc2cpp jobs (ci.yml, bc2cpp-changes). Every unlisted path keeps
+  # These trees have their own jobs in ci.yml (bc2cpp, mrbbc, cext2mrbgem). Every unlisted path keeps
   # the general compiler suites enabled; Markdown under docs is isolated too.
-  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/].freeze
+  ISOLATED_PREFIXES = %w[bc2cpp/ tests/bc2cpp/ tools/mrbbc/ tests/mrbbc/ tools/cext2mrbgem/ tests/cext2mrbgem/].freeze
   # Preserve the Path B selection, including all scripts and runtime code.
   # Byte matching and absolute anchors also handle unusual git filenames.
   PATHB = %r{\A(?:be/|3rd/(?:edg|qbe)\z|scripts/|nfcc/|lib/|tests/run\.sh\z|
@@ -77,26 +77,13 @@ module CiScope
       raise ArgumentError, 'Path B coverage cannot run without general compiler coverage'
     end
 
-    bc2cpp = needs.fetch('bc2cpp-changes', {})
-    raise ArgumentError, 'bc2cpp selection did not succeed' unless bc2cpp['result'] == 'success'
-
-    bc2cpp_changed = bc2cpp.fetch('outputs', {})['changed']
+    bc2cpp_changed, cext_changed, mrbbc_changed = outputs.values_at('bc2cpp_changed', 'cext2mrbgem_changed', 'mrbbc_changed')
     unless %w[true false].include?(bc2cpp_changed)
       raise ArgumentError, 'bc2cpp selection output is missing or invalid'
     end
-
-    cext = needs.fetch('cext2mrbgem-changes', {})
-    raise ArgumentError, 'cext2mrbgem selection did not succeed' unless cext['result'] == 'success'
-
-    cext_changed = cext.fetch('outputs', {})['changed']
     unless %w[true false].include?(cext_changed)
       raise ArgumentError, 'cext2mrbgem selection output is missing or invalid'
     end
-
-    mrbbc = needs.fetch('mrbbc-changes', {})
-    raise ArgumentError, 'mrbbc selection did not succeed' unless mrbbc['result'] == 'success'
-
-    mrbbc_changed = mrbbc.fetch('outputs', {})['changed']
     unless %w[true false].include?(mrbbc_changed)
       raise ArgumentError, 'mrbbc selection output is missing or invalid'
     end

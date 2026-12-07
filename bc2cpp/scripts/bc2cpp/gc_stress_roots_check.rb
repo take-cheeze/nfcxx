@@ -82,7 +82,7 @@ OWNERS = %w[StressRoots IbCell LitConsts Array Enumerable Enumerator Integer Ker
 BARRIER = 'mrb_field_write_barrier_value('
 MARK = '/* IMMEDIATE_BARRIER */'
 # EMBED_STORE_OUTLINED: bc2cpp_embed_store runs the barrier itself (bc2cpp.rb).
-def barrier?(body) = body.include?(BARRIER) || body.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, /)
+def barrier?(body) = body.include?(BARRIER) || body.match?(/bc2cpp_embed_store(?:_at)?(?:_unfrozen)?\(M, /)
 
 def body_of(code, name)
   code.scan(/^(?:static )?mrb_value #{name}_impl\w*\(mrb_state\* M.*?(?=^(?:static )?mrb_value \w+\(mrb_state\* M|\z)/m).join
