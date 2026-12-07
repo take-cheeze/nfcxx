@@ -66,4 +66,8 @@ check(gh.include?("static const unsigned G_BYTES[G_NBUF] = {1152, 640, 2176, 115
 check(gh.include?("static const int G_OFF[G_NBUF] = {-1, 0, -1, -1};"), "G_OFF")
 check(gh.include?("k0(B[0], B[1], B[2]); G_PROF(1);"), "g_run call 1")
 
+sim = Q.emit_sim_main(input_bytes: 150_528, output_bytes: 4000)
+check(sim.include?("#define INPUT_BYTES 150528") && sim.include?("#define OUTPUT_BYTES 4000"), "sim_main sizes")
+check(sim.include?("__hmx_vtcm") && sim.include?("1u << 26") && sim.include?("hexagon_sim_read_pcycles"), "sim_main VTCM/SSR/pcycles")
+
 puts "#{$checks} checks passed"
