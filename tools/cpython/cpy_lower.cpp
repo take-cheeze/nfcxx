@@ -5,12 +5,16 @@
 // A PV is 32 bytes: { i64 tag; i64 a; i64 b; i64 c } (tags below). The operand stack and the fast locals are two frame arrays,
 // `stk` and `loc`, so the stack depth of an instruction gives a fixed address. The value of an operation is computed by a
 // runtime helper (tests/cpython/runtime/pyrt.c), which also raises the Python exception it raises: the IR holds the control
-// flow, the frame and the calls, and no integer arithmetic of its own.
+// flow, the frame and the calls, and no integer arithmetic of its own. The values that are not a word (floats aside: strs,
+// tuples, lists, numpy's arrays, ...) live in the runtime's heap; the IR only moves their PVs.
 //
 // Stack entries have a kind that is known at lowering time: a value (Val), the NULL that CALL expects, a function object
-// (Func, which is a module-level def bound to one name), the builtin range (Range), an iterator that is range()'s
-// (Iter), and a code object waiting for MAKE_FUNCTION (Code). A Func or Range entry can only be called, so a function used as
-// a value is refused. Labels are the byte offsets of the instructions; every jump is a goto.
+// (Func, which is a module-level def bound to one name), the builtin range (Range), an iterator (Iter: range()'s, or one
+// that GET_ITER made of a value), a code object waiting for MAKE_FUNCTION (Code), and the self of a method that LOAD_ATTR
+// looked up (Self: the object, or the runtime's NULL when the attribute is no method, as CPython's LOAD_ATTR leaves it). A
+// Func or Range entry can only be called, so a function used as a value is refused. Any other callee is a value, called
+// through the runtime (a builtin, numpy's functions, a method). Labels are the byte offsets of the instructions; every jump
+// is a goto.
 #include "cpy_lower.hpp"
 
 #include <algorithm>
@@ -31,7 +35,7 @@ namespace cpy {
 
 namespace {
 
-constexpr int kTagUnbound = 0, kTagInt = 1, kTagBool = 2, kTagNone = 3, kTagFunc = 4;
+constexpr int kTagUnbound = 0, kTagInt = 1, kTagBool = 2, kTagNone = 3, kTagFunc = 4, kTagFloat = 6;
 constexpr int kPvBytes = 32;
 constexpr std::int64_t kConstLimit = std::int64_t{1} << 62;   // integer constants the runtime represents exactly
 // co_flags (CO_*) and co_localspluskinds (CO_FAST_*) bits (cpython/code.h, Include/cpython/code.h)
@@ -135,7 +139,7 @@ std::size_t jump_target(const Insn &in) {
 
 // The kind of a stack entry at lowering time (see the header comment).
 struct Kind {
-  enum K { Val, Null, Func, Range, Iter, Code } k = Val;
+  enum K { Val, Null, Func, Range, Iter, Code, Self } k = Val;
   int idx = 0;   // Func: the function index; Code: the index into co_consts
   bool operator==(const Kind &o) const { return k == o.k && idx == o.idx; }
 };
@@ -149,6 +153,7 @@ const char *kind_name(const Kind &k) {
     case Kind::Range: return "the builtin range";
     case Kind::Iter: return "a range iterator";
     case Kind::Code: return "a code object";
+    case Kind::Self: return "a method's self";
   }
   return "?";
 }
@@ -178,6 +183,54 @@ struct Module {
 
 // The name of a global object's symbol: pyg_NAME (the driver reads pyg_result).
 std::string gsym(const std::string &name) { return "pyg_" + name; }
+
+// The builtins the runtime has (pyrt.c's builtin_names), besides range, which the lowering handles itself.
+const char *const kBuiltins[] = {"print", "len", "abs", "float", "int", "bool", "str", "min", "max",
+                                 "sum", "round", "list", "tuple", "enumerate", "zip"};
+
+bool is_builtin(const std::string &name) {
+  for (const char *b : kBuiltins) {
+    if (name == b) return true;
+  }
+  return false;
+}
+
+// The modules an import may name: numpy's runtime (tests/cpython/runtime/pynp.c) is the only library.
+bool importable(const std::string &name) { return name == "numpy" || name == "numpy.linalg"; }
+
+// A constant as the runtime's pyrt_const decodes it (pyrt.c decode_const): N None, T True, F False, E Ellipsis,
+// i<decimal>; an int, f<16 hex digits> a float's bits, s<length>:<bytes> a str, t<count>: and the items a tuple.
+std::string encode_const(const Obj &c) {
+  switch (c.kind) {
+    case Obj::Kind::None: return "N";
+    case Obj::Kind::True: return "T";
+    case Obj::Kind::False: return "F";
+    case Obj::Kind::Ellipsis: return "E";
+    case Obj::Kind::Int:
+      if (c.big || c.i >= kConstLimit || c.i <= -kConstLimit) refuse("integer constant wider than 62 bits not lowered yet");
+      return "i" + std::to_string(c.i) + ";";
+    case Obj::Kind::Float: {
+      char buf[24];
+      std::snprintf(buf, sizeof buf, "f%016llx", static_cast<unsigned long long>(c.fbits));
+      return buf;
+    }
+    case Obj::Kind::Str: return "s" + std::to_string(c.s.size()) + ":" + c.s;
+    case Obj::Kind::Tuple: {
+      std::string out = "t" + std::to_string(c.items.size()) + ":";
+      for (const auto &it : c.items) out += encode_const(*it);
+      return out;
+    }
+    case Obj::Kind::Bytes: refuse("bytes constant not lowered yet");
+    case Obj::Kind::Code: refuse("code constant in this position not lowered yet");
+    case Obj::Kind::Other:
+      switch (c.other) {
+        case 'x': case 'y': refuse("complex constant not lowered yet");
+        case 'S': refuse("StopIteration constant not lowered yet");
+        default: refuse("constant of this kind not lowered yet");
+      }
+  }
+  refuse("constant of an unknown kind");
+}
 
 // What a code object must look like to be lowered at all: a plain function or the module. Refused before anything is
 // lowered, so the reason is the construct's and not a call site's (a call to a *args function is refused here).
@@ -283,30 +336,28 @@ class FnLower {
     line(call + "))");
   }
 
-  // The tag and payload of a constant that the stack or the return value holds (refused for other constants).
-  std::pair<int, std::int64_t> constant_pv(const Obj &c) {
+  // Writes a constant into the PV at p: a word (an int, a bool, None, a float) is stored, and any other constant (a str, a
+  // tuple, Ellipsis) is made by the runtime from its encoding (once per site; it is immutable).
+  void constant_into(const std::string &p, const Obj &c) {
     switch (c.kind) {
       case Obj::Kind::Int:
         if (c.big || c.i >= kConstLimit || c.i <= -kConstLimit) fail("integer constant wider than 62 bits not lowered yet");
-        return {kTagInt, c.i};
-      case Obj::Kind::True: return {kTagBool, 1};
-      case Obj::Kind::False: return {kTagBool, 0};
-      case Obj::Kind::None: return {kTagNone, 0};
-      case Obj::Kind::Str: fail("str constant not lowered yet");
-      case Obj::Kind::Bytes: fail("bytes constant not lowered yet");
-      case Obj::Kind::Tuple: fail("tuple constant not lowered yet");
-      case Obj::Kind::Ellipsis: fail("Ellipsis constant not lowered yet");
-      case Obj::Kind::Code: fail("code constant in this position not lowered yet");
-      case Obj::Kind::Float: fail("float constant not lowered yet");
-      case Obj::Kind::Other:
-        switch (c.other) {
-          case 'f': case 'g': fail("float constant not lowered yet");
-          case 'x': case 'y': fail("complex constant not lowered yet");
-          case 'S': fail("StopIteration constant not lowered yet");
-          default: fail("constant of this kind not lowered yet");
-        }
+        set_tag(p, kTagInt, c.i);
+        return;
+      case Obj::Kind::True: set_tag(p, kTagBool, 1); return;
+      case Obj::Kind::False: set_tag(p, kTagBool, 0); return;
+      case Obj::Kind::None: set_tag(p, kTagNone, 0); return;
+      case Obj::Kind::Float: set_tag(p, kTagFloat, static_cast<std::int64_t>(c.fbits)); return;
+      default: break;
     }
-    fail("constant of an unknown kind");
+    std::string enc;
+    try {
+      enc = encode_const(c);
+    } catch (const std::runtime_error &e) {
+      std::string msg = e.what();
+      fail(msg.substr(std::string("refused: ").size()));
+    }
+    helper("pyrt_const", {p, "@\"" + m_.str(enc) + "\""});
   }
 
   // The stack's kinds as the shared walk keeps them: each entry is its kind and index (the depth is the entry count).
@@ -360,6 +411,10 @@ class FnLower {
   void need_val(const Kind &k, const char *what) {
     if (k.k != Kind::Val) fail(std::string(kind_name(k)) + " " + what + " not lowered yet");
   }
+  // A call's argument: a value, or a range() that the runtime reads as its range (list(range(3))).
+  void need_arg(const Kind &k) {
+    if (k.k != Kind::Val && k.k != Kind::Iter) fail(std::string(kind_name(k)) + " as a call argument not lowered yet");
+  }
 
   // The name of a global load or store: a def bound once (a Func), or a value. Builtins other than range are refused.
   void load_name(const std::string &name, bool push_null, Stack &st) {
@@ -369,7 +424,14 @@ class FnLower {
       if (push_null) st.push_back(Kind{Kind::Null, 0});
       return;
     }
-    if (!m_.stores.count(name)) fail("name '" + name + "' is never assigned in the module (builtins are not lowered yet)");
+    if (!m_.stores.count(name)) {
+      if (!is_builtin(name)) fail("name '" + name + "' is never assigned in the module (that builtin is not lowered yet)");
+      std::string dst = stkp(st.size());
+      helper("pyrt_builtin", {dst, "@\"" + m_.str(name) + "\""});
+      st.push_back(Kind{Kind::Val, 0});
+      if (push_null) st.push_back(Kind{Kind::Null, 0});
+      return;
+    }
     m_.globals.insert(name);
     std::string g = globp(name);
     line("(eval (call void &\"pyrt_check_name\" " + g + " @\"" + m_.str(name) + "\"))");
@@ -415,9 +477,7 @@ class FnLower {
         st.push_back(Kind{Kind::Code, arg});
         return;
       }
-      auto [tag, a] = constant_pv(c);
-      std::string p = stkp(d);
-      set_tag(p, tag, a);
+      constant_into(stkp(d), c);
       st.push_back(Kind{Kind::Val, 0});
       return;
     }
@@ -512,22 +572,13 @@ class FnLower {
     if (n == "SET_FUNCTION_ATTRIBUTE") fail("function attributes (defaults, annotations, closures) not lowered yet");
 
     if (n == "BINARY_OP") {
-      int op = arg >= 13 ? arg - 13 : arg;   // the in-place forms (+=, ...) compute the same value
-      int rt = -1;
-      switch (op) {
-        case 0: rt = 0; break;   // +
-        case 10: rt = 1; break;  // -
-        case 5: rt = 2; break;   // *
-        case 2: rt = 3; break;   // //
-        case 6: rt = 4; break;   // %
-        default: break;
-      }
-      if (rt < 0) fail("binary operator (NB_* " + std::to_string(arg) + ") not lowered yet");
+      // NB_* (0..12), and 13 and up for the in-place forms (+=, ...), which change a list or an array in place
+      if (arg < 0 || arg > 25) fail("binary operator (NB_* " + std::to_string(arg) + ") not lowered yet");
       if (d < 2) fail("BINARY_OP past the stack");
       need_val(st[d - 2], "as a binary operator operand");
       need_val(st[d - 1], "as a binary operator operand");
       std::string dst = stkp(d - 2), a = stkp(d - 2), b = stkp(d - 1);
-      helper("pyrt_binop", {"(const long " + std::to_string(rt) + ")", dst, a, b});
+      helper("pyrt_binop", {"(const long " + std::to_string(arg) + ")", dst, a, b});
       pop(st);
       return;
     }
@@ -539,13 +590,16 @@ class FnLower {
       need_val(st[d - 1], "as a comparison operand");
       std::string dst = stkp(d - 2), a = stkp(d - 2), b = stkp(d - 1);
       helper("pyrt_cmp", {"(const long " + std::to_string(cmp) + ")", dst, a, b});
+      // bit 16: the result is converted to a bool (a comparison that a branch tests; an array's raises there)
+      if (arg & 16) helper("pyrt_unop", {"(const long 2)", dst, dst});
       pop(st);
       return;
     }
-    if (n == "UNARY_NEGATIVE" || n == "UNARY_NOT" || n == "TO_BOOL") {
+    if (n == "UNARY_NEGATIVE" || n == "UNARY_NOT" || n == "TO_BOOL" || n == "UNARY_INVERT" ||
+        (n == "CALL_INTRINSIC_1" && arg == 5)) {   // INTRINSIC_UNARY_POSITIVE
       if (d < 1) fail(n + " past the stack");
       need_val(st[d - 1], "as an operand of a unary operator");
-      int op = n == "UNARY_NEGATIVE" ? 0 : n == "UNARY_NOT" ? 1 : 2;
+      int op = n == "UNARY_NEGATIVE" ? 0 : n == "UNARY_NOT" ? 1 : n == "TO_BOOL" ? 2 : n == "UNARY_INVERT" ? 3 : 4;
       std::string p = stkp(d - 1);
       helper("pyrt_unop", {"(const long " + std::to_string(op) + ")", p, p});
       return;
@@ -592,16 +646,33 @@ class FnLower {
       return;
     }
     if (n == "RETURN_CONST") {
-      auto [tag, a] = constant_pv(*code_.consts.at(static_cast<std::size_t>(arg)));
-      set_tag("%0", tag, a);
+      constant_into("%0", *code_.consts.at(static_cast<std::size_t>(arg)));
       line("(return)");
       falls = false;
       return;
     }
-    if (n == "CALL") {
-      if (arg < 0 || d < static_cast<std::size_t>(arg) + 2) fail("CALL past the stack");
-      std::size_t base = d - static_cast<std::size_t>(arg) - 2;
+    if (n == "CALL" || n == "CALL_KW") {
+      bool kw = n == "CALL_KW";
+      std::size_t top = kw ? d - 1 : d;   // CALL_KW's keyword names are on top, above the arguments
+      if (arg < 0 || d < static_cast<std::size_t>(arg) + 2 + (kw ? 1 : 0)) fail(n + " past the stack");
+      std::size_t base = top - static_cast<std::size_t>(arg) - 2;
       Kind callee = st[base], self = st[base + 1];
+      for (std::size_t i = base + 2; i < top; ++i) need_arg(st[i]);
+      if (callee.k == Kind::Val) {
+        // a value: a builtin, numpy's function or scalar type, or a method (self is LOAD_ATTR's); the runtime calls it
+        if (self.k == Kind::Null) set_tag(stkp(base + 1), kTagUnbound, 0);
+        else if (self.k != Kind::Self) fail("a call with " + std::string(kind_name(self)) + " as its self not lowered yet");
+        if (kw) {
+          need_val(st[d - 1], "as the keyword names of a call");
+          helper("pyrt_call_kw", {stkp(base), "(const long " + std::to_string(arg) + ")", stkp(d - 1)});
+        } else {
+          helper("pyrt_call", {stkp(base), "(const long " + std::to_string(arg) + ")"});
+        }
+        st.resize(base);
+        st.push_back(Kind{Kind::Val, 0});
+        return;
+      }
+      if (kw) fail("keyword arguments in a call of " + std::string(kind_name(callee)) + " not lowered yet");
       if (self.k != Kind::Null) fail("a method call (an object as self) not lowered yet");
       for (std::size_t i = base + 2; i < d; ++i) need_val(st[i], "as a call argument");
       if (callee.k == Kind::Func) {
@@ -627,11 +698,16 @@ class FnLower {
       return;
     }
     if (n == "GET_ITER") {
-      if (d < 1 || st.back().k != Kind::Iter) fail("iteration over something other than range() not lowered yet");
+      if (d < 1) fail("GET_ITER past the stack");
+      if (st.back().k == Kind::Iter) return;   // range() is its own iterator here
+      need_val(st.back(), "iterated");
+      std::string p = stkp(d - 1);
+      helper("pyrt_get_iter", {p, p});
+      st.back() = Kind{Kind::Iter, 0};
       return;
     }
     if (n == "FOR_ITER") {
-      if (d < 1 || st.back().k != Kind::Iter) fail("iteration over something other than range() not lowered yet");
+      if (d < 1 || st.back().k != Kind::Iter) fail("FOR_ITER without an iterator");
       std::string r = reg(), ex = reg();
       line("(let " + r + " int (call int &\"pyrt_for_iter\" " + stkp(d - 1) + " " + stkp(d) + "))");
       line("(let " + ex + " bool (eq int " + r + " (const int 0)))");
@@ -649,6 +725,99 @@ class FnLower {
       pop(st);
       return;
     }
+    if (n == "IMPORT_NAME") {
+      // [level, fromlist] -> the module; numpy is the only module the runtime has
+      const std::string &name = code_.names.at(static_cast<std::size_t>(arg));
+      if (!importable(name)) fail("import of module '" + name + "' (only numpy is lowered)");
+      if (d < 2) fail("IMPORT_NAME past the stack");
+      need_val(st[d - 2], "as an import's level");
+      need_val(st[d - 1], "as an import's from-list");
+      helper("pyrt_import", {stkp(d - 2), "@\"" + m_.str(name) + "\"", stkp(d - 1)});
+      pop(st);
+      return;
+    }
+    if (n == "IMPORT_FROM") {
+      if (d < 1) fail("IMPORT_FROM past the stack");
+      need_val(st[d - 1], "as a module");
+      const std::string &name = code_.names.at(static_cast<std::size_t>(arg));
+      helper("pyrt_getattr", {stkp(d), stkp(d - 1), "@\"" + m_.str(name) + "\""});
+      st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
+    if (n == "LOAD_ATTR") {
+      if (d < 1) fail("LOAD_ATTR past the stack");
+      need_val(st[d - 1], "as an object whose attribute is read");
+      const std::string &name = code_.names.at(static_cast<std::size_t>(arg >> 1));
+      std::string sym = "@\"" + m_.str(name) + "\"";
+      if (arg & 1) {
+        // the method form: [method, self] or [attribute, NULL], decided at run time
+        helper("pyrt_load_method", {stkp(d - 1), sym});
+        st.push_back(Kind{Kind::Self, 0});
+      } else {
+        std::string p = stkp(d - 1);
+        helper("pyrt_getattr", {p, p, sym});
+      }
+      return;
+    }
+    if (n == "BUILD_LIST" || n == "BUILD_TUPLE" || n == "BUILD_SLICE") {
+      if (arg < 0 || static_cast<std::size_t>(arg) > d) fail(n + " past the stack");
+      if (n == "BUILD_SLICE" && arg != 2 && arg != 3) fail("BUILD_SLICE of " + std::to_string(arg) + " items");
+      std::size_t lo = d - static_cast<std::size_t>(arg);
+      for (std::size_t i = lo; i < d; ++i) need_val(st[i], "as an item");
+      std::string p = stkp(lo);
+      helper(n == "BUILD_LIST" ? "pyrt_build_list" : n == "BUILD_TUPLE" ? "pyrt_build_tuple" : "pyrt_build_slice",
+             {p, p, "(const long " + std::to_string(arg) + ")"});
+      st.resize(lo);
+      st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
+    if (n == "LIST_EXTEND") {
+      if (arg < 1 || static_cast<std::size_t>(arg) + 1 > d) fail("LIST_EXTEND past the stack");
+      need_val(st[d - 1], "extending a list");
+      need_val(st[d - 1 - static_cast<std::size_t>(arg)], "as the list LIST_EXTEND extends");
+      helper("pyrt_list_extend", {stkp(d - 1 - static_cast<std::size_t>(arg)), stkp(d - 1)});
+      pop(st);
+      return;
+    }
+    if (n == "BINARY_SUBSCR") {
+      if (d < 2) fail("BINARY_SUBSCR past the stack");
+      need_val(st[d - 2], "subscripted");
+      need_val(st[d - 1], "as a subscript");
+      std::string p = stkp(d - 2);
+      helper("pyrt_getitem", {p, p, stkp(d - 1)});
+      pop(st);
+      return;
+    }
+    if (n == "STORE_SUBSCR") {   // [value, container, key]
+      if (d < 3) fail("STORE_SUBSCR past the stack");
+      for (std::size_t i = d - 3; i < d; ++i) need_val(st[i], "in an item assignment");
+      helper("pyrt_setitem", {stkp(d - 2), stkp(d - 1), stkp(d - 3)});
+      st.resize(d - 3);
+      return;
+    }
+    if (n == "BINARY_SLICE") {   // [container, start, stop]
+      if (d < 3) fail("BINARY_SLICE past the stack");
+      for (std::size_t i = d - 3; i < d; ++i) need_val(st[i], "in a slice");
+      std::string p = stkp(d - 3);
+      helper("pyrt_getslice", {p, p, stkp(d - 2), stkp(d - 1)});
+      st.resize(d - 2);
+      return;
+    }
+    if (n == "STORE_SLICE") {   // [value, container, start, stop]
+      if (d < 4) fail("STORE_SLICE past the stack");
+      for (std::size_t i = d - 4; i < d; ++i) need_val(st[i], "in a slice assignment");
+      helper("pyrt_setslice", {stkp(d - 3), stkp(d - 2), stkp(d - 1), stkp(d - 4)});
+      st.resize(d - 4);
+      return;
+    }
+    if (n == "UNPACK_SEQUENCE") {
+      if (d < 1) fail("UNPACK_SEQUENCE past the stack");
+      need_val(st[d - 1], "unpacked");
+      helper("pyrt_unpack", {stkp(d - 1), "(const long " + std::to_string(arg) + ")"});
+      pop(st);
+      for (int i = 0; i < arg; ++i) st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
     fail(opcode_reason(n) + " not lowered yet");
   }
 
@@ -660,7 +829,7 @@ class FnLower {
       return "generator (" + n + ")";
     }
     if (n == "LOAD_BUILD_CLASS") return "class definition (" + n + ")";
-    if (n == "IMPORT_NAME" || n == "IMPORT_FROM") return "import (" + n + ")";
+    if (n == "IMPORT_STAR") return "import * (" + n + ")";
     if (n == "FORMAT_SIMPLE" || n == "FORMAT_WITH_SPEC" || n == "BUILD_STRING" || n == "CONVERT_VALUE") {
       return "f-string (" + n + ")";
     }
@@ -668,8 +837,8 @@ class FnLower {
         n == "SET_ADD") {
       return "comprehension (" + n + ")";
     }
-    if (n == "BUILD_LIST" || n == "LIST_EXTEND" || n == "BUILD_MAP" || n == "BUILD_SET" || n == "BUILD_CONST_KEY_MAP") {
-      return "list, dict or set display (" + n + ")";
+    if (n == "BUILD_MAP" || n == "BUILD_SET" || n == "BUILD_CONST_KEY_MAP" || n == "SET_UPDATE" || n == "DICT_UPDATE") {
+      return "dict or set display (" + n + ")";
     }
     if (n == "MAKE_CELL" || n == "COPY_FREE_VARS" || starts("LOAD_DEREF") || starts("STORE_DEREF") || n == "LOAD_CLOSURE" ||
         n == "DELETE_DEREF" || n == "LOAD_FROM_DICT_OR_DEREF") {
@@ -679,12 +848,8 @@ class FnLower {
         n == "WITH_EXCEPT_START" || n == "CHECK_EG_MATCH" || n == "LOAD_ASSERTION_ERROR") {
       return "exception handling (" + n + ")";
     }
-    if (n == "CALL_KW" || n == "CALL_FUNCTION_EX" || n == "KW_NAMES") return "keyword or star arguments (" + n + ")";
-    if (n == "BUILD_TUPLE" || n == "UNPACK_SEQUENCE" || n == "BUILD_SLICE" || n == "BINARY_SUBSCR" || n == "STORE_SUBSCR" ||
-        n == "BINARY_SLICE" || n == "STORE_SLICE" || n == "LOAD_ATTR" || n == "STORE_ATTR" || n == "DELETE_ATTR" ||
-        n == "CONTAINS_OP" || n == "IS_OP" || n == "LOAD_SUPER_ATTR") {
-      return "opcode " + n;
-    }
+    if (n == "CALL_FUNCTION_EX") return "star arguments (" + n + ")";
+    if (n == "CALL_INTRINSIC_1" || n == "CALL_INTRINSIC_2") return "intrinsic (" + n + ")";
     if (n == "DELETE_NAME" || n == "DELETE_FAST" || n == "DELETE_GLOBAL") return "del (" + n + ")";
     return "opcode " + n;
   }

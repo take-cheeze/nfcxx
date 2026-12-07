@@ -9,6 +9,7 @@
 #   lower/rterr/*.py    a run-time error: the exit status (1) and the last line of the reference's stderr (the exception
 #                       line, e.g. "ZeroDivisionError: ...") must appear in the program's stderr.
 #   lower/err/*.py      refused: cpy_lower must exit 3 with "refused:" on stderr and print nothing on stdout.
+# The np_* programs import numpy, which the runtime implements in C (runtime/pynp.c); python3's reference is real numpy.
 #
 #   PYTHON=python3 MRB=/path/to/mruby tests/cpython/lower/run.sh
 # The emitter runs under mruby: MRB names the mruby interpreter (scripts/mrb.rb builds one when MRB is unset). Exit 77
@@ -27,9 +28,13 @@ if ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 13) else 1)
   echo "cpython-lower: skipped (PYTHON must be CPython 3.13)"
   exit 77
 fi
+# lower/np_*.py and lower/rterr/np_*.py use numpy: the reference needs it, so they are skipped without it.
+have_np=1
+"$PY" -c 'import numpy' 2>/dev/null || { have_np=0; echo "cpython-lower: numpy is not installed for $PY; np_* programs skipped"; }
 c++ -std=c++17 -Wall -Wextra -o "$work/lower" "$src/cpy_marshal.cpp" "$src/cpy_lower.cpp" "$root/tools/common/stack_slots.cpp" \
   "$src/cpy_lower_main.cpp" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/pyrt.o" "$dir/runtime/pyrt.c" || exit 1
+cc -std=c99 -Wall -Wextra -c -o "$work/pynp.o" "$dir/runtime/pynp.c" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/driver.o" "$dir/runtime/driver.c" || exit 1
 
 # compile FILE.py to FILE.pyc (CPython 3.13, timestamp-based, the default)
@@ -44,13 +49,14 @@ build() {
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
-  cc -o "$work/$base.bin" "$work/$base.s" "$work/pyrt.o" "$work/driver.o" -lm || { echo "link"; return 1; }
+  cc -o "$work/$base.bin" "$work/$base.s" "$work/pyrt.o" "$work/pynp.o" "$work/driver.o" -lm || { echo "link"; return 1; }
 }
 
 fail=0
 n=0
 for py in "$dir"/lower/*.py; do
   base=$(basename "$py" .py)
+  case $base in np_*) [ "$have_np" -eq 1 ] || continue ;; esac
   mkdir -p "$work/$base"
   pyc "$py" "$work/$base/$base.pyc" || { echo "FAIL $base: python3 refused the source"; fail=1; continue; }
   if ! msg=$(build "$work/$base/$base.pyc" "$base"); then echo "FAIL $base: $msg"; fail=1; continue; fi
@@ -81,6 +87,7 @@ done
 # lower/rterr/*.py lower and run, and must fail at run time with exit 1 and the exception line that python3 prints last.
 for py in "$dir"/lower/rterr/*.py; do
   base=$(basename "$py" .py)
+  case $base in np_*) [ "$have_np" -eq 1 ] || continue ;; esac
   mkdir -p "$work/rterr/$base"
   pyc "$py" "$work/rterr/$base/$base.pyc" || { echo "FAIL rterr/$base: python3 refused the source"; fail=1; continue; }
   if ! msg=$(build "$work/rterr/$base/$base.pyc" "rterr_$base"); then echo "FAIL rterr/$base: $msg"; fail=1; continue; fi

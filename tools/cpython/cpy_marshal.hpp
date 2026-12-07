@@ -11,14 +11,15 @@ namespace cpy {
 
 struct Code;
 
-// One marshal object. Only the kinds the lowering reads are decoded; the rest (floats, complex numbers, containers
-// other than tuples) are kept as Kind::Other, and the lowering refuses them where they are used.
+// One marshal object. Only the kinds the lowering reads are decoded; the rest (complex numbers, containers other than
+// tuples) are kept as Kind::Other, and the lowering refuses them where they are used.
 struct Obj {
   enum class Kind { None, True, False, Ellipsis, Int, Float, Str, Bytes, Tuple, Code, Other };
   Kind kind = Kind::Other;
   std::int64_t i = 0;                        // Int: the value, when it fits in 62 bits (see `big`)
   bool big = false;                          // Int: wider than the lowering handles (a bignum)
-  std::string s;                             // Str (UTF-8 or ASCII bytes), Bytes, Float text is not kept
+  std::uint64_t fbits = 0;                   // Float: the bits of the double
+  std::string s;                             // Str (UTF-8 or ASCII bytes), Bytes
   std::vector<std::shared_ptr<Obj>> items;   // Tuple
   std::shared_ptr<Code> code;                // Code
   char other = '?';                          // Other: the marshal type code

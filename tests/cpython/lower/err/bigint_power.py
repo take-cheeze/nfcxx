@@ -1,2 +1,1 @@
-base = 2
-result = base ** 70
+result = 1180591620717411303424

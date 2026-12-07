@@ -4,6 +4,8 @@
 #include "cpy_marshal.hpp"
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace cpy {
@@ -42,8 +44,14 @@ class Reader {
       case 'i': o->kind = Obj::Kind::Int; o->i = long32(); break;
       case 'I': o->kind = Obj::Kind::Int; o->i = static_cast<std::int64_t>(long64()); break;
       case 'l': long_digits(*o); break;
-      case 'g': skip(8); o->other = 'g'; break;                       // binary float
-      case 'f': skip(byte()); o->other = 'f'; break;                  // text float
+      case 'g': o->kind = Obj::Kind::Float; o->fbits = le(8); break;   // binary float: the IEEE bits, little-endian
+      case 'f': {                                                      // text float (marshal version < 2)
+        std::string text = bytes(byte());
+        double x = std::strtod(text.c_str(), nullptr);
+        o->kind = Obj::Kind::Float;
+        std::memcpy(&o->fbits, &x, sizeof x);
+        break;
+      }
       case 'y': skip(16); o->other = 'y'; break;                      // binary complex
       case 'x': skip(byte()); skip(byte()); o->other = 'x'; break;    // text complex
       case 's': o->kind = Obj::Kind::Bytes; o->s = bytes(long32()); break;
