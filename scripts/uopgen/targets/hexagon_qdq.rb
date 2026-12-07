@@ -132,5 +132,44 @@ module UopGen
         "}"
       ].join("\n") + "\n"
     end
+
+    # Emits dsp_graph.py's SIM_MAIN C harness for hexagon-sim (VTCM base, SSR bit 26, pcycle profiling).
+    def self.emit_sim_main(input_bytes:, output_bytes:)
+      <<~C
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        extern unsigned long long hexagon_sim_read_pcycles(void);
+        static unsigned long long g_prof[512], g_last;
+        #define G_PROF(i) (g_prof[i] += hexagon_sim_read_pcycles() - g_last, g_last = hexagon_sim_read_pcycles())
+        #define INPUT_BYTES #{input_bytes}
+        #define OUTPUT_BYTES #{output_bytes}
+        #include "graph.h"
+        unsigned char* __hmx_vtcm;
+        unsigned int __hmx_gen = 1;
+        static void rd(const char* p, void* d, unsigned n) { FILE* f = fopen(p, "rb"); if (!f || fread(d, 1, n, f) != n) { printf("read %s\\n", p); exit(1); } fclose(f); }
+        int main(int argc, char** argv) {
+          int reps = argc > 1 ? atoi(argv[1]) : 1;
+          unsigned base; __asm__ volatile("%0 = cfgbase" : "=r"(base));
+          __hmx_vtcm = (unsigned char*)(*(volatile unsigned*)((base << 16) + 0x38) << 16);
+          unsigned r; __asm__ volatile("%0 = ssr" : "=r"(r)); r |= 1u << 26; __asm__ volatile("ssr = %0; isync" :: "r"(r));
+          unsigned char* blob = aligned_alloc(128, G_BLOB_BYTES + 128);
+          rd("blob.bin", blob, G_BLOB_BYTES);
+          unsigned char* B[G_NBUF];
+          for (int i = 0; i < G_NBUF; i++) {
+            B[i] = aligned_alloc(128, G_BYTES[i]);
+            if (G_OFF[i] >= 0) memcpy(B[i], blob + G_OFF[i], G_BYTES[i]); else memset(B[i], 0, G_BYTES[i]);
+          }
+          rd("input.bin", B[G_INPUT], INPUT_BYTES);
+          unsigned long long t0 = hexagon_sim_read_pcycles();
+          for (int i = 0; i < reps; i++) { g_last = hexagon_sim_read_pcycles(); g_run(B); }
+          unsigned long long t1 = hexagon_sim_read_pcycles();
+          FILE* f = fopen("out.bin", "wb"); fwrite(B[G_OUTPUT], 1, OUTPUT_BYTES, f); fclose(f);
+          printf("graph pcycles %llu\\n", (t1 - t0) / reps);
+          for (int i = 0; i < 512 && g_prof[i]; i++) printf("call %d pcycles %llu\\n", i, g_prof[i] / reps);
+          return 0;
+        }
+      C
+    end
   end
 end
