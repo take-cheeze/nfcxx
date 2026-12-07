@@ -273,7 +273,10 @@ class CodeGen
   # INLINE_NIL_RECEIVER: the gate also takes an ivar class hint, and an ivar no path assigned yet is
   # nil, so nil runs the send's own NoMethodError (bc2cpp_nil_receiver) when nil answers `name` nowhere.
   # `args` are the send's positional argument registers, which nil's NoMethodError carries (NoMethodError#args).
-  def inline_receiver_guard(predicate, recv_expr, expected, name: nil, args: [])
+  # INLINE_RECEIVER_PROVEN: no tripwire where the flow proves the receiver is the class (note_inline_receiver_proven).
+  def inline_receiver_guard(predicate, recv_expr, expected, name: nil, args: [], proven: false)
+    return '' if proven
+
     "    if (!#{predicate}(#{recv_expr})) { #{inline_nil_arm(recv_expr, name, args)}" \
       "#{inline_raise('TypeError', "expected #{expected}")} }\n"
   end
@@ -346,7 +349,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    out << inline_receiver_guard('mrb_array_p', recv_expr, 'Array receiver for inlined #each', name: 'each')
+    out << inline_receiver_guard('mrb_array_p', recv_expr, 'Array receiver for inlined #each', name: 'each',
+                                 proven: inline_receiver_proven?(irep, region))
     out << "    for (mrb_int bc2cpp_each_i_#{addr} = 0; " \
            "bc2cpp_each_i_#{addr} < ary_size(#{recv_expr}); " \
            "++bc2cpp_each_i_#{addr}) {\n"
@@ -401,7 +405,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    out << inline_receiver_guard('mrb_array_p', recv_expr, 'Array receiver for inlined #each_index', name: 'each_index')
+    out << inline_receiver_guard('mrb_array_p', recv_expr, 'Array receiver for inlined #each_index', name: 'each_index',
+                                 proven: inline_receiver_proven?(irep, region))
     out << "    for (mrb_int bc2cpp_eachidx_i_#{addr} = 0; " \
            "bc2cpp_eachidx_i_#{addr} < ary_size(#{recv_expr}); " \
            "++bc2cpp_eachidx_i_#{addr}) {\n"
@@ -479,7 +484,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    out << inline_receiver_guard('mrb_hash_p', recv_expr, 'Hash receiver for inlined #each', name: 'each')
+    out << inline_receiver_guard('mrb_hash_p', recv_expr, 'Hash receiver for inlined #each', name: 'each',
+                                 proven: inline_receiver_proven?(irep, region))
     if HashInplaceIter.on?
       snap = "bc2cpp_heach_s_#{addr}"
       out << hash_snapshot_lines(recv_expr, :pairs, snap, irep)
@@ -523,7 +529,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    out << inline_receiver_guard('mrb_hash_p', recv_expr, 'Hash receiver for inlined #each_key', name: 'each_key')
+    out << inline_receiver_guard('mrb_hash_p', recv_expr, 'Hash receiver for inlined #each_key', name: 'each_key',
+                                 proven: inline_receiver_proven?(irep, region))
     if HashInplaceIter.on?
       snap = "bc2cpp_ekey_s_#{addr}"
       out << hash_snapshot_lines(recv_expr, :keys, snap, irep)
@@ -684,7 +691,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    guard = inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined ##{meth}", name: meth)
+    guard = inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined ##{meth}", name: meth,
+                                  proven: inline_receiver_proven?(irep, region))
     lead, size, entry = loop_element_source(region, recv_expr, "bc2cpp_collect_s_#{addr}", irep, guard)
     out << lead
     out << "    mrb_value bc2cpp_collect_acc_#{addr} = mrb_ary_new(M);\n" if %w[map select reject filter_map].include?(meth)
@@ -773,7 +781,8 @@ class CodeGen
     out = String.new
     out << "  {\n"
     guard = inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined ##{meth}", name: meth,
-                                                                                                 args: is_fold ? ["r#{region[:init_reg]}"] : [])
+                                  args: is_fold ? ["r#{region[:init_reg]}"] : [],
+                                  proven: inline_receiver_proven?(irep, region))
     lead, size, entry = loop_element_source(region, recv_expr, "bc2cpp_accum_s_#{addr}", irep, guard)
     out << lead
     out << "    mrb_bool bc2cpp_accum_broke_#{addr} = FALSE;\n"
@@ -1039,7 +1048,8 @@ class CodeGen
     end_label = "Lbc2cpp_sym_end_#{region[:sym_addr]}"
     out = String.new
     out << "  {\n"
-    guard = inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined &:#{sym}", name: meth)
+    guard = inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined &:#{sym}", name: meth,
+                                  proven: inline_receiver_proven?(irep, region))
     lead, size, entry = loop_element_source(region, recv_expr, "bc2cpp_sym_s_#{region[:sym_addr]}", irep, guard)
     out << lead
     case meth
@@ -1234,7 +1244,8 @@ class CodeGen
 
     out = String.new
     out << "  {\n"
-    out << inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined ##{meth}", name: meth)
+    out << inline_receiver_guard('mrb_array_p', recv_expr, "Array receiver for inlined ##{meth}", name: meth,
+                                 proven: inline_receiver_proven?(irep, region))
     out << "    mrb_bool bc2cpp_sort_broke_#{addr} = FALSE;\n"
     out << "    mrb_int bc2cpp_sort_n_#{addr} = ary_size(#{recv_expr});\n"
     out << "    mrb_value bc2cpp_sort_keys_#{addr} = mrb_ary_new_capa(M, bc2cpp_sort_n_#{addr});\n"
