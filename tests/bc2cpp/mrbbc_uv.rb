@@ -157,6 +157,45 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     $stdout.write([lines, rest, chomped, title].inspect)
   RUBY
+  # Child processes (mrbbc_process_send on libuv's uv_spawn): backticks, system and spawn (a command line through /bin/sh -c
+  # when it has the shell's metacharacters, else exec'd; argv; an environment Hash; exception:), Process.wait/wait2/pid and
+  # $? as a Process::Status, Open3.capture2/capture2e/capture3 (stdin_data:, chdir:), and a missing command. Pids vary
+  # between runs: only their class, and the status texts with the pid masked.
+  children = fixture.call('children', <<~'RUBY')
+    r = []
+    r << `echo hi`
+    r << [$?.success?, $?.exitstatus, $?.exited?, $?.signaled?, $?.termsig, $?.to_i, $?.class, $?.pid.is_a?(Integer), $? == 0]
+    r << [system("true"), system("false"), $?.exitstatus, system("sh -c 'exit 3'"), $?.exitstatus, $?.to_i, $?.success?]
+    r << [system("nosuchcmd"), $?.exitstatus, system("echo", "a b"), system("exit 5"), $?.exitstatus]
+    r << (begin; `nosuchcmd`; rescue => e; [e.class, e.message]; end)
+    r << [`printf 'x\ny'`, `exit 3`, $?.exitstatus, $?.to_s.sub(/\d+/, "N"), $?.inspect.sub(/\d+/, "N")]
+    r << [system("kill -9 $$"), $?.signaled?, $?.termsig, $?.exitstatus, $?.success?, $?.to_s.sub(/\d+/, "N"), $?.to_i, $?.exited?]
+    pid = spawn("sh", "-c", "exit 4")
+    r << [Process.wait(pid) == pid, $?.exitstatus, $?.pid == pid]
+    r << Process.wait2(spawn("false")).last.exitstatus
+    r << (begin; Process.wait; rescue => e; [e.class, e.message]; end)
+    r << [Process.pid.is_a?(Integer), Process.last_status.exitstatus, $?.is_a?(Process::Status)]
+    require "open3"
+    o, s = Open3.capture2("echo hi")
+    r << [o, s.success?]
+    r << Open3.capture3("sh", "-c", "echo out; echo err >&2; exit 2").then { |a, b, c| [a, b, c.exitstatus] }
+    r << Open3.capture2e("sh -c 'echo a; echo b >&2'")[0]
+    r << Open3.capture2("cat", stdin_data: "xyz")[0]
+    r << Open3.capture3({"FOO" => "bar"}, "sh -c 'echo $FOO'")[0]
+    r << Open3.capture2("pwd", chdir: "/")[0]
+    r << (begin; Open3.capture3("nosuchcmd"); rescue => e; [e.class, e.message]; end)
+    r << (system("false", exception: true) rescue [$!.class, $!.message])
+    r << (system("nosuch", exception: true) rescue [$!.class, $!.message])
+    r << [system({"X" => "1"}, "sh", "-c", "exit $X"), $?.exitstatus]
+    r << [`echo 1;  echo 2`, system(""), $?.exitstatus]
+    args = ["-c", "exit 6"]
+    r << [system("sh", *args), $?.exitstatus]
+    cmd = ["sh", "-c", "echo $A; exit 2"]
+    opts = {chdir: "/"}
+    o, e, s = Open3.capture3({"A" => "z"}, *cmd, **opts)
+    r << [o, e, s.exitstatus, Process.wait(Process.spawn(*["sh", "-c", "exit 7"])).is_a?(Integer), $?.exitstatus]
+    $stdout.write(r.inspect)
+  RUBY
   lines_file = File.join(dir, 'lines.ini')
   File.write(lines_file, "[RPG_RT]\r\nGameTitle=Quest\n\nlast")
   predicates = fixture.call('predicates', <<~'RUBY')
@@ -195,7 +234,13 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'close_stdout' => ['$stdout.close', 'NotImplementedError'],
     'read_closed' => ['io = File.open(ARGV[0]); io.close; io.read', 'IOError'],
     'rewind_closed' => ['io = File.open(ARGV[0]); io.close; io.rewind', 'IOError'],
-    'rewind_stdout' => ['$stdout.rewind', 'NotImplementedError']
+    'rewind_stdout' => ['$stdout.rewind', 'NotImplementedError'],
+    'spawn_missing' => ['spawn("mrbbc-no-such-command")', 'Errno::ENOENT'],
+    'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
+    'wait_none' => ['Process.wait', 'Errno::ECHILD'],
+    'system_type' => ['system("echo", 1)', 'TypeError'],
+    'system_option' => ['system("true", out: "/dev/null")', 'NotImplementedError'],
+    'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
   # flags, permission bits: write, puts, read, flock, fsync, fileno, chmod, closed when its block returns, breaks or raises),
@@ -280,7 +325,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
-     [file_lines, "file_lines#{value}", [lines_file]]].each do |src, name, args2|
+     [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
       exe = build.call(value, name, [src])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")
@@ -324,6 +369,11 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     exe = build.call(value, "unhosted#{value}", [src], false)
     out, err, result = Open3.capture3(exe)
     check.call('unhosted I/O was not refused', result.exitstatus == 1 && out == 'ok' && err.include?('MRBBC_LIBUV=1'))
+    # and a child process needs it too ($? stays nil)
+    src = fixture.call('unhosted_child', '$stdout.write($?.inspect)' + "\n" + '`true`')
+    exe = build.call(value, "unhosted_child#{value}", [src], false)
+    out, err, result = Open3.capture3(exe)
+    check.call('unhosted child was not refused', result.exitstatus == 1 && out == 'nil' && err.include?('MRBBC_LIBUV=1'))
   end
 end
 puts "bc2cpp mrbbc libuv runtime: #{checks} checks passed"

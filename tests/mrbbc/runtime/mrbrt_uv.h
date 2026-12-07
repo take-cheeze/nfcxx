@@ -27,6 +27,31 @@ int mrbbc_uv_flock(int fd, int op);
 int mrbbc_uv_cwd(char *buf, size_t size);
 long mrbbc_uv_scandir(const char *path, char **names, int **kinds);
 int mrbbc_uv_fnmatch(const char *pattern, const char *name);
+/* Child processes (Kernel#system, spawn, backticks, Open3.capture*): uv_spawn on the default loop, run until the child
+ * exits. A child's standard stream is the host's (MRBBC_UV_INHERIT), a pipe the parent reads into a buffer
+ * (MRBBC_UV_CAPTURE; stderr's MRBBC_UV_TO_OUT: the pipe of stdout), or for stdin a pipe fed with in_data. */
+enum { MRBBC_UV_INHERIT = 0, MRBBC_UV_CAPTURE = 1, MRBBC_UV_TO_OUT = 2, MRBBC_UV_FEED = 3 };
+typedef struct {
+  const char *file;  /* the program: searched in PATH when it has no '/' */
+  char **args;       /* argv, NULL-terminated */
+  char **env;        /* "NAME=value" strings, NULL-terminated, or NULL for the host's environment */
+  const char *cwd;   /* or NULL */
+  int in_mode, out_mode, err_mode;
+  const char *in_data;
+  size_t in_len;
+} MrbbcUvChildOpts;
+typedef struct {
+  char *out, *err; /* malloc'd (the caller frees), or NULL when nothing was read */
+  size_t out_len, err_len;
+} MrbbcUvCapture;
+int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status);
+int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid);
+int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status);
+int mrbbc_uv_getpid(void);
+char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear);
+void mrbbc_uv_env_free(char **env);
+int mrbbc_uv_needs_shell(const char *cmd);
+const char *mrbbc_uv_signal_name(int sig);
 const char *mrbbc_uv_error(int code);
 const char *mrbbc_uv_error_name(int code);
 #endif

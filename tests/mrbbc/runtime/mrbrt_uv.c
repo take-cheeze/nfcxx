@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <signal.h>
 #ifndef _WIN32
 #include <sys/file.h>
 #endif
@@ -276,6 +277,357 @@ long mrbbc_uv_scandir(const char *path, char **names, int **kinds) {
 
 /* Whether a name matches one component of a glob pattern (fnmatch(3); a leading dot only matches a dot in the pattern). */
 int mrbbc_uv_fnmatch(const char *pattern, const char *name) { return fnmatch(pattern, name, FNM_PERIOD) == 0; }
+
+/* ---- child processes ----
+ * Every child is spawned on libuv's default loop, which no Ruby value is attached to: a child's record (UvChild) stays in
+ * uv_children from its spawn until a wait takes its status, so a child that ends while the loop runs for another one keeps
+ * its status. A wait runs the loop one turn at a time (UV_RUN_ONCE) until the child has exited and its handle is closed;
+ * mrbbc_uv_child_run also until its pipes have reached EOF and are closed. */
+typedef struct UvChild {
+  uv_process_t proc;
+  int pid, exited, closed, status;
+  struct UvChild *next;
+} UvChild;
+static UvChild *uv_children;
+
+typedef struct {
+  uv_pipe_t pipe;
+  char *buf;
+  size_t len, cap;
+  int closed;
+} UvReader;
+
+typedef struct {
+  uv_pipe_t pipe;
+  uv_write_t req;
+  int closed;
+} UvWriter;
+
+static void child_closed(uv_handle_t *h) { ((UvChild *)h)->closed = 1; }
+
+/* the wait status the host's waitpid(2) gives: the exit code in bits 8..15, or the signal in bits 0..6 */
+static void child_exited(uv_process_t *p, int64_t exit_status, int term_signal) {
+  UvChild *c = (UvChild *)p;
+  c->exited = 1;
+  c->status = term_signal != 0 ? (term_signal & 0x7f) : (int)((exit_status & 0xff) << 8);
+  uv_close((uv_handle_t *)p, child_closed);
+}
+
+static void reader_closed(uv_handle_t *h) { ((UvReader *)h)->closed = 1; }
+static void writer_closed(uv_handle_t *h) { ((UvWriter *)h)->closed = 1; }
+
+static void reader_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+  (void)h;
+  buf->base = malloc(suggested);
+  buf->len = buf->base != NULL ? suggested : 0;
+}
+
+static void reader_read(uv_stream_t *s, ssize_t nread, const uv_buf_t *buf) {
+  UvReader *r = (UvReader *)s;
+  if (nread > 0) {
+    if (r->len + (size_t)nread > r->cap) {
+      size_t cap = r->cap ? r->cap : 256;
+      char *grown;
+      while (r->len + (size_t)nread > cap) cap *= 2;
+      grown = realloc(r->buf, cap);
+      if (grown == NULL) nread = UV_ENOMEM;
+      else {
+        r->buf = grown;
+        r->cap = cap;
+      }
+    }
+    if (nread > 0) {
+      memcpy(r->buf + r->len, buf->base, (size_t)nread);
+      r->len += (size_t)nread;
+    }
+  }
+  free(buf->base);
+  if (nread < 0 && !uv_is_closing((uv_handle_t *)s)) uv_close((uv_handle_t *)s, reader_closed);
+}
+
+static void writer_wrote(uv_write_t *req, int status) {
+  (void)status; /* EPIPE: the child did not read all of its input, as Open3's ignores */
+  uv_close((uv_handle_t *)req->handle, writer_closed);
+}
+
+static void close_fd(int fd) {
+  uv_fs_t req;
+  if (fd < 0) return;
+  uv_fs_close(NULL, &req, fd, NULL);
+  uv_fs_req_cleanup(&req);
+}
+
+static void child_unlink(UvChild *c) {
+  UvChild **p = &uv_children;
+  while (*p != NULL && *p != c) p = &(*p)->next;
+  if (*p == c) *p = c->next;
+  free(c);
+}
+
+/* spawn a child with the given descriptors as its 0, 1 and 2: its record (linked into uv_children), or NULL with *err set */
+static UvChild *child_start(const MrbbcUvChildOpts *o, const int fds[3], int *err) {
+  uv_loop_t *loop = uv_default_loop();
+  uv_process_options_t opts;
+  uv_stdio_container_t stdio[3];
+  UvChild *c = calloc(1, sizeof *c);
+  int i;
+  if (c == NULL) {
+    *err = UV_ENOMEM;
+    return NULL;
+  }
+  memset(&opts, 0, sizeof opts);
+  for (i = 0; i < 3; i++) {
+    stdio[i].flags = UV_INHERIT_FD;
+    stdio[i].data.fd = fds[i];
+  }
+  opts.exit_cb = child_exited;
+  opts.file = o->file;
+  opts.args = o->args;
+  opts.env = o->env;
+  opts.cwd = o->cwd;
+  opts.stdio = stdio;
+  opts.stdio_count = 3;
+  *err = uv_spawn(loop, &c->proc, &opts);
+  if (*err != 0) {
+    /* the handle is initialized even when the spawn fails, and must be closed */
+    uv_close((uv_handle_t *)&c->proc, child_closed);
+    while (!c->closed) uv_run(loop, UV_RUN_ONCE);
+    free(c);
+    return NULL;
+  }
+  c->pid = c->proc.pid;
+  c->next = uv_children;
+  uv_children = c;
+  return c;
+}
+
+/* Kernel#spawn: the child's standard streams are the host's; its status waits in its record for mrbbc_uv_child_wait. 0 and
+ * *pid, or a negative error code (the program not found, ...). */
+int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
+  static const int fds[3] = {0, 1, 2};
+  int err;
+  UvChild *c = child_start(opts, fds, &err);
+  if (c == NULL) return err;
+  *pid = c->pid;
+  return 0;
+}
+
+/* Process.wait(pid) (pid -1: any child spawned and not waited for): 0 with *done_pid and *status (the wait status), with
+ * nohang *done_pid 0 when the child has not ended; 1 when there is no such child (ECHILD). */
+int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
+  uv_loop_t *loop = uv_default_loop();
+  for (;;) {
+    UvChild *c, *found = NULL;
+    int any = 0;
+    for (c = uv_children; c != NULL; c = c->next) {
+      if (pid != -1 && c->pid != pid) continue;
+      any = 1;
+      if (c->exited && c->closed) {
+        found = c;
+        break;
+      }
+    }
+    if (!any) return 1;
+    if (found != NULL) {
+      *done_pid = found->pid;
+      *status = found->status;
+      child_unlink(found);
+      return 0;
+    }
+    if (nohang) {
+      uv_run(loop, UV_RUN_NOWAIT);
+      for (c = uv_children; c != NULL; c = c->next) {
+        if ((pid == -1 || c->pid == pid) && c->exited && c->closed) break;
+      }
+      if (c == NULL) {
+        *done_pid = 0;
+        return 0;
+      }
+      continue;
+    }
+    uv_run(loop, UV_RUN_ONCE);
+  }
+}
+
+/* Spawn a child and wait for it, its output read from pipes as opts asks (cap->out, cap->err) and its input fed from
+ * opts->in_data: 0 with *pid and *status, or a negative error code when it could not be spawned (nothing to free then). */
+int mrbbc_uv_child_run(const MrbbcUvChildOpts *o, MrbbcUvCapture *cap, int *pid, int *status) {
+  uv_loop_t *loop = uv_default_loop();
+  int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1}, err_fds[2] = {-1, -1}, fds[3] = {0, 1, 2}, err = 0, done;
+  UvReader out, errr;
+  UvWriter in;
+  UvChild *c;
+#ifndef _WIN32
+  struct sigaction ignore, saved;
+#endif
+  memset(&out, 0, sizeof out);
+  memset(&errr, 0, sizeof errr);
+  memset(&in, 0, sizeof in);
+  out.closed = errr.closed = in.closed = 1;
+  cap->out = cap->err = NULL;
+  cap->out_len = cap->err_len = 0;
+  if (o->in_mode == MRBBC_UV_FEED) err = uv_pipe(in_fds, 0, 0);
+  if (err == 0 && o->out_mode == MRBBC_UV_CAPTURE) err = uv_pipe(out_fds, 0, 0);
+  if (err == 0 && o->err_mode == MRBBC_UV_CAPTURE) err = uv_pipe(err_fds, 0, 0);
+  if (err == 0) {
+    if (in_fds[0] >= 0) fds[0] = in_fds[0];
+    if (out_fds[1] >= 0) fds[1] = out_fds[1];
+    fds[2] = o->err_mode == MRBBC_UV_TO_OUT && out_fds[1] >= 0 ? out_fds[1] : err_fds[1] >= 0 ? err_fds[1] : 2;
+    c = child_start(o, fds, &err);
+  } else c = NULL;
+  /* the child's ends are the child's now */
+  close_fd(in_fds[0]);
+  close_fd(out_fds[1]);
+  close_fd(err_fds[1]);
+  if (c == NULL) {
+    close_fd(in_fds[1]);
+    close_fd(out_fds[0]);
+    close_fd(err_fds[0]);
+    return err;
+  }
+#ifndef _WIN32
+  /* a child that ends before reading its input must not end this process (CRuby ignores SIGPIPE) */
+  memset(&ignore, 0, sizeof ignore);
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  sigaction(SIGPIPE, &ignore, &saved);
+#endif
+  if (out_fds[0] >= 0) {
+    uv_pipe_init(loop, &out.pipe, 0);
+    uv_pipe_open(&out.pipe, out_fds[0]);
+    out.closed = 0;
+    uv_read_start((uv_stream_t *)&out.pipe, reader_alloc, reader_read);
+  }
+  if (err_fds[0] >= 0) {
+    uv_pipe_init(loop, &errr.pipe, 0);
+    uv_pipe_open(&errr.pipe, err_fds[0]);
+    errr.closed = 0;
+    uv_read_start((uv_stream_t *)&errr.pipe, reader_alloc, reader_read);
+  }
+  if (in_fds[1] >= 0) {
+    uv_buf_t buf = uv_buf_init((char *)o->in_data, (unsigned int)o->in_len);
+    uv_pipe_init(loop, &in.pipe, 0);
+    uv_pipe_open(&in.pipe, in_fds[1]);
+    in.closed = 0;
+    if (o->in_len == 0 || uv_write(&in.req, (uv_stream_t *)&in.pipe, &buf, 1, writer_wrote) != 0)
+      uv_close((uv_handle_t *)&in.pipe, writer_closed);
+  }
+  do {
+    done = c->exited && c->closed && out.closed && errr.closed && in.closed;
+    if (!done && uv_run(loop, UV_RUN_ONCE) == 0 && !(c->exited && c->closed && out.closed && errr.closed && in.closed)) {
+      /* nothing left to run: cannot happen while a handle is open */
+      break;
+    }
+  } while (!done);
+#ifndef _WIN32
+  sigaction(SIGPIPE, &saved, NULL);
+#endif
+  *pid = c->pid;
+  *status = c->status;
+  child_unlink(c);
+  cap->out = out.buf;
+  cap->out_len = out.len;
+  cap->err = errr.buf;
+  cap->err_len = errr.len;
+  return 0;
+}
+
+int mrbbc_uv_getpid(void) { return (int)uv_os_getpid(); }
+
+/* The host's environment with names[i] set to values[i] (a NULL value: removed), or with clear only those: a malloc'd
+ * NULL-terminated vector of "NAME=value" strings (mrbbc_uv_env_free), or NULL when out of memory. */
+char **mrbbc_uv_env_merge(char *const *names, char *const *values, long n, int clear) {
+  uv_env_item_t *items = NULL;
+  int count = 0, i;
+  long k, used = 0;
+  char **env;
+  if (!clear && uv_os_environ(&items, &count) != 0) return NULL;
+  env = calloc((size_t)count + (size_t)n + 1, sizeof *env);
+  if (env == NULL) {
+    if (items != NULL) uv_os_free_environ(items, count);
+    return NULL;
+  }
+  for (i = 0; i < count; i++) {
+    size_t a = strlen(items[i].name), b = strlen(items[i].value);
+    for (k = 0; k < n; k++)
+      if (strcmp(names[k], items[i].name) == 0) break;
+    if (k < n) continue;
+    env[used] = malloc(a + b + 2);
+    if (env[used] == NULL) break;
+    memcpy(env[used], items[i].name, a);
+    env[used][a] = '=';
+    memcpy(env[used] + a + 1, items[i].value, b + 1);
+    used++;
+  }
+  for (k = 0; k < n; k++) {
+    size_t a, b;
+    long j;
+    if (values[k] == NULL) continue;
+    for (j = k + 1; j < n; j++)
+      if (strcmp(names[j], names[k]) == 0) break;
+    if (j < n) continue; /* a later one of the same name wins */
+    a = strlen(names[k]);
+    b = strlen(values[k]);
+    env[used] = malloc(a + b + 2);
+    if (env[used] == NULL) break;
+    memcpy(env[used], names[k], a);
+    env[used][a] = '=';
+    memcpy(env[used] + a + 1, values[k], b + 1);
+    used++;
+  }
+  if (items != NULL) uv_os_free_environ(items, count);
+  return env;
+}
+
+void mrbbc_uv_env_free(char **env) {
+  long i;
+  if (env == NULL) return;
+  for (i = 0; env[i] != NULL; i++) free(env[i]);
+  free(env);
+}
+
+/* Whether a command line goes through /bin/sh -c, as CRuby decides it (rb_exec_fillarg): a shell metacharacter, a '=' in
+ * the first word, or a first word that is one of the shell's reserved words or special built-ins. Otherwise the words
+ * (split at spaces and tabs) are the program and its arguments. */
+int mrbbc_uv_needs_shell(const char *cmd) {
+  static const char *const sh_cmds[] = {"!", ".", ":", "break", "case", "continue", "do", "done", "elif", "else", "esac",
+                                        "eval", "exec", "exit", "export", "fi", "for", "if", "in", "readonly", "return",
+                                        "set", "shift", "then", "times", "trap", "unset", "until", "while"};
+  const char *p, *first = NULL;
+  size_t first_len = 0, i;
+  for (p = cmd; *p != '\0'; p++) {
+    if (*p == ' ' || *p == '\t') {
+      if (first != NULL && first_len == 0) first_len = (size_t)(p - first);
+    } else if (first == NULL) first = p;
+    if (strchr("*?{}[]<>()~&|\\$;'`\"\n#", *p) != NULL) return 1;
+    if (first_len == 0) {
+      if (*p == '=') return 1;
+      if (*p == '/') first_len = 0x100; /* a path: longer than any of sh_cmds */
+    }
+  }
+  if (first == NULL) return 0;
+  if (first_len == 0) first_len = strlen(first);
+  for (i = 0; i < sizeof sh_cmds / sizeof sh_cmds[0]; i++)
+    if (strlen(sh_cmds[i]) == first_len && strncmp(sh_cmds[i], first, first_len) == 0) return 1;
+  return 0;
+}
+
+/* The name of a signal without its SIG prefix (Signal.signame), or NULL for another number. */
+const char *mrbbc_uv_signal_name(int sig) {
+  static const struct { int sig; const char *name; } names[] = {
+#ifndef _WIN32
+      {SIGHUP, "HUP"}, {SIGINT, "INT"}, {SIGQUIT, "QUIT"}, {SIGILL, "ILL"}, {SIGTRAP, "TRAP"}, {SIGABRT, "ABRT"},
+      {SIGBUS, "BUS"}, {SIGFPE, "FPE"}, {SIGKILL, "KILL"}, {SIGUSR1, "USR1"}, {SIGSEGV, "SEGV"}, {SIGUSR2, "USR2"},
+      {SIGPIPE, "PIPE"}, {SIGALRM, "ALRM"}, {SIGTERM, "TERM"}, {SIGCHLD, "CHLD"}, {SIGCONT, "CONT"}, {SIGSTOP, "STOP"},
+      {SIGTSTP, "TSTP"}, {SIGTTIN, "TTIN"}, {SIGTTOU, "TTOU"}, {SIGURG, "URG"}, {SIGXCPU, "XCPU"}, {SIGXFSZ, "XFSZ"},
+      {SIGVTALRM, "VTALRM"}, {SIGPROF, "PROF"}, {SIGWINCH, "WINCH"}, {SIGSYS, "SYS"},
+#endif
+      {0, NULL}};
+  size_t i;
+  for (i = 0; names[i].name != NULL; i++)
+    if (names[i].sig == sig) return names[i].name;
+  return NULL;
+}
 
 const char *mrbbc_uv_error(int code) { return uv_strerror(code); }
 const char *mrbbc_uv_error_name(int code) { return uv_err_name(code); }

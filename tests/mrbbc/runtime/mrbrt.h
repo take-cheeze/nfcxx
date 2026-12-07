@@ -814,6 +814,9 @@ void mrbbc_send_unknown_const(const MV *recv, const char *name);
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */
 void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+/* child processes: Kernel#` system spawn, Process.pid wait wait2 waitpid last_status, Open3.capture*, Process::Status; $? */
+void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+void mrbbc_child_status(MV *dst);
 /* Hash#merge!(other): each pair of other is set into recv (an existing key keeps its place); the result is recv */
 void mrbbc_hash_merge_bang(MV *dst, const MV *recv, const MV *other);
 void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other);
