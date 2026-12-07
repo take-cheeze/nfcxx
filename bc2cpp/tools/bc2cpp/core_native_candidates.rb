@@ -577,6 +577,18 @@ module CoreNativeCandidates
     end.sort
   end
 
+  # UNMADE_ENTRIES: the keys of `classes`' own ROM tables and their singletons', whatever names the program spells. Each
+  # class is one CORE_FIBER_FREE proves the program never names (core_fiber_free.rb), so no instance of it is made and no
+  # lookup on the class object runs. A key with a table installed into another class too stays.
+  def unmade_candidates(entries, classes)
+    tables = classes.flat_map { |c| [c, "#{c}_singleton"] }.to_set
+    entries.group_by { |e| [e[:mt_class], e[:name]] }.filter_map do |(mt_class, name), group|
+      next unless name && tables.include?(mt_class) && group.all? { |e| e[:installed] }
+
+      "#{mt_class}##{name}"
+    end.sort
+  end
+
   # Core Ruby registrations, compiled or interpreted, whose names no lookup reaches.
   # ROM-shared keys stay: omitting a Ruby override must not replace a readonly entry with a RAM tombstone.
   def ruby_candidates(core, names, fragments, entries, proven = {}, typed: nil, suffix_bases: nil)
