@@ -155,7 +155,7 @@ struct Json {
       else { eat('['); while (!eat(']')) { data.push_back(num()); eat(','); } }
       eat(',');
     }
-    DType d = dt == "bool" ? DType::Bool : dt == "int32" ? i32 : dt == "int64" ? i64 : dt == "float32" ? f32 : f64;
+    DType d = dt == "bool" ? DType::Bool : dt == "int8" ? DType::Int8 : dt == "int32" ? i32 : dt == "int64" ? i64 : dt == "float32" ? f32 : f64;
     return arr(d, shape, data);
   }
   std::map<std::string, Array> object() {
@@ -412,7 +412,12 @@ int main(int argc, char** argv) {
   merging();
   errors();
   pad();
-  if (argc > 1) python_models(argv[1], {"imp_typed", "imp_attrs", "imp_f64", "imp_slices", "imp_fwd_conv", "imp_fwd_pool_norm"});
+  if (argc > 1) python_models(argv[1], {"imp_typed", "imp_attrs", "imp_f64", "imp_slices", "imp_fwd_conv", "imp_fwd_pool_norm", "imp_quant"});
+  if (argc > 1) {   // uint8 quantization is refused, naming the type: QuantizeLinear without a zero point (a uint8 output), a uint8 tensor
+    const std::string q = slurp(std::string(argv[1]) + "/imp_quant_uint8.onnx"), d = slurp(std::string(argv[1]) + "/imp_dequant_uint8.onnx");
+    if (!q.empty()) CHECK_ERR(hir::Graph::from_onnx(q), "QuantizeLinear: y_zero_point is omitted, which makes the output uint8; nfcuop has no uint8 dtype");
+    if (!d.empty()) CHECK_ERR(hir::Graph::from_onnx(d), "has element type UINT8; only FLOAT, DOUBLE, INT8, INT32, INT64 and BOOL are supported (nfcuop has no uint8 dtype");
+  }
   if (imported_models == 0) std::printf("SKIP importing models made by the onnx package: no models in the directory (python3, onnx or onnxruntime missing)\n");
   std::printf("%d models made by the onnx package imported and equal to onnxruntime\n", imported_models);
   if (failed) { std::printf("%d of %d checks FAILED\n", failed, checks); return 1; }

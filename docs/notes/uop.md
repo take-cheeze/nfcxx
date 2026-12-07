@@ -37,8 +37,8 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
   order; sources always have smaller ids.
 - Ops: `Const`, `Var`; `Neg Sqrt Exp2 Log2 Sin` (all but `Neg` float only); `Add Sub Mul Max`, `IDiv Mod` (ints),
   `FDiv` (floats), `CmpLt CmpNe` (result Bool), `And Or Xor` (ints and Bool), `Where`, `Cast`. Dtypes: Bool, Int32,
-  Int64, Float32, Float64, and Int8 (quantized data: the interpreter and the C renderers handle it; `hir` and the numpy layer do not
-  make it yet). `Graph::alu` infers the result dtype and throws `nfcuop::Error` for an ill-typed node.
+  Int64, Float32, Float64, and Int8 (quantized data: the interpreter and the C renderers handle it; `hir` makes it with the quantization
+  operators below, the numpy layer does not). `Graph::alu` infers the result dtype and throws `nfcuop::Error` for an ill-typed node.
 - `evaluate` is the reference semantics, and also what constant folding uses (`eval_op`): integers wrap to their
   width, `IDiv` and `Mod` truncate toward zero like C (`INT_MIN / -1` wraps, division by zero throws), a Float32 node is
   computed in double and rounded to float after every node (exact for `+ - * / sqrt`, may differ in the last bit for
@@ -94,7 +94,7 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
   BitwiseOr BitwiseXor Equal Less Greater LessOrEqual GreaterOrEqual Where Clip MatMul Transpose Reshape Squeeze Unsqueeze
   Expand ReduceSum ReduceMean ReduceMax ReduceMin ReduceProd Softmax LogSoftmax Slice Concat Pad Gemm Gather Erf Conv MaxPool
   AveragePool BatchNormalization (inference) InstanceNormalization LayerNormalization Tile CumSum ArgMax ArgMin Pow Floor
-  Ceil IsNaN IsInf`, and the forward operators listed in `nfcuop_hir.hpp`. Operands that ONNX wants as constants
+  Ceil IsNaN IsInf QuantizeLinear DequantizeLinear MatMulInteger QLinearMatMul`, and the forward operators listed in `nfcuop_hir.hpp`. Operands that ONNX wants as constants
   (Reshape's shape, the axes of Squeeze/Unsqueeze/Reduce*, Slice's bounds) are initializers; `add_node` infers dtype and shape
   with ONNX's rules (numpy broadcasting, no implicit dtype conversion, `Div` on ints truncates, `Mod` with `fmod=0` follows the
   divisor's sign) and throws `Error` for anything ONNX would reject.
@@ -109,6 +109,23 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
   becomes a shaped `Const` so it folds), each operator calls the matching `ut` function. It checks that every lowered tensor has
   the dtype and shape the graph inferred. An ONNX `Cast` float-to-int truncates like the interpreter's cast; for NaN and out-of-range
   values ONNX leaves the result undefined while nfcuop saturates and maps NaN to 0.
+- **Quantization (int8).** The versions in force at opset 18: `QuantizeLinear`-13, `y = saturate(round(x / y_scale) +
+  y_zero_point)`, the division in float32, rounded to nearest with ties to even, saturated to [-128, 127] (NaN, which ONNX leaves
+  undefined, gives -128 as in onnxruntime); `DequantizeLinear`-13, `y = (x - x_zero_point) * x_scale` in float32 (int8 `x`, or an
+  int32 `x` without a zero point, such as a quantized bias); both per tensor (a scalar or one-element scale) or per axis (a 1-D scale
+  along `axis`, default 1). `MatMulInteger`-10 gives the int32 `(A - a_zero_point) @ (B - b_zero_point)`, the zero points per tensor,
+  per row of a 2-D `A` or per column of a 2-D `B`; `QLinearMatMul`-10 requantizes that product as onnxruntime does,
+  `saturate(round(float(acc) * (a_scale * b_scale / y_scale)) + y_zero_point)` in float32, with `b` per tensor or per column. The
+  operands of the matmuls are at least 2-D. `MatMulInteger` lowers to the plain matmul of the int8 operands cast to int32 (`sum_k
+  int32(a) * int32(b)`, the form `scripts/uopgen` renders with HVX `vrmpy`) plus rank-1 corrections for nonzero zero points
+  (`A @ B - rowsum(A) zb - za colsum(B) + K za zb`, exact as int32 wraps); a zero point that is a constant 0 adds nothing. The
+  rounding of `QuantizeLinear` is built from integer operations, not a libm `round`, so `render_hexagon` takes it. All four are
+  checked against values worked out by hand and loops (`tests/uop/test_nn.cpp`), in onnxruntime (`onnx_check.py`, and models made by
+  the onnx package in `tests/uop/test_onnx.cpp`), on the C back end bit for bit and on the Hexagon script (`tests/uop/test_hexagon.cpp`).
+  **Not supported:** uint8 (nfcuop has no uint8 dtype: a uint8 tensor, and a `QuantizeLinear` without a zero point, whose output is
+  uint8, are refused with an error naming the type; a UInt8 dtype is the follow-up that would take onnxruntime's default asymmetric
+  activations), an int32 `x` for `QuantizeLinear`, the attributes of opsets 19 and 21 (`saturate`, `block_size`, `output_dtype`),
+  N-D zero points, `DynamicQuantizeLinear` (uint8) and the `com.microsoft` quantized operators.
 
 ## The numpy-like API (`nfcuop_np.hpp`)
 

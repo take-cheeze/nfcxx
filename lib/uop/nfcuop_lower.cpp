@@ -21,6 +21,11 @@ namespace {
 //   MaxPool    the same slices and K-1 Max nodes (a NaN in a window is ignored, as ut::maximum ignores a NaN operand: not checked
 //              against onnxruntime); AveragePool the slices, a sum and a divide by a constant of the output shape
 //   norms      mean and population variance (ut::Tensor::var), then the formula
+//   quantization  QuantizeLinear: a divide, then a rounding to even and the saturation in integer operations (saturate_int8: no
+//              libm, so Hexagon can run it) [about 20 nodes per element];
+//              DequantizeLinear: casts, a subtract and a multiply; MatMulInteger: the int8 operands cast to int32 and the plain
+//              matmul (the vrmpy form of scripts/uopgen), plus rank-1 corrections for nonzero zero points (int8_matmul);
+//              QLinearMatMul: that, then onnxruntime's requantization in float32
 
 constexpr int kErfTerms = 100;  // see erf_tensor
 
@@ -133,6 +138,54 @@ ut::Tensor erf_tensor(const ut::Tensor& x) {
   ut::Tensor y = sum * (-(c * c)).exp() * 1.1283791670955126;   // 2/sqrt(pi)
   y = ut::where(xd != xd, xd, y);
   return dt == DType::Float64 ? y : y.astype(dt);
+}
+
+// Whether `id` is an initializer whose elements are all 0 (a zero point that changes nothing: it is left out of the lowering).
+bool zero_initializer(const Graph& g, int id) {
+  const Array* a = g.initializer(id);
+  if (!a) return false;
+  for (const Scalar& s : a->data)
+    if (s.i != 0) return false;
+  return true;
+}
+
+// A per-tensor quantization parameter as a scalar, a per-axis one (1-D) shaped to broadcast along `axis` of a rank-`rank` tensor.
+ut::Tensor along_axis(const ut::Tensor& p, int64_t rank, int64_t axis) {
+  if (p.size() == 1) return p.ndim() == 0 ? p : p.reshape({});
+  Shape s(static_cast<size_t>(rank), 1);
+  s[static_cast<size_t>(axis < 0 ? axis + rank : axis)] = p.shape()[0];
+  return p.reshape(s);
+}
+
+// round(v) + zp saturated to [-128, 127], as int8 (QuantizeLinear's and QLinearMatMul's last step): v float32, zp int8 (shaped to
+// broadcast) or none. The rounding is ties to even, as ONNX asks, built from integer operations rather than a Round node (which
+// needs libm, and a freestanding Hexagon program has none): v is clamped to [-1024, 1024] (beyond it every result saturates; a NaN
+// becomes -1024, so it gives -128 like onnxruntime, where ONNX leaves it undefined), truncated to int32 and corrected to the floor,
+// and the fraction c - floor(c), exact in float32 for |c| <= 1024, decides: above 0.5 up, at 0.5 up when the floor is odd. Then zp
+// is added and the sum clamped, all in int32.
+ut::Tensor saturate_int8(const ut::Tensor& v, const ut::Tensor* zp) {
+  const ut::Tensor c = v.clip(-1024.0, 1024.0);
+  ut::Tensor t = c.astype(DType::Int32);           // toward zero
+  t = ut::where(t.astype(DType::Float32) > c, t - 1, t);   // the floor
+  const ut::Tensor frac = c - t.astype(DType::Float32);
+  ut::Tensor r = ut::where((frac > 0.5) | ((frac == 0.5) & (t % 2 != 0)), t + 1, t);
+  if (zp) r = r + zp->astype(DType::Int32);
+  r = ut::minimum(ut::maximum(r, ut::detail::lift(r, -128, true)), ut::detail::lift(r, 127, true));
+  return r.astype(DType::Int8);
+}
+
+// The int32 product of int8 A (.., M, K) and B (.., K, N) with zero points za ([], or [M, 1]) and zb ([], or [1, N]), int32 or
+// none: (A - za) @ (B - zb) = A @ B - (rowsum A) zb - za (colsum B) + K za zb. A @ B is the plain matmul of the int8 operands
+// cast to int32 (sum_k int32(a) * int32(b)), the form scripts/uopgen renders with HVX vrmpy (docs/notes/uop-kernel-script.md);
+// the zero points only add rank-1 corrections. int32 wraps, so the identity holds bit for bit (modulo 2^32, like ONNX's
+// accumulation in 32 bits).
+ut::Tensor int8_matmul(const ut::Tensor& a, const ut::Tensor& b, const ut::Tensor* za, const ut::Tensor* zb) {
+  const ut::Tensor A = a.astype(DType::Int32), B = b.astype(DType::Int32);
+  ut::Tensor p = ut::matmul(A, B);
+  if (zb) p = p - A.sum(ut::Axes{A.ndim() - 1}, true) * *zb;
+  if (za) p = p - *za * B.sum(ut::Axes{B.ndim() - 2}, true);
+  if (za && zb) p = p + *za * *zb * static_cast<int>(a.shape().back());
+  return p;
 }
 
 }  // namespace
@@ -387,6 +440,39 @@ ut::Tensor Lowerer::lower_one(int id) {
       ut::Tensor y = (x - mu) / ut::sqrt(var + n.attr_float("epsilon", 1e-5)) * arg(1).reshape(ps);
       if (has(2)) y = y + arg(2).reshape(ps);
       out = y;
+    }
+    else if (op == "QuantizeLinear" || op == "DequantizeLinear") {
+      // see infer in nfcuop_hir.cpp for the ONNX semantics. Quantize: round(x / scale) + zp, saturated to int8 (saturate_int8).
+      // Dequantize: (int32(x) - int32(zp)) converted to float32, times the scale (onnxruntime's order of operations).
+      const ut::Tensor x = arg(0);
+      const int64_t axis = n.attr_int("axis", 1);
+      const ut::Tensor scale = along_axis(arg(1), x.ndim(), axis);
+      ut::Tensor zp;
+      if (has(2) && !zero_initializer(g_, n.inputs[2])) zp = along_axis(arg(2), x.ndim(), axis);
+      if (op == "QuantizeLinear") out = saturate_int8(x / scale, zp.valid() ? &zp : nullptr);
+      else {
+        ut::Tensor xi = x.astype(DType::Int32);
+        if (zp.valid()) xi = xi - zp.astype(DType::Int32);
+        out = xi.astype(DType::Float32) * scale;
+      }
+    }
+    else if (op == "MatMulInteger" || op == "QLinearMatMul") {
+      // a zero point (int8 initializer of zeros: none), as int32 shaped [] (per tensor), [M, 1] (rows of A) or [1, N] (columns of B)
+      const bool ql = op == "QLinearMatMul";
+      const size_t ia = 0, ib = ql ? 3 : 1, iza = 2, izb = ql ? 5 : 3;
+      auto zero_point = [&](size_t k, int64_t axis) {
+        if (!has(k) || zero_initializer(g_, n.inputs[k])) return ut::Tensor();
+        return along_axis(arg(k), 2, axis).astype(DType::Int32);
+      };
+      const ut::Tensor za = zero_point(iza, 0), zb = zero_point(izb, 1);
+      ut::Tensor acc = int8_matmul(arg(ia), arg(ib), za.valid() ? &za : nullptr, zb.valid() ? &zb : nullptr);
+      if (!ql) out = acc;
+      else {
+        // onnxruntime's requantization (MlasRequantizeOutput): float(acc) * (a_scale * b_scale / y_scale), all in float32
+        const ut::Tensor m = along_axis(arg(1), 2, 0) * along_axis(arg(4), 2, 1) / along_axis(arg(6), 2, 0);
+        const ut::Tensor yz = along_axis(arg(7), 2, 0);
+        out = saturate_int8(acc.astype(DType::Float32) * m, zero_initializer(g_, n.inputs[7]) ? nullptr : &yz);
+      }
     }
     else throw Error(op + ": no lowering");
   }

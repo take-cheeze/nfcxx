@@ -180,7 +180,8 @@ of packed `B` and one word load of `A` per `vrmpy`, which the core issues in the
 ## Checks
 
 `target_forms` (above) checks the HVX table. `int8_graphs` adds int8 matmuls (three in `vrmpy`, one of them with an `A` whose
-words are not aligned; a transposed weight and `K = 30` not) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
+words are not aligned; a transposed weight and `K = 30` not), hir's quantization operators lowered (MatMulInteger and QLinearMatMul in
+`vrmpy`; a MatMulInteger of a QuantizeLinear's output not, as the quantization is fused into its loop) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
 and run against the interpreter. `script_runs` in `tests/uop/test_hexagon.cpp`, when `ruby` is there: for every batch, the script's Hexagon source equals
 `render_hexagon`'s and its host source equals `render_c`'s (when `render_c` places every intermediate in the arena), with the same kernel
 names, counts and arena size. Each batch is also rendered with `--tile=2`, `3` and `4`. The 9 programs that tile something (the random

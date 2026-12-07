@@ -144,8 +144,9 @@ larger layers, or several layers in a row, which miss in L2.
 
 ## What follows
 
-- **int8: done for the matmul** (above), one `vrmpy` per packet in its loop. Next: the quantization operators in `hir`, so models
-  produce int8 nodes; int16.
+- **int8: done for the matmul** (above), one `vrmpy` per packet in its loop, and the quantization operators are in `hir`
+  (QuantizeLinear, DequantizeLinear, MatMulInteger, QLinearMatMul), so imported models produce int8 nodes. Next: materializing a
+  QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
   data no longer fits in cache. Packet counts cannot show it; a device can.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.
