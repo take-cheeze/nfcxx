@@ -4128,6 +4128,27 @@ std::string lower_module(const Lcnf &mod_in, const std::string &source_name) {
     // Closes: default, body, switch; then the function itself.
     apply << " (default (unreachable))))\n)\n";
     out << "\n" << apply.str() << "\n";
+    // The same dispatch as a table the runtime indexes (one indirect call in place of the switch's compare chain):
+    // entry k is leanf_k itself when it borrows nothing, else a small wrapper that releases the borrowed arguments.
+    std::ostringstream tab;
+    tab << "(global \"leanf_apply_tab\" (array " << mod.fns.size() << " long) " << mod.fns.size() * 8 << " 8 (init";
+    for (std::size_t k = 0; k < mod.fns.size(); ++k) {
+      bool any = false;
+      for (std::size_t i = 0; i < mod.fns[k].params.size(); ++i) any = any || param_is_borrowed((long)k, i);
+      std::string target = "leanf_" + std::to_string(k);
+      if (any) {
+        target = "leanf_ap_" + std::to_string(k);
+        out << "\n(function \"" << target << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"LO\"))) (param %1 \"argv\" (ptr (struct \"LO\"))))\n"
+            << "  (eval (call void &\"leanf_" << k << "\" %0 %1))";
+        for (std::size_t i = 0; i < mod.fns[k].params.size(); ++i)
+          if (param_is_borrowed((long)k, i))
+            out << " (eval (call void &\"leanrt_dec\" (offset %1 " << i * kLoBytes << ")))";
+        out << "\n)\n";
+      }
+      tab << " (addr " << k * 8 << " long &\"" << target << "\" 0)";
+    }
+    tab << "))\n";
+    out << "\n" << tab.str();
   }
   return out.str();
 }

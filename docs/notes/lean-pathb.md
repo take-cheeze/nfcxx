@@ -578,6 +578,17 @@ tree 111 → 96 ms, list 73 → 78 ms, acc 45 → 44 ms (Lean AOT 84–86 ms).
   longer keeps the hot-free count. `eval_order_calls.ir`: 1.80G → 1.69G instructions; `thread_local_init.ir`:
   308 → 224 ms against Lean's 218 ms in the same run (about 1.03x).
 
+- **Apply table, array and string capacities.** A closure call went from `leanrt_apply_own` through `leanf_apply`,
+  a switch over every function id that QBE turns into a chain of about ten compares, and copied the captures with a
+  `memcpy` call. The module now also emits `leanf_apply_tab` (entry k is `leanf_k`, or a wrapper releasing what it
+  borrows), which the runtime calls through (weak: a module without it still takes the switch), and the exactly
+  saturated case copies its few words inline. An empty array (`Array.mkEmpty`, `#[]`) starts with room for 8, since
+  glibc's `realloc` on the first push cost about 350 instructions; and strings come from pooled classes of 32, 128 and
+  480 bytes (a printed line grows through them), so only longer ones reach `malloc`, `realloc` and `free`.
+  `eval_order_calls.ir` roundtrip: 1.67G → 1.48G instructions (Lean 1.37G), check 1.69G → 1.50G (Lean 1.58G). Over
+  every golden, best of 3, against the lake build: check 1578 vs 1793 ms, print 1030 vs 1252, ast 1237 vs 1353,
+  roundtrip 1516 vs 1552; peak RSS on `thread_local_init.ir` 119 MB (Lean 124 MB).
+
 What remains of the gap to Lean AOT on the checker: the lowered code of the lexer and parser (`lexAtom`,
 `tokenize`, `lexString`, `parseItems`, `parseExpr`: about 0.6G instructions against Lean's 0.3G; every slot write
 still goes through memory and every value is a tagged word), while the runtime side (allocation, freeing, string
