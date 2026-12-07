@@ -389,6 +389,7 @@ void Fn::setup() {
     params.push_back(t);
     agg_params.push_back(agg);
     agg_off_.push_back(off);
+    ro_params.push_back(false);
   };
   for (size_t i = 2; i < form.items.size(); i++) {
     const Node &f = form.items[i];
@@ -424,7 +425,9 @@ void Fn::setup() {
           add_param(Ty{"ptr", -1, false, false}, sh, alloc_frame(sh.size, sh.align));
           continue;
         }
-        if (!(ph == "param" && p.items.size() == 4)) throw Refused("parameter form " + form_text(p));
+        // (param %N "name" TYPE (noalias-ro)): a `const T *__restrict__` of a CUDA device unit (be/nfcxx_ir.c)
+        const bool ro = p.items.size() == 5 && head_of(p.items[4]) == "noalias-ro";
+        if (!(ph == "param" && (p.items.size() == 4 || ro))) throw Refused("parameter form " + form_text(p));
         if (!atom_is(p, 1, "%" + std::to_string(kk))) throw BadIR("parameter register must be %" + std::to_string(kk));
         if (head_of(p.items[3]) == "byval") {
           // a struct or union passed by value: the caller copies its bytes into a .param array (nvcc's convention), and
@@ -440,6 +443,7 @@ void Fn::setup() {
                   (t.kind == "int" && t.is_bool) || (t.kind == "float" && (t.size == 4 || t.size == 8));
         if (!ok) throw Refused("parameter of type " + t.kind);
         add_param(t, std::nullopt, 0);
+        ro_params.back() = ro && t.kind == "ptr";
       }
     } else if (h == "static" || h == "weak") {
       // linkage of the function: no effect on the PTX (the entry or helper is emitted the same way)
@@ -578,7 +582,8 @@ void Fn::addr_facts() {
   // the parameters: a kernel's pointers are global (and may be null); an inlined callee's are the call's arguments
   if (inline_depth_ == 0 && kernel) {
     for (size_t k = 0; k < params.size(); k++)
-      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k])) space_val["%" + std::to_string(k)] = 'G';
+      if (params[k].kind == "ptr" && !(k < agg_params.size() && agg_params[k]))
+        space_val["%" + std::to_string(k)] = g_nc && k < ro_params.size() && ro_params[k] ? 'R' : 'G';
   } else if (inline_depth_ > 0) {
     for (const auto &[k, v] : param_spaces_) space_val[k] = v;
     for (const auto &[k, v] : param_nonnull_) nonnull_val[k] = v;
@@ -632,7 +637,9 @@ void Fn::addr_facts() {
         auto v = val.find(k);
         if (v == val.end() || v->second == 'X') continue;
         const char d = fact(*e);
-        const char m = d == 0 ? v->second : (v->second == 0 || v->second == d) ? d : 'X';
+        // global and read-only global meet in global (a pointer that may reach memory the kernel writes)
+        const bool gr = (d == 'G' || d == 'R') && (v->second == 'G' || v->second == 'R');
+        const char m = d == 0 ? v->second : (v->second == 0 || v->second == d) ? d : gr ? 'G' : 'X';
         if (m != v->second) {
           v->second = m;
           changed = true;
@@ -1006,6 +1013,7 @@ void Fn::stmt(const Node &s) {
       shared_twin.erase(dest);
     }
     global_regs.erase(dest);
+    nc_regs.erase(dest);
     if (ty.kind == "ptr" && g_addr_space) {
       if (const char sp_ = addr_space(at(s, 1).text); sp_ == 'S') {
         shared_regs.insert(dest);
@@ -1023,8 +1031,9 @@ void Fn::stmt(const Node &s) {
           tw = st;
         }
         shared_twin[dest] = tw;
-      } else if (sp_ == 'G') {
+      } else if (sp_ == 'G' || sp_ == 'R') {
         global_regs.insert(dest);
+        if (sp_ == 'R') nc_regs.insert(dest);
       }
       if (addr_nonnull(at(s, 1).text)) nonnull_regs.insert(dest);
       else nonnull_regs.erase(dest);
@@ -1149,7 +1158,7 @@ void Fn::stmt(const Node &s) {
         const std::string ty = "u" + std::to_string(w * 8);
         if (g_local_trace && frame_origin.count(sr)) emit("// frame " + frame_origin[sr] + " load");
         std::string sa, da;
-        const std::string ss = space_of(sr, sa), ds = space_of(dr, da);
+        const std::string ss = load_space_of(sr, sa), ds = space_of(dr, da);
         emit("ld" + ss + "." + ty + " " + t + ", [" + sa.substr(1, sa.size() - 2) + "+" + std::to_string(off) + "];");
         if (g_local_trace && frame_origin.count(dr)) emit("// frame " + frame_origin[dr] + " store");
         emit("st" + ds + "." + ty + " [" + da.substr(1, da.size() - 2) + "+" + std::to_string(off) + "], " + t + ";");
@@ -2053,7 +2062,11 @@ void Fn::inline_call(Fn *callee, const Node &x, const std::string &dest) {
     auto r = callee_regs.find(pk);
     if (callee->params[k].kind != "ptr" || callee->agg_params[k] || token_params.count(pk) || r == callee_regs.end()) continue;
     if (head_of(args[k]) == "null") callee_spaces[pk] = 0;
-    else callee_spaces[pk] = shared_regs.count(r->second.ptx) ? 'S' : global_regs.count(r->second.ptx) ? 'G' : 'X';
+    else
+      callee_spaces[pk] = shared_regs.count(r->second.ptx)  ? 'S'
+                          : nc_regs.count(r->second.ptx)    ? 'R'
+                          : global_regs.count(r->second.ptx) ? 'G'
+                                                              : 'X';
     const Node &a = args[k];
     const bool nn = (a.kind == Node::Sym && (a.sig == '$' || a.sig == '@' || a.sig == '&')) ||
                     (a.kind == Node::Atom && addr_nonnull(a.text)) || nonnull_regs.count(r->second.ptx);
@@ -3353,7 +3366,7 @@ void Fn::copy_words(long long n, const Node &dst, const Node &src, long long typ
   const std::string &mreg = td.empty() ? dmem : smem;
   if (!mreg.empty()) {
     if (g_local_trace && frame_origin.count(mreg)) emit("// frame " + frame_origin[mreg] + (td.empty() ? " store" : " load"));
-    mem_sp = space_of(mreg, mem_at);
+    mem_sp = td.empty() ? space_of(mreg, mem_at) : load_space_of(mreg, mem_at);
     mem_at = mem_at.substr(1, mem_at.size() - 2);
   }
   const long long w = copy_word(n, typed);

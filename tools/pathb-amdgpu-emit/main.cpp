@@ -281,7 +281,9 @@ void Fn::setup() {
           is_sret.push_back(true);
           continue;
         }
-        if (!(ph == "param" && p.items.size() == 4)) throw Refused("parameter form " + form_text(p));
+        // (param %N "name" TYPE (noalias-ro)): a `const T *__restrict__` of a CUDA device unit (be/nfcxx_ir.c), read only
+        if (!(ph == "param" && (p.items.size() == 4 || (p.items.size() == 5 && head_of(p.items[4]) == "noalias-ro"))))
+          throw Refused("parameter form " + form_text(p));
         if (head_of(p.items[3]) == "byval") {
           params.push_back(kPtr);
           aggs.push_back(aggregate(p.items[3].items[1]));

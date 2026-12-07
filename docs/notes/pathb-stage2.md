@@ -334,6 +334,8 @@ x87-thunk ::= (x87-thunk call|callc "F" INTS STACK)           long double result
 function  ::= (function "LINKAGE" (ret TYPE|void) (params PARAM*) [(static)|(weak)|(weak attr)] [(constructor [PRIO])]
               [(destructor [PRIO])] SLOT* STMT*)       PRIO = 1..65535; (constructor)/(destructor): see "Start-up and exit"
 PARAM     ::= (sret %N TYPE) | (param %N "NAME" TYPE) | (param %N "NAME" (byval TYPE)) | (ellipsis)
+            | (param %N "NAME" (ptr TYPE) (noalias-ro))    a `const T *__restrict__` of a CUDA device unit
+                                                           (NFCXX_IR_RESTRICT=1): the PTX emitter reads it with ld.global.nc
 SLOT      ::= (slot "NAME" TYPE BYTES ALIGN)
 STMT      ::= (let %N TYPE RVALUE) | (set %N OPERAND) | (store[.v] TYPE ADDR VALUE) | (copy BYTES DST SRC)
             | (zero-fill BYTES DST)                                         clear an aggregate

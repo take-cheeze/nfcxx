@@ -235,12 +235,21 @@ placeholders, and each device module is registered with the runtime.
   the call's arguments. Beside each shared register the emitter computes its 32-bit shared-state address (`mov.u32` of
   the symbol, `add.s32` of an offset, `mad.lo.s32` of an index; a set target or slot has one register its sets and
   stores write), and a load or store through it is `ld.shared`/`st.shared` of that address: `LDS`/`STS`, as nvcc's, and
-  the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global` (not
-  `.nc`: the IR does not say the memory is read-only for the kernel). A pointer that may be either stays generic
+  the generic chain (`IMAD.WIDE`, 64-bit adds) is dead. A global pointer's access is `ld.global`/`st.global`, and a load
+  through a `const T *__restrict__` kernel parameter is `ld.global.nc` (below). A pointer that may be either stays generic
   (`tests/cuda/launch/shared_ptr_arg.cu`). flash_attn_tile's `Q_tmp`, `KV_tmp` and `KQ` reads were all generic `LD.E`.
   A 1- or 2-byte integer's register holds its value extended to 32 bits (`FnCtx::canon`); right after an `ld.s16` (or
   `.u16`, `.s8`, `.u8`) of the same signedness into it, the extension is already done and is not repeated: the
   repeated `shl`/`shr` kept ptxas from merging `KQ`'s 2-byte `LDS.S16` reads into the `LDS.64` beside them.
+- **Read-only loads** (`pathb-ptx-emit --nc=on`, the default; `NFCXX_CUDA_NC=0` or `--nc=off` turns it off): a kernel
+  parameter of type `const T *__restrict__` is read with `ld.global.nc` (ptxas's `LDG.E.CONSTANT`, the read-only data
+  cache), as nvcc reads it. Both qualifiers together promise that nothing writes the object during the launch. The front end
+  marks such a parameter `(param %N "x" (ptr T) (noalias-ro))` in a CUDA device unit (`pathb-dump --cuda-device` sets
+  `NFCXX_IR_RESTRICT=1`, `be/nfcxx_ir.c`). The launch wrapper of a template kernel spells the instance's parameters with their
+  qualifiers, so its parameters carry the mark too. `Fn::addr_space` gives these parameters the space 'R' (global, read-only).
+  It follows them as it follows 'G', into the parameters of an inlined callee too. A pointer that may also hold another
+  global address (an `if`'s merge with a written pointer) is plain 'G'. A store through an 'R' pointer stays `st.global`,
+  though the source's promise makes such a store undefined. `tests/cuda/launch/restrict_nc.cu`.
 - **`half2` is one 32-bit word** (x in the low half). The prelude's half2 operations read and write the word
   (`__nfcxx_h2_bits`, `__nfcxx_h2_from_bits`: a 4-byte load and store of the object), never a lane: `__hadd2`,
   `__hsub2` and `__hmul2` (and the operators) are `__nfcxx_h2add`, `__nfcxx_h2sub` and `__nfcxx_h2mul`, which the

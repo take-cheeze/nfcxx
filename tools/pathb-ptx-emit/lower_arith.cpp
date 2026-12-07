@@ -318,6 +318,7 @@ int g_sm_num = 75;
 bool g_fast_math = false;
 bool g_index_fold = true;
 bool g_addr_space = true;
+bool g_nc = true;
 bool g_device_checks = true;
 bool g_inline_device = true;
 bool g_promote_slots = true;
