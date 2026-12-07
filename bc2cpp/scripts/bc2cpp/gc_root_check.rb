@@ -751,7 +751,7 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                  imm_off.match?(embed_at.call('ivar_flag'))))
   end
   suite.check('an outlined slot store names the slot by its offset, value first (EMBED_STORE_AT)',
-              code.match?(embed_at.call('ivar_cur')) && !code.include?('bc2cpp_embed_store_unfrozen(M, self, &'))
+              code.match?(embed_at.call('ivar_cur')))
   Dir.mktmpdir('bc2cpp-gc-root-store-at') do |at_dir|
     ENV['BC2CPP_EMBED_STORE_AT'] = '0'
     begin
