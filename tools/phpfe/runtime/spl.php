@@ -767,12 +767,14 @@ class RegexIterator extends FilterIterator {
     private $__re;
     private $__mode;
     private $__fl;
-    private $__cur;
+    private int $__pregFlags;
+    protected $__cur;
     public function __construct(Iterator $iterator, string $pattern, int $mode = self::MATCH, int $flags = 0, int $pregFlags = 0) {
         parent::__construct($iterator);
         $this->__re = $pattern;
         $this->__mode = $mode;
         $this->__fl = $flags;
+        $this->__pregFlags = $pregFlags;
     }
     public function accept(): bool {
         $it = $this->getInnerIterator();
@@ -780,17 +782,16 @@ class RegexIterator extends FilterIterator {
         $this->__cur = null;
         switch ($this->__mode) {
             case self::GET_MATCH:
-                $r = preg_match($this->__re, $s, $m) > 0;
+                $r = preg_match($this->__re, $s, $m, $this->__pregFlags) > 0;
                 if ($r) $this->__cur = $m;
                 break;
             case self::ALL_MATCHES:
-                preg_match_all($this->__re, $s, $m);
-                $r = true;
+                $r = preg_match_all($this->__re, $s, $m, $this->__pregFlags) > 0;
                 $this->__cur = $m;
                 break;
             case self::SPLIT:
-                $m = preg_split($this->__re, $s);
-                $r = count($m) > 1;
+                $m = preg_split($this->__re, $s, -1, $this->__pregFlags);
+                $r = $m !== false && count($m) > 1;
                 if ($r) $this->__cur = $m;
                 break;
             case self::REPLACE:
@@ -808,7 +809,34 @@ class RegexIterator extends FilterIterator {
     public function setMode(int $mode): void { $this->__mode = $mode; }
     public function getFlags(): int { return $this->__fl; }
     public function setFlags(int $flags): void { $this->__fl = $flags; }
+    public function getPregFlags(): int { return $this->__pregFlags; }
+    public function setPregFlags(int $pregFlags): void { $this->__pregFlags = $pregFlags; }
     public function getRegex(): string { return $this->__re; }
+}
+
+class RecursiveRegexIterator extends RegexIterator implements RecursiveIterator {
+    public function __construct(RecursiveIterator $iterator, string $pattern, int $mode = self::MATCH,
+                                int $flags = 0, int $pregFlags = 0) {
+        parent::__construct($iterator, $pattern, $mode, $flags, $pregFlags);
+    }
+
+    public function accept(): bool {
+        $inner = $this->getInnerIterator();
+        if (!$inner->valid()) return false;
+        $value = $inner->current();
+        if (is_array($value)) {
+            $this->__cur = null;
+            return $value !== [];
+        }
+        return parent::accept();
+    }
+
+    public function hasChildren(): bool { return $this->getInnerIterator()->hasChildren(); }
+
+    public function getChildren(): RecursiveRegexIterator {
+        return new static($this->getInnerIterator()->getChildren(), $this->getRegex(), $this->getMode(),
+                          $this->getFlags(), $this->getPregFlags());
+    }
 }
 
 class MultipleIterator implements Iterator {
