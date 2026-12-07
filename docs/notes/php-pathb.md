@@ -219,7 +219,8 @@ A dispatcher must not decline an id it has.
 - **mysqli** (`runtime/mysqli.php` and `phprt_builtins_mysqli.inc`): MariaDB Connector/C handles TCP and
   Unix socket connections to MySQL or MariaDB. The PHP objects expose the buffered query and result functions used
   by WordPress's `wpdb`, including charset selection, escaping, connection and query errors, insert IDs, affected
-  rows, bulk fetches, single-column reads, field metadata, row and field seeking, and byte lengths. Transaction controls
+  rows, bulk fetches, single-column reads, field metadata, row and field seeking, byte lengths, and buffered result
+  iteration with `foreach`. Transaction controls
   include autocommit, begin, commit, rollback, and named savepoints. Prepared statements,
   persistent connections, and unbuffered results are outside the subset. Builds require the Connector/C development
   package (`libmariadb-dev` on Ubuntu).

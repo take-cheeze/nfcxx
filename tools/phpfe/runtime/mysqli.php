@@ -243,7 +243,7 @@ class mysqli {
     }
 }
 
-class mysqli_result {
+class mysqli_result implements IteratorAggregate {
     private $handle;
 
     public function __construct($handle) {
@@ -270,6 +270,10 @@ class mysqli_result {
 
     public function fetch_assoc(): ?array { return $this->fetch_array(MYSQLI_ASSOC); }
     public function fetch_row(): ?array { return $this->fetch_array(MYSQLI_NUM); }
+
+    public function getIterator(): Iterator {
+        return new __PhprtMysqliResultIterator($this);
+    }
 
     public function fetch_all(int $mode = MYSQLI_NUM): array {
         if ($mode !== MYSQLI_NUM && $mode !== MYSQLI_ASSOC && $mode !== MYSQLI_BOTH) {
@@ -343,6 +347,50 @@ class mysqli_result {
         }
         trigger_error('Undefined property: mysqli_result::$' . $property, E_USER_WARNING);
         return null;
+    }
+}
+
+final class __PhprtMysqliResultIterator implements Iterator {
+    private bool $started = false;
+    private int $position = -1;
+    private ?array $row = null;
+
+    public function __construct(private mysqli_result $result) {}
+
+    private function start(): void {
+        if (!$this->started) $this->rewind();
+    }
+
+    private function advance(): void {
+        $this->row = $this->result->fetch_assoc();
+        if ($this->row !== null) $this->position++;
+    }
+
+    public function rewind(): void {
+        $this->result->data_seek(0);
+        $this->position = -1;
+        $this->advance();
+        $this->started = true;
+    }
+
+    public function next(): void {
+        $this->start();
+        $this->advance();
+    }
+
+    public function valid(): bool {
+        $this->start();
+        return $this->row !== null;
+    }
+
+    public function key(): int {
+        $this->start();
+        return $this->position;
+    }
+
+    public function current(): ?array {
+        $this->start();
+        return $this->row;
     }
 }
 
