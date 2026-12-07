@@ -9,9 +9,13 @@
 - `axera_short_unit_decode` / `axera_short_unit_encode` implement the AX650 MCode short-unit LZ77 codec within Pulsar2's native envelope (`short_unit_codec.py`).
 - `axera_elementwise_teng_floats` computes the little-endian float32 TENG register bytes for `Relu` (`1/sx, sx`) and `Sqrt` (`1/sx, sx, sy`) (`elementwise_scale_emit.py`).
 
+## Ruby generator (`scripts/uopgen/targets/axera.rb`)
+
+`scripts/uopgen/targets/axera.rb` provides the pure Ruby port (CRuby 3.x stdlib only, consuming `UopGen::Graph` from `graph_json`) for fast iteration without rebuilding C++: `UopGen::Axera.plan`, `codes_of`/`llm_codes_of`, `relu_tile_words`/`two_input_params`/`transpose_tile_words`, `teng_floats`, `short_unit_decode`/`short_unit_encode`, `mcode_parse_manifest`/`mcode_check_manifest`, and `MCodeProgram`.
+
 ## Running it
 
-`tests/uop/axera/run.sh` builds and runs `tests/uop/test_axera.cpp`.
+`tests/uop/axera/run.sh` runs `ruby tests/uop/axera/test_axera.rb` and builds/runs `tests/uop/test_axera.cpp`.
 
 ## Not covered
 
