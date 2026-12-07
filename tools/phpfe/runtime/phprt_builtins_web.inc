@@ -2403,6 +2403,6 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
     case B_SESSION_CACHE_EXPIRE:
     case B_SESSION_MODULE_NAME:
     case B_SESSION_GC: return session_builtin(id, r, args, nargs);
-    default: return phprt_ext_builtin(id, r, args, nargs);
+    default: return 0;  /* the next dispatcher of builtin_chain (phprt.c) */
   }
 }

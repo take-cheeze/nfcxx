@@ -1,0 +1,160 @@
+# The HVX target of scripts/uopgen: each vector form the Hexagon renderer emits, as data (docs/notes/npu-formalization.md, "Plan").
+#
+# A form is one UOp op at given dtypes (`op`, `out`, `ins`), the C it is rendered as (`c`: %0, %1, %2 are the operands' vector
+# expressions, in order), and its meaning on one lane (`sem`, in Ruby). Lanes hold int32 values; a bool is a mask lane, -1 for true and 0
+# for false. render.rb looks the forms up here: a node whose op and dtypes have no form keeps its loop nest scalar.
+#
+# `sem` is checked twice (tests/uop/test_hexagon.cpp, target_forms; `uopgen.rb --describe-target=hexagon` writes the cases):
+#   - against the interpreter (evaluate_array), which defines what the op means;
+#   - against the compiled C, on the host and under qemu-hexagon, which is what runs.
+# So a new form is a line here, and a wrong `c` or a wrong `sem` fails a test before any program uses it.
+module UopGen
+  module HVX
+    Form = Struct.new(:op, :out, :ins, :c, :sem)
+
+    WRAP = ->(x) { ((x + 2**31) % 2**32) - 2**31 }
+    MASK = ->(b) { b ? -1 : 0 }
+    I = "int32"
+    B = "bool"
+
+    FORMS = [
+      Form.new("ADD", I, [I, I], "nfc_vadd(%0, %1)", ->(a, b) { WRAP[a + b] }),
+      Form.new("SUB", I, [I, I], "nfc_vsub(%0, %1)", ->(a, b) { WRAP[a - b] }),
+      Form.new("MUL", I, [I, I], "nfc_vmul(%0, %1)", ->(a, b) { WRAP[a * b] }),
+      Form.new("MAX", I, [I, I], "nfc_vmax(%0, %1)", ->(a, b) { [a, b].max }),
+      Form.new("NEG", I, [I], "nfc_vneg(%0)", ->(a) { WRAP[-a] }),
+      Form.new("AND", I, [I, I], "(%0 & %1)", ->(a, b) { a & b }),
+      Form.new("OR", I, [I, I], "(%0 | %1)", ->(a, b) { a | b }),
+      Form.new("XOR", I, [I, I], "(%0 ^ %1)", ->(a, b) { a ^ b }),
+      Form.new("WHERE", I, [B, I, I], "nfc_vsel(%0, %1, %2)", ->(c, a, b) { c.zero? ? b : a }),
+      Form.new("CAST", I, [I], "%0", ->(a) { a }),
+      Form.new("CAST", I, [B], "nfc_vneg(%0)", ->(m) { -m }),   # -1/0 -> 1/0
+      Form.new("CMPLT", B, [I, I], "nfc_vlt(%0, %1)", ->(a, b) { MASK[a < b] }),
+      Form.new("CMPNE", B, [I, I], "nfc_vne(%0, %1)", ->(a, b) { MASK[a != b] }),
+      Form.new("AND", B, [B, B], "(%0 & %1)", ->(a, b) { a & b }),
+      Form.new("OR", B, [B, B], "(%0 | %1)", ->(a, b) { a | b }),
+      Form.new("XOR", B, [B, B], "(%0 ^ %1)", ->(a, b) { a ^ b }),
+      Form.new("WHERE", B, [B, B, B], "nfc_vsel(%0, %1, %2)", ->(c, a, b) { c.zero? ? b : a }),
+      Form.new("CAST", B, [I], "nfc_vne(%0, nfc_vsplat(0))", ->(a) { MASK[a != 0] }),
+    ].freeze
+
+    def self.form(op, out, ins) = FORMS.find { |f| f.op == op && f.out == out && f.ins == ins }
+
+    # The C of form f with the operands' expressions.
+    def self.render(f, args) = f.c.gsub(/%(\d)/) { args[Regexp.last_match(1).to_i] }
+
+    # The definitions the forms call (and the loads, stores and splats render.rb emits around them).
+    PRELUDE = <<~'C'
+      typedef int32_t nfc_vi32 __attribute__((vector_size(128)));
+      typedef uint32_t nfc_vu32 __attribute__((vector_size(128)));
+      static inline nfc_vi32 nfc_vld(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, p, sizeof v); return v; }
+      static inline void nfc_vst(int32_t* p, nfc_vi32 v) { __builtin_memcpy(p, &v, sizeof v); }
+      static inline nfc_vi32 nfc_vsplat(int32_t x) { nfc_vi32 v = {0}; return v + x; }
+      static inline nfc_vi32 nfc_vadd(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a + (nfc_vu32)b); }
+      static inline nfc_vi32 nfc_vsub(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a - (nfc_vu32)b); }
+      static inline nfc_vi32 nfc_vmul(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a * (nfc_vu32)b); }
+      static inline nfc_vi32 nfc_vneg(nfc_vi32 a) { return (nfc_vi32)(-(nfc_vu32)a); }
+      static inline nfc_vi32 nfc_vsel(nfc_vi32 m, nfc_vi32 a, nfc_vi32 b) { return (a & m) | (b & ~m); }
+      static inline nfc_vi32 nfc_vlt(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a < b); }
+      static inline nfc_vi32 nfc_vne(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a != b); }
+      #if defined(__HVX__) && __HVX_LENGTH__ == 128
+      static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vmaxw_128B(a, b); }
+      #else
+      static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return nfc_vsel(nfc_vlt(b, a), a, b); }
+      #endif
+    C
+
+    # l2fetch (render.rb's prefetch option): a 2-D block of `rows` lines of 128 bytes. A hint: it changes no value, and it is a no-op off
+    # Hexagon and under qemu (which has no cache).
+    PREFETCH = <<~'C'
+      #if defined(__hexagon__)
+      static inline void nfc_l2fetch(const void* p, uint32_t bytes) {
+        uint32_t rows = (bytes + 127) / 128;
+        if (rows > 65535) rows = 65535;
+        __builtin_HEXAGON_Y5_l2fetch((void*)p, (long long)(((unsigned long long)128 << 32) | ((unsigned long long)128 << 16) | rows));
+      }
+      #else
+      static inline void nfc_l2fetch(const void* p, uint32_t bytes) { (void)p; (void)bytes; }
+      #endif
+    C
+
+    # Transfer/compute overlap (render.rb --overlap=dma): a copy started now and waited for later. Here the copy happens at the start
+    # and the wait does nothing, so a program computes the same values everywhere; the overlap itself needs the user DMA engine
+    # (dmstart / dmwait, v68+) and VTCM on a device.
+    DMA = <<~'C'
+      static inline void nfc_dma_start(void* dst, const void* src, uint32_t bytes) {
+        uint8_t* d = (uint8_t*)dst;
+        const uint8_t* s = (const uint8_t*)src;
+        uint32_t k = 0;
+        for (; k + 128 <= bytes; k += 128) nfc_vst((int32_t*)(d + k), nfc_vld((const int32_t*)(s + k)));   /* dst is 128-byte aligned */
+        for (; k < bytes; k++) d[k] = s[k];
+      }
+      static inline void nfc_dma_wait(void) {}
+    C
+
+    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes, the packing of 4 rows of B, and vrmpy with accumulation.
+    VRMPY = <<~'C'
+      static inline int32_t nfc_ld4(const int8_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
+      /* p is 4-byte aligned: a buffer's start is (the arena, the harness's inputs: 128 bytes) and its offset is a multiple of 4 */
+      static inline int32_t nfc_ld4a(const int8_t* p) { int32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 4); return v; }
+      /* dst[c * 4 + q] = src[q * stride + c] for c < n, q < 4: 4 rows of bytes interleaved. With HVX, 128 columns at a time in
+         two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two results); vshuff(u, v, -1) puts v's
+         elements first (checked under qemu-hexagon). */
+      #if defined(__HVX__) && __HVX_LENGTH__ == 128
+      typedef int32_t nfc_vp32 __attribute__((vector_size(256)));
+      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        int32_t c = 0;
+        for (; c + 128 <= n; c += 128) {
+          nfc_vi32 r0, r1, r2, r3;
+          __builtin_memcpy(&r0, src + c, 128);
+          __builtin_memcpy(&r1, src + stride + c, 128);
+          __builtin_memcpy(&r2, src + 2 * stride + c, 128);
+          __builtin_memcpy(&r3, src + 3 * stride + c, 128);
+          nfc_vp32 p01 = __builtin_HEXAGON_V6_vshuffvdd_128B(r1, r0, -1);
+          nfc_vp32 p23 = __builtin_HEXAGON_V6_vshuffvdd_128B(r3, r2, -1);
+          nfc_vp32 lo = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_lo_128B(p23), __builtin_HEXAGON_V6_lo_128B(p01), -2);
+          nfc_vp32 hi = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_hi_128B(p23), __builtin_HEXAGON_V6_hi_128B(p01), -2);
+          __builtin_memcpy(dst + c * 4, &lo, 256);
+          __builtin_memcpy(dst + c * 4 + 256, &hi, 256);
+        }
+        for (; c < n; c++)
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+      }
+      #else
+      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        for (int32_t c = 0; c < n; c++)
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+      }
+      #endif
+      #if defined(__HVX__) && __HVX_LENGTH__ == 128
+      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) { return __builtin_HEXAGON_V6_vrmpybv_acc_128B(acc, u, v); }
+      #else
+      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) {
+        int8_t a[128], b[128];
+        nfc_vi32 s;
+        __builtin_memcpy(a, &u, sizeof a);
+        __builtin_memcpy(b, &v, sizeof b);
+        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * b[4 * i] + a[4 * i + 1] * b[4 * i + 1] + a[4 * i + 2] * b[4 * i + 2] + a[4 * i + 3] * b[4 * i + 3];
+        return nfc_vadd(acc, s);
+      }
+      #endif
+    C
+
+    EDGES = [0, 1, -1, 2, -2, 31, 32, 33, 0x7fff, 0x8000, -0x8000, 0xffff, 0x10000, 0x7ffffffe, 0x7fffffff, -0x80000000, -0x7fffffff].freeze
+
+    # Operand lanes for the checks: for an int32 operand, the edge values against each other and random values; for a mask, -1 and 0.
+    # Returns one array of lanes per operand, `vectors` * 32 lanes each.
+    def self.cases(f, vectors: 10, seed: 1)
+      rng = Random.new(seed + FORMS.index(f))
+      n = vectors * 32
+      f.ins.each_with_index.map do |dt, k|
+        (0...n).map do |i|
+          if dt == B then rng.rand(2).zero? ? 0 : -1
+          elsif i < EDGES.size**2 && k < 2 then EDGES[k.zero? ? i / EDGES.size % EDGES.size : i % EDGES.size]
+          else rng.rand(2**32) - 2**31
+          end
+        end
+      end
+    end
+  end
+end

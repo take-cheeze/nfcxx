@@ -1,0 +1,1 @@
+PHP front end: a builtin call runs one dispatcher switch (the one that has the builtin is remembered) instead of walking ten of them; a loop of `strlen`/`count`/`abs`/`ord` calls runs 4.8x faster. `substr_replace()` and `str_ireplace()` with an array subject and `array_walk_recursive()` work (they were "unknown builtin" errors).

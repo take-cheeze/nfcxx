@@ -163,6 +163,12 @@ Reflection, DateTime, DOM, Random), processes (proc_open), and builtins whose op
 `phprt.c` holds the values, operators, arrays and builtins; `phprt_obj.c` the references, classes, objects, closures
 and exceptions; `phprt_int.h` what the two share.
 
+The builtins (`php_builtins.inc` gives each an id) are spread over dispatchers, one per `phprt_builtins_*.inc` group,
+each a switch over its own ids that returns 0 for the others. `phprt_builtin` tries them in a fixed order
+(`builtin_chain`), then its own switch, and remembers per id which one ran it: a call is one switch after the first
+(a call of `strlen()` went through ten switches before; a loop of `strlen`/`count`/`abs`/`ord` calls runs 4.8x faster).
+A dispatcher must not decline an id it has.
+
 - PHP 8 semantics: loose comparison with numeric strings (`"abc" == 0` is false, `"10" == "1e1"` is true), `>` as a
   swapped `<`, `===`, `<=>` including arrays and objects; integer overflow of `+ - * ** ++ --` to float; `/` giving an
   integer when exact; `%` on integers; non-numeric strings and arrays in arithmetic raise TypeError, leading-numeric

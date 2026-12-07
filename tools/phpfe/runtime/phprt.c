@@ -2050,12 +2050,33 @@ static int session_builtin(int id, PV *r, PV *args, int nargs);
 #include "phprt_http.inc"
 #include "phprt_session.inc"
 
+/* The builtins are spread over dispatchers, each a switch over the ids it has that returns 0 for the others; they are
+ * tried in this order, then phprt_builtin's own switch. The one that ran an id is remembered (builtin_owner), so a call
+ * of a builtin is one switch, not a walk of all of them. A dispatcher must not decline an id it has (return 0 for some
+ * arguments): the remembered one is asked first, and the walk goes on only when it declines. */
+typedef int (*BuiltinFn)(int id, PV *r, PV *args, int nargs);
+static BuiltinFn const builtin_chain[] = {more_builtin, sys_builtin, pcre_builtin, json_builtin, lib_builtin,
+                                          web_builtin, phprt_ext_builtin, openssl_builtin, password_builtin,
+                                          phprt_reflect_builtin};
+enum { N_CHAIN = sizeof builtin_chain / sizeof builtin_chain[0], OWN_SWITCH = N_CHAIN + 1 };
+static unsigned char builtin_owner[B_COUNT_]; /* 0: not known yet; K + 1: builtin_chain[K]; OWN_SWITCH */
+
 void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
   PV r = {0};
   set_null(&r);
-  if (more_builtin(id, &r, args, nargs)) {
-    *W(ret) = r;
-    return;
+  int o = builtin_owner[id];
+  if (o != OWN_SWITCH) {
+    if (o && builtin_chain[o - 1](id, &r, args, nargs)) {
+      *W(ret) = r;
+      return;
+    }
+    for (int k = 0; k < N_CHAIN; k++)
+      if (k + 1 != o && builtin_chain[k](id, &r, args, nargs)) {
+        builtin_owner[id] = (unsigned char)(k + 1);
+        *W(ret) = r;
+        return;
+      }
+    builtin_owner[id] = OWN_SWITCH;
   }
   switch (id) {
     case B_STRLEN: set_long(&r, to_str(&args[0])->len); break;

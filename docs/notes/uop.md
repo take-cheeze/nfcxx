@@ -37,7 +37,8 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
   order; sources always have smaller ids.
 - Ops: `Const`, `Var`; `Neg Sqrt Exp2 Log2 Sin` (all but `Neg` float only); `Add Sub Mul Max`, `IDiv Mod` (ints),
   `FDiv` (floats), `CmpLt CmpNe` (result Bool), `And Or Xor` (ints and Bool), `Where`, `Cast`. Dtypes: Bool, Int32,
-  Int64, Float32, Float64. `Graph::alu` infers the result dtype and throws `nfcuop::Error` for an ill-typed node.
+  Int64, Float32, Float64, and Int8 (quantized data: the interpreter and the C renderers handle it; `hir` and the numpy layer do not
+  make it yet). `Graph::alu` infers the result dtype and throws `nfcuop::Error` for an ill-typed node.
 - `evaluate` is the reference semantics, and also what constant folding uses (`eval_op`): integers wrap to their
   width, `IDiv` and `Mod` truncate toward zero like C (`INT_MIN / -1` wraps, division by zero throws), a Float32 node is
   computed in double and rounded to float after every node (exact for `+ - * / sqrt`, may differ in the last bit for

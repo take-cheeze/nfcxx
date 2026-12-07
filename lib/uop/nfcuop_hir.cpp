@@ -36,6 +36,7 @@ int onnx_dtype(DType d) {
     case DType::Int64: return 7;
     case DType::Bool: return 9;
     case DType::Float64: return 11;
+    case DType::Int8: return 3;
   }
   return 0;
 }
@@ -820,6 +821,7 @@ std::string raw_data(const Array& a) {
       case DType::Bool: out.push_back(s.i ? 1 : 0); break;
       case DType::Int32: { int32_t v = static_cast<int32_t>(s.i); out.append(reinterpret_cast<const char*>(&v), 4); break; }
       case DType::Int64: { int64_t v = s.i; out.append(reinterpret_cast<const char*>(&v), 8); break; }
+      case DType::Int8: { int8_t v = static_cast<int8_t>(s.i); out.append(reinterpret_cast<const char*>(&v), 1); break; }
       case DType::Float32: { float v = static_cast<float>(s.f); out.append(reinterpret_cast<const char*>(&v), 4); break; }
       case DType::Float64: { double v = s.f; out.append(reinterpret_cast<const char*>(&v), 8); break; }
     }

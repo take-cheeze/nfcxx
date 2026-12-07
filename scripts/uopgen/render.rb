@@ -10,14 +10,15 @@
 #
 # Every program computes what the interpreter computes, bit for bit (docs/notes/uop.md, "C rendering"; docs/notes/uop-kernel-script.md).
 require_relative "graph"
+require_relative "targets/hvx"
 
 module UopGen
   K_ALIGN = 16
   K_LANES = 32
 
-  CTYPE = { "bool" => "uint8_t", "int32" => "int32_t", "int64" => "int64_t", "float32" => "float", "float64" => "double" }.freeze
-  SFX = { "bool" => "u8", "int32" => "i32", "int64" => "i64", "float32" => "f32", "float64" => "f64" }.freeze
-  BYTES = { "bool" => 1, "int32" => 4, "int64" => 8, "float32" => 4, "float64" => 8 }.freeze
+  CTYPE = { "bool" => "uint8_t", "int8" => "int8_t", "int32" => "int32_t", "int64" => "int64_t", "float32" => "float", "float64" => "double" }.freeze
+  SFX = { "bool" => "u8", "int8" => "i8", "int32" => "i32", "int64" => "i64", "float32" => "f32", "float64" => "f64" }.freeze
+  BYTES = { "bool" => 1, "int8" => 1, "int32" => 4, "int64" => 8, "float32" => 4, "float64" => 8 }.freeze
   LIBM = { "SQRT" => "sqrt", "EXP2" => "exp2", "LOG2" => "log2", "SIN" => "sin", "ACOS" => "acos", "ACOSH" => "acosh",
            "ASIN" => "asin", "ASINH" => "asinh", "ATAN" => "atan", "ATANH" => "atanh", "COSH" => "cosh", "SINH" => "sinh",
            "TAN" => "tan", "EXPM1" => "expm1", "LOG1P" => "log1p", "LOG10" => "log10", "ROUND" => "nearbyint" }.freeze
@@ -47,6 +48,7 @@ module UopGen
   def lit(dt, v)
     case dt
     when "bool" then v != 0 ? "((uint8_t)1)" : "((uint8_t)0)"
+    when "int8" then "((int8_t)#{v})"
     when "int32" then v == -2**31 ? "(-2147483647 - 1)" : "((int32_t)#{v})"
     when "int64" then v == -2**63 ? "(-9223372036854775807LL - 1)" : "((int64_t)#{v}LL)"
     else
@@ -141,8 +143,13 @@ module UopGen
   class Renderer
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
-    def initialize(graph, target: "host", tile: 1, vector: true)
+    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false)
       @g = graph
+      @prefetch = prefetch && target == "hexagon"
+      @dma = dma && target == "hexagon"
+      @remap = nil
+      @dma_bufs = []
+      @loads = nil
       @hex = target == "hexagon"
       @ix = @hex ? "int32_t" : "int64_t"
       @tile = [1, tile].max
@@ -156,6 +163,8 @@ module UopGen
       @cur = 0
       @defs = {}.compare_by_identity
       @last_read = {}.compare_by_identity
+      @packs = []
+      @vrmpy_used = false
     end
 
     # ---- scalar expressions ----
@@ -229,9 +238,11 @@ module UopGen
       if UopGen.float?(from)
         return "nfc_f2i32((double)(#{a}))" if to == "int32"
         return "nfc_f2i64((double)(#{a}))" if to == "int64"
+        return "nfc_f2i8((double)(#{a}))" if to == "int8"
         return "((#{t})(#{a}))"
       end
       return "nfc_wrap32(#{a})" if to == "int32" && from == "int64"
+      return "nfc_wrap8(#{a})" if to == "int8" && from != "bool"
       "((#{t})(#{a}))"
     end
 
@@ -313,18 +324,23 @@ module UopGen
     end
 
     # A load at `at` of a buffer of `shape`: a vector load (one element per lane) or a splat (the same element in every lane).
-    def vload(at, shape, coef)
+    def vload(buf, at, shape, coef, g, elem)
       st = UopGen.strides(shape)
       step = (0...shape.size).sum { |k| coef[k].positive? && shape[k] != 1 ? st[k] : 0 }
       raise NoVector unless step.zero? || step == 1
-      step == 1 ? "nfc_vld(&#{at})" : "nfc_vsplat(#{at})"
+      @loads << [buf, at, g, step == 1 ? K_LANES : 1, UopGen.numel(shape), elem] if @loads
+      if (d = @remap && @remap[buf])   # --overlap=dma: this iteration's copy of the buffer
+        at = "(#{at}) - (#{d[:lo0]} + #{d[:outer]} * #{d[:d]})"
+        buf = d[:cur]
+      end
+      step == 1 ? "nfc_vld(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
     end
 
     # [C expression, mask?] of n's 32 lanes at idx.
     def vexpr(n, idx, coef, g)
       return vexpr_op(n, idx, coef, g) unless @real[n]
       raise NoVector unless n.dtype == "int32"
-      v = vload("#{@buf[n]}[#{UopGen.flat(idx, n.shape)}]", n.shape, coef)
+      v = vload(@buf[n], UopGen.flat(idx, n.shape), n.shape, coef, g, BYTES[n.dtype])
       @last_read[n] = @cur
       [v, false]
     end
@@ -339,7 +355,7 @@ module UopGen
       end
       if op == "VAR"
         raise NoVector unless dt == "int32"
-        return [vload("in_#{@in_index.fetch(n.name)}[#{UopGen.flat(idx, n.shape)}]", n.shape, coef), false]
+        return [vload("in_#{@in_index.fetch(n.name)}", UopGen.flat(idx, n.shape), n.shape, coef, g, BYTES[dt]), false]
       end
       if MOVEMENT.include?(op)
         sc = src_coef(n, coef)
@@ -349,59 +365,13 @@ module UopGen
         return [e, m]
       end
       raise NoVector if REDUCE.include?(op)
-      operand = lambda do |k, want_mask|
-        raise NoVector unless n.src[k].dtype == (want_mask ? "bool" : "int32")
+      f = HVX.form(op, dt, n.src.map(&:dtype)) or raise NoVector
+      args = f.ins.each_with_index.map do |sdt, k|   # in order: the index temporaries are numbered that way
         e, m = vexpr(n.src[k], idx, coef, g)
-        raise NoVector unless m == want_mask
+        raise NoVector unless m == (sdt == "bool")
         e
       end
-      ints = ->(k) { operand[k, false] }
-      mask = ->(k) { operand[k, true] }
-      case dt
-      when "int32"
-        case op
-        when "NEG" then ["nfc_vneg(#{ints[0]})", false]
-        when "ADD", "SUB", "MUL", "MAX"
-          a = ints[0]
-          b = ints[1]
-          ["nfc_v#{op.downcase}(#{a}, #{b})", false]
-        when "AND", "OR", "XOR"
-          a = ints[0]
-          b = ints[1]
-          ["(#{a} #{BITOP[op]} #{b})", false]
-        when "WHERE"
-          c = mask[0]
-          a = ints[1]
-          b = ints[2]
-          ["nfc_vsel(#{c}, #{a}, #{b})", false]
-        when "CAST"
-          return [ints[0], false] if n.src[0].dtype == "int32"
-          return ["nfc_vneg(#{mask[0]})", false] if n.src[0].dtype == "bool"   # -1/0 -> 1/0
-          raise NoVector
-        else raise NoVector
-        end
-      when "bool"
-        case op
-        when "CMPLT", "CMPNE"
-          a = ints[0]
-          b = ints[1]
-          ["nfc_v#{op == "CMPLT" ? "lt" : "ne"}(#{a}, #{b})", true]
-        when "AND", "OR", "XOR"
-          a = mask[0]
-          b = mask[1]
-          ["(#{a} #{BITOP[op]} #{b})", true]
-        when "WHERE"
-          c = mask[0]
-          a = mask[1]
-          b = mask[2]
-          ["nfc_vsel(#{c}, #{a}, #{b})", true]
-        when "CAST"
-          raise NoVector unless n.src[0].dtype == "int32"
-          ["nfc_vne(#{ints[0]}, nfc_vsplat(0))", true]
-        else raise NoVector
-        end
-      else raise NoVector
-      end
+      [HVX.render(f, args), dt == "bool"]
     end
 
     # ---- loop nests ----
@@ -527,6 +497,234 @@ module UopGen
       emit(depth, "}")
     end
 
+    # ---- prefetch (l2fetch) ----
+    #
+    # The vector loads of a kernel, recorded by vload as [buffer, flat index, KGen, lanes, numel, element bytes], are evaluated at the
+    # corners of the loop ranges: the range of elements a buffer is read at for one value of the outer loop variable. When that range moves
+    # by the same amount each iteration, the next iteration's range is fetched at the top of each one; before the loops, the first.
+    # A prefetch is a hint (no value depends on it), so this only has to be a good guess, not exact; it is skipped when it is not affine.
+
+    # A C integer expression of render.rb's index arithmetic (+ - * / %, parentheses, names) at env, with C's truncating division.
+    def self.ceval(e, env)
+      toks = e.scan(/\d+|[A-Za-z_]\w*|[-+*\/%()]/)
+      pos = 0
+      peek = -> { toks[pos] }
+      take = -> { toks[pos].tap { pos += 1 } }
+      prim = nil
+      unary = lambda do
+        if peek[] == "-" then take[]; -unary[]
+        elsif peek[] == "(" then take[]; v = prim[]; take[]; v
+        else
+          t = take[]
+          t.match?(/\A\d+\z/) ? t.to_i : env.fetch(t)
+        end
+      end
+      term = lambda do
+        v = unary[]
+        while %w[* / %].include?(peek[])
+          o = take[]
+          w = unary[]
+          raise ZeroDivisionError if w.zero? && o != "*"
+          v = case o
+              when "*" then v * w
+              when "/" then (v.abs / w.abs) * (v * w <=> 0)
+              else v - (v.abs / w.abs) * (v * w <=> 0) * w
+              end
+        end
+        v
+      end
+      prim = lambda do
+        v = term[]
+        v = take[] == "+" ? v + term[] : v - term[] while %w[+ -].include?(peek[])
+        v
+      end
+      prim[]
+    end
+
+    # buffer -> [lo, hi, numel, element bytes] of the recorded loads with the variables of `ranges` at every corner and `fixed` set.
+    def footprint(loads, ranges, fixed)
+      names = ranges.keys
+      out = {}
+      (0...(1 << names.size)).each do |bits|
+        env = fixed.dup
+        names.each_with_index { |nm, k| env[nm] = ranges[nm][(bits >> k) & 1] }
+        loads.map { |l| l[2] }.uniq.each do |g|
+          g.stmts.each do |st|
+            nm, e = st.match(/\Aconst \w+ (\w+) = (.*);\z/).captures
+            env[nm] = Renderer.ceval(e, env)
+          end
+        end
+        loads.each do |buf, at, _g, lanes, numel, bytes|
+          i = Renderer.ceval(at, env)
+          lo, hi = out.fetch(buf, [i, i + lanes - 1, numel, bytes])
+          out[buf] = [[lo, i].min, [hi, i + lanes - 1].max, numel, bytes]
+        end
+      end
+      out
+    end
+
+    # [lines before the loops, lines at the top of the outer loop] for a vector kernel.
+    def prefetch_lines(n, outer, step, last, ranges, skip)
+      loads = @loads.reject { |l| skip.key?(l[0]) }
+      return [[], []] if loads.empty?
+      fix = ->(v) { outer ? { outer => v } : {} }
+      r = ranges.reject { |k, _| k == outer }
+      at0 = footprint(loads, r, fix[0])
+      pre = at0.map do |buf, (lo, hi, numel, bytes)|
+        lo = lo.clamp(0, numel - 1)
+        hi = hi.clamp(0, numel - 1)
+        "nfc_l2fetch(&#{buf}[#{lo}], #{(hi - lo + 1) * bytes});"
+      end
+      return [pre, []] unless outer && last >= step
+      at1 = footprint(loads, r, fix[step])
+      atl = footprint(loads, r, fix[last])
+      inner = []
+      at0.each do |buf, (lo0, hi0, numel, bytes)|
+        lo1, hi1 = at1[buf]
+        lol, hil = atl[buf]
+        d = lo1 - lo0
+        next if d.zero? || hi1 - lo1 != hi0 - lo0 || lo0.negative? || hil >= numel || lol != lo0 + last / step * d
+        nxt = step == 1 ? "(#{outer} + 1)" : "(#{outer} + #{step}) / #{step}"
+        inner << "if (#{outer} + #{step} <= #{last}) nfc_l2fetch(&#{buf}[#{lo0} + #{nxt} * #{d}], #{(hi0 - lo0 + 1) * bytes});"
+      end
+      [pre, inner]
+    end
+
+    # ---- transfer/compute overlap (--overlap=dma) ----
+    #
+    # A buffer whose range per outer iteration moves by the same step (the rows of A in a matmul, of p and q in an elementwise
+    # kernel) is copied into one of two buffers while the previous iteration computes on the other: start the copy of iteration 0
+    # before the loop; at the top of iteration i, wait for it, then start the copy of i + 1, and compute on i's. The vector loads
+    # of the buffer read the copy. The copies go through nfc_dma_start / nfc_dma_wait (targets/hvx.rb): a memcpy at the start here,
+    # so the schedule is checked bit for bit on the host and under qemu; on a device they would be the user DMA engine into VTCM.
+    # Only affine index arithmetic (no / or %), and at most DMA_MAX bytes per copy.
+    DMA_MAX = 65_536
+
+    def dma_plan(outer, last, ranges)
+      return {} if @loads.empty? || last < 1
+      r = ranges.reject { |k, _| k == outer }
+      at0 = footprint(@loads, r, { outer => 0 })
+      at1 = footprint(@loads, r, { outer => 1 })
+      atl = footprint(@loads, r, { outer => last })
+      plans = {}
+      at0.each do |buf, (lo0, hi0, numel, bytes)|
+        next if @loads.any? { |b, at, g| b == buf && (g.stmts + [at]).any? { |e| e.match?(%r{[/%]}) } }
+        lo1, hi1 = at1[buf]
+        lol, hil = atl[buf]
+        d = lo1 - lo0
+        f = hi0 - lo0 + 1
+        next if d.zero? || hi1 - lo1 != f - 1 || lo0.negative? || hil >= numel || lol != lo0 + last * d || f * bytes > DMA_MAX
+        k = @dma_bufs.size
+        @dma_bufs << "static int32_t nfc_dma#{k}[#{2 * ((f + 31) / 32 * 32)}] __attribute__((aligned(128)));\n"
+        plans[buf] = { lo0: lo0, d: d, half: (f + 31) / 32 * 32, bytes: f * bytes, outer: outer, last: last, buf: "nfc_dma#{k}", cur: "nfc_cur#{k}" }
+      end
+      plans
+    end
+
+    # ---- int8 matmuls in vrmpy ----
+    #
+    # sum_k int32(A[.., k]) * int32(B[k, n]) over int8 A and B, with the lanes along n: HVX's vrmpy multiplies 4 byte pairs per 32-bit
+    # lane and adds them up (128 multiply-adds per instruction). A lane needs B[k..k+3, n] as 4 consecutive bytes, so B is first packed
+    # 4 rows at a time (pk[k / 4][n][k % 4]); A[.., k..k+3] is 4 consecutive bytes already, splat as one word. The sum of 4 products
+    # of int8 values fits in an int32, and int32 sums wrap, so this is the interpreter's value bit for bit.
+
+    # The int8 buffer and flat index an int32 operand reads through movement ops and one int8 -> int32 cast: [buffer, flat, node], or nil.
+    # Movements and the cast are followed even where they are stored as buffers, since they only change indices.
+    def trace8(node, idx, g, cast)
+      # (a cast stored as an int32 buffer, because other kernels use it, is read from its int8 source all the same)
+      return trace8(node.src[0], idx, g, true) if node.op == "CAST" && !cast && node.dtype == "int32" && node.src[0].dtype == "int8"
+      return nil unless node.dtype == (cast ? "int8" : "int32")
+      # an int32 movement stored as a buffer (other kernels use it) is an index change all the same: read through it
+      return [@buf[node], UopGen.flat(idx, node.shape), node] if @real[node] && cast
+      return ["in_#{@in_index.fetch(node.name)}", UopGen.flat(idx, node.shape), nil] if node.op == "VAR" && cast
+      return nil unless MOVEMENT.include?(node.op)
+      s, cond = src_index(node, idx, g)
+      cond.empty? ? trace8(node.src[0], s, g, cast) : nil
+    end
+
+    def vrmpy_plan(n, idx, l)
+      return nil unless n.op == "REDUCE_SUM" && n.dtype == "int32" && n.arg.size == 1 && l.positive?
+      ax = n.arg[0]
+      src = n.src[0]
+      k = src.shape[ax]
+      nn = n.shape[l]
+      return nil if ax == l || k < 4 || k % 4 != 0 || nn < K_LANES || src.op != "MUL" || @real[src]
+      vidx = idx.dup
+      vidx[l] = "j"
+      sidx, = reduce_index(n, vidx, src.shape)
+      ops = (0..1).map do |t|
+        g = kgen
+        tr = trace8(src.src[t], sidx, g, false) or return nil
+        [g, *tr]
+      end
+      looped = (0...n.shape.size).reject { |d| n.shape[d] == 1 || d == l }
+      vars = looped.map { |d| idx[d] } + ["j", "r#{ax}"]
+      coef = ops.map do |g, _buf, at, _node|
+        return nil if (g.stmts + [at]).any? { |e| e.match?(%r{[/%]}) }   # affine index arithmetic only
+        at0 = lambda do |env|
+          g.stmts.each do |st|
+            nm, e = st.match(/\Aconst \w+ (\w+) = (.*);\z/).captures
+            env[nm] = Renderer.ceval(e, env)
+          end
+          Renderer.ceval(at, env)
+        end
+        zero = vars.to_h { |v| [v, 0] }
+        base = at0[zero.dup]
+        [base] + vars.map { |v| at0[zero.merge(v => 1)] - base }
+      end
+      rj = vars.size - 1   # coefficient index of r (after base: 1 + position)
+      jj = vars.size - 2
+      a, b = [0, 1].map { |t| [ops[t], coef[t]] }
+      a, b = b, a if coef[0][1 + jj] == 1
+      ga, abuf, aat, anode = a[0]
+      _gb, bbuf, _bat, bnode = b[0]
+      ca = a[1]
+      cb = b[1]
+      return nil unless ca[1 + jj].zero? && ca[1 + rj] == 1 && cb[1 + jj] == 1 && looped.each_index.all? { |t| cb[1 + t].zero? }
+      aligned = ca.each_with_index.all? { |c, t| t == 1 + rj || (c % 4).zero? }   # the word at r (a multiple of 4) is aligned
+      { ax: ax, k: k, n: nn, ga: ga, a: abuf, a_at: aat, aligned: aligned, b: bbuf, b0: cb[0], stride: cb[1 + rj], nodes: [anode, bnode].compact }
+    end
+
+    def vrmpy_kernel(n, out, idx, l, plan, kname)
+      kname += " [hvx vrmpy]"
+      @kernel_names << kname
+      @vector_kernels += 1
+      @vrmpy_used = true
+      plan[:nodes].each { |u| @last_read[u] = @cur }
+      n32 = plan[:n] / K_LANES * K_LANES
+      pk = "nfc_pk#{@packs.size}"
+      @packs << "static int8_t #{pk}[#{plan[:k] * n32}] __attribute__((aligned(128)));\n"
+      r = "r#{plan[:ax]}"
+      @body << "  { /* #{kname} */\n"
+      emit(2, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) nfc_pack4(&#{pk}[#{r} * #{n32}], &#{plan[:b]}[#{plan[:b0]} + #{r} * #{plan[:stride]}], #{plan[:stride]}, #{n32});")
+      depth = 2
+      looped = (0...n.shape.size).reject { |d| n.shape[d] == 1 || d == l }
+      looped.each do |d|
+        emit(depth, "for (#{@ix} #{idx[d]} = 0; #{idx[d]} < #{n.shape[d]}; #{idx[d]}++) {")
+        depth += 1
+      end
+      vidx = idx.dup
+      vidx[l] = "j"
+      emit(depth, "#{@ix} j = 0;")
+      emit(depth, "for (; j + #{K_LANES} <= #{plan[:n]}; j += #{K_LANES}) {")
+      emit(depth + 1, "nfc_vi32 vacc = nfc_vsplat(0);")
+      emit(depth + 1, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) {")
+      plan[:ga].stmts.each { |s| emit(depth + 2, s) }
+      emit(depth + 2, "vacc = nfc_vrmpy_acc(vacc, nfc_vld((const int32_t*)&#{pk}[#{r} * #{n32} + j * 4]), nfc_vsplat(#{plan[:aligned] ? "nfc_ld4a" : "nfc_ld4"}(&#{plan[:a]}[#{plan[:a_at]}])));")
+      emit(depth + 1, "}")
+      emit(depth + 1, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], vacc);")
+      emit(depth, "}")
+      emit(depth, "for (; j < #{plan[:n]}; j++) {")
+      point(n, out, vidx, depth + 1)
+      emit(depth, "}")
+      looped.each do
+        depth -= 1
+        emit(depth, "}")
+      end
+      @body << "  }\n"
+      @kernels += 1
+    end
+
     def kernel(n, out)
       shape = n.shape
       r = shape.size
@@ -537,6 +735,10 @@ module UopGen
       l = r.positive? ? r - 1 : 0
       vidx = idx.dup
       vidx[l] = "j" if r.positive?
+      if @hex && @vector && (plan = vrmpy_plan(n, idx, l))
+        vrmpy_kernel(n, out, idx, l, plan, kname)
+        return
+      end
       # Hexagon: the innermost dimension in vectors, when every part of the loop nest has a vector form (tried here, then rendered)
       vec = @hex && @vector && r.positive? && n.dtype == "int32" && shape[l] >= K_LANES && !(REDUCE.include?(n.op) && n.arg.include?(l))
       if vec
@@ -558,13 +760,42 @@ module UopGen
       end
       kname += " [hvx]" if vec
       kname += " [tile #{@tile}]" if tiled
-      @kernel_names << kname
-      @body << "  { /* #{kname} */\n"
       depth = 2
       looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
-      looped.each do |k|
+      pre = inner = []
+      dma = {}
+      if (@prefetch || @dma) && vec
+        @loads = []
+        tiled ? tiled_body(n, out, vidx, m, 0) : vector_body(n, out, vidx, 0)
+        ranges = looped.to_h { |k| [idx[k], [0, shape[k] - 1]] }
+        ranges["j"] = [0, (shape[l] / K_LANES - 1) * K_LANES]
+        ranges[idx[m]] = [0, shape[m] - @tile] if tiled
+        n.arg.each { |a| ranges["r#{a}"] = [0, n.src[0].shape[a] - 1] if n.src[0].shape[a] > 1 } if REDUCE.include?(n.op)
+        outer, step, last = if looped.any? then [idx[looped[0]], 1, shape[looped[0]] - 1]
+                            elsif tiled then [idx[m], @tile, (shape[m] - @tile) / @tile * @tile]
+                            end
+        dma = dma_plan(outer, last, ranges) if @dma && looped.any?
+        pre, inner = @prefetch ? prefetch_lines(n, outer, step, last, ranges, dma) : [[], []]
+        @loads = nil
+        inner_at = looped.any? ? :looped : :tiled
+      end
+      unless dma.empty?
+        kname += " [dma]"
+        pre = dma.map { |b, d| "nfc_dma_start(#{d[:buf]}, &#{b}[#{d[:lo0]}], #{d[:bytes]});" } + pre
+        o = dma.values[0][:outer]
+        inner = ["nfc_dma_wait();"] + dma.flat_map do |b, d|
+          ["const int32_t* #{d[:cur]} = #{d[:buf]} + (#{o} & 1) * #{d[:half]};",
+           "if (#{o} + 1 <= #{d[:last]}) nfc_dma_start(#{d[:buf]} + ((#{o} + 1) & 1) * #{d[:half]}, &#{b}[#{d[:lo0]} + (#{o} + 1) * #{d[:d]}], #{d[:bytes]});"]
+        end + inner
+        @remap = dma
+      end
+      @kernel_names << kname
+      @body << "  { /* #{kname} */\n"
+      pre.each { |s| emit(depth, s) }
+      looped.each_with_index do |k, i|
         emit(depth, "for (#{@ix} #{idx[k]} = 0; #{idx[k]} < #{shape[k]}; #{idx[k]}++) {")
         depth += 1
+        inner.each { |s| emit(depth, s) } if i.zero?
       end
       if tiled
         @vector_kernels += 1
@@ -572,6 +803,7 @@ module UopGen
         im = idx[m]
         emit(depth, "#{@ix} #{im} = 0;")
         emit(depth, "for (; #{im} + #{@tile} <= #{shape[m]}; #{im} += #{@tile}) {")
+        inner.each { |s| emit(depth + 1, s) } if inner_at == :tiled
         body = tiled_body(n, out, vidx, m, depth + 2)
         emit(depth + 1, "#{@ix} j = 0;")
         emit(depth + 1, "for (; j + #{K_LANES} <= #{shape[l]}; j += #{K_LANES}) {")
@@ -596,6 +828,7 @@ module UopGen
       end
       @body << "  }\n"
       @kernels += 1
+      @remap = nil
     end
 
     def cheap?(n)
@@ -669,7 +902,10 @@ module UopGen
       if @hex
         src << "/* generated by scripts/uopgen (render_hexagon): #{@kernels} loop nest(s), #{@vector_kernels} in HVX vectors, " \
                "#{temps.size} intermediate buffer(s) (#{arena} static arena byte(s)) */\n"
-        src << HEX_PRELUDE
+        src << HEX_PRELUDE << HVX::PRELUDE
+        src << HVX::PREFETCH if @prefetch
+        src << HVX::VRMPY << @packs.join if @vrmpy_used
+        src << HVX::DMA << @dma_bufs.join unless @dma_bufs.empty?
         src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
         src << "\n"
       else
@@ -677,7 +913,9 @@ module UopGen
                "(#{arena} arena byte(s), 0 malloc'd) */\n"
         src << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n"
       end
-      src << HELPERS
+      src << HELPERS.chomp
+      src << I8_HELPERS if order.any? { |u| u.dtype == "int8" }   # only in programs with an int8 node, so the others are unchanged
+      src << "\n"
       src << "int nfcuop_run(const void* const* in, void* const* out) {\n  int rc = 0;\n"
       vars = order.select { |u| u.op == "VAR" }.to_h { |u| [u.name, u] }
       @g.inputs.each_with_index do |name, k|
@@ -701,23 +939,16 @@ module UopGen
     #else
     #define nfc_sqrt __builtin_sqrt
     #endif
-    typedef int32_t nfc_vi32 __attribute__((vector_size(128)));
-    typedef uint32_t nfc_vu32 __attribute__((vector_size(128)));
-    static inline nfc_vi32 nfc_vld(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, p, sizeof v); return v; }
-    static inline void nfc_vst(int32_t* p, nfc_vi32 v) { __builtin_memcpy(p, &v, sizeof v); }
-    static inline nfc_vi32 nfc_vsplat(int32_t x) { nfc_vi32 v = {0}; return v + x; }
-    static inline nfc_vi32 nfc_vadd(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a + (nfc_vu32)b); }
-    static inline nfc_vi32 nfc_vsub(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a - (nfc_vu32)b); }
-    static inline nfc_vi32 nfc_vmul(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)((nfc_vu32)a * (nfc_vu32)b); }
-    static inline nfc_vi32 nfc_vneg(nfc_vi32 a) { return (nfc_vi32)(-(nfc_vu32)a); }
-    static inline nfc_vi32 nfc_vsel(nfc_vi32 m, nfc_vi32 a, nfc_vi32 b) { return (a & m) | (b & ~m); }
-    static inline nfc_vi32 nfc_vlt(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a < b); }
-    static inline nfc_vi32 nfc_vne(nfc_vi32 a, nfc_vi32 b) { return (nfc_vi32)(a != b); }
-    #if defined(__HVX__) && __HVX_LENGTH__ == 128
-    static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return __builtin_HEXAGON_V6_vmaxw_128B(a, b); }
-    #else
-    static inline nfc_vi32 nfc_vmax(nfc_vi32 a, nfc_vi32 b) { return nfc_vsel(nfc_vlt(b, a), a, b); }
-    #endif
+  C
+
+  I8_HELPERS = <<~'C'
+    static inline int8_t nfc_max_i8(int8_t a, int8_t b) { return a > b ? a : b; }
+    static inline int8_t nfc_idiv_i8(int8_t a, int8_t b) { return b == 0 ? 0 : (int8_t)(uint8_t)(uint32_t)(a / b); }
+    static inline int8_t nfc_mod_i8(int8_t a, int8_t b) { return (b == 0 || b == -1) ? 0 : (int8_t)(a % b); }
+    static inline int8_t nfc_shl_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? 0 : (int8_t)(uint8_t)((uint32_t)a << c); }
+    static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }
+    static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }
+    static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }
   C
 
   HELPERS = <<~'C' + "\n"
