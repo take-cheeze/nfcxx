@@ -819,6 +819,23 @@ void leanrt_array_get_opt(LO *dst, LO *argv) {
   leanrt_dec(&argv[0]);
 }
 
+/* Array.get? taken apart (fuse_get_opt in lean_lower.cpp): whether the index is in bounds (a Bool word), and the
+ * element at an index known to be in bounds (a fresh reference). Both borrow the array. */
+LO leanrt_arr_inbounds_v(LO arr, LO idx) {
+  Arr *a = arr_of(arr);
+  long i = arr_index(idx);
+  return LEANRT_BOX(i >= 0 && i < a->size);
+}
+
+LO leanrt_arr_fget_v(LO arr, LO idx) {
+  Arr *a = arr_of(arr);
+  long i = arr_index(idx);
+  if (!(i >= 0 && i < a->size)) leanrt_panic("array index out of bounds");
+  LO e = a->data[i];
+  leanrt_inc(&e);
+  return e;
+}
+
 void leanrt_array_getd(LO *dst, LO *argv) {
   Arr *a = arr_of(argv[0]);
   long i = arr_index(argv[1]);
