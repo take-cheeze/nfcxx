@@ -104,7 +104,6 @@ struct PObj {
   int64_t id;
   PArr *props;          /* name -> value, declared properties first; UNDEF: uninitialized */
   void *native;         /* Closure: PClosure */
-  struct PMagicSet *setting; /* active __set calls on this object */
   int destructed;       /* its __destruct has run */
 };
 
@@ -118,6 +117,9 @@ typedef struct PRes {
   int dir_kind;
   int pipe;         /* a pipe of proc_open: fread returns what one read(2) gives; EOF seen in eof */
   int eof;
+  int sock;         /* a socket of stream_socket_client or fsockopen: reads as a pipe's; SO_RCVTIMEO is its timeout */
+  int timed_out;    /* the last read of the socket ended on its timeout */
+  int nonblock;     /* stream_set_blocking(false) */
 } PRes;
 static inline PRes *res_of(const PV *v) { return (PRes *)(intptr_t)v->v; }
 PRes *phprt_new_res(PV *dst, FILE *fp, void *dir);

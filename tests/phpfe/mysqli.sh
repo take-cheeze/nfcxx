@@ -9,7 +9,7 @@ export PHPFE_MYSQL_PASSWORD=${PHPFE_MYSQL_PASSWORD:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fixture=$root/tests/phpfe/mysqli/query.php
-"$php" -d display_errors=stderr "$fixture" > "$work/want"
+XDEBUG_MODE=off "$php" -d display_errors=stderr "$fixture" > "$work/want"
 for mode in plain --unbox; do
   flags=()
   if [[ $mode != plain ]]; then flags+=("$mode"); fi

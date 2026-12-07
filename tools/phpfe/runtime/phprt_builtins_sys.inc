@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,6 +55,10 @@ static const char *ini_default(const char *name) {
       {"session.cache_limiter", "nocache"}, {"session.cache_expire", "180"}, {"session.serialize_handler", "php"},
       {"session.save_handler", "files"}, {"session.auto_start", "0"}, {"session.sid_length", "32"},
       {"session.sid_bits_per_character", "4"}, {"session.lazy_write", "1"},
+      {"sendmail_path", "/usr/sbin/sendmail -t -i"}, {"mail.add_x_header", "0"},
+      {"upload_max_filesize", "2M"}, {"post_max_size", "8M"}, {"max_input_time", "-1"}, {"max_input_vars", "1000"},
+      {"file_uploads", "1"}, {"max_file_uploads", "20"}, {"upload_tmp_dir", ""}, {"allow_url_fopen", "1"},
+      {"user_agent", ""}, {"default_socket_timeout", "60"},
   };
   for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
     if (strcmp(defaults[i][0], name) == 0) return defaults[i][1];
@@ -372,6 +377,19 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       }
       return 1;
     }
+    case B_DISK_FREE_SPACE:
+    case B_DISKFREESPACE:
+    case B_DISK_TOTAL_SPACE: {
+      struct statvfs sv;
+      PStr *d = to_str(deref(&args[0]));
+      if (statvfs(d->s, &sv) != 0) {
+        warnf("%s(): %s", id == B_DISK_TOTAL_SPACE ? "disk_total_space" : id == B_DISKFREESPACE ? "diskfreespace" : "disk_free_space", strerror(errno));
+        set_bool(r, 0);
+      } else {
+        set_double(r, (double)sv.f_frsize * (double)(id == B_DISK_TOTAL_SPACE ? sv.f_blocks : sv.f_bavail));
+      }
+      return 1;
+    }
     case B_PHP_SAPI_NAME: set_pstr(r, cstr(phprt_http_mode ? "cli-server" : "cli")); return 1;
     case B_PHPVERSION:
       if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) set_bool(r, 0);
@@ -381,6 +399,61 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       int old = error_level;
       if (nargs > 0 && deref(&args[0])->tag != PHP_NULL) error_level = (int)get_long(deref(&args[0]));
       set_long(r, phprt_silence ? (old & 4437) : old); /* under @, only the fatal levels */
+      return 1;
+    }
+    case B_MAIL: {
+      /* php's mail() on Unix: the message into the sendmail_path command (its exit status says whether it took it) */
+      PStr *to = to_str(deref(&args[0])), *subj = to_str(deref(&args[1])), *msg = to_str(deref(&args[2]));
+      Buf hdr = {0};
+      const PV *h = nargs > 3 ? deref(&args[3]) : NULL;
+      if (h && h->tag == PHP_ARRAY) {
+        PArr *a = arr(h);
+        for (int64_t e = 0; e < a->n; e++) {
+          if (a->vals[e].tag == PHP_UNDEF) continue;
+          PStr *k = to_str(&a->keys[e]), *v = to_str(&a->vals[e]);
+          if (hdr.n) buf_put(&hdr, "\r\n", 2);
+          buf_put(&hdr, k->s, k->len);
+          buf_put(&hdr, ": ", 2);
+          buf_put(&hdr, v->s, v->len);
+        }
+      } else if (h && h->tag != PHP_NULL) {
+        PStr *v = to_str(h);
+        int64_t n = v->len;
+        while (n && (v->s[n - 1] == '\r' || v->s[n - 1] == '\n')) n--;
+        buf_put(&hdr, v->s, n);
+      }
+      if (!ini) ini = new_arr(8);
+      int64_t e = arr_find_cstr(ini, "sendmail_path");
+      PStr *cmd = e >= 0 ? to_str(&ini->vals[e]) : cstr(ini_default("sendmail_path"));
+      if (nargs > 4) {
+        PStr *extra = to_str(deref(&args[4]));
+        if (extra->len) {
+          Buf c = {0};
+          buf_put(&c, cmd->s, cmd->len);
+          buf_put(&c, " ", 1);
+          buf_put(&c, extra->s, extra->len);
+          cmd = buf_str(&c);
+        }
+      }
+      fflush(NULL);
+      FILE *p = popen(cmd->s, "w");
+      if (!p) {
+        warnf("mail(): Could not execute mail delivery program '%s'", cmd->s);
+        set_bool(r, 0);
+        return 1;
+      }
+      fprintf(p, "To: %s\r\n", to->s);
+      fprintf(p, "Subject: %s\r\n", subj->s);
+      if (hdr.n) {
+        fwrite(hdr.p, 1, (size_t)hdr.n, p);
+        fputs("\r\n", p);
+      }
+      fputs("\r\n", p);
+      fwrite(msg->s, 1, (size_t)msg->len, p);
+      fputs("\r\n", p);
+      int st = pclose(p);
+      /* EX_OK, or EX_TEMPFAIL (75): queued */
+      set_bool(r, st != -1 && WIFEXITED(st) && (WEXITSTATUS(st) == 0 || WEXITSTATUS(st) == 75));
       return 1;
     }
     case B_INI_SET:
@@ -406,9 +479,19 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_MEMORY_GET_USAGE: set_long(r, 2097152); return 1;
+    case B_GET_LOADED_EXTENSIONS:
     case B_EXTENSION_LOADED: {
-      static const char *exts[] = {"core", "standard", "spl", "date", "pcre", "json", "ctype", "mbstring", "tokenizer", "hash",
-                                    "reflection", "random", "iconv", "filter", "mysqli", NULL};
+      /* the extensions the runtime stands in for, as php names them */
+      static const char *exts[] = {"Core", "date", "pcre", "filter", "hash", "iconv", "json", "random", "Reflection",
+                                    "session", "SPL", "standard", "ctype", "dom", "mbstring", "PDO", "pdo_sqlite",
+                                    "tokenizer", "mysqli", NULL};
+      if (id == B_GET_LOADED_EXTENSIONS) {
+        PArr *a = new_arr(20);
+        if (!(nargs > 0 && phprt_truthy(&args[0])))
+          for (int i = 0; exts[i]; i++) set_pstr(arr_append(a), cstr(exts[i]));
+        set_parr(r, a);
+        return 1;
+      }
       PStr *n = to_str(deref(&args[0]));
       int found = 0;
       for (int i = 0; exts[i]; i++) found |= strcasecmp(exts[i], n->s) == 0;

@@ -12,6 +12,10 @@
 #include <signal.h>
 #include <sys/select.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netdb.h>
+#include <poll.h>
 #include <grp.h>
 #include <pwd.h>
 
@@ -848,6 +852,124 @@ static int select_keep(PV *v, fd_set *set) {
 #include "phprt_builtins_openssl.inc"
 #include "phprt_builtins_password.inc"
 
+/* stream_socket_client and fsockopen: "tcp://host:port" (or "host:port") and "unix:///path", connected within TIMEOUT
+ * seconds; the descriptor, or -1 with *ERR (errno; 0 when not a system error) and MSG as php words them. No TLS. */
+static int sock_connect(const char *addr, double timeout, int *err, char *msg, size_t msglen, const char *fn) {
+  char scheme[32] = "tcp";
+  const char *p = addr, *sep = strstr(addr, "://");
+  if (sep) {
+    size_t n = (size_t)(sep - addr);
+    if (n >= sizeof scheme) n = sizeof scheme - 1;
+    memcpy(scheme, addr, n);
+    scheme[n] = 0;
+    p = sep + 3;
+  }
+  *err = 0;
+  if (!strcasecmp(scheme, "unix")) {
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof un);
+    un.sun_family = AF_UNIX;
+    if (strlen(p) >= sizeof un.sun_path) {
+      snprintf(msg, msglen, "socket path exceeded the maximum allowed length of %zu bytes", sizeof un.sun_path - 1);
+      return -1;
+    }
+    strcpy(un.sun_path, p);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&un, sizeof un) == 0) return fd;
+    *err = errno;
+    snprintf(msg, msglen, "%s", strerror(errno));
+    if (fd >= 0) close(fd);
+    return -1;
+  }
+  if (strcasecmp(scheme, "tcp")) {
+    snprintf(msg, msglen, "Unable to find the socket transport \"%s\" - did you forget to enable it when you configured PHP?",
+             scheme);
+    return -1;
+  }
+  char host[256];
+  const char *port = NULL;
+  size_t hl;
+  if (*p == '[') {
+    const char *e = strchr(p, ']');
+    hl = e ? (size_t)(e - p - 1) : strlen(p + 1);
+    if (hl >= sizeof host) hl = sizeof host - 1;
+    memcpy(host, p + 1, hl);
+    if (e && e[1] == ':') port = e + 2;
+  } else {
+    const char *c = strrchr(p, ':');
+    hl = c ? (size_t)(c - p) : strlen(p);
+    if (hl >= sizeof host) hl = sizeof host - 1;
+    memcpy(host, p, hl);
+    if (c) port = c + 1;
+  }
+  host[hl] = 0;
+  if (!port || !*port) {
+    snprintf(msg, msglen, "Failed to parse address \"%s\"", p);
+    return -1;
+  }
+  struct addrinfo hints, *res = NULL;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_socktype = SOCK_STREAM;
+  int g = getaddrinfo(host, port, &hints, &res);
+  if (g) {
+    snprintf(msg, msglen, "php_network_getaddresses: getaddrinfo for %s failed: %s", host, gai_strerror(g));
+    warnf("%s(): %s", fn, msg);
+    return -1;
+  }
+  int fd = -1, e = ECONNREFUSED;
+  for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
+    if (fd < 0) {
+      e = errno;
+      continue;
+    }
+    int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+    if (rc != 0 && errno == EINPROGRESS) {
+      struct pollfd pf = {fd, POLLOUT, 0};
+      int pr = poll(&pf, 1, timeout < 0 ? -1 : (int)(timeout * 1000));
+      if (pr == 1) {
+        socklen_t sl = sizeof e;
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &sl);
+        rc = e ? -1 : 0;
+      } else {
+        e = pr == 0 ? ETIMEDOUT : errno;
+        rc = -1;
+      }
+    } else if (rc != 0) {
+      e = errno;
+    }
+    if (rc == 0) {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+      break;
+    }
+    close(fd);
+    fd = -1;
+  }
+  freeaddrinfo(res);
+  if (fd < 0) {
+    *err = e;
+    snprintf(msg, msglen, "%s", strerror(e));
+  }
+  return fd;
+}
+
+/* The stream of a connected socket. php ignores SIGPIPE: a write to a peer that went away fails instead. */
+static void sock_stream(PV *r, int fd) {
+  signal(SIGPIPE, SIG_IGN);
+  FILE *f = fdopen(fd, "r+");
+  setvbuf(f, NULL, _IONBF, 0);
+  PRes *res = phprt_new_res(r, f, NULL);
+  res->type = "stream";
+  res->pipe = 1;
+  res->sock = 1;
+}
+
+static double default_socket_timeout(void) {
+  if (!ini) ini = new_arr(8);
+  int64_t e = arr_find_cstr(ini, "default_socket_timeout");
+  return e >= 0 ? get_double(&ini->vals[e]) : 60.0;
+}
+
 int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     case B_ARRAY_INTERSECT_ASSOC: array_setop(r, args, nargs, "array_intersect_assoc", 1, 1, 1); return 1;
@@ -919,6 +1041,7 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       const char *ok[] = {"md5", "sha1", "sha256", "crc32b"};
       int known = 0;
       for (int i = 0; i < 4; i++) known |= !strcasecmp(h->algo->s, ok[i]);
+      known |= php_md(h->algo->s) != NULL;
       if (!known) fatalf("ValueError", "hash_init(): Argument #1 ($algo) must be a valid hashing algorithm");
       PRes *res = phprt_new_res(r, NULL, h);
       res->type = "HashContext";
@@ -1579,9 +1702,17 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
     case B_STREAM_GET_META_DATA: {
       PRes *s = stream_arg(&args[0], "stream_get_meta_data");
       PArr *a = new_arr(10);
-      set_bool(arr_set_cstr(a, "timed_out"), 0);
-      set_bool(arr_set_cstr(a, "blocked"), 1);
-      set_bool(arr_set_cstr(a, "eof"), s->fp && feof(s->fp));
+      set_bool(arr_set_cstr(a, "timed_out"), s->timed_out);
+      set_bool(arr_set_cstr(a, "blocked"), !s->nonblock);
+      set_bool(arr_set_cstr(a, "eof"), s->eof || (s->fp && feof(s->fp)));
+      if (s->sock) {
+        set_pstr(arr_set_cstr(a, "stream_type"), cstr("tcp_socket/ssl"));
+        set_pstr(arr_set_cstr(a, "mode"), cstr("r+"));
+        set_long(arr_set_cstr(a, "unread_bytes"), 0);
+        set_bool(arr_set_cstr(a, "seekable"), 0);
+        set_parr(r, a);
+        return 1;
+      }
       int std = s->fp == stdin || s->fp == stdout || s->fp == stderr;
       set_pstr(arr_set_cstr(a, "wrapper_type"), cstr(std ? "PHP" : "plainfile"));
       set_pstr(arr_set_cstr(a, "stream_type"), cstr("STDIO"));
@@ -1593,10 +1724,22 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_STREAM_SET_BLOCKING:
-    case B_STREAM_SET_TIMEOUT:
-      stream_arg(&args[0], id == B_STREAM_SET_BLOCKING ? "stream_set_blocking" : "stream_set_timeout");
+    case B_STREAM_SET_TIMEOUT: {
+      PRes *s = stream_arg(&args[0], id == B_STREAM_SET_BLOCKING ? "stream_set_blocking" : "stream_set_timeout");
+      if (s->sock && s->fp) {
+        int fd = fileno(s->fp);
+        if (id == B_STREAM_SET_BLOCKING) {
+          s->nonblock = !phprt_truthy(&args[1]);
+          int fl = fcntl(fd, F_GETFL);
+          fcntl(fd, F_SETFL, s->nonblock ? fl | O_NONBLOCK : fl & ~O_NONBLOCK);
+        } else {
+          struct timeval tv = {(time_t)get_long(deref(&args[1])), nargs > 2 ? (suseconds_t)get_long(deref(&args[2])) : 0};
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        }
+      }
       set_bool(r, 1);
       return 1;
+    }
     case B_STREAM_CONTEXT_CREATE: {
       PRes *res = phprt_new_res(r, NULL, NULL);
       res->type = "stream-context";
@@ -1668,6 +1811,30 @@ int phprt_ext_builtin(int id, PV *r, PV *args, int nargs) {
       if (nargs > rc_arg) set_long(W(&args[rc_arg]), st);
       if (id == B_PASSTHRU) set_null(r);
       else set_pstr(r, last);
+      return 1;
+    }
+    case B_STREAM_SOCKET_CLIENT:
+    case B_FSOCKOPEN: {
+      int fs = id == B_FSOCKOPEN;
+      const char *fn = fs ? "fsockopen" : "stream_socket_client";
+      PStr *a0 = to_str(deref(&args[0]));
+      char addr[1024];
+      int64_t port = fs && nargs > 1 ? get_long(deref(&args[1])) : -1;
+      if (port > 0) snprintf(addr, sizeof addr, "%s:%lld", a0->s, (long long)port);
+      else snprintf(addr, sizeof addr, "%s", a0->s);
+      int ti = fs ? 4 : 3, ei = fs ? 2 : 1;
+      double timeout = nargs > ti && deref(&args[ti])->tag != PHP_NULL ? get_double(deref(&args[ti])) : default_socket_timeout();
+      char msg[512];
+      int err = 0;
+      int fd = sock_connect(addr, timeout, &err, msg, sizeof msg, fn);
+      if (nargs > ei) set_long(W(&args[ei]), err);
+      if (nargs > ei + 1) set_pstr(W(&args[ei + 1]), cstr(fd < 0 ? msg : ""));
+      if (fd < 0) {
+        warnf("%s(): Unable to connect to %s (%s)", fn, addr, msg);
+        set_bool(r, 0);
+        return 1;
+      }
+      sock_stream(r, fd);
       return 1;
     }
     case B_POPEN: {

@@ -150,8 +150,13 @@ Two real programs are the yardstick, built with `--skip-refused --defer-missing 
 Laravel 13 application (about 11000 files; vendor included) whose artisan commands print what php prints (`--version`,
 `list`, `about`, `env`, `route:list`, `config:show`, `event:list`, `schedule:list`, `migrate:status`, `help`;
 `inspire` and `optimize:clear` differ only in their random quote and timings), and WordPress 6.9, whose posts REST
-endpoint reads from MariaDB through mysqli and returns the installed site's posts. The default block theme's home
-page still requires SPL's `RecursiveRegexIterator`. Laravel's `public/index.php` under
+endpoint reads from MariaDB through mysqli. With the SQLite Database Integration plugin
+(its `db.php` drop-in in `wp-content`), WordPress under `prog --serve` answers as `php -S` does (with
+`PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
+in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
+themes, plugins, users, profile, settings, tools, site health), wp-cron spawned over `fsockopen` and the site health
+loopback requests. What still differs is what the runtime lacks (GD's WebP, curl, TLS, opcache) and the random values
+(generated passwords, the email obfuscation). Laravel's `public/index.php` under
 `prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
 (cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
 in the database session over encrypted cookies that either server reads. The debug error page (`APP_DEBUG=true`)
