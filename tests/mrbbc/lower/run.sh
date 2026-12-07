@@ -98,6 +98,12 @@
 # pinned mruby has no Set, Mutex or Monitor, and its uniq and intersect? compare with ==); send0_more_preds is CRuby's
 # value ([1].intersect?([1.0]) is false: CRuby compares by hash and eql?, the pinned mruby's by ==).
 # set_time is CRuby's run (Times in a Set, uniq and Hash keys: equal instants hash and compare alike).
+# str_affix_splat, kernel_conv_exception, respond_to_self, kernel_putc, rterr/str_squeeze_type, rterr/str_codepoints_invalid
+# and rterr/kernel_putc_type are CRuby's run and errors (the pinned mruby has no Symbol#end_with? or exception: keyword,
+# squeezes bytes, not characters, gives -1 for a broken byte of codepoints, writes a Symbol's first character with putc, and
+# words its TypeError differently); refl_inherit, refl_main, refl_respond_to,
+# visibility_attr and visibility_default are CRuby's value too: respond_to? without include_all is false for a private
+# method (the pinned mruby counts it).
 # Exit 77 (skip) when mrbc, the mruby interpreter or QBE is missing.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
