@@ -38,6 +38,11 @@
 //                                  callback refuses the other subtypes a script names (`Stack<double>` does not build);
 //                                  an instance's static member functions are global functions in the namespace of its
 //                                  alias (`IntStack::make()`)
+// Function templates and member function templates: the specializations a variable of type nfcasbind::instances in the
+// template's namespace or class lists (`inline constexpr nfcasbind::instances twice_of{^^twice<int>, ^^twice<Vec2>};`,
+// `static constexpr nfcasbind::instances get_of{^^get<int>};` in a class) are each a function, method, static member
+// function or operator of its own, named as the template (overloads by parameter types) or by the variable's rename
+// (`[[=nfcasbind::rename{"to_double"}]]` on it, for two differing in their result only); others are not bound.
 // A counted type with a weakref_flag() (or GetWeakRefFlag()) member returning the asILockableSharedBool * it owns takes
 // weak references (asBEHAVE_GET_WEAKREF_FLAG: the weakref add-on's weakref<T>, const_weakref<T>); nfcasbind::weakref_counted
 // is a base with add_ref(), release() and the flag, set when the count drops to zero, and gc_counted has it too.
@@ -136,6 +141,26 @@ struct script_interface_t {};
 inline constexpr script_interface_t script_interface{};
 struct script_template_t {};
 inline constexpr script_template_t script_template{};
+
+namespace detail {
+// (not constexpr: a call of it is the compile error of an instances list naming what is not a function template
+// specialization, ^^twice<int>)
+void instances_take_function_template_specializations_only();
+} // namespace detail
+
+// the specializations of function templates (member function templates in a class) a namespace or class binds, a
+// variable of it there listing them: `inline constexpr nfcasbind::instances twice_of{^^twice<int>, ^^twice<std::string>};`
+// in a namespace, `static constexpr nfcasbind::instances get_of{^^get<int>, ^^get<float>};` in a class. Each one is a
+// function (method, static member function, operator) of its template's name, or the variable's
+// [[=nfcasbind::rename{"x"}]]; the variable itself is not bound.
+struct instances {
+  std::span<const std::meta::info> functions;
+  consteval instances(std::initializer_list<std::meta::info> l) : functions(std::define_static_array(l))
+  {
+    for (std::meta::info f : l)
+      if (!std::meta::is_function(f) || !std::meta::has_template_arguments(f)) detail::instances_take_function_template_specializations_only();
+  }
+};
 
 // the C++ side of a script object implementing the script interface I (below)
 template <class I> class script_proxy;
@@ -329,8 +354,63 @@ consteval std::string operator_name(info r)
   }
 }
 
+// Function templates: a specialization is bound when an nfcasbind::instances variable of its scope (the namespace or
+// class declaring the template) lists it. EDG's members_of lists function template specializations with a scope's
+// members (those instantiated so far, and the template's own pattern, `T twice(T)`, both is_function and not
+// is_template; docs/notes/reflection.md, "EDG gaps" 12), as P2996 has them not: scope_members leaves them out, and adds
+// the listed ones.
+consteval bool fn_specialization(info m) { return is_function(m) && has_template_arguments(m); }
+consteval bool instances_variable(info m) { return is_variable(m) && dealias(remove_cv(type_of(m))) == ^^instances; }
+// (not constexpr: a call of it is the compile error of an instances list in one scope naming a function of another)
+void instances_list_functions_of_their_own_scope_only();
+// the function template specializations the instances variables of the namespace or class s list (once each, not
+// skipped, nor listed by a skipped variable)
+consteval std::vector<info> scope_instances(info s)
+{
+  std::vector<info> v;
+  for (info m : members_of(s, all())) {
+    if (!instances_variable(m) || skipped(m)) continue;
+    instances l = extract<instances>(m);
+    for (info f : l.functions) {
+      if (parent_of(f) != s) instances_list_functions_of_their_own_scope_only();
+      bool seen = skipped(f);
+      for (info g : v)
+        if (g == f) seen = true;
+      if (!seen) v.push_back(f);
+    }
+  }
+  return v;
+}
+// the members of a namespace or class without what EDG adds (function template specializations, a template's pattern),
+// without templates (which bind nothing themselves; and EDG mangles a reflection of an operator function template as a
+// template argument with the operator's spelling, `_ZN1n9operator*E`, which the gcc backend's C refuses: "EDG gaps" 13)
+// and without instances variables, then the function template specializations they list
+consteval std::vector<info> scope_members(info s)
+{
+  std::vector<info> v;
+  for (info m : members_of(s, all()))
+    if (!fn_specialization(m) && !is_template(m) && !instances_variable(m)) v.push_back(m);
+  for (info f : scope_instances(s)) v.push_back(f);
+  return v;
+}
+// the rename of the first instances variable listing the specialization f that has one, or ""
+consteval std::string instance_rename(info f)
+{
+  for (info m : members_of(parent_of(f), all())) {
+    if (!instances_variable(m) || skipped(m) || annotations_of_with_type(m, ^^rename).empty()) continue;
+    instances l = extract<instances>(m);
+    for (info g : l.functions)
+      if (g == f) return extract<rename>(annotations_of_with_type(m, ^^rename)[0]).name;
+  }
+  return "";
+}
+
 consteval std::string script_name(info r)
 {
+  if (fn_specialization(r)) {
+    std::string n = instance_rename(r);
+    if (!n.empty()) return n;
+  }
   auto names = annotations_of_with_type(r, ^^rename);
   if (!names.empty()) return extract<rename>(names[0]).name;
   if (is_operator_function(r)) return operator_name(r);
@@ -1095,18 +1175,18 @@ template <class T> consteval asQWORD type_flags()
 
 consteval bool same_name(info a, info b)
 {
-  if (is_operator_function(a) || is_operator_function(b))
-    return is_operator_function(a) && is_operator_function(b) && operator_of(a) == operator_of(b);
+  auto op = [](info x) { return is_operator_function(x) || is_operator_function_template(x); };
+  if (op(a) || op(b)) return op(a) && op(b) && operator_of(a) == operator_of(b);
   return has_identifier(a) && has_identifier(b) && identifier_of(a) == identifier_of(b);
 }
 
 // the members of t and, after them, those of its public non-virtual bases (recursively) that t does not hide: a base's
 // constructors, destructor and assignment are not inherited, and a function of a base is hidden by a function of the same
-// name in the derived class, as in C++
+// name (or a member function template of the same name) in the derived class, as in C++. The specializations of member
+// function templates its instances variables list are among its members, the templates themselves not (scope_members).
 consteval std::vector<info> all_members(info t)
 {
-  std::vector<info> v;
-  for (info m : members_of(t, all())) v.push_back(m);
+  std::vector<info> v = scope_members(t);
   std::size_t own = v.size();
   for (info b : bases_of(t, all())) {
     if (!is_public(b)) continue;
@@ -1114,8 +1194,8 @@ consteval std::vector<info> all_members(info t)
       if (is_special_member_function(m) || is_constructor(m) || is_type(m)) continue;
       bool hidden = false;
       if (is_function(m))
-        for (std::size_t i = 0; i < own; i++)
-          if (is_function(v[i]) && same_name(v[i], m)) hidden = true;
+        for (info o : members_of(t, all()))
+          if ((is_function(o) || is_function_template(o)) && !fn_specialization(o) && same_name(o, m)) hidden = true;
       // a virtual base's members come once however many bases share it (a diamond)
       for (std::size_t i = own; i < v.size(); i++)
         if (v[i] == m) hidden = true;
@@ -1270,7 +1350,7 @@ consteval info list_ctor(info t)
   info best{};
   int form = 0;
   for (info m : members_of(t, all())) {
-    if (is_template(m) || !is_constructor(m) || !is_public(m) || skipped(m) || is_deleted(m)) continue;
+    if (is_template(m) || fn_specialization(m) || !is_constructor(m) || !is_public(m) || skipped(m) || is_deleted(m)) continue;
     auto ps = parameters_of(m);
     if (ps.empty()) continue;
     bool rest = true;
@@ -3590,16 +3670,19 @@ consteval bool child_namespace(info m) { return is_namespace(m) && !is_namespace
 // specializations instantiated so far, and some of the template's own, Box<T>): bound only as a script template's
 // instance (bind_namespace_instances), from the type alias naming it
 consteval bool specialization(info m) { return is_type(m) && !is_type_alias(m) && has_template_arguments(m); }
-// the members of the namespace ns the bind_namespace_* functions expand: not its type aliases, namespace aliases and class
-// template specializations, which bind nothing themselves (an instance is bound from its type, bound_instances). EDG
-// mangles a reflection template argument naming a type alias as the type it names (docs/notes/reflection.md, "EDG gaps"
-// 6): the lambda specialization for the alias would be one with the type's, and either one's body could be the one
-// called for both.
+// the members of the namespace ns the bind_namespace_* functions expand: not its type aliases, namespace aliases,
+// templates, class and function template specializations and instances variables, which bind nothing themselves (an
+// instance is bound from its type, bound_instances; a listed function template specialization from its list,
+// scope_instances; EDG gaps 10, 12 and 13 in docs/notes/reflection.md). EDG mangles a reflection template argument
+// naming a type alias as the type it names ("EDG gaps" 9): the lambda specialization for the alias would be one with the
+// type's, and either one's body could be the one called for both.
 consteval std::vector<info> namespace_members(info ns)
 {
   std::vector<info> v;
   for (info m : members_of(ns, all()))
-    if (!is_type_alias(m) && !is_namespace_alias(m) && !specialization(m)) v.push_back(m);
+    if (!is_type_alias(m) && !is_namespace_alias(m) && !specialization(m) && !fn_specialization(m) && !is_template(m) &&
+        !instances_variable(m))
+      v.push_back(m);
   return v;
 }
 
@@ -3692,6 +3775,11 @@ template <info NS> void bind_namespace_instances(asIScriptEngine *e, counter &c)
 template <info NS> void bind_namespace_members(asIScriptEngine *e, counter &c)
 {
   [:expand(bound_instances(NS)):] >> [&]<info t> { c.failed += bind_members<typename[:t:]>(e); };
+  // the function template specializations its instances variables list
+  [:expand(scope_instances(NS)):] >> [&]<info f> {
+    if constexpr (is_operator_function(f)) bind_operator<f>(e, c);
+    else if constexpr (!is_deleted(f)) bind_function<f>(e, c);
+  };
   [:expand(namespace_members(NS)):] >> [&]<info m> {
     if constexpr (is_type(m) && has_identifier(m) && !skipped(m) && is_class_type(m) && is_complete_type(m) && !is_proxy(m))
       c.failed += bind_members<typename[:m:]>(e);

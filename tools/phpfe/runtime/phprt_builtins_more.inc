@@ -168,6 +168,26 @@ static PArr *iter_entries(const PV *v, const char *fn, int keys) {
   fatalf("TypeError", "%s(): Argument #1 ($iterator) must be of type Traversable|array, %s given", fn, type_name(x));
 }
 
+/* array_walk_recursive: the callback on each value that is not an array, the arrays (separated) walked in turn. */
+static void walk_recursive(PCall *c, PArr *a, PV *extra) {
+  for (int64_t e = 0; e < a->n; e++) {
+    if (a->vals[e].tag == PHP_UNDEF) continue;
+    PV *v = &a->vals[e];
+    PV *t = v->tag == PHP_REFERENCE ? (PV *)deref(v) : v;
+    if (t->tag == PHP_ARRAY) {
+      walk_recursive(c, separate(t), extra);
+      continue;
+    }
+    PV cargs[3], res;
+    if (phprt_call_byref(c, 0)) phprt_make_ref(&cargs[0], v);
+    else cargs[0] = pv_copy(v);
+    cargs[1] = a->keys[e];
+    if (extra) cargs[2] = pv_copy(extra);
+    cb_call(c, &res, cargs, extra ? 3 : 2);
+    phprt_release(&cargs[0]);
+  }
+}
+
 static int more_builtin(int id, PV *r, PV *args, int nargs) {
   switch (id) {
     case B_USORT:
@@ -300,6 +320,13 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
         cb_call(&c, &res, cargs, nargs > 2 ? 3 : 2);
         phprt_release(&cargs[0]);
       }
+      set_bool(r, 1);
+      return 1;
+    }
+    case B_ARRAY_WALK_RECURSIVE: {
+      PCall c;
+      phprt_resolve_callable(&c, &args[1]);
+      walk_recursive(&c, ref_array(&args[0], "array_walk_recursive"), nargs > 2 ? &args[2] : NULL);
       set_bool(r, 1);
       return 1;
     }
@@ -832,6 +859,6 @@ static int more_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_FMOD: set_double(r, fmod(get_double(&args[0]), get_double(&args[1]))); return 1;
-    default: return sys_builtin(id, r, args, nargs);
+    default: return 0;  /* the next dispatcher of builtin_chain (phprt.c) */
   }
 }
