@@ -305,10 +305,12 @@ class CodeGen
   # The Fixnum tier of every ADD/SUB/MUL-family arm: the result is stored as an immediate only when it is
   # FIXABLE, else mrb_num_* runs Integer#+ etc. and builds the heap Integer or bigint (TAGGED_FIXNUM,
   # tagged_fixnum.rb). The operands must be immediates, hence the callers' Fixnum pair test.
-  def fixnum_exact_tier(name, dest, rhs)
+  # +fits+: the result is proven FIXABLE (FIXNUM_GUARD_BOUNDS), so the tier has no overflow arm.
+  def fixnum_exact_tier(name, dest, rhs, fits: false)
     # Integer rhs is a bare literal; String rhs is either a register ref ("rN") or literal text.
     register = rhs.is_a?(String) && rhs.start_with?('r')
-    TaggedFixnum.tier(name, dest, register ? rhs : "mrb_fixnum_value(#{rhs})")
+    rhs = register ? rhs : "mrb_fixnum_value(#{rhs})"
+    fits ? TaggedFixnum.tier_fits(name, dest, rhs) : TaggedFixnum.tier(name, dest, rhs)
   end
 
   # INTEGER_OPERAND_PROOF: with both operands proven Integer (fixnum or bigint, never a Float) the Float arms are
@@ -334,9 +336,14 @@ class CodeGen
 
   # `d = d op rhs` for + - *: the Fixnum tier, and every other operand pair (a heap Integer, a bigint, an
   # overflow) in one mrb_num_* call. bc2cpp_fixnum_* leaves +d+ untouched when it reports overflow.
-  def integer_arith_tier(name, dest, rhs, fixnum_test)
+  def integer_arith_tier(name, dest, rhs, fixnum_test, fits: false)
     helper, slow = TaggedFixnum::OPS.fetch(name)
     reg = RegName[dest]
+    if fits
+      return "#{format(INTEGER_PROOF_NOTE, ":#{name}")}\n" \
+             "  if (#{BranchHints.likely(fixnum_test)}) { #{TaggedFixnum.tier_fits(name, dest, rhs)} } " \
+             "else { #{reg} = #{slow}(M, #{reg}, #{rhs}); }\n"
+    end
     "#{format(INTEGER_PROOF_NOTE, ":#{name}")}\n" \
       "  if (#{BranchHints.unlikely("!(#{fixnum_test}) || #{helper}(#{reg}, #{rhs}, #{reg})")}) " \
       "{ #{reg} = #{slow}(M, #{reg}, #{rhs}); }\n"
