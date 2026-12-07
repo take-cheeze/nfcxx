@@ -625,8 +625,11 @@ module UopGen
     #
     # sum_k int32(A[.., k]) * int32(B[k, n]) over int8 A and B, with the lanes along n: HVX's vrmpy multiplies 4 byte pairs per 32-bit
     # lane and adds them up (128 multiply-adds per instruction). A lane needs B[k..k+3, n] as 4 consecutive bytes, so B is first packed
-    # 4 rows at a time (pk[k / 4][n][k % 4]); A[.., k..k+3] is 4 consecutive bytes already, splat as one word. The sum of 4 products
-    # of int8 values fits in an int32, and int32 sums wrap, so this is the interpreter's value bit for bit.
+    # 4 rows at a time (pk[k / 4][n][k % 4]); A[.., k..k+3] is 4 consecutive bytes already, one word. The form used is
+    # vrmpy(Vu.ub, Rt.b): the vector's bytes unsigned, the scalar register's 4 bytes signed and the same for every lane, so the A word
+    # is a scalar operand and needs no splat. B is signed, so it is packed with 128 added (its bytes xor 0x80: B + 128 in 0..255), and
+    # sum_k A * (B + 128) = C + 128 * sum_k A: the accumulator starts at -128 * sum_k A[i, k], summed once per row. Every sum wraps as
+    # an int32 sum does (and the exact values fit anyway), so this is the interpreter's value bit for bit.
 
     # The int8 buffer and flat index an int32 operand reads through movement ops and one int8 -> int32 cast: [buffer, flat, node], or nil.
     # Movements and the cast are followed even where they are stored as buffers, since they only change indices.
@@ -693,7 +696,7 @@ module UopGen
       plan[:nodes].each { |u| @last_read[u] = @cur }
       n32 = plan[:n] / K_LANES * K_LANES
       pk = "nfc_pk#{@packs.size}"
-      @packs << "static int8_t #{pk}[#{plan[:k] * n32}] __attribute__((aligned(128)));\n"
+      @packs << "static uint8_t #{pk}[#{plan[:k] * n32}] __attribute__((aligned(128)));\n"
       r = "r#{plan[:ax]}"
       @body << "  { /* #{kname} */\n"
       emit(2, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) nfc_pack4(&#{pk}[#{r} * #{n32}], &#{plan[:b]}[#{plan[:b0]} + #{r} * #{plan[:stride]}], #{plan[:stride]}, #{n32});")
@@ -705,12 +708,21 @@ module UopGen
       end
       vidx = idx.dup
       vidx[l] = "j"
+      ld4 = plan[:aligned] ? "nfc_ld4a" : "nfc_ld4"
+      # the correction, -128 * sum_k A[i, k], once per row (A[i, r] for r < K are K consecutive bytes, from where r = 0)
+      emit(depth, "uint32_t asum;")
+      emit(depth, "{")
+      emit(depth + 1, "const #{@ix} #{r} = 0;")
+      plan[:ga].stmts.each { |s| emit(depth + 1, s) }
+      emit(depth + 1, "asum = nfc_asum(&#{plan[:a]}[#{plan[:a_at]}], #{plan[:k]}, #{plan[:aligned] ? 1 : 0});")
+      emit(depth, "}")
+      emit(depth, "const nfc_vi32 vcorr = nfc_vsplat((int32_t)(asum * 0xffffff80u));")
       emit(depth, "#{@ix} j = 0;")
       emit(depth, "for (; j + #{K_LANES} <= #{plan[:n]}; j += #{K_LANES}) {")
-      emit(depth + 1, "nfc_vi32 vacc = nfc_vsplat(0);")
+      emit(depth + 1, "nfc_vi32 vacc = vcorr;")
       emit(depth + 1, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) {")
       plan[:ga].stmts.each { |s| emit(depth + 2, s) }
-      emit(depth + 2, "vacc = nfc_vrmpy_acc(vacc, nfc_vld((const int32_t*)&#{pk}[#{r} * #{n32} + j * 4]), nfc_vsplat(#{plan[:aligned] ? "nfc_ld4a" : "nfc_ld4"}(&#{plan[:a]}[#{plan[:a_at]}])));")
+      emit(depth + 2, "vacc = nfc_vrmpybus_acc(vacc, nfc_vld((const int32_t*)&#{pk}[#{r} * #{n32} + j * 4]), #{ld4}(&#{plan[:a]}[#{plan[:a_at]}]));")
       emit(depth + 1, "}")
       emit(depth + 1, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], vacc);")
       emit(depth, "}")

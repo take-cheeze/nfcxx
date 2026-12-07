@@ -134,23 +134,30 @@ and movements or casts stored as buffers are read through. The conditions:
 
 A weight stored `[N, K]` (`B = w^T`) does not qualify. Neither does `K = 30`. Both keep the existing code.
 
+- **The form.** `Vx.w += vrmpy(Vu.ub, Rt.b)`: the vector's bytes unsigned, the 4 bytes of a scalar register signed and the same for
+  every lane. So the `A` word is the scalar operand as it is loaded, with no `vsplat`. The operand semantics (which side is signed,
+  byte `q` of `Rt` pairing with byte `q` of each lane, the accumulation wrapping) were checked under qemu against a C reference.
 - **Packing.** A lane needs `B[k..k+3, n]` as 4 consecutive bytes, so before the loops `B` is packed 4 rows at a time into
   `pk[k / 4][n][k % 4]` (a static array). With HVX this is two rounds of `vshuff`, for 128 columns at a time. The operand order of
-  `vshuff` was checked under qemu.
-- **The `A` word.** `A[.., k..k+3]` is already 4 consecutive bytes; it is loaded as one word and splat. The word is loaded with an
-  alignment hint (`nfc_ld4a`) when its offset is a multiple of 4 for every loop index. Buffers start 128-byte aligned (the arena, the
-  harness's inputs). Without the hint, clang assembles the word from 4 byte loads, and the matmul takes 16.2k packets instead of 9.0k.
-- **Exactness.** A sum of 4 int8 products fits an int32, and int32 sums wrap, so this is the interpreter's value bit for bit.
-- **Off Hexagon** `nfc_vrmpy_acc` is plain C (`HVX::VRMPY`), so the host runs the same program.
+  `vshuff` was checked under qemu. `B` is signed and `Vu` unsigned, so each byte is packed as `B + 128` (`xor 0x80`, one `vxor` per
+  row of 128 bytes).
+- **The offset.** `sum_k A[k] * (B[k] + 128) = C + 128 * sum_k A[k]`, so each row's accumulators start at `-128 * sum_k A[i, k]`
+  instead of 0. The row sum is taken once per row, before the loop over the lanes, by `nfc_asum`: on Hexagon one scalar `vrmpybsu`
+  (signed bytes times ones) with accumulation per 8 bytes of `A`.
+- **The `A` word.** `A[.., k..k+3]` is already 4 consecutive bytes, loaded as one word. The word is loaded with an alignment hint
+  (`nfc_ld4a`) when its offset is a multiple of 4 for every loop index. Buffers start 128-byte aligned (the arena, the harness's
+  inputs). Without the hint, clang assembles the word from 4 byte loads (with `vrmpybv`, 16.2k packets instead of 9.0k).
+- **Exactness.** A sum of 4 products of an int8 and a byte in 0..255 fits an int32, the accumulator and the correction are int32 sums
+  that wrap, and the offset cancels exactly modulo 2^32. So this is the interpreter's value bit for bit.
+- **Off Hexagon** `nfc_vrmpybus_acc` and `nfc_asum` are plain C (`HVX::VRMPY`), so the host runs the same program.
 
-The remaining limit is one `vsplat` per `vrmpy` (8 `vrmpy` in 14 packets). `vrmpy(Vu.ub, Rt.b)` takes the `A` word from a scalar
-register, but its vector operand is unsigned. Using it needs `B + 128` packed, then `128 * sum_k A[k]` subtracted per row: that is
-the next step.
+The reduction loop is now 8 `vrmpy` in 9 packets (with a splat per `vrmpy`, as `vrmpybv` needed, it was 8 in 14): one vector load
+of packed `B` and one word load of `A` per `vrmpy`, which the core issues in the same packet.
 
 ## Checks
 
-`target_forms` (above) checks the HVX table. `int8_graphs` adds int8 matmuls (two in `vrmpy`; a transposed weight and `K = 30`
-not) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
+`target_forms` (above) checks the HVX table. `int8_graphs` adds int8 matmuls (three in `vrmpy`, one of them with an `A` whose
+words are not aligned; a transposed weight and `K = 30` not) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
 and run against the interpreter. `script_runs` in `tests/uop/test_hexagon.cpp`, when `ruby` is there: for every batch, the script's Hexagon source equals
 `render_hexagon`'s and its host source equals `render_c`'s (when `render_c` places every intermediate in the arena), with the same kernel
 names, counts and arena size. Each batch is also rendered with `--tile=2`, `3` and `4`. The 9 programs that tile something (the random

@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
     {
       // int8 matmuls in vrmpy (scripts/uopgen's default; render_hexagon keeps them scalar)
       CProgram p = render_script(c.roots, script, ScriptOptions{"hexagon", {}});
-      if (p.source.find("nfc_vrmpy_acc(vacc") != std::string::npos) variants.push_back({"vrmpy", p});
+      if (p.source.find("nfc_vrmpybus_acc(vacc") != std::string::npos) variants.push_back({"vrmpy", p});
     }
     {
       // double-buffered copies (--overlap=dma): under qemu the copies are memcpy calls, counted in full; on a device the DMA engine

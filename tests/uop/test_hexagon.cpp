@@ -237,12 +237,15 @@ static void int8_graphs() {
     const UOp* w = g.var("qw", i8, {40, 64});    // a weight stored [N, K]: B = w^T, its rows are not contiguous (no vrmpy)
     const UOp* c = g.var("qc", i8, {6, 30});
     const UOp* d = g.var("qd", i8, {30, 64});    // K = 30 is not a multiple of 4 (no vrmpy)
+    const UOp* e = g.var("qe", i8, {6, 65});     // A = e[:, 1:]: its words are not 4-byte aligned (vrmpy, loads without the hint)
     Batch batch{"int8 matmuls", {}, {}, {}};
     batch.roots = {mm(a, b, true), mm(a, b, false), g.max(mm(a, g.permute(w, {1, 0}), true), g.iconst(i32, 0, {6, 40})), mm(c, d, true),
-                   g.add(mm(a, b, true), g.cast(g.expand(g.reshape(g.var("qbias", i8, {100}), {1, 100}), {6, 100}), i32))};
+                   g.add(mm(a, b, true), g.cast(g.expand(g.reshape(g.var("qbias", i8, {100}), {1, 100}), {6, 100}), i32)),
+                   mm(g.shrink(e, {0, 1}, {6, 65}), b, true)};
     for (int t = 0; t < 4; t++)
       batch.envs.push_back(Env{{"qa", int8s({6, 64}, rnd, t >= 2)}, {"qb", int8s({64, 100}, rnd, t >= 2)}, {"qw", int8s({40, 64}, rnd, t >= 2)},
-                               {"qc", int8s({6, 30}, rnd, t >= 2)}, {"qd", int8s({30, 64}, rnd, t >= 2)}, {"qbias", int8s({100}, rnd, t >= 2)}});
+                               {"qc", int8s({6, 30}, rnd, t >= 2)}, {"qd", int8s({30, 64}, rnd, t >= 2)}, {"qbias", int8s({100}, rnd, t >= 2)},
+                               {"qe", int8s({6, 65}, rnd, t >= 2)}});
     batch.prog = render_hexagon(batch.roots);
     int8_batches.push_back(batch);
     batches.push_back(batch);
@@ -353,7 +356,7 @@ static void script_runs() {
   for (size_t k = 0; k < n; k++) {
     const Batch b = batches[k];
     const CProgram ph = render_script(b.roots, script, ScriptOptions{"hexagon", {}});
-    if (ph.source.find("nfc_vrmpy_acc(vacc") != std::string::npos) continue;   // int8 matmuls: the script has vrmpy (below)
+    if (ph.source.find("nfc_vrmpybus_acc(vacc") != std::string::npos) continue;   // int8 matmuls: the script has vrmpy (below)
     CHECK(after_first_line(ph.source) == after_first_line(b.prog.source));
     CHECK(ph.kernel_names == b.prog.kernel_names && ph.kernels == b.prog.kernels && ph.vector_kernels == b.prog.vector_kernels);
     CHECK(ph.arena_bytes == b.prog.arena_bytes && ph.temporaries == b.prog.temporaries && ph.target == "hexagon");
@@ -388,7 +391,8 @@ static void script_runs() {
     for (const std::string& k : t.prog.kernel_names) vrmpy += k.find("[hvx vrmpy]") != std::string::npos;
     batches.push_back(t);
   }
-  CHECK(vrmpy == 2);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30
+  CHECK(vrmpy == 3);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first), e[:, 1:] @ b; not w^T,
+                       // not K = 30
   // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
   // streamed rows, the vector loads reading the copies. Both run like the rest
   int prefetched = 0, overlapped = 0;
