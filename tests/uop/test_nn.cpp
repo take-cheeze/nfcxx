@@ -509,7 +509,7 @@ static V int8_vec(int64_t n, unsigned seed) {
 static double sat8(double r) { return r < -128 ? -128 : r > 127 ? 127 : r; }
 // QuantizeLinear-13 of one element: x / scale in float32, rounded to nearest with ties to even (nearbyint in the default mode),
 // plus the zero point, saturated
-static double quant_ref(double x, double s, double zp) { return sat8(std::nearbyint(static_cast<float>(x) / static_cast<float>(s)) + zp); }
+static double quant_ref(double x, double s, double zp) { return sat8(std::nearbyint(static_cast<double>(static_cast<float>(x) / static_cast<float>(s))) + zp); }
 
 // The C backend's bits equal the interpreter's
 static void c_same(const hir::Graph& g, int y, const std::map<std::string, Array>& feeds) {
@@ -736,7 +736,7 @@ static void quant_check() {
         int64_t acc = 0;
         for (int64_t k = 0; k < K; k++) acc += static_cast<int64_t>(av[static_cast<size_t>(m * K + k)] - az) * static_cast<int64_t>(bv[static_cast<size_t>(k * N + n)] - bz[static_cast<size_t>(n)]);
         const float mult = static_cast<float>(as_) * static_cast<float>(bs[static_cast<size_t>(n)]) / static_cast<float>(ys);
-        want.push_back(sat8(std::nearbyint(static_cast<float>(acc) * mult) + yz));
+        want.push_back(sat8(std::nearbyint(static_cast<double>(static_cast<float>(acc) * mult)) + yz));
       }
     std::map<std::string, Array> feeds{{"a", arr(i8, {M, K}, av)}, {"b", arr(i8, {K, N}, bv)}};
     if (!per_column) feeds["zb"] = arr(i8, {}, {-3});
