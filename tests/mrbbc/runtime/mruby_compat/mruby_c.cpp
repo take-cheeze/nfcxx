@@ -17,6 +17,10 @@ RClass *nfcx_c_class_get(mrb_state *M, const char *name) { return mrb_class_get(
 int nfcx_c_class_defined(mrb_state *M, const char *name) { return mrb_class_defined(M, name); }
 RClass *nfcx_c_define_class(mrb_state *M, const char *name, RClass *super) { return mrb_define_class(M, name, super); }
 void nfcx_c_define_const(mrb_state *M, RClass *c, const char *name, mrb_value v) { mrb_define_const(M, c, name, v); }
+void nfcx_c_define_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_method(M, c, name, fn, aspec); }
+void nfcx_c_define_class_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_class_method(M, c, name, fn, aspec); }
+void nfcx_c_define_module_function(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_module_function(M, c, name, fn, aspec); }
+void nfcx_c_define_alias(mrb_state *M, RClass *c, const char *alias_name, const char *orig_name) { mrb_define_alias(M, c, alias_name, orig_name); }
 void nfcx_c_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) { nfcx_mt_init_rom(M, c, rows, n); }
 mrb_value nfcx_c_class_value(RClass *c) { return mrb_obj_value(c); }
 mrb_value nfcx_c_object_value(RObject *o) { return mrb_obj_value(o); }

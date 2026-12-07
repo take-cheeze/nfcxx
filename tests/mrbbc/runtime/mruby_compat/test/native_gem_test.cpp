@@ -202,6 +202,8 @@ static void entry(MV *ret) {
     mrb_value part = mrb_funcall(&M, stream, "slice", 2, mrb_fixnum_value(1), mrb_fixnum_value(3));
     check(RSTRING_LEN(part) == 3 && memcmp(RSTRING_PTR(part), "ell", 3) == 0,
           "C gem parses arguments, slices a String and calls back into the runtime");
+    mrb_value len = mrb_funcall(&M, stream, "size", 0);
+    check(mrb_fixnum(len) == 5, "C gem mrb_define_method and mrb_define_alias");
     mrb_value io = mrb_obj_value(mrb_class_get(&M, "IO")), seek;
     mrbbc_getmcnst(&seek, &io, "SEEK_SET");
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
