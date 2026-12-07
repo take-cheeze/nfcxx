@@ -53,21 +53,62 @@ for be in $backends; do
   done
   [ $bad = 0 ] || { fail=1; continue; }
   [ ${#built[@]} -gt 0 ] || { echo "SKIP $be poly: no language available"; continue; }
-  for t in host ops; do   # host.cpp: the library; ops.cpp: optional arguments, computed properties, operator methods
+  jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  need_build=0
+  for t in host ops; do
     args=("${defs[@]}" "${incs[@]}" tests/poly/$t.cpp lib/poly/nfcpoly.cpp "${srcs[@]}" "${libs[@]}")
     cached=$(bin_cache_file "$t-$be" "NFCXX_BACKEND=$be" ./nfcxx "${args[@]}")
+    eval "cached_$t=\$cached"
     if [ -n "$cached" ] && [ -x "$cached" ]; then
       cp -p "$cached" "$tmp/$t-$be"; echo "     $be poly/$t: compile skipped, program from $cached"
-    elif ! out=$(NFCXX_BACKEND=$be ./nfcxx "${args[@]}" -o "$tmp/$t-$be" 2>&1); then
-      echo "FAIL $be poly/$t (build)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; continue
     else
-      [ -z "$cached" ] || bin_cache_store "$tmp/$t-$be" "$cached"
+      need_build=1
     fi
+  done
+  if [ "$need_build" = 1 ]; then
+    objdir="$tmp/objs-$be"; mkdir -p "$objdir"
+    all_srcs=(lib/poly/nfcpoly.cpp "${srcs[@]}")
+    [ -x "$tmp/host-$be" ] || all_srcs+=(tests/poly/host.cpp)
+    [ -x "$tmp/ops-$be" ] || all_srcs+=(tests/poly/ops.cpp)
+    pids=()
+    for f in "${all_srcs[@]}"; do
+      obj="$objdir/$(printf '%s' "$f" | tr '/' '_').o"
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
+      (NFCXX_BACKEND=$be ./nfcxx -c "${defs[@]}" "${incs[@]}" "$f" -o "$obj" > "$obj.log" 2>&1) &
+      pids+=($!)
+    done
+    cbad=0
+    for p in "${pids[@]}"; do wait "$p" || cbad=1; done
+    if [ "$cbad" = 1 ]; then
+      echo "FAIL $be poly (compile)"; cat "$objdir"/*.log | grep -v 'prelinker' | head -40; fail=1; continue
+    fi
+    shared_objs=("$objdir/lib_poly_nfcpoly.cpp.o")
+    for f in "${srcs[@]}"; do shared_objs+=("$objdir/$(printf '%s' "$f" | tr '/' '_').o"); done
+    for t in host ops; do
+      [ -x "$tmp/$t-$be" ] && continue
+      tobj="$objdir/$(printf '%s' "tests/poly/$t.cpp" | tr '/' '_').o"
+      if ! out=$(NFCXX_BACKEND=$be ./nfcxx "$tobj" "${shared_objs[@]}" "${libs[@]}" -o "$tmp/$t-$be" 2>&1); then
+        echo "FAIL $be poly/$t (link)"; grep -v 'prelinker' <<<"$out" | head -40; fail=1; continue 2
+      fi
+      eval "cached=\$cached_$t"
+      [ -z "$cached" ] || bin_cache_store "$tmp/$t-$be" "$cached"
+    done
+  fi
+  rm -f "$tmp"/run-*.rc
+  pids=()
+  for t in host ops; do
+    [ -x "$tmp/$t-$be" ] || continue
     [ -z "${POLY_OUT:-}" ] || { mkdir -p "$POLY_OUT" && cp "$tmp/$t-$be" "$POLY_OUT/$t-$be"; }
-    if out=$("$tmp/$t-$be" 2>&1); then
-      echo "ok   $be poly/$t [${built[*]}]: $(tail -1 <<<"$out")"
+    (if out=$("$tmp/$t-$be" 2>&1); then echo 0 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; else echo 1 > "$tmp/run-$t.rc"; printf '%s\n' "$out" > "$tmp/run-$t.out"; fi) &
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  for t in host ops; do
+    [ -f "$tmp/run-$t.rc" ] || continue
+    if [ "$(cat "$tmp/run-$t.rc")" = 0 ]; then
+      echo "ok   $be poly/$t [${built[*]}]: $(tail -1 "$tmp/run-$t.out")"
     else
-      echo "FAIL $be poly/$t [${built[*]}]"; head -60 <<<"$out"; fail=1
+      echo "FAIL $be poly/$t [${built[*]}]"; head -60 "$tmp/run-$t.out"; fail=1
     fi
   done
 done
