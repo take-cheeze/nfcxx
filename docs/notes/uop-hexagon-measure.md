@@ -42,7 +42,7 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | tile 2 | 35,397 | 0.068 / MAC | 17.1× |
 | | tile 4 | 39,478 | 0.075 / MAC | 15.3× |
 | | prefetch | 35,647 | 0.068 / MAC | 17.0× |
-| | dma | 50,971 | 0.097 / MAC | 11.9× |
+| | dma | 36,003 | 0.069 / MAC | 16.8× |
 | int8 matmul, same sizes (int8 `a`, `b`; int32 products and sums) | scalar | 604,547 | 1.153 / MAC | 1.00× |
 | | hvx (`render_hexagon`: scalar for int8) | 602,470 | 1.149 / MAC | 1.00× |
 | | vrmpy | **9,033** | 0.017 / MAC | **66.9×** |
@@ -51,11 +51,11 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
 | | tile 4 | 38,743 | 0.074 / MAC | 15.7× |
 | | prefetch | 49,096 | 0.094 / MAC | 12.4× |
-| | dma | 49,460 | 0.094 / MAC | 12.3× |
+| | dma | 36,268 | 0.069 / MAC | 16.8× |
 | `relu(p*q + r)`, `[64,1000]` (31 vectors and a tail of 8 per row) | scalar | 144,233 | 2.254 / element | 1.00× |
 | | hvx | 17,708 | 0.277 / element | 8.1× |
 | | prefetch | 18,089 | 0.283 / element | 8.0× |
-| | dma | 22,634 | 0.354 / element | 6.4× |
+| | dma | 22,636 | 0.354 / element | 6.4× |
 | column sums `[128,512] -> [512]` | scalar | 56,632 | 0.864 / input element | 1.00× |
 | | hvx | 2,163 | 0.033 / input element | 26.2× |
 | | prefetch | 2,183 | 0.033 / input element | 25.9× |
@@ -106,10 +106,18 @@ shows is the overhead:
 
 - **elementwise `[64,1000]`: +28%.** The copies of `p` and `q` (8 KB per row) are a large part of a kernel that does one multiply-add
   per element.
-- **The int32 matmul: +43%.** Here the copies are small (16 rows of `A`, 512 bytes each). The cost is the compute loop: with the
-  remapped `A`, clang loads the `B` rows with `valign` pairs instead of aligned `vmem` (seen in the profile). That is a code-generation
-  side effect to fix (alignment hints on `B`), not a cost of overlapping.
-- **The numpy layer's matmul: 6% fewer** (the same scheduling effect as the prefetch row).
+- **The int32 matmul: +1.3%** (36,003 packets against 35,550 without copies). The copies are small (16 rows of `A`, 512 bytes each,
+  and the 16 rows of the reshaped result); the compute loop is the same 17 packets per 8 multiply-adds.
+- **The numpy layer's matmul: 31% fewer** (36,268 against 52,862): the aligned loads and stores below give its reduction loop the
+  plain matmul's schedule.
+
+The matmul took 50,971 packets (+43%) before the copies' kernels got aligned loads and stores. The cause was not the copy: `B` is not
+copied (only `A`, which is splat), and the `B` rows were read from `in_1` as before. Without copies, clang inlines `nfcuop_run` into
+the harness's `main`, sees that `in_1` is the harness's 128-byte aligned `nfc_in1`, and loads the `B` rows with single `vmem`s. With
+the copy loops, `nfcuop_run` is too large to inline, `in_1` is a pointer of unknown alignment, and every `B` row became two `vmem` and a
+`valign` (24 packets per 8 multiply-adds instead of 17). So the 35,550 of the plain matmul depends on that inlining, which a caller
+of `nfcuop_run` outside the harness does not give. With `--overlap=dma` the renderer now proves the alignment itself and says so
+(`nfc_vlda` / `nfc_vsta`, `docs/notes/uop-kernel-script.md`, "Alignment"), whether or not the function is inlined.
 
 On a device the copies would run on the DMA engine beside the compute, and the compute would read VTCM. The device side is not written
 (`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap").

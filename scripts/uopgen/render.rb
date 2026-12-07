@@ -148,6 +148,8 @@ module UopGen
       @prefetch = prefetch && target == "hexagon"
       @dma = dma && target == "hexagon"
       @remap = nil
+      @aligned = nil
+      @aligned_used = false
       @dma_bufs = []
       @loads = nil
       @hex = target == "hexagon"
@@ -329,11 +331,21 @@ module UopGen
       step = (0...shape.size).sum { |k| coef[k].positive? && shape[k] != 1 ? st[k] : 0 }
       raise NoVector unless step.zero? || step == 1
       @loads << [buf, at, g, step == 1 ? K_LANES : 1, UopGen.numel(shape), elem] if @loads
+      ld = step == 1 && @aligned&.include?([buf, at]) ? "nfc_vlda" : "nfc_vld"   # --overlap=dma: an address proved 128-byte aligned
       if (d = @remap && @remap[buf])   # --overlap=dma: this iteration's copy of the buffer
         at = "(#{at}) - (#{d[:lo0]} + #{d[:outer]} * #{d[:d]})"
         buf = d[:cur]
       end
-      step == 1 ? "nfc_vld(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
+      @aligned_used ||= ld == "nfc_vlda"
+      step == 1 ? "#{ld}(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
+    end
+
+    # The store of vector v at `at` of buffer out: aligned (--overlap=dma) when the index is a multiple of 32 for every value of the
+    # loop variables, out starting 128-byte aligned (aligned_loads).
+    def vstore(out, at, v)
+      st = @aligned && residue(at, kgen, @aligned_vars)&.zero? ? "nfc_vsta" : "nfc_vst"
+      @aligned_used ||= st == "nfc_vsta"
+      "#{st}(&#{out}[#{at}], #{v});"
     end
 
     # [C expression, mask?] of n's 32 lanes at idx.
@@ -431,7 +443,7 @@ module UopGen
       unless REDUCE.include?(n.op)
         e, m = vexpr_op(n, vidx, lane_coef(n), g)
         raise NoVector if m
-        return g.stmts.map { |s| [depth, s] } + [[depth, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], #{e});"]]
+        return g.stmts.map { |s| [depth, s] } + [[depth, vstore(out, UopGen.flat(vidx, n.shape), e)]]
       end
       sidx, loops = reduce_index(n, vidx, n.src[0].shape)
       e, m = vexpr(n.src[0], sidx, lane_coef(n), g)
@@ -458,7 +470,7 @@ module UopGen
         d2 -= 1
         lines << [d2, "}"]
       end
-      acc.zip(vidxs) { |a, v| lines << [depth, "nfc_vst(&#{out}[#{UopGen.flat(v, n.shape)}], #{a});"] }
+      acc.zip(vidxs) { |a, v| lines << [depth, vstore(out, UopGen.flat(v, n.shape), a)] }
       lines
     end
 
@@ -563,6 +575,47 @@ module UopGen
       out
     end
 
+    # The flat index `at` (after g's temporaries) minus sum sub[v] * v, mod 32, when it is the same for every value of the loop
+    # variables `vars` (j only at multiples of 32); else nil. The index arithmetic without / or % is affine, so it is that residue
+    # everywhere when its value at 0 and its coefficients (the steps from 0) say so.
+    def residue(at, g, vars, sub = {})
+      return nil if (g.stmts + [at]).any? { |e| e.match?(%r{[/%?]}) }
+      val = lambda do |env|
+        g.stmts.each do |st|
+          nm, e = st.match(/\Aconst \w+ (\w+) = (.*);\z/).captures
+          env[nm] = Renderer.ceval(e, env)
+        end
+        Renderer.ceval(at, env)
+      end
+      zero = vars.to_h { |v| [v, 0] }
+      v0 = val[zero.dup]
+      return nil unless vars.all? do |v|
+        step = v == "j" ? K_LANES : 1
+        ((val[zero.merge(v => step)] - v0 - sub.fetch(v, 0) * step) % K_LANES).zero?
+      end
+      v0 % K_LANES
+    rescue KeyError
+      nil
+    end
+
+    # --overlap=dma: [buffer, flat index] of the recorded vector loads at a 128-byte aligned address. A buffer starts 128-byte aligned:
+    # an input or an output (Hexagon callers pass them so, as HexagonModule's harness does), an intermediate (the arena is placed at 128
+    # bytes with --overlap=dma), a copy (nfc_dma<k>, its halves a multiple of 32 elements); then the index has to be a multiple of 32
+    # elements for every value of the loop variables. A copy's index is relative to the copy's start, lo0 + outer * d.
+    def aligned_loads(vars, plans)
+      ok = @loads.select { |l| l[3] == K_LANES }.group_by { |buf, at| [buf, at] }.select do |(buf, _), ls|
+        ls.all? do |_, at, g|
+          if (d = plans[buf])
+            res = residue(at, g, vars, { d[:outer] => d[:d] })
+            res && ((res - d[:lo0]) % K_LANES).zero?
+          else
+            residue(at, g, vars)&.zero?
+          end
+        end
+      end
+      ok.keys
+    end
+
     # [lines before the loops, lines at the top of the outer loop] for a vector kernel.
     def prefetch_lines(n, outer, step, last, ranges, skip)
       loads = @loads.reject { |l| skip.key?(l[0]) }
@@ -598,6 +651,12 @@ module UopGen
     # of the buffer read the copy. The copies go through nfc_dma_start / nfc_dma_wait (targets/hvx.rb): a memcpy at the start here,
     # so the schedule is checked bit for bit on the host and under qemu; on a device they would be the user DMA engine into VTCM.
     # Only affine index arithmetic (no / or %), and at most DMA_MAX bytes per copy.
+    #
+    # Alignment: a copy starts `s` elements before the iteration's range, s < 32, chosen so that as many of the buffer's vector loads
+    # as possible land on a multiple of 32 elements (128 bytes) in the copy, whose halves are 128-byte aligned: s = 0 when the loads
+    # are aligned relative to the range's start (the rows of p and q in an elementwise kernel), or the range's start mod 32 when they are
+    # aligned in the buffer itself (the copy then starts at an aligned address of the source). Those loads, and the loads of the other
+    # buffers at an index proved a multiple of 32, are aligned loads (nfc_vlda; `aligned_loads`).
     DMA_MAX = 65_536
 
     def dma_plan(outer, last, ranges)
@@ -614,6 +673,17 @@ module UopGen
         d = lo1 - lo0
         f = hi0 - lo0 + 1
         next if d.zero? || hi1 - lo1 != f - 1 || lo0.negative? || hil >= numel || lol != lo0 + last * d || f * bytes > DMA_MAX
+        # the shift that aligns the most vector loads in the copy (ties: the smallest), if the copy stays inside the buffer
+        votes = Hash.new(0)
+        @loads.each do |b, at, g, lanes|
+          next unless b == buf && lanes == K_LANES
+          res = residue(at, g, ranges.keys, { outer => d })
+          votes[(lo0 - res) % K_LANES] += 1 if res
+        end
+        s = votes.max_by { |sh, n| [n, -sh] }&.first || 0
+        s = 0 if s > [lo0, lol].min || (f + s) * bytes > DMA_MAX
+        lo0 -= s
+        f += s
         k = @dma_bufs.size
         @dma_bufs << "static int32_t nfc_dma#{k}[#{2 * ((f + 31) / 32 * 32)}] __attribute__((aligned(128)));\n"
         plans[buf] = { lo0: lo0, d: d, half: (f + 31) / 32 * 32, bytes: f * bytes, outer: outer, last: last, buf: "nfc_dma#{k}", cur: "nfc_cur#{k}" }
@@ -775,6 +845,7 @@ module UopGen
                             elsif tiled then [idx[m], @tile, (shape[m] - @tile) / @tile * @tile]
                             end
         dma = dma_plan(outer, last, ranges) if @dma && looped.any?
+        @aligned, @aligned_vars = aligned_loads(ranges.keys, dma), ranges.keys if @dma
         pre, inner = @prefetch ? prefetch_lines(n, outer, step, last, ranges, dma) : [[], []]
         @loads = nil
         inner_at = looped.any? ? :looped : :tiled
@@ -829,6 +900,7 @@ module UopGen
       @body << "  }\n"
       @kernels += 1
       @remap = nil
+      @aligned = nil
     end
 
     def cheap?(n)
@@ -877,12 +949,14 @@ module UopGen
         @body << "  #{@hex ? "__builtin_memcpy" : "memcpy"}(o#{k}, #{@buf[r]}, sizeof(#{CTYPE[r.dtype]}) * #{UopGen.numel(r.shape)});\n"
       end
       # placement: each intermediate is live from the kernel that writes it to the last that reads it, and shares the one arena
+      # (at 128 bytes with --overlap=dma, so an intermediate starts aligned for its aligned loads: aligned_loads)
+      align = @dma ? 128 : K_ALIGN
       tensors = temps.each_with_index.map do |u, t|
-        size = (UopGen.numel(u.shape) * BYTES[u.dtype] + K_ALIGN - 1) / K_ALIGN * K_ALIGN
+        size = (UopGen.numel(u.shape) * BYTES[u.dtype] + align - 1) / align * align
         start = @defs[u]
         [format("%08d", t), size, start, [start, @last_read.fetch(u, start)].max]
       end
-      offsets, arena = UopGen.plan_arena(tensors, K_ALIGN)
+      offsets, arena = UopGen.plan_arena(tensors, align)
       @temporaries = temps.size
       @arena_bytes = arena
       decl = +""
@@ -906,6 +980,7 @@ module UopGen
         src << HVX::PREFETCH if @prefetch
         src << HVX::VRMPY << @packs.join if @vrmpy_used
         src << HVX::DMA << @dma_bufs.join unless @dma_bufs.empty?
+        src << HVX::ALIGNED if @aligned_used
         src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
         src << "\n"
       else

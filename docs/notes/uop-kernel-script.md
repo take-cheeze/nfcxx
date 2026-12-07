@@ -121,6 +121,29 @@ which half, when) is checked bit for bit on the host and under qemu. The overlap
 
 Neither is written: qemu cannot run `dmstart`, so that code could not be checked here.
 
+### Alignment
+
+With `--overlap=dma` the vector loads and stores that the renderer can prove 128-byte aligned are written `nfc_vlda` / `nfc_vsta`
+(`targets/hvx.rb`, `HVX::ALIGNED`: a `memcpy` through `__builtin_assume_aligned(p, 128)` on Hexagon, plain `nfc_vld` / `nfc_vst` on
+the host, whose buffers are not 128-byte aligned). clang then emits one `vmem` instead of two and a `valign`, or `vmem` instead of
+`vmemu`. The proof (`render.rb`, `residue` and `aligned_loads`):
+
+- **The buffer starts 128-byte aligned.** The inputs and outputs (a Hexagon caller passes them so, as `HexagonModule`'s harness
+  does), the intermediates (the arena is placed at 128 bytes in this mode instead of 16), and the copies (`nfc_dma<k>`, whose halves
+  are a multiple of 32 elements).
+- **The index is a multiple of 32 elements for every value of the loop variables.** Index arithmetic without `/` or `%` is affine, so
+  its value with every variable at 0 and its step for each variable (`j` steps by 32) decide it. A copy's index is relative to the
+  copy's start, `lo0 + outer * d`.
+- **A copy starts where its loads align.** It starts `s < 32` elements before the iteration's range, `s` chosen so that the most
+  vector loads of the buffer land on a multiple of 32 in the copy: 0 when they are aligned relative to the range (the rows of `p` and
+  `q`), the range's start mod 32 when they are aligned in the buffer itself (the copy then starts at an aligned source address). It
+  is 0 when the copy would start before the buffer or exceed 64 KB.
+
+This was the whole slowdown of the int32 matmul with copies (50,971 packets, +43%): `B` is not copied, but without the proof its rows
+were unaligned loads, because `nfcuop_run`, larger with the copies, was no longer inlined into the harness where clang saw that
+`in_1` is aligned. Now 36,003 against 35,550 without copies (`docs/notes/uop-hexagon-measure.md`). The default output does not use
+the proof: it stays the library's `render_hexagon` source, which `test_hexagon` compares.
+
 ## int8 matmuls in `vrmpy`
 
 HVX's `vrmpy` multiplies 4 byte pairs per 32-bit lane and adds them into the lane: 128 multiply-adds per instruction. `render.rb` uses
@@ -172,4 +195,5 @@ nothing (`--tile=4` costs 11% more packets), because the loop is bound by HVX's 
 numpy layer's matmul, `--tile=2` cuts packets by 28%.
 
 Next experiments: aligned vector loads where the offsets are multiples of 32 elements (the loads are `memcpy`s, so clang cannot assume
-alignment and emits the `valign` pairs), and qf32 float vectors (`docs/notes/uop-hexagon.md`), both for the script first.
+alignment and emits the `valign` pairs) outside `--overlap=dma` too, where it has them ("Alignment" above), and qf32 float vectors
+(`docs/notes/uop-hexagon.md`), both for the script first.

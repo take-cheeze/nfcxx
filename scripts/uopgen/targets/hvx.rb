@@ -92,6 +92,19 @@ module UopGen
       static inline void nfc_dma_wait(void) {}
     C
 
+    # Aligned vector loads and stores (render.rb --overlap=dma, aligned_loads): p is 128-byte aligned, so clang emits one vmem
+    # instead of two and a valign (a load), or vmem instead of vmemu (a store). On Hexagon only: the host's buffers (CModule) are not
+    # 128-byte aligned, and there they are nfc_vld and nfc_vst.
+    ALIGNED = <<~'C'
+      #if defined(__hexagon__)
+      static inline nfc_vi32 nfc_vlda(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 128), sizeof v); return v; }
+      static inline void nfc_vsta(int32_t* p, nfc_vi32 v) { __builtin_memcpy(__builtin_assume_aligned(p, 128), &v, sizeof v); }
+      #else
+      static inline nfc_vi32 nfc_vlda(const int32_t* p) { return nfc_vld(p); }
+      static inline void nfc_vsta(int32_t* p, nfc_vi32 v) { nfc_vst(p, v); }
+      #endif
+    C
+
     # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes, the packing of 4 rows of B, and vrmpy with accumulation.
     VRMPY = <<~'C'
       static inline int32_t nfc_ld4(const int8_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
