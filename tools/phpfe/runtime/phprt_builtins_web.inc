@@ -2382,7 +2382,27 @@ static int web_builtin(int id, PV *r, PV *args, int nargs) {
       return 1;
     }
     case B_IGNORE_USER_ABORT: set_long(r, 0); return 1;
-    case B_SESSION_STATUS: set_long(r, 1); return 1; /* PHP_SESSION_NONE */
+    case B_SESSION_STATUS:
+    case B_SESSION_START:
+    case B_SESSION_ID:
+    case B_SESSION_NAME:
+    case B_SESSION_WRITE_CLOSE:
+    case B_SESSION_COMMIT:
+    case B_SESSION_ABORT:
+    case B_SESSION_RESET:
+    case B_SESSION_UNSET:
+    case B_SESSION_DESTROY:
+    case B_SESSION_REGENERATE_ID:
+    case B_SESSION_CREATE_ID:
+    case B_SESSION_ENCODE:
+    case B_SESSION_DECODE:
+    case B_SESSION_GET_COOKIE_PARAMS:
+    case B_SESSION_SET_COOKIE_PARAMS:
+    case B_SESSION_SAVE_PATH:
+    case B_SESSION_CACHE_LIMITER:
+    case B_SESSION_CACHE_EXPIRE:
+    case B_SESSION_MODULE_NAME:
+    case B_SESSION_GC: return session_builtin(id, r, args, nargs);
     default: return 0;  /* the next dispatcher of builtin_chain (phprt.c) */
   }
 }

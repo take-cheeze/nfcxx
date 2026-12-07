@@ -46,6 +46,14 @@ static const char *ini_default(const char *name) {
       {"output_buffering", "0"}, {"short_open_tag", "1"},
       {"highlight.comment", "#FF8000"}, {"highlight.default", "#0000BB"}, {"highlight.html", "#000000"},
       {"highlight.keyword", "#007700"}, {"highlight.string", "#DD0000"}, {"include_path", ".:/usr/share/php"},
+      /* sessions (phprt_session.inc); session.save_path "" is the system's temporary directory */
+      {"session.save_path", ""}, {"session.name", "PHPSESSID"}, {"session.use_cookies", "1"},
+      {"session.use_only_cookies", "1"}, {"session.use_strict_mode", "0"}, {"session.cookie_lifetime", "0"},
+      {"session.cookie_path", "/"}, {"session.cookie_domain", ""}, {"session.cookie_secure", "0"},
+      {"session.cookie_httponly", "0"}, {"session.cookie_samesite", ""}, {"session.gc_maxlifetime", "1440"},
+      {"session.cache_limiter", "nocache"}, {"session.cache_expire", "180"}, {"session.serialize_handler", "php"},
+      {"session.save_handler", "files"}, {"session.auto_start", "0"}, {"session.sid_length", "32"},
+      {"session.sid_bits_per_character", "4"}, {"session.lazy_write", "1"},
   };
   for (size_t i = 0; i < sizeof defaults / sizeof defaults[0]; i++)
     if (strcmp(defaults[i][0], name) == 0) return defaults[i][1];

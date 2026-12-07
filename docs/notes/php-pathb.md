@@ -237,6 +237,16 @@ A dispatcher must not decline an id it has.
   `Location` 302, default_charset on a text type), then the body. `$_SERVER`, `$_GET`, `$_POST` (urlencoded and
   multipart), `$_COOKIE`, `$_FILES` (uploads in temporary files), `$_REQUEST`, `php://input`, `php_sapi_name()` and
   `PHP_SAPI` are php -S's (`PHP_SAPI` is not folded for that reason). Each request is logged to stderr.
+- **Sessions** (`phprt_session.inc`): ext/session with its default `files` handler and `php` serializer.
+  `session_start()` reads `SAVE_PATH/sess_ID` (`session.save_path`, "" the system's temporary directory) into
+  `$_SESSION` and holds an exclusive `flock` on the file until the session is written (`session_write_close()`,
+  `session_regenerate_id()`, or the program's end after the destructors), so the processes of `--serve` share
+  sessions as php's do. The id is the cookie's (`session.name`) or a new one of 32 hex digits, sent under `--serve`
+  as php sends it, with the `nocache` cache limiter's headers. The other `session_*` functions (id, name, abort,
+  reset, unset, destroy, regenerate_id, create_id, encode, decode, cookie params, save path, cache limiter and
+  expire) and the `session.*` ini values are php's; `tests/phpfe/run/session.php` and the session requests of
+  `serve_check.sh` compare them with php and php -S. Not done: `session_set_save_handler`, garbage collection of old
+  files, `session.use_strict_mode`, ids in URLs.
 
 ## The subset
 
