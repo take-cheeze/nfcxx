@@ -1,0 +1,1 @@
+- mrbbc supports mruby’s internal integer coercion for Integer and Float values.

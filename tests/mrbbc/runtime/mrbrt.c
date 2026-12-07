@@ -10073,7 +10073,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     } else {
       /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
       static const struct { const char *name; int code; } sym_methods[] = {
-        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
+        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
         {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
         {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
         {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
@@ -16319,6 +16319,10 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     return;
   }
   switch (m) {
+    case MRBBC_M_TO_INT:
+      if (tag_of(recv) == MRBBC_BIG) mrbbc_raise("RangeError", "integer out of range");
+      *dst = int_value(int_arg(recv));
+      return;
     case MRBBC_M_SVALUE:
       if (tag_of(recv) != MRBBC_ARY) no_method("__svalue", recv);
       *dst = ary_of(recv)->len == 0 ? nil_value() : ary_of(recv)->len == 1 ? ary_of(recv)->items[0] : *recv;
