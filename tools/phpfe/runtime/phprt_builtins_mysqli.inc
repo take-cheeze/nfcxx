@@ -75,7 +75,9 @@ static int mysqli_builtin(PV *r, PV *args, int nargs) {
   }
   if (nargs < 2) fatalf("ArgumentCountError", "__phprt_mysqli(): missing handle");
   if (!strcmp(op, "free") || !strcmp(op, "row") || !strcmp(op, "fields") ||
-      !strcmp(op, "field") || !strcmp(op, "num_fields") || !strcmp(op, "num_rows")) {
+      !strcmp(op, "field") || !strcmp(op, "num_fields") || !strcmp(op, "num_rows") ||
+      !strcmp(op, "lengths") || !strcmp(op, "data_seek") || !strcmp(op, "field_seek") ||
+      !strcmp(op, "field_tell") || !strcmp(op, "field_direct") || !strcmp(op, "column")) {
     PRes *handle = mysqli_handle(ARG(1), "mysqli_result");
     MYSQL_RES *result = handle->dir;
     if (!strcmp(op, "free")) {
@@ -86,10 +88,48 @@ static int mysqli_builtin(PV *r, PV *args, int nargs) {
       set_long(r, mysql_num_fields(result));
     } else if (!strcmp(op, "num_rows")) {
       mysqli_count(r, mysql_num_rows(result));
+    } else if (!strcmp(op, "lengths")) {
+      const unsigned long *lengths = mysql_fetch_lengths(result);
+      if (lengths) {
+        unsigned int n = mysql_num_fields(result);
+        PArr *a = new_arr(n);
+        for (unsigned int i = 0; i < n; i++) set_long(arr_append(a), lengths[i]);
+        set_parr(r, a);
+      } else set_bool(r, 0);
+    } else if (!strcmp(op, "data_seek")) {
+      if (nargs < 3) fatalf("ArgumentCountError", "__phprt_mysqli(): missing row offset");
+      int64_t offset = get_long(ARG(2));
+      int valid = offset >= 0 && (uint64_t)offset < mysql_num_rows(result);
+      if (valid) mysql_data_seek(result, (uint64_t)offset);
+      set_bool(r, valid);
+    } else if (!strcmp(op, "field_seek")) {
+      if (nargs < 3) fatalf("ArgumentCountError", "__phprt_mysqli(): missing field index");
+      int64_t index = get_long(ARG(2));
+      int valid = index >= 0 && (uint64_t)index < mysql_num_fields(result);
+      if (valid) mysql_field_seek(result, (MYSQL_FIELD_OFFSET)index);
+      set_bool(r, valid);
+    } else if (!strcmp(op, "field_tell")) {
+      set_long(r, mysql_field_tell(result));
     } else if (!strcmp(op, "field")) {
       MYSQL_FIELD *field = mysql_fetch_field(result);
       if (field) mysqli_field(r, field);
       else set_bool(r, 0);
+    } else if (!strcmp(op, "field_direct")) {
+      if (nargs < 3) fatalf("ArgumentCountError", "__phprt_mysqli(): missing field index");
+      int64_t index = get_long(ARG(2));
+      const MYSQL_FIELD *field = index >= 0 && (uint64_t)index < mysql_num_fields(result)
+                                    ? mysql_fetch_field_direct(result, (unsigned int)index) : NULL;
+      if (field) mysqli_field(r, field);
+      else set_bool(r, 0);
+    } else if (!strcmp(op, "column")) {
+      if (nargs < 3) fatalf("ArgumentCountError", "__phprt_mysqli(): missing column index");
+      int64_t index = get_long(ARG(2));
+      if (index < 0 || (uint64_t)index >= mysql_num_fields(result))
+        fatalf("ValueError", "__phprt_mysqli(): column index out of range");
+      MYSQL_ROW row = mysql_fetch_row(result);
+      if (!row) set_bool(r, 0);
+      else if (!row[index]) set_null(r);
+      else set_pstr(r, new_str(row[index], mysql_fetch_lengths(result)[index]));
     } else if (!strcmp(op, "fields")) {
       unsigned int n = mysql_num_fields(result);
       MYSQL_FIELD *fields = mysql_fetch_fields(result);
