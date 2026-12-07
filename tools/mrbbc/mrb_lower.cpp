@@ -2348,12 +2348,38 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
-  for (int m : ids) {
-    std::string hit = c.fresh();
-    c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
-    c.line("(if " + hit + " (then (eval (call void &\"mrb_m" + std::to_string(m) + "\" " + ret + " " + argv + " " + blk +
-           " " + argc + " " + kw + "))))");
-  }
+  if (ids.empty()) return;
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  auto emit_range = [&](auto &self, std::size_t lo, std::size_t hi) -> void {
+    if (hi - lo <= 3) {
+      std::vector<int> closes;
+      for (std::size_t i = lo; i < hi; ++i) {
+        const int m = ids[i];
+        std::string hit = c.fresh();
+        c.line("(let " + hit + " bool (eq int " + id + " (const int " + num(m) + ")))");
+        std::string call = "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + ret + " " + argv + " " + blk +
+                           " " + argc + " " + kw + "))";
+        if (i + 1 == hi) {
+          c.line("(if " + hit + " (then " + call + "))");
+        } else {
+          c.line("(if " + hit + " (then " + call + ") (else");
+          closes.push_back(1);
+        }
+      }
+      for (std::size_t i = 0; i < closes.size(); ++i) c.line("))");
+      return;
+    }
+    const std::size_t mid = lo + (hi - lo) / 2;
+    std::string lt = c.fresh();
+    c.line("(let " + lt + " bool (lt.s int " + id + " (const int " + num(ids[mid]) + ")))");
+    c.line("(if " + lt + " (then");
+    self(self, lo, mid);
+    c.line(") (else");
+    self(self, mid, hi);
+    c.line("))");
+  };
+  emit_range(emit_range, 0, ids.size());
 }
 
 // The argument vector and count of a call, as IR operands. A call with n arguments (k keyword pairs at R[a+n+1]) has them in
