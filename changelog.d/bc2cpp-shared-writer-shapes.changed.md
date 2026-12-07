@@ -1,0 +1,1 @@
+- bc2cpp: synthesized attribute writers that compile to the same code at the same field offset are now one function, and every embedded-ivar struct shares one free function. On the Wio this saves about 3.1 KB of code (152 B internal flash, 2,992 B QSPI). `BC2CPP_SHARED_WRITER=0` and `BC2CPP_SHARED_IVARS_FREE=0` turn them off.
