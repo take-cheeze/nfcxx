@@ -12,7 +12,7 @@
 
 ## Ruby generator (`scripts/uopgen/targets/axera.rb`)
 
-`scripts/uopgen/targets/axera.rb` provides the pure Ruby port (CRuby 3.x stdlib only, consuming `UopGen::Graph` from `graph_json`) for fast iteration without rebuilding C++: `UopGen::Axera.plan`, `codes_of`/`llm_codes_of`, `relu_tile_words`/`two_input_params`/`transpose_tile_words`, `teng_floats`, `short_unit_decode`/`short_unit_encode`, `mcode_parse_manifest`/`mcode_check_manifest`, `MCodeProgram`, `conv_tile_offsets`/`conv_scaffold_values`/`emit_bit_planes`, `binary_op_values`/`binary_q15_header`, `matmul_scale_roles`/`matmul_retarget_lane`/`matmul_npu_params`, `fit_poly_rational`/`eval_poly_rational`, `misc_op_scale_roles`/`log_lut_entries`/`reducesum_zp_stage_writes`, and `slice_npu_params`/`gather_npu_params`.
+`scripts/uopgen/targets/axera.rb` provides the pure Ruby port (CRuby 3.x stdlib only, consuming `UopGen::Graph` from `graph_json`) for fast iteration without rebuilding C++: `UopGen::Axera.plan`, `codes_of`/`llm_codes_of`, `relu_tile_words`/`two_input_params`/`transpose_tile_words`, `teng_floats`, `short_unit_decode`/`short_unit_encode`, `mcode_parse_manifest`/`mcode_check_manifest`/`mcode_relayout_segment`, `MCodeProgram`, `conv_tile_offsets`/`conv_scaffold_values`/`emit_bit_planes`, `binary_op_values`/`binary_q15_header`, `matmul_scale_roles`/`matmul_retarget_lane`/`matmul_npu_params`, `fit_poly_rational`/`eval_poly_rational`, `misc_op_scale_roles`/`log_lut_entries`/`reducesum_zp_stage_writes`, and `slice_npu_params`/`gather_npu_params`.
 
 ## Running it
 
