@@ -2767,7 +2767,7 @@ class Fn {
     } else if (t && t->is("DIM") && !t->get("dim").is_null()) {
       Target base = target_dim_base(t->get("expr"));
       int k = expr(t->get("dim"));
-      call("phprt_unset_dim", {ptr(base), P(k)});
+      call("phprt_unset_dim", {ptr(base, static_cast<std::size_t>(-1), true), P(k)});
     } else if (t && t->is("PROP")) {
       Target base = target_obj(t->get("expr"));
       std::string nm = name_op(t->get("prop"));
@@ -2915,11 +2915,13 @@ class Fn {
     return P(var(*t.var));
   }
 
-  std::string ptr(const Target &t, std::size_t nsteps = static_cast<std::size_t>(-1)) {
+  // UNSET: the place an unset() reaches, whose missing elements are not created (phprt_dim_u).
+  std::string ptr(const Target &t, std::size_t nsteps = static_cast<std::size_t>(-1), bool unset = false) {
     std::string p = base_ptr(t);
     for (std::size_t i = 0; i < t.steps.size() && i < nsteps; ++i) {
       const Step &s = t.steps[i];
       if (s.prop) p = call_ptr("phprt_prop_w", {p, s.name, scope_cls()});
+      else if (unset && s.key >= 0) p = call_ptr("phprt_dim_u", {p, P(s.key)});
       else p = call_ptr("phprt_dim_w", {p, s.key < 0 ? kNullPV : P(s.key)});
     }
     return p;

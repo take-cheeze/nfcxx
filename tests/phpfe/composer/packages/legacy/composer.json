@@ -1,0 +1,10 @@
+{
+    "name": "phpfe-test/legacy",
+    "version": "0.3.4",
+    "license": "MIT",
+    "autoload": {
+        "psr-0": {"Legacy_": "lib/"},
+        "classmap": ["classes/"],
+        "exclude-from-classmap": ["classes/Excluded/"]
+    }
+}

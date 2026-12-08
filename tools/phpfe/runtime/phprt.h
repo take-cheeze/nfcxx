@@ -170,6 +170,9 @@ void phprt_dim_assign(PV *container, const PV *key, const PV *v);
 void phprt_dim_r(PV *dst, const PV *container, const PV *key, int quiet);
 int phprt_isset_dim(const PV *container, const PV *key);
 void phprt_unset_dim(PV *container, const PV *key);
+/* CONTAINER[KEY] on the way to an unset (unset($a[k][...])): the element for a write when it exists (offsetGet for an
+ * ArrayAccess object); otherwise a scratch null, and nothing is created, as php leaves a missing element missing. */
+PV *phprt_dim_u(PV *container, const PV *key);
 
 /* foreach by reference: ITER gets the address of the place SUBJECT (an array, separated), phprt_fe_fetch_ref binds VAL
  * to the next element (made a reference). */
