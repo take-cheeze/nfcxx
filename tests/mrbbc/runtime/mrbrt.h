@@ -199,6 +199,9 @@ void mrbbc_no_super(void) __attribute__((noreturn));
 /* A call of the program's method number id from the runtime (the operators, to_s and inspect of an instance of a program
  * class), with argc arguments in argv[1..argc]. The lowered module defines it: one branch per method, as a self call has. */
 void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* A call no method answered in a program that defines method_missing: the receiver's method_missing(:name, *argv[1..argc]),
+ * or NoMethodError */
+void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name);
 /* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
  * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
@@ -938,8 +941,11 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_CALLER_LOCATIONS, MRBBC_CX_CVAR_GET, MRBBC_CX_CVAR_SET, MRBBC_CX_CVAR_DEFINED,
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
-                        MRBBC_CX_PRIVATE_INSTANCE_METHODS };
+                        MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
+                        MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
+/* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
+void mrbbc_matcherr(const MV *v);
 /* Kernel#rand (recv not read), rand of a Random, the Random class or Kernel, Kernel#srand (the self call, recv not read) and Random.srand, Random#seed, and Array#shuffle, shuffle! and sample (key and val: the random: keyword pair, key nil without
  * one): mrbbc_random, with CRuby's MT19937 (enum mrbbc_random; mrb_lower.cpp's kRnd*, append only). */
 enum mrbbc_random { MRBBC_RND_KERNEL_RAND, MRBBC_RND_RAND, MRBBC_RND_SRAND, MRBBC_RND_SEED, MRBBC_RND_SHUFFLE,
