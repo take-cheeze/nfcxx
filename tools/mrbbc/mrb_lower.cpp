@@ -2540,15 +2540,13 @@ unsigned block_reg(unsigned a, unsigned n, unsigned k) {
 // After a call that passes a block (SENDB, SSENDB): a break out of the block makes the call return its value, to dst, and
 // the code goes on after the call. Any other pending exit passes through this frame as in emit_unwind_check.
 void emit_block_site(Ctx &c, const std::string &dst, std::size_t next_pc) {
-  std::string p = c.fresh(), b = c.fresh();
-  c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
-  c.line("(if " + p + " (then");
-  c.line("(let " + b + " bool (call bool &\"mrbbc_break_take\" " + dst + " $\"frame\"))");
+  // mrbbc_block_site: 1 for the break it took, -2 for another pending exit, which the unwind exit takes
+  std::string s = c.fresh(), b = c.fresh(), p = c.fresh();
+  c.line("(let " + s + " int (call int &\"mrbbc_block_site\" " + dst + " $\"frame\"))");
+  c.line("(let " + b + " bool (eq int " + s + " (const int 1)))");
   c.line("(if " + b + " (then (goto " + (c.target ? c.target(next_pc) : lbl(next_pc)) + ")))");
-  c.line(std::string("(eval (call void &\"") + (c.kind == Kind::Main ? "mrbbc_unwind_top" : "mrbbc_unwind_take") +
-         "\" %0 $\"frame\"))");
-  c.line("(return)");
-  c.line("))");
+  c.line("(let " + p + " bool (eq int " + s + " (const int -2)))");
+  emit_unwind_exit(c, p);
 }
 
 // The call of a native method (its id, from the lookup) after the program's branches: mrbbc_native_user_call. A call with
