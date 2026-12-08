@@ -130,7 +130,7 @@
   suite: uop
   group: onnx
   backend: pathb
-  run: UOP_ONLY="test_nn test_onnx test_sym test_grad test_ort test_tinygrad test_cgen" NFCXX_BACKEND=pathb tests/uop/run.sh
+  run: UOP_ONLY="test_nn test_quant test_onnx test_sym test_grad test_ort test_tinygrad test_cgen" NFCXX_BACKEND=pathb tests/uop/run.sh
 - name: uop poly languages (Path B backend)
   pathb: true   # NFCXX_BACKEND=pathb needs the Path B harness
   go: true
@@ -153,7 +153,7 @@
   suite: uop
   group: onnx
   backend: gcc
-  run: UOP_ONLY="test_nn test_onnx test_sym test_grad test_ort test_tinygrad test_cgen" NFCXX_BACKEND=gcc tests/uop/run.sh
+  run: UOP_ONLY="test_nn test_quant test_onnx test_sym test_grad test_ort test_tinygrad test_cgen" NFCXX_BACKEND=gcc tests/uop/run.sh
 - name: uop poly languages (gcc backend)
   gcc_only: true
   go: true

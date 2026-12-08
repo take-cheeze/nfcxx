@@ -50,6 +50,8 @@ Options (experiments; none changes a value):
 - `--no-vector` (Hexagon): every loop nest scalar.
 - `--prefetch` (Hexagon): `l2fetch` in the HVX loop nests (below).
 - `--overlap=dma` (Hexagon): double-buffered copies of the streamed data (below).
+- `--dma=udma` (Hexagon, v68+): the same copies on the user DMA engine (`dmstart`/`dmlink`/`dmwait`), with a model of the engine
+  for the host and qemu (below). `--dma=shim` (the default) is the copy shim.
 
 An int8 matmul is rendered with `vrmpy` without an option (below).
 
@@ -119,7 +121,83 @@ which half, when) is checked bit for bit on the host and under qemu. The overlap
 - Hexagon's user DMA (`dmstart`, `dmlink`, `dmwait`, v68+) with descriptors built per copy;
 - the copies placed in VTCM, which a device allocates through HAP/QuRT, not as static arrays.
 
-Neither is written: qemu cannot run `dmstart`, so that code could not be checked here.
+The first is written as `--dma=udma` (below); the second is not.
+
+### The user DMA engine (`--dma=udma`)
+
+`--dma=udma` implies `--overlap=dma` and keeps its call sites: only the definitions of `nfc_dma_start` and `nfc_dma_wait` change
+(`HVX.udma` in `targets/hvx.rb`; `--dma=shim`, the default, is the copy above). So the schedule is the same, and the copy of
+iteration `i + 1` runs on the engine while iteration `i` computes:
+
+- `nfc_dma_start` fills a type-0 (linear) descriptor in a static ring (`NFC_UDMA_RING` = the program's DMA buffers + 2, 32-byte
+  aligned slots) and hands it over: `dmstart` for the first descriptor of the program, then `dmlink(tail, desc)` (TVM's
+  `HexagonUserDMA::Copy` does the same; llama.cpp only ever uses `dmlink`, which also starts an idle engine). A `release(desc):at`
+  fence comes first, as in llama.cpp.
+- `nfc_dma_wait` is `dmwait`, which returns when every descriptor handed over is done; it traps if the DM0 status says error.
+- The inline asm has a `"memory"` clobber, so clang does not move the loads of a copy above the wait. clang-19 refuses the
+  `Y6_dm*` builtins below v68, and the generated C has an `#error` there.
+
+The descriptor (4 words, at least 16-byte aligned):
+
+| Word | Bits | Field |
+|---|---|---|
+| 0 | 31:4, 3:0 | next descriptor (0 ends the chain); state (0 = ready) |
+| 1 | 23:0 | length in bytes (the generator's limit is 64 KB) |
+| 1 | 25:24, 26, 27 | type (0 = linear, 1 = 2-D); dst and src compression |
+| 1 | 28, 29, 30, 31 | dst and src cache bypass; order; done (set by the engine) |
+| 2, 3 | | source address, destination address |
+
+A type-1 (2-D) descriptor adds four words: cache allocation and padding, ROI width and height, source and destination strides, and
+width offsets, each 16 bits wide. The generator does not use type 1. Sources: TVM's `src/runtime/hexagon/hexagon_user_dma_descriptors.h`
+and `hexagon_user_dma_instructions.h` (v0.18.0), and llama.cpp's `ggml-hexagon/htp/hex-dma.h`. llama.cpp notes that type 1 changed on
+v75 (24-bit strides, desc type 9). The Hexagon v68 Programmer's Reference Manual has the format, but it was not consulted here.
+
+What was checked, and how:
+
+- **clang-19** accepts `__builtin_HEXAGON_Y6_dmstart`, `_dmlink`, `_dmpoll`, `_dmwait`, `_dmpause` and `_dmresume` with `-mv68`
+  through `-mv73` (it has no `-mv75`), and refuses them with `-mv66`. It also assembles the mnemonics and `release(Rs):at`.
+- **qemu-hexagon 8.2.2** cannot decode them. A program with only `dmpoll`, only `dmwait`, or `dmstart` + `dmwait` aborts in
+  `decode_packet` (an assertion, not SIGILL), with `-cpu v68` and with `-cpu v73`.
+- So the program also has a **model** of the engine. It is used off Hexagon and on Hexagon with `NFC_UDMA_MODEL` defined, and it works
+  on the same descriptors. `nfc_dma_start` links the chain the way `dmlink` would. `nfc_dma_wait` walks the chain, checks each
+  descriptor's type and flags, copies it, and sets its done bit. A descriptor reused before it is done traps. Because the copy happens
+  only at the wait, a read of a copy before its wait sees stale data. (The shim copies at the start, so it cannot catch that.)
+- `script_runs` renders every batch with `--dma=udma` and `--dma=udma --tile=2 --prefetch`. It adds `#define NFC_UDMA_MODEL`, and the
+  programs then run against the interpreter on the host and under qemu like the rest. Once, with the waits removed, the model's
+  results must differ from the interpreter's. `hexagon_runs` also builds each of these programs without the model: compiled,
+  assembled and linked with flatlink, with `dmstart`, `dmlink`, `dmwait` and `release` in the assembly. They are not run.
+  Linking needed one more instruction form in `tests/hexagon/flatlink.rb` and its oracle. The form is `R_HEX_6_X` on a predicated
+  absolute load (`if (!p0) Rd = memw(##addr)`, with `v[0]` in bit 8 and `v[5:1]` in bits 20:16). It was checked against llvm-mc's
+  encodings, and by a qemu program that loads from addresses with each of the low 6 bits set.
+
+Not verified: everything the engine itself does. No device run has been made, so it is unknown whether `dmlink` to an idle engine
+starts it, whether the fence is needed, and how fast any of this is. One risk is coherence. The copies are static arrays in cached
+memory, not VTCM, and the descriptors do not bypass the cache. Whether the core's L1 can hold stale lines of a copy that the engine
+rewrote (in L2) is open. TVM and llama.cpp copy into VTCM, which is not cached. A device version should place the copies in VTCM
+(HAP/QuRT allocation, with source bypass set) or invalidate the copy's lines before reading.
+
+### Alignment
+
+With `--overlap=dma` the vector loads and stores that the renderer can prove 128-byte aligned are written `nfc_vlda` / `nfc_vsta`
+(`targets/hvx.rb`, `HVX::ALIGNED`: a `memcpy` through `__builtin_assume_aligned(p, 128)` on Hexagon, plain `nfc_vld` / `nfc_vst` on
+the host, whose buffers are not 128-byte aligned). clang then emits one `vmem` instead of two and a `valign`, or `vmem` instead of
+`vmemu`. The proof (`render.rb`, `residue` and `aligned_loads`):
+
+- **The buffer starts 128-byte aligned.** The inputs and outputs (a Hexagon caller passes them so, as `HexagonModule`'s harness
+  does), the intermediates (the arena is placed at 128 bytes in this mode instead of 16), and the copies (`nfc_dma<k>`, whose halves
+  are a multiple of 32 elements).
+- **The index is a multiple of 32 elements for every value of the loop variables.** Index arithmetic without `/` or `%` is affine, so
+  its value with every variable at 0 and its step for each variable (`j` steps by 32) decide it. A copy's index is relative to the
+  copy's start, `lo0 + outer * d`.
+- **A copy starts where its loads align.** It starts `s < 32` elements before the iteration's range, `s` chosen so that the most
+  vector loads of the buffer land on a multiple of 32 in the copy: 0 when they are aligned relative to the range (the rows of `p` and
+  `q`), the range's start mod 32 when they are aligned in the buffer itself (the copy then starts at an aligned source address). It
+  is 0 when the copy would start before the buffer or exceed 64 KB.
+
+This was the whole slowdown of the int32 matmul with copies (50,971 packets, +43%): `B` is not copied, but without the proof its rows
+were unaligned loads, because `nfcuop_run`, larger with the copies, was no longer inlined into the harness where clang saw that
+`in_1` is aligned. Now 36,003 against 35,550 without copies (`docs/notes/uop-hexagon-measure.md`). The default output does not use
+the proof: it stays the library's `render_hexagon` source, which `test_hexagon` compares.
 
 ## int8 matmuls in `vrmpy`
 
@@ -134,30 +212,39 @@ and movements or casts stored as buffers are read through. The conditions:
 
 A weight stored `[N, K]` (`B = w^T`) does not qualify. Neither does `K = 30`. Both keep the existing code.
 
+- **The form.** `Vx.w += vrmpy(Vu.ub, Rt.b)`: the vector's bytes unsigned, the 4 bytes of a scalar register signed and the same for
+  every lane. So the `A` word is the scalar operand as it is loaded, with no `vsplat`. The operand semantics (which side is signed,
+  byte `q` of `Rt` pairing with byte `q` of each lane, the accumulation wrapping) were checked under qemu against a C reference.
 - **Packing.** A lane needs `B[k..k+3, n]` as 4 consecutive bytes, so before the loops `B` is packed 4 rows at a time into
   `pk[k / 4][n][k % 4]` (a static array). With HVX this is two rounds of `vshuff`, for 128 columns at a time. The operand order of
-  `vshuff` was checked under qemu.
-- **The `A` word.** `A[.., k..k+3]` is already 4 consecutive bytes; it is loaded as one word and splat. The word is loaded with an
-  alignment hint (`nfc_ld4a`) when its offset is a multiple of 4 for every loop index. Buffers start 128-byte aligned (the arena, the
-  harness's inputs). Without the hint, clang assembles the word from 4 byte loads, and the matmul takes 16.2k packets instead of 9.0k.
-- **Exactness.** A sum of 4 int8 products fits an int32, and int32 sums wrap, so this is the interpreter's value bit for bit.
-- **Off Hexagon** `nfc_vrmpy_acc` is plain C (`HVX::VRMPY`), so the host runs the same program.
+  `vshuff` was checked under qemu. `B` is signed and `Vu` unsigned, so each byte is packed as `B + 128` (`xor 0x80`, one `vxor` per
+  row of 128 bytes).
+- **The offset.** `sum_k A[k] * (B[k] + 128) = C + 128 * sum_k A[k]`, so each row's accumulators start at `-128 * sum_k A[i, k]`
+  instead of 0. The row sum is taken once per row, before the loop over the lanes, by `nfc_asum`: on Hexagon one scalar `vrmpybsu`
+  (signed bytes times ones) with accumulation per 8 bytes of `A`.
+- **The `A` word.** `A[.., k..k+3]` is already 4 consecutive bytes, loaded as one word. The word is loaded with an alignment hint
+  (`nfc_ld4a`) when its offset is a multiple of 4 for every loop index. Buffers start 128-byte aligned (the arena, the harness's
+  inputs). Without the hint, clang assembles the word from 4 byte loads (with `vrmpybv`, 16.2k packets instead of 9.0k).
+- **Exactness.** A sum of 4 products of an int8 and a byte in 0..255 fits an int32, the accumulator and the correction are int32 sums
+  that wrap, and the offset cancels exactly modulo 2^32. So this is the interpreter's value bit for bit.
+- **Off Hexagon** `nfc_vrmpybus_acc` and `nfc_asum` are plain C (`HVX::VRMPY`), so the host runs the same program.
 
-The remaining limit is one `vsplat` per `vrmpy` (8 `vrmpy` in 14 packets). `vrmpy(Vu.ub, Rt.b)` takes the `A` word from a scalar
-register, but its vector operand is unsigned. Using it needs `B + 128` packed, then `128 * sum_k A[k]` subtracted per row: that is
-the next step.
+The reduction loop is now 8 `vrmpy` in 9 packets (with a splat per `vrmpy`, as `vrmpybv` needed, it was 8 in 14): one vector load
+of packed `B` and one word load of `A` per `vrmpy`, which the core issues in the same packet.
 
 ## Checks
 
-`target_forms` (above) checks the HVX table. `int8_graphs` adds int8 matmuls (two in `vrmpy`; a transposed weight and `K = 30`
-not) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
+`target_forms` (above) checks the HVX table. `int8_graphs` adds int8 matmuls (three in `vrmpy`, one of them with an `A` whose
+words are not aligned; a transposed weight and `K = 30` not), hir's quantization operators lowered (MatMulInteger and QLinearMatMul in
+`vrmpy`; a MatMulInteger of a QuantizeLinear's output not, as the quantization is fused into its loop) and int8 arithmetic (wrapping, division, shifts, saturating conversions). Each is rendered by `render_hexagon` and by the script,
 and run against the interpreter. `script_runs` in `tests/uop/test_hexagon.cpp`, when `ruby` is there: for every batch, the script's Hexagon source equals
 `render_hexagon`'s and its host source equals `render_c`'s (when `render_c` places every intermediate in the arena), with the same kernel
 names, counts and arena size. Each batch is also rendered with `--tile=2`, `3` and `4`. The 9 programs that tile something (the random
 graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches: run on the host against the interpreter bit for bit, and
 built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. Each batch is also rendered with
 `--prefetch`, `--prefetch --tile=2`, `--overlap=dma` and `--overlap=dma --tile=2 --prefetch`; those that prefetch or copy something
-join the batches too (an `l2fetch` in their assembly where they prefetch). An
+join the batches too (an `l2fetch` in their assembly where they prefetch). So do `--dma=udma` and `--dma=udma --tile=2 --prefetch`,
+with the engine's model, and each is also built without it ("The user DMA engine", above). An
 unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 
@@ -172,4 +259,5 @@ nothing (`--tile=4` costs 11% more packets), because the loop is bound by HVX's 
 numpy layer's matmul, `--tile=2` cuts packets by 28%.
 
 Next experiments: aligned vector loads where the offsets are multiples of 32 elements (the loads are `memcpy`s, so clang cannot assume
-alignment and emits the `valign` pairs), and qf32 float vectors (`docs/notes/uop-hexagon.md`), both for the script first.
+alignment and emits the `valign` pairs) outside `--overlap=dma` too, where it has them ("Alignment" above), and qf32 float vectors
+(`docs/notes/uop-hexagon.md`), both for the script first.

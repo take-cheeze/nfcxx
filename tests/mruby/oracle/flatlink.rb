@@ -45,13 +45,14 @@ R_HEX_B22_PCREL = 1
 R_HEX_32 = 6
 R_HEX_32_6_X = 17
 R_HEX_16_X = 23
+R_HEX_12_X = 24
 R_HEX_10_X = 26
 R_HEX_11_X = 25
 R_HEX_8_X = 28
 R_HEX_6_X = 30
 R_HEX_GPREL16 = [9, 10, 11]
 RELOC_NAMES = { 1 => 'R_HEX_B22_PCREL', 6 => 'R_HEX_32', 9 => 'R_HEX_GPREL16_0', 10 => 'R_HEX_GPREL16_1',
-                11 => 'R_HEX_GPREL16_2', 17 => 'R_HEX_32_6_X', 23 => 'R_HEX_16_X', 25 => 'R_HEX_11_X', 26 => 'R_HEX_10_X',
+                11 => 'R_HEX_GPREL16_2', 17 => 'R_HEX_32_6_X', 23 => 'R_HEX_16_X', 24 => 'R_HEX_12_X', 25 => 'R_HEX_11_X', 26 => 'R_HEX_10_X',
                 28 => 'R_HEX_8_X', 30 => 'R_HEX_6_X' }
 
 def die(tag, msg)
@@ -162,6 +163,14 @@ def apply_abs(image, place, typ, v, where)
   elsif typ == R_HEX_6_X && top == 0xad
     # memb|memh|memw(Ru<<#u2+##u32) = Rt: bits [5:0].
     w = ins(w, 0, 6, v & 0x3f)
+  elsif typ == R_HEX_6_X && top == 0x9f && ((w >> 13) & 1) == 1 && ((w >> 7) & 1) == 1
+    # if ([!]Pt[.new]) Rd = memb|memh|memw|memd(##u32) (predicated absolute load; clang-19 emits it): [8] = v[0], [20:16] = v[5:1]
+    # (checked against llvm-mc encodings of each low bit).
+    w = ins(ins(w, 8, 1, v & 1), 16, 5, (v >> 1) & 0x1f)
+  elsif typ == R_HEX_12_X && top == 0x7e
+    # if ([!]Pu[.new]) Rd = ##u32 (conditional transfer of an extended immediate; clang-19 emits it with --dma=udma): [10:5] = v[5:0]
+    # (checked against llvm-mc encodings of each low bit).
+    w = ins(w, 5, 6, v & 0x3f)
   elsif typ == R_HEX_6_X && top == 0xd7
     # Rd = add(##u32,mpyi(Rs,Rt)) (clang-19 emits it): split as for 0xdb, [7:5] = v[2:0], [13] = v[3], [22:21] = v[5:4]
     # (checked against llvm-mc encodings of each low bit).
@@ -348,7 +357,7 @@ def main
         insn &= ~((0x1fff << 1) | (0x1ff << 16))
         insn |= ((w & 0x1fff) << 1) | (((w >> 13) & 0x1ff) << 16)
         image_put32(image, place, insn)
-      elsif [R_HEX_32, R_HEX_32_6_X, R_HEX_16_X, R_HEX_11_X, R_HEX_10_X, R_HEX_8_X, R_HEX_6_X].include?(typ)
+      elsif [R_HEX_32, R_HEX_32_6_X, R_HEX_16_X, R_HEX_12_X, R_HEX_11_X, R_HEX_10_X, R_HEX_8_X, R_HEX_6_X].include?(typ)
         apply_abs(image, place, typ, (s + addend) & M32, where)
       else
         die('SKIP-data', "relocation #{reloc_name(typ)} at #{where} is not supported")
