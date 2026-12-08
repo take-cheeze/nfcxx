@@ -64,8 +64,8 @@ jobs:
       - name: Install PHP with ast, pdo_sqlite and mysqli, Ruby, Rake and runtime libraries
         run: |
           sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
-          sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 php-mysql ruby rake \
-            libpcre2-dev libsqlite3-dev libmariadb-dev libmagic-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl
+          sudo apt-get install -y --no-install-recommends php-cli php-ast php-sqlite3 php-mysql php-gd php-curl ruby rake \
+            libpcre2-dev libsqlite3-dev libmariadb-dev libmagic-dev libgd-dev libwebp-dev libcurl4-openssl-dev libuv1-dev libhttp-parser-dev libssl-dev libxxhash-dev libcrypt-dev libargon2-dev curl
 
       - name: Build QBE and the mruby tool
         run: |
@@ -75,7 +75,7 @@ jobs:
       - name: PHP programs against php
         run: tests/phpfe/run.sh
 
-      - name: mysqli against MariaDB
+      - name: mysqli and PDO against MariaDB
         env:
           PHPFE_MYSQL_PORT: ${{ job.services.mariadb.ports[3306] }}
           PHPFE_MYSQL_DATABASE: phpfe
@@ -83,7 +83,7 @@ jobs:
           PHPFE_MYSQL_PASSWORD: phpfe-test
         run: tests/phpfe/mysqli.sh
 
-      - name: mysqli and WordPress wpdb against MySQL
+      - name: mysqli, PDO and WordPress wpdb against MySQL
         env:
           PHPFE_MYSQL_PORT: ${{ job.services.mysql.ports[3306] }}
           PHPFE_MYSQL_DATABASE: phpfe
@@ -94,3 +94,6 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 https://wordpress.org/wordpress-6.9.tar.gz -o "$RUNNER_TEMP/wordpress.tar.gz"
           tar -xzf "$RUNNER_TEMP/wordpress.tar.gz" -C "$RUNNER_TEMP"
           tests/phpfe/wordpress-db.sh "$RUNNER_TEMP/wordpress"
+
+      - name: cURL over HTTPS
+        run: tests/phpfe/curl.sh

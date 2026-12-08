@@ -1,7 +1,7 @@
 <?php
 // PDO with the sqlite driver: connections, statements, bindings, fetch modes, errors and transactions.
 $db = new PDO('sqlite::memory:');
-var_dump($db->getAttribute(PDO::ATTR_DRIVER_NAME), $db->getAttribute(PDO::ATTR_ERRMODE), PDO::getAvailableDrivers());
+var_dump($db->getAttribute(PDO::ATTR_DRIVER_NAME), $db->getAttribute(PDO::ATTR_ERRMODE), in_array('sqlite', PDO::getAvailableDrivers(), true));
 var_dump($db->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, score REAL, data BLOB, active INTEGER DEFAULT 1)'));
 $ins = $db->prepare('INSERT INTO users (name, score) VALUES (:name, :score)');
 foreach ([['ann', 9.5], ['bob', 7], ['cy', null]] as [$n, $s]) {
@@ -66,7 +66,7 @@ $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
 var_dump($db->query('SELECT * FROM missing'), $db->errorCode(), $db->errorInfo());
 var_dump($db->exec('SELECT 1'), $db->errorCode());
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-try { new PDO('mysql:host=localhost'); } catch (PDOException $e) { var_dump($e->getMessage()); }
+try { new PDO('phpfe_unsupported:'); } catch (PDOException $e) { var_dump($e->getMessage()); }
 try { new PDO('sqlite:/nonexistent/dir/db.sqlite'); } catch (PDOException $e) { var_dump($e->getMessage(), $e->getCode()); }
 
 // transactions
