@@ -376,7 +376,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
        BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
-       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_COUNT };
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_COUNT };
 static MClass *builtin_cls(int k);
 static void set_new(MV *dst, MClass *cls);
 static MClass *class_of_value(const MV *v);
@@ -1764,6 +1764,12 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* BasicObject#method_missing: mrbbc_super_builtin raises the NoMethodError of the name (the first argument); Object's
+   * respond_to_missing? answers false */
+  if ((strcmp(name, "method_missing") == 0 && argc >= 1) || (strcmp(name, "respond_to_missing?") == 0 && argc <= 2)) {
+    super_builtin_name = name;
+    return -1;
+  }
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
       char msg[128];
@@ -2055,7 +2061,8 @@ static int core_name(const char *name) {
       "Array",     "Hash",        "Range",     "Proc",           "Exception", "StandardError", "NameError",
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
-      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random"};
+      "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
+      "NoMatchingPatternError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -2300,6 +2307,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Time") == 0) return builtin_cls(BC_TIME);
   if (strcmp(name, "LocalJumpError") == 0) return builtin_cls(BC_LOCAL_JUMP_ERROR);
   if (strcmp(name, "UncaughtThrowError") == 0) return builtin_cls(BC_UNCAUGHT_THROW_ERROR);
+  if (strcmp(name, "NoMatchingPatternError") == 0) return builtin_cls(BC_NO_MATCHING_PATTERN_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   /* Ruby 4.0's core Set, and Mutex (Thread::Mutex), Monitor and MonitorMixin of a program on one thread (see "Set") */
   if (strcmp(name, "Set") == 0) return builtin_cls(BC_SET);
@@ -4847,6 +4855,10 @@ void mrbbc_karg(MV *dst, const MV *kdict, const char *name) {
   h->len--;
 }
 
+void mrbbc_matcherr(const MV *v) {
+  if (tag_of(v) == MRBBC_NIL || tag_of(v) == MRBBC_FALSE) mrbbc_raise("NoMatchingPatternError", "pattern not matched");
+}
+
 void mrbbc_keyend(const MV *kdict) {
   const MHash *h;
   char msg[160];
@@ -7279,7 +7291,8 @@ static MClass *builtin_cls(int k) {
                                                "Math::DomainError", "Method", "Fiber", "FiberError", "Complex", "LocalJumpError",
                                                "Data", "FrozenError", "Set", "Thread::Mutex", "Monitor",
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
-                                                "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time"};
+                                                "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
+                                                "NoMatchingPatternError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -7292,6 +7305,8 @@ static MClass *builtin_cls(int k) {
   if (k == BC_NO_METHOD_ERROR) sup = builtin_cls(BC_NAME_ERROR);
   if (k == BC_FROZEN_ERROR) sup = builtin_cls(BC_RUNTIME_ERROR);
   if (k == BC_MATH_DOMAIN_ERROR || k == BC_UNCAUGHT_THROW_ERROR) sup = builtin_cls(BC_ARGUMENT_ERROR);
+  /* case/in's error (MATCHERR), as mruby's */
+  if (k == BC_NO_MATCHING_PATTERN_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
@@ -9953,6 +9968,42 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
   no_method(name, recv);
 }
 
+/* A call no method answered, in a program that defines method_missing: the receiver's method_missing (a private one too)
+ * with the name as a Symbol before the arguments (argv[1..argc]); NoMethodError when it has none. */
+void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name) {
+  const MV *recv = &argv[0];
+  MDef *d = NULL;
+  MV *v;
+  long k;
+  if (tag_of(recv) == MRBBC_OBJ) {
+    d = find_obj_sdef(recv, "method_missing");
+    if (d == NULL) d = find_chain(obj_of(recv)->cls, "method_missing", NULL);
+  } else if (tag_of(recv) == MRBBC_CLS) {
+    d = find_sdef_chain(cls_of(recv), "method_missing");
+  } else {
+    d = find_chain(class_of_value(recv) != NULL ? class_of_value(recv) : object_cls(), "method_missing", NULL);
+  }
+  if (d == NULL || d->id < 0) no_method(name, recv);
+  check_arity(d, argc + 1, 0);
+  if (argc < 7) {
+    MV local[8];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, local, argc + 2);
+    local[0] = *recv;
+    local[1] = sym_value(intern(name));
+    for (k = 0; k < argc; k++) local[k + 2] = argv[k + 1];
+    mrbbc_user_call(d->id, ret, local, blk, argc + 1);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  v = gc_alloc(GC_VEC, (size_t)(argc + 2) * sizeof(MV));
+  v[0] = *recv;
+  v[1] = sym_value(intern(name));
+  for (k = 0; k < argc; k++) v[k + 2] = argv[k + 1];
+  if (gc_top != NULL) gc_top->pin = v;
+  mrbbc_user_call(d->id, ret, v, blk, argc + 1);
+}
+
 int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   char buf[256];
   const char *key;
@@ -10401,6 +10452,9 @@ void mrbbc_const_get(MV *dst, const MV *mod, const MV *name) {
  * includes (or the singleton of a class recv extends). recv.instance_of?(arg): the class of recv is arg. recv.respond_to?(arg) (mrb_respond_to): the program defines the name on
  * recv's class chain (a top-level def is public in this mruby, so it counts). Any other name is an error, as the builtin
  * names are not listed. */
+/* respond_to?'s include_all while mrbbc_reflect answers it (the argument respond_to_missing? gets) */
+static MV respond_all;
+static int respond_all_on;
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -10457,9 +10511,26 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     }
     if (ans) {
       /* found */
-    } else if (find_chain(from, "respond_to_missing?", &where) != NULL)
-      mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
-    else if (strcmp(key, "size") == 0) {
+    } else if (find_chain(from, "respond_to_missing?", &where) != NULL) {
+      /* the program's respond_to_missing?(name as a Symbol, include_all) answers (respond_all: respond_to?'s second
+       * argument, false without one) */
+      MDef *d = find_chain(from, "respond_to_missing?", &where);
+      MV local[3], r = nil_value(), nil = nil_value();
+      MrbbcGCFrame mframe;
+      if (d->id < 0) mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
+      check_arity(d, 2, 0);
+      mrbbc_gc_enter(&mframe, local, 3);
+      local[0] = roots[0];
+      local[1] = sym_value(intern_copy(key));
+      local[2] = respond_all_on ? respond_all : bool_value(0);
+      mrbbc_user_call(d->id, &r, local, &nil, 2);
+      mrbbc_gc_leave(&mframe);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      ans = tag_of(&r) != MRBBC_NIL && tag_of(&r) != MRBBC_FALSE;
+    } else if (strcmp(key, "size") == 0) {
       int tag = tag_of(&roots[0]);
       if (tag == MRBBC_RANGE || tag == MRBBC_BIG || tag == MRBBC_MATCH || from->is_struct)
         mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
@@ -10485,7 +10556,10 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
  * counts them either way). */
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
   MV ans;
+  respond_all = n >= 2 ? *all : bool_value(0);
+  respond_all_on = 1;
   mrbbc_reflect(&ans, recv, name, MRBBC_R_RESPOND_TO);
+  respond_all_on = 0;
   if (mrbbc_unwinding()) return;
   if (tag_of(&ans) == MRBBC_TRUE && (n < 2 || tag_of(all) == MRBBC_NIL || tag_of(all) == MRBBC_FALSE)) {
     char held[256];
@@ -12947,6 +13021,14 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   if (name == NULL) {
     *dst = nil_value();
     return;
+  }
+  if (strcmp(name, "respond_to_missing?") == 0) {
+    *dst = bool_value(0);
+    return;
+  }
+  if (strcmp(name, "method_missing") == 0) {
+    char held[256];
+    no_method(tag_of(&argv[1]) == MRBBC_SYM ? sym_of(&argv[1]) : name_cstr(&argv[1], held, sizeof held), &argv[0]);
   }
   if (strcmp(name, "initialize") == 0) {
     exception_init(&argv[0], &argv[1], argc, kw);
@@ -20440,6 +20522,73 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       arity_range(nargs, 0, 0);
       lazy_force(dst, recv, -1, NULL, 0);
       return;
+    case MRBBC_CX_DECONSTRUCT:
+      /* Array#deconstruct is self; Struct#deconstruct (and a Data's, as mruby 4.1 has it) the member values */
+      if (tag_of(recv) == MRBBC_ARY) {
+        *dst = *recv;
+        return;
+      }
+      if (tag_of(recv) == MRBBC_OBJ && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
+        const MClass *cls = obj_of(recv)->cls;
+        MV out = nil_value(), v;
+        long i;
+        mrbbc_ary_new(&out, cls->nsmembers);
+        for (i = 0; i < cls->nsmembers; i++) {
+          v = nil_value();
+          mrbbc_getiv(&v, recv, cls->smembers[i]);
+          mrbbc_ary_push(&out, &v);
+        }
+        *dst = out;
+        return;
+      }
+      no_method("deconstruct", recv);
+      return;
+    case MRBBC_CX_DECONSTRUCT_KEYS:
+      /* Hash#deconstruct_keys is self; a Struct's or Data's the Hash of its members (to_h; the keys asked for are a hint) */
+      if (tag_of(recv) == MRBBC_HASH) {
+        *dst = *recv;
+        return;
+      }
+      if (tag_of(recv) == MRBBC_OBJ && (obj_of(recv)->cls->is_struct || obj_of(recv)->cls->is_data)) {
+        if (tag_of(&args[0]) != MRBBC_ARY && tag_of(&args[0]) != MRBBC_NIL) {
+          snprintf(buf, sizeof buf, "wrong argument type %s (expected Array or nil)", class_name(&args[0]));
+          mrbbc_raise("TypeError", buf);
+        }
+        data_to_h(dst, recv);
+        return;
+      }
+      no_method("deconstruct_keys", recv);
+      return;
+    case MRBBC_CX_PAT_VALUES:
+    case MRBBC_CX_EXCEPT: {
+      /* the Hash's values of the keys (an Array), or false when one is missing; or a new Hash without the keys */
+      const MV *keys = &args[0];
+      MV out = nil_value();
+      long i;
+      if (tag_of(recv) != MRBBC_HASH) no_method(which == MRBBC_CX_PAT_VALUES ? "__pat_values" : "__except", recv);
+      if (tag_of(keys) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
+      if (which == MRBBC_CX_PAT_VALUES) {
+        mrbbc_ary_new(&out, ary_of(keys)->len);
+        for (i = 0; i < ary_of(keys)->len; i++) {
+          long j = hash_index(hash_of(recv), &ary_of(keys)->items[i]);
+          if (j < 0) {
+            *dst = bool_value(0);
+            return;
+          }
+          mrbbc_ary_push(&out, &hash_of(recv)->vals[j]);
+        }
+      } else {
+        mrbbc_hash_new(&out, hash_of(recv)->len);
+        for (i = 0; i < hash_of(recv)->len; i++) {
+          long k;
+          int found = 0;
+          for (k = 0; k < ary_of(keys)->len && !found; k++) found = key_eql(&hash_of(recv)->keys[i], &ary_of(keys)->items[k]);
+          if (!found) mrbbc_hash_set(&out, &hash_of(recv)->keys[i], &hash_of(recv)->vals[i]);
+        }
+      }
+      *dst = out;
+      return;
+    }
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }
