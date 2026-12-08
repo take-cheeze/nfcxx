@@ -4206,7 +4206,6 @@
   (nonnull %1)
   (let %2 (ptr (ptr (const (struct "_ZSt11atomic_flag")))) (offset %1 8))
   (let %3 (ptr (const (struct "_ZSt11atomic_flag"))) (load (ptr (const (struct "_ZSt11atomic_flag"))) %2))
-  (nonnull %3)
   (let %4 (ptr (const (volatile void))) (bitcast (ptr (const (volatile void))) %3))
   (store (ptr (const (volatile void))) $"tmp.1" %4)
   (let %5 (ptr (const (struct "_ZZNKSt11atomic_flag4waitEbSt12memory_orderEUlvE_"))) (load (ptr (const (struct "_ZZNKSt11atomic_flag4waitEbSt12memory_orderEUlvE_"))) $"tmp"))
@@ -14370,7 +14369,6 @@
   (slot "eh.sel" long 8 8)
   (store (ptr (struct "_ZSt16_Sp_counted_baseILN9__gnu_cxx12_Lock_policyE1EE")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt16_Sp_counted_baseILN9__gnu_cxx12_Lock_policyE1EE")) (load (ptr (struct "_ZSt16_Sp_counted_baseILN9__gnu_cxx12_Lock_policyE1EE")) $"tmp"))
-  (nonnull %1)
   (let %2 (ptr (struct "_ZSt11_Mutex_baseILN9__gnu_cxx12_Lock_policyE1EE")) (offset %1 8))
   (eval (call void &"_ZN9__gnu_cxx13__scoped_lockC1ERNS_7__mutexE" $"sentry" %2))
   (eh-state 1)
@@ -15050,7 +15048,6 @@
   (slot "__e" int 4 4)
   (store (ptr (struct "_ZSt5mutex")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt5mutex")) (load (ptr (struct "_ZSt5mutex")) $"tmp"))
-  (nonnull %1)
   (let %2 int (call int &"_ZN40_INTERNAL_22_reflection_members_cpp_main20__gthread_mutex_lockEP15pthread_mutex_t" %1))
   (store int $"__e" %2)
   (let %3 int (load int $"__e"))
@@ -15072,7 +15069,6 @@
   (store (ptr (struct "_ZSt5mutex")) $"tmp" %0)
   (block
     (let %1 (ptr (struct "_ZSt5mutex")) (load (ptr (struct "_ZSt5mutex")) $"tmp"))
-    (nonnull %1)
     (let %2 int (call int &"_ZN40_INTERNAL_22_reflection_members_cpp_main23__gthread_mutex_trylockEP15pthread_mutex_t" %1))
     (let %3 bool (eq int %2 (const int 0)))
     (store bool $"tmp.1" %3)
@@ -15086,7 +15082,6 @@
   (slot "tmp" (const (ptr (struct "_ZSt5mutex"))) 8 8)
   (store (ptr (struct "_ZSt5mutex")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt5mutex")) (load (ptr (struct "_ZSt5mutex")) $"tmp"))
-  (nonnull %1)
   (let %2 int (call int &"_ZN40_INTERNAL_22_reflection_members_cpp_main22__gthread_mutex_unlockEP15pthread_mutex_t" %1))
   (return))
 
@@ -15098,7 +15093,6 @@
   (slot "tmp" (const (ptr (struct "_ZSt5mutex"))) 8 8)
   (store (ptr (struct "_ZSt5mutex")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt5mutex")) (load (ptr (struct "_ZSt5mutex")) $"tmp"))
-  (nonnull %1)
   (return %1))
 
 (function "_ZNSt9__condvarC1Ev"
@@ -15367,7 +15361,6 @@
   (store int $"__m" %1)
   (block
     (let %2 (ptr (struct "_ZSt11atomic_flag")) (load (ptr (struct "_ZSt11atomic_flag")) $"tmp"))
-    (nonnull %2)
     (let %3 (ptr (volatile void)) (bitcast (ptr (volatile void)) %2))
     (store (ptr (volatile void)) $"tmp.1" %3)
     (let %4 int (load int $"__m"))
@@ -15394,7 +15387,6 @@
   (store int $"__m" %1)
   (block
     (let %2 (ptr (volatile (struct "_ZSt11atomic_flag"))) (load (ptr (volatile (struct "_ZSt11atomic_flag"))) $"tmp"))
-    (nonnull %2)
     (let %3 (ptr (volatile void)) (bitcast (ptr (volatile void)) %2))
     (store (ptr (volatile void)) $"tmp.1" %3)
     (let %4 int (load int $"__m"))
@@ -15422,7 +15414,6 @@
   (let %2 int (load int $"__m"))
   (store int $"tmp.1" %2)
   (let %3 (ptr (const (struct "_ZSt11atomic_flag"))) (load (ptr (const (struct "_ZSt11atomic_flag"))) $"tmp"))
-  (nonnull %3)
   (let %4 int (load int $"tmp.1"))
   (eval (call void &"__atomic_load" (const unsigned_long 1) %3 $"__v" %4))
   (block
@@ -15448,7 +15439,6 @@
   (let %2 int (load int $"__m"))
   (store int $"tmp.1" %2)
   (let %3 (ptr (const (volatile (struct "_ZSt11atomic_flag")))) (load (ptr (const (volatile (struct "_ZSt11atomic_flag")))) $"tmp"))
-  (nonnull %3)
   (let %4 int (load int $"tmp.1"))
   (eval (call void &"__atomic_load" (const unsigned_long 1) %3 $"__v" %4))
   (block
@@ -15493,7 +15483,6 @@
   (store (ptr (const (struct "_ZSt11atomic_flag"))) %9 %8)
   (copy 16 $"tmp.3" $"tmp.2")
   (let %10 (ptr (const (struct "_ZSt11atomic_flag"))) (load (ptr (const (struct "_ZSt11atomic_flag"))) $"tmp"))
-  (nonnull %10)
   (let %11 bool (load bool $"tmp.1"))
   (copy 16 $"tmp.4" $"tmp.3")
   (eval (call void &"_ZSt23__atomic_wait_address_vIbZNKSt11atomic_flag4waitEbSt12memory_orderEUlvE_EvPKT_S3_T0_" %10 %11 (byval (struct "_ZZNKSt11atomic_flag4waitEbSt12memory_orderEUlvE_") $"tmp.4")))
@@ -15507,7 +15496,6 @@
   (slot "tmp" (const (ptr (struct "_ZSt11atomic_flag"))) 8 8)
   (store (ptr (struct "_ZSt11atomic_flag")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt11atomic_flag")) (load (ptr (struct "_ZSt11atomic_flag")) $"tmp"))
-  (nonnull %1)
   (let %2 (ptr (const bool)) (bitcast (ptr (const bool)) %1))
   (eval (call void &"_ZSt23__atomic_notify_addressIbEvPKT_b" %2 (const bool 0x0)))
   (return))
@@ -15520,7 +15508,6 @@
   (slot "tmp" (const (ptr (struct "_ZSt11atomic_flag"))) 8 8)
   (store (ptr (struct "_ZSt11atomic_flag")) $"tmp" %0)
   (let %1 (ptr (struct "_ZSt11atomic_flag")) (load (ptr (struct "_ZSt11atomic_flag")) $"tmp"))
-  (nonnull %1)
   (let %2 (ptr (const bool)) (bitcast (ptr (const bool)) %1))
   (eval (call void &"_ZSt23__atomic_notify_addressIbEvPKT_b" %2 (const bool 0x1)))
   (return))
@@ -15595,7 +15582,6 @@
       (let %21 bool (ne int (const int 0) (const int 0)))
       (if %21 (then) (else (break)))))
   (let %22 (ptr (struct "_ZSt11atomic_flag")) (load (ptr (struct "_ZSt11atomic_flag")) $"tmp"))
-  (nonnull %22)
   (let %23 (ptr (volatile void)) (bitcast (ptr (volatile void)) %22))
   (store (ptr (volatile void)) $"tmp.1" %23)
   (let %24 int (load int $"__m"))
@@ -15675,7 +15661,6 @@
       (let %21 bool (ne int (const int 0) (const int 0)))
       (if %21 (then) (else (break)))))
   (let %22 (ptr (volatile (struct "_ZSt11atomic_flag"))) (load (ptr (volatile (struct "_ZSt11atomic_flag"))) $"tmp"))
-  (nonnull %22)
   (let %23 (ptr (volatile void)) (bitcast (ptr (volatile void)) %22))
   (store (ptr (volatile void)) $"tmp.1" %23)
   (let %24 int (load int $"__m"))
@@ -17311,7 +17296,6 @@
   (let %2 (ptr bool) (offset %1 80))
   (store bool %2 (const bool 0x0))
   (let %3 (ptr (struct "_ZSt22_Optional_payload_baseINSt4meta19data_member_options6__nameEE")) (load (ptr (struct "_ZSt22_Optional_payload_baseINSt4meta19data_member_options6__nameEE")) $"tmp"))
-  (nonnull %3)
   (eval (call void &"_ZNSt4meta19data_member_options6__nameD1Ev" %3))
   (return))
 
@@ -18658,7 +18642,6 @@
   (store (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp" %1)
   (block
     (let %2 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
-    (nonnull %2)
     (eval (call void &"_ZN9__gnu_cxx17__normal_iteratorIPU10__metainfoSt6vectorIU10__metainfoSaIU10__metainfoEEEC1ERKS1_" $"tmp.1" %2))
     (copy 8 %0 $"tmp.1")
     (return)))
@@ -18673,7 +18656,6 @@
   (store (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp" %1)
   (block
     (let %2 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
-    (nonnull %2)
     (let %3 (ptr (ptr (ptr void))) (offset %2 8))
     (eval (call void &"_ZN9__gnu_cxx17__normal_iteratorIPU10__metainfoSt6vectorIU10__metainfoSaIU10__metainfoEEEC1ERKS1_" $"tmp.1" %3))
     (copy 8 %0 $"tmp.1")
@@ -19033,7 +19015,6 @@
     (then
       (block
         (let %9 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
-        (nonnull %9)
         (let %10 (ptr (struct "_ZSaIU10__metainfoE")) (bitcast (ptr (struct "_ZSaIU10__metainfoE")) %9))
         (store (ptr (struct "_ZSaIU10__metainfoE")) $"tmp.1" %10)
         (let %11 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
@@ -19146,7 +19127,6 @@
   (block
     (block
       (let %22 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
-      (nonnull %22)
       (let %23 (ptr (struct "_ZSaIU10__metainfoE")) (bitcast (ptr (struct "_ZSaIU10__metainfoE")) %22))
       (store (ptr (struct "_ZSaIU10__metainfoE")) $"tmp.5" %23)
       (let %24 (ptr (ptr void)) (load (ptr (ptr void)) $"__new_start"))
@@ -19215,7 +19195,6 @@
       (then
         (block
           (let %62 (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) (load (ptr (struct "_ZSt6vectorIU10__metainfoSaIU10__metainfoEE")) $"tmp"))
-          (nonnull %62)
           (let %63 (ptr (struct "_ZSaIU10__metainfoE")) (bitcast (ptr (struct "_ZSaIU10__metainfoE")) %62))
           (store (ptr (struct "_ZSaIU10__metainfoE")) $"tmp.16" %63)
           (let %64 (ptr (ptr void)) (load (ptr (ptr void)) $"__new_start"))
@@ -24764,7 +24743,6 @@
   (let %7 (ptr (struct "_ZNSt8__detail13__waiter_baseINS_13__waiter_poolEEE")) (load (ptr (struct "_ZNSt8__detail13__waiter_baseINS_13__waiter_poolEEE")) $"tmp"))
   (nonnull %7)
   (let %8 (ptr (struct "_ZNSt8__detail13__waiter_poolE")) (load (ptr (struct "_ZNSt8__detail13__waiter_poolE")) %7))
-  (nonnull %8)
   (let %9 (ptr int) (offset %8 64))
   (store (ptr int) $"tmp.2" %9)
   (let %10 (ptr (const bool)) (load (ptr (const bool)) $"tmp.1"))

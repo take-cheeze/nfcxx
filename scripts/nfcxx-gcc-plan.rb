@@ -634,6 +634,9 @@ class Plan
       elsif a == "-fexceptions" || a == "-fwrapv" || a == "-fno-strict-aliasing" || a == "-pipe" then nil
       elsif a.start_with?("-fvisibility=") || a == "-fvisibility-inlines-hidden" then nil
       elsif a == "-fPIE" || a == "-fpie" then @pie_opts.push("--c_to_obj_option", "-fPIE")
+      # section per function or object (CMake builds with --gc-sections): an option of the C compile, which eccp
+      # does not know
+      elsif a == "-ffunction-sections" || a == "-fdata-sections" then @pie_opts.push("--c_to_obj_option", a)
       elsif a == "-pie" then @pie_opts.push("--c_to_obj_option", "-pie")
       elsif a.start_with?("-Wl,") then @files << a
       elsif a.start_with?("-l") && a.length > 2
@@ -654,6 +657,19 @@ class Plan
       elsif a == "-isystem"
         @sysdirs << nxt; i += 1
       elsif a.start_with?("-isystem") && a.length > 8 then @sysdirs << a[8..]
+      # -iquote DIR: a directory for "..." includes, searched here as -I (also for <...>); -idirafter DIR: after the
+      # -I directories, as -isystem. Their argument is a directory, not an input file.
+      elsif a == "-iquote" || a == "-idirafter"
+        raise NfcxxExit.new("nfcxx: #{a} needs an argument", 2) unless i + 1 < args.length
+        if a == "-iquote"
+          @cflags << "-I#{nxt}"
+          @files << "-I#{nxt}"
+        else
+          @sysdirs << nxt
+        end
+        i += 1
+      elsif a.start_with?("-iquote") && a.length > 7 then @cflags << "-I#{a[7..]}"; @files << "-I#{a[7..]}"
+      elsif a.start_with?("-idirafter") && a.length > 10 then @sysdirs << a[10..]
       elsif a.end_with?(".c") then @cfiles << a
       elsif (a.start_with?("-I", "-D", "-U")) && a.length > 2
         @cflags << a

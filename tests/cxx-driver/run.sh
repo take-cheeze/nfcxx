@@ -75,6 +75,20 @@ if [ -x "$tmp/main" ]; then
   "$tmp/main"; got=$?
   [ "$got" -eq 42 ] && ok "-isystem header is used (exit 42)" || bad "-isystem header is used" "exit $got, want 42"
 fi
+# -iquote DIR and -idirafter DIR (separate and joined): DIR is an include directory, not an input file
+printf '#include "sepdef.h"\nint main() { return SEP_N == 3 ? 0 : 1; }\n' > "$tmp/src/quote.cpp"
+for opt in -iquote -idirafter; do
+  check "$opt DIR (separate argument)" "$nfcxx" "$opt" "$tmp/inc" "$tmp/src/quote.cpp" -o "$tmp/quote_sep"
+  check "${opt}DIR (joined)" "$nfcxx" "$opt$tmp/inc" "$tmp/src/quote.cpp" -o "$tmp/quote_joined"
+done
+# CMake's -ffunction-sections -fdata-sections (with --gc-sections at the link): a section per function
+printf 'int sec_foo(int x) { return x * 3; }\nint sec_bar(int x) { return x + 1; }\n' > "$tmp/src/sec.cpp"
+check "-ffunction-sections -fdata-sections" \
+  "$nfcxx" -O2 -ffunction-sections -fdata-sections -c "$tmp/src/sec.cpp" -o "$tmp/sec.o"
+if [ "$NFCXX_BACKEND" = gcc ] && [ "$(uname -s)" != Darwin ] && [ -s "$tmp/sec.o" ]; then
+  n=$(objdump -h "$tmp/sec.o" | grep -cE '\.text\._Z7sec_(foo|bar)i')
+  [ "$n" -eq 2 ] && ok "-ffunction-sections: one section per function" || bad "-ffunction-sections" "$n sections, want 2"
+fi
 
 # 3. -MD -MT -MF: a dependency file that names the object and the source
 check "-MD -MT -MF writes a dependency file" \
