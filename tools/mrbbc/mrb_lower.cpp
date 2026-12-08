@@ -2386,7 +2386,9 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
-void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
+// Returns whether the shared dispatcher ran the id (mrbbc_user_call_kw), which runs a native method's id too: the caller
+// must not call the native hook again then, or a native method runs twice.
+bool emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
@@ -2400,7 +2402,7 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
-  if (ids.empty()) return;
+  if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     if (g_shared_dispatch && ids.size() > 1) {
@@ -2409,7 +2411,7 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
       c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
       c.line("(if " + ok + " (then (eval (call void &\"mrbbc_user_call_kw\" " + id + " " + ret + " " + argv +
              " " + blk + " " + argc + " " + kw + "))))");
-      return;
+      return true;
     }
   auto emit_range = [&](auto &self, std::size_t lo, std::size_t hi) -> void {
     if (hi - lo <= 3) {
@@ -2440,6 +2442,7 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
     c.line("))");
   };
   emit_range(emit_range, 0, ids.size());
+  return false;
 }
 
 // The argument vector and count of a call, as IR operands. A call with n arguments (k keyword pairs at R[a+n+1]) has them in
@@ -2539,8 +2542,8 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
     const std::string id = c.fresh();
     c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + ca.argv + " " + ca.argc + " " + ca.kw + "))");
     const std::string nb = nil_block(c, "newnil" + tag);
-    emit_method_branches(c, sh, "initialize", id, c.reg(a), ca.argv, nb, ca.argc, ca.kw);
-    if (sh.native_names.count("initialize") != 0)
+    const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), ca.argv, nb, ca.argc, ca.kw);
+    if (sh.native_names.count("initialize") != 0 && !shared)
       emit_native_call(c, id, c.reg(a), ca.argv, nb, ca.argc, ca.kw, k);
     emit_unwind_check(c);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
@@ -2579,8 +2582,9 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
     std::string id0 = c.fresh();
     c.line("(let " + id0 + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw0 + "))");
     const std::string nb0 = nil_block(c, "newnil" + tag);
-    emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
-    if (sh.native_names.count("initialize") != 0)
+    const bool shared0 =
+        emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
+    if (sh.native_names.count("initialize") != 0 && !shared0)
       c.line("(eval (call void &\"mrbbc_native_user_call\" " + id0 + " " + c.reg(a) + " $\"" + argv + "\" " + nb0 + " (const long " +
              num(n) + ")))");
     emit_unwind_check(c);
@@ -2597,10 +2601,11 @@ void emit_new(Ctx &c, const Shared &sh, unsigned a, unsigned n, unsigned k, cons
   std::string id = c.fresh();
   c.line("(let " + id + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw + "))");
   const std::string nb = nil_block(c, "newnil" + tag);
-  emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw);
+  const bool shared =
+      emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw);
   // a native initialize is not a program method: the hook runs it (the program's branches ignore its id), the keywords as
-  // its last argument (emit_native_call)
-  if (sh.native_names.count("initialize") != 0)
+  // its last argument (emit_native_call), unless the shared dispatcher ran it
+  if (sh.native_names.count("initialize") != 0 && !shared)
     emit_native_call(c, id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw, k);
   emit_unwind_check(c);
   c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
@@ -3580,8 +3585,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                  symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         }
       }
-      const bool shared_handled = g_shared_dispatch && multi;
-      emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+      const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
     }
