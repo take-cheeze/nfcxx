@@ -841,7 +841,7 @@ rename only after a successful build, preserving an existing executable if any s
 
 The launcher `scripts/nfcxx-state-records` prefers the installed executable when fresh and otherwise runs the Ruby
 loader. `NFCXX_STATE_RECORDS_BACKEND=ruby` forces Ruby; `mrbbc` requires a fresh compiled executable and fails with
-a rebuild instruction if it is absent or older than its sources. The `.rb` entry continues to run directly under Ruby.
+a rebuild instruction if it is absent or stale (its stamp; see "Staleness: the stamp" below). The `.rb` entry continues to run directly under Ruby.
 This migrates the state-record helper; the full driver and IR optimizer still run through their existing routes.
 
 For a reproducible C++ backend comparison, use a prebuilt full mruby fork runtime and its world:
@@ -1018,7 +1018,8 @@ The value programs `lower/array_reverse*.rb`, `lower/array_each_with_index.rb`, 
 `build/mrbbc-scripts/nfcxx-sanitize` from the shared `nfcxx-sanitize-core.rb` validator and its native CLI entry.
 `scripts/nfcxx-sanitize` selects a fresh installed executable and otherwise runs the Ruby entry during bootstrap.
 `NFCXX_SANITIZE_BACKEND=auto|ruby|mrbbc` selects the backend; forced mrbbc reports an error for a missing or stale
-binary. Validator, entry, build-helper, emitter and runtime changes invalidate the installed executable.
+binary. A change to any input of its build (validator, entry, the compiler files the build loads, emitter, runtime, QBE)
+invalidates the installed executable.
 
 The Ruby library/CLI API remains in `nfcxx-sanitize.rb`, which requires the unchanged validator body from its core
 file. The native CLI preserves stdout/stderr and statuses 0 (accepted), 2 (unsupported sanitizer/host combination),
@@ -1036,12 +1037,9 @@ Sanitizer option tokens are text; the native world's existing malformed-UTF-8 bo
 - the state records the body hands to the modules planner and the eccp planner (`NfcxxBody.state_records`) come from
   `nfcxx-state-records`.
 
-Otherwise the driver does the same work in-process, as before, so a checkout that never ran
-`scripts/setup-mrbbc-scripts.rb` is unchanged. It does not go through the bash launchers, whose fallback would start a
-second Ruby. Freshness is the launchers' check: the executable must be newer than every listed source. Each launcher has its
-own copy of the list, and `tests/driver-mrbbc/run.rb` checks that each copy matches the driver's. The lists now also name
-`scripts/pathb-qbe-emit.rb` and `mrbbc_builtin_names.inc` for all three helpers, because every build uses them. They do not
-name the bc2cpp compiler tree or the QBE binary. `NFCXX_SANITIZE_BACKEND`, `NFCXX_EMIT_HIP_BACKEND` and
+Otherwise the driver does the same work in-process, as before, so a checkout that never built them is unchanged. It does
+not go through the bash launchers, whose fallback would start a second Ruby. Freshness is decided by each helper's stamp
+(below); the launchers apply the same rule through `scripts/nfcxx-mrbbc-fresh.sh`. `NFCXX_SANITIZE_BACKEND`, `NFCXX_EMIT_HIP_BACKEND` and
 `NFCXX_STATE_RECORDS_BACKEND` apply to the driver as to the launchers: `ruby` keeps the in-process code, and `mrbbc` refuses
 (status 1) when the executable is missing or stale. If the state records cannot go through argv (a value is the separator
 byte 0x1e, or the list is too long to exec), the driver writes them itself, except in forced `mrbbc` mode, where it refuses.
@@ -1050,7 +1048,68 @@ This moves the work into a separate process; it does not make the driver faster.
 where the in-process Ruby took microseconds. A compile writes the state records twice, so it costs about 5 ms more, and
 `-fsanitize=` or `--emit-hip` one call more each. Compared with the CRuby driver's own startup and the Ruby planners it
 spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
-in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
+in-process Ruby; in CI's mrbbc step and in the `test` entries that restore the helpers, it also requires them to be built.
+
+#### Built by default
+
+`scripts/setup-mrbbc-scripts.sh` builds every helper of `HELPER_LIST` when the prerequisites are there, and otherwise
+prints one line saying which is missing and succeeds: QBE (`scripts/setup-qbe.sh`), the Gemfile's gems (`bundle install`:
+bc2cpp needs Prism 1.9.0), libuv's development files (`pkg-config libuv`), a C and a C++ compiler and the
+`3rd/mruby-onig-regexp` submodule. It builds mrbbc_lower (when it is missing or older than `tools/mrbbc`) and Onigmo itself.
+`scripts/setup-qbe.sh`, a step of the README's setup, runs it at its end, so a normal setup gets the helpers; a build that
+fails is reported and the setup still succeeds, because the helpers are optional. `--require` (or
+`NFCXX_SETUP_MRBBC_SCRIPTS_REQUIRE=1`) makes a skip or a failure an error. Under CI (`CI` set) `setup-qbe.sh` leaves them
+out, since most jobs that build QBE do not run the driver; `NFCXX_SETUP_MRBBC_SCRIPTS=1|0` overrides either default. A first
+build takes about a minute (most of it mrbbc_lower); a rerun whose inputs are unchanged takes under a second.
+
+The driver does not build them itself. A compile would then block for a minute on a build that needs gems and tools a
+compile does not, and parallel compiles (make -j) would race to build the same files; a build that failed would be retried by
+every compile. Falling back to the Ruby costs nothing but the helper's speed, so a stale or missing helper is not worth
+stopping a compile for: it is the setup's job, done once.
+
+In CI the `build` job builds them (`ruby scripts/setup-mrbbc-scripts.rb --cache-key`, a digest of every file a helper can be
+built from, plus the QBE revision, keys `build/mrbbc-scripts` with the lowerer and Onigmo it names in the Actions cache), and
+the `test` entries with `mrbbc: true` in `.github/ci-test-matrix.yml` (the cases and the driver-options entries, which run
+`tests/run.sh`, `tests/cxx-driver` and `tests/nfcc`) restore them, check every stamp with `--check` and run
+`tests/driver-mrbbc/run.sh`, so those jobs exercise the compiled path. A cache hit costs seconds; a miss about two minutes of
+the build job. The `mrbc-rb` job builds them from scratch as before.
+
+#### Staleness: the stamp
+
+Each helper has a stamp, `build/mrbbc-scripts/NAME.stamp`, written by `scripts/setup-mrbbc-scripts.rb` after the build:
+
+```
+nfcxx-mrbbc-stamp 1
+digest 8953245a...          (SHA-256 of the build's settings and of every input's contents)
+scripts/nfcxx-sanitize.rb   (then one input per line: repository-relative, or absolute outside the repository)
+...
+```
+
+The inputs are what the build actually read: the helper's sources; every Ruby file the build's Ruby steps loaded (bc2cpp and
+mrbc_rb as the mrbbc backend requires them, `pathb-qbe-emit.rb`, `mrbbc_build.rb`, `scripts/nfcxx-mrbbc.rb` and the setup
+script; `record_features.rb`, loaded with `ruby -r`, lists them at exit); the runtime's C files and headers (`cc -MM`); the QBE
+and mrbbc_lower executables the build ran (wherever `QBE` and `BC2CPP_MRBBC_LOWER` put them); mrbbc_lower's sources; the
+Onigmo archive and header; `Gemfile.lock`. A helper is fresh when it has its stamp and no listed input is newer than it or
+gone. So an edit to a bc2cpp file the build loads, a rebuilt QBE or lowerer, or a new `HELPER_LIST` entry (it edits
+`nfcxx-mrbbc.rb`) makes the helpers stale; an edit to one of the bc2cpp files the mrbbc backend never loads (most of its 400)
+does not. The stamp lists about 60 files: the check reads it and stats each, about 0.1 ms per helper (before: about 0.04 ms for
+16 files, without the compiler), where statting the whole bc2cpp tree took 0.6 ms. `tests/driver-mrbbc/run.rb` prints the
+cost and requires it under 1 ms.
+
+The digest serves the setup. A helper whose stamp's digest equals the digest of its current settings (`MRBBC_VALUE`, `CC`
+and its version, `RT_CFLAGS`, the QBE and lowerer paths, the helper's entry) and of the listed files' current contents is not
+rebuilt: its time is refreshed, which makes it fresh again. That covers a checkout or a cache restore that leaves the inputs
+newer than the executable with the same bytes, and `setup-qbe.sh`'s rebuild of QBE (the same bytes for the same sources and
+directory). `--check` does only that and fails when a helper would have to be built (it needs no gems); `--force` rebuilds.
+
+`scripts/nfcxx-mrbbc-fresh.sh` is the same rule in bash 3 for the launchers. `tests/driver-mrbbc/run.rb` checks that every
+launcher uses it for its own executable and that it agrees with `NfcxxMrbbc.stamp_fresh?` on a set of cases (no stamp, a
+newer source, compiler file, QBE or input outside the tree, an input newer by a fraction of a second, a missing input, a
+malformed stamp); and, on a copy of each built helper's inputs, that touching a loaded bc2cpp file or the QBE executable makes
+it stale while touching a bc2cpp file the build did not read does not.
+
+Not inputs: the Ruby interpreter and the gems themselves (`Gemfile.lock` stands for their versions), libuv (linked
+dynamically) and the system headers.
 
 ### Rescue, exception objects, Struct and File.open
 

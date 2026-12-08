@@ -15,18 +15,39 @@ module ScriptWorldMrbbcBuild
     out
   end
 
-  def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'))
-    root = File.expand_path('../../..', __dir__)
+  ROOT = File.expand_path('../../..', __dir__)
+
+  # the QBE and the mrbbc lowerer a build runs (QBE and BC2CPP_MRBBC_LOWER override them)
+  def self.qbe = ENV.fetch('QBE', File.join(ROOT, 'build/qbe/qbe'))
+  def self.lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
+
+  # The sources of the lowerer (scripts/setup-mrbbc.sh builds them).
+  def self.lower_sources = Dir[File.join(ROOT, 'tools/mrbbc/*.{cpp,hpp,inc}')].sort
+
+  # the files the C SOURCES read (cc -MM: the sources and the headers they include, system headers excepted)
+  def self.c_dependencies(cc, cflags, sources)
+    capture(cc, *cflags, '-MM', *sources).gsub("\\\n", ' ').split.reject { |word| word.end_with?(':') }.uniq
+  end
+
+  # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
+  # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
+  # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
+  def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'), inputs: nil)
+    root = ROOT
     output = File.expand_path(output)
     target = File.basename(output)
     output = File.dirname(output)
     raise ArgumentError, 'MRBBC_VALUE must be 8, 4 or 16' unless %w[8 4 16].include?(value)
-    qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
+    qbe = self.qbe
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
     uv = Shellwords.split(capture('pkg-config', '--cflags', '--libs', 'libuv'))
-    lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(root, 'build/mrbbc/mrbbc_lower'))
+    lower = self.lower
     abort "mrbbc lowerer not executable: #{lower}" if ENV.key?('BC2CPP_MRBBC_LOWER') && !File.executable?(lower)
-    capture(File.join(root, 'scripts/setup-mrbbc.sh')) unless File.executable?(lower)
+    # the default lowerer is (re)built when it is missing or older than its sources
+    if !ENV.key?('BC2CPP_MRBBC_LOWER') &&
+       (!File.executable?(lower) || lower_sources.any? { |src| File.mtime(src) > File.mtime(lower) })
+      capture(File.join(root, 'scripts/setup-mrbbc.sh'))
+    end
     onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
     FileUtils.mkdir_p(output)
     Dir.mktmpdir(".#{target}-", output) do |dir|
@@ -34,12 +55,16 @@ module ScriptWorldMrbbcBuild
                .to_h { |key| [key, nil] }
       env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                  'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
+      # the Ruby steps list the files they load (record_features.rb) when the caller wants the inputs
+      features = File.join(dir, 'features')
+      record = inputs ? ['-r', File.join(__dir__, 'record_features.rb')] : []
+      record_env = inputs ? { 'MRBBC_BUILD_FEATURES' => features } : { 'MRBBC_BUILD_FEATURES' => nil }
       ir = File.join(dir, 'program.ir')
-      File.binwrite(ir, capture(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
+      File.binwrite(ir, capture(env.merge(record_env), RbConfig.ruby, *record, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                '--backend=mrbbc', "--mrbbc-value=#{value}",
                                *sources))
       ssa = File.join(dir, 'program.ssa')
-      File.binwrite(ssa, capture(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
+      File.binwrite(ssa, capture(record_env, RbConfig.ruby, *record, File.join(root, 'scripts/pathb-qbe-emit.rb'), ir))
       asm = File.join(dir, 'program.s')
       File.binwrite(asm, capture(qbe, ssa))
       runtime = File.join(root, 'tests/mrbbc/runtime')
@@ -55,6 +80,15 @@ module ScriptWorldMrbbcBuild
         abort "build command failed: #{e.message}"
       end
       capture(cc, *cflags, asm, *objects, File.join(runtime, 'uv_driver.c'), onig_lib, *uv, '-lm', '-o', exe)
+      if inputs
+        loaded = File.file?(features) ? File.readlines(features, chomp: true) : nil
+        # without the list (a step that left through exit!), every Ruby file of the compiler counts
+        loaded ||= Dir[File.join(root, 'bc2cpp/tools/{bc2cpp,mrbc_rb}/**/*.rb'), File.join(root, 'scripts/pathb-qbe-emit.rb')]
+        inputs.concat(loaded.reject(&:empty?), [File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), __FILE__,
+                                                File.join(__dir__, 'mrbbc_runtime_cache.rb'), File.join(__dir__, 'record_features.rb')],
+                      c_dependencies(cc, cflags, %w[mrbrt.c mrbrt_uv.c uv_driver.c].map { |c| File.join(runtime, c) }),
+                      [qbe, lower, onig_lib], lower_sources)
+      end
       File.rename(exe, File.join(output, target))
     end
     File.join(output, target)
