@@ -371,6 +371,8 @@ static std::string first_difference(const std::string& a, const std::string& b) 
 
 // inserted after the first line of a --dma=udma program that runs on the host or under qemu: the model of the DMA engine
 static const char* const kUdmaModel = "#define NFC_UDMA_MODEL 1   /* tests/uop/test_hexagon.cpp: qemu-hexagon cannot run dmstart */\n";
+// and after the first line of a --vtcm program: no VTCM on the host or under qemu, so a static array stands in for it
+static const char* const kVtcmTest = "#define NFC_VTCM_TEST 1   /* tests/uop/test_hexagon.cpp: a static array as the VTCM */\n";
 
 static std::string after_first_line(const std::string& s) {
   const size_t nl = s.find('\n');
@@ -432,19 +434,35 @@ static void script_runs() {
   // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
   // streamed rows, the vector loads reading the copies. Both run like the rest. --dma=udma: the same copies as user DMA descriptors;
   // qemu cannot run dmstart/dmwait, so these run the engine's model (NFC_UDMA_MODEL, targets/hvx.rb), which copies at the wait, and
-  // hexagon_runs also builds them without the model (compile, assemble, link only)
-  int prefetched = 0, overlapped = 0, udma = 0;
+  // hexagon_runs also builds them without the model (compile, assemble, link only). --vtcm=0: every operand that each outer iteration
+  // reads whole by vector loads staged once (in a static array here, NFC_VTCM_TEST), at any size, so the small batches stage too.
+  int prefetched = 0, overlapped = 0, udma = 0, staged = 0;
   for (size_t k = 0; k < n; k++) {
     for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch", "--dma=udma",
-                            "--dma=udma --tile=2 --prefetch"}) {
+                            "--dma=udma --tile=2 --prefetch", "--overlap=dma --vtcm=0", "--dma=udma --vtcm=0 --tile=2"}) {
       Batch t = batches[k];
       t.label = batches[k].label + ", uopgen " + opt;
       std::vector<std::string> a;
       std::istringstream in(opt);
       for (std::string w; in >> w;) a.push_back(w);
       t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
-      const bool dma = t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
+      const bool vtcm = t.prog.source.find("nfc_dma_start(nfc_vtcm") != std::string::npos;
+      const bool dma = vtcm || t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
       if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos && !dma) continue;
+      if (std::string(opt).find("vtcm") != std::string::npos) {
+        if (!vtcm) continue;
+        t.prog.source.insert(t.prog.source.find('\n') + 1, kVtcmTest);
+        staged++;
+        // the staged copies are read: with the copies' destination never written, the results differ
+        if (staged == 1) {
+          Batch nc = t;
+          for (size_t p; (p = nc.prog.source.find("nfc_dma_start(nfc_vtcm")) != std::string::npos;) nc.prog.source.replace(p, 14, "(void)(");
+          const std::vector<Array> got = CModule::compile(nc.prog)->run(nc.envs[0]);
+          bool differs = false;
+          for (size_t r = 0; r < nc.roots.size(); r++) differs = differs || !same(evaluate_array(nc.roots[r], nc.envs[0]), got[r]);
+          CHECK(differs);
+        }
+      }
       if (std::string(opt).find("udma") != std::string::npos) {
         if (!dma) continue;
         CHECK(t.prog.source.find("dmstart(%0)") != std::string::npos && t.prog.source.find("= dmwait") != std::string::npos);
@@ -467,10 +485,10 @@ static void script_runs() {
       batches.push_back(t);
     }
   }
-  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4);
+  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4 && staged >= 4);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA), %d int8 matmuls in vrmpy\n",
-              n, tiled, prefetched, overlapped, udma, vrmpy);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA, %d staged in VTCM), %d int8 matmuls in vrmpy\n",
+              n, tiled, prefetched, overlapped, udma, staged, vrmpy);
 }
 
 static bool clang_has_hexagon(const std::string& clang);
