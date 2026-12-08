@@ -17,6 +17,7 @@ require_relative 'fixture_runtime'
 require_relative '../../tools/bc2cpp/codegen'
 require_relative '../../tools/bc2cpp/codegen_outside_owner_call'
 require_relative '../../tools/bc2cpp/codegen_send'
+require_relative '../../tools/bc2cpp/native_frame_use'
 require_relative '../../tools/bc2cpp/presym_spelling'
 require_relative '../../tools/bc2cpp/symbol_cache'
 
@@ -112,6 +113,16 @@ module ProgramSitesCheck
               emitted.include?(%(#include "#{SymbolCache::PROGRAM_STATE_HEADER}")) && emitted.include?('++bc2cpp_program_owner_epoch;'))
   expect.call('the program-wide entry checks the calling VM before the set',
               emitted.match?(/bc2cpp_owner_call_pw_argv\(.*?\n  if \(bc2cpp_program_owner_vm != M\) \{\n    bc2cpp_program_owner_vm = M;\n    \+\+bc2cpp_program_owner_epoch;/m))
+  # OWNER_PATH_NARROW (symbol_cache.rb): owner paths and FRAME_FREE rows hold 16-bit segments; =0 keeps mrb_sym.
+  ff_row = ->(keys) { NativeFrameUse.cpp_source(Set.new(keys))[/struct bc2cpp_ff_row \{.*/] }
+  expect.call('an owner path and a FRAME_FREE row hold 16-bit segments',
+              emitted.include?(SymbolCache::OWNER_PATH_NARROW) && !emitted.include?('mrb_sym seg[6]') &&
+                ff_row.call(%w[Integer#+ Game::Map.singleton#new]).include?("#{SymbolCache::OWNER_SEG} seg[6]; uint8_t n : 3"))
+  ENV['BC2CPP_OWNER_PATH_NARROW'] = '0'
+  expect.call('BC2CPP_OWNER_PATH_NARROW=0 keeps the mrb_sym segments',
+              SymbolCache.emit(table).include?(SymbolCache::OWNER_PATH_WIDE) &&
+                ff_row.call(%w[Integer#+]).include?('mrb_sym seg[6]; uint8_t n; bool singleton;'))
+  ENV.delete('BC2CPP_OWNER_PATH_NARROW')
   ENV['BC2CPP_HELPER_PROGRAM_SITES'] = '0'
   off, off_table = gem.call([])
   expect.call('BC2CPP_HELPER_PROGRAM_SITES=0 keeps the gem slots',
@@ -136,7 +147,7 @@ module ProgramSitesCheck
   SymbolCache.presym_all = false
   expect.call('an operator with no presym id keeps the gem slot', !gem.call([]).first.include?('_pw'))
   abort "program-wide helper sites FAILED: #{failures.join(', ')}" unless failures.empty?
-  puts 'program-wide helper sites: 11 checks passed'
+  puts 'program-wide helper sites: 13 checks passed'
 end
 
 ENV['BC2CPP_SIG_DIRS'] ||= ''
