@@ -164,6 +164,9 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* Attach the last lookup's alias context to a method invocation; NULL clears it for a frameless accessor. */
 void mrbbc_method_frame(MrbbcGCFrame *f);
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
+/* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
+ * (from bit 22). Returns mrbbc_bind's count. */
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
 
 /* The program's methods (TDEF). mrbbc_def adds a top-level method (on Object) with the lowered body's number, its counts
  * of arguments, min (the required and post parameters) to max (the ones before the rest parameter and the optional ones;

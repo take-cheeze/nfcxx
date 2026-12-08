@@ -16457,6 +16457,12 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
   frame[0] = argv[0];
 }
 
+long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc) {
+  unsigned long ud = (unsigned long)desc;
+  mrbbc_method_enter(f, frame, (long)(ud >> 22), argv);
+  return mrbbc_bind(frame + 1, argv, argc, kw, (long)(ud & 0x3fffffUL));
+}
+
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
   error->exception = saved_error->exception = nil_value();
   error->kind[0] = error->message[0] = '\0';
