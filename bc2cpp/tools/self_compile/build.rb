@@ -19,6 +19,7 @@ require_relative '../bc2cpp/native_ast_source'
 require_relative '../bc2cpp/compiled_gems'
 require_relative '../../host-libs/mruby-bc2cpp-runner/mrblib/runner'
 require_relative 'artifacts'
+require_relative 'image'
 
 tree = BC2CPP_TREE_ROOT
 repo = File.dirname(tree)
@@ -27,6 +28,8 @@ out = File.expand_path(ENV.fetch('BC2CPP_SELF_BUILD_DIR', File.join(repo, 'build
 FileUtils.mkdir_p(out)
 lock = File.open(File.join(out, '.lock'), 'w')
 lock.flock(File::LOCK_EX)
+# scripts/bc2cpp runs the image only while its stamp holds (image.rb); a rebuild withdraws it until the image links.
+FileUtils.rm_f(File.join(out, Bc2cppSelfImage::STAMP))
 
 config = File.join(tree, 'host-libs/mruby-bc2cpp-runner/build_config.rb')
 bootstrap = File.join(out, 'bootstrap')
@@ -144,4 +147,15 @@ build.call({ 'MRUBY_BUILD_DIR' => target, 'BC2CPP_RUNNER_SELF' => '1',
              'BC2CPP_RUNNER_SELF_GEM' => gem_dir, 'BC2CPP_RUNNER_MANIFEST' => nil,
              'MRBC' => mrbc, 'BC2CPP_MRBC_RB' => '0' }, File.join(out, 'build.log'), 'all',
            File.join(target, 'bc2cpp-self/lib/libmruby.flags.mak'))
-puts File.join(target, 'bc2cpp-self/bin/mruby')
+executable = File.join(target, 'bc2cpp-self/bin/mruby')
+# The image's inputs for scripts/bc2cpp's stale rule: what the generation fingerprint digests, the originals of the
+# sources baked into the image as bytecode (some live in the world), and the files that say how the image is built.
+index = Dir[File.join(target, '**/mruby-bc2cpp-sources/baked/index')].first or
+  abort "bc2cpp self build: no baked source index under #{target}"
+image_inputs = dependencies + Bc2cppSelfImage.baked_originals(index, tree: tree, world: world) +
+               Dir[File.join(tree, 'host-libs/*/{mrbgem.rake,build_config.rb}')] +
+               Dir[File.join(tree, 'tools/self_compile/*.rb')]
+Bc2cppSelfImage.write_stamp(out, fingerprint: fingerprint, world: world, backend: common.fetch('NFCXX_BACKEND'),
+                            cxx: compiler, mruby: executable, mrbc: mrbc, ruby: RUBY_DESCRIPTION,
+                            inputs: Bc2cppSelfImage.input_records(image_inputs))
+puts executable
