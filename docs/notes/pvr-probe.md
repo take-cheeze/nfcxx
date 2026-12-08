@@ -196,7 +196,8 @@ The cost of each kick (0.25–0.9 ms of firmware start-up measured) is studied i
 | `gles_probe.c` | OpenGL ES 3.0 + EGL; six tests (below) |
 | `vk_probe.c`, `shaders/*.comp`, `shaders/*.spv.h` | Vulkan 1.0 compute: device features, submit blocking, compute dot. The SPIR-V headers are generated and committed, so a board needs no shader compiler |
 | `vk_peak.c`, `shaders/peak.comp`, `gen_peak.sh` | Vulkan peak ALU (fp32, mediump, fp16, int32/16/8, packed 8-bit dot) and memory bandwidth (D). `gen_peak.sh` builds its SPIR-V at build time, so it needs `glslangValidator` on the build host |
-| `cl_peak.c` | OpenCL peak ALU with the 8-bit dot built-ins, loading the driver with `dlopen` (D7). `-dump` saves the program binaries |
+| `cl_peak.c` | OpenCL peak ALU with the 8-bit dot built-ins, loading the driver with `dlopen` (D7). `-dump` saves the program binaries, `-bin` runs one |
+| `cl_sem.c`, `usc_patch.py` | Learn what a patched USC instruction computes: `cl_sem` runs `a*b + c` on fixed inputs, `usc_patch.py` writes `int8_16` into its binary and into `cl_peak`'s (D8) |
 | `gles_peak.c` | GLES 3.2 fragment-shader peak ALU, highp against mediump, with `-c` chains and `-u` unroll (D) |
 | `Makefile` | `make` builds `gles_probe` and `vk_probe` into `build/pvr-probe/`; `make peak` builds the two peak probes; `make spv` regenerates the committed SPIR-V |
 
@@ -462,9 +463,59 @@ CL_INC=-I/path/to/OpenCL-Headers`; it needs no OpenCL library at link time.
 - `half8` in OpenCL reaches 33.6 G/s against 54 for Vulkan `mediump`: the OpenCL compiler pairs fewer
   fp16 operations.
 
-To see `int8_16` at its own rate, the instruction would have to be written into a compiled binary. A
-program binary (`cl_peak -dump DIR`) holds the LLVM bitcode, then a `usc64` build group with the
-compiled code.
+A program binary (`cl_peak -dump DIR`) holds the LLVM bitcode, then a `usc64` build group with the
+compiled code. D8 patches that code.
+
+### D8. The `int8_16` instruction, run by patching closed-driver binaries
+
+No compiler on the device selects `int8_16`, so it was written into the driver's own OpenCL binaries
+by hand (`tools/pvr-probe/usc_patch.py`, which checks every byte it changes).
+
+**Method:**
+- `clCreateProgramWithBinary` accepts a modified binary. There's no checksum over the code, and it runs
+  the USC code in the binary rather than recompiling the bitcode.
+- yakogl's USC decoder (`src/shaderc/online/powervr/decode.rs` and `listing.rs`, through a throwaway
+  test) finds and lists the code: 0x1945 bytes into `cl_sem`'s binary, and 0x1fa5 into `cl_peak`'s
+  i32 binary. That decoder has no op entry for `int8_16` and can't list the patched groups.
+- **The 1-byte form** (`int8_16`, Mesa `I_INT8_16`) is the size of the 1-byte `imadd32`
+  (`int32_64`), so it replaces it in place: `0xea` (`imadd32`) becomes `0xa8` (`mad_0_1`, unsigned,
+  8-bit), and the sources, destination and group stay as they are.
+- **The 3-byte `ext_sel` form** grows the group by 2 bytes. The patch:
+  - sets the header's length to 7 words;
+  - adds 2 to the forward branch that crosses the group (230 → 232);
+  - shortens the end-of-program alignment block from 4 bytes to 2, so the code keeps its size.
+- **The 2-byte `ext` form gives garbage** (the constant `0x80`), even though it fits the group's pad
+  byte. The same reshuffle with `int32_64_ext` gives the right result, so the layout is fine: the
+  hardware seems to read any extended `int8_16` as the 3-byte form.
+
+**Semantics** (`cl_sem`: `o = a*b + c` on 4096 pseudo-random inputs; each model below matches every
+output checked):
+
+| Encoding | Result |
+|---|---|
+| `add` / `mul` / `mad_0_1`, 8-bit, 1-byte form | `a.b0 + b.b0` / `a.b0 * b.b0` / `a.b0 * b.b0 + c.b0`, low 8 bits, **replicated to all four bytes** |
+| `mad_2_3` | the addend is `c.b2` |
+| the same, 16-bit format | on 16-bit elements: `a.h0 * b.h0 + c.h0`, low 16 bits, replicated to both halves |
+| `ext_sel` byte 2 `[3:2]` and `[1:0]` | select which byte (16-bit: half) of each multiplicand. Mesa names them `s1ch`/`s0ch`; which register is `a` can't be told from a commutative multiply |
+| `ext_sel` `s2ch = ehi` | the addend element moves up one (`c.b1` for `mad_0_1`) |
+| `ext_sel` `sat` | unsigned saturation with `s = 0` (`0xff*0xff` → `0xff`), signed saturation with `s = 1` |
+| signed bit, no `sat` | the same low bits as unsigned |
+
+**Throughput:** `cl_peak`'s i32 loop with all 128 `imadd32` swapped for `int8_16` runs at 15.98 G
+instructions/s, against 15.96 for `imadd32`: 16 a clock, like every integer op. Swapping in `mul8` and
+`add8` changes the output, which confirms the patched code is what runs.
+
+**What it means:**
+- `int8_16` is a **scalar** 8- or 16-bit add, multiply or multiply-add, with element selects and
+  saturation. It is not a 4-way dot product, and not 4-wide SIMD. A 4×8 dot would need 4 of them and
+  would accumulate in 8 bits, which overflows.
+- Its "ideal" int8 rate is therefore one byte-MAC per instruction at the integer rate:
+  **16 G MAC/s with an 8-bit accumulator**. The emulated packed dot gets 8–9.5 G MAC/s with a 32-bit
+  accumulator, and fp16 `mediump` gets 54 G FMA/s.
+- The fastest int8 dot on this GPU converts to fp16/fp32 (D6). `int8_16` suits saturating 8- or
+  16-bit pixel arithmetic, where it replaces an `imadd32` plus clamping.
+- Not measured: whether `int8_16` co-issues with a float op in the other main-ALU phase. The
+  closed compiler co-issues `unpck` with `fmad` in one group.
 
 ## Caveats
 

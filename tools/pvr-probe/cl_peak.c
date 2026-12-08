@@ -23,7 +23,7 @@
 FN(clGetPlatformIDs); FN(clGetDeviceIDs); FN(clGetDeviceInfo); FN(clCreateContext); FN(clCreateCommandQueueWithProperties);
 FN(clCreateProgramWithSource); FN(clBuildProgram); FN(clGetProgramBuildInfo); FN(clCreateKernel); FN(clSetKernelArg);
 FN(clCreateBuffer); FN(clEnqueueNDRangeKernel); FN(clFinish); FN(clReleaseKernel); FN(clReleaseProgram);
-FN(clGetProgramInfo);
+FN(clGetProgramInfo); FN(clCreateProgramWithBinary); FN(clEnqueueReadBuffer);
 
 static double now_us(void)
 {
@@ -99,7 +99,7 @@ static const struct var vars[] = {
 
 int main(int argc, char **argv)
 {
-	const char *lib = "/vendor/lib64/libPVROCL.so", *tests = "all", *dump = NULL;
+	const char *lib = "/vendor/lib64/libPVROCL.so", *tests = "all", *dump = NULL, *binfile = NULL;
 	size_t gsz = 1u << 18, lsz = 64;
 	unsigned k = 64, rep = 8, ch = 4;
 	for (int i = 1; i + 1 < argc; i += 2) {
@@ -111,6 +111,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-c")) ch = (unsigned)atoi(argv[i + 1]);
 		else if (!strcmp(argv[i], "-t")) tests = argv[i + 1];
 		else if (!strcmp(argv[i], "-dump")) dump = argv[i + 1];
+		else if (!strcmp(argv[i], "-bin")) binfile = argv[i + 1];
 		else {
 			printf("usage: cl_peak [-lib PATH] [-n N] [-l L] [-k K] [-u UNROLL] [-c 2|4|8] [-t NAME,...] [-dump DIR]\n");
 			return 2;
@@ -132,7 +133,7 @@ int main(int argc, char **argv)
 	LOAD(clGetPlatformIDs); LOAD(clGetDeviceIDs); LOAD(clGetDeviceInfo); LOAD(clCreateContext);
 	LOAD(clCreateCommandQueueWithProperties); LOAD(clCreateProgramWithSource); LOAD(clBuildProgram);
 	LOAD(clGetProgramBuildInfo); LOAD(clCreateKernel); LOAD(clSetKernelArg); LOAD(clCreateBuffer);
-	LOAD(clEnqueueNDRangeKernel); LOAD(clFinish); LOAD(clReleaseKernel); LOAD(clReleaseProgram); LOAD(clGetProgramInfo);
+	LOAD(clEnqueueNDRangeKernel); LOAD(clFinish); LOAD(clReleaseKernel); LOAD(clReleaseProgram); LOAD(clGetProgramInfo); LOAD(clCreateProgramWithBinary); LOAD(clEnqueueReadBuffer);
 
 	cl_platform_id plat;
 	cl_device_id dev;
@@ -174,10 +175,25 @@ int main(int argc, char **argv)
 		snprintf(tag, sizeof tag, ",%s,", v->name);
 		if (strcmp(tests, "all") && !strstr(list, tag))
 			continue;
-		cl_program prog = p_clCreateProgramWithSource(ctx, 1, &kernel_src, NULL, &err);
-		CLC(err);
+		cl_program prog;
 		char opts[256];
-		snprintf(opts, sizeof opts, "-cl-std=CL3.0 %s -DCH=%u -DREP=%u", v->def, ch, rep);
+		if (binfile) { /* -bin: a (patched) program binary of this variant instead of the source */
+			FILE *bf = fopen(binfile, "rb");
+			if (!bf) { printf("error: open %s\n", binfile); return 1; }
+			static unsigned char bbuf[1 << 20];
+			size_t blen = fread(bbuf, 1, sizeof bbuf, bf);
+			fclose(bf);
+			const unsigned char *bptr = bbuf;
+			cl_int bst = 0;
+			prog = p_clCreateProgramWithBinary(ctx, 1, &dev, &blen, &bptr, &bst, &err);
+			printf("info: binary %s (%zu bytes): create err %d status %d\n", binfile, blen, err, bst);
+			CLC(err);
+			opts[0] = 0;
+		} else {
+			prog = p_clCreateProgramWithSource(ctx, 1, &kernel_src, NULL, &err);
+			CLC(err);
+			snprintf(opts, sizeof opts, "-cl-std=CL3.0 %s -DCH=%u -DREP=%u", v->def, ch, rep);
+		}
 		if (p_clBuildProgram(prog, 1, &dev, opts, NULL, NULL) != CL_SUCCESS) {
 			static char log[16384];
 			p_clGetProgramBuildInfo(prog, dev, CL_PROGRAM_BUILD_LOG, sizeof log, log, NULL);
@@ -226,6 +242,16 @@ int main(int argc, char **argv)
 			}
 			qsort(s, 7, sizeof *s, cmpd);
 			med[kk] = s[3];
+		}
+		{ /* output checksum at the last k, to compare a patched binary with the CPU model */
+			static cl_uint ob[4 * (1 << 20)];
+			size_t on = gsz * 4 < sizeof ob / 4 ? gsz * 4 : sizeof ob / 4;
+			CLC(p_clEnqueueReadBuffer(q, out, CL_TRUE, 0, on * 4, ob, 0, NULL, NULL));
+			unsigned long long sum = 0;
+			for (size_t i = 0; i < on; i++)
+				sum = sum * 31 + ob[i];
+			printf("info: %s out[0..3] = %08x %08x %08x %08x, hash %016llx (k=%u)\n", v->name, ob[0], ob[1], ob[2],
+			       ob[3], sum, k * 2);
 		}
 		double macs = (double)v->macs * ch * rep * gsz * k;
 		printf("result: %-12s %7.2f GMAC/s  (%.0f / %.0f us at k=%u / %u)\n", v->name,
