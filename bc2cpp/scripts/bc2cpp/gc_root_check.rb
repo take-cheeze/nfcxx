@@ -873,9 +873,10 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
     end
     suite.check('BC2CPP_ELEMENT_READ_PURE=0 roots that read again', roots.call(pure_body.call(impure)))
   end
-  suite.check('a rooted element read calls bc2cpp_ary_entry_kept (KEEP_FUSE)',
-              code.match?(/bc2cpp_ary_entry_kept\(M, r\d+, 0\);/) &&
-              !code.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);\n\s*bc2cpp_keep\(M, r\d+\);/))
+  adjacent_root = /^\s*(r\d+) = bc2cpp_ary_entry\(M, r\d+, [^;\n]*\);\n\s*bc2cpp_keep\(M, \1\);/
+  suite.check('a rooted element read calls bc2cpp_ary_entry_kept, and no root is left to fuse (KEEP_FUSE)',
+              code.match?(/= bc2cpp_ary_entry_kept\(M, r\d+, /) && !code.match?(adjacent_root) &&
+              KeepFuse.apply(code) == code)
   Dir.mktmpdir('bc2cpp-gc-root-fuse') do |fuse_dir|
     ENV['BC2CPP_KEEP_FUSE'] = '0'
     begin
@@ -884,7 +885,7 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
       ENV.delete('BC2CPP_KEEP_FUSE')
     end
     suite.check('BC2CPP_KEEP_FUSE=0 roots each read on its own line',
-                unfused.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);\n\s*bc2cpp_keep\(M, r\d+\);/) &&
+                unfused.match?(adjacent_root) &&
                 !fused_names.any? { |name| unfused.include?(name) })
   end
 
