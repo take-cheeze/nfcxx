@@ -886,6 +886,81 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
   if (tag_of(mode) == MRBBC_INT && int_of(mode) == 3 && tag_of(cls) == MRBBC_CLS) add_def(&cls_of(cls)->sdefs, name, id, min, max, flags);
 }
 
+/* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
+ * flags in 14-15 of a little-endian word, then min and max as signed bytes), defined in order as how says: 0 in a class
+ * body (mrbbc_def_in_mode), 1 in a `class << self` body, 2 at the top level, 3 in a class block, 4 `def self.name` (cls is
+ * self; mode is not read). */
+void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
+  long i;
+  for (i = 0; i < n; i++, info += 4) {
+    const int w = info[0] | info[1] << 8, id = w & 0x3fff, flags = w >> 14;
+    const long min = (signed char)info[2], max = (signed char)info[3];
+    if (how == 0) mrbbc_def_in_mode(cls, names[i], id, min, max, flags, mode);
+    else if (how == 1) mrbbc_def_singleton_mode(cls, names[i], id, min, max, flags, mode);
+    else if (how == 2) mrbbc_def_mode(names[i], id, min, max, flags, mode);
+    else if (how == 3) mrbbc_def_in_block(cls, names[i], id, min, max, flags, mode);
+    else mrbbc_def_singleton(cls, names[i], id, min, max, flags);
+  }
+}
+
+/* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
+ * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
+ * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
+void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
+  for (;;) {
+    const int op = *code++;
+    MV *d = &r[code[0]];
+    long i, n;
+    switch (op) {
+      case MRBBC_LIT_END: return;
+      case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
+      case MRBBC_LIT_I8: *d = int_value((signed char)code[1]); code += 2; break;
+      case MRBBC_LIT_I32:
+        *d = int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24));
+        code += 5;
+        break;
+      case MRBBC_LIT_NIL: *d = nil_value(); code += 1; break;
+      case MRBBC_LIT_TRUE: *d = bool_value(1); code += 1; break;
+      case MRBBC_LIT_FALSE: *d = bool_value(0); code += 1; break;
+      case MRBBC_LIT_STR:
+      case MRBBC_LIT_FSTR:
+        (op == MRBBC_LIT_STR ? mrbbc_str_new : mrbbc_str_new_frozen)(d, names[code[1] | code[2] << 8], code[3] | code[4] << 8);
+        code += 5;
+        break;
+      case MRBBC_LIT_MOVE: *d = r[code[1]]; code += 2; break;
+      case MRBBC_LIT_HASH:
+        n = code[1];
+        mrbbc_hash_new(tmp, n);
+        for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &d[2 * i], &d[2 * i + 1]);
+        *d = *tmp;
+        code += 2;
+        break;
+      case MRBBC_LIT_ARRAY:
+        n = code[2];
+        mrbbc_ary_new(tmp, n);
+        for (i = 0; i < n; i++) mrbbc_ary_push(tmp, &r[code[1] + i]);
+        *d = *tmp;
+        code += 3;
+        break;
+      case MRBBC_LIT_ARYPUSH:
+        for (i = 0; i < code[1]; i++) mrbbc_ary_push(d, &d[1 + i]);
+        code += 2;
+        break;
+      case MRBBC_LIT_HASHADD:
+        for (i = 0; i < code[1]; i++) mrbbc_hash_set(d, &d[1 + 2 * i], &d[2 + 2 * i]);
+        code += 2;
+        break;
+      case MRBBC_LIT_SETCONST:
+      case MRBBC_LIT_SETCONST_OBJ:
+        if (op == MRBBC_LIT_SETCONST) mrbbc_setconst(&r[0], names[code[1] | code[2] << 8], d);
+        else mrbbc_setconst_object(names[code[1] | code[2] << 8], d);
+        code += 3;
+        break;
+      default: mrbbc_raise("RuntimeError", "a literal run with a bad opcode");
+    }
+  }
+}
+
 /* def recv.name: the singleton method of a class (MClass.sdefs) or of an ordinary object (MObj.sdefs). Another receiver is a
  * TypeError (a singleton method of a string, an array or a number is not lowered yet). */
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags) {
@@ -10835,16 +10910,18 @@ static long intern_copy(const char *name) {
 }
 
 /* The line of number id of a parameter-list data item (mrbbc_blk_shapes, mrbbc_meth_shapes: a line per block or method), or
- * NULL when there is none. */
+ * NULL when there is none. The item is mrb_lower.cpp's shape_table: the count n and n line indexes as little-endian 16-bit
+ * words, then the distinct lines. */
 static const char *shape_line(const char *shapes, long id) {
-  long k;
+  const unsigned char *u = (const unsigned char *)shapes;
+  long n, k;
   if (shapes == NULL || id < 0) return NULL;
-  for (k = 0; k < id; k++) {
-    shapes = strchr(shapes, '\n');
-    if (shapes == NULL) return NULL;
-    shapes++;
-  }
-  return *shapes == '\0' ? NULL : shapes;
+  n = u[0] | u[1] << 8;
+  if (id >= n) return NULL;
+  k = u[2 + 2 * id] | u[3 + 2 * id] << 8;
+  shapes += 2 + 2 * n;
+  while (k-- > 0) shapes = strchr(shapes, '\n') + 1;
+  return shapes;
 }
 
 /* Proc#arity, parameters and lambda?, and Method#arity and parameters, of the lowering's parameter lists (mrb_lower.cpp's
