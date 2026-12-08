@@ -129,16 +129,17 @@ jobs:
           path: build/phpfe/cache
           key: phpfe-laravel-${{ hashFiles('tools/phpfe/*', 'scripts/pathb-qbe-emit.rb', 'scripts/php-build.sh', 'scripts/setup-qbe.sh', 'scripts/setup-mruby.sh', 'scripts/mruby-tool-config.rb') }}
 
-      # The skeleton's post-create scripts write .env with an APP_KEY and migrate SQLite. The framework is pinned to the
-      # release the notes report on; the other packages take their newest releases.
+      # The skeleton's scripts write .env (before the install, as create-project runs them) and then an APP_KEY and
+      # migrate SQLite (after it: Composer 2.7 runs them even with --no-install, before vendor/ is there). The framework
+      # is pinned to the release the notes report on; the other packages take their newest releases.
       - name: Create a Laravel application
         run: |
           export COMPOSER_HOME="$RUNNER_TEMP/composer"
-          composer create-project --no-interaction --no-progress --no-install 'laravel/laravel:^13' "$RUNNER_TEMP/laravel"
+          composer create-project --no-interaction --no-progress --no-install --no-scripts 'laravel/laravel:^13' "$RUNNER_TEMP/laravel"
           cd "$RUNNER_TEMP/laravel"
+          composer run-script post-root-package-install
           composer require --no-interaction --no-update 'laravel/framework:13.45.*'
           composer install --no-interaction --no-progress
-          composer run-script post-root-package-install
           composer run-script post-create-project-cmd
 
       - name: artisan against php
