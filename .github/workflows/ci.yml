@@ -1026,6 +1026,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_hash_iteration.rb
           bundle exec ruby tests/bc2cpp/mrbbc_uv.rb
           bundle exec ruby tests/bc2cpp/mrbbc_native_kwargs.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_gem_layers.rb
           bundle exec ruby tests/bc2cpp/mrbbc_call.rb
           bundle exec ruby tests/bc2cpp/mrbbc_scripts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_hip.rb

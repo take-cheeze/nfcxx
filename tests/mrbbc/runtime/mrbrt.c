@@ -383,6 +383,7 @@ static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
 static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
+static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
 static char **host_argv;
 static MV host_args, host_streams[3];
@@ -2143,9 +2144,10 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (c == NULL) {
     MV outer_value = ptr_value(MRBBC_CLS, outer);
     check_mutable(&outer_value);
-    /* Enumerable is loaded from Ruby; the other core types remain runtime-owned. */
+    /* Enumerable is loaded from Ruby; the other core types remain runtime-owned, except the class of a gem the build leaves
+     * out (mrbgem layers), which the program defines as its own */
     if (outer == object_cls() && core_name(name) && !(native && strcmp(name, "IO") == 0) &&
-        !(is_module && strcmp(name, "Enumerable") == 0)) {
+        !(is_module && strcmp(name, "Enumerable") == 0) && !gem_const_hidden(name)) {
       char msg[256];
       snprintf(msg, sizeof msg, "reopening a core class %s is not lowered yet", name);
       mrbbc_raise("NotImplementedError", msg);
@@ -2711,6 +2713,27 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
   mrbbc_getconst(dst, name);
 }
 
+/* mrbgem layers (tools/mrbbc/mrb_gems.hpp): the classes of the gems the program's build leaves out. The lowering registers
+ * them at the start of the program (mrbbc_gem_hide_const); a constant of one the program does not define is a NameError. */
+static const char **gem_hidden_consts;
+static long gem_nhidden;
+void mrbbc_gem_hide_const(const char *name) {
+  const char **v = realloc(gem_hidden_consts, (size_t)(gem_nhidden + 1) * sizeof *v);
+  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  gem_hidden_consts = v;
+  gem_hidden_consts[gem_nhidden++] = name;
+  meth_epoch++;
+}
+static long gem_nlayers;  /* the names of mrbbc_gem_layer ("mrbgem layers" below) */
+static int gem_removed_dyn(const MV *recv, const char *name);
+static int gem_const_hidden(const char *name) {
+  long i;
+  for (i = 0; i < gem_nhidden; i++) {
+    if (strcmp(gem_hidden_consts[i], name) == 0) return 1;
+  }
+  return 0;
+}
+
 void mrbbc_getconst(MV *dst, const char *name) {
   ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
   if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
@@ -2729,6 +2752,11 @@ void mrbbc_getconst(MV *dst, const char *name) {
   }
   MClass *c = find_class(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
+  if (c == NULL && gem_const_hidden(name)) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "uninitialized constant %s", name);
+    mrbbc_raise("NameError", msg);
+  }
   if (c == NULL) c = core_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
   if (c == NULL && strcmp(name, "URI") == 0) c = uri_module_cls();
@@ -9900,7 +9928,82 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
-  return pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
+  int id = pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
+  if (id < 0 && gem_nlayers != 0 && gem_removed_dyn(recv, key)) no_method(key, recv);
+  return id;
+}
+
+/* ---- mrbgem layers ----
+ * A gem the program's build leaves out (mrbbc_lower --without-gem, --gems; tools/mrbbc/mrb_gems.hpp) takes its builtins
+ * away, although the runtime implements them. The lowering resolves each name against mruby's builtin classes and passes
+ * the receivers that lose it as " C D. " tokens: "C" an instance of the builtin class C, "D." the class D itself. A receiver
+ * whose program methods (its singleton's, its class chain's, a reopened builtin's) do not answer the name, and whose first
+ * builtin class (after the program classes it inherits from, and their included builtin modules) is a token, has no such
+ * method: NoMethodError, as mruby built without the gem. */
+static int gem_token(const char *tokens, const char *cls, int singleton) {
+  size_t n = strlen(cls);
+  const char *p = tokens;
+  while ((p = strstr(p, cls)) != NULL) {
+    if (p[-1] == ' ' && (singleton ? p[n] == '.' && p[n + 1] == ' ' : p[n] == ' ')) return 1;
+    p += n;
+  }
+  return 0;
+}
+
+static int program_class(const MClass *c) {
+  const MClass *r;
+  if (c->anon || c->is_struct || c->is_data) return 1;
+  for (r = class_registry; r != NULL; r = r->next) {
+    if (r == c) return 1;
+  }
+  return 0;
+}
+
+static int gem_removed(const MV *recv, const char *name, const char *tokens) {
+  MClass *c;
+  long i;
+  if (tag_of(recv) == MRBBC_CLS) {
+    if (find_sdef_chain(cls_of(recv), name) != NULL || find_chain(class_of_value(recv), name, NULL) != NULL) return 0;
+    for (c = cls_of(recv); c != NULL; c = c->super) {
+      if (!program_class(c)) return gem_token(tokens, c->name, 1);
+    }
+    return gem_token(tokens, "Module", 0);  /* a program module: Module's instance methods */
+  }
+  if (tag_of(recv) == MRBBC_OBJ && find_obj_sdef(recv, name) != NULL) return 0;
+  c = class_of_value(recv);
+  if (c == NULL || find_chain(c, name, NULL) != NULL) return 0;
+  for (; c != NULL; c = c->super) {
+    if (!program_class(c)) return gem_token(tokens, c->name, 0);
+    for (i = 0; i < c->ninc; i++) {
+      if (!program_class(c->incs[i]) && gem_token(tokens, c->incs[i]->name, 0)) return 1;
+    }
+  }
+  return 0;
+}
+
+/* a send site of a name some removed gem defines */
+void mrbbc_gem_guard(const MV *recv, const char *name, const char *tokens) {
+  if (gem_removed(recv, name, tokens)) no_method(name, recv);
+}
+
+/* The names of the program's symbols that removed gems define, with their tokens, registered at the start of the program:
+ * a dynamic send (mrbbc_find_dyn) and respond_to? of one check them as a send site does. */
+typedef struct GemLayer { const char *name, *tokens; } GemLayer;
+static GemLayer *gem_layers;
+static long gem_nlayers;
+void mrbbc_gem_layer(const char *name, const char *tokens) {
+  GemLayer *v = realloc(gem_layers, (size_t)(gem_nlayers + 1) * sizeof *v);
+  if (v == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  gem_layers = v;
+  gem_layers[gem_nlayers].name = name;
+  gem_layers[gem_nlayers++].tokens = tokens;
+}
+static int gem_removed_dyn(const MV *recv, const char *name) {
+  long i;
+  for (i = 0; i < gem_nlayers; i++) {
+    if (strcmp(gem_layers[i].name, name) == 0) return gem_removed(recv, name, gem_layers[i].tokens);
+  }
+  return 0;
 }
 
 /* The call of a name that no program method of the receiver answers and no builtin the lowering runs: a top-level def
@@ -10457,6 +10560,8 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     }
     if (ans) {
       /* found */
+    } else if (gem_nlayers != 0 && gem_removed_dyn(&roots[0], key)) {
+      /* a builtin of a gem the build leaves out: false */
     } else if (find_chain(from, "respond_to_missing?", &where) != NULL)
       mrbbc_raise("NotImplementedError", "respond_to? with respond_to_missing? is not lowered yet");
     else if (strcmp(key, "size") == 0) {
