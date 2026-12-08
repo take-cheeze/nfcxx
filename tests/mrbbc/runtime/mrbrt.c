@@ -604,7 +604,16 @@ static void raw_free(void *p, unsigned block) {
  * list. A malloc and a free per object were a quarter of the time of an allocating program (scripts/pathb-ir-opt.rb, see
  * docs/notes/mrbbc-pathb-speed.md). The bigger ones are malloc's (block 0). */
 #define POOL_SMALL 512
-#define POOL_CHUNK ((size_t)64 * 1024)
+/* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
+ * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
+#ifndef MRBBC_POOL_CHUNK
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_POOL_CHUNK ((size_t)64 * 1024)
+#else
+#define MRBBC_POOL_CHUNK ((size_t)4 * 1024)
+#endif
+#endif
+#define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
 static void *pool_free[POOL_SMALL / 16 + 1];
 static char *pool_next, *pool_end;
 
