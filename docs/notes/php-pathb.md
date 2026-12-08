@@ -213,6 +213,10 @@ from `composer.json` and `vendor/composer/installed.json`:
   their code includes by path (translation tables, Carbon's `lazy/`, resources), except those under a directory of
   tests, fixtures, docs, examples or benchmarks, which are not compiled at all.
 
+No file under a hidden directory is compiled: `.git`, and the development tools packages keep with their own
+dependencies (phpunit's `tools/.php-scoper/vendor`, the sebastian/* packages' `tools/.phpstan/vendor`: about 4000 files
+in a Laravel 13 application, which no code includes).
+
 The entry is the file named on the command line, else the first `bin` of `composer.json` (a script without the `.php`
 extension is fine). `--composer` implies `--defer-missing`, since packages call the functions of extensions they test
 for with `function_exists`; it combines with `--root`, `--skip-refused` and `--php-strict-types` (a package's files

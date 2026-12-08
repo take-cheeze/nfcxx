@@ -94,7 +94,7 @@ done
 # composer/: a Composer project, installed in $work (path repositories, packagist off), built as php-build.sh --composer
 # builds it, then by the driver with an authoritative classmap. The packages' files outside their autoload paths that the
 # front end refuses are left out (build.php, classes/Excluded), and so is an autoloaded file php cannot parse
-# (src/bootstrap85.php); their tests/ are not compiled at all.
+# (src/bootstrap85.php); their tests/ and hidden directories (tools/.phpstan) are not compiled at all.
 nc=0
 if command -v composer > /dev/null 2>&1; then
   cw=$work/composer
@@ -118,7 +118,7 @@ if command -v composer > /dev/null 2>&1; then
       fi
       if ! grep -q "skipped $cw/app/vendor/phpfe-test/greet/build.php: refused" "$cw/$mode.err" ||
         ! grep -q "skipped $cw/app/vendor/phpfe-test/greet/src/bootstrap85.php: syntax error" "$cw/$mode.err" ||
-        grep -q '/tests/' "$cw/$mode.err"; then
+        grep -q -e '/tests/' -e '/\.phpstan/' "$cw/$mode.err"; then
         echo "FAIL composer $mode: the packages' other files: $(head -3 "$cw/$mode.err")"
         fail=1
       fi
