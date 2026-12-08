@@ -423,7 +423,7 @@ too.
 
 ## Outbound HTTP
 
-The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, response header and body callbacks, redirects, request headers, binary string POST bodies, TLS certificate verification, and selected transfer information. Easy handles can be reset for reuse. `curl_version()` reports the linked libcurl version and the runtime's HTTP and HTTPS protocols. A handle can restrict initial requests and redirects to either protocol using the string or bitmask options. The loopback differential test is `tests/phpfe/curl.sh`.
+The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, response header and body callbacks, transfer progress callbacks with cancellation, redirects, request headers, binary string POST bodies, TLS certificate verification, and selected transfer information. Easy handles can be reset for reuse. `curl_version()` reports the linked libcurl version and the runtime's HTTP and HTTPS protocols. A handle can restrict initial requests and redirects to either protocol using the string or bitmask options. The loopback differential test is `tests/phpfe/curl.sh`.
 
 ## Known differences
 

@@ -89,3 +89,46 @@ curl_setopt($callbacks, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
 var_dump(curl_exec($callbacks));
 curl_setopt($callbacks, CURLOPT_PROTOCOLS, CURLPROTO_HTTP);
 var_dump(curl_exec($callbacks), curl_errno($callbacks) === CURLE_UNSUPPORTED_PROTOCOL);
+
+$progress = curl_init($base . '/data');
+$complete = false;
+curl_setopt_array($progress, [
+    CURLOPT_CAINFO => $ca,
+    CURLOPT_PROXY => '',
+    CURLOPT_TIMEOUT => 5,
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_PROGRESSFUNCTION => function (CurlHandle $current, int $total, int $received, int $sendTotal, int $sent)
+        use ($progress, &$complete): int {
+        $complete = $complete || ($current === $progress && $total === 9 && $received === 9 && $sendTotal === 0 && $sent === 0);
+        return 0;
+    },
+]);
+var_dump(curl_exec($progress), $complete);
+curl_setopt($progress, CURLOPT_NOPROGRESS, false);
+var_dump(curl_exec($progress), $complete);
+curl_setopt($progress, CURLOPT_XFERINFOFUNCTION, fn ($current, $total, $received, $sendTotal, $sent) => -1);
+var_dump(curl_exec($progress), curl_errno($progress) === CURLE_ABORTED_BY_CALLBACK);
+curl_setopt($progress, CURLOPT_XFERINFOFUNCTION, function () {
+    throw new RuntimeException('progress handler failed');
+});
+try {
+    curl_exec($progress);
+} catch (RuntimeException $error) {
+    echo $error->getMessage(), "\n";
+}
+curl_setopt($progress, CURLOPT_NOPROGRESS, true);
+var_dump(curl_exec($progress), curl_errno($progress));
+
+$uploaded = false;
+curl_setopt_array($progress, [
+    CURLOPT_URL => $base . '/echo',
+    CURLOPT_POSTFIELDS => "a\x00b",
+    CURLOPT_HTTPHEADER => ['X-Curl-Test: yes'],
+    CURLOPT_NOPROGRESS => false,
+    CURLOPT_XFERINFOFUNCTION => function (CurlHandle $current, int $total, int $received, int $sendTotal, int $sent)
+        use (&$uploaded): int {
+        $uploaded = $uploaded || ($sendTotal === 3 && $sent === 3);
+        return 0;
+    },
+]);
+var_dump(bin2hex(curl_exec($progress)), $uploaded);

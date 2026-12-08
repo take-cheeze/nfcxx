@@ -7,6 +7,7 @@ typedef struct {
   int return_transfer;
   int active;
   PV header_callback, write_callback;
+  PV progress_callback, xferinfo_callback;
   CURLcode error;
   char error_text[CURL_ERROR_SIZE];
 } PHPCurl;
@@ -17,7 +18,7 @@ typedef struct {
   Buf body;
 } PHPCurlTransfer;
 
-static size_t php_curl_invoke(PHPCurlTransfer *transfer, const PV *callback, char *data, size_t n) {
+static int64_t php_curl_invoke(PHPCurlTransfer *transfer, const PV *callback, PV *args, int nargs) {
   if (transfer->exception.tag != PHP_UNDEF) return 0;
   if (setjmp(*(jmp_buf *)phprt_try_push()) != 0) {
     phprt_exc_take(&transfer->exception);
@@ -27,26 +28,45 @@ static size_t php_curl_invoke(PHPCurlTransfer *transfer, const PV *callback, cha
     fatalf("Error", "Invalid callback , no array or string given");
   PCall call;
   phprt_resolve_callable(&call, callback);
-  PV args[2] = {transfer->handle, {0}}, result = {0};
-  set_pstr(&args[1], new_str(data, n));
-  phprt_call(&call, &result, args, 2);
-  size_t consumed = (size_t)get_long(&result);
+  PV result = {0};
+  phprt_call(&call, &result, args, nargs);
+  int64_t value = get_long(&result);
   phprt_try_pop();
-  return consumed;
+  return value;
+}
+
+static size_t php_curl_response(PHPCurlTransfer *transfer, const PV *callback, const char *data, size_t n) {
+  PV args[2] = {transfer->handle, {0}};
+  set_pstr(&args[1], new_str(data, n));
+  return (size_t)php_curl_invoke(transfer, callback, args, 2);
 }
 
 static size_t php_curl_write(char *data, size_t size, size_t count, void *opaque) {
   PHPCurlTransfer *transfer = opaque;
   size_t n = size * count;
   if (transfer->curl->write_callback.tag != PHP_UNDEF)
-    return php_curl_invoke(transfer, &transfer->curl->write_callback, data, n);
+    return php_curl_response(transfer, &transfer->curl->write_callback, data, n);
   buf_put(&transfer->body, data, n);
   return n;
 }
 
 static size_t php_curl_header(char *data, size_t size, size_t count, void *opaque) {
   PHPCurlTransfer *transfer = opaque;
-  return php_curl_invoke(transfer, &transfer->curl->header_callback, data, size * count);
+  return php_curl_response(transfer, &transfer->curl->header_callback, data, size * count);
+}
+
+static int php_curl_progress(void *opaque, curl_off_t download_total, curl_off_t downloaded,
+                             curl_off_t upload_total, curl_off_t uploaded) {
+  PHPCurlTransfer *transfer = opaque;
+  PHPCurl *c = transfer->curl;
+  const PV *callback = c->xferinfo_callback.tag != PHP_UNDEF ? &c->xferinfo_callback : &c->progress_callback;
+  PV args[5] = {transfer->handle};
+  set_long(&args[1], download_total);
+  set_long(&args[2], downloaded);
+  set_long(&args[3], upload_total);
+  set_long(&args[4], uploaded);
+  int64_t result = php_curl_invoke(transfer, callback, args, 5);
+  return result != 0 || transfer->exception.tag != PHP_UNDEF;
 }
 
 static void php_curl_defaults(PHPCurl *c) {
@@ -87,6 +107,8 @@ static void php_curl_version(PV *out) {
 
 /* These PHP option IDs survive libcurl's deprecation of the bitmask API. */
 enum { PHP_CURL_PROTOCOLS_MASK = 181, PHP_CURL_REDIR_PROTOCOLS_MASK = 182 };
+/* Translate the older progress option to libcurl's current integer-counter API. */
+enum { PHP_CURL_PROGRESSFUNCTION = 20056 };
 
 /* Translate both PHP protocol option forms without broadening the HTTP(S) transport. */
 static CURLcode php_curl_protocols(PHPCurl *c, int64_t option, const PV *value) {
@@ -129,6 +151,12 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
       c->write_callback = pv_copy(value);
       c->return_transfer = 0;
       return CURLE_OK;
+    case PHP_CURL_PROGRESSFUNCTION:
+      c->progress_callback = pv_copy(value);
+      return CURLE_OK;
+    case CURLOPT_XFERINFOFUNCTION:
+      c->xferinfo_callback = pv_copy(value);
+      return CURLE_OK;
     case PHP_CURL_PROTOCOLS_MASK:
     case PHP_CURL_REDIR_PROTOCOLS_MASK:
     case CURLOPT_PROTOCOLS_STR:
@@ -164,6 +192,7 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
     case CURLOPT_FAILONERROR:
     case CURLOPT_SSL_VERIFYPEER:
     case CURLOPT_NOSIGNAL:
+    case CURLOPT_NOPROGRESS:
     case CURLOPT_VERBOSE:
       return curl_easy_setopt(c->easy, (CURLoption)option, (long)phprt_truthy(value));
     case CURLOPT_POSTFIELDS: {
@@ -290,6 +319,10 @@ static int curl_builtin(PV *r, PV *args, int nargs) {
       curl_easy_setopt(c->easy, CURLOPT_HEADERFUNCTION, php_curl_header);
       curl_easy_setopt(c->easy, CURLOPT_HEADERDATA, &transfer);
     }
+    if (c->progress_callback.tag != PHP_UNDEF || c->xferinfo_callback.tag != PHP_UNDEF) {
+      curl_easy_setopt(c->easy, CURLOPT_XFERINFOFUNCTION, php_curl_progress);
+      curl_easy_setopt(c->easy, CURLOPT_XFERINFODATA, &transfer);
+    }
     c->active = 1;
     c->error = curl_easy_perform(c->easy);
     c->active = 0;
@@ -297,6 +330,8 @@ static int curl_builtin(PV *r, PV *args, int nargs) {
     curl_easy_setopt(c->easy, CURLOPT_HEADERDATA, NULL);
     curl_easy_setopt(c->easy, CURLOPT_WRITEFUNCTION, NULL);
     curl_easy_setopt(c->easy, CURLOPT_WRITEDATA, NULL);
+    curl_easy_setopt(c->easy, CURLOPT_XFERINFOFUNCTION, NULL);
+    curl_easy_setopt(c->easy, CURLOPT_XFERINFODATA, NULL);
     Buf body = transfer.body;
     if (transfer.exception.tag != PHP_UNDEF) {
       free(body.p);
