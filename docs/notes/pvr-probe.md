@@ -522,6 +522,49 @@ instructions/s, against 15.96 for `imadd32`: 16 a clock, like every integer op. 
 operations instead of 48 (A2's table). It also lists `int8_16` with the semantics above, but nothing
 selects it. That patch hasn't run on a board.
 
+### D9. Compute shaders from Mesa's compiler (`tools/pvr-probe/pco-cs`)
+
+yakogl's compiler has no compute stage. Mesa's has one since 26.2 (25.2's driver stopped at
+`unreachable("finishme: compute support")`), and Mesa 26.2 lists the A733's core: `bxm-4-64.h`, BVNC
+36.56.104.183. `pco_cs` runs pco on a SPIR-V compute shader, the way `pvr_compute_pipeline_compile()` in
+`pvr_arch_pipeline.c` does, and prints the USC code and where it expects its inputs. It was built against
+Mesa 26.2.4 (Ubuntu 26.04's source package) and run on the host. Nothing it made has run on a board.
+
+Where a compute program's inputs are (`pvr_alloc_cs_sysvals`, `pvr_alloc_cs_shmem`,
+`pvr_setup_descriptors`):
+
+- `gl_LocalInvocationIndex`: a vertex-input register (`vi0`), written by the PDS compute program.
+- `gl_WorkGroupID` and `gl_NumWorkGroups`: coefficient registers (`cf0..2`, then the next three).
+  `gl_GlobalInvocationID` is computed from these and the workgroup size.
+- Shared memory: coefficient registers after those, or memory (its address in two shared registers) when
+  it would take more than a threshold of the coefficient store.
+- Descriptors: shared registers from `sh0`, 4 dwords per buffer (address, size, offset). Push constants
+  follow them, and then 3 registers of spill information, which the driver always reserves.
+
+Results for the three examples in `tools/pvr-probe/pco-cs/examples`:
+
+| Shader | USC bytes | temps | coefficient registers | shared registers |
+| --- | --- | --- | --- | --- |
+| `saxpy.comp` | 376 | 6 | 3 | 13 |
+| `u8dot.comp` | 608 | 7 | 3 | 15 |
+| `reduce.comp` (64 floats of shared memory) | 3528 | 6 | 287 | 11 |
+
+- **BXM and BXS give the same bytes.** All three come out byte for byte the same for the BXS-4-64. For
+  these shaders, the two cores' differences in the device info don't reach the code.
+- **yakogl's decoder reads all of it.** It reads every group of all three programs. So the A733 runs the
+  instruction set yakogl encodes, and Mesa's compute code can be listed and spliced with the same tools
+  as the closed driver's.
+- **The packed byte dot is no better in Mesa.** `u8dot.comp`'s dot (`unpack8` and four products) has 8
+  `imadd32` groups (one of them computes the global invocation ID, as the only one in `saxpy.comp`
+  does), 8 `msk_bbyp0s1`/`logical`/`shift` groups (byte extracts) and 2 `bbyp0bm`/`shift` groups. Like yakogl
+  before the `yakogl-upstream` patch, nothing is `int8_16`.
+- **`reduce.comp` reserves 4× the shared memory it needs.** Its shared memory is 71 dwords at `cf3`
+  (the 64-float array and 7 dwords pco adds; one is the barrier's counter, `pco_nir_sync.c`), but its coefficient count is 3 + 284, not
+  3 + 71. `pvr_alloc_cs_shmem` adds `shared_size`, which is in bytes, to `common.coeffs`, which counts
+  registers, and only then shifts the size down to dwords. The program uses 71; the other 213 are
+  reserved for nothing. That limits how many workgroups fit in the coefficient store at once. It is
+  read from Mesa 26.2.4's source and this output, not measured.
+
 ## Caveats
 
 - **Version mismatch:** Mesa 25.2.8 is older than the 26.2.1 that yakogl ports. A3's "no `iadd`/`imul`"
