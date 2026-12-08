@@ -1,0 +1,1 @@
+bc2cpp: under IMPLICIT_STATE, a registered wrapper that only reads its `o` arguments and calls a method body that other code also calls directly becomes a tail call of one shared entry per argument count, which takes the body by address (SHARED_ENTRY; `BC2CPP_SHARED_ENTRY=0` keeps every wrapper).

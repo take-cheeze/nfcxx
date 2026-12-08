@@ -251,6 +251,7 @@ require_relative 'codegen_respond_to_fold'
 require_relative 'owner_call_direct'
 require_relative 'codegen_multi_return'
 require_relative 'callee_arena'
+require_relative 'entry_glue'
 require_relative 'loop_arena'
 require_relative 'codegen_literal_minmax'
 # Last: its compile_insn wrapper reads the text every other wrapper settled on.
@@ -2231,7 +2232,7 @@ BC2CPP_MAIN = lambda do
   puts "#ifndef BC2CPP_SYM_NAMES\n#define BC2CPP_SYM_NAMES #{SymbolCache.sym_tables? ? 1 : 0}\n#endif"
   puts NativeFrameUse.cpp_source(StaticDispatchLists.current(required: false).frame_free,
                                  ram: StaticDispatchLists.current(required: false).frame_free_ram)
-  puts <<~'CPP'
+  puts <<~'CPP'.sub("// ENTRY_GLUE_CFUNC_RESULT\n") { EntryGlue.cfunc_result_runtime + EntryGlue.args_runtime }
     struct Bc2cppVmMark { struct mrb_jmpbuf* jmp; ptrdiff_t ci_index; };
     static inline Bc2cppVmMark bc2cpp_vm_mark(mrb_state* M) {
       return { M->jmp, M->c->ci - M->c->cibase };
@@ -2323,26 +2324,7 @@ BC2CPP_MAIN = lambda do
     // steps would free the result of an unrelated cfunc. So a grown arena is dropped to the entry index and shrunk to its
     // floor here, with the result rooted in a global meanwhile; the VM's epilogue then has nothing left to realloc.
     // The global is cleared once the reallocs are done, or it would keep the last such result alive for good.
-    struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };
-    [[maybe_unused]] static inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) {
-    #ifndef MRB_GC_FIXED_ARENA
-      if (mrb_unlikely(e.M->gc.arena_capa > MRB_GC_ARENA_SIZE)) {
-        mrb_state* M = e.M;
-        mrb_sym root = mrb_intern_lit(M, "$__bc2cpp_result");
-        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, e.v);
-        mrb_gc* gc = &M->gc;
-        gc->arena_idx = e.ai;
-        while (gc->arena_capa > MRB_GC_ARENA_SIZE && e.ai < gc->arena_capa / 4) {
-          int capa = gc->arena_capa / 4;
-          if (capa < MRB_GC_ARENA_SIZE) capa = MRB_GC_ARENA_SIZE;
-          gc->arena = (struct RBasic**)mrb_realloc(M, gc->arena, sizeof(struct RBasic*) * capa);
-          gc->arena_capa = capa;
-        }
-        if (!mrb_immediate_p(e.v)) mrb_gv_set(M, root, mrb_nil_value());
-      }
-    #endif
-      return e.v;
-    }
+    // ENTRY_GLUE_CFUNC_RESULT
     // STEP_KEYWORDS: the same check for a method that takes keywords, whose keyword Hash is never a positional argument.
     // vm.c argnum_error counts a lone keyword Hash as the one argument given.
     static inline void bc2cpp_check_argc_kw(mrb_state* M, mrb_int min, mrb_int max) {
@@ -3054,6 +3036,7 @@ BC2CPP_MAIN = lambda do
       return h;
     }
   CPP
+  print SharedEntry.runtime if SharedEntry.on?
   # IO_PUTS_MODEL: one shared body for every explicit-receiver `puts`, so the
   # by-name fallback exists once instead of once per site.
   puts <<~'IO_PUTS'

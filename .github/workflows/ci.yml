@@ -782,13 +782,16 @@ jobs:
             # tests/pathb-qbe/cases/gaps_regex.cpp takes about 275 s to compile on a developer machine, so it
             # ran into the default 300 s Path B limit on the CI runner. The limit is raised for this step only.
             run: NFCXX_PATHB_TIMEOUT=900 SAFEPTR_SWEEP=1 tests/safeptr/run.sh
-          - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V)
+          - name: SYCL on WebGPU, Vulkan and Shokado (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan and Shokado's SPIR-V), and uop WGSL
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
               scripts/setup-shokado.sh
               [ -d "$HOME/.local/share/pw/node_modules/playwright" ] || npm install --prefix "$HOME/.local/share/pw" playwright
               "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
               NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
+              # The uop WGSL cases on the same Chromium (SwiftShader); it needs no Path B, only this browser.
+              NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" UOP_WGSL_RUNNER=playwright UOP_WGSL_REQUIRE=1 \
+                tests/uop/wgsl/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -983,10 +986,12 @@ jobs:
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
-          - name: runtime and lowering (value 4)
+          # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
+          # parts"); the other legs with the one object
+          - name: runtime and lowering (value 4, separate gem parts)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
-              MRBBC_VALUE=4 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |
@@ -1142,6 +1147,9 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_utils.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_onpdiff.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_more.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_lookup.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_segmenter.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb

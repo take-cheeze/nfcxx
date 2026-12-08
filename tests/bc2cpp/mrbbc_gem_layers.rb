@@ -6,7 +6,9 @@
 # (BC2CPP_MRBBC_WITHOUT_GEMS: without.txt), and with mruby-print only (BC2CPP_MRBBC_GEMS: print_only.txt), in every value
 # layout, under GC stress; and own_math.rb, whose own Math replaces mruby-math's. Also: with every gem the IR has no
 # guard; --list-gems takes a removed gem's dependents out and adds a kept gem's dependencies; an unknown gem is a usage
-# error; and tools/mrbbc/mrbbc_gem_layers.inc is what gen_gem_layers.rb makes of 3rd/mruby (when it is checked out).
+# error; and tools/mrbbc/mrbbc_gem_layers.inc is what gen_gem_layers.rb makes of 3rd/mruby (when it is checked out). The full
+# build links the runtime as one object; the others link mrbrt.c and its gem parts compiled apart (-DMRBBC_SEPARATE_GEMS=1)
+# without the parts of their removed gems (print_only: none of them), as the script-world builder does.
 require 'open3'
 require 'rbconfig'
 require 'shellwords'
@@ -65,9 +67,19 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
            .to_h { |key| [key, nil] }
   env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => File.join(work, 'no-world'), 'OUT_DIR' => work,
              'OUT_SYMBOL' => 'app', 'BC2CPP_MRBBC_LOWER' => lower)
+  gem_args = {
+    'full' => [], 'without' => %w[--without-gem=string-ext --without-gem=sprintf --without-gem=mruby-math],
+    'print_only' => %w[--gems=print]
+  }
+  gem_args['own_math'] = gem_args['without']
+  removed = gem_args.transform_values { |args| MrbbcRuntimeCache.removed_gems(lower, args) }
+  check.call((MrbbcRuntimeCache::GEM_PARTS.keys - removed['print_only']).empty?,
+             "--gems=print keeps a gem part of the runtime: #{removed['print_only'].inspect}")
   %w[8 4 16].each do |value|
-    runtime = MrbbcRuntimeCache.object(cc, 'mrbrt.c', ['-std=c99', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1',
-                                                      '-DMRBBC_GC_THRESHOLD=1', *extra, "-I#{onig_inc}"])
+    cflags = ['-std=c99', '-w', "-DMRBBC_VALUE=#{value}", '-DMRBBC_GC_CONSERVATIVE=1', '-DMRBBC_GC_THRESHOLD=1', *extra,
+              "-I#{onig_inc}"]
+    runtime = { 'full' => [MrbbcRuntimeCache.object(cc, 'mrbrt.c', cflags)] }
+    builds.each_key { |name| runtime[name] ||= MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed[name]) }
     driver = File.join(work, "driver#{value}.o")
     run.call(cc, '-std=c99', '-w', "-DMRBBC_VALUE=#{value}", *extra, '-c', File.join(rt, 'driver.c'), '-o', driver)
     builds.each do |name, (program, gems, expected)|
@@ -78,7 +90,7 @@ Dir.mktmpdir('mrbbc-gem-layers') do |work|
       File.write("#{base}.ir", ir)
       File.write("#{base}.ssa", run.call(RbConfig.ruby, File.join(root, 'scripts/pathb-qbe-emit.rb'), "#{base}.ir"))
       File.write("#{base}.s", run.call(qbe, "#{base}.ssa"))
-      run.call(cc, "#{base}.s", runtime, driver, onig_lib, *extra, '-lm', '-o', base)
+      run.call(cc, "#{base}.s", *runtime[name], driver, onig_lib, *extra, '-lm', '-o', base)
       out = run.call(base)
       want = expected || File.read(File.join(dir, "#{name}.txt"))
       # the driver prints the program's value (nil) last

@@ -50,6 +50,7 @@ module Bc2cppBackend
     pointer = nil
     emit = 'ir'
     no_ic = false
+    shared_dispatch = false
     sources = []
     exports = []
     cli_natives = []
@@ -90,6 +91,8 @@ module Bc2cppBackend
         cli_natives << name
       elsif arg == '--mrbbc-no-ic'
         no_ic = true
+      elsif arg == '--mrbbc-shared-dispatch'
+        shared_dispatch = true
       elsif arg.start_with?('-')
         raise Error, "the mrbbc backend does not accept #{arg}"
       else
@@ -127,6 +130,7 @@ module Bc2cppBackend
     lower_args = ["--value=#{value}"]
     lower_args << "--pointer=#{pointer}" if pointer
     lower_args << '--no-ic' if no_ic
+    lower_args << '--shared-dispatch' if shared_dispatch
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })
     # mrbgem layers (docs/notes/mrbbc-pathb.md): BC2CPP_MRBBC_GEMS=gem,gem the build's gems (set, even empty: only those and

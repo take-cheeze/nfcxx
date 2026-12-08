@@ -29,6 +29,12 @@ module ScriptWorldMrbbcBuild
     capture(cc, *cflags, '-MM', *sources).gsub("\\\n", ' ').split.reject { |word| word.end_with?(':') }.uniq
   end
 
+  # The lowerer's arguments of the gems of the build, as bc2cpp's mrbbc backend passes them (backend.rb).
+  def self.gem_args
+    args = ENV.key?('BC2CPP_MRBBC_GEMS') ? ["--gems=#{ENV['BC2CPP_MRBBC_GEMS']}"] : []
+    args + ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" }
+  end
+
   # inputs: an Array, or nil. When given, the build appends every file it read to it: the Ruby files its Ruby steps loaded
   # (bc2cpp, pathb-qbe-emit.rb), the runtime's C files, the QBE and lowerer executables and the Onigmo archive
   # (scripts/setup-mrbbc-scripts.rb writes them into the helper's stamp).
@@ -55,6 +61,8 @@ module ScriptWorldMrbbcBuild
                .to_h { |key| [key, nil] }
       env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                  'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
+      # the build's gems reach the lowering, as they choose the runtime's gem parts below (gem_args)
+      env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
       # the Ruby steps list the files they load (record_features.rb) when the caller wants the inputs
       features = File.join(dir, 'features')
       record = inputs ? ['-r', File.join(__dir__, 'record_features.rb')] : []
@@ -73,9 +81,12 @@ module ScriptWorldMrbbcBuild
       cc = ENV.fetch('CC', 'cc')
       cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
                 *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
-      # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program.
+      # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program,
+      # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without
+      # the gem (BC2CPP_MRBBC_GEMS, BC2CPP_MRBBC_WITHOUT_GEMS) links without it.
       objects = begin
-        %w[mrbrt.c mrbrt_uv.c].map { |source| MrbbcRuntimeCache.object(cc, source, cflags) }
+        removed = MrbbcRuntimeCache.removed_gems(lower, gem_args)
+        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags)]
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end

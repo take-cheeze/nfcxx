@@ -1,0 +1,1 @@
+bc2cpp: a compiled method's registered wrapper is smaller: its exit passes the result, state and entry arena index to `bc2cpp_cfunc_result` in registers, and an all-`o` argument list is read by one shared `bc2cpp_args_o` (the same `mrb_get_args` call) instead of its own (ENTRY_GLUE; `BC2CPP_ENTRY_GLUE=0` keeps the old forms).

@@ -197,6 +197,32 @@ membership is the fork's (send is mruby-metaprog's there), and a blockless Enume
 mruby-print only, and a program with its own Math in place of mruby-math's, in the three value layouts under GC stress; the dependency closure of `--list-gems`; and, when `3rd/mruby`
 is checked out, that the generated table is current).
 
+#### The runtime's gem parts
+
+The builtins of four gems are files of their own next to `mrbrt.c`: `mrbrt_gem_complex.c` (mruby-complex),
+`mrbrt_gem_time.c` (mruby-time), `mrbrt_gem_random.c` (mruby-random: Random, Kernel#rand and srand, Array#shuffle and
+sample) and `mrbrt_gem_enum_lazy.c` (mruby-enum-lazy). What the parts share (the object types, the value accessors and the
+prototypes of the functions one part calls in another) is `mrbrt_internal.h`. There are two ways to build them:
+
+- By default `mrbrt.c` `#include`s each part where its section was, and the runtime is one object with every function
+  static, as before: every build command that compiles `mrbrt.c` alone still works.
+- With `-DMRBBC_SEPARATE_GEMS=1`, `mrbrt.c` and each part are compiled apart and linked together. A function the parts share
+  is `RT_SHARED` (static in one unit; external with hidden visibility when they are apart) and a shared variable
+  `RT_STATE`. `mrbrt.c` has weak stand-ins for the functions it calls in a part, so a build may leave out the part of a gem
+  it removes. A predicate answers no (nothing is a Time class or a Lazy); the others raise NotImplementedError naming the
+  gem. Without the gem nothing reaches them: no value of the gem exists, its classes are hidden (`mrbbc_gem_hide_const`),
+  and the guard of each send site of its methods raises NoMethodError first. eql?, Process.clock_gettime and
+  File::Stat#ctime, which reach the runtime through `mrbbc_time_send`, are `mrbrt.c`'s and work without mruby-time.
+
+The object cache (`bc2cpp/tools/script_world/mrbbc_runtime_cache.rb`) keys an object by its source and the files that
+source `#include`s with quotes, transitively, not by the whole runtime directory. `MrbbcRuntimeCache.runtime_objects(cc,
+flags, removed:)` gives the separate objects without the parts of the removed gems, and `removed_gems(lower, args)` reads
+them from `mrbbc_lower --list-gems`. The script-world builder (`mrbbc_build.rb`) passes `BC2CPP_MRBBC_GEMS` and
+`BC2CPP_MRBBC_WITHOUT_GEMS` on to the lowering and links that way. As a result, an edit to one part recompiles that part's object only,
+and a build without the gem never compiles or links its part. An edit to `mrbrt.c` or a shared header still recompiles
+everything. `tests/bc2cpp/mrbbc_gem_layers.rb` links its builds that remove gems from the separate objects (mruby-print
+only: no part at all).
+
 ### rpg-maker-clone census
 
 `bundle exec ruby tests/bc2cpp/mrbbc_rpg_census.rb [--max-refusals N] [--natives] [--refusals] [--require-world]` lowers the
@@ -792,7 +818,9 @@ layouts with default/stress GC. They needed:
   character raises NotImplementedError rather than being left unmapped (`str_case_options.rb`, `rterr/str_case_option_*`).
   The case mappings without an option stay ASCII-only, as the pinned mruby's are, so TextCleaner's inputs change case only
   in ASCII letters and in U+0130/U+0131.
-Unicode case mapping in general, Enumerators, and the Rails-dependent `Slug`, `Enum` and `ImageSizer` remain outside.
+Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer` and `Slug` are
+compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb` with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`);
+`Enum`, a subclass of Hash, remains outside.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated

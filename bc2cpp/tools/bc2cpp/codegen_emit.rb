@@ -965,7 +965,7 @@ class CodeGen
     syms = flat && paths.flatten.map { |seg| SymbolCache.sym_expr(seg) }
     syms = nil unless syms&.all?
     if syms
-      out << "static const mrb_sym bc2cpp_instance_tt_paths[] = {\n"
+      out << "static const #{SymbolCache.path_sym_type} bc2cpp_instance_tt_paths[] = {\n"
       paths.each { |segments| out << "  #{(segments.map { |seg| SymbolCache.sym_expr(seg) } + ['0']).join(', ')},\n" }
       out << "  0,\n};\n"
     elsif flat
@@ -974,6 +974,7 @@ class CodeGen
       out << "  nullptr,\n};\n"
     end
     out << "static void bc2cpp_set_instance_tts(mrb_state* M) {\n"
+    out << "  #{SymbolCache::PATH_SYM16_BOUND}\n" if syms && SymbolCache.path_sym_type == 'uint16_t'
     unless flat
       out << "  static const char* const paths[][6] = {\n"
       paths.each { |segments| out << "    { #{(segments.map { |seg| "\"#{seg}\"" } + ['nullptr']).join(', ')} },\n" }
@@ -984,7 +985,7 @@ class CodeGen
                     struct RClass* found_classes[#{[paths.size, 1].max}];
                     Bc2cppInstanceTtRoots roots = { found_classes, 0 };
                     bool switched = false, inherited = false;
-                    for (#{syms ? 'const mrb_sym*' : 'const char* const*'} path = bc2cpp_instance_tt_paths; *path; ++path) {
+                    for (#{syms ? "const #{SymbolCache.path_sym_type}*" : 'const char* const*'} path = bc2cpp_instance_tt_paths; *path; ++path) {
                       mrb_value scope = mrb_obj_value(M->object_class);
                       bool found = true;
                       for (; *path; ++path) {
