@@ -1,0 +1,25 @@
+5	0
+5	n5	7.5	5	blob: 5 bytes	5	xxxxx	5
+4	n4	6.0	4	blob: 4 bytes	4	xxxx	5
+3	n3	4.5	3	blob: 3 bytes	3	xxx	5
+0	5
+1	nil	3	nil	4
+nil	1	0	42	2.5	blob	17	7
+N1!	N2!	2
+3
+6
+false	integer overflow
+false	no such column: nosuch
+false	bad parameter #1 (nil, boolean, number, string or blob expected, got table)
+false	too many parameters (the statement has 1, got 2)
+false	bad result of an SQL function (table)
+false	no way
+5
+false	the statement is already running
+5
+false	refused: Program
+6	60
+4
+5	more	1
+true	true	true
+false	tests/ast/sqlvm/cases/library.lua:68: the database is closed

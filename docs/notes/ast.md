@@ -933,6 +933,109 @@ a stored value fits what the code expects (there is no verifier, and the code is
 (reads and writes of parameters, locals and a captured local; the errors) and `stack_source.lua` (the source chunk has no bytecode
 frame and gets the errors).
 
+## SQLite bytecode
+
+An SQL statement runs on the nfcast machine. SQLite prepares the statement as usual. Its program is the VDBE bytecode that `EXPLAIN` lists, and it becomes the body of an nfcast function (`SqlBody` in `nfcast_sqlvm.cpp`). Calling the function runs the program.
+
+The function is an ordinary script function. It is a vararg `Proto` with chunk `sql`, so the tier and the inliner leave it alone. The rest is the AST's own:
+
+- calls, `pcall`, errors and tracebacks
+- the collector's safe points (after each row, and every 4096 instructions, where the interrupt flag is also checked)
+
+It is one runtime, as with the Lua bytecode.
+
+**The registers.** The program's registers (`Mem` cells `1 .. nMem`) are nfcast values on the nfcast stack, at `S.top`:
+
+| SQL | nfcast |
+| --- | --- |
+| NULL | nil |
+| a `MEM_Cleared` NULL | `false` |
+| INTEGER | an integer |
+| REAL | a float |
+| TEXT | a string |
+| BLOB | an `SqlBlob` host object |
+
+Values that only SQLite's code may touch never enter the machine. These are aggregate contexts, subtypes, zero-blobs, `MEM_IntReal`, row sets and frames. An instruction of the machine that meets one goes to SQLite's code.
+
+**The instructions.** The machine runs the common instructions itself, with the semantics of `vdbe.c` ported exactly. Some cases go to SQLite instead:
+
+- a non-binary collation
+- an affinity it does not apply
+- an integer overflow
+- a comparison of an integer with a float
+- text where a number is expected
+
+The machine runs these instructions:
+
+- jumps, `Gosub`/`Return`, coroutines (`InitCoroutine`, `Yield`, `EndCoroutine`)
+- constants and `Variable`
+- `Move`/`Copy`/`SCopy`/`IntCopy`
+- `ResultRow` and `Concat`
+- arithmetic and bit operations
+- comparisons and `ElseEq`
+- `If`/`IfNot`/`IsNull`/`NotNull`, the counters (`IfPos`, `DecrJumpZero`, …)
+- `Function` when the function is one written in nfcast (below)
+
+**Instructions run by SQLite.** Every other instruction runs as SQLite's own code, for that one instruction. This covers cursors, b-trees, records, sorting, aggregates, built-in functions and transactions.
+
+`scripts/setup-sqlvm.sh` makes `nfcsqExec1`, a copy of `sqlite3VdbeExec` that returns after one instruction. It does this with textual edits of the amalgamation, each checked to apply exactly once. Three locals of the loop live from one instruction to the next (`iCompare`, `colCacheCtr`, `resetSchemaOnFault`), so they are kept in a struct between calls.
+
+The shim `nfcast_sqlvm_shim.c` includes the edited amalgamation, so it sees SQLite's internals. It also describes each opcode: its kind for the machine, and the registers it reads and writes. Examples:
+
+- `Column` reads the registers that `OpenPseudo` names.
+- The seek instructions use their key range.
+- `AggStep` writes the flag register of the `CollSeq` before it.
+
+An unknown opcode reads and writes every register.
+
+**Keeping SQLite's registers in step.** Each register has two flags:
+
+- *dirty*: nfcast has the newer value.
+- *stale*: SQLite's `aMem` has the newer value.
+
+Before an instruction of SQLite's, the dirty registers it reads are written to `aMem`. After it, the registers it writes are marked stale and read again when the machine next needs them. Both sides always see the same values.
+
+**A run.** `nfcsq_begin` and `nfcsq_end` do what `sqlite3Step` does around the interpreter:
+
+- the db mutex
+- the active-statement counts
+- the interrupt flag
+- `sqlite3_reset` at the end
+
+An error halts the program as `abort_due_to_error` does. A statement whose schema changed before its first row is prepared again (`sqlite3Reprepare`) and restarted, up to 50 times. A statement that is already running raises "the statement is already running".
+
+**SQL functions in the script.** `sql_create_function` (`db:func`) registers a script function with SQLite. SQLite calls it through a trampoline when it runs a statement itself. The machine calls it directly, with the registers as its arguments (`script_calls`).
+
+**Refused.** These are refused at load time with `refused: ...`:
+
+- `OP_Program`: a trigger or a foreign-key action, which runs a sub-program
+- an `EXPLAIN` statement
+- a database not in UTF-8
+- more than one statement in the SQL
+
+`db:rows` falls back to `sqlite3_step` for a refused program.
+
+**API and library.** The API is in `nfcast_sqlvm.hpp`: `sql_load`, `sql_run` (rows to a callback), `sql_stats`, `sql_listing` (each instruction with `nfcast` or `sqlite`), `sql_blob`, `sql_create_function`.
+
+`open_sql` gives scripts the library `sql`:
+
+- `sql.open`, `sql.blob`, `sql.stats`, `sql.listing`
+- the database methods `exec`, `prepare`, `rows`, `func`, `close`
+
+**Speed.** The bytecode is run, not compiled. `tests/ast/sqlvm/bench.cpp` times seven queries (200,000 rows, gcc back end, the best of 5 runs) and checks that the rows equal `sqlite3_step`'s:
+
+- On scans with arithmetic and comparisons, the machine runs 25 to 45 % of the instructions and is 1.4 to 3 times slower than `sqlite3_step`. The cost is crossing to SQLite's code for each cursor instruction, plus the register traffic.
+- On a query that calls a script SQL function per row, it is faster (18 ms against 21 ms), because there is no `sqlite3_value` round trip.
+
+Ways to make it faster: quickening by observed types, and compiling hot programs with the tier.
+
+**Tests.** `tests/ast/sqlvm/run.sh` runs on Path B and gcc:
+
+- `sqlvm_test.cpp` runs about 100 statements with `sqlite3_step` on one connection and on the machine on another. Their rows and errors must be equal, and so must every table after each statement that writes. Then it checks the counters, a schema change, the refusals, and errors from script functions. It runs plain and with `NFCAST_GC_STRESS=1`.
+- The `sql` library scripts in `tests/ast/sqlvm/cases` must print their `.out`.
+
+The script is not in CI, which is like `tests/sqlite`: the first Path B build of SQLite takes about 5 minutes.
+
 ## Verification
 
 - `tests/ast/cases/*.lua`: sixteen programs (arithmetic and number formatting, strings and patterns, tables, closures,
