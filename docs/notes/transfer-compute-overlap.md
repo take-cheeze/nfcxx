@@ -104,8 +104,13 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
      not chosen by a cost model. The device side (descriptors, `dmstart`/`dmwait`, VTCM) is not written.
    - **Descriptors written** as `--dma=udma`: the same call sites, on linear descriptors with `dmstart`/`dmlink`/`dmwait`
      (`docs/notes/uop-kernel-script.md`, "The user DMA engine"). It is compiled, assembled and linked. Its schedule and descriptors
-     are checked under qemu against a model of the engine that copies at the wait. It has not run on a device. The copies are still
-     static arrays, not VTCM.
+     are checked under qemu against a model of the engine that copies at the wait. **Run on a V68 device**: correct, and the fastest
+     variant for matmuls that miss in L2 (`docs/notes/uop-hexagon-measure.md`, "On a device"). The copies are still static arrays,
+     not VTCM: the copy it makes today is read by scalar loads, which are slow from VTCM.
+   - **`--vtcm`**: the operand every row reads whole (`B`) is copied into the caller's VTCM once per kernel; 3× on a matmul whose `B`
+     misses in L2 (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM").
+   - **`--auto`**: copies for a reduction, `l2fetch` for the other kernels, chosen per kernel by its kind, not by a cost model; as
+     fast as the best single option in each measured case (`docs/notes/uop-kernel-script.md`, "Per kernel").
 3. **Prefetch across kernels**, XLA-style, once a model has several kernels and device timings give a cost model.
 
 The measurements in `docs/notes/uop-hexagon-measure.md` show which of these is worth doing first. The int32 matmul is bound by the

@@ -142,11 +142,101 @@ The prefetch rows were measured on the same day with clang-18 and clang-19, with
 Whether prefetching helps needs a device. These programs' data is small (at most 256 KB per buffer), so a device run should also use
 larger layers, or several layers in a row, which miss in L2.
 
+## On a device: a V68 cDSP
+
+The programs above, and the overlap variants, were run on a Hexagon **V68** compute DSP: a Radxa Dragon Q8B (SC8280XP) under
+Linux, in an unsigned protection domain through FastRPC. Each program was rendered from `bench_hexagon.cpp`'s cases with
+`render_script`, built with hexagon-clang 19.0.04 (`-mcpu=hexagonv68 -mhvx -mhvx-length=128b -O2`) into its own FastRPC skel, and
+called as `nfcuop_run` on a QuRT thread that holds the HVX lock. Buffers are 128-byte aligned. Each case also has a version 8× larger
+(K×8 for the matmuls, rows×8 for the elementwise case) whose data does not fit in L2. The harness (an IDL, the skel, a board client)
+is not in the repository.
+
+**Correctness, all 30 programs.** Each output equals `evaluate_array` bit for bit. The runs alternate two input sets (A B A B), and
+every repeat equals the first run of its set, so no copy was stale. Every variant's B output equals the plain `hvx` build's.
+`dmstart`, `dmlink` to an idle or a busy engine, `dmwait` and the `release(d):at` fence work as `--dma=udma` emits them. Copies between
+cached DDR buffers, with no bypass bits and no cache maintenance, were always right.
+
+**Time** (µs, fastest of 200 runs, the better of two rounds, one hardware thread, no clock vote). `vtcm` is the `udma` program with
+its `nfc_dma<k>` buffers in VTCM (acquired through `HAP_compute_res`) instead of static arrays, edited by hand:
+
+| case | hvx | shim | udma | vtcm | prefetch |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] | 116 | 104 | 106 | 623 | 116 |
+| numpy relu(x@w+bias), same size | 116 | 105 | 107 | 623 | 117 |
+| relu(p*q+r) [64,1000] | 36 | 71 | 52 | 48 | 36 |
+| matmul, K×8 | 1887 | 1729 | **1390** | 5002 | 1969 |
+| numpy layer, K×8 | 1750 | 1552 | **1399** | 4973 | 1987 |
+| relu(p*q+r), rows×8 [512,1000] | 2584 | 1428 | 739 | 682 | **508** |
+
+Times move between sessions with the clocks: a run a day earlier gave 94 / 91 / 998 µs for the small matmul's `hvx` / `udma` and the
+K×8 matmul's `udma`, and 276 µs for the large elementwise case's `prefetch`. The maxima reach 2 to 3× the minima on the large cases,
+so compare minima, and compare columns of one run.
+
+- **Small data** (fits in L2): the user DMA does not pay; descriptor setup and a `dmwait` per outer iteration cost more than they
+  hide.
+- **Matmuls that miss in L2:** `--dma=udma` is the fastest, 20 to 26% under plain HVX.
+- **Streaming elementwise:** `--prefetch` is the fastest, then the user DMA. Under qemu prefetching was only overhead (above).
+- **VTCM as the copy's destination is 5× slower for the matmuls** and 8% faster than DDR for the elementwise case. In the matmul
+  the copied buffer is the row of `A`, which the loop reads by scalar loads (`nfc_vsplat(nfc_cur0[k])`): 16,384 of them cost
+  (623 − 106) µs, about 30 ns each; the K×8 case gives 27 ns. Scalar loads from VTCM are that slow; vector loads from it are not. So a
+  copy may go to VTCM only when every read of it is a vector load, and the copy that pays in VTCM is the vector operand (`B`'s
+  tile), which `--overlap=dma` does not copy today.
+
+**`--vtcm`: `B` staged in VTCM.** The copy of `B` that pays is the whole of it, once per kernel, since every row reads it. With
+`--vtcm` (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM") the generated programs, copy included, on the same day:
+
+| case | hvx | udma | prefetch | `--dma=udma --vtcm` | `--overlap=dma --vtcm` |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] (B 128 KB: not staged) | 116 | 107 | 116 | 107 | 104 |
+| matmul, K×8 (B 1 MB) | 1938 | 1440 | 2105 | **628** | 891 |
+| numpy layer, K×8 (w 1 MB) | 1883 | 1388 | 2046 | **628** | 882 |
+| relu(p*q+r), rows×8 (r 4 KB: not staged) | 2567 | 772 | **429** | 713 | 1441 |
+
+The K×8 matmul is 3.1× faster than plain HVX and 2.3× faster than `--dma=udma` alone. With the copy shim (a vector `memcpy` into
+VTCM) instead of the engine it is still 2.2× faster than plain. Staging a hand-edited program's 128 KB `B` cost 2 µs and gained
+nothing, which is where the default minimum of 256 KB comes from. Every output equals the interpreter's.
+
+**`--auto`: chosen per kernel** (`docs/notes/uop-kernel-script.md`, "Per kernel"): the copies and staging for the matmul kernels,
+`l2fetch` for the elementwise ones. Rendered with `--auto --dma=udma`, run twice on a later day, fastest of each round (µs):
+
+| case | hvx | udma | prefetch | `--dma=udma --vtcm` | `--auto --dma=udma` |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] | 116 / 116 | 106 / 106 | 116 / 116 | 107 / 107 | 105 / 105 |
+| numpy relu(x@w+bias), same size | 116 / 116 | 107 / 107 | 117 / 117 | 107 / 107 | 105 / 105 |
+| relu(p*q+r) [64,1000] | 39 / 36 | 59 / 58 | 36 / 36 | 59 / 58 | 36 / 37 |
+| matmul, K×8 | 1974 / 1985 | 1525 / 1382 | 2045 / 2141 | 629 / 629 | 627 / 627 |
+| numpy layer, K×8 | 1806 / 1954 | 1516 / 1422 | 1960 / 1947 | 630 / 630 | 629 / 628 |
+| relu(p*q+r), rows×8 | 2766 / 2502 | 697 / 781 | 512 / 428 | 779 / 712 | 442 / 511 |
+
+In every case `--auto` is as fast as the fastest single option, within the noise between rounds (the large elementwise case moves
+by 80 µs between rounds for `prefetch` and `--auto` alike; its `--auto` program is the `--prefetch` one). Every output equals the
+interpreter's.
+
+**The engine's bandwidth**, 16 MB from cached DDR, 64 KB descriptors:
+
+| transfer | GB/s |
+|---|---:|
+| user DMA DDR → VTCM, one chain | 23.5 |
+| user DMA DDR → VTCM, 3 descriptors in flight (64 KB), done bits polled with `dmpoll` | 26 to 28 |
+| user DMA DDR → DDR | 18 to 19 |
+| HVX loads with `l2fetch` 64 KB ahead | 18.8 |
+| HVX loads, no prefetch | 6 to 7 |
+
+- **The cache-bypass bits** (28, 29) on a DDR → VTCM descriptor fail the call with `AEE_EBADPERMS` in the unsigned PD.
+- **A done bit can stay clear forever.** Copies queued in a window, each new one once the oldest's done bit (word 1, bit 31) is set,
+  stalled at the first wait when the VTCM had not been touched by the core: the engine stays busy (`dmpoll` 0x21) and the bit never
+  sets, with or without `dcinva` on the descriptor's line. Executing `dmpoll` inside the spin, or touching the VTCM pages first,
+  removes the stall. It looks like a translation miss the engine waits on until the thread executes a DMA instruction; `dmwait`
+  services it, so `--dma=udma`, which only waits with `dmwait`, is not affected. A loop that polls done bits must execute `dmpoll`.
+  A single descriptor's done bit is seen by the issuing thread and by another thread.
+
 ## What follows
 
 - **int8: done for the matmul** (above), one `vrmpy` per packet in its loop, and the quantization operators are in `hir`
   (QuantizeLinear, DequantizeLinear, MatMulInteger, QLinearMatMul), so imported models produce int8 nodes. Next: materializing a
   QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
-  data no longer fits in cache. Packet counts cannot show it; a device can.
+  data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. `B` in
+  VTCM (`--vtcm`) is done: 3× on the K×8 matmul, and `--auto` chooses among the options per kernel. Next: tile a `B` larger than
+  the VTCM.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.

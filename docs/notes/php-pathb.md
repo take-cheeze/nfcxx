@@ -159,7 +159,7 @@ general settings, and site health load on both databases. With the SQLite Databa
 `PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
 in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
 themes, plugins, users, profile, settings, tools, site health), wp-cron spawned over `fsockopen` and the site health
-loopback requests. Remaining differences include cURL callbacks, TLS stream wrappers, opcache and random values
+loopback requests. Remaining differences include TLS stream wrappers, opcache and random values
 (generated passwords and email obfuscation). Laravel's `public/index.php` under
 `prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
 (cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
@@ -423,7 +423,7 @@ too.
 
 ## Outbound HTTP
 
-The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, redirects, request headers, binary string POST bodies, TLS certificate verification, and selected transfer information. The build needs libcurl headers and libraries. The loopback differential test is `tests/phpfe/curl.sh`.
+The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, response header and body callbacks, transfer progress callbacks with cancellation, redirects, request headers, binary string POST bodies, TLS certificate verification, and transfer information including endpoint addresses, byte counts, and microsecond timings. Easy handles can be reset for reuse. `curl_version()` reports the linked libcurl version and the runtime's HTTP and HTTPS protocols. A handle can restrict initial requests and redirects to either protocol using the string or bitmask options. The loopback differential test is `tests/phpfe/curl.sh`.
 
 ## Known differences
 
@@ -456,8 +456,7 @@ The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffere
 - `var_dump` of a first-class callable of a builtin (`strlen(...)`) omits the parameter list php shows.
 - Writing through an element of an `ArrayAccess` object (`$o['a']['b'] = 1`, `$o['a'] .= 'x'`) changes a copy, as php
   does with its "Indirect modification" notice, but the notice is not printed.
-- `sprintf("%.2f")` and `round` follow php (round's pre-rounding is PHP 8.3's `_php_math_round`), but `%g` and `%G`
-  stop the program with a ValueError.
+- `round` follows PHP 8.3's `_php_math_round` pre-rounding.
 - Reading an undefined variable gives null without php's warning. The other warnings (undefined key, array to string
   conversion, non-numeric value) are printed with php's text but without the file and line; the suite does not compare
   stderr for programs that run to the end.

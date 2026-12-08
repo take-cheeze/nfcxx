@@ -38,8 +38,68 @@ stride-2 3x3 convs.
   Vectorizing the kernels is the next step.
 - The `Abs` carrier is used because it has a large enough `shave.text` slot. `Neg` produced garbage for this kernel.
 
+## int8 kernels (SAU dp4)
+
+The int8 kernels run a conv of a QDQ-quantized model with the SAU dot-product instruction
+(`llvm.shave.sau.dp4.v4i8.rr`, four int8 multiply-adds per call). Activations are uint8 shifted to int8 and packed
+four channels per word, channel-last; weights are int8 packed the same way. Each output channel gets a float scale
+and bias, so the kernel writes fp16 directly. The packing is described in `conv_int8.py`.
+
+`qdq_params.py` reads each Conv's parameters from the QDQ graph. For `~/models/resnet50_qdq_inet.onnx` (onnxsim's
+ResNet50, Imagenette-calibrated) they match the `conv_params.npz` used on h8 for every scale, zero point and weight.
+Five biases differ by at most 2e-12.
+
+```sh
+python conv_int8_run.py ~/models/resnet50_qdq_inet.onnx 3 56 --kernel v4   # conv index 3 at 56x56
+```
+
+The reference is a float64 conv of the dequantized values (the QDQ graph's own math). Measured on h8, 2026-12-08:
+
+| conv (graph index) | kernel | launches | best of 3 (s) | rel. error |
+| --- | --- | --- | --- | --- |
+| 3: 3x3 64->64, 56x56 | v1 | 1 | 0.170 | 4.1e-4 |
+| 3 | v2 | 1 | 0.158 | 4.1e-4 |
+| 3 | v2u | 1 | 0.238 | 4.1e-4 |
+| 3 | v3 | 1 | 0.142 | 4.1e-4 |
+| 3 | v4 | 2 | 0.106 | 4.1e-4 |
+| 2: 1x1 64->256, 56x56 | v1 / v2 / v2u / v3 / v4 | 4 (v4: 8) | 0.071 / 0.081 / 0.207 / 0.196 / 0.057 | 3.2e-4 |
+| 1: 1x1 64->64, 56x56 | v2 | 1 | 0.033 | 3.3e-4 |
+| 12: 1x1 256->512 stride 2, 56x56 | v2 | 2 | 0.143 | 3.9e-4 |
+| 0: 7x7 3->64 stride 2, 112x112 input | v2 | 1 | 0.046 | 3.0e-4 |
+
+v4 (two output pixels times four channels per pass) is the fastest kernel on both layers. Unrolling the channel loop
+(v2u) is the slowest.
+
+### Where the time goes in v2
+
+`bench_int8.py` times variants of the v2 kernel text on the 3x3 64->64 layer at 56x56 (one launch, best of 5):
+
+| variant | change | time (s) |
+| --- | --- | --- |
+| A | as built | 0.155 |
+| B | every load address masked into a 1 KB window | 0.205 |
+| C | each dp4 call replaced by an add of the loaded word (loads and loop kept) | 0.069 |
+| D | B and C together | 0.166 |
+
+These reproduce the earlier h8 measurement (0.156 / 0.205 / 0.070 / 0.166) within 1%.
+
+- dp4 is the largest cost: A minus C is 0.086 s, about 55% of the kernel. Loads, adds and loop overhead are the other
+  45%. Reusing weights cuts loads but not dp4 count.
+- B does not isolate load cost, because the mask adds three integer ops per load.
+- A dp4-only floor is not measured. A version of v2 with every load replaced by a constant word took 0.0042 s, 37
+  times faster than v2. The compiler evidently folds dp4 on constant operands and removes the loop work, so that
+  number is not a floor. A floor needs operands the compiler cannot fold, such as a loop-carried value.
+- Padding the input buffer to twice its size changes nothing (0.156 s).
+- Eight 7-row launches against one 56-row launch: 0.203 s and 0.158 s in two runs today (the earlier h8 note had
+  0.206 s), against 0.155 s. Extra launches cost between almost nothing and about 6 ms each, and that cost is not
+  stable on the shared device.
+
 ## Files
 
 - `conv_npu.py`: tiling planner, MLIR generator, kernel build, in-process launches, `run_conv`.
 - `test_conv_npu.py`: checks `run_conv` against onnxruntime for given configurations.
+- `conv_int8.py`, `conv_int8_v2.py`, `conv_int8_v2u.py`, `conv_int8_v3.py`, `conv_int8_v4.py`: int8 kernel
+  generators (LLVM IR), all with the same launch buffer layout.
+- `conv_int8_run.py`: runs one conv of a QDQ model with a chosen kernel and checks it; `qdq_params.py` reads the
+  per-conv parameters; `bench_int8.py` times the v2 variants above.
 - `gen/`: `gen_kernel.sh`, `build.sh`, `splice.py`, `mlir2typed.py`, `mkext.py`, `patch_raw.py`.

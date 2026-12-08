@@ -2686,11 +2686,15 @@ static int ir_addr_only;
 
 static char *ir_valist_addr(an_expr_node_ptr n);
 
-/* Is N a `p->field` or `*p` operation, possibly under lvalue adjustments (a qualifier change: the address is the operand's)?
-   Then the address of N reads no memory. */
+/* Is N a `p->field` or `*p` operation, possibly under lvalue adjustments (a qualifier change: the address is the operand's)
+   and members of it (`(*p).a.b`)? Then the address of N reads no memory. EDG lowers the conversion to a base two or more
+   levels up, whose intermediate bases are at offset 0, as `&(*(Mid *)p).__b_Base`: a member of `*p`, not `p->field`. */
 static int ir_is_ptr_member_lval(an_expr_node_ptr n)
 {
-  while (n != NULL && n->kind == enk_operation && n->variant.operation.kind == eok_lvalue_adjust) n = ir_operand(n, 0);
+  while (n != NULL && n->kind == enk_operation &&
+         (n->variant.operation.kind == eok_lvalue_adjust || n->variant.operation.kind == eok_dot_field)) {
+    n = ir_operand(n, 0);
+  }
   return n != NULL && n->kind == enk_operation &&
          (n->variant.operation.kind == eok_points_to_field || n->variant.operation.kind == eok_indirect);
 }
@@ -3199,6 +3203,7 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       an_expr_node_ptr fe = a1;
       if (fe == NULL || fe->kind != enk_field) break;
       ir_note(0, k, 1);
+      if (addr_only && ir_is_ptr_member_lval(a0)) ir_addr_only = 1; /* `&(*p).base`: the base's address, no read */
       base = ir_lval(a0);
       /* a member of a volatile object is volatile, and so is a volatile member */
       vol = vol || base.vol || ir_is_volatile(fe->variant.field.ptr->type);

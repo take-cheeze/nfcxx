@@ -146,6 +146,10 @@ def apply_abs(image, place, typ, v, where)
     # if ([!]Pt[.new]) Rd = memb|memh|memw|memd(##u32) (predicated absolute load; clang-19 emits it): [8] = v[0], [20:16] = v[5:1]
     # (checked against llvm-mc encodings of each low bit).
     w = ins(ins(w, 8, 1, v & 1), 16, 5, (v >> 1) & 0x1f)
+  elsif typ == R_HEX_6_X && (top == 0x38 || top == 0x39)
+    # if ([!]Pv[.new]) memb|memh|memw(Rs+#u6) = ##u32 (predicated store of an extended immediate; clang-19 emits it for --vtcm's
+    # NFC_VTCM_TEST binding): [4:0] = v[4:0], [13] = v[5] (checked against llvm-mc encodings of each low bit, all 12 forms).
+    w = ins(ins(w, 0, 5, v & 0x1f), 13, 1, (v >> 5) & 1)
   elsif typ == R_HEX_12_X && top == 0x7e
     # if ([!]Pu[.new]) Rd = ##u32 (conditional transfer of an extended immediate; clang-19 emits it with --dma=udma): [10:5] = v[5:0]
     # (checked against llvm-mc encodings of each low bit).

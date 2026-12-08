@@ -18,6 +18,9 @@ below, on the gcc backend.
 | `-fPIC`, `-fPIE`, `-pie`, `-rdynamic` | passed to the C compile and the link |
 | `-pthread` | passed to the C compile and the link |
 | `-isystem DIR`, `-isystemDIR` | a system include directory, after the host's own |
+| `-iquote DIR`, `-iquoteDIR` | searched as `-IDIR`, so also for `<...>` includes (gcc searches it for `"..."` only). Before, DIR was taken as an input file ("is a directory"). Test: `tests/cxx-driver/run.sh` |
+| `-idirafter DIR`, `-idirafterDIR` | as `-isystem DIR`: after the `-I` directories. Before, DIR was taken as an input file. Test: `tests/cxx-driver/run.sh` |
+| `-ffunction-sections`, `-fdata-sections` | passed to the C compile (`--c_to_obj_option`), for CMake builds that link with `-Wl,--gc-sections`; eccp rejected them ("unknown option"). Test: `tests/cxx-driver/run.sh` |
 | `-I DIR`, `-D NAME`, `-U NAME` (separate argument, as mrustc's Makefile writes them) | joined to `-IDIR` etc. The joined form was the only one the host dependency pass (`-MMD`) saw, so with the separate form it ran without the include path and failed ("No such file"). Test: `tests/cxx-driver/run.sh` |
 | `-lNAME` | `--c_to_obj_lib=NAME`: the host linker resolves it. eccp's own search (`-l` in its prelinker) looks only in `-L` directories and `/lib`, `/usr/lib`, which misses a multiarch `libm` |
 | `-E` (with `-P`, `-o`, `-x c++`, and `-` for a source on stdin) | the host C++ compiler preprocesses, as `nfcc` does for C; mruby's presym step and CMake's GLES3 header probe run the compiler this way |

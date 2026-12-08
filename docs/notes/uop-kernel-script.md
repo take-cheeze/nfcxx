@@ -52,6 +52,10 @@ Options (experiments; none changes a value):
 - `--overlap=dma` (Hexagon): double-buffered copies of the streamed data (below).
 - `--dma=udma` (Hexagon, v68+): the same copies on the user DMA engine (`dmstart`/`dmlink`/`dmwait`), with a model of the engine
   for the host and qemu (below). `--dma=shim` (the default) is the copy shim.
+- `--vtcm[=MIN_BYTES]` (Hexagon): an operand that every outer iteration reads whole by vector loads (`B` of a matmul) is copied into
+  the caller's VTCM once per kernel (below).
+- `--auto` (Hexagon): the choice among those per kernel: the copies for a reduction, `l2fetch` for the rest, and `--vtcm`'s staging
+  (below).
 
 An int8 matmul is rendered with `vrmpy` without an option (below).
 
@@ -170,11 +174,60 @@ What was checked, and how:
   absolute load (`if (!p0) Rd = memw(##addr)`, with `v[0]` in bit 8 and `v[5:1]` in bits 20:16). It was checked against llvm-mc's
   encodings, and by a qemu program that loads from addresses with each of the low 6 bits set.
 
-Not verified: everything the engine itself does. No device run has been made, so it is unknown whether `dmlink` to an idle engine
-starts it, whether the fence is needed, and how fast any of this is. One risk is coherence. The copies are static arrays in cached
-memory, not VTCM, and the descriptors do not bypass the cache. Whether the core's L1 can hold stale lines of a copy that the engine
-rewrote (in L2) is open. TVM and llama.cpp copy into VTCM, which is not cached. A device version should place the copies in VTCM
-(HAP/QuRT allocation, with source bypass set) or invalidate the copy's lines before reading.
+On a device (a V68 cDSP, `docs/notes/uop-hexagon-measure.md`, "On a device"): every `--dma=udma` program equals the interpreter.
+`dmlink` to an idle engine starts it. The coherence risk did not show: copies between cached DDR buffers, with no bypass bits and no
+cache maintenance, were right in every run, including runs that alternate two input sets to expose a stale copy. The fence was not
+tested without. Two rules from the device:
+
+- **Waiting by done bit needs `dmpoll`.** Spinning on a descriptor's done bit without executing a DMA instruction can stall forever
+  when a page the engine needs was not touched by the core; `dmwait`, which these programs use, does not stall.
+- **VTCM only for vector reads.** Scalar loads from VTCM cost about 30 ns each; a copy read by `nfc_vsplat(cur[k])` (the `A` row of
+  a matmul) made the matmul 5× slower in VTCM. The double-buffered copies stay static arrays in DDR; what goes to VTCM is the
+  operand every row reads whole (`--vtcm`, below).
+
+### Operands staged in VTCM (`--vtcm`)
+
+The double-buffered copies are of data whose range moves with the outer loop. The `B` of a matmul does not move: every row of `A`
+reads all of it, so with `K` large it comes from DDR again for each row. `--vtcm[=MIN_BYTES]` (implies `--overlap=dma`) copies such
+an operand into VTCM once, before the loops, and its vector loads read the copy (`stage_plan` in `render.rb`):
+
+- **Which buffers.** The footprint of the kernel's loads (`footprint`) is the same at the first and the last outer iteration; every
+  load of the buffer is a vector load (a splat would be a scalar load from VTCM); the indexes are affine; the buffer is not a
+  double-buffered copy already; and the range is at least `MIN_BYTES` (default 256 KB) and under 16 MB (one descriptor). The scalar
+  tail loops keep reading the buffer itself.
+- **Where.** The caller's VTCM: `nfcuop_set_vtcm(base, bytes)` before `nfcuop_run`, 128-byte aligned (a device gets it from
+  `HAP_compute_res`). Each kernel's copies start at offset 0, since one kernel's copies are done before the next starts. A kernel whose
+  copies do not fit reads its operands where they are, so a program run without VTCM computes the same values.
+- **When.** The copy is `nfc_dma_start` (the user DMA engine with `--dma=udma`, the shim otherwise) before the loops. The loop's
+  first `nfc_dma_wait` waits for it, or a wait right after it when the kernel has no double-buffered copy.
+- **Alignment.** The copy starts at the range's first element rounded down to 32, so a load aligned in the buffer stays aligned.
+
+Tests: `script_runs` renders every batch with `--overlap=dma --vtcm=0` and `--dma=udma --vtcm=0 --tile=2` (any size, so the small
+batches stage too) with `NFC_VTCM_TEST`, which binds a static array as the VTCM on the host and under qemu. Once, with the copies
+removed, the results must differ. Binding it needed one more form in `tests/hexagon/flatlink.rb` and its oracle: `R_HEX_6_X` on a
+predicated store of an extended immediate (`if (p0) memw(Rs+#u6) = ##sym`, `v[4:0]` in bits 4:0 and `v[5]` in bit 13, checked
+against llvm-mc encodings of all 12 forms).
+
+On a V68 cDSP the `[16,1024] @ [1024,256]` int32 matmul runs in 628 µs with `--dma=udma --vtcm`, against about 1,950 µs plain and
+1,440 µs with `--dma=udma` (`docs/notes/uop-hexagon-measure.md`, "On a device").
+
+### Per kernel (`--auto`)
+
+On the device no one option wins every case: the copies (`--dma=udma`, with `B` staged by `--vtcm`) win the matmuls, `--prefetch`
+wins the streaming elementwise kernels, and each costs the other's kernels time (the user DMA takes the large elementwise case from
+about 430 µs to 770 µs; `--prefetch` makes the K×8 matmul slower than plain HVX). A program has kernels of both kinds, so `--auto`
+chooses per kernel:
+
+- a **reduction** (a sum over `k`: its operands are read by more than one output row, and what pays is copying the rows of `A`
+  beside the compute) gets the double-buffered copies, as `--overlap=dma`;
+- **any other kernel** (each element read once: what pays is fetching the next row into L2 early) gets `l2fetch`, as `--prefetch`;
+- **both** stage an operand that every outer iteration reads whole, as `--vtcm` (its `MIN_BYTES` if given, else 256 KB).
+
+`--dma` still picks the engine (the shim by default, so `--auto` alone runs anywhere; `--auto --dma=udma` is the device's form).
+A prefetch skips a buffer that is copied or staged. Tests: `script_runs` renders every batch with `--auto` and
+`--auto --vtcm=0 --dma=udma --tile=2`, and at least two programs must get both copies and `l2fetch`. On the V68 cDSP
+`--auto --dma=udma` was within the run-to-run noise of the fastest single option in each of the six cases
+(`docs/notes/uop-hexagon-measure.md`, "On a device").
 
 ### Alignment
 
@@ -244,7 +297,7 @@ graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches
 built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. Each batch is also rendered with
 `--prefetch`, `--prefetch --tile=2`, `--overlap=dma` and `--overlap=dma --tile=2 --prefetch`; those that prefetch or copy something
 join the batches too (an `l2fetch` in their assembly where they prefetch). So do `--dma=udma` and `--dma=udma --tile=2 --prefetch`,
-with the engine's model, and each is also built without it ("The user DMA engine", above). An
+with the engine's model, and each is also built without it ("The user DMA engine", above), and the `--vtcm` and `--auto` renderings. An
 unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 

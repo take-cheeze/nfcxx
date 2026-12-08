@@ -40,6 +40,13 @@ struct LowerOptions {
   bool no_ic = false;
 };
 
+// Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls
+// (SEND -> SSEND, the same operands): mruby 4.1 and CRuby run Kernel's function, which the lowering already lowers as a
+// self call of a name the program does not define. Rewritten only where that is the same call: the receiver register was
+// last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
+// and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
+std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+
 // The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options = {});
 
