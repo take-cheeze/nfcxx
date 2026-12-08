@@ -60,6 +60,9 @@ static uint32_t fbits(float f) {
   return u;
 }
 
+// the GC7000UL's registers (yakogl's online ABI: NUM_TEMPS is six bits and the part has 64)
+constexpr int MAX_TEMPS = 64;
+
 struct Ptr {
   uint32_t var = 0, off = 0, type = 0;
   uint32_t dyn = 0, stride = 0, count = 0;  // an index that is not a constant: its value, the element size and count
@@ -74,7 +77,7 @@ struct Gen {
   std::vector<std::pair<std::string, std::string>> prog;
   std::map<std::string, int> label_at;
   bool cf = false;                           // more than one block: variables live in reserved registers
-  std::set<int> reserved;                    // registers of variables, outputs and phis for the whole program
+  std::set<int> reserved;                    // lanes of variables, outputs and phis for the whole program
   std::set<uint32_t> storage;                // variables held in reserved registers
 
   std::map<uint32_t, Val> val;               // SSA values
@@ -84,7 +87,7 @@ struct Gen {
   std::map<uint32_t, Val> varval;            // the contents of inputs, uniforms, outputs and function variables
   std::map<uint32_t, std::vector<bool>> written;  // outputs: the scalars stored to
   std::map<uint32_t, int> last_use, var_last;
-  std::set<int> pinned;
+  std::set<int> pinned;                       // lanes (register * 4 + lane) taken by the current instruction
   int now = 0, maxreg = -1, next_u = 0;
   std::vector<std::array<int, 4>> lits;       // literal registers: the constant-file register, lanes used
 
@@ -96,12 +99,13 @@ struct Gen {
   }
 
   // ---- registers
+  // the lanes (register * 4 + lane) holding something still needed
   std::set<int> live() {
     std::set<int> r(pinned);
     r.insert(reserved.begin(), reserved.end());
     auto add = [&](const Val &v) {
       for (const C &c : v)
-        if (c.g == 't') r.insert(c.reg);
+        if (c.g == 't') r.insert(c.reg * 4 + c.lane);
     };
     for (auto &[id, v] : val) {
       auto l = last_use.find(id);
@@ -117,29 +121,75 @@ struct Gen {
     }
     return r;
   }
-  int alloc() {
-    std::set<int> l = live();
-    for (int r = 0; r < 128; r++)
-      if (!l.count(r)) {
-        pinned.insert(r);
-        maxreg = std::max(maxreg, r);
-        return r;
+  // a register with the lanes of `need` free (the one with the fewest other free lanes): its free lanes
+  int pick_reg(const std::set<int> &l, int need, int count) {
+    int best = -1, bestfree = 5;
+    for (int r = 0; r < MAX_TEMPS; r++) {
+      int fr = 0;
+      bool ok = true;
+      for (int i = 0; i < 4; i++) {
+        bool f = !l.count(r * 4 + i);
+        fr += f;
+        if (need >> i & 1) ok &= f;
       }
-    fail("more than 128 temporaries");
-    return 0;
+      if (ok && fr >= count && fr < bestfree) best = r, bestfree = fr;
+    }
+    if (best < 0) fail("more than 64 temporaries");
+    return std::max(best, 0);
+  }
+  // n free lanes, in a register partly used if one has room
+  Val fresh(int n) {
+    std::set<int> l = live();
+    int r = pick_reg(l, 0, n);
+    Val v;
+    for (int i = 0; i < 4 && (int)v.size() < n; i++)
+      if (!l.count(r * 4 + i)) {
+        C c;
+        c.g = 't', c.reg = r, c.lane = i;
+        v.push_back(c);
+        pinned.insert(r * 4 + i);
+      }
+    maxreg = std::max(maxreg, r);
+    return v;
+  }
+  // lanes x and y of a register (sin, cos and log write their result as a pair there)
+  int fresh_pair() {
+    int r = pick_reg(live(), 3, 2);
+    pinned.insert(r * 4), pinned.insert(r * 4 + 1);
+    maxreg = std::max(maxreg, r);
+    return r;
+  }
+  // places of this instruction no longer needed by it (a value of the program stays live by its own use)
+  void unpin(const Val &v) {
+    for (const C &c : v)
+      if (c.g == 't') pinned.erase(c.reg * 4 + c.lane);
+  }
+  // n lanes of one register for the whole program (a phi's)
+  Val reserve_lanes(int n) {
+    Val v = fresh(n);
+    unpin(v);
+    for (const C &c : v) reserved.insert(c.reg * 4 + c.lane);
+    return v;
+  }
+  // a whole register
+  int alloc() {
+    int r = pick_reg(live(), 15, 4);
+    for (int i = 0; i < 4; i++) pinned.insert(r * 4 + i);
+    maxreg = std::max(maxreg, r);
+    return r;
   }
   // n consecutive registers for the whole program
   int reserve(int n) {
     std::set<int> l = live();
-    for (int r = 0; r + n <= 128; r++) {
+    for (int r = 0; r + n <= MAX_TEMPS; r++) {
       bool ok = true;
-      for (int k = 0; k < n; k++) ok &= !l.count(r + k);
+      for (int k = 0; k < n * 4; k++) ok &= !l.count(r * 4 + k);
       if (!ok) continue;
-      for (int k = 0; k < n; k++) reserved.insert(r + k);
+      for (int k = 0; k < n * 4; k++) reserved.insert(r * 4 + k);
       maxreg = std::max(maxreg, r + n - 1);
       return r;
     }
-    fail("more than 128 temporaries");
+    fail("more than 64 temporaries");
     return 0;
   }
   // the places of a variable held in registers: scalar k in lane k % 4 of register base + k / 4
@@ -263,8 +313,11 @@ struct Gen {
       Val laid(4, src[i]);
       for (size_t j = i; j < dst.size() && j < src.size(); j++) {
         if (done[j] || !key(j)) continue;
-        done[j] = true, lanes |= 1 << dst[j].lane, laid[dst[j].lane] = src[j];
+        done[j] = true;
+        if (src[j] == dst[j]) continue;  // already there
+        lanes |= 1 << dst[j].lane, laid[dst[j].lane] = src[j];
       }
+      if (!lanes) continue;
       std::vector<Src> ss{S(src[i].g == '#' ? Val{src[i]} : laid)};
       std::vector<std::string> o = operands(ss, TF);
       line("mov", "t" + std::to_string(dst[i].reg) + "." + mask(lanes), "void", "void", o[0]);
@@ -272,9 +325,11 @@ struct Gen {
   }
   // the value moved into lanes 0..n-1 of a fresh temporary
   Val gather(const Val &v) {
-    int r = alloc();
-    move_into(regval(r, (int)v.size()), v);
-    return regval(r, (int)v.size());
+    Val d = fresh((int)std::min<size_t>(v.size(), 4));
+    Val src = v;
+    src.resize(d.size());
+    move_into(d, src);
+    return d;
   }
   // the text of each source, with at most one constant-file register among them (the hardware reads one)
   std::vector<std::string> operands(std::vector<Src> &ss, Ty ty) {
@@ -338,6 +393,23 @@ struct Gen {
     std::vector<std::string> o = operands(ss, ty);
     std::string name = op + (cond.empty() ? "" : "." + cond) + tyname(ty) + (sat ? ".sat" : "");
     line(name, dreg < 0 ? "void" : "t" + std::to_string(dreg) + "." + mask(lanes), o[0], o[1], o[2]);
+  }
+  // each source laid out by the destination's lanes: lane d[k] reads scalar k
+  static Src laid_out(Src s, const Val &d) {
+    if (!s.on || s.v.empty()) return s;
+    Val l(4, s.v[0]);
+    for (size_t k = 0; k < d.size(); k++) l[d[k].lane] = s.v[std::min(k, s.v.size() - 1)];
+    s.v = l;
+    return s;
+  }
+  static int lanes_of(const Val &d) {
+    int m = 0;
+    for (const C &c : d) m |= 1 << c.lane;
+    return m;
+  }
+  // the destination `d` (places in one register), the sources lane for lane
+  void emit(const std::string &op, const std::string &cond, Ty ty, bool sat, const Val &d, Src s0, Src s1, Src s2) {
+    emit(op, cond, ty, sat, d[0].reg, lanes_of(d), laid_out(s0, d), laid_out(s1, d), laid_out(s2, d));
   }
 
   // ---- values
@@ -438,6 +510,15 @@ struct Gen {
     uint32_t n = gl_type_scalars(gt);
     un.dwords = n * len;
     out.uniforms.push_back(un);
+    // Mesa's numbering: a vec4 slot per element, a matrix a slot per column
+    const Type &mt = m.type(elem);
+    uint32_t mcols = mt.k == T_MAT ? mt.count : 1, mrows = mt.k == T_MAT ? m.components(mt.elem) : n;
+    out.mesa_leaves.push_back({name, mesa_slot, (int)(mcols * len)});
+    for (uint32_t k = 0; k < n * len; k++) {
+      uint32_t e = k / n, j = k % n;
+      out.mesa_index[block_off + k] = (mesa_slot + e * mcols + j / mrows) * 4 + j % mrows;
+    }
+    mesa_slot += (int)(mcols * len);
     // each column (a vector) starts a register; scalars share one
     const Type &et = m.type(elem);
     uint32_t unit = et.k == T_MAT ? m.components(et.elem) : m.components(elem);
@@ -460,7 +541,7 @@ struct Gen {
     block_off += un.dwords;
     return true;
   }
-  int whole_reg = 0;
+  int whole_reg = 0, mesa_slot = 0;
 
   bool interface() {
     uint32_t block_off = 0;
@@ -475,12 +556,16 @@ struct Gen {
           const Type &img = e.k == T_SAMPLED ? m.type(e.elem) : e;
           Uniform un;
           un.name = v.name, un.off = 65535, un.dwords = 1, un.gl_type = sampler_gl_type(m, img);
-          un.array_len = t.k == T_ARR ? t.count : 1, un.binding = next_unit;
-          out.uniforms.push_back(un);
-          var_unit[id] = next_unit;
-          next_unit += un.array_len;
+          // the texture unit is the declared binding: yakogl's table takes the declared one (gen_shader_table.py,
+          // block_samplers); a sampler the shader does not read is left out, as Mesa's compiler leaves it
+          int unit_no = v.binding >= 0 ? v.binding : next_unit;
+          un.array_len = t.k == T_ARR ? t.count : 1, un.binding = unit_no;
+          next_unit = std::max(next_unit, unit_no + (int)un.array_len);
+          var_unit[id] = unit_no;
+          if (var_last.count(id)) out.uniforms.push_back(un);
           continue;
         }
+        if (!var_last.count(id)) continue;  // not read: not in the constant file or the uniform list
         bool block = t.k == T_STRUCT && v.storage != SUniformConstant;
         Val whole;
         if (!uniform_leaves(v.type, block ? "" : v.name, whole, block_off)) return false;
@@ -501,6 +586,10 @@ struct Gen {
         } else {
           uint32_t cols = t.k == T_MAT ? t.count : 1, rows = t.k == T_MAT ? m.components(t.elem) : m.scalars(v.type);
           if (t.k == T_ARR || t.k == T_STRUCT || rows > 4) return fail("input " + v.name + " is an array or struct");
+          // a fragment input nothing reads goes, as Mesa's does (etna_shc.c runs nir_remove_dead_variables on
+          // fragment inputs); vertex attributes all stay, one per vertex element
+          if (frag && !var_last.count(id)) continue;
+          if (v.location >= 0) slot = v.location;  // the slot names the input in yakogl's table
           // a matrix attribute is one row, column k in register reg + k (yakogl's vertex_inputs; Mesa's rows give
           // it four components)
           if (!frag && cols > 1) {
@@ -573,19 +662,17 @@ struct Gen {
   }
 
   // lane-wise: dst = op(sources), column by column for matrices
-  bool lanewise(const spv::Inst &in, const std::function<void(int, int, const std::vector<Val> &)> &f,
+  bool lanewise(const spv::Inst &in, const std::function<void(const Val &, const std::vector<Val> &)> &f,
                 const std::vector<uint32_t> &srcs) {
     std::vector<std::vector<Val>> cols;
     for (uint32_t s : srcs) cols.push_back(columns(get(s), type_of(s) ? type_of(s) : in.type));
     std::vector<Val> outc = columns(Val(m.scalars(in.type)), in.type);
     Val r;
     for (size_t c = 0; c < outc.size(); c++) {
-      int reg = alloc();
       std::vector<Val> args;
       for (auto &sc : cols) args.push_back(sc.size() == outc.size() ? sc[c] : sc[0]);
-      int n = (int)outc[c].size();
-      f(reg, (1 << n) - 1, args);
-      Val rv = regval(reg, n);
+      Val rv = fresh((int)outc[c].size());
+      f(rv, args);
       r.insert(r.end(), rv.begin(), rv.end());
     }
     val[in.id] = r;
@@ -593,66 +680,62 @@ struct Gen {
   }
   // one source lane at a time (rcp, rsq, sqrt, exp read a lane and write it to every lane they mask)
   Val per_lane(const std::string &op, const Val &x, bool pair) {
-    int reg = alloc();
-    int t = pair ? alloc() : -1;
+    Val d = fresh((int)x.size());
+    int t = pair ? fresh_pair() : -1;
     for (size_t i = 0; i < x.size(); i++) {
       if (pair) {
         emit(op, "", TF, false, t, 3, none(), none(), S(Val{x[i]}));
-        emit("mul", "", TF, false, reg, 1 << i, S(regval(t, 1)), S(Val{C{'t', t, 1}}), none());
+        emit("mul", "", TF, false, Val{d[i]}, S(regval(t, 1)), S(Val{C{'t', t, 1}}), none());
       } else {
-        emit(op, "", TF, false, reg, 1 << i, none(), none(), S(Val{x[i]}));
+        emit(op, "", TF, false, Val{d[i]}, none(), none(), S(Val{x[i]}));
       }
     }
-    return regval(reg, (int)x.size());
+    return d;
   }
   Val mul(const Val &a, const Val &b, bool sat = false) {
-    int r = alloc();
-    emit("mul", "", TF, sat, r, (1 << std::max(a.size(), b.size())) - 1, S(a), S(b), none());
-    return regval(r, (int)std::max(a.size(), b.size()));
+    Val d = fresh((int)std::max(a.size(), b.size()));
+    emit("mul", "", TF, sat, d, S(a), S(b), none());
+    return d;
   }
   Val add(Src a, Src b, Ty ty = TF) {
-    int r = alloc();
-    int n = (int)std::max(a.v.size(), b.v.size());
-    emit("add", "", ty, false, r, (1 << n) - 1, a, none(), b);
-    return regval(r, n);
+    Val d = fresh((int)std::max(a.v.size(), b.v.size()));
+    emit("add", "", ty, false, d, a, none(), b);
+    return d;
   }
   Val mad(Src a, Src b, Src c) {
-    int r = alloc();
-    int n = (int)std::max({a.v.size(), b.v.size(), c.v.size()});
-    emit("mad", "", TF, false, r, (1 << n) - 1, a, b, c);
-    return regval(r, n);
+    Val d = fresh((int)std::max({a.v.size(), b.v.size(), c.v.size()}));
+    emit("mad", "", TF, false, d, a, b, c);
+    return d;
   }
   Val unary(const std::string &op, Src a, int n, Ty ty = TF) {
-    int r = alloc();
-    emit(op, "", ty, false, r, (1 << n) - 1, none(), none(), a);
-    return regval(r, n);
+    Val d = fresh(n);
+    emit(op, "", ty, false, d, none(), none(), a);
+    return d;
   }
   Val sel(const std::string &cond, Ty ty, const Val &a, const Val &b, const Val &c) {
-    int r = alloc();
-    int n = (int)std::max({a.size(), b.size(), c.size()});
-    emit("select", cond, ty, false, r, (1 << n) - 1, S(a), S(b), S(c));
-    return regval(r, n);
+    Val d = fresh((int)std::max({a.size(), b.size(), c.size()}));
+    emit("select", cond, ty, false, d, S(a), S(b), S(c));
+    return d;
   }
   Val fmin(Ty ty, const Val &a, const Val &b) { return sel("gt", ty, a, b, a); }
   Val fmax(Ty ty, const Val &a, const Val &b) { return sel("lt", ty, a, b, a); }
   Val dot(const Val &a, const Val &b) {
     if (a.size() == 1) return mul(a, b);
     if (a.size() > 4) return fail("a dot product of more than four"), Val{};
-    int r = alloc();
-    emit("dp" + std::to_string(a.size()), "", TF, false, r, 1, S(a), S(b), none());
-    return regval(r, 1);
+    Val d = fresh(1);
+    emit("dp" + std::to_string(a.size()), "", TF, false, d[0].reg, 1 << d[0].lane, S(a), S(b), none());
+    return d;
   }
   Val flit(float f) { return Val{lit(fbits(f))}; }
   Val bool_of(const std::string &cond, Ty ty, const Val &a, const Val &b, bool as_float = false) {
-    int r = alloc();
-    int n = (int)std::max(a.size(), b.size());
+    Val d = fresh((int)std::max(a.size(), b.size()));
     // cmp's third source is what a true lane gets: 1 for a bool, 1.0 for step(). An immediate is read in the
     // comparison's type, so the integer 1 of a float comparison comes from the constant file.
     Val one = as_float ? flit(1.0f) : Val{lit(1)};
-    std::vector<Src> ss{S(a), S(b), S(one)};
+    std::vector<Src> ss{laid_out(S(a), d), laid_out(S(b), d), laid_out(S(one), d)};
     std::vector<std::string> o = operands(ss, ty);
-    line("cmp." + cond + tyname(ty), "t" + std::to_string(r) + "." + mask((1 << n) - 1), o[0], o[1], o[2]);
-    return regval(r, n);
+    line("cmp." + cond + tyname(ty), "t" + std::to_string(d[0].reg) + "." + mask(lanes_of(d)), o[0], o[1], o[2]);
+    return d;
   }
 
   // a value of more than four scalars four at a time
@@ -675,22 +758,23 @@ struct Gen {
     Val r = cands[0];
     for (uint32_t k = 1; k < cands.size(); k++) {
       Val c = bool_of("ge", TU, idx, Val{lit(k)});
-      r = chunked(r.size(), [&](size_t a, size_t n) { return sel("nz", TU, c, slice(cands[k], a, n), slice(r, a, n)); });
+      Val nr = chunked(r.size(), [&](size_t a, size_t n) { return sel("nz", TU, c, slice(cands[k], a, n), slice(r, a, n)); });
+      unpin(c), unpin(r);  // a step's temporaries are free once the next has read them
+      r = nr;
     }
     return r;
   }
   Val imul(const Val &a, const Val &b) {
-    int r = alloc();
-    int n = (int)std::max(a.size(), b.size());
-    emit("imullo0", "", TS, false, r, (1 << n) - 1, S(a), S(b), none());
-    return regval(r, n);
+    Val d = fresh((int)std::max(a.size(), b.size()));
+    emit("imullo0", "", TS, false, d, S(a), S(b), none());
+    return d;
   }
   Val ineg(const Val &a) { return imul(a, Val{lit(0xffffffff)}); }
   Val iadd(const Val &a, const Val &b) { return add(S(a), S(b), TS); }
   Val cvt(const std::string &op, Ty ty, const Val &a) {
-    int r = alloc();
-    emit(op, "", ty, false, r, (1 << a.size()) - 1, S(a), none(), none());
-    return regval(r, (int)a.size());
+    Val d = fresh((int)a.size());
+    emit(op, "", ty, false, d, S(a), none(), none());
+    return d;
   }
   // integer division and remainder: through floats, then one correction each way (exact while the quotient's
   // float estimate is within one, which holds far past the 2^20 of the tests' values)
@@ -718,16 +802,14 @@ struct Gen {
     return r;
   }
   Val xor_(const Val &a, const Val &b) {
-    int r = alloc();
-    int n = (int)std::max(a.size(), b.size());
-    emit("xor", "", TU, false, r, (1 << n) - 1, S(a), none(), S(b));
-    return regval(r, n);
+    Val d = fresh((int)std::max(a.size(), b.size()));
+    emit("xor", "", TU, false, d, S(a), none(), S(b));
+    return d;
   }
   Val and_(const Val &a, const Val &b) {
-    int r = alloc();
-    int n = (int)std::max(a.size(), b.size());
-    emit("and", "", TU, false, r, (1 << n) - 1, S(a), none(), S(b));
-    return regval(r, n);
+    Val d = fresh((int)std::max(a.size(), b.size()));
+    emit("and", "", TU, false, d, S(a), none(), S(b));
+    return d;
   }
   // atan2: a polynomial on [0, 1] (Abramowitz and Stegun 4.4.49, error under 1e-7) of min/max of |y| and |x|,
   // then folded into the right octant
@@ -784,10 +866,8 @@ struct Gen {
     case GStep: r = bool_of("ge", TF, A(1), A(0), true); break;
     case GSmoothStep: {
       Val d = per_lane("rcp", add(S(A(1)), N(A(0))), false);
-      int t = alloc();
       Val x = add(S(A(2)), N(A(0)));
-      emit("mul", "", TF, true, t, (1 << x.size()) - 1, S(x), S(d), none());
-      Val tv = regval(t, (int)x.size());
+      Val tv = mul(x, d, true);
       r = mul(mul(tv, tv), mad(S(tv), S(flit(-2.0f)), S(flit(3.0f))));
       break;
     }
@@ -861,12 +941,12 @@ struct Gen {
     auto A = [&](int i) { return get(in.a[i]); };
     int n = in.type ? (int)m.scalars(in.type) : 0;
     auto bin = [&](const std::string &op, int s0, int s1, int s2, Ty t, bool neg2 = false) {
-      return lanewise(in, [&, op, s0, s1, s2, t, neg2](int reg, int lanes, const std::vector<Val> &a) {
+      return lanewise(in, [&, op, s0, s1, s2, t, neg2](const Val &d, const std::vector<Val> &a) {
         Src x[3] = {none(), none(), none()};
         x[s0] = S(a[0]);
         if (s1 >= 0) x[s1] = S(a[1]);
         if (neg2 && s1 >= 0) x[s1].neg = true;
-        emit(op, "", t, false, reg, lanes, x[0], x[1], x[2]);
+        emit(op, "", t, false, d, x[0], x[1], x[2]);
       }, s1 >= 0 ? std::vector<uint32_t>{in.a[0], in.a[1]} : std::vector<uint32_t>{in.a[0]});
     };
     switch (in.op) {
@@ -1019,24 +1099,18 @@ struct Gen {
     case OpISub: {
       Val nb = A(1);
       Val neg;
-      {
-        int r = alloc();
-        emit("imullo0", "", TS, false, r, (1 << nb.size()) - 1, S(nb), S(Val{lit(0xffffffff)}), none());
-        neg = regval(r, (int)nb.size());
-      }
+      neg = imul(nb, Val{lit(0xffffffff)});
       val[in.id] = add(S(A(0)), S(neg), TS);
       return true;
     }
     case OpIMul: return bin("imullo0", 0, 1, -1, TS);
     case OpSNegate: {
-      int r = alloc();
-      emit("imullo0", "", TS, false, r, (1 << n) - 1, S(A(0)), S(Val{lit(0xffffffff)}), none());
-      val[in.id] = regval(r, n);
+      val[in.id] = ineg(A(0));
       return true;
     }
     case OpFNegate:
-      return lanewise(in, [&](int reg, int lanes, const std::vector<Val> &a) {
-        emit("mov", "", TF, false, reg, lanes, none(), none(), N(a[0]));
+      return lanewise(in, [&](const Val &d, const std::vector<Val> &a) {
+        emit("mov", "", TF, false, d, none(), none(), N(a[0]));
       }, {in.a[0]});
     case OpFDiv: {
       Val q = per_lane("rcp", A(1), false);
@@ -1072,17 +1146,17 @@ struct Gen {
     }
     case OpVectorTimesScalar: val[in.id] = mul(A(0), A(1)); return true;
     case OpMatrixTimesScalar:
-      return lanewise(in, [&](int reg, int lanes, const std::vector<Val> &a) {
-        emit("mul", "", TF, false, reg, lanes, S(a[0]), S(a[1]), none());
+      return lanewise(in, [&](const Val &d, const std::vector<Val> &a) {
+        emit("mul", "", TF, false, d, S(a[0]), S(a[1]), none());
       }, {in.a[0], in.a[1]});
     case OpMatrixTimesVector: val[in.id] = mat_vec(A(0), type_of(in.a[0]), A(1)); return true;
     case OpVectorTimesMatrix: {
       std::vector<Val> cols = columns(A(1), type_of(in.a[1]));
       Val v = A(0);
-      int r = alloc();
+      Val d = fresh((int)cols.size());
       for (size_t c = 0; c < cols.size(); c++)
-        emit("dp" + std::to_string(v.size()), "", TF, false, r, 1 << c, S(v), S(cols[c]), none());
-      val[in.id] = regval(r, (int)cols.size());
+        emit("dp" + std::to_string(v.size()), "", TF, false, d[c].reg, 1 << d[c].lane, S(v), S(cols[c]), none());
+      val[in.id] = d;
       return true;
     }
     case OpMatrixTimesMatrix: {
@@ -1097,15 +1171,11 @@ struct Gen {
     }
     case OpDot: val[in.id] = dot(A(0), A(1)); return true;
     case OpConvertFToS: case OpConvertFToU: {
-      int r = alloc();
-      emit("f2i", "", in.op == OpConvertFToS ? TS : TU, false, r, (1 << n) - 1, S(A(0)), none(), none());
-      val[in.id] = regval(r, n);
+      val[in.id] = cvt("f2i", in.op == OpConvertFToS ? TS : TU, A(0));
       return true;
     }
     case OpConvertSToF: case OpConvertUToF: {
-      int r = alloc();
-      emit("i2f", "", in.op == OpConvertSToF ? TS : TU, false, r, (1 << n) - 1, S(A(0)), none(), none());
-      val[in.id] = regval(r, n);
+      val[in.id] = cvt("i2f", in.op == OpConvertSToF ? TS : TU, A(0));
       return true;
     }
     case OpBitwiseAnd: case OpLogicalAnd: return bin("and", 0, 2, -1, TU);
@@ -1116,18 +1186,16 @@ struct Gen {
     case OpShiftRightArithmetic: return bin("rshift", 0, 2, -1, TS);
     case OpNot: val[in.id] = unary("not", S(A(0)), n, TU); return true;
     case OpLogicalNot: {
-      int r = alloc();
-      emit("xor", "", TU, false, r, (1 << n) - 1, S(A(0)), none(), S(Val{lit(1)}));
-      val[in.id] = regval(r, n);
+      val[in.id] = xor_(A(0), Val{lit(1)});
       return true;
     }
     case OpLogicalEqual: val[in.id] = bool_of("eq", TU, A(0), A(1)); return true;
     case OpAny: case OpAll: {
       Val v = A(0), acc{v[0]};
       for (size_t i = 1; i < v.size(); i++) {
-        int r = alloc();
-        emit(in.op == OpAny ? "or" : "and", "", TU, false, r, 1, S(acc), none(), S(Val{v[i]}));
-        acc = regval(r, 1);
+        Val d = fresh(1);
+        emit(in.op == OpAny ? "or" : "and", "", TU, false, d, S(acc), none(), S(Val{v[i]}));
+        acc = d;
       }
       val[in.id] = acc;
       return true;
@@ -1170,7 +1238,7 @@ struct Gen {
     case OpImageSampleImplicitLod: case OpImageSampleExplicitLod: case OpImageSampleProjImplicitLod:
     case OpImageSampleProjExplicitLod:
       return sample(in);
-    case OpKill: line("texkill", "void", "void", "void", "void"); return true;
+    case OpKill: out.discard = true, line("texkill", "void", "void", "void", "void"); return true;
     case OpReturn: return true;
     case OpPhi: case OpBranch: case OpBranchConditional: case OpSwitch: case OpLoopMerge: case OpSelectionMerge:
       return fail("control flow is not lowered");
@@ -1179,12 +1247,10 @@ struct Gen {
   }
   Val mat_vec(const Val &mat, uint32_t mtype, const Val &v) {
     std::vector<Val> cols = columns(mat, mtype);
-    int r = alloc();
-    int rows = (int)cols[0].size();
-    emit("mul", "", TF, false, r, (1 << rows) - 1, S(cols[0]), S(comp(v, 0)), none());
-    for (size_t c = 1; c < cols.size(); c++)
-      emit("mad", "", TF, false, r, (1 << rows) - 1, S(cols[c]), S(comp(v, c)), S(regval(r, rows)));
-    return regval(r, rows);
+    Val d = fresh((int)cols[0].size());
+    emit("mul", "", TF, false, d, S(cols[0]), S(comp(v, 0)), none());
+    for (size_t c = 1; c < cols.size(); c++) emit("mad", "", TF, false, d, S(cols[c]), S(comp(v, c)), S(d));
+    return d;
   }
   std::map<uint32_t, uint32_t> types;  // result id -> type
   uint32_t type_of(uint32_t id) const {
@@ -1194,10 +1260,16 @@ struct Gen {
     return c == m.const_type.end() ? 0 : c->second;
   }
 
-  // the value of an output moved into a fresh register
+  // the register of an output: where it is if it fills lanes 0..n-1 of a register no other output has, else
+  // moved into a fresh one (nothing runs after the outputs, so an input's register may serve)
+  std::set<int> placed;
   int place(const Val &v) {
-    int r = alloc();
-    move_into(regval(r, (int)v.size()), v);
+    bool there = !v.empty() && v[0].g == 't' && !placed.count(v[0].reg);
+    for (size_t i = 0; i < v.size() && there; i++) there = v[i].g == 't' && v[i].reg == v[0].reg && v[i].lane == (int)i;
+    int r = there ? v[0].reg : alloc();
+    if (!there) move_into(regval(r, (int)v.size()), v);
+    placed.insert(r);
+    for (int i = 0; i < 4; i++) pinned.insert(r * 4 + i);
     return r;
   }
 
@@ -1213,10 +1285,13 @@ struct Gen {
         if (in.a[k + 1] == from) mv.push_back({val.at(in.id), get(in.a[k])});
     }
     for (auto &d : mv)
-      for (const C &c : d.first) dregs.insert(c.reg);
-    bool clash = false;
+      for (const C &c : d.first) dregs.insert(c.reg * 4 + c.lane);
+    bool clash = false;  // a value reads a lane some move writes (other than a scalar staying where it is)
     for (auto &d : mv)
-      for (const C &c : d.second) clash |= c.g == 't' && dregs.count(c.reg);
+      for (size_t i = 0; i < d.second.size(); i++) {
+        const C &c = d.second[i];
+        clash |= c.g == 't' && dregs.count(c.reg * 4 + c.lane) && !(i < d.first.size() && c == d.first[i]);
+      }
     if (clash)
       for (auto &d : mv) d.second = gather(d.second);
     for (auto &d : mv) move_into(d.first, d.second);
@@ -1257,7 +1332,7 @@ struct Gen {
       return true;
     }
     case OpReturn: jump("end"); return true;
-    case OpKill: line("texkill", "void", "void", "void", "void"); return true;
+    case OpKill: out.discard = true, line("texkill", "void", "void", "void", "void"); return true;
     case OpUnreachable: return true;
     default: return fail("the terminator " + std::to_string(in.op) + " is not lowered");
     }
@@ -1344,7 +1419,7 @@ struct Gen {
         if (in.op == OpPhi) {
           uint32_t n = m.scalars(in.type);
           if (n > 4) return fail("a phi of more than four scalars");
-          val[in.id] = regval(reserve(1), (int)n);
+          val[in.id] = reserve_lanes((int)n);
         }
     int pos = 0;
     for (const Block &b : m.blocks) {
@@ -1398,9 +1473,10 @@ struct Gen {
         }());
       } else {
         std::vector<Val> cols = columns(w, v.type);
+        int base = v.location >= 0 ? v.location : (int)out.out.size();
         for (size_t c = 0; c < cols.size(); c++) {
           Io io;
-          io.reg = place(cols[c]), io.slot = 32 + (int)out.out.size(), io.comps = (int)cols[c].size();
+          io.reg = place(cols[c]), io.slot = 32 + base + (int)c, io.comps = (int)cols[c].size();
           io.name = c ? "" : v.name;
           out.out.push_back(io);
         }
