@@ -149,6 +149,13 @@ placeholders, and each device module is registered with the runtime.
   registers (a lambda's by-reference captures, which the IR checks at each use) is dropped from the function's PTX when
   every definition of its register is a frame or module address, a copy of one or a constant offset of one
   (`Fn::drop_frame_null_checks`). All 72 checks of flash_attn_tile<256,256,2,1,1> were of that kind.
+- **Merged check traps** (`NFCXX_CUDA_CHECK_MERGE=0`, `pathb-ptx-emit --check-merge=off` to turn off; on by default):
+  the checks of a run of loads and arithmetic share one trap. The first check's predicate starts the run's condition,
+  each later one is `or.pred`-ed into it, and a single `@P trap;` comes before the line that ends the run: a store, an
+  atomic, a call, a branch, a label, a barrier, a scope brace or any opcode not known to be free of effects
+  (`Fn::merge_check_traps`). A failing check still stops the kernel before anything is written, but a load it guards
+  may run first: a null pointer can report an illegal address (the load's fault) instead of the trap. With the traps
+  out of the way ptxas issues the run's loads together; llama.cpp's fused-gate mmvq went from 9.43 to 7.59 us.
 - **Loads of a kernel's byval parameters** (`uint3`, a struct of fusion pointers) read the parameter space in place
   (`ld.param` at the field's offset) when every use of the object's address is a load, instead of a frame copy.
 - **Element addresses with a constant part** (`pathb-ptx-emit --index-fold=on`, the default): an `int` index that is a

@@ -49,6 +49,10 @@ extern bool g_fast_math;
 extern bool g_index_fold;  // --index-fold: an int index plus a constant is an address offset (emit_fn.cpp)
 // --checks=off: no traps for the IR's (nonnull P) and (bounds I N) checks in device code (nvcc has none). On by default.
 extern bool g_device_checks;
+// --check-merge=off: each check traps where it is. On by default: within a run of instructions without side effects
+// (loads, arithmetic), the checks' predicates are or-ed and one trap comes before the next store, call, branch, label or
+// barrier (Fn::merge_check_traps in emit_fn.cpp), so ptxas can schedule the run's loads together.
+extern bool g_check_merge;
 
 // --inline=device (the default; --inline=off turns it off): a call of a function of the module is compiled into the caller, its body at the
 // call (Fn::inline_call), as nvcc inlines the __device__ helpers of a kernel. A callee the inliner does not take (a
