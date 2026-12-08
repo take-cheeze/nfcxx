@@ -28,6 +28,9 @@
 #   --it-param                   an addition: CRuby 3.4's implicit block parameter `it` (MrbcRb.it_param; the fork's parser
 #                                reads a method call), for the mrbbc routes that compile CRuby programs. Nothing is handed
 #                                to the real mrbc then (it would compile the call): what needs the fallback fails (exit 1)
+#   --mruby41                    an addition: the mruby 4.1 language the emitter covers beyond the fork's parser: `it` as with
+#                                --it-param, and brace-less interpolation `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` (MrbcRb.embedded_vars;
+#                                the fork reads the characters). No fallback either: the fork's mrbc compiles the 4.0 language
 #   -v, --verbose                not implemented here (only the exits that need no compile print what mrbc prints first: the version
 #                                line of -v with no input, an unreadable input or a usage error): mrbc prints the C parser's AST dump (parser_dump of the fork's own node types,
 #                                with the line numbers its lexer reached) and then the disassembly with `irep 0x<address of the irep
@@ -86,7 +89,7 @@ module MrbcRb
       --version    print the version
       --copyright  print the copyright
     USAGE
-    HELP = <<~HELP
+    HELP = <<~'HELP'
       This is the Ruby implementation of mrbc (bc2cpp/tools/mrbc_rb): it writes what the fork's C mrbc writes, byte for byte,
       without an mrbc binary. Handled here, as mrbc does (same output, same status):
         -o<outfile> | -o <outfile>   output file ("-" is standard output); default: the input's name with .mrb (.c with -B)
@@ -106,6 +109,9 @@ module MrbcRb
         --it-param                   an addition: a block's `it` is CRuby 3.4's implicit parameter (the block `{ _1 }`), not
                                      a call of the method `it` as in mrbc; never handed to the real mrbc (it would compile
                                      the call): what needs the fallback fails (exit 1)
+        --mruby41                    an addition: mruby 4.1's language where it differs from mrbc's: `it` as with --it-param,
+                                     and `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` interpolate the variable (mrbc reads the
+                                     characters); no fallback either (exit 1)
       Not reproducible here, so handed to the real mrbc named by MRBC_FALLBACK, run with the original arguments (its output
       and status are passed on):
         -v, --verbose                the C parser's AST dump and `irep 0x<address>` lines (the address changes from run to run)
@@ -132,7 +138,7 @@ module MrbcRb
       @prog = prog
       @outfile = nil
       @initname = nil
-      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = false
+      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = @embedded_vars = false
       @verbose = @version_shown = false
       @verbose_flag = nil
       @stdin_data = nil
@@ -167,9 +173,10 @@ module MrbcRb
 
     # Runs the real mrbc (MRBC_FALLBACK, or the one on PATH) with the original arguments; its output and status are this command's.
     def fallback(reason)
-      if @it_param
+      if @it_param || @embedded_vars
         log('error', reason)
-        @err.puts "#{@prog}: not handled by the Ruby emitter (#{reason}); with --it-param there is no fallback (mrbc compiles `it` as a method call)"
+        why = @embedded_vars ? 'with --mruby41 there is no fallback (mrbc compiles the mruby 4.0 language)' : 'with --it-param there is no fallback (mrbc compiles `it` as a method call)'
+        @err.puts "#{@prog}: not handled by the Ruby emitter (#{reason}); #{why}"
         finish 1
       end
       real = fallback_mrbc
@@ -257,6 +264,7 @@ module MrbcRb
           when '--no-ext-ops' then @no_ext_ops = true
           when '--no-optimize' then @no_optimize = true
           when '--it-param' then @it_param = true
+          when '--mruby41' then @it_param = @embedded_vars = true
           when '--verbose' then @verbose = true
           when '--help' then help
           else usage_error(nil)
@@ -329,7 +337,7 @@ module MrbcRb
 
       sources = inputs.each_with_index.map { |f, i| [i.zero? && stdin_first ? read_stdin : File.binread(f), f] }
       compiled = begin
-        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param) { MrbcRb.compile_files_result(sources) }
+        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars) { MrbcRb.compile_files_result(sources) }
       rescue MrbcRb::Error => e
         fallback("#{e.class.name.split('::').last}(#{e.message})")
       rescue StandardError => e
