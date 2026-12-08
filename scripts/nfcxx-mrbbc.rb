@@ -80,6 +80,15 @@ module NfcxxMrbbc
     Helper.new(name: "nfcxx-second-pass", var: "NFCXX_SECOND_PASS_BACKEND",
                build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-second-pass.rb scripts/nfcxx-second-pass-main.rb],
                stale: [], status: true, script: "nfcxx-second-pass.rb"),
+    # scripts/pathb-ir-opt.rb, the IR passes scripts/pathb-cc.rb runs on every Path B unit: pathb-cc.rb runs the executable for
+    # an IR of up to PATHB_IR_OPT_MAX bytes (docs/notes/mrbbc-pathb-speed.md: faster than CRuby there, startup included, and
+    # slower on the largest inputs)
+    Helper.new(name: "pathb-ir-opt", var: "NFCXX_PATHB_IR_OPT_BACKEND", build: %w[scripts/pathb-ir-opt.rb], stale: [],
+               status: false, script: "pathb-ir-opt.rb"),
+    # scripts/pathb-qbe-emit.rb, the mruby emitter of scripts/pathb-cc.rb (--emitter=mruby), which otherwise runs it under the
+    # mruby interpreter (scripts/mrb.rb): the executable is faster at every size (docs/notes/mrbbc-pathb-speed.md)
+    Helper.new(name: "pathb-qbe-emit", var: "NFCXX_PATHB_QBE_EMIT_BACKEND", build: %w[scripts/pathb-qbe-emit.rb], stale: [],
+               status: false, script: "pathb-qbe-emit.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 

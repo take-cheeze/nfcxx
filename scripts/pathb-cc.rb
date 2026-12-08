@@ -17,6 +17,7 @@ require "fileutils"
 require "tmpdir"
 require "rbconfig"
 require_relative "host-sys"
+require_relative "nfcxx-mrbbc"
 
 ROOT = File.expand_path("..", File.expand_path(File.dirname($0)))
 RUBY = ENV["RUBY"].to_s.empty? ? RbConfig.ruby : ENV["RUBY"]
@@ -50,6 +51,40 @@ end
 # basename of the source without its extension: basename "${src%.*}"
 def stem_of(src)
   File.basename(src.sub(/\.[^.]*\z/, ""))
+end
+
+# The command of scripts/pathb-ir-opt.rb for an IR of SIZE bytes: its compiled helper (scripts/nfcxx-mrbbc.rb, pathb-ir-opt;
+# the same arguments, output and status) when it is built and fresh and the IR is at most NFCXX_IR_OPT_MRBBC_MAX bytes
+# (default 512 KiB), else CRuby on the script. The helper starts in a few milliseconds where CRuby takes about 60, and it is
+# faster on IR up to a few hundred KB, but up to about 3 times slower than CRuby on the largest units, where inlining dominates
+# (docs/notes/mrbbc-pathb-speed.md). NFCXX_PATHB_IR_OPT_BACKEND=ruby always runs CRuby; =mrbbc always the helper, whatever
+# the size (and refuses when it is not built and fresh).
+def ir_opt_cmd(size)
+  ruby = [RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb")]
+  forced = ENV["NFCXX_PATHB_IR_OPT_BACKEND"] == "mrbbc"
+  max = ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_s.empty? ? 512 * 1024 : ENV["NFCXX_IR_OPT_MRBBC_MAX"].to_i
+  return ruby unless forced || size <= max
+  exe = NfcxxMrbbc.exe("pathb-ir-opt")
+  exe ? [exe] : ruby
+rescue NfcxxMrbbc::Unavailable => e
+  die(e.message)
+end
+
+# The status of scripts/pathb-qbe-emit.rb (the mruby emitter) on ARGS: its compiled helper (scripts/nfcxx-mrbbc.rb,
+# pathb-qbe-emit) when it is built and fresh, else the script under the mruby interpreter (scripts/mrb.rb). The helper is
+# faster at every size (docs/notes/mrbbc-pathb-speed.md). A helper that fails other than by a refusal (status 3) is run
+# again as the script. NFCXX_PATHB_QBE_EMIT_BACKEND=ruby always runs the script; =mrbbc always the helper.
+def qbe_emit_status(*args, **io)
+  script = [File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-qbe-emit.rb")]
+  exe = begin
+    NfcxxMrbbc.exe("pathb-qbe-emit")
+  rescue NfcxxMrbbc::Unavailable => e
+    die(e.message)
+  end
+  return status_of(*script, *args, **io) unless exe
+  rc = status_of(exe, *args, **io)
+  return rc if rc == 0 || rc == 3 || ENV["NFCXX_PATHB_QBE_EMIT_BACKEND"] == "mrbbc"
+  status_of(*script, *args, **io)
 end
 
 qbe = ENV["QBE"].to_s.empty? ? File.join(ROOT, "build", "qbe", "qbe") : ENV["QBE"]
@@ -234,8 +269,14 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     FileUtils.cp(ir, raw_ir)
     raw = 1
     opt_ir = File.join(tmp, "#{n}.opt.ir")
-    if status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir,
-                 out: opt_ir, err: File.join(tmp, "#{n}.opt.err")).zero?
+    cmd = ir_opt_cmd(size)
+    opt_err = File.join(tmp, "#{n}.opt.err")
+    st = status_of(*cmd, *irpasses, ir, out: opt_ir, err: opt_err)
+    # the compiled helper failed (a construct its runtime does not lower): the Ruby script decides, as without the helper
+    if st != 0 && cmd.size == 1 && ENV["NFCXX_PATHB_IR_OPT_BACKEND"] != "mrbbc"
+      st = status_of(RUBY, File.join(ROOT, "scripts", "pathb-ir-opt.rb"), *irpasses, ir, out: opt_ir, err: opt_err)
+    end
+    if st.zero?
       FileUtils.mv(opt_ir, ir)
     else
       FileUtils.cp(raw_ir, ir)
@@ -309,8 +350,7 @@ end
 
 if emitter == "mruby"
   ssa = File.join(tmp, "#{n}.ssa")
-  rc = status_of(File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-qbe-emit.rb"), *ldopt, *emitopt, *safe, ir,
-                 out: ssa, err: emit_err)
+  rc = qbe_emit_status(*ldopt, *emitopt, *safe, ir, out: ssa, err: emit_err)
   if rc != 0
     warn("pathb-cc: #{src}: #{first_line(emit_err)}")
     unless keep.empty?
@@ -322,8 +362,7 @@ if emitter == "mruby"
   run!(qbe, *qbe_t, ssa, out: s_path)
   # QBE has no weak linkage: .weak for the IR's (weak) definitions
   aw_err = File.join(tmp, "#{n}.aw")
-  rc = status_of(File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-qbe-emit.rb"), "--append-weak", ssa, s_path,
-                 qbe_target, err: aw_err)
+  rc = qbe_emit_status("--append-weak", ssa, s_path, qbe_target, err: aw_err)
   if rc != 0
     warn("pathb-cc: #{src}: #{first_line(aw_err)}")
     unless keep.empty?

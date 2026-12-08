@@ -8138,13 +8138,30 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %5 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_frame\" %1))\n"
        << "  (let %6 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_home\" %1))\n"
        << "  (let %7 (ptr unsigned_char) (call (ptr unsigned_char) &\"mrbbc_blk_disp\" %1))\n";
-    for (std::size_t b = 0; b < sh.blocks.size(); ++b) {
-      const std::string hit = "%" + std::to_string(8 + b);
-      bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
-      bc << "  (if " << hit << " (then";
-      if (sh.heap_blocks.count(static_cast<int>(b)) != 0) bc << " (eval (call void &\"mrbbc_blk_enter\" %1))";
-      bc << " (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7))))\n";
-    }
+    // the branches split the block numbers in halves, as mrbbc_user_call's do: every yield of a runtime iterator (each, map,
+    // ...) comes here, and a test per block made each one cost the program's count of blocks
+    int temp = 8;
+    std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
+      if (hi - lo <= 4) {
+        for (std::size_t b = lo; b < hi; ++b) {
+          const std::string hit = "%" + std::to_string(temp++);
+          bc << "  (let " << hit << " bool (eq long %4 (const long " << b << ")))\n";
+          bc << "  (if " << hit << " (then";
+          if (sh.heap_blocks.count(static_cast<int>(b)) != 0) bc << " (eval (call void &\"mrbbc_blk_enter\" %1))";
+          bc << " (eval (call void &\"mrb_b" << b << "\" %0 %2 %3 %5 %6 %7)) (return)))\n";
+        }
+        return;
+      }
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const std::string below = "%" + std::to_string(temp++);
+      bc << "  (let " << below << " bool (lt.s long %4 (const long " << mid << ")))\n";
+      bc << "  (if " << below << " (then\n";
+      split(lo, mid);
+      bc << "  ) (else\n";
+      split(mid, hi);
+      bc << "  ))\n";
+    };
+    split(0, sh.blocks.size());
     bc << "  (return))\n";
     sh.functions += bc.str();
   }
@@ -8157,11 +8174,27 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
-    for (std::size_t m = 0; m < sh.methods.size(); ++m) {
-      const std::string hit = "%" + std::to_string(6 + m);
-      uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
-      uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 %5)) (return)))\n";
-    }
+    // split in halves, as mrbbc_user_call's branches are
+    int temp = 6;
+    std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
+      if (hi - lo <= 4) {
+        for (std::size_t m = lo; m < hi; ++m) {
+          const std::string hit = "%" + std::to_string(temp++);
+          uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
+          uc << "  (if " << hit << " (then (eval (call void &\"mrb_m" << m << "\" %1 %2 %3 %4 %5)) (return)))\n";
+        }
+        return;
+      }
+      const std::size_t mid = lo + (hi - lo) / 2;
+      const std::string below = "%" + std::to_string(temp++);
+      uc << "  (let " << below << " bool (lt.s int %0 (const int " << mid << ")))\n";
+      uc << "  (if " << below << " (then\n";
+      split(lo, mid);
+      uc << "  ) (else\n";
+      split(mid, hi);
+      uc << "  ))\n";
+    };
+    split(0, sh.methods.size());
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
