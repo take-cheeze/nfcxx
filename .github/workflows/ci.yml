@@ -1076,6 +1076,9 @@ jobs:
       - name: Self compilation artifacts and registration
         run: bundle exec ruby tests/bc2cpp/self_compile.rb
 
+      - name: scripts/bc2cpp route between the self-AOT image and the bytecode runner
+        run: bundle exec ruby tests/bc2cpp/runner_route.rb
+
       # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
       # set and kept between runs. The key changes with any runtime file; the objects' own names hash the compiler, the flags
       # and the sources, so an object restored for other sources is never linked.
@@ -1503,6 +1506,11 @@ jobs:
         run: BC2CPP_WORLD_FULL=1 tests/bc2cpp/world.sh
       - name: CRuby 4 + YJIT compiles bc2cpp; nfcxx builds its output
         run: bundle exec scripts/setup-bc2cpp-self.sh > "$RUNNER_TEMP/bc2cpp-self-path"
+      # scripts/bc2cpp takes the image it just built (bc2cpp/tools/self_compile/image.rb, the stale rule).
+      - name: scripts/bc2cpp routes to the fresh image
+        run: |
+          route=$(BC2CPP_RUNNER=self ruby bc2cpp/tools/self_compile/image.rb route)
+          test "$(sed -n 2p <<< "$route")" = "$(cat "$RUNNER_TEMP/bc2cpp-self-path")"
       - name: Translated entries, emitter parity and generated-code behavior
         env:
           BC2CPP_REQUIRE_SELF_AOT: "1"
@@ -1519,6 +1527,7 @@ jobs:
           name: bc2cpp-self-build
           path: |
             build/bc2cpp-self/*.log
+            build/bc2cpp-self/image.json
             build/bc2cpp-self/generation/*.json
             build/bc2cpp-self/generation/*.log
           if-no-files-found: ignore
