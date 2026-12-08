@@ -532,7 +532,7 @@ module NfcxxBody
 
   def modules_block_records(dir)
     File.binwrite(File.join(dir, "state"), modules_plan_input)
-    st = run_cmd(ruby_cmd, script("nfcxx-modules-plan.rb"), File.join(dir, "state"), File.join(dir, "reply"))
+    st = run_cmd(*script_cmd("nfcxx-modules-plan.rb"), File.join(dir, "state"), File.join(dir, "reply"))
     fail!("", st) unless st == 0
     group = nil
     modules = "0"
@@ -1079,7 +1079,7 @@ module NfcxxBody
 
   def eccp_plan_run(eccp_bin, eccp_out, eccp_dir, moves)
     recs = eccp_plan_input(eccp_bin, eccp_out, moves)
-    out, err, st = capture(ruby_cmd, script("nfcxx-eccp-plan.rb"), eccp_dir.to_s, flag?("keep_intermediates") ? "1" : "0",
+    out, err, st = capture(*script_cmd("nfcxx-eccp-plan.rb"), eccp_dir.to_s, flag?("keep_intermediates") ? "1" : "0",
                            flag?("shared") ? "1" : "0", stdin: recs, env: @env)
     $stderr.write(err)
     raise Exit.new(st) unless st == 0
@@ -1097,7 +1097,7 @@ module NfcxxBody
     run_cmd(ruby_cmd, script("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
     cache_check
     envs_hash = envs.to_h { |e| e.split("=", 2) }
-    st = run_cmd(ruby_cmd, script("nfcxx-eccp-run.rb"), *(cd ? ["--cd=#{cd}"] : []), *envs.map { |e| "--env=#{e}" }, "--", *argv,
+    st = run_cmd(*script_cmd("nfcxx-eccp-run.rb"), *(cd ? ["--cd=#{cd}"] : []), *envs.map { |e| "--env=#{e}" }, "--", *argv,
                  env: @env)
     raise Exit.new(st) unless st == 0
     run_cmd(ruby_cmd, script("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
@@ -1113,7 +1113,7 @@ module NfcxxBody
   def second_pass(out)
     return unless a("cu_inputs").size == 1
 
-    stmts, _e, st = capture(ruby_cmd, script("nfcxx-second-pass.rb"), "plan", out, @v["cudatmp"].to_s, a("cu_inputs").size.to_s,
+    stmts, _e, st = capture(*script_cmd("nfcxx-second-pass.rb"), "plan", out, @v["cudatmp"].to_s, a("cu_inputs").size.to_s,
                             a("cu_inputs")[0].to_s, v("preprocess"), @env["NFCXX_CUDA_HOST_SYMBOLS"].to_s, *@argv, env: @env)
     return unless st == 0
     apply(stmts)

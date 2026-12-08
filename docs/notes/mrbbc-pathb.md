@@ -1052,6 +1052,35 @@ where the in-process Ruby took microseconds. A compile writes the state records 
 spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers through the executable against the
 in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
 
+The planner scripts the body runs as `ruby scripts/NAME.rb` subprocesses can be helpers too: an entry with `script:` in
+`HELPER_LIST` makes `NfcxxBody#script_cmd` run the executable in their place (same argv, stdin, output and status). Each script's
+command line is a top-level `nfcxx_<name>_main(argv)` that the script runs and that a two-line `scripts/NAME-main.rb` runs as
+the native entry (status mode). The compiled ones, each with its world (`tests/bc2cpp/run_<name>.sh`, every case against
+`ruby scripts/NAME.rb`):
+
+- `nfcxx-eccp-plan` (every C++ compile; built with `driver-state.rb`, `host-sys.rb`, `ecp-arg.rb`, `nfcxx-linkargs.rb`): the EDG
+  command line; about 8 ms where CRuby took 50 ms;
+- `nfcxx-eccp-run` (every C++ compile): runs that command (`Process.spawn`, `--cd`, `--env`, the trace span); 12 ms against 95 ms
+  for `-- true`;
+- `nfcxx-modules-plan` (every C++ compile): the module block; it still starts `ruby scripts/nfcxx-modscan.rb` once per source,
+  which dominates (100 ms against 167 ms for two plain sources);
+- `nfcxx-second-pass` (a compile with one `.cu` input; built with `host-sys.rb` and `trace.rb`): `plan`, `found`, `host-symbols`,
+  `rerun` and `run` (whose signal re-raise, `Signal.trap`/`Process.kill`, is not lowered: a second pass ended by a signal is a
+  NotImplementedError there); 15 ms against 64 ms.
+
+They need three runtime additions (libuv build): `ENV`, a frozen Hash snapshot of the environment taken at its first read (a
+write is a FrozenError where CRuby's would change the environment; child processes get the real one), `File.realpath(path)`
+(CRuby's Errno messages), and `Errno` as a module whose `Errno::ENOENT` and the other names libuv knows are the classes the
+runtime raises, so `rescue Errno::ENOENT` works (`tests/bc2cpp/mrbbc_uv.rb` checks them). The scripts were changed where the
+lowering has no form: `Regexp.last_match(1)` became `$1`, `Regexp.escape` in an interpolated pattern became a text search
+(`NfcxxSecondPass.kernel_use?`), `IO.popen` became `Open3.capture3`, `map(&:chomp)` a block, and `RbConfig.ruby` is
+`defined?(RbConfig) ? RbConfig.ruby : "ruby"`. `__dir__` is the source's directory at the build (the lowerer's DBG table).
+
+Not compiled: `nfcxx-cu-records` (`.cu`/`.cpp2` inputs only) needs `nfcxx-loop.rb`, whose `LoopState` defines its accessors with
+`define_method` over a constant list, so the lowering cannot see `state.ir_opt_set = ...` ("SEND of method 'ir_opt_set=' is not
+lowered yet"); `nfcxx-cu-cpp2-prepare` needs `$stdout.reopen`/`dup` (not lowered) and the 880-line `nfcxx-cuda-device.rb`
+(Digest, SecureRandom, ...). Both stay Ruby.
+
 ### Rescue, exception objects, Struct and File.open
 
 `begin`/`rescue` regions of a method or the main program lower (catch table entries of type 0). Each region has a handler

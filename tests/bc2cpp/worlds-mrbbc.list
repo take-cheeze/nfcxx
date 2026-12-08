@@ -4,6 +4,10 @@ optcarrot           1
 nfcxx_state_records 1
 nfcxx_emit_hip      1
 nfcxx_sanitize      1
+nfcxx_eccp_plan     1
+nfcxx_eccp_run      1
+nfcxx_modules_plan  1
+nfcxx_second_pass   1
 nfcxx_driver_tokens 1
 pathb_quote_scan    1
 pathb_ssa_tokenizer 1
