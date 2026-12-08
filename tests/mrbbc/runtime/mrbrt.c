@@ -18277,6 +18277,16 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       else if (tag_of(recv) == MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
       else no_method("count", recv);
       return;
+    case MRBBC_M_ASCII_ONLY_P: {
+      /* String#ascii_only?: every byte below 128, whatever the tag (an ASCII-8BIT string of such bytes is too) */
+      long i, n;
+      int ok = 1;
+      if (tag_of(recv) != MRBBC_STR) no_method("ascii_only?", recv);
+      n = str_of(recv)->len;
+      for (i = 0; i < n && ok; i++) ok = (unsigned char)str_of(recv)->p[i] < 0x80;
+      *dst = bool_value(ok);
+      return;
+    }
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }

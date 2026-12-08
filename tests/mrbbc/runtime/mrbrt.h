@@ -397,7 +397,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_HASH_INVERT, MRBBC_M_UNIQ_BANG,
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
-                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT };
+                    MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
+                    MRBBC_M_ASCII_ONLY_P };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,

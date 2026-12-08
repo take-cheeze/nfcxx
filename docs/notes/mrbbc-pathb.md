@@ -730,7 +730,9 @@ layouts with default/stress GC. They needed:
   character raises NotImplementedError rather than being left unmapped (`str_case_options.rb`, `rterr/str_case_option_*`).
   The case mappings without an option stay ASCII-only, as the pinned mruby's are, so TextCleaner's inputs change case only
   in ASCII letters and in U+0130/U+0131.
-Unicode case mapping in general, Enumerators, and the Rails-dependent `Slug`, `Enum` and `ImageSizer` remain outside.
+Unicode case mapping in general and Enumerators remain outside. Of the Rails-dependent files, `ImageSizer` and `Slug` are
+compiled whole by `tests/bc2cpp/mrbbc_discourse_rails.rb` with an ActiveSupport stand-in (see `tests/mrbbc/discourse/README.md`);
+`Enum`, a subclass of Hash, remains outside.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated

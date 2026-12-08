@@ -290,3 +290,42 @@ previous labels. `segmenter_entry.rb` segments each argument and prints the word
 The 31 texts in 9 runs cover nil, empty and whitespace-only input, single characters, numerals, half- and full-width forms,
 repeated kana, mixed Latin text, emoji and other 4-byte characters, accented Latin, punctuation, tabs and newlines, and a long
 paragraph. 54 comparisons over three layouts with default/stress GC.
+
+## Whole files with Rails dependencies: ImageSizer and Slug
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_rails.rb` compiles the pinned `lib/image_sizer.rb` and `lib/slug.rb` whole and
+unchanged. Both call Rails, which mrbbc does not compile. What they call is supplied by three files that both the CRuby
+reference and the native build load:
+
+- `active_support_prelude.rb`: a stand-in for the ActiveSupport 8.1 core extensions they use, written to ActiveSupport's
+  definitions: `blank?`, `present?` and `presence` on nil, booleans, Integer, Float, Symbol, Array, Hash and String;
+  `String#truncate`; `String#parameterize` with `transliterate` (I18n's default approximations table, copied under the MIT
+  license, and `?` for any other non-ASCII character); and `Array#extract_options!`.
+- `rails_fixtures.rb`: `SiteSetting` (the slug method, default locale and image limits, set by the entry), `I18n.with_locale`
+  (records the locale and yields), and `Emoji::EMOJI_CODE_REGEXP` as the pinned `app/models/emoji.rb` defines it.
+- `cgi_fixture.rb`: `CGI.escape`.
+
+`--activesupport` also runs the reference with the real `activesupport` and `cgi` gems in place of the stand-in and the CGI
+fixture, and requires the same output for every case. This checks the stand-in itself. It needs the gems installed
+(activesupport 8.1.4.1, the pinned `Gemfile.lock`'s) and is not run in CI.
+
+`rails_entry.rb` covers:
+
+- `ImageSizer.resize` and `crop`: sizes within both limits, over either or both, the `max_width`/`max_height` options over the
+  settings, String and Float sizes, String settings, and blank sizes (nil, empty and whitespace Strings) that return nil.
+- `Slug.for` by the `slug_generation_method` setting and by the `method:` keyword: `ascii` (accented Latin transliterated,
+  apostrophes dropped, other scripts removed), `encoded` (whitespace to `-`, reserved characters removed, downcased,
+  percent-encoded, no truncation), and `none`; a nil setting (ascii); emoji codes removed; numbers-only slugs and blank results
+  falling back to the default; underscores and repeated or edge dashes; and truncation to the default 255 and to a given length.
+  `Slug.for(nil)` raises in the `ascii` and `encoded` generators in CRuby too, so nil is passed with `none` only.
+- The stand-in's own methods on their own.
+
+52 cases in three layouts with default/stress GC (312 comparisons, and 52 more with `--activesupport`).
+
+Not covered: Unicode normalization (the inputs are NFC already), ActiveSupport's `tidy_bytes` (the inputs are valid UTF-8), I18n
+locale rules, and `truncate` of non-ASCII text. The native `String#length` counts bytes, as the pinned mruby's does, and CRuby
+counts characters, so the entry calls `truncate` on ASCII text only. Slug truncates only the ASCII its generators make.
+`String#ascii_only?` was added to the runtime for `transliterate` (`lower/str_ascii_only.rb`).
+
+`lib/enum.rb` is not covered: `Enum` subclasses Hash, and an instance of a program subclass of Hash is a plain object to the
+runtime, without Hash's methods.

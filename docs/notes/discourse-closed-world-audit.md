@@ -138,8 +138,9 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_more.rb` | `mobile_detection.rb`, `http_user_agent_encoder.rb`, `markdown_linker.rb` |
 | `mrbbc_discourse_lookup.rb` | `version.rb`, `timeline_lookup.rb`, `plugin/filter.rb`, `plugin/filter_manager.rb`, `second_factor/auth_manager_result.rb`, `onebox/file_type_finder.rb` |
 | `mrbbc_discourse_segmenter.rb` | `tiny_japanese_segmenter.rb` |
+| `mrbbc_discourse_rails.rb` | `image_sizer.rb`, `slug.rb` (with an ActiveSupport stand-in and SiteSetting/I18n/Emoji/CGI fixtures) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
-Prism and replace their Rails dependencies with named fixtures. That is 19 whole files; most of them are among the 219 that lower cleanly.
+Prism and replace their Rails dependencies with named fixtures. That is 21 whole files; most of them are among the 219 that lower cleanly.
 Most of the remaining clean files are validators, `json_api_kit`, onebox engines and service steps, which need ActiveRecord,
 `SiteSetting` or Rails to run. None of this is a Discourse boot.
