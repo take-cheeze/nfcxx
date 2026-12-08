@@ -3054,6 +3054,7 @@ BC2CPP_MAIN = lambda do
       return h;
     }
   CPP
+  print SharedEntry.runtime if SharedEntry.on?
   # IO_PUTS_MODEL: one shared body for every explicit-receiver `puts`, so the
   # by-name fallback exists once instead of once per site.
   puts <<~'IO_PUTS'
