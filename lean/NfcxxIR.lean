@@ -7,3 +7,4 @@ import NfcxxIR.Semantics
 import NfcxxIR.Speculation
 import NfcxxIR.JitInt
 import NfcxxIR.JitTyped
+import NfcxxIR.Poly
