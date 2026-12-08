@@ -21,6 +21,8 @@
 #       entry, an overloaded name and an extern "C" init (which stores it); compiled, it runs, a second state aborts
 #       under BC2CPP_IMPLICIT_STATE_CHECK, and without -DBC2CPP_IMPLICIT_STATE it does not compile;
 #     - the colocated generated fixture with BC2CPP_IMPLICIT_STATE=1 compiles, links and runs as the interpreter does.
+#     - SHARED_ENTRY (tools/bc2cpp/shared_entry.rb): there, a wrapper whose impl has other callers tail-calls the
+#       shared entry and answers by name as the interpreter does; BC2CPP_SHARED_ENTRY=0 keeps the wrapper.
 #
 # Usage: [MRBC=path/to/mrbc] [BC2CPP_MRUBY_FULL=dir | BC2CPP_FULL_BUILD_DIR=dir] ruby scripts/bc2cpp/shard_output_check.rb
 
@@ -776,15 +778,49 @@ end
 
 # IMPLICIT_STATE on the colocated generated code: the generation drops the state parameter, and the program built with
 # BC2CPP_IMPLICIT_STATE (its check on) runs as the interpreter does.
+# SHARED_ENTRY (shared_entry.rb): ColoLeaf#twice, called by name and twice directly, gets the shared one-argument
+# entry; #both, called only by name, keeps its own wrapper; by name both answer, and refuse a wrong count, as the
+# interpreter does. BC2CPP_SHARED_ENTRY=0 keeps the wrapper.
+IMPLICIT_SOURCE = COLO_SOURCE + <<~'RUBY'
+  class ColoLeaf
+    def twice(x); x * 2; end
+    def both(a, b); twice(a) + twice(b); end
+  end
+RUBY
+IMPLICIT_DRIVER = COLO_DRIVER.sub("puts 'end'\n", <<~'RUBY')
+  leaf = ColoLeaf.new(3)
+  puts leaf.twice(7)
+  puts leaf.both(1, 2)
+  begin
+    leaf.twice
+  rescue ArgumentError => e
+    puts e.message
+  end
+  puts 'end'
+RUBY
 Dir.mktmpdir('bc2cpp-implicit-state-generated') do |dir|
   keys = %w[BC2CPP_SHARDS BC2CPP_SHARD_MIN_BYTES BC2CPP_SHARD_COLOCATE BC2CPP_IMPLICIT_STATE BC2CPP_CXXFLAGS]
   saved = keys.to_h { |k| [k, ENV.fetch(k, nil)] }
   ENV.update('BC2CPP_SHARDS' => '3', 'BC2CPP_SHARD_MIN_BYTES' => '1', 'BC2CPP_SHARD_COLOCATE' => 'all',
              'BC2CPP_IMPLICIT_STATE' => '1')
-  code, err = Bc2cppFixtureRuntime.generate(COLO_SOURCE, dir, core: true, only_owners: COLO_OWNERS)
+  code, err = Bc2cppFixtureRuntime.generate(IMPLICIT_SOURCE, dir, core: true, only_owners: COLO_OWNERS)
+  Dir.mktmpdir('bc2cpp-shared-entry-off') do |off_dir|
+    ENV['BC2CPP_SHARED_ENTRY'] = '0'
+    off, = Bc2cppFixtureRuntime.generate(IMPLICIT_SOURCE, off_dir, core: true, only_owners: COLO_OWNERS)
+    ENV.delete('BC2CPP_SHARED_ENTRY')
+    off_text = off.to_s + [1, 2].map { |k| ShardOutput.shard_path(off_dir, 'fixture', k) }
+                               .map { |p| File.exist?(p) ? File.read(p) : '' }.join
+    suite.check('SHARED_ENTRY: BC2CPP_SHARED_ENTRY=0 keeps every wrapper',
+                !off_text.include?('return bc2cpp_shared_entry_o') &&
+                  off_text.include?('ColoLeaf_twice_impl(M, self, x)});'))
+  end
   ENV.delete('BC2CPP_IMPLICIT_STATE')
   shards = [1, 2].map { |k| ShardOutput.shard_path(dir, 'fixture', k) }
   text = code + shards.map { |p| File.exist?(p) ? File.read(p) : '' }.join
+  suite.check('SHARED_ENTRY: a wrapper whose impl has other callers tail-calls the shared entry; a sole caller keeps its own',
+              text.include?('return bc2cpp_shared_entry_o1(M, self, &ColoLeaf_twice_impl);') &&
+                text.match?(/ColoLeaf_both_impl\(M, self, a, b\)\}\);/) &&
+                !text.include?('&ColoLeaf_both_impl'))
   suite.check('IMPLICIT_STATE: the generated methods and their colocated copies lose the state parameter',
               text.match?(/^mrb_value ColoMid_step_impl\(mrb_value self\b.*\{ BC2CPP_IMPLICIT_M/) &&
                 text.match?(/^BC2CPP_COLO_ATTR static mrb_value bc2cpp_colo_ColoLeaf_scale_impl\(mrb_value self\b/) &&
@@ -797,7 +833,7 @@ Dir.mktmpdir('bc2cpp-implicit-state-generated') do |dir|
     body = <<~CPP
       static int scenario(mrb_state* M) {
         std::fflush(stdout);
-        mrb_load_string(M, R"SHD(#{COLO_DRIVER})SHD");
+        mrb_load_string(M, R"SHD(#{IMPLICIT_DRIVER})SHD");
         std::fflush(stdout);
         if (M->exc) { mrb_print_error(M); M->exc = nullptr; return 1; }
         return 0;
@@ -808,6 +844,9 @@ Dir.mktmpdir('bc2cpp-implicit-state-generated') do |dir|
     sections = Bc2cppFixtureRuntime.sections(output.to_s)
     suite.check('IMPLICIT_STATE: the generated program runs the fixture as the interpreter does',
                 sections['interpreted']&.last == 'end' && sections['interpreted'] == sections['compiled'])
+    suite.check('SHARED_ENTRY: by name the shared entry binds and refuses arguments as the interpreter does',
+                sections['compiled'].to_a.include?('14') && sections['compiled'].to_a.include?('6') &&
+                  sections['compiled'].to_a.include?('wrong number of arguments (given 0, expected 1)'))
     puts output.to_s.lines.last(20).join unless built && sections['interpreted'] == sections['compiled']
   end
   saved.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
