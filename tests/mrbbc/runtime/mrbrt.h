@@ -385,6 +385,9 @@ int mrbbc_unwind_check(MV *ret, MV *frame);
 int mrbbc_unwind_top_check(MV *ret, MV *frame);
 int mrbbc_top_exited(void);
 int mrbbc_break_take(MV *dst, MV *frame);
+/* After a call given a block: 0 when nothing is pending, 1 when it took a break whose home is frame (dst has its value),
+ * -2 when another exit is pending. */
+int mrbbc_block_site(MV *dst, MV *frame);
 /* A block's pending return or break across its protected region (mrb_lower.cpp): held while the region ends and its ensure
  * clause runs, then put back. */
 void mrbbc_unwind_hold(long *status, MV *value, MV **home);

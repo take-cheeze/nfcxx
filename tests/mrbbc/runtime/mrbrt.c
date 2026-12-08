@@ -3037,6 +3037,11 @@ int mrbbc_break_take(MV *dst, MV *frame) {
   return 0;
 }
 
+int mrbbc_block_site(MV *dst, MV *frame) {
+  if (!unwind_pending) return 0;
+  return mrbbc_break_take(dst, frame) ? 1 : -2;
+}
+
 /* A block's protected region ends with a pending return or break (mrb_lower.cpp, the region's epilogue): it leaves the global
  * state for the block's frame before mrbbc_protect restores the state from before the region (which would drop it). status
  * gets 2 for a return and 3 for a break; value and home are the frame's slots. Nothing pending: no change. */
