@@ -42,6 +42,7 @@ tests/poly/run.sh         # nfcpoly: evaluate Ruby, Lua, Python, JavaScript, Go 
 tests/ast/run.sh          # nfcast (lib/ast): the self-specializing AST interpreter with inlining of small functions and a tier for hot numeric kernels, checked against a real Lua 5.4 (both backends; docs/notes/ast.md)
 scripts/sycl-build.rb prog.cpp -o prog  # SYCL 2020 subset (lib/sycl): kernels to WGSL, run through WebGPU; --cpu for plain loops (docs/notes/sycl-webgpu.md)
 tests/sycl/run.sh         # SYCL programs on the host path and on WebGPU (Chromium/SwiftShader through Playwright), traps and refusals
+scripts/setup-shokado.sh  # Shokado (3rd/shokado): bto-c, skd-llc; then scripts/sycl-build.rb --backend=shokado prog.cpp -o prog: kernels to Bento, compiled by Shokado to SPIR-V, run on Vulkan (docs/notes/sycl-shokado.md)
 scripts/linux-qemu.sh     # minimal x86_64 Linux 6.8 (tinyconfig) + busybox initramfs, booted under qemu-system-x86_64; KCC=nfcc builds it with nfcc (docs/notes/linux-kernel.md)
 ./nfcxx --cosmo hello.c -o hello.com # Cosmopolitan: cosmocc (APE binary, runs on several OSes) via scripts/setup-cosmo.sh; C only so far (docs/notes/cosmo.md)
 scripts/setup-layout-edg.sh # the class layout dump front end (-fdump-record-layouts, -fdump-lang-class=, /d1reportSingleClassLayout; docs/notes/layout-dump.md)

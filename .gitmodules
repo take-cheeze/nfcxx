@@ -27,3 +27,7 @@
 [submodule "3rd/quickjs"]
 	path = 3rd/quickjs
 	url = https://github.com/bellard/quickjs
+[submodule "3rd/shokado"]
+	path = 3rd/shokado
+	url = https://github.com/shokado/shokado
+	shallow = true
