@@ -984,5 +984,72 @@ module UopGen
         end
       }
     end
+
+    # Measured composed Gather chains from compose_emit.py.
+    COMPOSE_CHAINS = {
+      "gather_reshape" => { inputs: %w[x], output_shape: [1, 1, 8, 4] },
+      "gather_reshape_matmul" => { inputs: %w[x w], output_shape: [1, 1, 8, 6] },
+      "gather_reshape_matmul_transpose" => { inputs: %w[x w], output_shape: [1, 1, 6, 8] },
+      "gather_reshape_matmul_transpose_add" => { inputs: %w[x w b], output_shape: [1, 1, 6, 8] }
+    }.freeze
+
+    # Retargets the 8 Gather index words in a composed chain's npu_params table
+    # (compose_emit.py), validating table size, zero-padding positions, and MCode layout.
+    def self.retarget_compose_gather_params(chain, template_words, reference_words, indices,
+                                            mcode_len: nil, template_mcode_len: nil,
+                                            seg_layout: nil, template_seg_layout: nil)
+      raise Error, "unmeasured chain #{chain.inspect}" unless COMPOSE_CHAINS.key?(chain)
+      unless indices.is_a?(Array) && indices.size == 8 && indices.all? { |v| v.is_a?(Integer) && v >= 0 && v < 16 }
+        raise Error, "indices must be 8 integers in [0, 15]"
+      end
+      raise Error, "reference npu_params size does not match template" unless reference_words.size == template_words.size
+      raise Error, "reference Gather index out of bounds" if reference_words[0, 8].any? { |v| v >= 16 }
+
+      (8...template_words.size).each do |i|
+        raise Error, "reference npu_params padding must be zero at word #{i}" if template_words[i].zero? && !reference_words[i].zero?
+      end
+      if mcode_len && template_mcode_len && mcode_len != template_mcode_len
+        raise Error, "reference MCode size does not match template"
+      end
+      if seg_layout && template_seg_layout && seg_layout != template_seg_layout
+        raise Error, "reference MCode segment layout does not match template"
+      end
+
+      (indices + reference_words[8..]).pack("V*")
+    end
+
+    # Value-independent structural signature and template-reuse check (template_model_generator.py).
+    def self.validate_template_topology(source_sig, template_source_sig, template_io, template_nodes)
+      raise Error, "source graph does not match validated AX template topology" unless source_sig == template_source_sig
+      template_src_io = [template_source_sig[:inputs].sort, template_source_sig[:outputs].sort]
+      raise Error, "compiled AX template IO does not match source graph" unless template_io == template_src_io
+      unless template_nodes.size == 1 && template_nodes[0] == "neu mode"
+        raise Error, "template must contain exactly one fused neu mode node"
+      end
+      true
+    end
+
+    # Retargets ScheduleIR buffer names by positional IO mapping (graph_generator.py).
+    def self.retarget_schedule_names(schedule, model_inputs, source_inputs, model_outputs, source_outputs)
+      return schedule if model_inputs.size != source_inputs.size || model_outputs.size != source_outputs.size
+
+      rename = {}
+      source_inputs.zip(model_inputs).each { |old_n, new_n| rename[new_n] = old_n if old_n != new_n }
+      source_outputs.zip(model_outputs).each { |old_n, new_n| rename[new_n] = old_n if old_n != new_n }
+
+      replace = lambda do |val|
+        case val
+        when String then rename.fetch(val, val)
+        when Array then val.map { |v| replace.call(v) }
+        when Hash then val.transform_values { |v| replace.call(v) }
+        else val
+        end
+      end
+
+      out = replace.call(schedule)
+      out[:inputs].zip(model_inputs).each { |entry, name| entry[:name] = name } if out[:inputs]
+      out[:outputs].zip(model_outputs).each { |entry, name| entry[:name] = name } if out[:outputs]
+      out
+    end
   end
 end

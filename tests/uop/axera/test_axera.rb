@@ -191,4 +191,19 @@ ginfo = A.build_npu_graph_info(sched, mcode_bytes: relaid.bytesize, npu_params_b
 check(ginfo[:segments].size == 4 && ginfo[:inputs].size == 2 && ginfo[:outputs].size == 1, "npu_graph_info counts")
 check(ginfo[:mcode_size] == relaid.bytesize && ginfo[:npu_params_size] == 244, "npu_graph_info sizes")
 
+# 13. compose_emit / template_model_generator / graph_generator helpers
+tpl_w = [0, 1, 2, 3, 4, 5, 6, 7, 0x3f800000, 0, 0x40000000]
+ref_w = [7, 6, 5, 4, 3, 2, 1, 0, 0x3f800000, 0, 0x40000000]
+retargeted = A.retarget_compose_gather_params("gather_reshape", tpl_w, ref_w, [15, 14, 13, 12, 11, 10, 9, 8],
+                                            mcode_len: 128, template_mcode_len: 128, seg_layout: [[0, 64]], template_seg_layout: [[0, 64]])
+check(retargeted.unpack("V*") == [15, 14, 13, 12, 11, 10, 9, 8, 0x3f800000, 0, 0x40000000], "retarget_compose_gather_params")
+check_raises("nonzero compose padding") { A.retarget_compose_gather_params("gather_reshape", tpl_w, [0]*8 + [1, 1, 1], [0]*8) }
+
+sig = { inputs: [["x", 1, [1, 1, 4, 16]]], outputs: [["y", 1, [1, 1, 8, 4]]] }
+check(A.validate_template_topology(sig, sig, [sig[:inputs], sig[:outputs]], ["neu mode"]), "validate_template_topology")
+check_raises("non-neu-mode") { A.validate_template_topology(sig, sig, [sig[:inputs], sig[:outputs]], ["Relu"]) }
+
+sched_re = A.retarget_schedule_names(sched, %w[in0 in1], %w[x y], %w[out0], %w[z])
+check(sched_re[:inputs].map { |e| e[:name] } == %w[in0 in1], "retarget_schedule_names inputs")
+
 puts "#{$checks} checks passed"
