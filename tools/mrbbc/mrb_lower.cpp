@@ -2021,7 +2021,29 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.literal_block_of[&child_at(irep, insns[prev].args[1], insns[prev].pc)] = call;
       }
     }
-    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
+    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+      pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
+      // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
+      // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
+      // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
+      if (sh.lexical.count(&irep) == 0 || sh.lexical.at(&irep).empty()) {
+        std::string base;
+        std::size_t j = before(insns, i);
+        while (j < insns.size() && (insns[j].op == mrb::OP_LOADNIL || insns[j].op == mrb::OP_GETCONST ||
+                                     insns[j].op == mrb::OP_GETMCNST) && insns[j].args[0] == in.args[0] + 1 && in.op == mrb::OP_CLASS)
+          j = before(insns, j);
+        std::vector<std::string> chain;
+        while (j < insns.size() && insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) {
+          chain.push_back(sym_at(irep, insns[j].args[1], insns[j].pc));
+          j = before(insns, j);
+        }
+        if (j < insns.size() && insns[j].op == mrb::OP_GETCONST && insns[j].args[0] == in.args[0]) {
+          base = sym_at(irep, insns[j].args[1], insns[j].pc);
+          for (auto it = chain.rbegin(); it != chain.rend(); ++it) base += "|" + *it;
+          pending_cls[in.args[0]] = base + "|" + pending_cls[in.args[0]];
+        }
+      }
+    }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;

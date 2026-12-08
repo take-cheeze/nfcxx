@@ -234,3 +234,59 @@ dependencies. The CRuby reference requires the same snapshots. `utils_entry.rb` 
   multi-line) and `to_s` (4 cases).
 
 The 23 cases run in three layouts with default/stress GC (138 differential checks).
+
+## Whole file: ONPDiff
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_onpdiff.rb` compiles the pinned `lib/onpdiff.rb` whole and unchanged; it has
+no external dependencies. `onpdiff_entry.rb` runs `diff`, `short_diff` and `paragraph_diff` on `|`-separated token lists
+(empty sides, identical lists, insertions, deletions and replacements), and the comparison budget: a factor of 0 raises
+`ONPDiff::DiffLimitExceeded`, whose readers and message (an Exception subclass that calls `super(msg)`) are compared. 12
+cases in three layouts with default/stress GC (72 comparisons).
+
+## Whole files: MobileDetection, HttpUserAgentEncoder and MarkdownLinker
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_more.rb` compiles the pinned `lib/mobile_detection.rb`,
+`lib/http_user_agent_encoder.rb` and `lib/markdown_linker.rb` whole and unchanged. `more_entry.rb` covers
+`mobile_device?` and `modern_mobile_device?` on iPhone, iPad, Android, desktop and over-long user agents;
+`HttpUserAgentEncoder.ensure_utf8` on nil, UTF-8, BINARY with invalid bytes and US-ASCII input (the encoding name and bytes
+are compared); and `MarkdownLinker#create` and `#references` across two reference blocks. 11 cases in three layouts with
+default/stress GC (66 comparisons).
+
+## Whole files: Version, TimelineLookup, Plugin::Filter, SecondFactor::AuthManagerResult and Onebox::FileTypeFinder
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_lookup.rb` compiles six pinned files whole and unchanged: `lib/version.rb`,
+`lib/timeline_lookup.rb`, `lib/plugin/filter_manager.rb`, `lib/plugin/filter.rb`, `lib/second_factor/auth_manager_result.rb`
+and `lib/onebox/file_type_finder.rb`. Snapshots under `lib/` subdirectories keep their path in `upstream/` and in the manifest.
+The one fixture is `lookup_prelude.rb`, which declares `module SecondFactor` (Discourse defines it in files the test does not
+load); `auth_manager_result.rb` opens the class as `class SecondFactor::AuthManagerResult`. `lookup_entry.rb` covers:
+
+- `Discourse::VERSION`: the module body's `defined?(::Discourse::VERSION)` guard, `STRING.split`, the parts, `&.split(...)&.[](1)`
+  and `private_constant :PARTS` (an explicit `VERSION::PARTS` read is NameError).
+- `TimelineLookup.build`: the default and explicit `max_values`, sampling every n-th tuple, the always-kept last tuple, repeated
+  days, early return on a non-Array tuple, and generated inputs of 50 to 1,000 tuples.
+- `Plugin::Filter` and `FilterManager`: the memoized manager, filters applied in order, an unknown name, and `register`'s
+  ArgumentError for a block of the wrong arity or no block (a bare `raise ArgumentError`, whose message is the class name).
+- `SecondFactor::AuthManagerResult`: each status's predicates and `data`, and the ArgumentError for an unknown status. Its
+  message ends with `STATUSES.inspect`, whose Hash format differs between CRuby 3.3 and 3.4; the text before it and the status
+  names it lists are compared, not the Hash format. `STATUSES` is a private constant.
+- `Onebox::FileTypeFinder.from_file_name`: the extensionless names and the multi-part extensions (case-insensitive), the last-dot
+  split, a trailing dot, dot files, and names with no extension.
+
+17 cases in three layouts with default/stress GC (102 comparisons).
+
+These files needed two runtime fixes. A class opened as `class A::B` at the top level now reads its constants with CRuby's
+cref: `A::B`, then the top level, not `A` (the lowering writes the scope `A|B`; `lower/scoped_class_consts.rb`). An exception
+raised or made without a message (`raise Klass`, `raise Klass, nil`, `Klass.new`) has the class's name as its message and
+`to_s` (`lower/exception_default_message.rb`). A program-defined `to_s` is not used as the message: CRuby's `message` calls
+it, mruby's does not.
+
+## Whole file: TinyJapaneseSegmenter
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_segmenter.rb` compiles the pinned `lib/tiny_japanese_segmenter.rb` (1,491
+lines) whole and unchanged: the `CHARTYPE` table of `Regexp.compile`d UTF-8 character classes (kanji numerals, kanji,
+hiragana, full- and half-width katakana, Latin and digits), the score tables (constants of String-keyed Hashes), and
+`TinyJapaneseSegmenter.segment`, which walks `text.chars` and adds the table scores of each window of characters, types and
+previous labels. `segmenter_entry.rb` segments each argument and prints the word count and the words, so an empty word shows.
+The 31 texts in 9 runs cover nil, empty and whitespace-only input, single characters, numerals, half- and full-width forms,
+repeated kana, mixed Latin text, emoji and other 4-byte characters, accented Latin, punctuation, tabs and newlines, and a long
+paragraph. 54 comparisons over three layouts with default/stress GC.

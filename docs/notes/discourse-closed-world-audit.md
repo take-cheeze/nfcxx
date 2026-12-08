@@ -117,3 +117,29 @@ pattern occurs for `Descriptor` and `FileDescriptor`. This is a converter bug in
 type-table initializer. It is not fixed here: correcting it changes the edit model, and the converter's test suite has
 no fixture for it. The gem's own C compile was not measured, so the question "our step or the gem's compile" is answered
 for the conversion only: our step fails in about 5.5 minutes before it reaches the gem's compile.
+
+## Native coverage of Discourse's own files
+
+`tests/bc2cpp/mrbbc_discourse_census.rb` lowers every `lib/**/*.rb` of the pin one file at a time. On 2026-12-08: 1,060
+files, all compiled to RITE; 219 lower with no refusal; 13,909 refusals in 4,699 of 15,755 functions (587 are mrbbc's own:
+mruby core methods it does not lower yet; the rest are calls into other Discourse files, CRuby core and the gems).
+
+A file that lowers with no refusal can still fail when it runs. The files below are compiled whole and unchanged, and their
+output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases):
+
+| Test | Files |
+|---|---|
+| `mrbbc_discourse_profiler.rb` | `method_profiler.rb` (overlay 0001) |
+| `mrbbc_discourse_production.rb` | `middleware/anonymous_cache.rb` (overlay 0002; compared: `build_cache_key`) |
+| `mrbbc_discourse_numeric.rb` | `color_math.rb`, `base62.rb`, `gaps.rb` |
+| `mrbbc_discourse_text.rb` | `text_cleaner.rb` |
+| `mrbbc_discourse_utils.rb` | `browser_detection.rb`, `content_buffer.rb` |
+| `mrbbc_discourse_onpdiff.rb` | `onpdiff.rb` |
+| `mrbbc_discourse_more.rb` | `mobile_detection.rb`, `http_user_agent_encoder.rb`, `markdown_linker.rb` |
+| `mrbbc_discourse_lookup.rb` | `version.rb`, `timeline_lookup.rb`, `plugin/filter.rb`, `plugin/filter_manager.rb`, `second_factor/auth_manager_result.rb`, `onebox/file_type_finder.rb` |
+| `mrbbc_discourse_segmenter.rb` | `tiny_japanese_segmenter.rb` |
+
+The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
+Prism and replace their Rails dependencies with named fixtures. That is 19 whole files; most of them are among the 219 that lower cleanly.
+Most of the remaining clean files are validators, `json_api_kit`, onebox engines and service steps, which need ActiveRecord,
+`SiteSetting` or Rails to run. None of this is a Discourse boot.
