@@ -903,5 +903,86 @@ module UopGen
     def self.gather_npu_params(indices)
       indices.pack("V*").b
     end
+
+    # Relays out one compressed segment in an MCode blob (step_recalibrate.py: relayout).
+    def self.mcode_relayout_segment(blob, index, stream)
+      mc = blob.b
+      st = stream.b
+      man = mcode_parse_manifest(mc)
+      segs = man[:segments]
+      raise Error, "mcode_relayout_segment: index #{index} out of range" if index < 0 || index >= segs.size
+      seg = segs[index]
+      raise Error, "mcode_relayout_segment: segment #{index} is not compressed" unless seg[:compressed]
+
+      old_room = seg[:length]
+      new_room = ((st.bytesize + 31) / 32) * 32
+      delta = new_room - old_room
+      boundary = seg[:offset] + old_room
+      s0 = segs[0][:offset]
+
+      out = (mc.byteslice(0, seg[:offset]) + st + ("\x00".b * (new_room - st.bytesize)) +
+             mc.byteslice(boundary, mc.bytesize - boundary)).b
+
+      vec = man[:tail_vector]
+      n = segs.size
+      put_field = lambda do |table_idx, field, val|
+        p = vec + 4 + 4 * table_idx
+        tpos = p + mc.byteslice(p, 4).unpack1("V")
+        voff = mc.byteslice(tpos, 4).unpack1("l<")
+        vt = tpos - voff
+        _vsz, tsz = mc.byteslice(vt, 4).unpack("v2")
+        foff = mc.byteslice(vt + 4 + 2 * field, 2).unpack1("v")
+        raise Error, "mcode_relayout_segment: field #{field} missing in tail table" if foff.zero?
+        width = (foff + 4 <= tsz) ? 4 : 2
+        at = tpos + foff + delta
+        out[at, width] = [val].pack(width == 4 ? "V" : "v")
+      end
+
+      if delta.zero?
+        put_field.call(n - 1 - index, 5, st.bytesize)
+        return out
+      end
+
+      (0...(s0 - 3)).step(4) do |o|
+        u = mc.byteslice(o, 4).unpack1("V")
+        out[o, 4] = [u + delta].pack("V") if o + u >= boundary && o + u <= mc.bytesize
+      end
+
+      if s0 >= 4 && mc.byteslice(s0 - 4, 4).unpack1("V") * 8 == segs.sum { |s| s[:length] }
+        words = mc.byteslice(s0 - 4, 4).unpack1("V")
+        out[s0 - 4, 4] = [words + delta / 8].pack("V")
+      end
+
+      put_field.call(n - 1 - index, 2, new_room / 8)
+      put_field.call(n - 1 - index, 5, st.bytesize)
+      out
+    end
+
+    # Builds AX650 `neu mode` `npu_graph_info` JSON & compose segment manifest from ScheduleIR
+    # (compose_emit.py / template_model_generator.py).
+    def self.build_npu_graph_info(sched, mcode_bytes:, npu_params_bytes:)
+      tensor_entry = lambda do |buf, offset|
+        {
+          name: buf[:name],
+          shape: buf[:shape],
+          elem_type: buf[:elem_type],
+          nbytes: buf[:nbytes],
+          offset: offset
+        }
+      end
+      alloc_map = {}
+      sched[:allocations].each { |a| alloc_map[a[:name]] = a[:offset] }
+      {
+        schema_version: 1,
+        inputs: sched[:inputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        outputs: sched[:outputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        memory_size: sched[:memory_size],
+        mcode_size: mcode_bytes,
+        npu_params_size: npu_params_bytes,
+        segments: sched[:kernels].each_with_index.map do |k, idx|
+          { segment: idx, kernel: k[:name], chain: k[:chain], inputs: k[:inputs], output: k[:output] }
+        end
+      }
+    end
   end
 end

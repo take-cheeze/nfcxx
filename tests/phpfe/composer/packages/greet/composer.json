@@ -1,0 +1,9 @@
+{
+    "name": "phpfe-test/greet",
+    "version": "2.1.0",
+    "license": "MIT",
+    "autoload": {
+        "psr-4": {"Greet\\": "src/"},
+        "files": ["src/functions.php"]
+    }
+}

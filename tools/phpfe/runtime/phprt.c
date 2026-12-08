@@ -577,6 +577,20 @@ int phprt_isset_dim(const PV *c0, const PV *key) {
   return phprt_isset(&t);
 }
 
+PV *phprt_dim_u(PV *c, const PV *key) {
+  PV *w = W(c);
+  if (w->tag == PHP_OBJECT) return phprt_dim_w(c, key);
+  if (w->tag == PHP_ARRAY) {
+    PV k = norm_key(key);
+    if (arr_find(arr(w), &k) >= 0) return phprt_dim_w(c, key);
+  }
+  if (w->tag == PHP_STRING) phprt_fatal("Error", "Cannot unset string offsets");
+  PV *r = xalloc(sizeof *r);
+  memset(r, 0, sizeof *r);
+  set_null(r);
+  return r;
+}
+
 void phprt_unset_dim(PV *c, const PV *key) {
   c = W(c);
   if (c->tag == PHP_OBJECT && array_access(obj(c), "offsetUnset", NULL, key, 1)) return;

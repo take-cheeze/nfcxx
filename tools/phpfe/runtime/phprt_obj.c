@@ -2913,6 +2913,7 @@ static void init_builtins(void) {
   iface("ArrayAccess", NULL, (const char *[]){"offsetExists", "offsetGet", "offsetSet", "offsetUnset", NULL});
   iface("Countable", NULL, (const char *[]){"count", NULL});
   iface("JsonSerializable", NULL, (const char *[]){"jsonSerialize", NULL});
+  iface("Serializable", NULL, (const char *[]){"serialize", "unserialize", NULL});
   iface("UnitEnum", NULL, NULL);
   iface("BackedEnum", "UnitEnum", NULL);
   iface("Throwable", "Stringable", NULL);

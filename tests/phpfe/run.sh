@@ -4,6 +4,9 @@
 # build/qbe/qbe and linked with tools/phpfe/runtime (scripts/php-build.sh does these steps), then run:
 #   run/*.php      stdout and the exit status must equal php's.
 #   progs/*/       the same for a program of several files (main.php, with every *.php of the directory compiled in).
+#   composer/app   a Composer project whose packages are composer/packages/* (path repositories, no network): installed by
+#                  `composer` (skipped without it), built with php-build.sh --composer and, with an authoritative
+#                  classmap, by `nfcxx composer.json`; its bin's stdout and status must equal php's both times.
 #   rterr/*.php    a runtime error: stdout and the status (255) must equal php's, and the first line of stderr must
 #                  equal php's (the file and line it names included).
 #   refused/*.php  outside the subset: php_lower must exit 3 with "refused: " on stderr and nothing on stdout.
@@ -88,6 +91,56 @@ for d in "$dir"/progs/*/; do
     fail=1
   fi
 done
+
+# composer/: a Composer project, installed in $work (path repositories, packagist off), built as php-build.sh --composer
+# builds it, then by the driver with an authoritative classmap. The packages' files outside their autoload paths that the
+# front end refuses are left out (build.php, classes/Excluded), and their tests/ are not compiled at all.
+nc=0
+if command -v composer > /dev/null 2>&1; then
+  cw=$work/composer
+  mkdir -p "$cw"
+  cp -r "$dir/composer/app" "$dir/composer/packages" "$cw/"
+  if ! (cd "$cw/app" && COMPOSER_HOME=$cw/home composer install --no-interaction --quiet --no-plugins) > "$cw/install.log" 2>&1; then
+    echo "FAIL composer install: $(head -3 "$cw/install.log")"
+    fail=1
+  else
+    for mode in psr4 authoritative; do
+      if [ "$mode" = psr4 ]; then
+        "$root/scripts/php-build.sh" --composer "$cw/app" -o "$cw/prog_$mode" 2> "$cw/$mode.err"; st=$?
+      else
+        (cd "$cw/app" && COMPOSER_HOME=$cw/home composer dump-autoload --classmap-authoritative --no-interaction --quiet) &&
+          "$root/nfcxx" "$cw/app/composer.json" -o "$cw/prog_$mode" 2> "$cw/$mode.err"; st=$?
+      fi
+      if [ "$st" -ne 0 ]; then
+        echo "FAIL composer $mode: $(head -3 "$cw/$mode.err")"
+        fail=1
+        continue
+      fi
+      if ! grep -q "skipped $cw/app/vendor/phpfe-test/greet/build.php: refused" "$cw/$mode.err" ||
+        grep -q '/tests/' "$cw/$mode.err"; then
+        echo "FAIL composer $mode: the packages' other files: $(head -3 "$cw/$mode.err")"
+        fail=1
+      fi
+      nc=$((nc + 1))
+      (cd "$cw/app" && "$cw/prog_$mode" > "$cw/$mode.got" 2> /dev/null); gs=$?
+      (cd "$cw/app" && ref bin/app > "$cw/$mode.want" 2> /dev/null); ws=$?
+      if [ "$gs" -ne "$ws" ] || ! cmp -s "$cw/$mode.want" "$cw/$mode.got"; then
+        echo "FAIL composer $mode: status $gs (php $ws)"
+        diff -a "$cw/$mode.want" "$cw/$mode.got" | head -10
+        fail=1
+      fi
+    done
+  fi
+  # a project without vendor/autoload.php is refused with the advice to install it
+  mkdir -p "$cw/bare"
+  echo '{"bin": ["main.php"]}' > "$cw/bare/composer.json"
+  "$root/scripts/php-build.sh" --composer "$cw/bare" -o "$cw/bare/prog" 2> "$cw/bare.err"; st=$?
+  { [ "$st" -eq 1 ] && grep -q 'run composer install' "$cw/bare.err"; } ||
+    { echo "FAIL composer: a project not installed: status $st: $(head -2 "$cw/bare.err")"; fail=1; }
+  nc=$((nc + 1))
+else
+  echo "phpfe: composer/ skipped (no composer)"
+fi
 
 # serve/: the program built from it answers HTTP (prog --serve) as php -S does (serve_check.sh).
 ns=0
@@ -218,4 +271,4 @@ if [ "$fail" -ne 0 ]; then
   echo "phpfe: FAILED"
   exit 1
 fi
-echo "phpfe: $n programs print what php prints ($nu with --unbox), $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nt type checks, $nd driver checks"
+echo "phpfe: $n programs print what php prints ($nu with --unbox), $nc Composer project checks, $ns HTTP requests answer as php -S does, $nr runtime errors match, $nf refusals, $nt type checks, $nd driver checks"

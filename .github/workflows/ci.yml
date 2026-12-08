@@ -530,6 +530,8 @@ jobs:
             - "scripts/nfcxx-sanitize-main.rb"
             - "scripts/nfcxx-sanitize-core.rb"
             - "tests/driver-emithip/**"
+            - "tests/driver-mrbbc/**"
+            - "scripts/nfcxx-mrbbc*"
             - "scripts/setup-mrbbc*"
             - "scripts/pathb-qbe-emit.rb"
             # The other Ruby scripts a world compiles (tests/bc2cpp/worlds.list): a change to one is a change to its world. Without
@@ -1071,6 +1073,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_it_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_embedded_vars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_mruby41_runtime.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
@@ -1098,6 +1101,7 @@ jobs:
           NFCXX_STATE_RECORDS_BACKEND=ruby bash tests/driver-state-records/run.sh
           NFCXX_EMIT_HIP_BACKEND=mrbbc bash tests/driver-emithip/run.sh
           NFCXX_EMIT_HIP_BACKEND=ruby bash tests/driver-emithip/run.sh
+          NFCXX_DRIVER_MRBBC_REQUIRE=1 bash tests/driver-mrbbc/run.sh
           CMDS
 
       - name: Golden, CLI and integration tests against the fork's mrbc
@@ -1182,6 +1186,7 @@ jobs:
           bundle exec ruby bc2cpp/tools/mrbc_rb/snapshot_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/it_param_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
+          bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 
   # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
   # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout

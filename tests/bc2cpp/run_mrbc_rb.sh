@@ -2,7 +2,7 @@
 # The mrbc_rb golden comparison (bc2cpp/tools/mrbc_rb/golden_test.rb): the Ruby RITE emitter's bytes against the fork's
 # `mrbc -g`, built here from the pinned world's 3rd/mruby with its own build config (the default one, as the emitter was
 # checked). Then the other two checks that need that oracle: cli_test.rb (bin/mrbc_rb, every output format of mrbc, also on
-# the several-file gem sets with -g -S), codedump_test.rb (the instruction listing of mrbc -v) integration_test.rb (bc2cpp's own loader through the emitter), lib_test.rb (MrbcRb::Cli and the tree-based CDump), structured_test.rb (the emitter's irep tree equals the parsed image), it_param_test.rb (the opt-in `it` block parameter; no oracle needed) and embedded_vars_test.rb (mruby 4.1's opt-in `"#@ivar"` interpolation; no oracle needed). Fails if the
+# the several-file gem sets with -g -S), codedump_test.rb (the instruction listing of mrbc -v) integration_test.rb (bc2cpp's own loader through the emitter), lib_test.rb (MrbcRb::Cli and the tree-based CDump), structured_test.rb (the emitter's irep tree equals the parsed image), it_param_test.rb (the opt-in `it` block parameter; no oracle needed) embedded_vars_test.rb (mruby 4.1's opt-in `"#@ivar"` interpolation; no oracle needed) and mruby41_test.rb (4.1's opt-in codegen fixes; no oracle needed). Fails if the
 # oracle does not build or any comparison differs. Runs with the root Gemfile (Prism 1.9.0).
 #   BC2CPP_RPG_DIR=dir        use an existing rpg-maker-clone checkout (tests/bc2cpp/fetch.sh)
 #   MRBC_RB_CLI_SAMPLE=n      cli_test.rb, codedump_test.rb: check only every n-th single file of bc2cpp/ (default: all; ~2 min)
@@ -43,4 +43,5 @@ bundle exec ruby bc2cpp/tools/mrbc_rb/structured_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/mruby_build_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/it_param_test.rb
 bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
+bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 CMDS

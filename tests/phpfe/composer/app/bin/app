@@ -1,0 +1,38 @@
+#!/usr/bin/env php
+<?php
+// The entry of the Composer project (its "bin"): Composer's autoloader finds every class.
+declare(strict_types=1);
+
+use App\Report\Summary;
+use Composer\Autoload\ClassLoader;
+use Composer\InstalledVersions;
+use Greet\Greeter;
+
+require __DIR__ . '/../vendor/autoload.php';
+
+$g = new Greeter('en');
+echo $g->greet('world'), "\n";
+echo (new Greeter('fr'))->greet('monde'), "\n";
+echo greet_shout('autoloaded file'), "\n";   // autoload "files"
+echo Legacy_Thing::describe(), "\n";          // psr-0
+echo (new LegacyClassmapped())->name(), "\n"; // classmap
+var_dump(class_exists('Legacy\\Excluded\\Broken'));  // exclude-from-classmap: not autoloadable
+var_dump(class_exists('App\\Nope'));
+
+$s = new Summary(['b' => 2, 'a' => 1, 'c' => 3]);
+echo $s, "\n";
+$copy = unserialize(serialize($s));
+echo get_class($copy), ' ', $copy, "\n";
+var_dump($copy instanceof Serializable);
+
+// unset() of an element of a missing element creates nothing
+$m = ['x' => ['y' => 1]];
+unset($m['x']['y'], $m['nope']['deeper']);
+var_dump($m);
+
+echo InstalledVersions::getRootPackage()['name'], "\n";
+foreach (['phpfe-test/greet', 'phpfe-test/legacy', 'phpfe-test/absent'] as $p) {
+    echo $p, ': ', InstalledVersions::isInstalled($p) ? InstalledVersions::getPrettyVersion($p) : 'not installed', "\n";
+}
+echo count(ClassLoader::getRegisteredLoaders()), " loader\n";
+exit($s->total() === 6 ? 0 : 1);

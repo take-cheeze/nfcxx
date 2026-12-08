@@ -79,4 +79,12 @@ check(Q.qdq_requant_ref(-100_000, 0, 0.01, 131, 131) == 131, "qdq_requant_ref re
 rq_c = Q.emit_qdq_requant_c(zy: 131, lo: 131)
 check(rq_c.include?("nfc_qdq_requant") && rq_c.include?("__builtin_nearbyintf"), "emit_qdq_requant_c")
 
+# 6. QLinearAdd reference & C kernel + 32-ch ring pad
+check(Q.qlinear_add_ref(100, 200, ra, rb, fixed) == 162, "qlinear_add_ref")
+check(Q.qlinear_add_ref(255, 255, 1.0, 1.0, 10.0) == 255, "qlinear_add_ref clamp hi")
+qadd_c = Q.emit_qlinear_add_c(ra: ra, rb: rb, fixed: fixed)
+check(qadd_c.include?("nfc_qlinear_add") && qadd_c.include?("__builtin_nearbyintf"), "emit_qlinear_add_c")
+ring_c = Q.emit_qdq_ring_pad_c
+check(ring_c.include?("nfc_qdq_ring_pad") && ring_c.include?("((r + 1) * wp + 1) * 32"), "emit_qdq_ring_pad_c")
+
 puts "#{$checks} checks passed"

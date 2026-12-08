@@ -19,6 +19,7 @@ require_relative "nfcxx-setup-args"
 require_relative "nfcxx-setup-state"
 require_relative "trace"
 require_relative "nfcxx-emit-c"
+require_relative "nfcxx-mrbbc"
 
 module NfcxxBody
   ROOT = File.expand_path("..", __dir__)
@@ -140,10 +141,55 @@ module NfcxxBody
     NfcxxSetupState.apply_text(text.to_s, @state_values, @env)
   end
 
-  # the state as the shell records the driver writes (scripts/driver-state.rb): k NAME, then v VALUE for each value
-  def state_put(out, name, *values)
-    out << "k#{name}\0"
-    values.flatten.each { |x| out << "v#{x}\0" }
+  # a group of the state: NAME and its values, collected in GROUPS for state_records
+  def state_put(groups, name, *values)
+    groups << [name.to_s, values.flatten.map(&:to_s)]
+  end
+
+  STATE_SEP = "\x1e"
+
+  # the state as the shell records the driver writes (scripts/driver-state.rb): k NAME, then v VALUE for each value. Written by
+  # the compiled nfcxx-state-records when it is built and fresh (scripts/nfcxx-mrbbc.rb), else here; the bytes are the same.
+  def state_records(groups)
+    exe = mrbbc_exe("nfcxx-state-records")
+    if exe && groups.none? { |n, vs| n == STATE_SEP || vs.include?(STATE_SEP) }
+      r = NfcxxMrbbc.run(exe, groups.flat_map { |n, vs| [n, *vs, STATE_SEP] })
+      if r
+        out, err, st = r
+        $stderr.write(err)
+        fail!("nfcxx: #{exe} failed", st == 0 ? 1 : st) unless st == 0
+        return out
+      end
+    end
+    fail!("nfcxx: #{exe} could not run these records; set NFCXX_STATE_RECORDS_BACKEND=auto or ruby", 1) if exe && mrbbc_forced?("nfcxx-state-records")
+    out = +""
+    groups.each do |name, values|
+      out << "k#{name}\0"
+      values.each { |x| out << "v#{x}\0" }
+    end
+    out
+  end
+
+  # the compiled helper NAME to run (scripts/nfcxx-mrbbc.rb), or nil for the in-process Ruby
+  def mrbbc_exe(name)
+    NfcxxMrbbc.exe(name, @env)
+  rescue NfcxxMrbbc::Unavailable => e
+    fail!(e.message, 1)
+  end
+
+  def mrbbc_forced?(name) = @env[NfcxxMrbbc::HELPERS.fetch(name)[0]] == "mrbbc"
+
+  # the -I, -D and -U words of CFLAGS, in order: what the rewriter gets on the --emit-hip route (the compiled nfcxx-emit-hip when
+  # it is built and fresh, else the same filter here)
+  def hip_options(cflags)
+    exe = mrbbc_exe("nfcxx-emit-hip")
+    r = exe && NfcxxMrbbc.run(exe, ["plan", *cflags])
+    fail!("nfcxx: #{exe} could not be started", 1) if exe && !r && mrbbc_forced?("nfcxx-emit-hip")
+    return cflags.select { |f| f =~ /\A-[IDU]/ } unless r
+    out, err, st = r
+    $stderr.write(err)
+    fail!("nfcxx: #{exe} failed", st == 0 ? 1 : st) unless st == 0
+    out.split("\0")
   end
 
   # a command that cannot be started is status 127, as the shell reports it (its message goes to standard error)
@@ -396,7 +442,7 @@ module NfcxxBody
     case st
     when 0 then nil
     when 3
-      hip = a("cflags").select { |f| f =~ /\A-[IDU]/ }
+      hip = hip_options(a("cflags"))
       cu = a("cu_inputs")[0]
       exec_status = run_cmd(File.join(ROOT, "build", "cuda-rewrite"), "--hip", *hip, cu)
       raise Exit.new(exec_status)
@@ -451,7 +497,7 @@ module NfcxxBody
   # --- the modules block -------------------------------------------------------------------------------------------
 
   def modules_plan_input
-    out = +""
+    out = []
     state_put(out, "root", ROOT)
     state_put(out, "out", v("out"))
     state_put(out, "moddir", v("moddir"))
@@ -461,7 +507,7 @@ module NfcxxBody
     state_put(out, "cfiles", a("cfiles"))
     state_put(out, "srcs", a("srcs"))
     state_put(out, "argv", @argv)
-    out
+    state_records(out)
   end
 
   def modules_block
@@ -979,7 +1025,7 @@ module NfcxxBody
 
   # the records of the eccp command line (scripts/nfcxx-eccp-plan.rb reads them: the groups of the body's eccp_plan_input)
   def eccp_plan_input(eccp_bin, eccp_out, moves)
-    out = +""
+    out = []
     state_put(out, "eccp", eccp_bin)
     state_put(out, "std", v("std"))
     state_put(out, "dialect", v("dialect"))
@@ -990,7 +1036,7 @@ module NfcxxBody
     state_put(out, "compile_only", v("compile_only"))
     %w[sys_inc hosted_libs keep_static profile_opts eh_unwind picopts cobjs pre_opts cuda_opts shim vlart rtlib].each { |n| state_put(out, n, a(n)) }
     state_put(out, "moves", moves)
-    out
+    state_records(out)
   end
 
   def eccp_plan_run(eccp_bin, eccp_out, eccp_dir, moves)
