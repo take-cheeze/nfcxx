@@ -196,6 +196,22 @@ The K×8 matmul is 3.1× faster than plain HVX and 2.3× faster than `--dma=udma
 VTCM) instead of the engine it is still 2.2× faster than plain. Staging a hand-edited program's 128 KB `B` cost 2 µs and gained
 nothing, which is where the default minimum of 256 KB comes from. Every output equals the interpreter's.
 
+**`--auto`: chosen per kernel** (`docs/notes/uop-kernel-script.md`, "Per kernel"): the copies and staging for the matmul kernels,
+`l2fetch` for the elementwise ones. Rendered with `--auto --dma=udma`, run twice on a later day, fastest of each round (µs):
+
+| case | hvx | udma | prefetch | `--dma=udma --vtcm` | `--auto --dma=udma` |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] | 116 / 116 | 106 / 106 | 116 / 116 | 107 / 107 | 105 / 105 |
+| numpy relu(x@w+bias), same size | 116 / 116 | 107 / 107 | 117 / 117 | 107 / 107 | 105 / 105 |
+| relu(p*q+r) [64,1000] | 39 / 36 | 59 / 58 | 36 / 36 | 59 / 58 | 36 / 37 |
+| matmul, K×8 | 1974 / 1985 | 1525 / 1382 | 2045 / 2141 | 629 / 629 | 627 / 627 |
+| numpy layer, K×8 | 1806 / 1954 | 1516 / 1422 | 1960 / 1947 | 630 / 630 | 629 / 628 |
+| relu(p*q+r), rows×8 | 2766 / 2502 | 697 / 781 | 512 / 428 | 779 / 712 | 442 / 511 |
+
+In every case `--auto` is as fast as the fastest single option, within the noise between rounds (the large elementwise case moves
+by 80 µs between rounds for `prefetch` and `--auto` alike; its `--auto` program is the `--prefetch` one). Every output equals the
+interpreter's.
+
 **The engine's bandwidth**, 16 MB from cached DDR, 64 KB descriptors:
 
 | transfer | GB/s |
@@ -221,6 +237,6 @@ nothing, which is where the default minimum of 256 KB comes from. Every output e
   QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
   data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. `B` in
-  VTCM (`--vtcm`) is done: 3× on the K×8 matmul. Next: choose between `--prefetch`, `--dma=udma` and `--vtcm` per kernel, and tile a
-  `B` larger than the VTCM.
+  VTCM (`--vtcm`) is done: 3× on the K×8 matmul, and `--auto` chooses among the options per kernel. Next: tile a `B` larger than
+  the VTCM.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.
