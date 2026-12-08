@@ -3486,9 +3486,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
     // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
-    const char *finder = mode == SendMode::kSend || mode == SendMode::kSelf ? "2" : "1";
-    c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int " + finder + ") " + c.reg(a) + " @\"" +
-           symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+    // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
+    if (mode == SendMode::kSend || mode == SendMode::kSelf) {
+      c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(a) + " @\"" + symbol_data(sh, name) +
+             "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+    } else {
+      c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
+             symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+    }
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
     emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
     // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
@@ -8141,6 +8146,84 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   out << sh.data.str();
   out << sh.functions;
   return out.str();
+}
+
+namespace {
+
+// The names kernel_calls_as_self_calls rewrites: Kernel module functions the lowering runs as self calls and whose result
+// does not depend on self (p, pp and printf are not lowered as self calls yet).
+bool kernel_function(const std::string &name) {
+  static const std::set<std::string> names = {"puts",  "print", "putc", "format", "sprintf", "Integer", "Float",
+                                              "Array", "Complex", "rand", "srand", "sleep",   "raise",  "fail",
+                                              "loop",  "catch", "throw", "exit",   "abort"};
+  return names.count(name) != 0;
+}
+
+void kernel_scan(const mrb::Irep &irep, std::set<std::string> &defined, bool &kernel_made) {
+  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    switch (in.op) {
+      case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
+        defined.insert(sym_at(irep, in.args.at(1), in.pc));
+        break;
+      case mrb::OP_ALIAS:
+        defined.insert(sym_at(irep, in.args.at(0), in.pc));
+        break;
+      case mrb::OP_MODULE: case mrb::OP_CLASS: case mrb::OP_SETCONST: case mrb::OP_SETMCNST:
+        if (sym_at(irep, in.args.at(1), in.pc) == "Kernel") kernel_made = true;
+        break;
+      default:
+        break;
+    }
+  }
+  for (const mrb::Irep &child : irep.reps) kernel_scan(child, defined, kernel_made);
+}
+
+std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined) {
+  std::size_t count = 0;
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    const mrb::Insn &in = insns[idx];
+    int self_op;
+    if (in.op == mrb::OP_SEND) self_op = mrb::OP_SSEND;
+    else if (in.op == mrb::OP_SEND0) self_op = mrb::OP_SSEND0;
+    else if (in.op == mrb::OP_SENDB) self_op = mrb::OP_SSENDB;
+    else continue;
+    const std::string &name = sym_at(irep, in.args.at(1), in.pc);
+    if (!kernel_function(name) || defined.count(name) != 0) continue;
+    const std::uint32_t reg = in.args.at(0);
+    // the instruction that last wrote R[reg], with no jump into the code after it (host_const_name's scan)
+    bool kernel = false;
+    for (std::size_t j = idx; j-- > 0;) {
+      const mrb::Insn &w = insns[j];
+      if (is_jump_op(w.op)) break;
+      if (ext_prefix(w) || w.args.empty() || w.args[0] > reg) continue;
+      if (w.args[0] != reg) break;
+      bool jumped_into = false;
+      for (const mrb::Insn &x : insns) {
+        if (!is_jump_op(x.op)) continue;
+        const std::uint32_t off = (x.op == mrb::OP_JMP || x.op == mrb::OP_JMPUW) ? x.args.at(0) : x.args.at(1);
+        const std::size_t t = jump_target(x, s16(off));
+        if (t > w.pc && t <= in.pc) jumped_into = true;
+      }
+      kernel = !jumped_into && w.op == mrb::OP_GETCONST && sym_at(irep, w.args.at(1), w.pc) == "Kernel";
+      break;
+    }
+    if (!kernel) continue;
+    if (in.pc >= irep.iseq.size() || irep.iseq[in.pc] != in.op) continue;  // in.pc is the opcode byte (an EXT is its own)
+    irep.iseq[in.pc] = static_cast<std::uint8_t>(self_op);
+    ++count;
+  }
+  for (mrb::Irep &child : irep.reps) count += kernel_rewrite(child, defined);
+  return count;
+}
+
+}  // namespace
+
+std::size_t kernel_calls_as_self_calls(mrb::Module &module) {
+  std::set<std::string> defined;
+  bool kernel_made = false;
+  kernel_scan(module.root, defined, kernel_made);
+  return kernel_made ? 0 : kernel_rewrite(module.root, defined);
 }
 
 }  // namespace mrbbc

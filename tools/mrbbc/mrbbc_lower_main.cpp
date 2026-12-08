@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
   std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
+    mrbbc::kernel_calls_as_self_calls(m);
     if (report) {
       std::size_t functions = 0;
       const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions);

@@ -286,6 +286,9 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
  * method table has changed). name is the site's own name string. */
 #define MRBBC_SEND_IC_BYTES 48
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
+/* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
+ * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
+int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
