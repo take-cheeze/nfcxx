@@ -3323,6 +3323,18 @@ void mrbbc_unwind_top(MV *ret, MV *frame) {
   }
 }
 
+int mrbbc_unwind_check(MV *ret, MV *frame) {
+  if (!unwind_pending) return 0;
+  mrbbc_unwind_take(ret, frame);
+  return 1;
+}
+
+int mrbbc_unwind_top_check(MV *ret, MV *frame) {
+  if (!unwind_pending) return 0;
+  mrbbc_unwind_top(ret, frame);
+  return 1;
+}
+
 int mrbbc_top_exited(void) { return top_exited; }
 
 /* Takes a pending break whose home is frame: dst gets its value, and the caller goes on after the call. */
@@ -4579,7 +4591,15 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
                       long fast) __attribute__((noinline));
 /* the common case here (a small frame): required parameters only, as many arguments (so no Array argument is spread: that
  * needs one argument and two parameters), no keywords */
-long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict, long fast) {
+long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
+  unsigned long us = (unsigned long)shape;
+  long m1 = (long)(us & 0x3fUL);
+  long o = (long)((us >> 6) & 0x3fUL);
+  long m2 = (long)((us >> 12) & 0x3fUL);
+  long r = (long)((us >> 18) & 1UL);
+  long kd = (long)((us >> 19) & 1UL);
+  long strict = (long)((us >> 20) & 1UL);
+  long fast = (long)((us >> 21) & 1UL);
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
     long k;
     for (k = 0; k < m1; k++) r1[k] = argv[1 + k];
@@ -16663,6 +16683,12 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->clo = NULL;
   f->error = f->saved_error = NULL;
   gc_top = f;
+}
+
+void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
+  mrbbc_gc_enter(f, frame, n);
+  mrbbc_method_frame(f);
+  frame[0] = argv[0];
 }
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
