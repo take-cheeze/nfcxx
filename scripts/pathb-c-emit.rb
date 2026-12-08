@@ -473,6 +473,33 @@ class CEmit
         stmts << s
       end
     end
+    if name == "mrbbc_user_call_kw" && stmts.length >= 2 && (stmts.length - 2).even?
+      n_disp = (stmts.length - 2) / 2
+      fns = []
+      ok_tbl = n_disp.times.all? do |k|
+        l_s = stmts[2 * k]
+        i_s = stmts[2 * k + 1]
+        if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
+           i_s[2].is_a?(Array) && i_s[2][0] == "then" && i_s[2][1].is_a?(Array) &&
+           i_s[2][1][0] == "eval" && i_s[2][1][1].is_a?(Array) && i_s[2][1][1][0] == "call"
+          callee = i_s[2][1][1][2]
+          if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
+            fns << callee.name
+            true
+          end
+        end
+      end
+      if ok_tbl && !fns.empty?
+        out = [prototype(name) + " {"]
+        out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
+        fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
+        out << "  };"
+        out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        out << "  mrbbc_native_user_call_kw(p0, p1, p2, p3, p4, p5);"
+        out << "}"
+        return out.join("\n")
+      end
+    end
     scan(stmts)
     lines = []
     stmts.each { |s| stmt(s, lines, "  ") }

@@ -283,6 +283,7 @@ struct Shared {
   bool dyn_names = false;
   // a send of the family with keyword arguments and a name known at run time calls the module's mrbbc_user_call_kw
   mutable bool user_call_kw = false;
+  mutable bool find_and_call = false;
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -3502,31 +3503,41 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch) {
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
-    if (g_no_ic) {
-      if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-        c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(a) + " @\"" +
-               symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
-      } else {
-        c.line("(let " + id + " int (call int &\"mrbbc_find_send_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
-               symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
-      }
-    } else {
-      // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
-      // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
-      if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-        c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(a) + " @\"" + symbol_data(sh, name) +
-               "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
-      } else {
-        c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
-               symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
-      }
-    }
     const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
     const auto named = sh.methods_named.find(name);
-    const bool shared_handled = g_shared_dispatch && named != sh.methods_named.end() && named->second.size() > 1;
-    emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
-    // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
-    if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+    const bool multi = named != sh.methods_named.end() && named->second.size() > 1;
+    if (g_shared_dispatch && g_no_ic && multi) {
+      sh.user_call_kw = true;
+      sh.find_and_call = true;
+      const int finder = (mode == SendMode::kSend || mode == SendMode::kSelf) ? 0 : 1;
+      c.line("(let " + id + " int (call int &\"mrbbc_find_and_call\" (const int " + std::to_string(finder) + ") " +
+             c.reg(0) + " " + c.reg(a) + " " + ca.argv + " " + blk + " @\"" + symbol_data(sh, name) + "\" " +
+             ca.argc + " " + ca.kw + "))");
+    } else {
+      if (g_no_ic) {
+        if (mode == SendMode::kSend || mode == SendMode::kSelf) {
+          c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(a) + " @\"" +
+                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+        } else {
+          c.line("(let " + id + " int (call int &\"mrbbc_find_send_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
+                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+        }
+      } else {
+        // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
+        // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
+        if (mode == SendMode::kSend || mode == SendMode::kSelf) {
+          c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(a) + " @\"" + symbol_data(sh, name) +
+                 "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+        } else {
+          c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" (const int 1) " + c.reg(0) + " " + c.reg(a) + " @\"" +
+                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+        }
+      }
+      const bool shared_handled = g_shared_dispatch && multi;
+      emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw);
+      // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
+      if (native && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
+    }
     if (has_blk) {
       emit_block_site(c, c.reg(a), in.pc + in.len);
     } else {
@@ -8196,6 +8207,26 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
+  }
+  if (sh.find_and_call) {
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" int)"
+       << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
+       << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
+       << " (param %5 \"sym\" (ptr (const char))) (param %6 \"argc\" long) (param %7 \"kw\" long))\n"
+       << "  (let %8 bool (eq int %0 (const int 0)))\n"
+       << "  (if %8 (then\n"
+       << "    (let %9 int (call int &\"mrbbc_find_any\" %3 %5 %6 %7))\n"
+       << "    (let %10 bool (lt.s int (const int -1) %9))\n"
+       << "    (if %10 (then (eval (call void &\"mrbbc_user_call_kw\" %9 %2 %3 %4 %6 %7))))\n"
+       << "    (return %9)\n"
+       << "  ) (else\n"
+       << "    (let %11 int (call int &\"mrbbc_find_send_self\" %1 %3 %5 %6 %7))\n"
+       << "    (let %12 bool (lt.s int (const int -1) %11))\n"
+       << "    (if %12 (then (eval (call void &\"mrbbc_user_call_kw\" %11 %2 %3 %4 %6 %7))))\n"
+       << "    (return %11)))\n"
+       << "  (return (const int -1)))\n";
+    sh.functions += fc.str();
   }
   // the names no run-time accessor (nor a define_method of a name the lowering does not see) may take (Shared::shadow), as
   // "\nname\n" for mrbbc_attr_dyn and mrbbc_define_method, now that every call is lowered
