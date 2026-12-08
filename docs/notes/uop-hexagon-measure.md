@@ -212,6 +212,45 @@ In every case `--auto` is as fast as the fastest single option, within the noise
 by 80 µs between rounds for `prefetch` and `--auto` alike; its `--auto` program is the `--prefetch` one). Every output equals the
 interpreter's.
 
+**How much is left to hide.** Each `--auto --dma=udma` program was also run with its copies taken out: every `nfc_dma_start`
+replaced by an empty `asm` with a memory clobber (so the compiler cannot fold the loops on buffers it never sees written), every
+`nfc_dma_wait` removed. It then computes on whatever the VTCM and the copy buffers hold: wrong values, but the compute alone.
+Without `B`'s staged copy only, the rows of `A` still copied (µs, fastest of 200, two rounds):
+
+| case | `--auto --dma=udma` | without the copy of `B` | without any copy |
+|---|---:|---:|---:|
+| matmul [16,128]@[128,256] | 105 / 105 | 105 / 105 | 103 / 103 |
+| matmul, K×8 | 627 / 628 | 598 / 598 | 595 / 595 |
+| numpy layer, K×8 | 628 / 629 | 596 / 596 | 595 / 595 |
+
+- **The matmuls are compute-bound now.** With `B` in VTCM the K×8 matmul's loops take 595 µs (4.2 M int32 multiply-adds, 7 per
+  ns). The double-buffered rows of `A` are hidden (598 vs 595). What is not hidden is the copy of `B`: staged whole before the loops,
+  it waits about 30 µs, 5% of the run. That is all overlapping could still win here; the rest is the arithmetic (`--tile`, `vrmpy`,
+  more threads). With `B` read from DDR instead (the `udma` column above) the same loops take 1,034 to 1,115 µs with their copies
+  taken out: there the loads of `B`, not the arithmetic, were the bound, which is why staging it paid 3×.
+- **The streaming elementwise case is memory-bound.** Its arithmetic is about 16 K vectors of a multiply, an add and a max; its
+  data, 4 MB read and 2 MB written, takes 240 to 320 µs at the engine's 18.8 to 25 GB/s. `--auto` (its `--prefetch` program)
+  takes 425 to 515 µs, so the compute is already hidden behind the transfer, and what is left is the transfer's own rate (more
+  copies in flight, the output's write), not overlap. The `--dma=udma` program with its copies taken out still takes 550 µs: the
+  `r` row and the 2 MB of stores bound it.
+
+**`B` in chunks.** Staging `B` in chunks of 256 rows (256 KB), two in VTCM at a time with the next copied while the loops compute on
+this one (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM"), leaves only the first chunk's copy exposed, and stages a
+`B` larger than the VTCM the program is given (2 MB here):
+
+| case | hvx | udma | `--auto --dma=udma`, `B` whole | `--auto --dma=udma`, `B` in chunks |
+|---|---:|---:|---:|---:|
+| matmul, K×8 (B 1 MB) | 1968 / 1790 | 1568 / 1475 | 628 / 628 | **612 / 612** |
+| numpy layer, K×8 (w 1 MB) | 1728 / 1977 | 1378 / 1511 | 628 / 629 | **613 / 613** |
+| matmul [16,4096]@[4096,256] (B 4 MB) | 30184 / 25809 | 18208 / 19315 | 20263 / 18819 (not staged: too large) | **2293 / 2288** |
+
+The K×8 matmul gains 16 µs of the 33 its copies cost over the bare loops (612 against 595; the rest is the first chunk and four
+passes over the rows instead of one). The K×32 matmul, which whole staging cannot fit, runs 11× faster than plain HVX and 8× faster
+than `--dma=udma`, at 0.56 µs per row of `B` against 0.60 for the K×8 one: its copies are hidden. Every output equals the
+interpreter's. With the copy shim instead of the engine (`--overlap=dma --vtcm`) the chunks are slower than `B` whole (about 1,015
+against 891 µs on K×8): the shim's copy is the core's own work, so there is nothing to overlap, and the rows of `A` are no longer
+copied either.
+
 **The engine's bandwidth**, 16 MB from cached DDR, 64 KB descriptors:
 
 | transfer | GB/s |
@@ -237,6 +276,6 @@ interpreter's.
   QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
   data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. `B` in
-  VTCM (`--vtcm`) is done: 3× on the K×8 matmul, and `--auto` chooses among the options per kernel. Next: tile a `B` larger than
-  the VTCM.
+  VTCM (`--vtcm`) is done: 3× on the K×8 matmul, `--auto` chooses among the options per kernel, and `B` is staged in chunks
+  (a `B` larger than the VTCM too, 11× on a 4 MB one). The matmuls are now compute-bound (above, "How much is left to hide").
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.
