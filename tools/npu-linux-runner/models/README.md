@@ -157,6 +157,45 @@ takecheeze-h8, 2026-12-08, all 3925 images (21 minutes for four models, most of 
   The 1000-way top-1 counts a prediction of any other ImageNet class as an error, so these losses are shared, not
   int8 losses.
 
+## Batch above 1 (`--batch N`)
+
+`--batch N` sets the batch dimension of the graph's input and output to N, feeds N different random images, and checks
+the top-1 of every image against onnxruntime on the same batched model. `--unroll` instead builds one model holding N
+batch-1 copies of the graph (Split on axis 0, the weights shared, Concat at the end), so one device call still runs N
+images, but the compiler sees no batch dimension inside the graph.
+
+**The NPU compiler gets batches of 2 to 8 wrong.** Image 0 of the batch is right; the others are off by up to the
+size of the logits (max difference 3.7 to 7.8 against logits up to 8), and get wrong classes. takecheeze-h8, NPU 5020,
+OpenVINO 2026.4.1 (in-process `compile_model`) and compile_tool 2026.5.0 alike:
+
+- onnxruntime and OpenVINO's CPU device give exactly the per-image results on the same batched model, so the model is
+  fine. `NPU_BATCH_MODE=COMPILER` gives the same wrong results; `NPU_BATCH_MODE=PLUGIN` refuses the model ("Cannot
+  debatch a model").
+- A single op is right at any batch: `--cut op --batch 4` passes. Every residual block fails, and the smallest failing
+  ResNet50 chain is 4 ops (Conv 7x7, Relu, MaxPool, Conv 1x1); every 2- and 3-op chain of the first block passes.
+- `batch_repro.py` reproduces it without ResNet50: two Conv 1x1 + Relu pairs with random weights fail at batch 2 to 8
+  for every size tried (16 to 256 channels, 4x4 to 112x112), with FP32 IO; one pair passes. Batch 16 passes. With FP16
+  IO the 4-op chain passes, but ResNet50 still fails at batch 4 and 8 (the first and last images right).
+
+```sh
+~/venv-tinygrad/bin/python batch_repro.py --batch 1,2,4 --depth 1,2     # FAIL lines at batch 2 and 4, depth 2
+```
+
+Throughput, the whole graph, FP16 IO, two `--async` streams, 50 inferences per lane; two alternating runs (images/s):
+
+| model | batch 1 | batch 4 `--unroll` | batch 4 (wrong results) | batch 16 |
+| --- | --- | --- | --- | --- |
+| FP16 | 425, 417 | 391, 392 | 427, 428 | 130, 130 |
+| int8 (`qdq_inet`) | 781, 755 | 601, 595 | 856, 844 | 215, 210 |
+
+- **Use batch 1 with two or more streams.** It is the fastest correct choice for throughput. The broken batch-4 blob
+  would be about 10% faster on int8 if it were right, and the same on FP16.
+- `--unroll` is correct at any batch, and lowers the latency per image of a single call (FP16: 3.2 to 3.5 ms per image
+  at batch 4, against 3.8 to 4.2 ms at batch 1), but loses throughput against streams.
+- Batch 16 is correct but 3 to 4 times slower per image: the compiler takes another strategy there.
+- int8 batch 1 gave 755 to 781 images/s in this session against 866 (`--async`) earlier the same day: the device is
+  shared, so compare runs from one session.
+
 ## Why the whole graph stays ahead
 
 Compiler statistics for the whole-graph blob (`NPU_COMPILATION_MODE_PARAMS dump-task-stats=true` in a compile_tool
@@ -175,6 +214,6 @@ of the compiler's single blob.
 
 ## Open items
 
-- Batch above 1. The ONNX file has a fixed batch of 1.
+- Report the batch bug upstream (OpenVINO NPU plugin), with `batch_repro.py`.
 - Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.
