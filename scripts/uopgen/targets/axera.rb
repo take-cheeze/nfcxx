@@ -9,6 +9,10 @@
 #   - TENG float32 register scale encoding (elementwise_scale_emit.py)
 #   - MCode short-unit LZ77 codec, FlatBuffers manifest parser/validator, and MCodeProgram builder
 #     (short_unit_codec.py, mcode.py, mcode_builder.py)
+#   - MCode instruction codec and structural check (mcode.py: tokenize/decode/encode/check) in axera/mcode_codec.rb
+#   - Reference-stream scale, zero-point and reg=8 pool patchers (tiny_emit.py) in axera/tiny_emit.rb
+#   - Untiled Transpose field fitting and ReduceSum offsets (transpose_fields.py, reducesum_decode.py)
+#     in axera/fields.rb
 require "json"
 require_relative "../graph"
 
@@ -986,3 +990,7 @@ module UopGen
     end
   end
 end
+
+require_relative "axera/mcode_codec"
+require_relative "axera/tiny_emit"
+require_relative "axera/fields"
