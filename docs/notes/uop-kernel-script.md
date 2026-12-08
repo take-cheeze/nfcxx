@@ -170,11 +170,15 @@ What was checked, and how:
   absolute load (`if (!p0) Rd = memw(##addr)`, with `v[0]` in bit 8 and `v[5:1]` in bits 20:16). It was checked against llvm-mc's
   encodings, and by a qemu program that loads from addresses with each of the low 6 bits set.
 
-Not verified: everything the engine itself does. No device run has been made, so it is unknown whether `dmlink` to an idle engine
-starts it, whether the fence is needed, and how fast any of this is. One risk is coherence. The copies are static arrays in cached
-memory, not VTCM, and the descriptors do not bypass the cache. Whether the core's L1 can hold stale lines of a copy that the engine
-rewrote (in L2) is open. TVM and llama.cpp copy into VTCM, which is not cached. A device version should place the copies in VTCM
-(HAP/QuRT allocation, with source bypass set) or invalidate the copy's lines before reading.
+On a device (a V68 cDSP, `docs/notes/uop-hexagon-measure.md`, "On a device"): every `--dma=udma` program equals the interpreter.
+`dmlink` to an idle engine starts it. The coherence risk did not show: copies between cached DDR buffers, with no bypass bits and no
+cache maintenance, were right in every run, including runs that alternate two input sets to expose a stale copy. The fence was not
+tested without. Two rules from the device:
+
+- **Waiting by done bit needs `dmpoll`.** Spinning on a descriptor's done bit without executing a DMA instruction can stall forever
+  when a page the engine needs was not touched by the core; `dmwait`, which these programs use, does not stall.
+- **VTCM only for vector reads.** Scalar loads from VTCM cost about 30 ns each; a copy read by `nfc_vsplat(cur[k])` (the `A` row of
+  a matmul) made the matmul 5× slower in VTCM. The copies stay static arrays in DDR.
 
 ### Alignment
 
