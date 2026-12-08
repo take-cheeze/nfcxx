@@ -1745,8 +1745,5 @@ def main(argv)
   0
 end
 
-# scripts/pathb-bento-emit.rb loads this file for its IR reader, static image and kernel discovery: it sets the flag first
-if $nfcxx_wgsl_emit_library.nil?
-  rc = main(ARGV)
-  exit(rc) if rc != 0
-end
+rc = main(ARGV)
+exit(rc) if rc != 0

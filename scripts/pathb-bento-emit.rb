@@ -28,11 +28,16 @@
 # Checked operations set the trap flag (atomic max into heap word 1, the codes of pathb-wgsl-emit.rb) and go on with a
 # defined value: a division by zero divides by 1, a shift count is masked.
 
-$nfcxx_wgsl_emit_library = true
-require_relative "pathb-wgsl-emit"
+# The WGSL emitter's IR reader, static image and kernel discovery: its source without the closing main call (the tail the
+# bc2cpp script world, tests/bc2cpp/run_pathb_wgsl_emit.sh, strips the same way), evaluated at the top level.
+WGSL_EMIT_PATH = File.join(__dir__, "pathb-wgsl-emit.rb")
+WGSL_EMIT_TAIL = "rc = main(ARGV)\nexit(rc) if rc != 0\n"
+wgsl_emit_src = File.read(WGSL_EMIT_PATH)
+raise "#{WGSL_EMIT_PATH} no longer ends with its main call" unless wgsl_emit_src.end_with?(WGSL_EMIT_TAIL)
+eval(wgsl_emit_src.delete_suffix(WGSL_EMIT_TAIL), TOPLEVEL_BINDING, WGSL_EMIT_PATH)
+
 STACK_HEADER = 64   # bytes of the stack before the first frame: gid, lid, wid, the global range (words 0..11), the arena's high word (12),
                     # the sub-group size (13), the linear local id (14), the index of the heap's last word (15)
-STACK_HEADER = 64   # bytes of the stack before the first frame: gid, lid, wid, the global range (words 0..11), the arena's high word (12)
 
 # The stack word of each SYCL value (a load from the thread array `s`)
 B_SYCL_VALUES = {
