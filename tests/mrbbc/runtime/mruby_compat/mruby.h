@@ -640,6 +640,20 @@ static inline mrb_state *mrb_open_core(void) {
   if (M) nfcx_state_init(M);
   return M;
 }
+static inline void mrb_class_shrink(mrb_state *M) { (void)M; }
+
+#ifndef E_STANDARD_ERROR
+#define E_STANDARD_ERROR nfcx_class_named("StandardError", 1)
+#endif
+#ifndef E_RUNTIME_ERROR
+#define E_RUNTIME_ERROR nfcx_class_named("RuntimeError", 1)
+#endif
+#ifndef E_ARGUMENT_ERROR
+#define E_ARGUMENT_ERROR nfcx_class_named("ArgumentError", 1)
+#endif
+#ifndef E_TYPE_ERROR
+#define E_TYPE_ERROR nfcx_class_named("TypeError", 1)
+#endif
 
 #endif /* C++ declarations */
 
