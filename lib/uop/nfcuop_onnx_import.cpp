@@ -97,6 +97,7 @@ bool dtype_of(int64_t t, DType& d) {
     case 7: d = DType::Int64; return true;
     case 9: d = DType::Bool; return true;
     case 11: d = DType::Float64; return true;
+    case 3: d = DType::Int8; return true;
   }
   return false;
 }
@@ -106,7 +107,9 @@ std::string onnx_type_name(int64_t t) {
 }
 DType need_dtype(int64_t t, const std::string& what) {
   DType d;
-  if (!dtype_of(t, d)) throw Error("onnx import: " + what + " has element type " + onnx_type_name(t) + "; only FLOAT, DOUBLE, INT32, INT64 and BOOL are supported");
+  if (!dtype_of(t, d))
+    throw Error("onnx import: " + what + " has element type " + onnx_type_name(t) + "; only FLOAT, DOUBLE, INT8, INT32, INT64 and BOOL are supported" +
+                (t == 2 ? " (nfcuop has no uint8 dtype, so uint8 quantization is not supported: quantize to int8)" : ""));
   return d;
 }
 
@@ -174,7 +177,7 @@ TensorMsg read_tensor(const Bytes& b) {
         case DType::Float32: v.push_back(Scalar::from_double(d, fd[q])); break;
         case DType::Float64: v.push_back(Scalar::from_double(d, dd[q])); break;
         case DType::Int64: v.push_back(Scalar::from_int(d, i64[q])); break;
-        default: v.push_back(Scalar::from_int(d, i32[q])); break;  // Int32 and Bool are in int32_data
+        default: v.push_back(Scalar::from_int(d, i32[q])); break;  // Int32, Int8 and Bool are in int32_data
       }
     }
   }

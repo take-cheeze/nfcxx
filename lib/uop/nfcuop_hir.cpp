@@ -47,6 +47,7 @@ static bool dtype_from_onnx(int64_t t, DType& d) {
     case 7: d = DType::Int64; return true;
     case 9: d = DType::Bool; return true;
     case 11: d = DType::Float64; return true;
+    case 3: d = DType::Int8; return true;
   }
   return false;
 }
@@ -299,6 +300,44 @@ bool broadcasts_to(const Dims& c, const Dims& out) {
   return true;
 }
 
+// ---- quantization (ONNX QuantizeLinear-13, DequantizeLinear-13, MatMulInteger-10, QLinearMatMul-10: the versions in force at
+// opset 18, which to_onnx writes) ----
+//
+// There is no uint8 dtype in nfcuop, so uint8 quantization (QuantizeLinear's default output type, MatMulInteger's and
+// QLinearMatMul's uint8 operands) is refused; the ONNX reader names UINT8 when a model has such a tensor.
+
+// Whether `id` is an initializer whose elements are all 0 (a zero point that changes nothing).
+bool zero_initializer(const Graph& g, int id) {
+  const Array* a = g.initializer(id);
+  if (!a) return false;
+  for (const Scalar& s : a->data)
+    if (s.i != 0) return false;
+  return true;
+}
+
+// The scale or zero point `p` of a QuantizeLinear / DequantizeLinear on x of dims `xd`: a scalar or a 1-element 1-D tensor
+// (per tensor; onnxruntime takes the 1-element form as per tensor too), or a 1-D tensor of the size of x's dimension `axis`
+// (per axis; `axis` defaults to 1 and may be negative). Returns whether it is per axis.
+bool quant_param_shape(const std::string& op, const char* what, const Dims& p, const Dims& xd, int64_t axis_attr) {
+  if (p.empty() || (p.size() == 1 && p[0] == Dim(1))) return false;
+  if (p.size() != 1) throw Error(op + ": " + what + " must be a scalar (per tensor) or 1-D (per axis), got " + to_string(p));
+  const int64_t ax = norm(op, axis_attr, static_cast<int64_t>(xd.size()));
+  if (p[0] != xd[static_cast<size_t>(ax)]) throw Error(op + ": " + what + " " + to_string(p) + " does not match the size " + xd[static_cast<size_t>(ax)].str() + " of axis " + std::to_string(ax) + " of the input " + to_string(xd));
+  return true;
+}
+
+// The shape of a MatMul of `a` and `b` (numpy's rules: batch dimensions broadcast; a 1-D operand is a row or a column).
+Dims matmul_dims(const std::string& op, const Dims& da, const Dims& db) {
+  if (da.empty() || db.empty()) throw Error(op + ": operands must be at least 1-D");
+  const bool a1 = da.size() == 1, b1 = db.size() == 1;
+  Dims sa = a1 ? Dims{Dim(1), da[0]} : da, sb = b1 ? Dims{db[0], Dim(1)} : db;
+  if (sa.back() != sb[sb.size() - 2]) throw Error(op + ": shapes " + to_string(da) + " and " + to_string(db) + " do not align");
+  Dims out = bcast2(op, Dims(sa.begin(), sa.end() - 2), Dims(sb.begin(), sb.end() - 2));
+  if (!a1) out.push_back(sa[sa.size() - 2]);
+  if (!b1) out.push_back(sb.back());
+  return out;
+}
+
 Value infer(const Graph& g, const Node& n) {
   const std::string& op = n.op;
   auto fail = [&](const std::string& why) -> Value { throw Error(op + ": " + why); };
@@ -397,7 +436,7 @@ Value infer(const Graph& g, const Node& n) {
   if (op == "Cast") {
     want_inputs(1, 1);
     DType to;
-    if (!n.has_attr("to") || !dtype_from_onnx(n.attr_int("to", 0), to)) fail("attribute `to` must be FLOAT(1), INT32(6), INT64(7), BOOL(9) or DOUBLE(11)");
+    if (!n.has_attr("to") || !dtype_from_onnx(n.attr_int("to", 0), to)) fail("attribute `to` must be FLOAT(1), INT8(3), INT32(6), INT64(7), BOOL(9) or DOUBLE(11)");
     return make_value("", to, D(0));
   }
   if (op == "Atan2" || op == "BitwiseLeftShift" || op == "BitwiseRightShift") {   // not ONNX (is_onnx_operator): floats, and integers for the shifts
@@ -445,14 +484,7 @@ Value infer(const Graph& g, const Node& n) {
     const Value &a = V(0), &b = V(1);
     same_dtype(a, b);
     if (a.dtype == DType::Bool) fail("not defined for bool");
-    if (a.shape.empty() || b.shape.empty()) fail("operands must be at least 1-D");
-    const bool a1 = a.shape.size() == 1, b1 = b.shape.size() == 1;
-    Dims sa = a1 ? Dims{Dim(1), D(0)[0]} : D(0), sb = b1 ? Dims{D(1)[0], Dim(1)} : D(1);
-    if (sa.back() != sb[sb.size() - 2]) fail("shapes " + to_string(D(0)) + " and " + to_string(D(1)) + " do not align");
-    Dims out = bcast2(op, Dims(sa.begin(), sa.end() - 2), Dims(sb.begin(), sb.end() - 2));
-    if (!a1) out.push_back(sa[sa.size() - 2]);
-    if (!b1) out.push_back(sb.back());
-    return make_value("", a.dtype, out);
+    return make_value("", a.dtype, matmul_dims(op, D(0), D(1)));
   }
   if (op == "Transpose") {
     want_inputs(1, 1);
@@ -746,6 +778,73 @@ Value infer(const Graph& g, const Node& n) {
       if (D(2) != normalized) fail("B must have the normalized shape " + to_string(normalized) + ", got " + to_string(D(2)));
     }
     return make_value("", x.dtype, xd);
+  }
+  if (op == "QuantizeLinear" || op == "DequantizeLinear") {
+    // QuantizeLinear-13: y = saturate(round(x / y_scale) + y_zero_point), the division rounded to nearest with ties to even and
+    // saturated to [-128, 127] for int8; x is float32 (or int32, not supported here), y_scale float32, y_zero_point int8 or uint8
+    // and optional: omitted, the output is uint8, which nfcuop has no dtype for.
+    // DequantizeLinear-13: y = (x - x_zero_point) * x_scale in float32; x int8, uint8 or int32 (int32 has no zero point: it is
+    // supposed to be 0), x_scale float32, x_zero_point optional (0) and of x's type.
+    // Both: the scale and the zero point have the same shape, a scalar (per tensor) or 1-D along `axis` (default 1, per axis).
+    const bool q = op == "QuantizeLinear";
+    want_inputs(2, 3);
+    for (const Attribute& a : n.attrs)
+      if (a.name != "axis") fail("attribute " + a.name + " is not supported (only axis: saturate, block_size and output_dtype came with opsets 19 and 21, and hir writes opset 18)");
+    const Value& x = V(0);
+    if (q && x.dtype != DType::Float32) fail("x must be float32, got " + std::string(name(x.dtype)) + (x.dtype == DType::Int32 ? " (int32 x is not supported)" : ""));
+    if (!q && x.dtype != DType::Int8 && x.dtype != DType::Int32) fail("x must be int8 or int32, got " + std::string(name(x.dtype)) + " (uint8 has no nfcuop dtype)");
+    if (V(1).dtype != DType::Float32) fail("the scale must be float32, got " + std::string(name(V(1).dtype)));
+    const int64_t axis = n.attr_int("axis", 1);
+    const Dims xd = D(0);
+    quant_param_shape(op, "the scale", D(1), xd, axis);
+    if (present(2)) {
+      const DType zt = q ? DType::Int8 : x.dtype;
+      if (V(2).dtype != zt) fail("the zero point must be " + std::string(name(zt)) + ", got " + name(V(2).dtype));
+      if (D(2) != D(1)) fail("the zero point " + to_string(D(2)) + " and the scale " + to_string(D(1)) + " must have the same shape");
+      if (!q && x.dtype == DType::Int32 && !zero_initializer(g, n.inputs[2])) fail("an int32 x has no zero point (it must be absent or a constant 0)");
+    } else if (q) {
+      fail("y_zero_point is omitted, which makes the output uint8; nfcuop has no uint8 dtype: give an int8 y_zero_point");
+    }
+    return make_value("", q ? DType::Int8 : DType::Float32, xd);
+  }
+  if (op == "MatMulInteger" || op == "QLinearMatMul") {
+    // MatMulInteger-10: (A - a_zero_point) @ (B - b_zero_point) in int32, A and B int8 or uint8, the zero points optional (0), of
+    // the operand's type, a scalar (per tensor) or 1-D: per row of a 2-D A ([M]) and per column of a 2-D B ([N]).
+    // QLinearMatMul-10: inputs a, a_scale, a_zero_point, b, b_scale, b_zero_point, y_scale, y_zero_point (all required); the int32
+    // product of MatMulInteger, requantized: y = saturate(round(acc * (a_scale * b_scale / y_scale)) + y_zero_point), int8.
+    // The scales are float32 and have their zero point's shape; y's are scalars.
+    // Here both operands are int8 and at least 2-D (numpy's batch broadcasting); uint8 has no nfcuop dtype.
+    const bool ql = op == "QLinearMatMul";
+    if (ql) want_inputs(8, 8); else want_inputs(2, 4);
+    const size_t ia = 0, ib = ql ? 3 : 1;
+    for (size_t k : {ia, ib})
+      if (V(k).dtype != DType::Int8) fail(std::string(k == ia ? "A" : "B") + " must be int8, got " + name(V(k).dtype) + " (uint8 has no nfcuop dtype)");
+    const Dims da = D(ia), db = D(ib);
+    if (da.size() < 2 || db.size() < 2) fail("A and B must be at least 2-D, got " + to_string(da) + " and " + to_string(db));
+    const Dims out = matmul_dims(op, da, db);
+    // a quantization parameter of A (rows: [M]) or B (columns: [N]) or y (a scalar only)
+    auto param = [&](size_t k, DType dt, const char* what, const Dims* operand, bool rows) {
+      if (!present(k)) return;
+      if (V(k).dtype != dt) fail(std::string(what) + " must be " + name(dt) + ", got " + name(V(k).dtype));
+      const Dims p = D(k);
+      if (p.empty() || (p.size() == 1 && p[0] == Dim(1))) return;
+      if (operand == nullptr) fail(std::string(what) + " must be a scalar, got " + to_string(p));
+      if (operand->size() != 2 || p.size() != 1 || p[0] != (*operand)[rows ? 0 : 1])
+        fail(std::string(what) + " must be a scalar or, for a 2-D operand, 1-D of its " + (rows ? "rows" : "columns") + " count; got " + to_string(p) + " for " + to_string(*operand));
+    };
+    if (ql) {
+      param(1, DType::Float32, "a_scale", &da, true);
+      param(2, DType::Int8, "a_zero_point", &da, true);
+      param(4, DType::Float32, "b_scale", &db, false);
+      param(5, DType::Int8, "b_zero_point", &db, false);
+      param(6, DType::Float32, "y_scale", nullptr, false);
+      param(7, DType::Int8, "y_zero_point", nullptr, false);
+      if (D(1) != D(2) || D(4) != D(5)) fail("a scale and its zero point must have the same shape");
+      return make_value("", DType::Int8, out);
+    }
+    param(2, DType::Int8, "a_zero_point", &da, true);
+    param(3, DType::Int8, "b_zero_point", &db, false);
+    return make_value("", DType::Int32, out);
   }
   return fail("unsupported operator");
 }

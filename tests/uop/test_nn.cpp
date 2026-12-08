@@ -1,5 +1,6 @@
 // The forward operators Gemm, Gather, Erf, Conv, MaxPool, AveragePool, BatchNormalization, InstanceNormalization and
-// LayerNormalization of hir (nfcuop_hir.cpp: shape inference; nfcuop_lower.cpp: lowering to UOps). Each operator has
+// LayerNormalization, and the int8 quantization operators QuantizeLinear, DequantizeLinear, MatMulInteger and QLinearMatMul, of hir
+// (nfcuop_hir.cpp: shape inference; nfcuop_lower.cpp: lowering to UOps). Each operator has
 //  (a) shape inference and the refusals of unsupported attribute combinations,
 //  (b) numerical checks: the lowered value (UOp interpreter) against a direct reference computed here (exact formulas for Gemm,
 //      Gather, Erf; naive loops over the windows for Conv and pooling; the formulas for the normalizations),
@@ -494,6 +495,7 @@ static void norm_check() {
     round_trip(g, {y}, feeds, {got});
   }
 }
+
 
 // ---- (d) models for tests/uop/onnx_check.py: onnx.checker (full check) and onnxruntime against the interpreter's values ----
 

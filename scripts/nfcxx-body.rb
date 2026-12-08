@@ -8,6 +8,7 @@
 #
 #   NfcxxBody.run(argv, env) -> status         (raises NfcxxBody::Fallback when the gcc backend must build the program)
 
+require "etc"
 require "fileutils"
 require "open3"
 require "rbconfig"
@@ -910,6 +911,7 @@ module NfcxxBody
     ptmp = temp_dir("ptmp")
     pobjs = []
     plink = []
+    ptus = []
     n = 0
     a("files").each do |f|
       case f
@@ -924,11 +926,38 @@ module NfcxxBody
       else
         o = File.join(ptmp, "p#{n}.o")
         n += 1
+        ptus << [f, o]
+        pobjs << o
+      end
+    end
+    common_pb = pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts")]
+    if ptus.size <= 1
+      ptus.each do |f, o|
         t = trace_start
-        prc = pathb_cc(pb_flags + ["-std=c++#{v("std").delete_prefix("--c++")}", *a("cflags"), *pb_pre, *a("cuda_opts"), f, "-o", o])
+        prc = pathb_cc(common_pb + [f, "-o", o])
         trace_end(t, "Path B: #{f}", "pathb")
         fail_fallback(f, prc) unless prc == 0
-        pobjs << o
+      end
+    else
+      jobs = [ptus.size, [(@env["NFCXX_JOBS"] || Etc.nprocessors).to_i, 1].max].min
+      t = trace_start
+      queue = ptus.dup
+      running = {}
+      statuses = {}
+      while !queue.empty? || !running.empty?
+        while running.size < jobs && !queue.empty?
+          f, o = queue.shift
+          pid = Process.spawn(@env, File.join(ROOT, "scripts", "pathb-cc.rb"), *common_pb, f, "-o", o)
+          running[pid] = f
+        end
+        pid, st = Process.wait2
+        f = running.delete(pid)
+        statuses[f] = st.exitstatus || (128 + st.termsig)
+      end
+      trace_end(t, "Path B (#{ptus.size} TUs)", "pathb")
+      ptus.each do |f, _o|
+        prc = statuses.fetch(f)
+        fail_fallback(f, prc) unless prc == 0
       end
     end
     t = trace_start

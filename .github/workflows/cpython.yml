@@ -1,0 +1,57 @@
+name: cpython
+
+# The CPython front end (tools/cpython, docs/notes/cpython-pathb.md): tools/cpython/pycc compiles each program and the
+# Python modules it imports (numpy's and the standard library's) through Path B IR, scripts/pathb-qbe-emit.rb and QBE,
+# links them with tests/cpython/runtime and libpython, and tests/cpython/lower/run.sh compares the output with python3's.
+# It needs QBE, the mruby tool that runs the emitter, CPython 3.13 (with libpython) and numpy, not EDG.
+on:
+  pull_request:
+    paths:
+      - "tools/cpython/**"
+      - "tools/common/**"
+      - "tests/cpython/**"
+      - "scripts/pathb-qbe-emit.rb"
+      - ".github/workflows/cpython.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Submodules (QBE and the mruby tool)
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/mruby-marshal
+
+      - name: Install numpy, Ruby and Rake
+        run: |
+          python3 -m pip install numpy==2.5.5
+          sudo timeout 300 apt-get -o Acquire::http::Timeout=30 -o Acquire::Retries=1 update || true
+          sudo apt-get install -y --no-install-recommends ruby rake
+
+      - name: Build QBE and the mruby tool
+        run: |
+          scripts/setup-qbe.sh
+          scripts/setup-mruby.sh
+
+      - name: Compiled modules from earlier runs
+        uses: actions/cache@v6
+        with:
+          path: build/pycc
+          key: pycc-${{ hashFiles('tools/cpython/**', 'tests/cpython/runtime/**', 'scripts/pathb-qbe-emit.rb') }}
+          restore-keys: pycc-
+
+      - name: Python programs against python3 and numpy
+        run: PYTHON=python3 tests/cpython/lower/run.sh

@@ -92,17 +92,131 @@ module UopGen
       static inline void nfc_dma_wait(void) {}
     C
 
-    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes, the packing of 4 rows of B, and vrmpy with accumulation.
+    # Aligned vector loads and stores (render.rb --overlap=dma, aligned_loads): p is 128-byte aligned, so clang emits one vmem
+    # instead of two and a valign (a load), or vmem instead of vmemu (a store). On Hexagon only: the host's buffers (CModule) are not
+    # 128-byte aligned, and there they are nfc_vld and nfc_vst.
+    ALIGNED = <<~'C'
+      #if defined(__hexagon__)
+      static inline nfc_vi32 nfc_vlda(const int32_t* p) { nfc_vi32 v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 128), sizeof v); return v; }
+      static inline void nfc_vsta(int32_t* p, nfc_vi32 v) { __builtin_memcpy(__builtin_assume_aligned(p, 128), &v, sizeof v); }
+      #else
+      static inline nfc_vi32 nfc_vlda(const int32_t* p) { return nfc_vld(p); }
+      static inline void nfc_vsta(int32_t* p, nfc_vi32 v) { nfc_vst(p, v); }
+      #endif
+    C
+
+    # The same two calls on Hexagon's user DMA engine (render.rb --dma=udma, v68+): nfc_dma_start fills a type-0 (linear) descriptor
+    # in a static ring and hands it to the engine (dmstart for the first, dmlink to the previous one after that); nfc_dma_wait is
+    # dmwait, which returns when every descriptor handed over is done. The call sites, and so the schedule, are the shim's: the copy of
+    # iteration i + 1 is started after the wait for i and runs while i computes.
+    #
+    # The descriptor (Hexagon v68 user DMA; the same layout in TVM's src/runtime/hexagon/hexagon_user_dma_descriptors.h and in llama.cpp's
+    # ggml-hexagon/htp/hex-dma.h): 4 words, 16-byte aligned at least (32 here, a type-1 descriptor's size).
+    #   word 0  next descriptor (bits 31:4; 0 ends the chain), state (bits 3:0; 0 = ready)
+    #   word 1  length (bits 23:0), type (25:24; 0 = linear), dst/src compression (26, 27), dst/src cache bypass (28, 29),
+    #           order (30), done (31; the engine sets it)
+    #   word 2  source address; word 3  destination address
+    # Like llama.cpp, a release(desc):at fence precedes dmstart/dmlink, so the descriptor's stores are visible to the engine.
+    #
+    # qemu-hexagon 8.2.2 cannot decode dmstart, dmlink, dmpoll or dmwait (it aborts in decode_packet), and the host has no engine. So
+    # off Hexagon, and on Hexagon with NFC_UDMA_MODEL defined, the instructions are a model of the engine over the same descriptors:
+    # the chain is walked and copied only at the wait, so a read of a copy before its wait sees stale data, and a descriptor reused
+    # while still in flight traps. The test runs that under qemu; the instructions themselves need a v68+ device.
+    def self.udma(ring)
+      <<~C
+        #define NFC_UDMA_RING #{ring}   /* > the copies in flight at once (one per streamed buffer of a kernel) */
+        typedef struct nfc_udma_desc {
+          struct nfc_udma_desc* next;   /* word 0: next | state (pointers are 32-bit on Hexagon) */
+          uint32_t ctl;                 /* word 1: length | type << 24 | ... | order << 30 | done << 31 */
+          const void* src;              /* word 2 */
+          void* dst;                    /* word 3 */
+        } __attribute__((aligned(32))) nfc_udma_desc;
+        static nfc_udma_desc nfc_udma_ring[NFC_UDMA_RING];
+        static uint32_t nfc_udma_n;              /* descriptors filled so far */
+        static nfc_udma_desc* nfc_udma_tail;     /* the last one handed to the engine; 0 before the first */
+        #define NFC_UDMA_LINEAR (0u << 24)
+        #define NFC_UDMA_ORDER (1u << 30)
+        #define NFC_UDMA_DONE (1u << 31)
+        #if defined(__hexagon__) && !defined(NFC_UDMA_MODEL)
+        #if __HEXAGON_ARCH__ < 68
+        #error "--dma=udma needs -mv68 or later (dmstart, dmlink, dmwait)"
+        #endif
+        static inline void nfc_udma_go(nfc_udma_desc* tail, nfc_udma_desc* d) {
+          if (tail) __asm__ volatile("release(%0):at\\n\\tdmlink(%1, %0)" : : "r"(d), "r"(tail) : "memory");
+          else __asm__ volatile("release(%0):at\\n\\tdmstart(%0)" : : "r"(d) : "memory");
+        }
+        static inline void nfc_dma_wait(void) {
+          uint32_t dm0;
+          __asm__ volatile("%0 = dmwait" : "=r"(dm0) : : "memory");
+          if ((dm0 & 3) == 2) __builtin_trap();   /* DM0 status: 0 idle, 1 run, 2 error */
+        }
+        static inline void nfc_udma_check(const nfc_udma_desc* d) { (void)d; }
+        #else
+        static nfc_udma_desc* nfc_udma_head;     /* model: the first descriptor not yet copied */
+        static inline void nfc_udma_go(nfc_udma_desc* tail, nfc_udma_desc* d) {
+          if (tail) tail->next = d;              /* what dmlink does to the tail */
+          if (!nfc_udma_head) nfc_udma_head = d;
+        }
+        static inline void nfc_dma_wait(void) {
+          for (nfc_udma_desc* d = nfc_udma_head; d; d = d->next) {
+            if ((d->ctl & ~0x00ffffffu) != (NFC_UDMA_LINEAR | NFC_UDMA_ORDER)) __builtin_trap();
+            uint8_t* dst = (uint8_t*)d->dst;
+            const uint8_t* src = (const uint8_t*)d->src;
+            for (uint32_t k = 0; k < (d->ctl & 0x00ffffffu); k++) dst[k] = src[k];
+            d->ctl |= NFC_UDMA_DONE;
+          }
+          nfc_udma_head = 0;
+        }
+        /* a descriptor is reused only once done (the ring is large enough) */
+        static inline void nfc_udma_check(const nfc_udma_desc* d) { if (d->ctl && !(d->ctl & NFC_UDMA_DONE)) __builtin_trap(); }
+        #endif
+        static inline void nfc_dma_start(void* dst, const void* src, uint32_t bytes) {
+          nfc_udma_desc* d = &nfc_udma_ring[nfc_udma_n++ % NFC_UDMA_RING];
+          nfc_udma_check(d);
+          d->next = 0;
+          d->ctl = bytes | NFC_UDMA_LINEAR | NFC_UDMA_ORDER;   /* done clear; no bypass: source and copy are cached memory */
+          d->src = src;
+          d->dst = dst;
+          nfc_udma_go(nfc_udma_tail, d);
+          nfc_udma_tail = d;
+        }
+      C
+    end
+
+    # int8 matmuls (render.rb, "int8 matmuls in vrmpy"): a word of 4 bytes and the sum of its signed bytes, the packing of 4 rows of B
+    # (with 128 added to each byte), and vrmpy(Vu.ub, Rt.b) with accumulation.
     VRMPY = <<~'C'
       static inline int32_t nfc_ld4(const int8_t* p) { int32_t v; __builtin_memcpy(&v, p, 4); return v; }
       /* p is 4-byte aligned: a buffer's start is (the arena, the harness's inputs: 128 bytes) and its offset is a multiple of 4 */
       static inline int32_t nfc_ld4a(const int8_t* p) { int32_t v; __builtin_memcpy(&v, __builtin_assume_aligned(p, 4), 4); return v; }
-      /* dst[c * 4 + q] = src[q * stride + c] for c < n, q < 4: 4 rows of bytes interleaved. With HVX, 128 columns at a time in
-         two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two results); vshuff(u, v, -1) puts v's
-         elements first (checked under qemu-hexagon). */
+      /* the sum of the k signed bytes at p (k a multiple of 4; p 4-byte aligned when `aligned`), wrapping. On Hexagon 8 bytes per
+         vrmpybsu with accumulation (the signed bytes of the first operand times the unsigned bytes of the second, here ones: two sums
+         of 4 bytes, one per word) */
+      #if defined(__hexagon__)
+      static inline unsigned long long nfc_ldw(const int8_t* p, int aligned) { return (uint32_t)(aligned ? nfc_ld4a(p) : nfc_ld4(p)); }
+      static inline uint32_t nfc_asum(const int8_t* p, int32_t k, int aligned) {
+        const long long ones = 0x0101010101010101LL;
+        long long s = 0;
+        int32_t r = 0;
+        for (; r + 8 <= k; r += 8) s = __builtin_HEXAGON_M5_vrmacbsu(s, (long long)(nfc_ldw(p + r + 4, aligned) << 32 | nfc_ldw(p + r, aligned)), ones);
+        if (r < k) s = __builtin_HEXAGON_M5_vrmacbsu(s, (long long)nfc_ldw(p + r, aligned), ones);
+        return (uint32_t)s + (uint32_t)((unsigned long long)s >> 32);
+      }
+      #else
+      static inline uint32_t nfc_asum(const int8_t* p, int32_t k, int aligned) {
+        (void)aligned;
+        uint32_t s = 0;
+        for (int32_t r = 0; r < k; r++) s += (uint32_t)(int32_t)p[r];
+        return s;
+      }
+      #endif
+      /* dst[c * 4 + q] = src[q * stride + c] ^ 0x80 (the signed byte + 128, unsigned) for c < n, q < 4: 4 rows of bytes interleaved.
+         With HVX, 128 columns at a time in two rounds of vshuff (bytes of rows 0 and 1, and of 2 and 3; then halfwords of the two
+         results); vshuff(u, v, -1) puts v's elements first (checked under qemu-hexagon). */
       #if defined(__HVX__) && __HVX_LENGTH__ == 128
       typedef int32_t nfc_vp32 __attribute__((vector_size(256)));
-      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+      static inline void nfc_pack4(uint8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+        const nfc_vi32 flip = nfc_vsplat((int32_t)0x80808080u);
         int32_t c = 0;
         for (; c + 128 <= n; c += 128) {
           nfc_vi32 r0, r1, r2, r3;
@@ -110,6 +224,10 @@ module UopGen
           __builtin_memcpy(&r1, src + stride + c, 128);
           __builtin_memcpy(&r2, src + 2 * stride + c, 128);
           __builtin_memcpy(&r3, src + 3 * stride + c, 128);
+          r0 ^= flip;
+          r1 ^= flip;
+          r2 ^= flip;
+          r3 ^= flip;
           nfc_vp32 p01 = __builtin_HEXAGON_V6_vshuffvdd_128B(r1, r0, -1);
           nfc_vp32 p23 = __builtin_HEXAGON_V6_vshuffvdd_128B(r3, r2, -1);
           nfc_vp32 lo = __builtin_HEXAGON_V6_vshuffvdd_128B(__builtin_HEXAGON_V6_lo_128B(p23), __builtin_HEXAGON_V6_lo_128B(p01), -2);
@@ -118,23 +236,24 @@ module UopGen
           __builtin_memcpy(dst + c * 4 + 256, &hi, 256);
         }
         for (; c < n; c++)
-          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = (uint8_t)src[q * stride + c] ^ 0x80;
       }
       #else
-      static inline void nfc_pack4(int8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
+      static inline void nfc_pack4(uint8_t* dst, const int8_t* src, int32_t stride, int32_t n) {
         for (int32_t c = 0; c < n; c++)
-          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = src[q * stride + c];
+          for (int32_t q = 0; q < 4; q++) dst[c * 4 + q] = (uint8_t)src[q * stride + c] ^ 0x80;
       }
       #endif
+      /* lane i: acc + sum_q u.ub[4 * i + q] * t.b[q], with t's byte q its bits 8q..8q+7 (checked under qemu-hexagon) */
       #if defined(__HVX__) && __HVX_LENGTH__ == 128
-      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) { return __builtin_HEXAGON_V6_vrmpybv_acc_128B(acc, u, v); }
+      static inline nfc_vi32 nfc_vrmpybus_acc(nfc_vi32 acc, nfc_vi32 u, int32_t t) { return __builtin_HEXAGON_V6_vrmpybus_acc_128B(acc, u, t); }
       #else
-      static inline nfc_vi32 nfc_vrmpy_acc(nfc_vi32 acc, nfc_vi32 u, nfc_vi32 v) {
-        int8_t a[128], b[128];
+      static inline nfc_vi32 nfc_vrmpybus_acc(nfc_vi32 acc, nfc_vi32 u, int32_t t) {
+        uint8_t a[128];
         nfc_vi32 s;
         __builtin_memcpy(a, &u, sizeof a);
-        __builtin_memcpy(b, &v, sizeof b);
-        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * b[4 * i] + a[4 * i + 1] * b[4 * i + 1] + a[4 * i + 2] * b[4 * i + 2] + a[4 * i + 3] * b[4 * i + 3];
+        const int32_t t0 = (int8_t)t, t1 = (int8_t)(t >> 8), t2 = (int8_t)(t >> 16), t3 = (int8_t)(t >> 24);
+        for (int i = 0; i < 32; i++) s[i] = a[4 * i] * t0 + a[4 * i + 1] * t1 + a[4 * i + 2] * t2 + a[4 * i + 3] * t3;
         return nfc_vadd(acc, s);
       }
       #endif

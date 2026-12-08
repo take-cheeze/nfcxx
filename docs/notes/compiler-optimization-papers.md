@@ -155,6 +155,9 @@ Steps, with their status as of 2026-12-07:
 1. **An HVX renderer in `lib/uop`.** Done as `render_hexagon` (`uop-hexagon.md`). int32 vectors, checked bit for bit under qemu.
    The script generator `scripts/uopgen` adds register tiling, prefetch, double-buffered copies and int8 matmuls in `vrmpy`
    (`uop-kernel-script.md`). Packets executed are in `uop-hexagon-measure.md`. qf32 floats are not done: qemu 8.2 aborts on them.
+   Quantized models import: `hir` has QuantizeLinear, DequantizeLinear, MatMulInteger and QLinearMatMul in int8 (`uop.md`), checked
+   against onnxruntime, and MatMulInteger lowers to the form that reaches `vrmpy`. uint8 quantization (onnxruntime's default for
+   activations) is refused until nfcuop has a uint8 dtype, so a quantizer must be asked for int8 (signed, symmetric or not).
 2. **`nfcxx_export.py` on the onnxsim side**, shaped like `xnnpack_codegen.py`: static shapes, a list of supported operators, and
    an error naming any other. Not started; it lives in the onnxsim repository.
 3. **Layout.** The handoff note measured NHWC 2–3× faster than NCHW on v69. Permute at generation time, as `xnnpack_codegen`

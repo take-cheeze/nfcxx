@@ -159,8 +159,8 @@ general settings, and site health load on both databases. With the SQLite Databa
 `PHP_CLI_SERVER_WORKERS`): the installer, the front pages (home, post, page, category, search, feed, 404), the log
 in and the admin screens (dashboard, posts, the block editor's preloaded REST responses, pages, media, comments,
 themes, plugins, users, profile, settings, tools, site health), wp-cron spawned over `fsockopen` and the site health
-loopback requests. What still differs is what the runtime lacks (GD's WebP, curl, TLS, opcache) and the random values
-(generated passwords, the email obfuscation). Laravel's `public/index.php` under
+loopback requests. Remaining differences include cURL callbacks, TLS stream wrappers, opcache and random values
+(generated passwords and email obfuscation). Laravel's `public/index.php` under
 `prog --serve` (APP_KEY set, `APP_DEBUG=false`, SQLite) answers as `php -S` does: the welcome page byte for byte
 (cookie values aside), `/up`, 404 and 405 pages, the 419 of a POST without a CSRF token, and a route keeping a counter
 in the database session over encrypted cookies that either server reads. Each failure on the way pointed at a missing
@@ -239,12 +239,16 @@ A dispatcher must not decline an id it has.
   `-lpcre2-8`), with php's delimiters, modifiers, match arrays and empty-match stepping. PHP's predefined constants
   (`php_constants.inc`, generated from php by `gen_constants.php`) are folded by the front end and known to
   `constant()` and `defined()`.
-- **PDO** (`runtime/spl.php` over `phprt_builtins_sqlite.inc`): the sqlite driver only (any other DSN is "could not find
-  driver", as a php without that driver). The PHP side keeps pdo_sqlite's rules: parameters are bound at `execute()`
+- **PDO** (`runtime/spl.php` over `phprt_builtins_sqlite.inc` and `phprt_builtins_pdo_mysql.inc`): SQLite uses
+  SQLite's native API, and MySQL and MariaDB use MariaDB Connector/C over TCP or Unix sockets. The PHP side
+  keeps pdo_sqlite's rules: parameters are bound at `execute()`
   (an unknown one is SQLite's error 25 there), `execute(array)` binds every value as a string, integers and floats
   come back natively, `rowCount()` is the changes of a statement that writes, errors are `SQLSTATE[...]` with
   pdo_sqlite's mapping (19 is 23000, the rest HY000) under the three error modes. A connection's and a statement's
-  state is kept by object id in a static array, so `var_dump` shows what php's does.
+  state is kept by object id in a static array, so `var_dump` shows what php's does. PDO MySQL uses native
+  prepared statements with named or positional parameters, buffered results, transactions, affected row counts,
+  insert IDs, and server SQLSTATEs. Emulated prepares, unbuffered results, persistent connections, and multiple
+  result sets are outside the PDO MySQL subset.
 - **mysqli** (`runtime/mysqli.php` and `phprt_builtins_mysqli.inc`): MariaDB Connector/C handles TCP and
   Unix socket connections to MySQL or MariaDB. The PHP objects expose the buffered query and result functions used
   by WordPress's `wpdb`, including charset selection, escaping, connection and query errors, insert IDs, affected
@@ -258,6 +262,10 @@ A dispatcher must not decline an id it has.
   `PHPFE_MYSQL_HOST` and `PHPFE_MYSQL_PORT` and default to `127.0.0.1:3306`. With the same settings,
   `tests/phpfe/wordpress-db.sh WORDPRESS_DIR` exercises a WordPress source tree's `wpdb` against the test database.
   The fixture checks writes, placeholder substitution, reads, and field metadata using a temporary table.
+- **GD** (`runtime/gd.php`): `GdImage` supports truecolor images, alpha controls, rectangle fills, pixel reads,
+  rotation, flips, and resampling with signed source dimensions for WordPress's image editor. It decodes and
+  encodes local GIF, JPEG, PNG, and WebP through libgd. Image size probes expose dimensions and
+  basic format metadata for those formats. The GD subset uses `libgd-dev` and `libwebp-dev` on Ubuntu.
 - **Fileinfo** (`runtime/fileinfo.php`): the `finfo` class, procedural `finfo_*` functions, and
   `mime_content_type()` detect local files and binary-safe buffers through libmagic. Laravel's
   `Illuminate\Filesystem\Filesystem::mimeType()` uses this path through Symfony Mime. Detection follows
@@ -413,6 +421,10 @@ without, 0.109 s with (php 0.214 s); `$h += 1.0 / $k` over 3e7 0.106 s and 0.092
 of 1..3e5 (`intdiv`, `%`, `?:`) 2.16 s and 0.52 s (php 0.63 s). `tests/phpfe/run.sh` runs `run/*.php` with `--unbox`
 too.
 
+## Outbound HTTP
+
+The cURL easy-handle subset uses libcurl for HTTP and HTTPS. It supports buffered responses, redirects, request headers, binary string POST bodies, TLS certificate verification, and selected transfer information. The build needs libcurl headers and libraries. The loopback differential test is `tests/phpfe/curl.sh`.
+
 ## Known differences
 
 - Objects are never freed, so php's reuse of a freed object's id (`#3` in `var_dump`) is not reproduced: a program
@@ -432,8 +444,9 @@ too.
   false. Time zones other than UTC come from the system's tz database (`date_default_timezone_set`).
 - `Random\Randomizer` with a seeded engine (`Mt19937`, `PcgOneseq128XslRr64`, `Xoshiro256StarStar`) gives other
   numbers than php's for the same seed.
-- `Fiber` runs its function to the end when started: `Fiber::suspend()` is an error. `PDO` has only the sqlite driver.
-  `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
+- Fibers can suspend, resume, and receive exceptions on their own stacks. A suspended Fiber retains its stack
+  until its callback finishes or the process ends. Dropping a suspended Fiber does not run its pending `finally` blocks.
+- `hash_init` gives a resource, not a `HashContext` object. `iconv` and `mb_convert_encoding` know UTF-8, ISO-8859-1,
   Windows-1252 (as ISO-8859-1) and ASCII.
 - The `mb_*` functions take UTF-8 (`mb_strlen` and `mb_substr` also a single-byte encoding: `8bit`, `ASCII`, `ISO-8859-1`); their case mapping covers Latin-1, Latin Extended-A, Greek and Cyrillic.
 - `assert()` that fails throws `AssertionError` without php's text of the asserted expression.
