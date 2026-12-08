@@ -10,6 +10,8 @@ static mrb_sym sym(const char *name) { return mrb_intern_cstr(&M, name); }
 static mrb_value counter_init(mrb_state *m, mrb_value self) {
   mrb_int start = 0, step = 1;
   mrb_get_args(m, "i|i", &start, &step);
+  /* a native method runs once per call (a second run here would reset the counter) */
+  if (!mrb_nil_p(mrb_iv_get(m, self, sym("@value")))) mrb_raise(m, mrb_class_get(m, "RuntimeError"), "initialize ran twice");
   mrb_iv_set(m, self, sym("@value"), mrb_fixnum_value(start));
   mrb_iv_set(m, self, sym("@step"), mrb_fixnum_value(step));
   return mrb_nil_value();
