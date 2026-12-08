@@ -149,22 +149,52 @@ if [ "$strict_types" -eq 1 ]; then
   "$build/php_check" --files "$list" || exit $?
 fi
 
-# One file: php_lower --> IR --> QBE IL --> assembly, in $work/N.*; its status in $work/N.status.
+# The emitter runs on mruby itself (scripts/mrb.rb starts Ruby first, which costs more than a small file's emission).
+mrb=${MRB:-$root/build/mruby-tool/bin/mruby}
+[ -x "$mrb" ] || "$root/scripts/setup-mruby.sh" >&2
+# The cache of compiled files (PHPFE_CACHE, build/phpfe/cache by default; empty turns it off, as --keep does): an object
+# by the file's path and contents and the tools that compiled it, so a build compiles only the files that changed.
+cache=${PHPFE_CACHE-$build/cache}
+[ -z "$keep" ] || cache=
+toolkey=
+if [ -n "$cache" ]; then
+  mkdir -p "$cache"
+  toolkey=$({ sha1sum "$build/php_lower" "$mrb" "$root/scripts/pathb-qbe-emit.rb" "$root/build/qbe/qbe" \
+    "$root/scripts/php-build.sh"; echo "$lower_flags"; "${PHP:-php}" -r 'echo PHP_VERSION, " ", phpversion("ast");'; } |
+    sha1sum | cut -c1-40)
+fi
+
+# One file: php_lower --> IR --> QBE IL --> assembly --> object, in $work/N.*; "STATUS ID" in $work/N.status. The module's
+# id (its symbols' prefix) is a hash of its path, the same in every build, so a cached object links as it is.
 compile_one() {
-  local n=$1 f=$2 st=0
-  "$build/php_lower" $lower_flags --id "$n" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
+  local n=$1 f=$2 st=0 id key=
+  id=h$(printf '%s' "$f" | sha1sum | cut -c1-16)
+  if [ -n "$cache" ]; then
+    key=$({ printf '%s\n%s\n' "$toolkey" "$f"; cat "$f"; } | sha1sum | cut -c1-40)
+    if [ -f "$cache/$key.o" ]; then
+      ln -f "$cache/$key.o" "$work/$n.o" 2> /dev/null || cp "$cache/$key.o" "$work/$n.o"
+      echo "0 $id" > "$work/$n.status"
+      return
+    fi
+  fi
+  "$build/php_lower" $lower_flags --id "$id" "$f" > "$work/$n.ir" 2> "$work/$n.err" || st=$?
   if [ "$st" -eq 0 ]; then
-    { "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$n.ir" > "$work/$n.ssa" &&
+    { "$mrb" "$root/scripts/pathb-qbe-emit.rb" --string-data "$work/$n.ir" > "$work/$n.ssa" &&
       "$root/build/qbe/qbe" -o "$work/$n.s.tmp" "$work/$n.ssa" &&
       # cvtsi2sd/ss writes only the low part of its register, so it waits for the register's last writer (a false
       # dependency, which QBE's choice of register can put on a loop's critical path): zeroed first, as C compilers do
       sed -E 's/^([[:space:]]*)(cvtsi2s[sd][lq]?) (.+), (%xmm[0-9]+)$/\1xorps \4, \4\n\1\2 \3, \4/' \
-        "$work/$n.s.tmp" > "$work/$n.s"; } 2>> "$work/$n.err" || st=1
+        "$work/$n.s.tmp" > "$work/$n.s" &&
+      cc -c -x assembler -o "$work/$n.o" "$work/$n.s"; } 2>> "$work/$n.err" || st=1
+    if [ "$st" -eq 0 ] && [ -n "$cache" ]; then
+      cp "$work/$n.o" "$cache/$key.o.tmp.$$" && mv -f "$cache/$key.o.tmp.$$" "$cache/$key.o"
+    fi
+    [ -n "$keep" ] || rm -f "$work/$n.ir" "$work/$n.ssa" "$work/$n.s.tmp" "$work/$n.s"
   fi
-  echo "$st" > "$work/$n.status"
+  echo "$st $id" > "$work/$n.status"
 }
 export -f compile_one
-export build root work lower_flags
+export build root work lower_flags mrb cache toolkey keep
 awk '{ print NR - 1 "\t" $0 }' "$list" | xargs -P "$jobs" -d '\n' -n 1 bash -c 'IFS=$(printf "\t") read -r n f <<< "$1"; compile_one "$n" "$f"' _
 
 # files.c: the compiled files by path (phprt_files_init) and the entry (phprt_entry).
@@ -174,10 +204,10 @@ objs=()
   echo '#include "phprt.h"'
   echo 'void phprt_files_init(void) {'
 } > "$work/files.c"
-decls=
+decls=()
 n=0
 while IFS= read -r f; do
-  st=$(cat "$work/$n.status")
+  read -r st id < "$work/$n.status"
   if [ "$st" -ne 0 ]; then
     if [ "$n" -ne 0 ] && { [ "$skip_refused" -eq 1 ] || grep -qxF -- "$f" "$optional" ||
       { grep -q '^syntax error: ' "$work/$n.err" && grep -qxF -- "$f" "$parse_optional"; }; }; then
@@ -187,10 +217,11 @@ while IFS= read -r f; do
       [ "$status" -ne 0 ] || status=$st
     fi
   else
-    objs+=("$work/$n.s")
-    decls="$decls void php_file_$n(PV *, PV *, int, PObj *, PClass *);"
-    f_esc=$(printf '%s' "$f" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    echo "  phprt_reg_file(\"$f_esc\", php_file_$n);" >> "$work/files.c"
+    objs+=("$work/$n.o")
+    decls+=("void php_file_$id(PV *, PV *, int, PObj *, PClass *);")
+    f_esc=${f//\\/\\\\}
+    f_esc=${f_esc//\"/\\\"}
+    echo "  phprt_reg_file(\"$f_esc\", php_file_$id);" >> "$work/files.c"
   fi
   n=$((n + 1))
 done < "$list"
@@ -198,10 +229,9 @@ done < "$list"
 entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
 {
   echo '}'
-  echo "$decls"
   echo "const char phprt_entry[] = \"$entry_esc\";"
 } >> "$work/files.c"
 # the declarations before their use
-{ head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
+{ head -n 1 "$work/files.c"; printf '%s\n' "${decls[@]+"${decls[@]}"}"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
 cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
 cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/mysqli.o" "$build/fileinfo.o" "$build/gd.o" "$build/curl.o" "$build/driver.o" -lpcre2-8 -lsqlite3 -lmariadb -lmagic -lgd -lwebp -lcurl -luv -lhttp_parser -lcrypto -lcrypt -largon2 -lm
