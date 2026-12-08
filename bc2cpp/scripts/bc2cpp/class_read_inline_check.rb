@@ -244,6 +244,33 @@ else
       interpreted.zip(compiled).reject { |a, b| a == b }.first(10).each { |a, b| puts "    interpreted: #{a}\n    compiled:    #{b}" }
     end
     puts output.lines.last(30).join unless built && interpreted && compiled
+
+    # PATH_SYM16 (symbol_cache.rb): with the build's presym table the owner class paths and INSTANCE_TT paths are
+    # uint16_t presym ids under a static_assert, the compiled run prints the same, and BC2CPP_PATH_SYM16=0 keeps mrb_sym.
+    puts '-- PATH_SYM16: uint16_t path tables with the presym table'
+    ENV['BC2CPP_PRESYM_HEADER'] = File.join(build, 'include/mruby/presym/id.h')
+    sym_runs = %w[1 0].to_h do |flag|
+      Dir.mktmpdir('bc2cpp-path-sym16') do |sym_dir|
+        ENV['BC2CPP_PATH_SYM16'] = flag
+        sym_code, sym_err = Bc2cppFixtureRuntime.generate(SRC, sym_dir, core: true, only_owners: OWNERS)
+        sym_built, sym_output = Bc2cppFixtureRuntime.run(sym_dir, sym_err, OWNERS, body, build: build, full: true)
+        puts sym_output.lines.last(30).join unless sym_built
+        [flag, [sym_code, sym_built && Bc2cppFixtureRuntime.sections(sym_output)['compiled']]]
+      ensure
+        ENV.delete('BC2CPP_PATH_SYM16')
+      end
+    end
+    ENV.delete('BC2CPP_PRESYM_HEADER')
+    narrow_code, narrow_lines = sym_runs['1']
+    wide_code, wide_lines = sym_runs['0']
+    path16 = /static const uint16_t bc2cpp_owner_class_path_\d+\[\] = \{MRB_\w+\(\w+\)\};/
+    check.call('PATH_SYM16: owner class paths are uint16_t presym ids, bounded by a static_assert',
+               narrow_code.match?(path16) && narrow_code.include?('static_assert(MRB_PRESYM_MAX <= 0xffff') &&
+                 !narrow_code.match?(/const mrb_sym bc2cpp_(?:owner_class_path_\d+|instance_tt_paths)\[\]/))
+    check.call('PATH_SYM16: the compiled run prints what the interpreted one does', narrow_lines == interpreted)
+    check.call('BC2CPP_PATH_SYM16=0 keeps mrb_sym paths and prints the same',
+               wide_code.match?(/static const mrb_sym bc2cpp_owner_class_path_\d+\[\]/) && !wide_code.match?(path16) &&
+                 !wide_code.include?('static_assert(MRB_PRESYM_MAX <= 0xffff') && wide_lines == interpreted)
   end
 end
 

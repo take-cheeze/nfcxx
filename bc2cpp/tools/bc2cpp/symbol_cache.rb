@@ -175,6 +175,15 @@ module SymbolCache
     SymbolCache.presym_all && ENV['BC2CPP_SYM_TABLES'] != '0'
   end
 
+  # PATH_SYM16: a constant-path table of presym ids (owner class paths, INSTANCE_TT paths) holds them as uint16_t, half
+  # of mrb_sym. An id past 16 bits fails the compile (the braces' narrowing rule, PATH_SYM16_BOUND), never truncates.
+  # BC2CPP_PATH_SYM16=0 keeps mrb_sym.
+  PATH_SYM16_BOUND = 'static_assert(MRB_PRESYM_MAX <= 0xffff, "PATH_SYM16: a presym id fits uint16_t (BC2CPP_PATH_SYM16=0 otherwise)");'
+
+  def path_sym_type
+    sym_tables? && ENV['BC2CPP_PATH_SYM16'] != '0' ? 'uint16_t' : 'mrb_sym'
+  end
+
   # `name` as MRB_PRESYM_CE("name"): a symbol whose text keeps the literal, for tables a check reads back by name.
   def ce_expr(name)
     "MRB_PRESYM_CE(\"#{name.gsub(/[^ -~]|["\\]/) { |c| c.bytes.map { |b| format('\\%03o', b) }.join }}\")"
