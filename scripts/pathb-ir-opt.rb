@@ -246,6 +246,11 @@ NODE_WEIGHT = Hash.new(1).merge(
   "call" => 4, "if" => 2, "switch" => 2, "loop" => 3, "break" => 1, "continue" => 1
 ).freeze
 
+# Cache the cost of each function form for the current inlining pass.
+def fn_cost(fn)
+  $fn_cost.fetch(fn) { $fn_cost[fn] = node_cost(fn) }
+end
+
 def node_cost(x)
   return 0 unless x.is_a?(Array)
   return node_count(x) if $inline_cost == :nodes
@@ -424,7 +429,7 @@ end
 # cap_factor: the --max-callee multiple (LOCAL_ARG_CALLEE_FACTOR); skip_cap: the reason without the --max-callee test (a call
 # site that passes a local aggregate, slot_arg_call?)
 def refusal(fn, name, cap_factor = 1, skip_cap = false)
-  return "callee over --max-callee" if !skip_cap && $inline_max_callee > 0 && node_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
+  return "callee over --max-callee" if !skip_cap && $inline_max_callee > 0 && fn_cost(fn) > $inline_max_callee * cap_factor && !always_inline?(fn) && !$inline_once[name] && !asm_needs_constant?(fn)
   return "ctor/dtor" if fn.any? { |f| head(f) == "constructor" || head(f) == "destructor" }
   # Zero-cost exception tables (docs/notes/pathb-zero-cost-eh.md): a callee with landing pads is inlined with them
   # (eh_inline); a callee with a dynamic exception specification when spec_copyable? (spec_inlinable?: its filter is dropped).
@@ -661,20 +666,20 @@ def expand_call(s, fns, st)
   end
   # A caller that has taken in its limit inlines nothing more: one setup function (ggml_vk_load_shaders, 14 MB of IL) must not
   # absorb a module's worth of copies, since QBE's memory grows with the size of a function.
-  if $inline_max_caller > 0 && st[:caller_size] + node_cost(fn) > $inline_max_caller
+  if $inline_max_caller > 0 && st[:caller_size] + fn_cost(fn) > $inline_max_caller
     st[:refused]["caller over --max-caller"] = (st[:refused]["caller over --max-caller"] || 0) + 1
     return nil
   end
-  st[:caller_size] += node_cost(fn)
+  st[:caller_size] += fn_cost(fn)
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
-  if st[:over] && $inline_tiny > 0 && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+  if st[:over] && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
   end
   # A tier of the pass takes only callees up to its cap: the small ones are inlined everywhere before the budget goes to big ones.
-  return nil if st[:cap] && st[:tc].fetch(fn) { st[:tc][fn] = node_cost(fn) } > st[:cap]
+  return nil if st[:cap] && fn_cost(fn) > st[:cap]
   info = st[:ic].fetch(cname) { st[:ic][cname] = callee_info(fn) }
   # (A copy with its own filter under a caller with a specification of its own (eh[:filtered]) is inlined too: the caller's
   # filter is the last of the chains of the copy's pads, and a pad that has no list of its own gets it from QBE.)
@@ -956,7 +961,7 @@ def inline_pass(forms, max_depth, report)
   inlined = 0
   counter = { k: 0 }
   reasons = {}   # callee name -> refusal reason (nil: inlinable); see expand_call
-  tiny_costs = IdentityMap.new   # callee form -> its node_cost, for the tiny test past the budget
+  $fn_cost = IdentityMap.new
   infos = {}     # callee name -> callee_info; dropped with the reason when the callee changes
   # A function's [[sycl::reqd_sub_group_size(N)]] is a top-level sycl-kernel-attr form that the emitter reads for the functions a
   # kernel reaches. A callee that carries one is inlined into its caller, so the caller gets the same attr (else the kernel
@@ -987,7 +992,7 @@ def inline_pass(forms, max_depth, report)
       name = unq(f[1])
       ehty = f.find { |x| head(x) == "eh-types" }
       st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: node_cost(f), refused: refused, rc: reasons,
-             ic: infos, attrs: attrs, attr_from: [], over: over, tc: tiny_costs, cap: cap, section: section_of(f),
+             ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f),
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
                    next_pad: f.select { |x| head(x) == "eh-pad" }.map { |x| x[1].to_i }.max || 0 } }
