@@ -493,11 +493,11 @@ module StaticDispatchRegistrations
 
   def guarded_owner_calls(src, subclassed)
     slots = {}
-    src.scan(/bc2cpp_owner_class_(\d+)\(mrb_state\* M\) \{\n[^\n]*\n[^\n]*\n\s*static const (?:char\* const|mrb_sym) path\[\] = \{([^}]*)\}/) do |n, path|
+    src.scan(/bc2cpp_owner_class_(\d+)\(mrb_state\* M\) \{\n[^\n]*\n[^\n]*\n\s*static const (?:char\* const|mrb_sym|uint16_t) path\[\] = \{([^}]*)\}/) do |n, path|
       slots["bc2cpp_owner_class_#{n}(M)"] = path.scan(STRING_LITERAL).map { |(s)| unescape(s) }.join('::')
     end
     # CLASS_TEST_FUSE (codegen_send.rb) names each slot's path array instead.
-    src.scan(/static const (?:char\* const|mrb_sym) bc2cpp_owner_class_path_(\d+)\[\] = \{([^}]*)\}/) do |n, path|
+    src.scan(/static const (?:char\* const|mrb_sym|uint16_t) bc2cpp_owner_class_path_(\d+)\[\] = \{([^}]*)\}/) do |n, path|
       slots["bc2cpp_owner_class_#{n}(M)"] = path.scan(STRING_LITERAL).map { |(s)| unescape(s) }.join('::')
     end
     lines = src.lines

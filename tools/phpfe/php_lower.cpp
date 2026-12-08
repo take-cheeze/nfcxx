@@ -3807,6 +3807,7 @@ class Fn {
     c.params = e.node("params");
     c.ret_type = e.get("returnType");
     c.line = e.line;
+    c.node = &e;  // Reflection's end line, doc comment and attributes (reflect_fn)
     c.cls = lex_class();
     c.is_static = e.flag("MODIFIER_STATIC");  // one written outside a class can still be bound to an object
     c.generator = e.flag("FUNC_GENERATOR");
@@ -4388,6 +4389,7 @@ class Collector {
       f->stmts = m->get("stmts");
       f->ret_type = m->get("returnType");
       f->line = m->line;
+      f->node = m;  // Reflection's end line, doc comment and attributes (reflect_fn)
       f->cls = &c;
       f->ns = ns;
       f->in_trait = c.flags & PHPCLASS_TRAIT;

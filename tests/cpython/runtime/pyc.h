@@ -8,20 +8,25 @@
 typedef struct PycFrame PycFrame;
 typedef PyObject *(*PycBody)(PycFrame *);
 
+/* The size of CPython's frame header (_PyInterpreterFrame up to its localsplus), in pointers, and the offsets of the
+ * two fields that compiled code stores to (tools/cpython/cpy_lower.cpp has the same numbers; pyc_frame.c checks them). */
+#define PYC_IFRAME_WORDS 9
+#define PYC_OFF_CODE_BASE 8
+#define PYC_OFF_INSTR_PTR 144
+
 struct PycFrame {
   PyObject **sp;            /* the top of the operand stack (one past the last entry) */
+  char *code_base;          /* the code's bytecode: the header's instr_ptr is an address in it */
   PyCodeObject *code;
-  PyObject *func;           /* the function (NULL for a module's code) */
+  PyObject *func;           /* the function (a module's code: a function of it, for the frame's f_funcobj) */
   PyObject *globals, *builtins;
   PyObject *locals;         /* the namespace of a module's or class body's code (NULL in a function) */
   PyObject *consts, *names; /* the code's co_consts and co_names */
   struct PycGen *gen;       /* the generator or coroutine that runs this frame */
-  PycFrame *back;           /* the compiled frame that was running when this one started (or was resumed) */
-  void *iframe;             /* the interpreter's frame on top when this one started: unchanged while it calls nothing
-                               interpreted, which is how globals() and friends tell a compiled caller (pyc_builtins) */
-  PyObject *frameobj;       /* a frame object of the code, made for traceback entries (pyc_traceback) */
   int nlocalsplus;
-  PyObject *slots[];        /* co_localsplus (fast locals, cells, free variables), then the operand stack */
+  void *ihdr[PYC_IFRAME_WORDS]; /* CPython's frame header (pyc_frame.c): the frame is an interpreter frame too */
+  PyObject *slots[];        /* co_localsplus (fast locals, cells, free variables), then the operand stack: the
+                               header's localsplus */
 };
 
 /* The entry points of compiled code (tools/cpython/cpy_lower.cpp emits the calls). */
@@ -40,5 +45,11 @@ extern const PycModule pyc_modules[];
 extern const Py_ssize_t pyc_nmodules;
 int pyc_install_importer(const PycModule *modules, Py_ssize_t n);
 int pyc_runtime_init(void);
+/* The interpreter-frame side of a compiled frame (pyc_frame.c). */
+void pyc_frame_init(PycFrame *f);
+void pyc_frame_link(PycFrame *f);
+void pyc_frame_unlink(PycFrame *f);
+void pyc_frame_finish(PycFrame *f);
+void pyc_frame_traceback(PycFrame *f, int off);
 
 #endif /* NFCXX_CPYTHON_PYC_H */

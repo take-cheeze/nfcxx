@@ -1584,6 +1584,7 @@ static void inherit_members(MClass *c, const MClass *sup) {
 RT_SHARED const char *type_text(const MV *v);
 
 static int exception_class(MClass *c);
+static int exception_value(const MV *v);
 
 static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   MClass *c;
@@ -1694,6 +1695,23 @@ static MClass *find_class(const char *key) {
 /* a class or module by its full name (A::B for a nested one) */
 static MClass *find_full(const char *name) {
   MClass *c;
+  char joined[512];
+  /* a lexical scope writes the names of one cref (`class A::B` at the top level) joined by `|` (A|B): the class A::B */
+  if (strchr(name, '|') != NULL) {
+    size_t n = 0;
+    const char *p;
+    for (p = name; *p != '\0' && n + 2 < sizeof joined; ++p) {
+      if (*p == '|') {
+        joined[n++] = ':';
+        joined[n++] = ':';
+      } else {
+        joined[n++] = *p;
+      }
+    }
+    if (*p != '\0') return NULL;
+    joined[n] = '\0';
+    name = joined;
+  }
   for (c = class_registry; c != NULL; c = c->next) {
     if (!c->anon && strcmp(c->name, name) == 0) return c;
   }
@@ -2994,6 +3012,18 @@ void mrbbc_unwind_top(MV *ret, MV *frame) {
   }
 }
 
+int mrbbc_unwind_check(MV *ret, MV *frame) {
+  if (!unwind_pending) return 0;
+  mrbbc_unwind_take(ret, frame);
+  return 1;
+}
+
+int mrbbc_unwind_top_check(MV *ret, MV *frame) {
+  if (!unwind_pending) return 0;
+  mrbbc_unwind_top(ret, frame);
+  return 1;
+}
+
 int mrbbc_top_exited(void) { return top_exited; }
 
 /* Takes a pending break whose home is frame: dst gets its value, and the caller goes on after the call. */
@@ -3321,7 +3351,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
       mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
     if (n == 2 && tag_of(second) != MRBBC_STR && tag_of(second) != MRBBC_NIL)
       mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
-    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : "");
+    /* without a message (raise Klass, raise Klass, nil) the message is the class's name, as Exception#to_s gives it */
+    mrbbc_raise(c->name, n == 2 && tag_of(second) == MRBBC_STR ? str_of(second)->p : c->name);
   }
   MV tmp;
   mrbbc_alloc(&tmp, first);
@@ -4249,7 +4280,15 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
                       long fast) __attribute__((noinline));
 /* the common case here (a small frame): required parameters only, as many arguments (so no Array argument is spread: that
  * needs one argument and two parameters), no keywords */
-long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long m1, long o, long r, long m2, long kd, long strict, long fast) {
+long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
+  unsigned long us = (unsigned long)shape;
+  long m1 = (long)(us & 0x3fUL);
+  long o = (long)((us >> 6) & 0x3fUL);
+  long m2 = (long)((us >> 12) & 0x3fUL);
+  long r = (long)((us >> 18) & 1UL);
+  long kd = (long)((us >> 19) & 1UL);
+  long strict = (long)((us >> 20) & 1UL);
+  long fast = (long)((us >> 21) & 1UL);
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
     long k;
     for (k = 0; k < m1; k++) r1[k] = argv[1 + k];
@@ -7205,6 +7244,12 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
             buf_release(&b);
             break;
           }
+          if (id < 0 && exception_value(recv)) {
+            /* Exception#to_s: the mesg, or the class's name without one */
+            mrbbc_getiv(&r, recv, "mesg");
+            if (tag_of(&r) == MRBBC_NIL) r = new_str_value(obj_of(recv)->cls->name, (long)strlen(obj_of(recv)->cls->name));
+            break;
+          }
           if (id < 0) {
             char msg[256];
             snprintf(msg, sizeof msg, "to_s of an instance of %.150s is not lowered yet", obj_of(recv)->cls->name);
@@ -7240,8 +7285,14 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       else no_method("bytesize", recv);
       break;
     case MRBBC_M_MESSAGE:
+      /* the mesg, else the class's name (raise Klass, Klass.new). A program's to_s is not called: CRuby's message calls it,
+       * mruby's does not, and the lowering does not choose between them here */
       if (tag_of(recv) != MRBBC_OBJ) no_method("message", recv);
       mrbbc_getiv(dst, recv, "mesg");
+      if (tag_of(dst) == MRBBC_NIL && exception_value(recv)) {
+        const char *cn = obj_of(recv)->cls->name;
+        *dst = new_str_value(cn, (long)strlen(cn));
+      }
       return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
@@ -16400,6 +16451,12 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   gc_top = f;
 }
 
+void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
+  mrbbc_gc_enter(f, frame, n);
+  mrbbc_method_frame(f);
+  frame[0] = argv[0];
+}
+
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
   error->exception = saved_error->exception = nil_value();
   error->kind[0] = error->message[0] = '\0';
@@ -18202,6 +18259,16 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       else if (tag_of(recv) == MRBBC_STR) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
       else no_method("count", recv);
       return;
+    case MRBBC_M_ASCII_ONLY_P: {
+      /* String#ascii_only?: every byte below 128, whatever the tag (an ASCII-8BIT string of such bytes is too) */
+      long i, n;
+      int ok = 1;
+      if (tag_of(recv) != MRBBC_STR) no_method("ascii_only?", recv);
+      n = str_of(recv)->len;
+      for (i = 0; i < n && ok; i++) ok = (unsigned char)str_of(recv)->p[i] < 0x80;
+      *dst = bool_value(ok);
+      return;
+    }
     default:
       mrbbc_raise("NotImplementedError", "this method is not lowered yet");
   }

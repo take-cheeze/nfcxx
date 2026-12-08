@@ -123,7 +123,15 @@ void FnCtx::device_builtin(const std::string &name, const Node &x, const std::st
     Operand lane = operand(arg(2));
     if (!(lane.ty.kind == "int" && lane.ty.size == 4)) throw Refused(name + ": lane of type " + lane.ty.kind);
     std::string src = reg_of(v.text, v.ty);
-    std::string lr = reg_of(lane.text, lane.ty);
+    // a constant lane (a literal, or a register an unrolled copy loaded with its counter) is the immediate, as nvcc's
+    std::string lr;
+    if (!lane.text.empty() && lane.text.find_first_not_of("-0123456789") == std::string::npos) {
+      lr = lane.text;
+    } else if (auto c = const_regs.find(lane.text); c != const_regs.end()) {
+      lr = std::to_string(c->second);
+    } else {
+      lr = reg_of(lane.text, lane.ty);
+    }
     std::string mode = sh->value;
     std::string clamp = mode == "up" ? "0" : "31";
     if (isf) {

@@ -54,8 +54,12 @@ interpreter result (see below), so its reference is the C backend.
 
 ## WebGPU: not timed in this run
 
-- `render_wgsl` refuses the `sum` and `matmul` graphs, because the numpy API lowers them through a reshape (`RESHAPE is not
-  rendered`). Only add, mul and sqrt have WGSL modules, and those are written as cases for `tests/uop/perf/run_webgpu.sh`.
+- At the time of this run, `render_wgsl` refused the `sum` and `matmul` graphs, because the numpy API lowers them through a
+  reshape (`RESHAPE is not rendered`). Only add, mul and sqrt had WGSL modules, and those were written as cases for
+  `tests/uop/perf/run_webgpu.sh`. Since 2026-12-08 the renderer has the movement ops (docs/notes/uop-wgsl.md): `sum` is
+  written as a case (n = 65536 passes on WebGPU, bit-exact), and a node of more than 65535 * 64 elements is refused when
+  rendering, so the 2^24 elementwise cases and every matmul (its expanded n^3 product) are reported as refused instead
+  of failing in WebGPU validation.
 - The timing page (`tests/uop/perf/run_webgpu.html`) was not run successfully. On this Mac, headless Chrome's WebGPU adapter did
   not finish `requestDevice` during this session, and the existing correctness page (`tests/uop/wgsl/run.html`) also stopped
   at the same point, so the problem is the machine's headless WebGPU, not the page. The WebGPU results of earlier runs (#261)
