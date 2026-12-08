@@ -1,6 +1,6 @@
 # SYCL through Shokado (Bento)
 
-Status: **prototype, working on lavapipe**: 45 of the SYCL test programs pass (the list is in `tests/sycl/run.sh`, Shokado
+Status: **prototype, working on lavapipe**: 50 of the SYCL test programs pass (the list is in `tests/sycl/run.sh`, Shokado
 part; the WebGPU path runs 14), with the trap and the `double` refusal behaving as on the other paths. Shokado (<https://github.com/shokado/shokado>, MIT, `3rd/shokado`) is a GPU compiler library: an IR, an optimizer
 and code generators for SPIR-V (Vulkan), DXIL (Direct3D 12), AIR (Metal) and GLSL, with its own shading language, Bento.
 This path lowers SYCL kernels to Bento and lets Shokado do the rest, so one emitter reaches all four targets. Only the
@@ -106,7 +106,10 @@ reading the 4 KB closure buffer at a heap address's index.
 
 ## Limits
 
-- No `double`: Bento has no `f64` (refused, exit 3; `copysign.cpp`, `wgs_storage_class.cpp`, `refuse_double.cpp`).
+- No `double`: Bento has no `f64` (refused, exit 3; `copysign.cpp`, `wgs_storage_class.cpp`, `double.cpp`,
+  `math_extra_f64.cpp`, `refuse_double.cpp`). This is the SYCL rule for a device without `aspect::fp64`, which the device
+  reports (as every GPU path here does); Metal, one of Shokado's targets, has no doubles either. Emulating them in
+  software on `u64` was not done.
 - Pointers are 32-bit device addresses: a heap of at most 768 MB (lavapipe's limit is 128 MB).
 - Sub-group shuffles go through work-group memory with two barriers each, not Bento's `simdgroup_*` operations (a hardware
   sub-group need not be a block of consecutive local ids), so the whole work-group must reach each shuffle.
@@ -114,8 +117,15 @@ reading the 4 KB closure buffer at a heap address's index.
   error below 1.5e-7), as `std::` has none.
 - Local memory is the device's: lavapipe gives 32 KB, so `wgs_disjoint.cpp` (48 KB of work-group statics in one kernel)
   is stopped by the runtime's check (exit 70).
-- Zero-initialized globals (`static_closure.cpp`) are refused, as by the WGSL emitter.
+- A zero-initialized global is refused, as by the WGSL emitter (a dynamic initializer would look the same in the IR),
+  unless its type is empty (a lambda with no captures, `static_closure.cpp`), as in the SPIR-V emitter. An array of a
+  class with a constructor (`vec_array_init.cpp`) has its `__cxa_vec_ctor` call unrolled, as in the SPIR-V emitter.
+- `max_compute_units` comes from a Vulkan vendor extension (NVIDIA's SM count, AMD's compute units); without one (lavapipe,
+  Intel) it is 1, so `compute_units.cpp`, which wants at least 16 on a GPU, fails on lavapipe. The device name is the
+  Vulkan device's.
 - Up to 8 dispatches are in flight (a ring of command buffers and closure slots); the host waits for all of them before it
   reads or writes the heap.
 - DXIL, AIR and GLSL are compiled at build time on request, not run: there is no Windows, macOS or GL runtime here.
 - The runtime needs Shokado's tools at run time, not only at build time.
+- Not in the list, as on WebGPU: `big_usm.cpp` (a block above 1 GB does not fit the 32-bit heap), `closure_name.cpp` (an
+  OpenCL check whose kernel writes through pointers to host stack arrays) and `mkl_gemm.cpp` (oneMKL).
