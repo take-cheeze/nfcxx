@@ -178,7 +178,16 @@ module NfcxxBody
     fail!(e.message, 1)
   end
 
-  def mrbbc_forced?(name) = @env[NfcxxMrbbc::HELPERS.fetch(name)[0]] == "mrbbc"
+  def mrbbc_forced?(name) = @env[NfcxxMrbbc::HELPERS.fetch(name).var] == "mrbbc"
+
+  # the command that runs the planner script NAME (a file under scripts/): its compiled helper when one is registered for it
+  # (NfcxxMrbbc::HELPER_LIST, script:) and is built and fresh, else the Ruby script under ruby_cmd. The helper takes the same
+  # arguments and stdin and gives the same output and status.
+  def script_cmd(name)
+    helper = NfcxxMrbbc.for_script(name)
+    exe = helper && mrbbc_exe(helper.name)
+    exe ? [exe] : [ruby_cmd, script(name)]
+  end
 
   # the -I, -D and -U words of CFLAGS, in order: what the rewriter gets on the --emit-hip route (the compiled nfcxx-emit-hip when
   # it is built and fresh, else the same filter here)

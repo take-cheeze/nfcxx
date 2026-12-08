@@ -1,13 +1,16 @@
 #!/usr/bin/env ruby
-# Build a driver CLI as a standalone executable through mrbbc -> Path B -> QBE.
-# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=nfcxx-state-records|nfcxx-emit-hip|nfcxx-sanitize] [OUTPUT_DIR]
+# Build the driver's compiled helpers (scripts/nfcxx-mrbbc.rb, HELPER_LIST) as standalone executables through
+# mrbbc -> Path B -> QBE, into build/mrbbc-scripts.
+# Usage: ruby scripts/setup-mrbbc-scripts.rb [--script=NAME | --all] [OUTPUT_DIR]   (default: --script=nfcxx-state-records)
 require 'optparse'
 require_relative '../bc2cpp/tools/script_world/mrbbc_build'
+require_relative 'nfcxx-mrbbc'
 
-target = 'nfcxx-state-records'
+targets = ['nfcxx-state-records']
 parser = OptionParser.new do |opts|
-  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME] [OUTPUT_DIR]'
-  opts.on('--script=NAME', %w[nfcxx-state-records nfcxx-emit-hip nfcxx-sanitize]) { |name| target = name }
+  opts.banner = 'usage: setup-mrbbc-scripts.rb [--script=NAME | --all] [OUTPUT_DIR]'
+  opts.on('--script=NAME', NfcxxMrbbc::HELPERS.keys) { |name| targets = [name] }
+  opts.on('--all', 'every helper') { targets = NfcxxMrbbc::HELPERS.keys }
 end
 begin
   parser.parse!
@@ -17,10 +20,8 @@ end
 abort parser.to_s if ARGV.size > 1
 root = File.expand_path('..', __dir__)
 output = File.expand_path(ARGV.fetch(0, File.join(root, 'build/mrbbc-scripts')))
-sources = case target
-          when 'nfcxx-state-records' then %w[nfcxx-state.rb nfcxx-state-records-main.rb]
-          when 'nfcxx-emit-hip' then %w[nfcxx-emit-hip-core.rb nfcxx-emit-hip-main.rb]
-          when 'nfcxx-sanitize' then %w[nfcxx-sanitize-core.rb nfcxx-sanitize-main.rb]
-          end
-puts ScriptWorldMrbbcBuild.build(sources: sources.map { |name| File.join(root, 'scripts', name) },
-                                output: File.join(output, target), return_status: target != 'nfcxx-state-records')
+targets.each do |target|
+  helper = NfcxxMrbbc::HELPERS.fetch(target)
+  puts ScriptWorldMrbbcBuild.build(sources: helper.build.map { |path| File.join(root, path) },
+                                  output: File.join(output, target), return_status: helper.status)
+end

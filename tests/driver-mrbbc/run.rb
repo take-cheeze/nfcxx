@@ -12,8 +12,14 @@ def expect(label, ok, detail = nil)
 end
 
 # 1. each launcher's `for source in ... do` list is the driver's list for that helper
+NfcxxMrbbc::HELPERS.each_value do |helper|
+  expect("#{helper.name}: script #{helper.script} exists", File.file?(File.join(root, "scripts", helper.script))) if helper.script
+  (helper.build + helper.stale).each { |path| expect("#{helper.name}: #{path} exists", File.file?(File.join(root, path))) }
+end
 NfcxxMrbbc::HELPERS.each_key do |name|
-  text = File.read(File.join(root, "scripts", name))
+  launcher = File.join(root, "scripts", name)
+  next unless File.file?(launcher)   # helpers the driver runs in place of a planner script have no launcher
+  text = File.read(launcher)
   list = text[/^for source in (.*?); do$/m, 1].to_s.gsub("\\\n", " ").split
   expect("#{name}: launcher sources", list.sort == NfcxxMrbbc.sources(name).sort,
         "only in launcher #{(list - NfcxxMrbbc.sources(name)).inspect}, only in driver #{(NfcxxMrbbc.sources(name) - list).inspect}")
@@ -22,7 +28,7 @@ end
 # 2. the hooks, compiled against Ruby
 def both(name, env_holder)
   %w[mrbbc ruby].map do |mode|
-    var = NfcxxMrbbc::HELPERS.fetch(name)[0]
+    var = NfcxxMrbbc::HELPERS.fetch(name).var
     old = ENV[var]
     ENV[var] = mode
     env_holder&.instance_variable_set(:@env, { var => mode })
