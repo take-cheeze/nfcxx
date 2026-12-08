@@ -559,6 +559,9 @@ class CudaDevicePlan
   # NFCXX_CUDA_NC=0: loads through a kernel's `const T *__restrict__` parameters are plain ld.global, not ld.global.nc (the
   # read-only data cache, as nvcc's); on by default
   def read_only_cache = env("NFCXX_CUDA_NC", "1")
+  # NFCXX_CUDA_UNSWITCH=0: no loop unswitching in the IR passes (pathb-ir-opt.rb --unswitch: a loop that tests a local the
+  # loop never writes, as llama.cpp's mul_mat_vec_q tests use_gate, becomes a copy for each outcome); on by default
+  def unswitch = env("NFCXX_CUDA_UNSWITCH", "1")
   # the device pass's macro of -use_fast_math, as nvcc defines it: the prelude's sinf and cosf are then approximate
   def fast_math_defs = fast_math == "1" ? ["-D__USE_FAST_MATH__"] : []
   def struct_slots = @struct_slots || env("NFCXX_STRUCT_SLOTS", "1")
@@ -572,6 +575,7 @@ class CudaDevicePlan
     group { cp(ir, "#{keep}.pre") } if keep
     opts = v.split(",").reject(&:empty?).map { |p| "--#{p}" }
     opts << "--device-module"   # the device unit is a whole program: a kernel instance its wrapper calls is inlined
+    opts << "--unswitch" unless unswitch == "0"
     # the kernels are the roots: a function they do not reach is dropped before the passes spend their time on it (most of
     # an mmq instance's IR: the other types' template instances, which a folded dispatch table named)
     opts << "--kernel-roots=#{@dev}.kernels"
@@ -656,6 +660,7 @@ class CudaDevicePlan
     text << "promote #{promote_slots}\n" << "unroll #{unroll}\n" << "struct-slots #{struct_slots}\n"
     text << "fmad #{fmad} fast-math #{fast_math} checks #{device_checks}\n"
     text << "nc #{read_only_cache}\n" unless read_only_cache == "1"   # the default keeps the pinned keys
+    text << "unswitch #{unswitch}\n" unless unswitch == "1"
     text << (@ir_opt.nil? ? "ir-opt inline,sroa\n" : "ir-opt #{@ir_opt}\n")
     text << sha_line(File.join(@root, "scripts", "pathb-ir-opt.rb"))
     text << sha_line("#{@dev}.cpp") << sha_line("#{@dev}.kernels")

@@ -83,7 +83,7 @@ code = suite.generate(PROBE, OWNERS, guards: true)
 VARIANTS.each do |fn|
   text = variant(code, fn)
   suite.check("#{fn}: the variant is compiled", !text.empty?)
-  suite.check("#{fn}: the variant reads `[]` through bc2cpp_getidx", text.include?('bc2cpp_getidx(M, '))
+  suite.check("#{fn}: the variant reads `[]` through bc2cpp_getidx", text.match?(/bc2cpp_getidx(?:_kept)?\(M, /))
   suite.check("#{fn}: the variant sends no `[]` by name", index_sends(code, text).zero?)
   suite.check("#{fn}: BC2CPP_RSM_GETIDX=0 sends `[]` by name", index_sends(off, variant(off, fn)).positive?)
 end

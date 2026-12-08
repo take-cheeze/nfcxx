@@ -1,0 +1,54 @@
+diff --git a/src/vpux_compiler/src/core/linear_scan_handler.cpp b/src/vpux_compiler/src/core/linear_scan_handler.cpp
+index a4893c44..de28a7a7 100644
+--- a/src/vpux_compiler/src/core/linear_scan_handler.cpp
++++ b/src/vpux_compiler/src/core/linear_scan_handler.cpp
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //
+ 
++#include <cstdlib>
++#include <fstream>
+ #include "vpux/compiler/core/linear_scan_handler.hpp"
+ 
+ #include "vpux/compiler/dialect/VPUIP/IR/ops.hpp"
+@@ -102,6 +104,13 @@ void LinearScanHandler::allocated(mlir::Value val, AddressType addr) {
+     VPUX_THROW_UNLESS(_valOffsets.count(val) == 0, "Value '{0}' was already allocated", val);
+ 
+     _valOffsets.insert({val, addr});
++    if (const char* allocDump = std::getenv("IE_NPU_ALLOC_DUMP")) {
++        std::ofstream dumpFile(allocDump, std::ios::app);
++        std::string typeStr;
++        llvm::raw_string_ostream typeOs(typeStr);
++        val.getType().print(typeOs);
++        dumpFile << "addr " << addr << " size " << getSize(val) << " " << typeStr << "\n";
++    }
+ 
+     auto allocatedSize = static_cast<int64_t>(addr + getSize(val));
+     _maxAllocatedSize = Byte(std::max(_maxAllocatedSize.count(), allocatedSize));
+diff --git a/src/vpux_compiler/src/dialect/VPUIP/transforms/passes/static_allocation.cpp b/src/vpux_compiler/src/dialect/VPUIP/transforms/passes/static_allocation.cpp
+index c85d67dc..fe0e7015 100644
+--- a/src/vpux_compiler/src/dialect/VPUIP/transforms/passes/static_allocation.cpp
++++ b/src/vpux_compiler/src/dialect/VPUIP/transforms/passes/static_allocation.cpp
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //
+ 
++#include <cstdlib>
++#include <fstream>
+ #include "vpux/compiler/core/aliases_info.hpp"
+ #include "vpux/compiler/core/allocation_info.hpp"
+ #include "vpux/compiler/core/async_deps_info.hpp"
+@@ -93,6 +95,13 @@ mlir::LogicalResult AllocRewrite<ConcreteAllocOp>::matchAndRewrite(ConcreteAlloc
+     const auto offset = checked_cast<int64_t>(_allocInfo.getAddress(val));
+ 
+     _log.trace("Replace with statically allocated VPURT.DeclareBufferOp (offset = {0})", offset);
++    if (const char* allocDump = std::getenv("IE_NPU_ALLOC_DUMP")) {
++        std::ofstream dumpFile(allocDump, std::ios::app);
++        std::string typeStr;
++        llvm::raw_string_ostream typeOs(typeStr);
++        val.getType().print(typeOs);
++        dumpFile << "offset " << offset << " " << typeStr << "\n";
++    }
+     createAllocOp(rewriter, origOp, val.getType(), offset);
+ 
+     return mlir::success();

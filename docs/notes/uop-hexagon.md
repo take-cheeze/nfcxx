@@ -89,11 +89,13 @@ No Hexagon linker or libc exists here (`docs/notes/hexagon.md`, section 4), so `
   could only be checked on a device. qf32 is not IEEE: results would differ from the interpreter in the last bits and need a tolerance
   and a flag, the way `-fassociative-math` gates float vectorization in QBE. onnxsim's TVM Hexagon notes show the gain: LLVM converts
   between qf32 and IEEE around every operation, and a chain of qf32 operations with one conversion at the end halved a ConvTranspose.
-- **int8: done in the core and the script generator; int16 and the operators not yet.** `DType::Int8` is in the interpreter and both C
+- **int8: done in the core and the script generator; int16 not yet.** `DType::Int8` is in the interpreter and both C
   renderers (scalar code). `scripts/uopgen` renders an int8 matmul (`sum_k int32(a) * int32(b)` over int8 `a` and `b`) with `vrmpy`
-  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy"). It takes 9,033 packets under qemu, against 35,550 for the same matmul in
-  int32 HVX (`docs/notes/uop-hexagon-measure.md`). `render_hexagon` keeps int8 scalar. `hir` has no QuantizeLinear, DequantizeLinear,
-  MatMulInteger or QLinearMatMul yet, so a model cannot produce int8 nodes.
+  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy"). It takes 6,756 packets under qemu, against 35,550 for the same matmul in
+  int32 HVX (`docs/notes/uop-hexagon-measure.md`). `render_hexagon` keeps int8 scalar. `hir` has QuantizeLinear, DequantizeLinear,
+  MatMulInteger and QLinearMatMul (int8 only, `docs/notes/uop.md`), and MatMulInteger lowers to the form `vrmpy` takes, so an imported
+  quantized matmul reaches it when its int8 operands are read from buffers. A MatMulInteger fed directly by a QuantizeLinear does not:
+  the script fuses the quantization into the matmul's loop (it is used once), so the int8 operand is computed there, not loaded.
 - **Tiling and layout.** `render_hexagon`'s matmul keeps one accumulator per 32 outputs. Register tiling (several accumulators,
   unroll-and-jam over `m`) exists in the script generator (`scripts/uopgen --tile=N`, `docs/notes/uop-kernel-script.md`), not yet in the
   library; an NHWC layout for convolutions is the next step. Packets executed under qemu, not time: `docs/notes/uop-hexagon-measure.md`.

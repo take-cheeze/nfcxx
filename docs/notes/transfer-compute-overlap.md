@@ -77,7 +77,7 @@ with a tile-manager library for double buffering.
 | Mechanism | What it is | Under qemu-hexagon 8.2.2 (Ubuntu 24.04) |
 |---|---|---|
 | `l2fetch(Rs, Rtt)` | Software prefetch of a 2-D block into L2; does not block | Decoded (the instruction's text is in the binary). Its effect cannot be seen: qemu has no caches |
-| User DMA: `dmstart`, `dmlink`, `dmwait` (v68+) | Asynchronous chains of descriptors between DDR and VTCM | clang-18 assembles them; qemu's binary has no `dmstart` or `dmlink`, so presumably an illegal instruction. Device only |
+| User DMA: `dmstart`, `dmlink`, `dmwait` (v68+) | Asynchronous chains of descriptors between DDR and VTCM | clang-18 and clang-19 assemble them (v68+). qemu-hexagon 8.2.2 cannot decode them: it aborts in `decode_packet` (an assertion, not SIGILL). Device only |
 | VTCM | Scratchpad that HVX accesses at full speed (Qualcomm cites 8 MB on a v73 compute DSP) | Allocated through QuRT/HAP on a device; not under Linux user-mode qemu |
 
 There is an open-source ring of linked DMA descriptors with a DDR→VTCM helper in llama.cpp's Hexagon back end
@@ -102,6 +102,13 @@ Build it in the script generator first (`scripts/uopgen/render.rb`, `docs/notes/
    - **Done** as `--overlap=dma`, with the copy shim: two copies per streamed buffer, the copy of iteration `i + 1` started right after
      the wait for `i` (`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap"). The tile is one outer iteration (at most 64 KB),
      not chosen by a cost model. The device side (descriptors, `dmstart`/`dmwait`, VTCM) is not written.
+   - **Descriptors written** as `--dma=udma`: the same call sites, on linear descriptors with `dmstart`/`dmlink`/`dmwait`
+     (`docs/notes/uop-kernel-script.md`, "The user DMA engine"). It is compiled, assembled and linked. Its schedule and descriptors
+     are checked under qemu against a model of the engine that copies at the wait. **Run on a V68 device**: correct, and the fastest
+     variant for matmuls that miss in L2 (`docs/notes/uop-hexagon-measure.md`, "On a device"). The copies are still static arrays,
+     not VTCM: the copy it makes today is read by scalar loads, which are slow from VTCM.
+   - **`--vtcm`**: the operand every row reads whole (`B`) is copied into the caller's VTCM once per kernel; 3× on a matmul whose `B`
+     misses in L2 (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM").
 3. **Prefetch across kernels**, XLA-style, once a model has several kernels and device timings give a cost model.
 
 The measurements in `docs/notes/uop-hexagon-measure.md` show which of these is worth doing first. The int32 matmul is bound by the

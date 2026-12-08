@@ -107,6 +107,8 @@ struct PObj {
   int destructed;       /* its __destruct has run */
 };
 
+void phprt_fiber_builtin(PV *r, PV *args, int nargs);
+
 typedef struct PRes {
   int64_t id;
   const char *type; /* "stream", "stream" for a directory too; "Unknown" once closed */

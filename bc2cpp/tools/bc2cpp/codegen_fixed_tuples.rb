@@ -2,6 +2,7 @@
 
 require_relative 'bytecode_ir'
 require_relative 'branch_hints'
+require_relative 'keep_fuse'
 
 # CodeGen: FIXED_TUPLE. A destructuring AREF (`a, b = v`) of an Array whose length is known reads the element
 # directly: no Array test, no bounds check and no nil fallback. The length is known when the AREF's only writer is a
@@ -72,7 +73,7 @@ class CodeGen
   def emit_fixed_tuple_helper(compiled)
     return '' unless compiled.any? { |m| m[:code].include?("#{FIXED_TUPLE_HELPER}(") }
 
-    <<~CPP
+    text = <<~CPP
       BC2CPP_HOT_INLINE static inline mrb_value #{FIXED_TUPLE_HELPER}(mrb_state* M, mrb_value ary, mrb_int i, mrb_int n) {
       #ifdef BC2CPP_CLASS_REACH_VERIFY
         if (!mrb_array_p(ary) || RARRAY_LEN(ary) != n) {
@@ -90,5 +91,6 @@ class CodeGen
       }
 
     CPP
+    text + KeepFuse.wrapper(FIXED_TUPLE_HELPER, 'mrb_value ary, mrb_int i, mrb_int n', 'ary, i, n')
   end
 end

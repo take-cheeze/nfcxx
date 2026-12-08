@@ -46,6 +46,8 @@ extern void php_file_reflection(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_date(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_dom(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_random(PV *, PV *, int, PObj *, PClass *);
+extern void php_file_curl(PV *, PV *, int, PObj *, PClass *);
+extern void php_file_gd(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_fileinfo(PV *, PV *, int, PObj *, PClass *);
 extern void php_file_mysqli(PV *, PV *, int, PObj *, PClass *);
 extern void phprt_shutdown(void);
@@ -979,6 +981,8 @@ int main(int argc, char **argv) {
   phprt_run_prelude(php_file_random);
   phprt_run_prelude(php_file_mysqli);
   phprt_run_prelude(php_file_fileinfo);
+  phprt_run_prelude(php_file_gd);
+  phprt_run_prelude(php_file_curl);
   phprt_files_init();
   if (argc >= 3 && !strcmp(argv[1], "--serve")) {
     char root[PATH_MAX];

@@ -292,7 +292,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     st = File.stat("s.txt")
     r << [st.size, st.file?, st.directory?, st.symlink?, st.class.to_s, st.mtime.is_a?(Time), st.atime.is_a?(Time), st.ctime.is_a?(Time),
           st.mtime == File.mtime("s.txt"), st.atime == File.atime("s.txt"), File.mtime("s.txt").is_a?(Time), File.mtime("s.txt").utc?,
-          File.stat(".").directory?, File.stat(".").file?, File.lstat("s.txt").symlink?, File.lstat("s.txt").size]
+          File.stat(".").directory?, File.stat(".").file?, File.lstat("s.txt").symlink?, File.lstat("s.txt").size,
+          st.dev == File.lstat("s.txt").dev, st.ino == File.lstat("s.txt").ino, st.nlink, st.uid.is_a?(Integer), st.gid.is_a?(Integer), st.mode > 0,
+          File.open("s.txt") { |f| [f.stat.size, f.lstat.size] }]
     r << [File.utime(Time.at(1_000_000_000), Time.at(1_234_567_890), "s.txt"), File.mtime("s.txt") == Time.at(1_234_567_890),
           File.mtime("s.txt").to_i, File.atime("s.txt").to_i, File.stat("s.txt").mtime.to_i, st.mtime == File.mtime("s.txt"),
           File.utime(0, 86400.5, "s.txt", "s.txt"), File.mtime("s.txt").to_f, File.stat("s.txt").atime.to_i,

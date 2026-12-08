@@ -187,6 +187,7 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
 void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
+int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
@@ -286,6 +287,9 @@ void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
  * method table has changed). name is the site's own name string. */
 #define MRBBC_SEND_IC_BYTES 48
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *ic);
+/* mrbbc_find_ic(1, ...) of an explicit receiver's call made in a method or block whose self is self: a protected method is
+ * found when self is a kind of the method's owner (CRuby's rule, and mruby 4.1's), and is a NoMethodError otherwise. */
+int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *ic);
 
 /* NoMethodError for a name the receiver does not have (the builtin path of a call the program also defines). */
 void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn));
@@ -437,6 +441,8 @@ void mrbbc_str_scrub(MV *dst, const MV *recv, const MV *replacement, long n);
 void mrbbc_str_scrub_bang(MV *dst, const MV *recv, const MV *replacement, long n);
 /* encode(to, **opts) and encode!(to, **opts) (opts: the keyword hash, or NULL; bang: the in-place form) */
 void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang);
+/* encode([to[, from]], **opts) and encode!: to_arg/from_arg may be nil (UTF-8 / receiver's encoding); opts may be nil */
+void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang);
 /* setbyte writes the byte value into recv at the index and gives the written byte. */
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
@@ -593,7 +599,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE, MRBBC_X_DIG, MRBBC_X_AT, MRBBC_X_EXCEPT, MRBBC_X_SLICE,
                        MRBBC_X_VALUES_AT, MRBBC_X_NOT_MATCH, MRBBC_X_HAS_KEY, MRBBC_X_MEMBER, MRBBC_X_FLATTEN_BANG,
                        MRBBC_X_COMPACT_BANG, MRBBC_X_INTERSECT_P, MRBBC_X_ONE_P, MRBBC_X_ALL_P, MRBBC_X_TO_HASH, MRBBC_X_LINES,
-                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT };
+                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
@@ -931,7 +937,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_LINENO, MRBBC_CX_LABEL, MRBBC_CX_BASE_LABEL, MRBBC_CX_ABSOLUTE_PATH, MRBBC_CX_CALLER,
                         MRBBC_CX_CALLER_LOCATIONS, MRBBC_CX_CVAR_GET, MRBBC_CX_CVAR_SET, MRBBC_CX_CVAR_DEFINED,
                         MRBBC_CX_CVARS, MRBBC_CX_CONST_SET, MRBBC_CX_REMOVE_IVAR, MRBBC_CX_INSTANCE_METHODS,
-                        MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE };
+                        MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
+                        MRBBC_CX_PRIVATE_INSTANCE_METHODS };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* Kernel#rand (recv not read), rand of a Random, the Random class or Kernel, Kernel#srand (the self call, recv not read) and Random.srand, Random#seed, and Array#shuffle, shuffle! and sample (key and val: the random: keyword pair, key nil without
  * one): mrbbc_random, with CRuby's MT19937 (enum mrbbc_random; mrb_lower.cpp's kRnd*, append only). */

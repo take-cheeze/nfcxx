@@ -52,6 +52,7 @@ require_relative 'register_flow'
 require_relative 'element_read_roots'
 require_relative 'element_read_body_roots'
 require_relative 'keep_old_batch'
+require_relative 'keep_fuse'
 require_relative 'registry'
 require_relative 'native_return_classes'
 require_relative 'lint_crosscheck'
@@ -185,6 +186,7 @@ require_relative 'codegen_native_int_args'
 require_relative 'codegen_native_param_unbox'
 require_relative 'codegen_fixnum_ranges'
 require_relative 'codegen_fixnum_guard_bounds'
+require_relative 'codegen_fixnum_interval_fits'
 require_relative 'codegen_tuple_returns'
 require_relative 'codegen_fixed_tuples'
 require_relative 'codegen_return_analysis'
@@ -1744,6 +1746,8 @@ BC2CPP_MAIN = lambda do
   # COMPACT_LABELS (label_table.rb): registered last of these, so it reads the text as printed.
   LabelTable.capture_stdout(LabelTable.enabled?(BC2CPP_COMPILED_GEMS.values.any? { |gem| gem[:out_symbol] == symbol }))
   # ELEMENT_READ_SUMMARY (keep_summary.rb): registered last of these, so it reads the unit as printed, markers included.
+  # KEEP_FUSE (keep_fuse.rb): registered just before KeepSummary, so it reads the roots that pass leaves.
+  KeepFuse.capture_stdout if KeepFuse.enabled?
   KeepSummary.capture_stdout if ElementReadRoots.summary_on?
 
   # PARAM_TRACE (tools/bc2cpp/param_trace.rb): opt-in runtime classes of compiled method and block
@@ -2179,6 +2183,19 @@ BC2CPP_MAIN = lambda do
     #define BC2CPP_HOT_INLINE
     #endif
   CPP
+  # KEEP_FUSE (keep_fuse.rb): a read's `_kept` form is one shared call where flash is the limit, inline elsewhere.
+  if KeepFuse.enabled?
+    puts <<~'CPP'
+      #if defined(__GNUC__) && defined(__OPTIMIZE_SIZE__)
+      #define BC2CPP_KEPT_FN __attribute__((noinline))
+      #elif defined(__GNUC__)
+      #define BC2CPP_KEPT_FN __attribute__((always_inline))
+      #else
+      #define BC2CPP_KEPT_FN
+      #endif
+    CPP
+    print KeepFuse.wrapper('mrb_hash_get', 'mrb_value h, mrb_value k', 'h, k')
+  end
   # TAGGED_FIXNUM (tagged_fixnum.rb): the Fixnum pair test and the word-level arithmetic and compares.
   print TaggedFixnum::PRELUDE
   print CodeGen::EQQ_PRELUDE

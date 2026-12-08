@@ -2990,4 +2990,5 @@ void phprt_init(void) {
 }
 
 #include "phprt_gen.inc"
+#include "phprt_fiber.inc"
 #include "phprt_reflect.inc"

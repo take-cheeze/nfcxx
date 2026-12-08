@@ -152,9 +152,23 @@ def _request(blob):
     return _REQUESTS[blob]
 
 
+def infer_retry(blob, feed, attempts=10):
+    """One inference. The NPU on the test machine is shared, and a fence or reset from another user's job fails a
+    call now and then: drop the cached request and retry after a pause."""
+    import time
+    for attempt in range(attempts):
+        try:
+            return _request(blob).infer(feed)
+        except RuntimeError as e:
+            if attempt == attempts - 1:
+                raise
+            print("NPU infer retry %d (%s)" % (attempt + 1, str(e).splitlines()[-1][:60]), flush=True)
+            _REQUESTS.pop(blob, None)
+            time.sleep(2)
+
+
 def launch(blob, flat, nout):
-    req = _request(blob)
-    res = req.infer({0: flat.reshape(1, -1)})
+    res = infer_retry(blob, {0: flat.reshape(1, -1)})
     out = list(res.values())[0]
     return np.asarray(out, dtype=np.float32).reshape(-1)[:nout]
 

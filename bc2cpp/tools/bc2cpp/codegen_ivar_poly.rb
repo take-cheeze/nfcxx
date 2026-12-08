@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'branch_hints'
+require_relative 'keep_fuse'
 require_relative 'reg_name'
 
 # CodeGen: POLY_SMALL_N chains, ivar access and outlined index helpers.
@@ -1016,6 +1017,7 @@ end
     whole = "// OUTLINED_INDEX_OPS -- #{kind.upcase}'s generic chain, see bc2cpp.rb's INDEX_HELPERS comment.\n" \
             "static mrb_value bc2cpp_#{kind}(mrb_state* M, #{INDEX_HELPERS.fetch(kind)}) {\n" \
             "#{body.gsub(/^(?=.)/, '  ')}}\n\n"
+    return "#{whole}#{KeepFuse.wrapper('bc2cpp_getidx0', 'mrb_value recv', 'recv')}" if kind == 'getidx0'
     return whole unless kind == 'getidx'
 
     # GETIDX_INLINE_ARRAY: the exact-Array Fixnum read is inline at every call site (one compare and an element load),
@@ -1030,7 +1032,8 @@ end
       "  }\n" \
       "#{integer_bit_aref_helper_arm}" \
       "  return bc2cpp_getidx_slow(M, recv, key);\n" \
-      "}\n\n"
+      "}\n\n" \
+      "#{KeepFuse.wrapper('bc2cpp_getidx', 'mrb_value recv, mrb_value key', 'recv, key')}"
   end
 
   # The by-name helper: INDEX_CHAIN's tail (getidx, with the result in r0, the name compile_poly_small_n spells as

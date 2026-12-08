@@ -42,20 +42,20 @@ All int32. The harness that reads the inputs and writes the outputs costs 19 pac
 | | tile 2 | 35,397 | 0.068 / MAC | 17.1× |
 | | tile 4 | 39,478 | 0.075 / MAC | 15.3× |
 | | prefetch | 35,647 | 0.068 / MAC | 17.0× |
-| | dma | 50,971 | 0.097 / MAC | 11.9× |
+| | dma | 36,003 | 0.069 / MAC | 16.8× |
 | int8 matmul, same sizes (int8 `a`, `b`; int32 products and sums) | scalar | 604,547 | 1.153 / MAC | 1.00× |
 | | hvx (`render_hexagon`: scalar for int8) | 602,470 | 1.149 / MAC | 1.00× |
-| | vrmpy | **9,033** | 0.017 / MAC | **66.9×** |
+| | vrmpy | **6,756** | 0.013 / MAC | **89.5×** |
 | numpy `relu(x @ w + bias)`, same sizes | scalar | 608,907 | 1.161 / MAC | 1.00× |
 | | hvx | 52,862 | 0.101 / MAC | 11.5× |
 | | tile 2 | 37,982 | 0.072 / MAC | 16.0× |
 | | tile 4 | 38,743 | 0.074 / MAC | 15.7× |
 | | prefetch | 49,096 | 0.094 / MAC | 12.4× |
-| | dma | 49,460 | 0.094 / MAC | 12.3× |
+| | dma | 36,268 | 0.069 / MAC | 16.8× |
 | `relu(p*q + r)`, `[64,1000]` (31 vectors and a tail of 8 per row) | scalar | 144,233 | 2.254 / element | 1.00× |
 | | hvx | 17,708 | 0.277 / element | 8.1× |
 | | prefetch | 18,089 | 0.283 / element | 8.0× |
-| | dma | 22,634 | 0.354 / element | 6.4× |
+| | dma | 22,636 | 0.354 / element | 6.4× |
 | column sums `[128,512] -> [512]` | scalar | 56,632 | 0.864 / input element | 1.00× |
 | | hvx | 2,163 | 0.033 / input element | 26.2× |
 | | prefetch | 2,183 | 0.033 / input element | 25.9× |
@@ -83,21 +83,28 @@ So for an int32 matmul:
 - **It does help the numpy layer's matmul** (52.9k → 38.0k packets with `--tile=2`). The two programs reduce the same product, but
   the numpy graph's reduction loop came out less well scheduled untiled. Why was not investigated.
 
-The int8, dma and vrmpy rows were measured with clang-19. The int32 rows are the same with clang-19, except tile 4 (37,619 and
+The int8, dma and vrmpy rows were measured with clang-19 (vrmpy: `vrmpy(Vu.ub, Rt.b)`; with `vrmpybv` and a splat of `A` it was
+9,033). The int32 rows are the same with clang-19, except tile 4 (37,619 and
 36,887).
 
 ## int8 in `vrmpy`
 
-**9,033 packets: 3.9× fewer than the same matmul in int32 HVX, 67× fewer than scalar.** The profile:
+**6,756 packets: 5.3× fewer than the same matmul in int32 HVX, 89× fewer than scalar.** The profile:
 
-- **The reduction loop** is unrolled 8×: 8 `vrmpy` in 14 packets.
-- **Each `vrmpy`** has one vector load of packed `B`, one word load of `A`, and one `vsplat`. The `vsplat`s are now the limit
-  (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy", for the way around them).
-- **Packing `B`** (32 KB, `vshuff`) is a small part. It was the largest part while it was a byte loop (16.2k packets in all), and so
-  was the `A` word while clang built it from 4 byte loads.
+- **The reduction loop** is unrolled 8×: 8 `vrmpy` in 9 packets, 51% of the packets.
+- **Each `vrmpy`** is `vrmpy(Vu.ub, Rt.b)`: one vector load of packed `B` (stored as `B + 128`) and the word of `A` as the scalar
+  operand, both loaded in the packet before. There is no splat (`docs/notes/uop-kernel-script.md`, "int8 matmuls in vrmpy").
+- **The rest** is the loop over the lanes (entry, exit, store) and, per row, the correction `-128 * sum_k A[i, k]` (16 `vrmpybsu` of 8
+  bytes each).
+- **Packing `B`** (32 KB, `vshuff`, now with a `vxor` per row) is a small part. It was the largest part while it was a byte loop (16.2k
+  packets in all), and so was the `A` word while clang built it from 4 byte loads.
 
-So the gain from int8 that this note predicted is real in packets. It is smaller than the 8× the instruction counts suggest because of
-the splats.
+The steps, in packets: `vrmpybv` with a splat per `vrmpy`, 9,033; `vrmpybus` with the row sum in a scalar loop of byte extracts,
+7,922; with the row sum by `vrmpybsu` per word, 7,127; per 8 bytes, 6,756.
+
+So the gain from int8 that this note predicted is real in packets. In the reduction loops alone it is 7.5× (0.28 packets per 32
+products against 2.1 for int32), near the 8× the instruction counts suggest; the whole program's 5.3× includes the loop overheads,
+the packing and the correction.
 
 ## What double buffering costs under qemu
 
@@ -106,10 +113,18 @@ shows is the overhead:
 
 - **elementwise `[64,1000]`: +28%.** The copies of `p` and `q` (8 KB per row) are a large part of a kernel that does one multiply-add
   per element.
-- **The int32 matmul: +43%.** Here the copies are small (16 rows of `A`, 512 bytes each). The cost is the compute loop: with the
-  remapped `A`, clang loads the `B` rows with `valign` pairs instead of aligned `vmem` (seen in the profile). That is a code-generation
-  side effect to fix (alignment hints on `B`), not a cost of overlapping.
-- **The numpy layer's matmul: 6% fewer** (the same scheduling effect as the prefetch row).
+- **The int32 matmul: +1.3%** (36,003 packets against 35,550 without copies). The copies are small (16 rows of `A`, 512 bytes each,
+  and the 16 rows of the reshaped result); the compute loop is the same 17 packets per 8 multiply-adds.
+- **The numpy layer's matmul: 31% fewer** (36,268 against 52,862): the aligned loads and stores below give its reduction loop the
+  plain matmul's schedule.
+
+The matmul took 50,971 packets (+43%) before the copies' kernels got aligned loads and stores. The cause was not the copy: `B` is not
+copied (only `A`, which is splat), and the `B` rows were read from `in_1` as before. Without copies, clang inlines `nfcuop_run` into
+the harness's `main`, sees that `in_1` is the harness's 128-byte aligned `nfc_in1`, and loads the `B` rows with single `vmem`s. With
+the copy loops, `nfcuop_run` is too large to inline, `in_1` is a pointer of unknown alignment, and every `B` row became two `vmem` and a
+`valign` (24 packets per 8 multiply-adds instead of 17). So the 35,550 of the plain matmul depends on that inlining, which a caller
+of `nfcuop_run` outside the harness does not give. With `--overlap=dma` the renderer now proves the alignment itself and says so
+(`nfc_vlda` / `nfc_vsta`, `docs/notes/uop-kernel-script.md`, "Alignment"), whether or not the function is inlined.
 
 On a device the copies would run on the DMA engine beside the compute, and the compute would read VTCM. The device side is not written
 (`docs/notes/uop-kernel-script.md`, "Transfer/compute overlap").
@@ -127,10 +142,85 @@ The prefetch rows were measured on the same day with clang-18 and clang-19, with
 Whether prefetching helps needs a device. These programs' data is small (at most 256 KB per buffer), so a device run should also use
 larger layers, or several layers in a row, which miss in L2.
 
+## On a device: a V68 cDSP
+
+The programs above, and the overlap variants, were run on a Hexagon **V68** compute DSP: a Radxa Dragon Q8B (SC8280XP) under
+Linux, in an unsigned protection domain through FastRPC. Each program was rendered from `bench_hexagon.cpp`'s cases with
+`render_script`, built with hexagon-clang 19.0.04 (`-mcpu=hexagonv68 -mhvx -mhvx-length=128b -O2`) into its own FastRPC skel, and
+called as `nfcuop_run` on a QuRT thread that holds the HVX lock. Buffers are 128-byte aligned. Each case also has a version 8× larger
+(K×8 for the matmuls, rows×8 for the elementwise case) whose data does not fit in L2. The harness (an IDL, the skel, a board client)
+is not in the repository.
+
+**Correctness, all 30 programs.** Each output equals `evaluate_array` bit for bit. The runs alternate two input sets (A B A B), and
+every repeat equals the first run of its set, so no copy was stale. Every variant's B output equals the plain `hvx` build's.
+`dmstart`, `dmlink` to an idle or a busy engine, `dmwait` and the `release(d):at` fence work as `--dma=udma` emits them. Copies between
+cached DDR buffers, with no bypass bits and no cache maintenance, were always right.
+
+**Time** (µs, fastest of 200 runs, the better of two rounds, one hardware thread, no clock vote). `vtcm` is the `udma` program with
+its `nfc_dma<k>` buffers in VTCM (acquired through `HAP_compute_res`) instead of static arrays, edited by hand:
+
+| case | hvx | shim | udma | vtcm | prefetch |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] | 116 | 104 | 106 | 623 | 116 |
+| numpy relu(x@w+bias), same size | 116 | 105 | 107 | 623 | 117 |
+| relu(p*q+r) [64,1000] | 36 | 71 | 52 | 48 | 36 |
+| matmul, K×8 | 1887 | 1729 | **1390** | 5002 | 1969 |
+| numpy layer, K×8 | 1750 | 1552 | **1399** | 4973 | 1987 |
+| relu(p*q+r), rows×8 [512,1000] | 2584 | 1428 | 739 | 682 | **508** |
+
+Times move between sessions with the clocks: a run a day earlier gave 94 / 91 / 998 µs for the small matmul's `hvx` / `udma` and the
+K×8 matmul's `udma`, and 276 µs for the large elementwise case's `prefetch`. The maxima reach 2 to 3× the minima on the large cases,
+so compare minima, and compare columns of one run.
+
+- **Small data** (fits in L2): the user DMA does not pay; descriptor setup and a `dmwait` per outer iteration cost more than they
+  hide.
+- **Matmuls that miss in L2:** `--dma=udma` is the fastest, 20 to 26% under plain HVX.
+- **Streaming elementwise:** `--prefetch` is the fastest, then the user DMA. Under qemu prefetching was only overhead (above).
+- **VTCM as the copy's destination is 5× slower for the matmuls** and 8% faster than DDR for the elementwise case. In the matmul
+  the copied buffer is the row of `A`, which the loop reads by scalar loads (`nfc_vsplat(nfc_cur0[k])`): 16,384 of them cost
+  (623 − 106) µs, about 30 ns each; the K×8 case gives 27 ns. Scalar loads from VTCM are that slow; vector loads from it are not. So a
+  copy may go to VTCM only when every read of it is a vector load, and the copy that pays in VTCM is the vector operand (`B`'s
+  tile), which `--overlap=dma` does not copy today.
+
+**`--vtcm`: `B` staged in VTCM.** The copy of `B` that pays is the whole of it, once per kernel, since every row reads it. With
+`--vtcm` (`docs/notes/uop-kernel-script.md`, "Operands staged in VTCM") the generated programs, copy included, on the same day:
+
+| case | hvx | udma | prefetch | `--dma=udma --vtcm` | `--overlap=dma --vtcm` |
+|---|---:|---:|---:|---:|---:|
+| matmul [16,128]@[128,256] (B 128 KB: not staged) | 116 | 107 | 116 | 107 | 104 |
+| matmul, K×8 (B 1 MB) | 1938 | 1440 | 2105 | **628** | 891 |
+| numpy layer, K×8 (w 1 MB) | 1883 | 1388 | 2046 | **628** | 882 |
+| relu(p*q+r), rows×8 (r 4 KB: not staged) | 2567 | 772 | **429** | 713 | 1441 |
+
+The K×8 matmul is 3.1× faster than plain HVX and 2.3× faster than `--dma=udma` alone. With the copy shim (a vector `memcpy` into
+VTCM) instead of the engine it is still 2.2× faster than plain. Staging a hand-edited program's 128 KB `B` cost 2 µs and gained
+nothing, which is where the default minimum of 256 KB comes from. Every output equals the interpreter's.
+
+**The engine's bandwidth**, 16 MB from cached DDR, 64 KB descriptors:
+
+| transfer | GB/s |
+|---|---:|
+| user DMA DDR → VTCM, one chain | 23.5 |
+| user DMA DDR → VTCM, 3 descriptors in flight (64 KB), done bits polled with `dmpoll` | 26 to 28 |
+| user DMA DDR → DDR | 18 to 19 |
+| HVX loads with `l2fetch` 64 KB ahead | 18.8 |
+| HVX loads, no prefetch | 6 to 7 |
+
+- **The cache-bypass bits** (28, 29) on a DDR → VTCM descriptor fail the call with `AEE_EBADPERMS` in the unsigned PD.
+- **A done bit can stay clear forever.** Copies queued in a window, each new one once the oldest's done bit (word 1, bit 31) is set,
+  stalled at the first wait when the VTCM had not been touched by the core: the engine stays busy (`dmpoll` 0x21) and the bit never
+  sets, with or without `dcinva` on the descriptor's line. Executing `dmpoll` inside the spin, or touching the VTCM pages first,
+  removes the stall. It looks like a translation miss the engine waits on until the thread executes a DMA instruction; `dmwait`
+  services it, so `--dma=udma`, which only waits with `dmwait`, is not affected. A loop that polls done bits must execute `dmpoll`.
+  A single descriptor's done bit is seen by the issuing thread and by another thread.
+
 ## What follows
 
-- **int8: done for the matmul** (above). Next: no `vsplat` per `vrmpy` (the unsigned-times-signed form with an offset); the
-  quantization operators in `hir`, so models produce int8 nodes; int16.
+- **int8: done for the matmul** (above), one `vrmpy` per packet in its loop, and the quantization operators are in `hir`
+  (QuantizeLinear, DequantizeLinear, MatMulInteger, QLinearMatMul), so imported models produce int8 nodes. Next: materializing a
+  QuantizeLinear that feeds a matmul (the script inlines it there today); uint8; int16.
 - **Overlapping transfer with compute** (`docs/notes/transfer-compute-overlap.md`) pays off once the arithmetic is that cheap and the
-  data no longer fits in cache. Packet counts cannot show it; a device can.
+  data no longer fits in cache. Packet counts cannot show it; the device run above does, for matmuls that miss in L2. `B` in
+  VTCM (`--vtcm`) is done: 3× on the K×8 matmul. Next: choose between `--prefetch`, `--dma=udma` and `--vtcm` per kernel, and tile a
+  `B` larger than the VTCM.
 - **Tiling should be chosen per kernel** (by a cost model or by measuring), not always on.

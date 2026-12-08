@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -237,12 +238,15 @@ static void int8_graphs() {
     const UOp* w = g.var("qw", i8, {40, 64});    // a weight stored [N, K]: B = w^T, its rows are not contiguous (no vrmpy)
     const UOp* c = g.var("qc", i8, {6, 30});
     const UOp* d = g.var("qd", i8, {30, 64});    // K = 30 is not a multiple of 4 (no vrmpy)
+    const UOp* e = g.var("qe", i8, {6, 65});     // A = e[:, 1:]: its words are not 4-byte aligned (vrmpy, loads without the hint)
     Batch batch{"int8 matmuls", {}, {}, {}};
     batch.roots = {mm(a, b, true), mm(a, b, false), g.max(mm(a, g.permute(w, {1, 0}), true), g.iconst(i32, 0, {6, 40})), mm(c, d, true),
-                   g.add(mm(a, b, true), g.cast(g.expand(g.reshape(g.var("qbias", i8, {100}), {1, 100}), {6, 100}), i32))};
+                   g.add(mm(a, b, true), g.cast(g.expand(g.reshape(g.var("qbias", i8, {100}), {1, 100}), {6, 100}), i32)),
+                   mm(g.shrink(e, {0, 1}, {6, 65}), b, true)};
     for (int t = 0; t < 4; t++)
       batch.envs.push_back(Env{{"qa", int8s({6, 64}, rnd, t >= 2)}, {"qb", int8s({64, 100}, rnd, t >= 2)}, {"qw", int8s({40, 64}, rnd, t >= 2)},
-                               {"qc", int8s({6, 30}, rnd, t >= 2)}, {"qd", int8s({30, 64}, rnd, t >= 2)}, {"qbias", int8s({100}, rnd, t >= 2)}});
+                               {"qc", int8s({6, 30}, rnd, t >= 2)}, {"qd", int8s({30, 64}, rnd, t >= 2)}, {"qbias", int8s({100}, rnd, t >= 2)},
+                               {"qe", int8s({6, 65}, rnd, t >= 2)}});
     batch.prog = render_hexagon(batch.roots);
     int8_batches.push_back(batch);
     batches.push_back(batch);
@@ -264,6 +268,36 @@ static void int8_graphs() {
       fa.shape = {4, 40};
       for (int k = 0; k < 160; k++) fa.data.push_back(Scalar::from_double(f32, (static_cast<double>(rnd(2001)) - 1000.0) / 3.0));
       batch.envs.push_back(Env{{"x8", int8s({4, 40}, rnd, t >= 1)}, {"y8", int8s({4, 40}, rnd, t >= 1)}, {"f8", fa}, {"n8", ints({4, 40}, rnd, t >= 1)}});
+    }
+    batch.prog = render_hexagon(batch.roots);
+    int8_batches.push_back(batch);
+    batches.push_back(batch);
+  }
+  {
+    // a quantized model's operators (hir, nfcuop_lower.cpp): MatMulInteger lowers to the plain int8 matmul, QLinearMatMul to it plus
+    // the zero points' corrections and the requantization, and a QuantizeLinear feeds another MatMulInteger. The first two reach the
+    // script's vrmpy (script_runs counts them); all three run against the interpreter like the other batches
+    static hir::Graph hg;
+    static ut::Session us;
+    using hir::Attribute;
+    const int a = hg.add_input("ha", i8, {6, 64}), b = hg.add_input("hb", i8, {64, 100}), a2 = hg.add_input("ha2", i8, {6, 64});
+    const int x = hg.add_input("hx", f32, {6, 64});
+    auto F = [&](double v) { return hg.add_initializer("", Array::from_doubles(f32, {}, {v})); };
+    auto Z = [&](double v) { return hg.add_initializer("", Array::from_doubles(i8, {}, {v})); };
+    const int mi = hg.add_node("MatMulInteger", {a, b});
+    const int ql = hg.add_node("QLinearMatMul", {a2, F(0.02), Z(7), b, F(0.0125), Z(-3), F(0.7), Z(-5)});
+    const int xq = hg.add_node("QuantizeLinear", {x, F(0.01), Z(0)});
+    const int mx = hg.add_node("MatMulInteger", {xq, b, hg.add_input("hza", i8, {}), -1});
+    hir::Lowerer low(hg, us);
+    Batch batch{"int8 quantized operators (hir)", {}, {}, {}};
+    for (int v : {mi, ql, mx}) batch.roots.push_back(low.get(v).uop());
+    for (int t = 0; t < 3; t++) {
+      Array xa;
+      xa.dtype = f32;
+      xa.shape = {6, 64};
+      for (int k = 0; k < 6 * 64; k++) xa.data.push_back(Scalar::from_double(f32, (static_cast<double>(rnd(4001)) - 2000.0) / 1000.0));
+      batch.envs.push_back(Env{{"ha", int8s({6, 64}, rnd, t >= 1)}, {"hb", int8s({64, 100}, rnd, t >= 1)}, {"ha2", int8s({6, 64}, rnd, t >= 1)},
+                               {"hx", xa}, {"hza", int8s({}, rnd, t >= 1)}});
     }
     batch.prog = render_hexagon(batch.roots);
     int8_batches.push_back(batch);
@@ -335,6 +369,11 @@ static std::string first_difference(const std::string& a, const std::string& b) 
   return "line " + std::to_string(line) + ":\n    library: " + at(a) + "\n    uopgen:  " + at(b);
 }
 
+// inserted after the first line of a --dma=udma program that runs on the host or under qemu: the model of the DMA engine
+static const char* const kUdmaModel = "#define NFC_UDMA_MODEL 1   /* tests/uop/test_hexagon.cpp: qemu-hexagon cannot run dmstart */\n";
+// and after the first line of a --vtcm program: no VTCM on the host or under qemu, so a static array stands in for it
+static const char* const kVtcmTest = "#define NFC_VTCM_TEST 1   /* tests/uop/test_hexagon.cpp: a static array as the VTCM */\n";
+
 static std::string after_first_line(const std::string& s) {
   const size_t nl = s.find('\n');
   return nl == std::string::npos ? std::string() : s.substr(nl + 1);
@@ -353,7 +392,7 @@ static void script_runs() {
   for (size_t k = 0; k < n; k++) {
     const Batch b = batches[k];
     const CProgram ph = render_script(b.roots, script, ScriptOptions{"hexagon", {}});
-    if (ph.source.find("nfc_vrmpy_acc(vacc") != std::string::npos) continue;   // int8 matmuls: the script has vrmpy (below)
+    if (ph.source.find("nfc_vrmpybus_acc(vacc") != std::string::npos) continue;   // int8 matmuls: the script has vrmpy (below)
     CHECK(after_first_line(ph.source) == after_first_line(b.prog.source));
     CHECK(ph.kernel_names == b.prog.kernel_names && ph.kernels == b.prog.kernels && ph.vector_kernels == b.prog.vector_kernels);
     CHECK(ph.arena_bytes == b.prog.arena_bytes && ph.temporaries == b.prog.temporaries && ph.target == "hexagon");
@@ -388,29 +427,68 @@ static void script_runs() {
     for (const std::string& k : t.prog.kernel_names) vrmpy += k.find("[hvx vrmpy]") != std::string::npos;
     batches.push_back(t);
   }
-  CHECK(vrmpy == 2);   // a @ b with the casts before and after the movements (a @ b + bias reuses the first); not w^T, not K = 30
+  // a @ b with the casts before and after the movements (a @ b + bias reuses the first), e[:, 1:] @ b; not w^T, not K = 30. From hir:
+  // MatMulInteger and QLinearMatMul (with its zero points' corrections); not the MatMulInteger of a QuantizeLinear's output, which the
+  // script fuses into the matmul's loop (an int8 operand computed there, not read from a buffer)
+  CHECK(vrmpy == 5);
   // --prefetch: l2fetch the next outer iteration's data (a hint; it changes no value); --overlap=dma: double-buffered copies of the
-  // streamed rows, the vector loads reading the copies. Both run like the rest
-  int prefetched = 0, overlapped = 0;
+  // streamed rows, the vector loads reading the copies. Both run like the rest. --dma=udma: the same copies as user DMA descriptors;
+  // qemu cannot run dmstart/dmwait, so these run the engine's model (NFC_UDMA_MODEL, targets/hvx.rb), which copies at the wait, and
+  // hexagon_runs also builds them without the model (compile, assemble, link only). --vtcm=0: every operand that each outer iteration
+  // reads whole by vector loads staged once (in a static array here, NFC_VTCM_TEST), at any size, so the small batches stage too.
+  int prefetched = 0, overlapped = 0, udma = 0, staged = 0;
   for (size_t k = 0; k < n; k++) {
-    for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch"}) {
+    for (const char* opt : {"--prefetch", "--prefetch --tile=2", "--overlap=dma", "--overlap=dma --tile=2 --prefetch", "--dma=udma",
+                            "--dma=udma --tile=2 --prefetch", "--overlap=dma --vtcm=0", "--dma=udma --vtcm=0 --tile=2"}) {
       Batch t = batches[k];
       t.label = batches[k].label + ", uopgen " + opt;
       std::vector<std::string> a;
       std::istringstream in(opt);
       for (std::string w; in >> w;) a.push_back(w);
       t.prog = render_script(batches[k].roots, script, ScriptOptions{"hexagon", a});
-      const bool dma = t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
+      const bool vtcm = t.prog.source.find("nfc_dma_start(nfc_vtcm") != std::string::npos;
+      const bool dma = vtcm || t.prog.source.find("nfc_dma_start(nfc_dma") != std::string::npos;
       if (t.prog.source.find("nfc_l2fetch(&") == std::string::npos && !dma) continue;
+      if (std::string(opt).find("vtcm") != std::string::npos) {
+        if (!vtcm) continue;
+        t.prog.source.insert(t.prog.source.find('\n') + 1, kVtcmTest);
+        staged++;
+        // the staged copies are read: with the copies' destination never written, the results differ
+        if (staged == 1) {
+          Batch nc = t;
+          for (size_t p; (p = nc.prog.source.find("nfc_dma_start(nfc_vtcm")) != std::string::npos;) nc.prog.source.replace(p, 14, "(void)(");
+          const std::vector<Array> got = CModule::compile(nc.prog)->run(nc.envs[0]);
+          bool differs = false;
+          for (size_t r = 0; r < nc.roots.size(); r++) differs = differs || !same(evaluate_array(nc.roots[r], nc.envs[0]), got[r]);
+          CHECK(differs);
+        }
+      }
+      if (std::string(opt).find("udma") != std::string::npos) {
+        if (!dma) continue;
+        CHECK(t.prog.source.find("dmstart(%0)") != std::string::npos && t.prog.source.find("= dmwait") != std::string::npos);
+        t.prog.source.insert(t.prog.source.find('\n') + 1, kUdmaModel);
+        udma++;
+        // the model is not the shim: without the waits, the vector loads read copies that never arrived. (The model's trap on a
+        // descriptor reused before it is done would fire first, and CModule runs the program in this process: that check goes too.)
+        if (udma == 1) {
+          Batch nw = t;
+          for (const std::string call : {"  nfc_dma_wait();\n", "  nfc_udma_check(d);\n"})
+            for (size_t p; (p = nw.prog.source.find(call)) != std::string::npos;) nw.prog.source.replace(p, call.size(), "  /* removed */\n");
+          const std::vector<Array> got = CModule::compile(nw.prog)->run(nw.envs[0]);
+          bool differs = false;
+          for (size_t r = 0; r < nw.roots.size(); r++) differs = differs || !same(evaluate_array(nw.roots[r], nw.envs[0]), got[r]);
+          CHECK(differs);
+        }
+      }
       prefetched++;
       overlapped += dma;
       batches.push_back(t);
     }
   }
-  CHECK(prefetched >= 8 && overlapped >= 4);
+  CHECK(prefetched >= 8 && overlapped >= 4 && udma >= 4 && staged >= 4);
   CHECK_THROWS(render_script({batches[0].roots[0]}, script, ScriptOptions{"hexagon", {"--no-such-option"}}));
-  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA), %d int8 matmuls in vrmpy\n", n, tiled,
-              prefetched, overlapped, vrmpy);
+  std::printf("  uopgen: %zu batches rendered alike, %d tiled programs, %d with prefetches or DMA (%d DMA, %d user DMA, %d staged in VTCM), %d int8 matmuls in vrmpy\n",
+              n, tiled, prefetched, overlapped, udma, staged, vrmpy);
 }
 
 static bool clang_has_hexagon(const std::string& clang);
@@ -538,7 +616,7 @@ static void hexagon_runs() {
   const HexagonToolchain tc = HexagonToolchain::from_env();
   if (!clang_has_hexagon(tc.clang)) { std::printf("SKIP hexagon: %s has no Hexagon target\n", tc.clang.c_str()); return; }
   if (!std::ifstream(tc.rt)) { std::printf("SKIP hexagon: no %s (scripts/setup-hexagon-rt.sh)\n", tc.rt.c_str()); return; }
-  int ran = 0;
+  int ran = 0, udma_built = 0;
   for (const Batch& b : batches) {
     std::shared_ptr<HexagonModule> m = HexagonModule::build(b.prog, tc);
     // the vector loop nests are HVX code: 128-byte vector loads and int32 lane arithmetic
@@ -548,10 +626,22 @@ static void hexagon_runs() {
             m->assembly().find(".w = vmax(") != std::string::npos);
     }
     if (b.prog.source.find("nfc_l2fetch(&") != std::string::npos) CHECK(m->assembly().find("l2fetch(") != std::string::npos);
+    // --dma=udma: the program as a device would run it, without the model: built (compiled, assembled, linked) but not run
+    if (const size_t at = b.prog.source.find(kUdmaModel); at != std::string::npos) {
+      CProgram dev = b.prog;
+      dev.source.erase(at, std::strlen(kUdmaModel));
+      std::shared_ptr<HexagonModule> d = HexagonModule::build(dev, tc);
+      CHECK(d->assembly().find("dmstart(") != std::string::npos && d->assembly().find("dmlink(") != std::string::npos);
+      CHECK(d->assembly().find(" = dmwait") != std::string::npos && d->assembly().find("):at") != std::string::npos);
+      CHECK(m->assembly().find("dmstart(") == std::string::npos && m->assembly().find("dmwait") == std::string::npos);
+      udma_built++;
+    }
     if (tc.qemu.empty()) continue;
     for (const Env& env : b.envs) compare(b, m->run(env), env, "qemu-hexagon");
     ran++;
   }
+  std::printf("  hexagon: %d user DMA programs built for a device (dmstart/dmlink/dmwait; not run: qemu cannot)\n", udma_built);
+  CHECK(udma_built >= 4);
   if (tc.qemu.empty()) std::printf("SKIP hexagon runs: $NFCUOP_HEXAGON_QEMU is not set (built %zu programs)\n", batches.size());
   else std::printf("  hexagon: %d programs run under %s\n", ran, tc.qemu.c_str());
 }

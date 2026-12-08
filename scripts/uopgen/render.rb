@@ -143,12 +143,19 @@ module UopGen
   class Renderer
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
-    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false)
+    def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil)
       @g = graph
       @prefetch = prefetch && target == "hexagon"
-      @dma = dma && target == "hexagon"
+      @vtcm_min = target == "hexagon" ? vtcm : nil   # --vtcm[=MIN]: stage invariant vector operands of at least MIN bytes in VTCM
+      @dma = (dma || udma || @vtcm_min) && target == "hexagon"
+      @udma = udma   # --dma=udma: nfc_dma_start / nfc_dma_wait on the user DMA engine (HVX.udma), not the copy shim
       @remap = nil
+      @aligned = nil
+      @aligned_used = false
       @dma_bufs = []
+      @stage = nil
+      @vtcm_need = 0     # the most VTCM bytes one kernel stages
+      @stage_max = 0     # the most copies one kernel stages (user DMA ring slots)
       @loads = nil
       @hex = target == "hexagon"
       @ix = @hex ? "int32_t" : "int64_t"
@@ -329,11 +336,24 @@ module UopGen
       step = (0...shape.size).sum { |k| coef[k].positive? && shape[k] != 1 ? st[k] : 0 }
       raise NoVector unless step.zero? || step == 1
       @loads << [buf, at, g, step == 1 ? K_LANES : 1, UopGen.numel(shape), elem] if @loads
+      ld = step == 1 && @aligned&.include?([buf, at]) ? "nfc_vlda" : "nfc_vld"   # --overlap=dma: an address proved 128-byte aligned
       if (d = @remap && @remap[buf])   # --overlap=dma: this iteration's copy of the buffer
         at = "(#{at}) - (#{d[:lo0]} + #{d[:outer]} * #{d[:d]})"
         buf = d[:cur]
+      elsif step == 1 && (sg = @stage && @stage[buf])   # --vtcm: the kernel's copy in VTCM (vector loads only; a splat reads the buffer)
+        at = "(#{at}) - #{sg[:lo]}" if sg[:lo].positive?
+        buf = sg[:cur]
       end
-      step == 1 ? "nfc_vld(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
+      @aligned_used ||= ld == "nfc_vlda"
+      step == 1 ? "#{ld}(&#{buf}[#{at}])" : "nfc_vsplat(#{buf}[#{at}])"
+    end
+
+    # The store of vector v at `at` of buffer out: aligned (--overlap=dma) when the index is a multiple of 32 for every value of the
+    # loop variables, out starting 128-byte aligned (aligned_loads).
+    def vstore(out, at, v)
+      st = @aligned && residue(at, kgen, @aligned_vars)&.zero? ? "nfc_vsta" : "nfc_vst"
+      @aligned_used ||= st == "nfc_vsta"
+      "#{st}(&#{out}[#{at}], #{v});"
     end
 
     # [C expression, mask?] of n's 32 lanes at idx.
@@ -431,7 +451,7 @@ module UopGen
       unless REDUCE.include?(n.op)
         e, m = vexpr_op(n, vidx, lane_coef(n), g)
         raise NoVector if m
-        return g.stmts.map { |s| [depth, s] } + [[depth, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], #{e});"]]
+        return g.stmts.map { |s| [depth, s] } + [[depth, vstore(out, UopGen.flat(vidx, n.shape), e)]]
       end
       sidx, loops = reduce_index(n, vidx, n.src[0].shape)
       e, m = vexpr(n.src[0], sidx, lane_coef(n), g)
@@ -458,7 +478,7 @@ module UopGen
         d2 -= 1
         lines << [d2, "}"]
       end
-      acc.zip(vidxs) { |a, v| lines << [depth, "nfc_vst(&#{out}[#{UopGen.flat(v, n.shape)}], #{a});"] }
+      acc.zip(vidxs) { |a, v| lines << [depth, vstore(out, UopGen.flat(v, n.shape), a)] }
       lines
     end
 
@@ -563,6 +583,47 @@ module UopGen
       out
     end
 
+    # The flat index `at` (after g's temporaries) minus sum sub[v] * v, mod 32, when it is the same for every value of the loop
+    # variables `vars` (j only at multiples of 32); else nil. The index arithmetic without / or % is affine, so it is that residue
+    # everywhere when its value at 0 and its coefficients (the steps from 0) say so.
+    def residue(at, g, vars, sub = {})
+      return nil if (g.stmts + [at]).any? { |e| e.match?(%r{[/%?]}) }
+      val = lambda do |env|
+        g.stmts.each do |st|
+          nm, e = st.match(/\Aconst \w+ (\w+) = (.*);\z/).captures
+          env[nm] = Renderer.ceval(e, env)
+        end
+        Renderer.ceval(at, env)
+      end
+      zero = vars.to_h { |v| [v, 0] }
+      v0 = val[zero.dup]
+      return nil unless vars.all? do |v|
+        step = v == "j" ? K_LANES : 1
+        ((val[zero.merge(v => step)] - v0 - sub.fetch(v, 0) * step) % K_LANES).zero?
+      end
+      v0 % K_LANES
+    rescue KeyError
+      nil
+    end
+
+    # --overlap=dma: [buffer, flat index] of the recorded vector loads at a 128-byte aligned address. A buffer starts 128-byte aligned:
+    # an input or an output (Hexagon callers pass them so, as HexagonModule's harness does), an intermediate (the arena is placed at 128
+    # bytes with --overlap=dma), a copy (nfc_dma<k>, its halves a multiple of 32 elements); then the index has to be a multiple of 32
+    # elements for every value of the loop variables. A copy's index is relative to the copy's start, lo0 + outer * d.
+    def aligned_loads(vars, plans)
+      ok = @loads.select { |l| l[3] == K_LANES }.group_by { |buf, at| [buf, at] }.select do |(buf, _), ls|
+        ls.all? do |_, at, g|
+          if (d = plans[buf])
+            res = residue(at, g, vars, { d[:outer] => d[:d] })
+            res && ((res - d[:lo0]) % K_LANES).zero?
+          else
+            residue(at, g, vars)&.zero?
+          end
+        end
+      end
+      ok.keys
+    end
+
     # [lines before the loops, lines at the top of the outer loop] for a vector kernel.
     def prefetch_lines(n, outer, step, last, ranges, skip)
       loads = @loads.reject { |l| skip.key?(l[0]) }
@@ -598,6 +659,12 @@ module UopGen
     # of the buffer read the copy. The copies go through nfc_dma_start / nfc_dma_wait (targets/hvx.rb): a memcpy at the start here,
     # so the schedule is checked bit for bit on the host and under qemu; on a device they would be the user DMA engine into VTCM.
     # Only affine index arithmetic (no / or %), and at most DMA_MAX bytes per copy.
+    #
+    # Alignment: a copy starts `s` elements before the iteration's range, s < 32, chosen so that as many of the buffer's vector loads
+    # as possible land on a multiple of 32 elements (128 bytes) in the copy, whose halves are 128-byte aligned: s = 0 when the loads
+    # are aligned relative to the range's start (the rows of p and q in an elementwise kernel), or the range's start mod 32 when they are
+    # aligned in the buffer itself (the copy then starts at an aligned address of the source). Those loads, and the loads of the other
+    # buffers at an index proved a multiple of 32, are aligned loads (nfc_vlda; `aligned_loads`).
     DMA_MAX = 65_536
 
     def dma_plan(outer, last, ranges)
@@ -614,9 +681,55 @@ module UopGen
         d = lo1 - lo0
         f = hi0 - lo0 + 1
         next if d.zero? || hi1 - lo1 != f - 1 || lo0.negative? || hil >= numel || lol != lo0 + last * d || f * bytes > DMA_MAX
+        # the shift that aligns the most vector loads in the copy (ties: the smallest), if the copy stays inside the buffer
+        votes = Hash.new(0)
+        @loads.each do |b, at, g, lanes|
+          next unless b == buf && lanes == K_LANES
+          res = residue(at, g, ranges.keys, { outer => d })
+          votes[(lo0 - res) % K_LANES] += 1 if res
+        end
+        s = votes.max_by { |sh, n| [n, -sh] }&.first || 0
+        s = 0 if s > [lo0, lol].min || (f + s) * bytes > DMA_MAX
+        lo0 -= s
+        f += s
         k = @dma_bufs.size
         @dma_bufs << "static int32_t nfc_dma#{k}[#{2 * ((f + 31) / 32 * 32)}] __attribute__((aligned(128)));\n"
         plans[buf] = { lo0: lo0, d: d, half: (f + 31) / 32 * 32, bytes: f * bytes, outer: outer, last: last, buf: "nfc_dma#{k}", cur: "nfc_cur#{k}" }
+      end
+      plans
+    end
+
+    # ---- operands staged in VTCM (--vtcm) ----
+    #
+    # A buffer whose vector loads read the same range in every outer iteration (B in a matmul: every row of A reads all of it) is read
+    # again from DDR or L2 by each iteration. With --vtcm it is copied into VTCM once, before the loops, and its vector loads read
+    # the copy. On a V68 cDSP a [16,1024] @ [1024,256] int32 matmul ran 3x faster with its 1 MB B staged so, the copy included; with a
+    # 128 KB B, which stays in L2, staging gained nothing and cost 2 us (docs/notes/uop-hexagon-measure.md, "On a device"). Hence a
+    # minimum size, 256 KB by default. Only buffers that are never splatted (scalar loads from VTCM cost ~30 ns each), have affine
+    # indexes, are not this iteration's DMA copy already, and fit one descriptor (< 16 MB).
+    #
+    # The VTCM is the caller's: nfcuop_set_vtcm(base, bytes), 128-byte aligned; a kernel stages only when its copies fit, and otherwise
+    # reads the buffers where they are, so a program without VTCM computes the same. The copy goes through nfc_dma_start: the user
+    # DMA engine with --dma=udma, the copy shim otherwise. The copy starts at the range's first element rounded down to 32 elements,
+    # so a load aligned in the buffer is aligned in the copy.
+    STAGE_MAX = (1 << 24) - 1
+
+    def stage_plan(outer, last, ranges, dma)
+      return {} if @loads.empty? || last < 1
+      r = ranges.reject { |k, _| k == outer }
+      at0 = footprint(@loads, r, { outer => 0 })
+      atl = footprint(@loads, r, { outer => last })
+      plans = {}
+      off = 0
+      at0.each do |buf, (lo, hi, _numel, bytes)|
+        next if dma.key?(buf) || atl[buf][0] != lo || atl[buf][1] != hi
+        mine = @loads.select { |b, *| b == buf }
+        next if mine.any? { |_, at, g, lanes| lanes != K_LANES || (g.stmts + [at]).any? { |e| e.match?(%r{[/%?]}) } }
+        lo -= lo % K_LANES
+        n = (hi - lo + 1) * bytes
+        next if n < @vtcm_min || n > STAGE_MAX
+        plans[buf] = { lo: lo, bytes: n, off: off, cur: "nfc_stg#{plans.size}" }
+        off += (n + 127) / 128 * 128
       end
       plans
     end
@@ -625,8 +738,11 @@ module UopGen
     #
     # sum_k int32(A[.., k]) * int32(B[k, n]) over int8 A and B, with the lanes along n: HVX's vrmpy multiplies 4 byte pairs per 32-bit
     # lane and adds them up (128 multiply-adds per instruction). A lane needs B[k..k+3, n] as 4 consecutive bytes, so B is first packed
-    # 4 rows at a time (pk[k / 4][n][k % 4]); A[.., k..k+3] is 4 consecutive bytes already, splat as one word. The sum of 4 products
-    # of int8 values fits in an int32, and int32 sums wrap, so this is the interpreter's value bit for bit.
+    # 4 rows at a time (pk[k / 4][n][k % 4]); A[.., k..k+3] is 4 consecutive bytes already, one word. The form used is
+    # vrmpy(Vu.ub, Rt.b): the vector's bytes unsigned, the scalar register's 4 bytes signed and the same for every lane, so the A word
+    # is a scalar operand and needs no splat. B is signed, so it is packed with 128 added (its bytes xor 0x80: B + 128 in 0..255), and
+    # sum_k A * (B + 128) = C + 128 * sum_k A: the accumulator starts at -128 * sum_k A[i, k], summed once per row. Every sum wraps as
+    # an int32 sum does (and the exact values fit anyway), so this is the interpreter's value bit for bit.
 
     # The int8 buffer and flat index an int32 operand reads through movement ops and one int8 -> int32 cast: [buffer, flat, node], or nil.
     # Movements and the cast are followed even where they are stored as buffers, since they only change indices.
@@ -693,7 +809,7 @@ module UopGen
       plan[:nodes].each { |u| @last_read[u] = @cur }
       n32 = plan[:n] / K_LANES * K_LANES
       pk = "nfc_pk#{@packs.size}"
-      @packs << "static int8_t #{pk}[#{plan[:k] * n32}] __attribute__((aligned(128)));\n"
+      @packs << "static uint8_t #{pk}[#{plan[:k] * n32}] __attribute__((aligned(128)));\n"
       r = "r#{plan[:ax]}"
       @body << "  { /* #{kname} */\n"
       emit(2, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) nfc_pack4(&#{pk}[#{r} * #{n32}], &#{plan[:b]}[#{plan[:b0]} + #{r} * #{plan[:stride]}], #{plan[:stride]}, #{n32});")
@@ -705,12 +821,21 @@ module UopGen
       end
       vidx = idx.dup
       vidx[l] = "j"
+      ld4 = plan[:aligned] ? "nfc_ld4a" : "nfc_ld4"
+      # the correction, -128 * sum_k A[i, k], once per row (A[i, r] for r < K are K consecutive bytes, from where r = 0)
+      emit(depth, "uint32_t asum;")
+      emit(depth, "{")
+      emit(depth + 1, "const #{@ix} #{r} = 0;")
+      plan[:ga].stmts.each { |s| emit(depth + 1, s) }
+      emit(depth + 1, "asum = nfc_asum(&#{plan[:a]}[#{plan[:a_at]}], #{plan[:k]}, #{plan[:aligned] ? 1 : 0});")
+      emit(depth, "}")
+      emit(depth, "const nfc_vi32 vcorr = nfc_vsplat((int32_t)(asum * 0xffffff80u));")
       emit(depth, "#{@ix} j = 0;")
       emit(depth, "for (; j + #{K_LANES} <= #{plan[:n]}; j += #{K_LANES}) {")
-      emit(depth + 1, "nfc_vi32 vacc = nfc_vsplat(0);")
+      emit(depth + 1, "nfc_vi32 vacc = vcorr;")
       emit(depth + 1, "for (#{@ix} #{r} = 0; #{r} < #{plan[:k]}; #{r} += 4) {")
       plan[:ga].stmts.each { |s| emit(depth + 2, s) }
-      emit(depth + 2, "vacc = nfc_vrmpy_acc(vacc, nfc_vld((const int32_t*)&#{pk}[#{r} * #{n32} + j * 4]), nfc_vsplat(#{plan[:aligned] ? "nfc_ld4a" : "nfc_ld4"}(&#{plan[:a]}[#{plan[:a_at]}])));")
+      emit(depth + 2, "vacc = nfc_vrmpybus_acc(vacc, nfc_vld((const int32_t*)&#{pk}[#{r} * #{n32} + j * 4]), #{ld4}(&#{plan[:a]}[#{plan[:a_at]}]));")
       emit(depth + 1, "}")
       emit(depth + 1, "nfc_vst(&#{out}[#{UopGen.flat(vidx, n.shape)}], vacc);")
       emit(depth, "}")
@@ -764,6 +889,7 @@ module UopGen
       looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
       pre = inner = []
       dma = {}
+      stage = {}
       if (@prefetch || @dma) && vec
         @loads = []
         tiled ? tiled_body(n, out, vidx, m, 0) : vector_body(n, out, vidx, 0)
@@ -775,6 +901,8 @@ module UopGen
                             elsif tiled then [idx[m], @tile, (shape[m] - @tile) / @tile * @tile]
                             end
         dma = dma_plan(outer, last, ranges) if @dma && looped.any?
+        stage = @vtcm_min && outer ? stage_plan(outer, last, ranges, dma) : {}
+        @aligned, @aligned_vars = aligned_loads(ranges.keys, dma), ranges.keys if @dma
         pre, inner = @prefetch ? prefetch_lines(n, outer, step, last, ranges, dma) : [[], []]
         @loads = nil
         inner_at = looped.any? ? :looped : :tiled
@@ -788,6 +916,19 @@ module UopGen
            "if (#{o} + 1 <= #{d[:last]}) nfc_dma_start(#{d[:buf]} + ((#{o} + 1) & 1) * #{d[:half]}, &#{b}[#{d[:lo0]} + (#{o} + 1) * #{d[:d]}], #{d[:bytes]});"]
         end + inner
         @remap = dma
+      end
+      unless stage.empty?
+        kname += " [vtcm]"
+        need = stage.values.sum { |sg| (sg[:bytes] + 127) / 128 * 128 }
+        @vtcm_need = [@vtcm_need, need].max
+        @stage_max = [@stage_max, stage.size].max
+        decls = stage.map { |b, sg| "const int32_t* #{sg[:cur]} = &#{b}[#{sg[:lo]}];" }
+        starts = stage.map do |b, sg|
+          "#{sg[:cur]} = (const int32_t*)(nfc_vtcm + #{sg[:off]}); nfc_dma_start(nfc_vtcm + #{sg[:off]}, &#{b}[#{sg[:lo]}], #{sg[:bytes]});"
+        end
+        wait = dma.empty? ? ["  nfc_dma_wait();"] : []   # else the loop's first wait, which waits for every copy started
+        pre = decls + ["if (nfc_vtcm_bytes >= #{need}) {", *starts.map { |x| "  #{x}" }, *wait, "}"] + pre
+        @stage = stage
       end
       @kernel_names << kname
       @body << "  { /* #{kname} */\n"
@@ -829,6 +970,8 @@ module UopGen
       @body << "  }\n"
       @kernels += 1
       @remap = nil
+      @stage = nil
+      @aligned = nil
     end
 
     def cheap?(n)
@@ -877,12 +1020,14 @@ module UopGen
         @body << "  #{@hex ? "__builtin_memcpy" : "memcpy"}(o#{k}, #{@buf[r]}, sizeof(#{CTYPE[r.dtype]}) * #{UopGen.numel(r.shape)});\n"
       end
       # placement: each intermediate is live from the kernel that writes it to the last that reads it, and shares the one arena
+      # (at 128 bytes with --overlap=dma, so an intermediate starts aligned for its aligned loads: aligned_loads)
+      align = @dma ? 128 : K_ALIGN
       tensors = temps.each_with_index.map do |u, t|
-        size = (UopGen.numel(u.shape) * BYTES[u.dtype] + K_ALIGN - 1) / K_ALIGN * K_ALIGN
+        size = (UopGen.numel(u.shape) * BYTES[u.dtype] + align - 1) / align * align
         start = @defs[u]
         [format("%08d", t), size, start, [start, @last_read.fetch(u, start)].max]
       end
-      offsets, arena = UopGen.plan_arena(tensors, K_ALIGN)
+      offsets, arena = UopGen.plan_arena(tensors, align)
       @temporaries = temps.size
       @arena_bytes = arena
       decl = +""
@@ -893,6 +1038,7 @@ module UopGen
         decl << "  uint8_t* arena = (uint8_t*)malloc(#{arena});\n  if (!arena) rc = 1;\n"
         release << "  free(arena);\n"
       end
+      decl << "#if defined(NFC_VTCM_TEST)\n  if (!nfc_vtcm) nfcuop_set_vtcm(nfc_vtcm_test, NFC_VTCM_NEED);\n#endif\n" if @stage_max.positive?
       decl << "  if (rc) goto done;\n"
       temps.each_with_index do |u, t|
         ct = CTYPE[u.dtype]
@@ -905,7 +1051,9 @@ module UopGen
         src << HEX_PRELUDE << HVX::PRELUDE
         src << HVX::PREFETCH if @prefetch
         src << HVX::VRMPY << @packs.join if @vrmpy_used
-        src << HVX::DMA << @dma_bufs.join unless @dma_bufs.empty?
+        src << (@udma ? HVX.udma(@dma_bufs.size + @stage_max + 2) : HVX::DMA) << @dma_bufs.join if @dma_bufs.any? || @stage_max.positive?
+        src << HVX.vtcm(@vtcm_need) if @stage_max.positive?
+        src << HVX::ALIGNED if @aligned_used
         src << "static uint8_t nfc_arena[#{arena}] __attribute__((aligned(128)));\n" if arena.positive?
         src << "\n"
       else

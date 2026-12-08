@@ -483,8 +483,8 @@ static int sys_builtin(int id, PV *r, PV *args, int nargs) {
     case B_EXTENSION_LOADED: {
       /* the extensions the runtime stands in for, as php names them */
       static const char *exts[] = {"Core", "date", "pcre", "filter", "hash", "iconv", "json", "random", "Reflection",
-                                    "session", "SPL", "standard", "ctype", "dom", "mbstring", "PDO", "pdo_sqlite",
-                                    "tokenizer", "mysqli", "fileinfo", NULL};
+                                    "session", "SPL", "standard", "ctype", "dom", "mbstring", "PDO", "pdo_mysql", "pdo_sqlite",
+                                    "tokenizer", "mysqli", "fileinfo", "gd", "curl", NULL};
       if (id == B_GET_LOADED_EXTENSIONS) {
         PArr *a = new_arr(20);
         if (!(nargs > 0 && phprt_truthy(&args[0])))

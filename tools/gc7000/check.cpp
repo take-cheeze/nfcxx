@@ -22,10 +22,13 @@ static const int RUNS = 8;
 
 // Run every seed; "" when all agree, else the first difference.
 static std::string compare_runs(const spv::Module &m, const Compiled &c, bool all_outputs = false) {
+  int compared = 0;
   for (int seed = 1; seed <= RUNS; seed++) {
     Env env = make_env(m, (uint32_t)seed);
     Result ref = interpret(m, env);
     if (!ref.error.empty()) return "reference: " + ref.error;
+    if (ref.undefined) continue;  // any output is right
+    compared++;
     Result got = simulate(c, env, ref);
     std::string why;
     if (!same(ref, got, why)) return "seed " + std::to_string(seed) + ": " + why;
@@ -34,6 +37,7 @@ static std::string compare_runs(const spv::Module &m, const Compiled &c, bool al
       for (auto &o : ref.out)
         if (!got.out.count(o.first) && o.first != "gl_PointSize") return "no output " + o.first;
   }
+  if (!compared) return "every run divides by zero";
   return "";
 }
 

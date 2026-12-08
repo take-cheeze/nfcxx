@@ -74,6 +74,10 @@ module TaggedFixnum
     // FIXNUM_GUARD_BOUNDS: the caller proved a +/- b FIXABLE, so the word op is exact; unsigned, as wrapping is moot.
     static inline mrb_value bc2cpp_fixnum_add_fits(mrb_value a, mrb_value b) { return bc2cpp_fixnum_word_value(a.w + (b.w - 1)); }
     static inline mrb_value bc2cpp_fixnum_sub_fits(mrb_value a, mrb_value b) { return bc2cpp_fixnum_word_value(a.w - (b.w - 1)); }
+    // FIXNUM_INTERVAL_FITS: 2a * b = 2ab, exact when ab is FIXABLE; `| 1` is the tag.
+    static inline mrb_value bc2cpp_fixnum_mul_fits(mrb_value a, mrb_value b) {
+      return bc2cpp_fixnum_word_value(((a.w - 1) * (uintptr_t)((intptr_t)b.w >> 1)) | 1);
+    }
     #else
     #define BC2CPP_FIXNUM_PAIR_P(a, b) (mrb_fixnum_p(a) && mrb_fixnum_p(b))
     #define BC2CPP_FIXNUM_WORD(v) mrb_fixnum(v)
@@ -100,6 +104,7 @@ module TaggedFixnum
     }
     static inline mrb_value bc2cpp_fixnum_add_fits(mrb_value a, mrb_value b) { return mrb_fixnum_value(mrb_fixnum(a) + mrb_fixnum(b)); }
     static inline mrb_value bc2cpp_fixnum_sub_fits(mrb_value a, mrb_value b) { return mrb_fixnum_value(mrb_fixnum(a) - mrb_fixnum(b)); }
+    static inline mrb_value bc2cpp_fixnum_mul_fits(mrb_value a, mrb_value b) { return mrb_fixnum_value(mrb_fixnum(a) * mrb_fixnum(b)); }
     #endif
   CPP
 
@@ -115,9 +120,10 @@ module TaggedFixnum
     "if (#{BranchHints.unlikely("#{helper}(#{reg}, #{rhs}, #{reg})")}) { #{reg} = #{slow}(M, #{reg}, #{rhs}); }"
   end
 
-  FITS = { '+' => 'bc2cpp_fixnum_add_fits', '-' => 'bc2cpp_fixnum_sub_fits' }.freeze
+  FITS = { '+' => 'bc2cpp_fixnum_add_fits', '-' => 'bc2cpp_fixnum_sub_fits', '*' => 'bc2cpp_fixnum_mul_fits' }.freeze
 
-  # The tier of a site whose result is proven FIXABLE (FIXNUM_GUARD_BOUNDS): the word op, no overflow arm.
+  # The tier of a site whose result is proven FIXABLE (FIXNUM_GUARD_BOUNDS, FIXNUM_INTERVAL_FITS): the word op, no
+  # overflow arm.
   def tier_fits(name, dest, rhs)
     reg = RegName[dest]
     "#{reg} = #{FITS.fetch(name)}(#{reg}, #{rhs});"

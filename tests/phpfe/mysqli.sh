@@ -8,16 +8,17 @@ php=${PHP:-php}
 export PHPFE_MYSQL_PASSWORD=${PHPFE_MYSQL_PASSWORD:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-fixture=$root/tests/phpfe/mysqli/query.php
-for mode in plain --unbox; do
-  flags=()
-  if [[ $mode != plain ]]; then flags+=("$mode"); fi
-  "$root/scripts/php-build.sh" "$fixture" "${flags[@]}" -o "$work/query"
-  "$work/query" > "$work/got"
-  # Connect with phpfe first so a fresh MySQL server exercises full authentication.
-  if [[ $mode == plain ]]; then
-    XDEBUG_MODE=off "$php" -d display_errors=stderr "$fixture" > "$work/want"
-  fi
-  diff -au "$work/want" "$work/got"
+# Connect with phpfe first so a fresh MySQL server exercises full authentication.
+for fixture in "$root"/tests/phpfe/mysqli/{query,pdo}.php; do
+  for mode in plain --unbox; do
+    flags=()
+    if [[ $mode != plain ]]; then flags+=("$mode"); fi
+    "$root/scripts/php-build.sh" "$fixture" "${flags[@]}" -o "$work/query"
+    "$work/query" > "$work/got"
+    if [[ $mode == plain ]]; then
+      XDEBUG_MODE=off "$php" -d display_errors=stderr "$fixture" > "$work/want"
+    fi
+    diff -au "$work/want" "$work/got"
+  done
 done
-echo "phpfe: mysqli matches PHP in normal and unboxed builds"
+echo "phpfe: mysqli and PDO MySQL match PHP in normal and unboxed builds"

@@ -10,7 +10,7 @@ except ImportError as e:
     print("SKIP onnx_check: %s" % e)
     sys.exit(0)
 
-NP = {"bool": np.bool_, "int32": np.int32, "int64": np.int64, "float32": np.float32, "float64": np.float64}
+NP = {"bool": np.bool_, "int8": np.int8, "int32": np.int32, "int64": np.int64, "float32": np.float32, "float64": np.float64}
 
 def arr(d):
     a = np.array([np.nan if x is None else x for x in d["data"]], dtype=NP[d["dtype"]])
