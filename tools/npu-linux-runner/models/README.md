@@ -164,7 +164,9 @@ the top-1 of every image against onnxruntime on the same batched model. `--unrol
 batch-1 copies of the graph (Split on axis 0, the weights shared, Concat at the end), so one device call still runs N
 images, but the compiler sees no batch dimension inside the graph.
 
-**The NPU compiler gets batches of 2 to 8 wrong.** Image 0 of the batch is right; the others are off by up to the
+**The NPU compiler gets batches of 2 to 8 wrong.** This is a known issue that we leave as is: it is not reported
+upstream, and the runner does not work around it. Use batch 1 (below); `batch_repro.py` stays to recheck new OpenVINO
+releases. Image 0 of the batch is right; the others are off by up to the
 size of the logits (max difference 3.7 to 7.8 against logits up to 8), and get wrong classes. takecheeze-h8, NPU 5020,
 OpenVINO 2026.4.1 (in-process `compile_model`) and compile_tool 2026.5.0 alike:
 
@@ -214,6 +216,5 @@ of the compiler's single blob.
 
 ## Open items
 
-- Report the batch bug upstream (OpenVINO NPU plugin), with `batch_repro.py`.
 - Accuracy on the full ImageNet validation set. Imagenette covers 10 of the 1000 classes.
 - Our own descriptors per segment in place of OpenVINO's: see `tools/npu-isa/dpu/NOTES.md` for what is decoded.
