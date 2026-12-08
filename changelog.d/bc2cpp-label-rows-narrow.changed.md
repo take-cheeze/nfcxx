@@ -1,0 +1,1 @@
+bc2cpp: a compact label row (COMPACT_LABELS) stores its owner and tail text indexes as bytes when the gem has at most 256 label texts, 4 bytes a row instead of 6; a static_assert on the texts array fails the compile rather than truncate (LABEL_ROWS_NARROW; `BC2CPP_LABEL_ROWS_NARROW=0` keeps 16-bit fields).

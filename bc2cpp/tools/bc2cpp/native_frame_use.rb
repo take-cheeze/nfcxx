@@ -565,8 +565,14 @@ module NativeFrameUse
     ['r.name & 0x80000000u ? mrb_intern_cstr(M, bc2cpp_ff_names[r.name & 0x7fffffffu]) : (mrb_sym)r.name', '(mrb_sym)r.name'],
   ].freeze
 
+  # OWNER_PATH_NARROW (symbol_cache.rb): the row's segments and flag the same way, 20 bytes a row instead of 32.
+  NARROW_ROW = [["#include <string.h>\n", "#include <string.h>\n#include <type_traits>\n"],
+                ['mrb_sym seg[6]; uint8_t n; bool singleton;',
+                 "#{SymbolCache::OWNER_SEG} seg[6]; uint8_t n : 3, singleton : 1;"]].freeze
+
   def sym_rows(text)
-    SYM_ROW_EDITS.each do |from, to|
+    edits = SymbolCache.owner_path_narrow? ? SYM_ROW_EDITS + NARROW_ROW : SYM_ROW_EDITS
+    edits.each do |from, to|
       raise "FRAME_FREE sym rows: the source no longer has #{from.lines.first.strip}" unless text.include?(from)
 
       text = text.gsub(from) { to }

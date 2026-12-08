@@ -172,7 +172,7 @@ if [ $have_nfcxx = 1 ] && [ -x "$root/build/shokado/bin/bto-c" ] && command -v s
 if [ $sk_ok = 1 ]; then
   skbuild() { "$root/scripts/sycl-build.rb" --backend=shokado --cxx="$nfcxx" "$1.cpp" -o "$out/sk_$1" > "$out/sk_$1.log" 2>&1; }
   skprobe=1
-  for t in vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom slices mulhi std_array calculate_offset usm_align big_tables vulkan_slab slab_inner slab_wide this_work_item fnptr_constexpr fattn_shim host_only_reach half2_ops vec_half kernel_properties fnptr_template_arg local_id_2d dispatch_cost bf16_to_half subgroup_xor subgroup32 partial_subgroup subgroup_reduce_logical fence wgs_share wgs_fnptr sg_barrier_scope fattn_denominator_single_key bool_to_float math_extra; do
+  for t in vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom slices mulhi std_array calculate_offset usm_align big_tables vulkan_slab slab_inner slab_wide this_work_item fnptr_constexpr fattn_shim host_only_reach half2_ops vec_half kernel_properties fnptr_template_arg local_id_2d dispatch_cost bf16_to_half subgroup_xor subgroup32 partial_subgroup subgroup_reduce_logical fence wgs_share wgs_fnptr sg_barrier_scope fattn_denominator_single_key bool_to_float math_extra static_closure vec_array_init dp4a half2_int4_copy half2_vkq_lanes; do
     if ! skbuild $t; then echo "shokado    $t: FAIL (build)"; grep -v prelinker "$out/sk_$t.log" | head -3; fail=1; continue; fi
     "$out/sk_$t" > "$out/sk_$t.out" 2> "$out/sk_$t.err"; rc=$?
     if [ $rc = 70 ] && grep -qE "Shokado runtime: (vkCreate|no Vulkan|no compute)" "$out/sk_$t.err"; then skprobe=0; break; fi
@@ -188,6 +188,8 @@ if [ $sk_ok = 1 ]; then
     # a refusal: double (Bento has no f64)
     rc=0; "$root/scripts/sycl-build.rb" --backend=shokado --cxx="$nfcxx" refuse_double.cpp -o "$out/sk_refuse_double" > "$out/sk_refuse.log" 2>&1 || rc=$?
     if [ $rc = 3 ] && grep -q "double" "$out/sk_refuse.log"; then echo "shokado    refuse_double: refused (exit 3)"; else echo "shokado    refuse_double: FAIL (exit $rc)"; cat "$out/sk_refuse.log"; fail=1; fi
+    # a constexpr function-pointer local reached through a function-pointer template argument: the device pass accepts it
+    if skbuild refuse_fnptr_constexpr; then echo "shokado    refuse_fnptr_constexpr: device pass accepted"; else echo "shokado    refuse_fnptr_constexpr: FAIL"; grep -v prelinker "$out/sk_refuse_fnptr_constexpr.log" | tail -3; fail=1; fi
   fi
 else
   echo "SKIP: shokado: needs the nfcxx build, build/shokado (scripts/setup-shokado.sh), spirv-val and the Vulkan loader and headers"

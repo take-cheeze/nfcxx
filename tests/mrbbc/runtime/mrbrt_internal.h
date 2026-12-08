@@ -1,0 +1,473 @@
+/* mrbrt_internal.h: what the parts of the runtime share: the types of its objects, the value accessors and the linkage
+ * of the functions one part defines and another calls. mrbrt.c is the runtime; the gem parts (mrbrt_gem_*.c: the
+ * builtins of one mrbgem each, docs/notes/mrbbc-pathb.md, "The runtime's gem parts") are #included by it at their place
+ * by default (one translation unit, every function static), or, with -DMRBBC_SEPARATE_GEMS=1, compiled on their own and
+ * linked with it, so that an edit to a gem's builtins recompiles only its object and a build without the gem leaves the
+ * object out. */
+#ifndef MRBRT_INTERNAL_H
+#define MRBRT_INTERNAL_H
+
+#ifndef MRBBC_SEPARATE_GEMS
+#define MRBBC_SEPARATE_GEMS 0
+#endif
+/* RT_SHARED: a function one part defines and another calls (static in one unit; external, hidden from other shared
+ * objects, when the parts are separate). RT_STATE: a variable they share, defined in mrbrt.c. */
+#if MRBBC_SEPARATE_GEMS
+#define RT_SHARED __attribute__((visibility("hidden")))
+#define RT_STATE(decl, init) RT_SHARED decl = init
+#else
+#define RT_SHARED static
+#define RT_STATE(decl, init) static decl = init
+#endif
+
+#if MRBBC_VALUE == 4 && defined(__x86_64__)
+#define _GNU_SOURCE /* MAP_32BIT, see raw_alloc */
+#include <sys/mman.h>
+#elif !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* clock_gettime (Process.clock_gettime) */
+#define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
+#endif
+#include "mrbrt.h"
+#if MRBBC_LIBUV
+#include "mrbrt_uv.h"
+#include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
+#endif
+
+#include <setjmp.h>
+#include <ctype.h>
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+/* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. */
+#include <onigmo.h>
+
+/* sin, cos, atan2, hypot and pow, whose last bits a program prints (Complex.polar, Complex#abs and #arg, Float#**,
+ * Math.sin and Math.cos): the C library's on a hosted target; elsewhere (MRBBC_CRMATH=1 by default: the Wio Terminal's
+ * newlib, whose functions differ from glibc's in the last bit on 3% to 18% of the inputs) mrbrt_crmath.c's, CORE-MATH's
+ * correctly rounded sin, cos, atan2 and hypot and glibc's own pow, so that a program prints what it prints on x86-64
+ * glibc (docs/notes/mrbbc-pathb.md, "The C backend and the Wio Terminal"). */
+#ifndef MRBBC_CRMATH
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_CRMATH 0
+#else
+#define MRBBC_CRMATH 1
+#endif
+#endif
+#if MRBBC_CRMATH
+#if MRBBC_SEPARATE_GEMS && !defined(MRBBC_RT_CORE)
+/* a gem part: mrbrt.c defines them (external) */
+double mrbbc_crm_sin(double x);
+double mrbbc_crm_cos(double x);
+double mrbbc_crm_atan2(double y, double x);
+double mrbbc_crm_hypot(double x, double y);
+double mrbbc_crm_pow(double x, double y);
+#else
+#include "mrbrt_crmath.c"
+#endif
+#define rt_sin mrbbc_crm_sin
+#define rt_cos mrbbc_crm_cos
+#define rt_atan2 mrbbc_crm_atan2
+#define rt_hypot mrbbc_crm_hypot
+#define rt_pow mrbbc_crm_pow
+#else
+#define rt_sin sin
+#define rt_cos cos
+#define rt_atan2 atan2
+#define rt_hypot hypot
+#define rt_pow pow
+#endif
+
+/* Every heap object is allocated by gc_alloc, which puts a GCHdr in front of it: the object's address (the int64 of its MV)
+ * is the word after the header, so the MV keeps the address the object was allocated at. The kind says how the collector
+ * traverses the object and which buffers it owns (freed with it). size is what the object counts for the threshold: its
+ * payload and the buffers it owns, which grow with them (gc_grow). See "the collector" below. */
+typedef struct GCHdr {
+  struct GCHdr *next;  /* every object, newest first */
+  uint32_t size;
+  uint8_t kind;
+  uint8_t marked : 1;
+  uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
+  /* An Array that stands for an Enumerator whose each yields several values per element (a blockless each_with_index's
+   * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
+   * enum_multi_block */
+  uint8_t multi : 2;
+  uint16_t block; /* the arena's size class of the block (raw_free) */
+} GCHdr;
+#define HDR(p) (((GCHdr *)(p)) - 1)
+enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
+
+enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
+/* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
+typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
+
+/* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
+ * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
+ * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
+ * (group 0 is the whole match). */
+typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
+typedef struct MMatch { MV str; long n; long *pos; } MMatch;
+typedef struct MRange { MV first, last; int exclude; } MRange;
+/* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
+typedef struct MCpx { MV re, im; } MCpx;
+
+/* Strings and arrays own growable buffers; their object addresses stay stable when an alias appends to them. */
+#define MRBBC_STR_INLINE 32
+typedef struct MStr {
+  long len;
+  size_t cap;
+  char *p;
+  unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
+  /* str_ascii_only's cache: the length at which every byte was seen to be ASCII, 0 when unknown. check_mutable clears it
+   * (every mutation of a String passes there first), and a length that differs makes it stale, so String#[i, n] on a long
+   * ASCII text (a tokenizer's loop) scans the text once rather than once per call. */
+  long ascii_len;
+  char inline_buf[MRBBC_STR_INLINE];
+} MStr;
+
+/* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
+enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
+
+/* A growable byte buffer for inspect and to_s. */
+typedef struct Buf {
+  char *p;
+  size_t n, cap;
+  struct Buf *guard_next;
+  struct RuntimeGuard *guard;
+} Buf;
+#define BUF_INIT {NULL, 0, 0, NULL, NULL}
+
+typedef struct RuntimeGuard {
+  jmp_buf jump;
+  MrbbcCallError *error;
+  Buf *buffers;
+} RuntimeGuard;
+
+/* A Set receiver of an Enumerable method (recv): CALL runs with set_ary_ (the elements' Array) in its place, and the value is
+ * the Set itself when self_value is set (each and its kind); the caller returns after it. */
+#define SET_AS_ARRAY(recv, self_value, CALL)                         \
+  do {                                                              \
+    MV set_r_[2];                                                   \
+    MrbbcGCFrame set_f_;                                            \
+    const MV *set_ary_ = &set_r_[1];                                \
+    mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
+    set_r_[0] = *(recv);                                            \
+    set_elements(&set_r_[1], &set_r_[0]);                           \
+    CALL;                                                           \
+    if (self_value) *dst = set_r_[0];                               \
+    mrbbc_gc_leave(&set_f_);                                        \
+  } while (0)
+
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE };
+
+typedef struct MAry {
+  long len, cap;
+  MV *items;
+} MAry;
+
+/* A hash of the program: pairs of keys and values in order (a key set again keeps its place). */
+typedef struct MHash {
+  long len, cap;
+  MV *keys, *vals;
+  MV dflt; /* the default proc of Hash.new { }: a BLK value, or nil when there is none */
+  MV dflt_val; /* the default value of Hash.new(x), when has_dflt */
+  int has_dflt;
+  int ident;    /* compare_by_identity: the keys are compared by identity, not by eql? */
+  /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
+   * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
+   * code (an object, a bignum, ...), so the hash is searched in order until it changes. */
+  long *idx;
+  long idx_cap, idx_n;
+  int idx_off;
+} MHash;
+
+/* Classes and objects. A method of the program is an MDef in the list of its class (newest first, so a redefinition wins),
+ * and a top-level one is in object_class's list. A class has its name (the full one, A::B for a nested class), the key
+ * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
+ * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
+typedef struct MDef {
+  const char *name;
+  long sym;
+  int id;
+  long min;  /* the required and post parameters: the fewest arguments */
+  long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
+  int kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
+  int visibility; /* 0 public, 1 private, 2 protected */
+  int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
+  struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
+  const char *ivar; /* an accessor attr_* defined with a name known at run time (mrbbc_attr_dyn): its "@name", else NULL */
+  /* a method define_method or define_singleton_method made (mrbbc_define_method): has_proc is set and proc is its block,
+   * which the lowering's define_method body (mrbbc_dm_call) runs with the receiver as self */
+  int has_proc;
+  MV proc;
+  /* the class define_method defined it on, the name it defined and the owner's kind (OWNER_*: dm_owner is NULL for an object's
+   * singleton method): the super of the body (mrbbc_dm_super) starts there, whatever name an alias calls it by */
+  struct MClass *dm_owner;
+  long dm_sym;
+  int dm_kind;
+  struct MDef *next;
+} MDef;
+
+/* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
+static inline void dm_copy(MDef *dst, const MDef *src) {
+  dst->has_proc = src->has_proc;
+  dst->proc = src->proc;
+  dst->dm_owner = src->dm_owner;
+  dst->dm_sym = src->dm_sym;
+  dst->dm_kind = src->dm_kind;
+}
+
+typedef struct MIvar {
+  const char *name;
+  MV val;
+  struct MIvar *next;
+  long sym;
+} MIvar;
+
+/* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
+typedef struct MConst {
+  const char *name;
+  long sym;
+  MV val;
+  int priv;  /* made private by private_constant: an explicit scope's read (A::B, mrbbc_getmcnst) is a NameError */
+  struct MConst *next;
+} MConst;
+
+typedef struct MClass {
+  const char *key, *name;
+  char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
+  MDef *defs;
+  MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
+  MIvar *ivars;
+  struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
+  struct MClass *next;
+  int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
+  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
+  int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  int anon;             /* a Struct class not yet named by a constant */
+  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
+  long nsmembers;
+  /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
+   * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
+  struct MClass **incs, **exts;
+  long ninc, capinc, next_, capext;
+  /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
+   * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
+  struct MClass **pres;
+  long npre, cappre;
+  int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+} MClass;
+
+typedef struct MObj {
+  MClass *cls;
+  MIvar *ivars;
+  MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
+  struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
+} MObj;
+
+/* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
+enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
+       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
+       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
+       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
+       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
+       BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
+       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_COUNT };
+
+/* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
+ * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
+ * the class of self, which is the object it was defined on) */
+enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
+
+/* the collector and the Integer helper that the value accessors below use */
+RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
+RT_SHARED double big_double_mv(const MV *v);
+
+#if MRBBC_VALUE != 16
+/* The tag of the values that point to an object of a kind (only these kinds are values). */
+/* the tag of an object's kind: a table, since tag_of runs on nearly every value the runtime touches (a kind that is not a
+ * value's, and GC_INT, read as MRBBC_INT) */
+static const unsigned char kind_tags[GC_TIME + 1] = {
+    MRBBC_INT,     MRBBC_STR, MRBBC_ARY,   MRBBC_HASH,    MRBBC_INT, MRBBC_OBJ,   MRBBC_INT,   MRBBC_INT,  MRBBC_CLS,
+    MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX,
+    MRBBC_TIME};
+static inline int kind_tag(int kind) { return (unsigned)kind <= GC_TIME ? kind_tags[kind] : MRBBC_INT; }
+#endif
+
+/* The value representation (mrbrt.h, MRBBC_VALUE). The rest of the runtime reads and makes values only through these. */
+#if MRBBC_VALUE == 16
+static inline int tag_of(const MV *v) { return v->tag; }
+static inline int64_t int_of(const MV *v) { return v->i; }
+static inline void *ptr_of(const MV *v) { return (void *)(intptr_t)v->i; }
+static inline int same_value(const MV *a, const MV *b) { return a->tag == b->tag && a->i == b->i; }
+static inline MV make_value(int tag, int64_t i) {
+  MV v;
+  v.tag = (uint8_t)tag;
+  v.i = i;
+  return v;
+}
+static inline MV nil_value(void) { return make_value(MRBBC_NIL, 0); }
+static inline MV bool_value(int truth) { return make_value(truth ? MRBBC_TRUE : MRBBC_FALSE, 0); }
+static inline MV int_value(int64_t i) { return make_value(MRBBC_INT, i); }
+/* a Float keeps its bits in the int64 (no object) */
+static inline double flt_of(const MV *v) {
+  double d;
+  memcpy(&d, &v->i, sizeof d);
+  return d;
+}
+static inline MV flt_value(double d) {
+  int64_t i;
+  memcpy(&i, &d, sizeof i);
+  return make_value(MRBBC_FLT, i);
+}
+static inline MV ptr_value(int tag, const void *p) { return make_value(tag, (int64_t)(intptr_t)p); }
+static inline MV sym_value(long index) { return make_value(MRBBC_SYM, index); }
+static inline long sym_index(const MV *v) { return (long)v->i; }
+#else
+/* A word: an integer in the small range is (i << 1) | 1, a symbol (index << 2) | 2, nil, false and true the constants of
+ * mrbrt.h, and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
+ * range is a boxed one (an object of tag MRBBC_INT), so the integers are exact to 64 bits in every layout. */
+typedef MRBBC_SWORD SWord;
+#define SMALL_BITS (MRBBC_VALUE * 8 - 1)
+#define SMALL_MAX (((int64_t)1 << (SMALL_BITS - 1)) - 1)
+#define SMALL_MIN (-((int64_t)1 << (SMALL_BITS - 1)))
+static inline int tag_of(const MV *v) {
+  MRBBC_WORD w = v->w;
+  if (w & 1) return MRBBC_INT;
+  if ((w & 3) == 2) return MRBBC_SYM;
+  if (w == MRBBC_W_NIL) return MRBBC_NIL;
+  if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
+  if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
+  return kind_tag(((const GCHdr *)(uintptr_t)w - 1)->kind);
+}
+static inline int64_t int_of(const MV *v) {
+  if (v->w & 1) return (int64_t)((SWord)v->w >> 1);
+  return *(const int64_t *)(uintptr_t)v->w;
+}
+static inline void *ptr_of(const MV *v) { return (void *)(uintptr_t)v->w; }
+static inline int same_value(const MV *a, const MV *b) { return a->w == b->w; }
+static inline MV word_value(MRBBC_WORD w) {
+  MV v;
+  v.w = w;
+  return v;
+}
+static inline MV nil_value(void) { return word_value(MRBBC_W_NIL); }
+static inline MV bool_value(int truth) { return word_value(truth ? MRBBC_W_TRUE : MRBBC_W_FALSE); }
+static inline MV ptr_value(int tag, const void *p) {
+  (void)tag; /* the object's header has it */
+  return word_value((MRBBC_WORD)(uintptr_t)p);
+}
+static inline MV int_value(int64_t i) {
+  int64_t *b;
+  if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
+  b = gc_alloc(GC_INT, sizeof *b); /* a boxed integer */
+  *b = i;
+  return ptr_value(MRBBC_INT, b);
+}
+/* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
+static inline double flt_of(const MV *v) {
+  double d;
+  memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
+  return d;
+}
+static inline MV flt_value(double d) {
+  double *b = gc_alloc(GC_FLT, sizeof *b);
+  *b = d;
+  return ptr_value(MRBBC_FLT, b);
+}
+static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index << 2) | 2); }
+static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
+#endif
+
+static inline int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
+
+static inline double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
+
+static inline MStr *str_of(const MV *v) { return (MStr *)ptr_of(v); }
+
+static inline MAry *ary_of(const MV *v) { return (MAry *)ptr_of(v); }
+
+static inline void set_obj(MV *dst, int tag, const void *p) { *dst = ptr_value(tag, p); }
+
+static inline MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
+
+static inline MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
+
+/* A target without the POSIX clocks (newlib on a microcontroller) has no Process.clock_gettime: NotImplementedError. */
+#if defined(CLOCK_REALTIME) && defined(CLOCK_MONOTONIC) && defined(CLOCK_PROCESS_CPUTIME_ID)
+#define MRBBC_HAS_CLOCK_GETTIME 1
+#else
+#define MRBBC_HAS_CLOCK_GETTIME 0
+#endif
+
+/* The functions and variables of one part that another uses (see RT_SHARED). */
+struct MTime;
+int mrbbc_truthy_ptr(const void *v); /* mrbrt.h has it for C++ only */
+#if MRBBC_SEPARATE_GEMS
+extern RT_SHARED int unwind_break;
+extern RT_SHARED MV *unwind_home;
+extern RT_SHARED int unwind_pending;
+#endif
+RT_SHARED int big_cmp_mv(const MV *a, const MV *b);
+RT_SHARED double big_double_mv(const MV *v);
+RT_SHARED char *big_text_of(const MV *v);
+RT_SHARED void buf_char(Buf *b, char c);
+RT_SHARED void buf_put(Buf *b, const char *s, size_t n);
+RT_SHARED void buf_release(Buf *b);
+RT_SHARED void buf_str(Buf *b, const char *s);
+RT_SHARED MClass *builtin_cls(int k);
+RT_SHARED void check_mutable(const MV *v);
+RT_SHARED const char *class_name(const MV *v);
+RT_SHARED void cmp_fail(const MV *a, const MV *b);
+RT_SHARED int compare_result(int op, int c);
+RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
+RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
+RT_SHARED int cpx_eq(const MV *a, const MV *b);
+RT_SHARED void cpx_format(Buf *b, const MV *v);
+RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m);
+RT_SHARED void flo_format(char *out, double f);
+RT_SHARED void *gc_alloc(uint8_t kind, size_t size);
+RT_SHARED int gc_protect(const MV *v);
+RT_SHARED void gc_unprotect(int mark);
+RT_SHARED MHash *hash_of(const MV *v);
+RT_SHARED void inspect_value(Buf *b, const MV *v);
+RT_SHARED int64_t int_arg(const MV *v);
+RT_SHARED MClass *kernel_module(void);
+RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
+RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
+RT_SHARED void lazy_of(MV *dst, const MV *recv);
+RT_SHARED int lazy_value(const MV *v);
+RT_SHARED MV new_ary_value(long cap);
+RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
+RT_SHARED MV new_str_value(const char *p, long n);
+RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
+RT_SHARED const char *op_method(int op);
+RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED const char *sym_of(const MV *v);
+RT_SHARED void time_alloc(MV *dst);
+#if MRBBC_LIBUV
+RT_SHARED double time_arg_seconds(const MV *v);
+RT_SHARED MV time_from_ns(int64_t sec, int32_t nsec);
+#endif
+RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b);
+RT_SHARED int time_class_p(const MV *v);
+RT_SHARED int time_eq_values(const MV *a, const MV *b);
+RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode);
+RT_SHARED uint64_t time_hash_code(const MV *v);
+RT_SHARED void time_init(const MV *obj, long argc, long kw);
+RT_SHARED void time_inspect_buf(Buf *b, const struct MTime *t);
+RT_SHARED int time_key_cmp(const MV *a, const MV *b);
+RT_SHARED int time_responds(const char *name);
+RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
+RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
+RT_SHARED MV to_s_string(const MV *v);
+RT_SHARED const char *type_text(const MV *v);
+RT_SHARED int value_eq(const MV *a, const MV *b);
+
+#endif /* MRBRT_INTERNAL_H */

@@ -3,7 +3,7 @@
 # same timing rule as tests/uop/perf/run_webgpu.html: pipelines built once, the inputs uploaded before the timer, then the
 # median of RUNS timed runs after WARM warm-up runs, each run encoding every kernel, copying one output value to a probe
 # buffer, submitting, and waiting for the probe to map. Each case's output is checked against the interpreter first.
-# Matmul and sum are not timed: render_wgsl refuses their graphs (RESHAPE).
+# Matmul is not timed: render_wgsl refuses its graph (the expanded n^3 product needs more than one dispatch dimension).
 #
 # Usage: DAWN_SRC=<dawn checkout> DAWN_BUILD=<dawn build dir> tests/uop/perf/dawn_bench.sh [--max-n=N] -> JSON lines on stdout.
 # Setup: docs/notes/uop-perf-bench.md's Dawn section, and tests/uop/wgsl/dawn/run.sh (the Dawn build).

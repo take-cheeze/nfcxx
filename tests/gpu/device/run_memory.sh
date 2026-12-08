@@ -37,6 +37,19 @@ k=_Z13load_plus_onePKiPi
 if "$out/launch_nonnull" "$out/nonnull.cubin" $k ok; then echo "run nonnull ok: ok"; else echo "run nonnull ok: FAIL"; fail=1; fi
 if "$out/launch_nonnull" "$out/nonnull.cubin" $k null; then echo "run nonnull null: ok"; else echo "run nonnull null: FAIL"; fail=1; fi
 
+# 1b. merged checks (pathb-ptx-emit --check-merge, on by default): the four checks of checks_merge.ir's loads and store
+# share one trap, after the last load and before the store; with --check-merge=off each check keeps its own trap.
+"$root/build/pathb-ptx-emit" --emit checks_merge.ir > "$out/merge.ptx" \
+  && "$root/build/pathb-ptx-emit" --emit --check-merge=off checks_merge.ir > "$out/nomerge.ptx" || fail=1
+traps=$(grep -c 'trap;' "$out/merge.ptx" || true)
+after_ld=$(awk '/trap;/{t=NR} /^ *ld\.s32/{l=NR} /^ *st\./{s=NR} END{print (t>l && t<s) ? "yes" : "no"}' "$out/merge.ptx")
+if [ "$traps" = 1 ] && [ "$after_ld" = yes ] && [ "$(grep -c 'or.pred' "$out/merge.ptx")" = 3 ] \
+   && [ "$(grep -c 'trap;' "$out/nomerge.ptx")" = 4 ]; then
+  echo "merged checks: ok"
+else
+  echo "merged checks: FAIL (traps $traps, after the loads $after_ld)"; fail=1
+fi
+
 # 2. shared memory: the .shared declaration and the barrier are in the PTX; the reversal gives 0 mismatches.
 lower shared.cpp "$out/shared"
 if grep -q "^.shared .align 4 .b8 tile\[512\];" "$out/shared.ptx" && grep -q "bar.sync 0;" "$out/shared.ptx"; then

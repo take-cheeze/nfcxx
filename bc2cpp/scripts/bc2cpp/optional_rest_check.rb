@@ -42,7 +42,7 @@ suite.compile(SRC) do |ireps, root|
   helper = "static inline void bc2cpp_check_argc(mrb_state* M, mrb_int min, mrb_int max) {\n" \
            "  mrb_int argc = mrb_get_argc(M);\n" \
            "  if (M->c->ci->nk == 0 && (argc < min || (max >= 0 && argc > max))) mrb_argnum_error(M, argc, min, min);\n}\n" \
-           "struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };\nstatic inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) { return e.v; }\n"
+           "struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };\nstatic inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) { return e.v; }\n" + EntryGlue.args_runtime
   unit = +"#{headers.map { |h| "#include <#{h}>\n" }.join}#{TaggedFixnum::PRELUDE}#{helper}#{gen.emit_owner_class_cache}#{text}"
   path = File.join(ENV.fetch('TMPDIR', '/tmp'), "optional_rest_#{$$}.cc")
   File.write(path, unit)
@@ -79,7 +79,7 @@ suite.compile(KWREST) do |ireps, root|
   helper = "static inline void bc2cpp_check_argc(mrb_state* M, mrb_int min, mrb_int max) {\n" \
            "  mrb_int argc = mrb_get_argc(M);\n" \
            "  if (M->c->ci->nk == 0 && (argc < min || (max >= 0 && argc > max))) mrb_argnum_error(M, argc, min, min);\n}\n" \
-           "struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };\nstatic inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) { return e.v; }\n"
+           "struct Bc2cppCfuncExit { mrb_state* M; int ai; mrb_value v; };\nstatic inline mrb_value bc2cpp_cfunc_result(Bc2cppCfuncExit e) { return e.v; }\n" + EntryGlue.args_runtime
   unit = +"#{headers.map { |h| "#include <#{h}>\n" }.join}#{TaggedFixnum::PRELUDE}#{helper}#{gen.emit_owner_class_cache}#{text}"
   path = File.join(ENV.fetch('TMPDIR', '/tmp'), "optional_rest_kw_#{$$}.cc")
   File.write(path, unit)

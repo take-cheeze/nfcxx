@@ -918,7 +918,11 @@ void phprt_class_method(PClass *c, const char *name, PFn fn, int flags, int64_t 
 void phprt_method_reflect(PClass *c, const char *name, const char *refl) {
   PStr *ln = lower_str(name, (int64_t)strlen(name));
   int64_t e = arr_find_cstr(c->methods, ln->s);
-  if (e >= 0) ((PMethod *)ptr_of(&c->methods->vals[e]))->refl = refl;
+  if (e < 0) return;
+  PMethod *m = ptr_of(&c->methods->vals[e]);
+  m->refl = refl;
+  /* and by its function, for ReflectionFunction of a closure made of the method ($o->m(...), Closure::fromCallable) */
+  if (m->fn && !fn_refl(m->fn)) phprt_fn_reflect(m->fn, refl);
 }
 
 void phprt_class_reflect(PClass *c, const char *refl) { c->refl = refl; }
