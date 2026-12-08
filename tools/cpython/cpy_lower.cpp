@@ -185,8 +185,8 @@ struct Module {
 std::string gsym(const std::string &name) { return "pyg_" + name; }
 
 // The builtins the runtime has (pyrt.c's builtin_names), besides range, which the lowering handles itself.
-const char *const kBuiltins[] = {"print", "len", "abs", "float", "int", "bool", "str", "min", "max",
-                                 "sum", "round", "list", "tuple", "enumerate", "zip"};
+const char *const kBuiltins[] = {"print", "len", "abs", "float", "int", "bool", "str", "min", "max", "sum", "round",
+                                 "list", "tuple", "enumerate", "zip", "sorted", "reversed", "any", "all", "dict", "format"};
 
 bool is_builtin(const std::string &name) {
   for (const char *b : kBuiltins) {
@@ -232,6 +232,45 @@ std::string encode_const(const Obj &c) {
   refuse("constant of an unknown kind");
 }
 
+// The handlers of co_exceptiontable (3.13's format: per entry, the start, length, target and depth-and-lasti, each a
+// big-endian varint of 6-bit groups with 0x40 marking a continuation), as byte offsets.
+std::vector<std::size_t> handler_offsets(const std::string &t) {
+  std::vector<std::size_t> out;
+  std::size_t i = 0;
+  auto varint = [&]() {
+    if (i >= t.size()) throw std::runtime_error("pyc: the exception table ends inside an entry");
+    std::uint64_t v = static_cast<unsigned char>(t[i]) & 63;
+    while (static_cast<unsigned char>(t[i]) & 64) {
+      if (++i >= t.size()) throw std::runtime_error("pyc: the exception table ends inside an entry");
+      v = (v << 6) | (static_cast<unsigned char>(t[i]) & 63);
+    }
+    ++i;
+    return v;
+  };
+  while (i < t.size()) {
+    varint();
+    varint();
+    out.push_back(static_cast<std::size_t>(2 * varint()));
+    varint();
+  }
+  return out;
+}
+
+// An inlined comprehension's handler only puts its hidden locals back and re-raises (SWAP, POP_TOP, STORE_FAST,
+// RERAISE). A run-time error ends the program here, so such a handler is never entered, and the region needs nothing.
+bool comprehension_cleanup(const Code &c, std::size_t at) {
+  while (at < c.code.size()) {
+    Insn in = decode(c, at);
+    if (in.name == "RERAISE") return true;
+    if (in.name != "SWAP" && in.name != "POP_TOP" && in.name != "STORE_FAST" && in.name != "STORE_FAST_STORE_FAST" &&
+        in.name != "STORE_FAST_MAYBE_NULL") {
+      return false;
+    }
+    at = in.next;
+  }
+  return false;
+}
+
 // What a code object must look like to be lowered at all: a plain function or the module. Refused before anything is
 // lowered, so the reason is the construct's and not a call site's (a call to a *args function is refused here).
 void check_code(const Code &c, int k) {
@@ -243,12 +282,13 @@ void check_code(const Code &c, int k) {
     refuse_in("generator or coroutine not lowered yet");
   }
   if (c.kwonlyargcount != 0) refuse_in("keyword-only parameters not lowered yet");
-  if (!c.exctable.empty()) refuse_in("exception table (a try, with or inlined comprehension region) not lowered yet");
+  for (std::size_t h : handler_offsets(c.exctable)) {
+    if (!comprehension_cleanup(c, h)) refuse_in("exception table (a try or with region) not lowered yet");
+  }
   if (static_cast<std::size_t>(c.argcount) > c.localsplusnames.size()) refuse_in("malformed parameter list");
   for (std::size_t i = 0; i < c.localspluskinds.size(); ++i) {
     int kind = static_cast<unsigned char>(c.localspluskinds[i]);
     if (kind & (kFastCell | kFastFree)) refuse_in("closure (a cell or free variable) not lowered yet");
-    if (kind & kFastHidden) refuse_in("comprehension (a hidden local) not lowered yet");
     if (!(kind & kFastLocal)) refuse_in("local of an unknown kind not lowered yet");
     if (!valid_ident(c.localsplusnames[i])) refuse_in("local name '" + c.localsplusnames[i] + "' is not an ASCII identifier");
   }
@@ -725,6 +765,95 @@ class FnLower {
       pop(st);
       return;
     }
+    if (n == "LOAD_FAST_AND_CLEAR") {   // a comprehension saves its hidden local (perhaps unbound) and clears it
+      std::string l = locp(arg);
+      copy(stkp(d), l);
+      set_tag(l, kTagUnbound, 0);
+      st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
+    if (n == "LIST_APPEND" || n == "MAP_ADD") {
+      std::size_t nv = n == "MAP_ADD" ? 2 : 1;   // the value (MAP_ADD: key, value) is popped; the container is below
+      if (arg < 1 || d < nv + static_cast<std::size_t>(arg)) fail(n + " past the stack");
+      for (std::size_t i = d - nv; i < d; ++i) need_val(st[i], "added to a comprehension's result");
+      std::string cont = stkp(d - nv - static_cast<std::size_t>(arg));
+      if (nv == 1) helper("pyrt_list_append", {cont, stkp(d - 1)});
+      else helper("pyrt_map_add", {cont, stkp(d - 2), stkp(d - 1)});
+      st.resize(d - nv);
+      return;
+    }
+    if (n == "BUILD_MAP" || n == "BUILD_CONST_KEY_MAP") {
+      std::size_t cnt = n == "BUILD_MAP" ? 2 * static_cast<std::size_t>(arg) : static_cast<std::size_t>(arg) + 1;
+      if (arg < 0 || cnt > d) fail(n + " past the stack");
+      std::size_t lo = d - cnt;
+      for (std::size_t i = lo; i < d; ++i) need_val(st[i], "in a dict display");
+      std::string p = stkp(lo);
+      helper(n == "BUILD_MAP" ? "pyrt_build_map" : "pyrt_build_const_key_map", {p, p, "(const long " + std::to_string(arg) + ")"});
+      st.resize(lo);
+      st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
+    if (n == "DICT_UPDATE") {   // {**a}: the dict is arg below the popped mapping
+      if (arg < 1 || static_cast<std::size_t>(arg) + 1 > d) fail("DICT_UPDATE past the stack");
+      need_val(st[d - 1], "merged into a dict");
+      helper("pyrt_dict_update", {stkp(d - 1 - static_cast<std::size_t>(arg)), stkp(d - 1)});
+      pop(st);
+      return;
+    }
+    if (n == "CONTAINS_OP" || n == "IS_OP") {   // [a, b] -> a in b / a is b; arg 1 inverts
+      if (d < 2) fail(n + " past the stack");
+      need_val(st[d - 2], "as an operand of in or is");
+      if (n == "IS_OP") need_val(st[d - 1], "as an operand of is");
+      else need_arg(st[d - 1]);   // a range() is a container here
+      std::string p = stkp(d - 2);
+      helper(n == "CONTAINS_OP" ? "pyrt_contains" : "pyrt_is", {p, p, stkp(d - 1), "(const long " + std::to_string(arg & 1) + ")"});
+      pop(st);
+      return;
+    }
+    if (n == "DELETE_SUBSCR") {   // [container, key]
+      if (d < 2) fail("DELETE_SUBSCR past the stack");
+      need_val(st[d - 2], "in a del");
+      need_val(st[d - 1], "in a del");
+      helper("pyrt_delitem", {stkp(d - 2), stkp(d - 1)});
+      st.resize(d - 2);
+      return;
+    }
+    if (n == "CONVERT_VALUE") {   // 1 str(), 2 repr(), 3 ascii()
+      if (d < 1) fail("CONVERT_VALUE past the stack");
+      if (arg == 3) fail("the ascii() conversion (!a) not lowered yet");
+      need_val(st[d - 1], "formatted");
+      std::string p = stkp(d - 1);
+      helper("pyrt_convert", {p, p, "(const long " + std::to_string(arg) + ")"});
+      return;
+    }
+    if (n == "FORMAT_SIMPLE") {
+      if (d < 1) fail("FORMAT_SIMPLE past the stack");
+      need_val(st[d - 1], "formatted");
+      std::string p = stkp(d - 1), none = reg();
+      line("(let " + none + " (ptr (struct \"PV\")) (offset %4 0))");
+      set_tag(none, kTagUnbound, 0);
+      helper("pyrt_format", {p, p, none});
+      return;
+    }
+    if (n == "FORMAT_WITH_SPEC") {   // [value, spec]
+      if (d < 2) fail("FORMAT_WITH_SPEC past the stack");
+      need_val(st[d - 2], "formatted");
+      need_val(st[d - 1], "as a format spec");
+      std::string p = stkp(d - 2);
+      helper("pyrt_format", {p, p, stkp(d - 1)});
+      pop(st);
+      return;
+    }
+    if (n == "BUILD_STRING") {
+      if (arg < 0 || static_cast<std::size_t>(arg) > d) fail("BUILD_STRING past the stack");
+      std::size_t lo = d - static_cast<std::size_t>(arg);
+      for (std::size_t i = lo; i < d; ++i) need_val(st[i], "in an f-string");
+      std::string p = stkp(lo);
+      helper("pyrt_build_string", {p, p, "(const long " + std::to_string(arg) + ")"});
+      st.resize(lo);
+      st.push_back(Kind{Kind::Val, 0});
+      return;
+    }
     if (n == "IMPORT_NAME") {
       // [level, fromlist] -> the module; numpy is the only module the runtime has
       const std::string &name = code_.names.at(static_cast<std::size_t>(arg));
@@ -830,16 +959,9 @@ class FnLower {
     }
     if (n == "LOAD_BUILD_CLASS") return "class definition (" + n + ")";
     if (n == "IMPORT_STAR") return "import * (" + n + ")";
-    if (n == "FORMAT_SIMPLE" || n == "FORMAT_WITH_SPEC" || n == "BUILD_STRING" || n == "CONVERT_VALUE") {
-      return "f-string (" + n + ")";
-    }
-    if (n == "LOAD_FAST_AND_CLEAR" || n == "STORE_FAST_MAYBE_NULL" || n == "LIST_APPEND" || n == "MAP_ADD" ||
-        n == "SET_ADD") {
-      return "comprehension (" + n + ")";
-    }
-    if (n == "BUILD_MAP" || n == "BUILD_SET" || n == "BUILD_CONST_KEY_MAP" || n == "SET_UPDATE" || n == "DICT_UPDATE") {
-      return "dict or set display (" + n + ")";
-    }
+    if (n == "STORE_FAST_MAYBE_NULL") return "comprehension (" + n + ")";
+    if (n == "BUILD_SET" || n == "SET_ADD" || n == "SET_UPDATE") return "set (" + n + ")";
+    if (n == "DICT_MERGE") return "** arguments (" + n + ")";
     if (n == "MAKE_CELL" || n == "COPY_FREE_VARS" || starts("LOAD_DEREF") || starts("STORE_DEREF") || n == "LOAD_CLOSURE" ||
         n == "DELETE_DEREF" || n == "LOAD_FROM_DICT_OR_DEREF") {
       return "closure (" + n + ")";

@@ -119,4 +119,19 @@ int64_t np_to_int(const PV *v, const char *what);     /* int() */
 int np_abs(PV *dst, const PV *v);                     /* abs(); 0 when v is not numpy's */
 int np_round(PV *dst, const PV *v, const PV *ndigits); /* round(); 0 when v is not numpy's */
 
+/* pyobj.c */
+int64_t obj_len(const PV *v);                         /* a dict or a dict view */
+void obj_item(const PV *v, int64_t i, PV *dst);
+void obj_repr(Sb *b, const PV *v);
+int obj_equal(const PV *a, const PV *b);              /* two dicts, or two views of the same kind */
+int obj_getitem(PV *dst, const PV *obj, const PV *key);          /* 0: obj is no dict */
+int obj_setitem(const PV *obj, const PV *key, const PV *value);  /* 0: obj is no dict */
+int obj_has_method(const PV *obj, const char *name);
+void obj_call_method(PV *dst, const char *name, const PV *self, const Args *a);
+void obj_str_mod(PV *dst, const PV *fmt, const PV *args);   /* str % args */
+void obj_sort(PV *items, int64_t n, int reverse);
+int obj_builtin(const char *name);                    /* -1: no such builtin */
+const char *obj_builtin_name(int k);
+void obj_call_builtin(PV *dst, int k, const Args *a);
+
 #endif /* NFCXX_CPYTHON_PYRT_INT_H */

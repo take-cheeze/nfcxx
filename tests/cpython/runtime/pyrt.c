@@ -101,6 +101,11 @@ const char *pyrt_type_name(const PV *v) {
     case PV_DTYPE: return v->b ? "numpy.dtype" : "type";
     case PV_ELLIPSIS: return "ellipsis";
     case PV_SEQITER: return "iterator";
+    case PV_DICT: return "dict";
+    case PV_DICTVIEW: {
+      static const char *const n[] = {"dict_keys", "dict_values", "dict_items"};
+      return n[v->b];
+    }
     case PV_NPSCALAR: {
       static const char *const n[] = {"numpy.bool", "numpy.int64", "numpy.float64"};
       return (v->b >= 0 && v->b < 3) ? n[v->b] : "numpy.generic";
@@ -335,7 +340,11 @@ void pyrt_repr_of(Sb *b, const PV *v) {
       return;
     case PV_ELLIPSIS: sb_puts(b, "Ellipsis"); return;
     case PV_FUNC: sb_puts(b, "<function>"); return;
-    case PV_BUILTIN: sb_printf(b, "<built-in function %s>", builtin_names[v->a]); return;
+    case PV_BUILTIN:
+      sb_printf(b, "<built-in function %s>", v->a < NBUILTINS ? builtin_names[v->a] : obj_builtin_name((int)(v->a - NBUILTINS)));
+      return;
+    case PV_DICT:
+    case PV_DICTVIEW: obj_repr(b, v); return;
     case PV_MODULE: sb_printf(b, "<module '%s'>", v->a == PYMOD_NUMPY ? "numpy" : "numpy.linalg"); return;
     case PV_BOUND: sb_puts(b, "<bound method>"); return;
     case PV_SEQITER: sb_puts(b, "<iterator>"); return;
@@ -386,6 +395,8 @@ static int truth(const PV *v) {
     case PV_STR: return ((const PyStr *)ptr_of(v))->len != 0;
     case PV_LIST: return ((const PyList *)ptr_of(v))->len != 0;
     case PV_TUPLE: return ((const PyTuple *)ptr_of(v))->len != 0;
+    case PV_DICT:
+    case PV_DICTVIEW: return obj_len(v) != 0;
     case PV_NDARRAY:
     case PV_NPSCALAR: return np_truth(v);
     default: return 1;   /* functions, iterators, modules ... are true */
@@ -412,6 +423,8 @@ int pyrt_equal(const PV *a, const PV *b) {
   switch (a->tag) {
     case PV_NONE:
     case PV_ELLIPSIS: return 1;
+    case PV_DICT: return obj_equal(a, b);
+    case PV_DICTVIEW: return a->b == b->b && obj_equal(a, b);
     case PV_STR: {
       const PyStr *x = ptr_of(a), *y = ptr_of(b);
       return x->len == y->len && memcmp(x->s, y->s, (size_t)x->len) == 0;
@@ -643,6 +656,10 @@ void pyrt_binop(long opl, PV *dst, PV *a, PV *b) {
     seq_repeat(dst, is_intlike(b) ? a : b, is_intlike(b) ? b->a : a->a);
     return;
   }
+  if (op == 6 && a->tag == PV_STR) {
+    obj_str_mod(dst, a, b);
+    return;
+  }
   if (op == 0 && a->tag == PV_STR && b->tag == PV_STR) {
     const PyStr *x = ptr_of(a), *y = ptr_of(b);
     PyStr *p = pyrt_alloc(sizeof(PyStr) + (size_t)(x->len + y->len) + 1);
@@ -814,6 +831,8 @@ int64_t pyrt_seq_len(const PV *v) {
     case PV_ITER: return range_len(v);
     case PV_STR: return str_chars(ptr_of(v));
     case PV_NDARRAY: return np_len(v);
+    case PV_DICT:
+    case PV_DICTVIEW: return obj_len(v);
     default: pyrt_raise("TypeError", "'%s' object is not iterable", pyrt_type_name(v));
   }
 }
@@ -835,6 +854,8 @@ void pyrt_seq_item(const PV *v, int64_t i, PV *dst) {
       return;
     }
     case PV_NDARRAY: np_item(v, i, dst); return;
+    case PV_DICT:
+    case PV_DICTVIEW: obj_item(v, i, dst); return;
     default: pyrt_raise("TypeError", "'%s' object is not iterable", pyrt_type_name(v));
   }
 }
@@ -1099,6 +1120,7 @@ void pyrt_getitem(PV *dst, PV *obj, PV *key) {
     pyrt_seq_item(&o, seq_index(&o, &k, len), dst);
     return;
   }
+  if (obj_getitem(dst, &o, &k)) return;
   pyrt_raise("TypeError", "'%s' object is not subscriptable", pyrt_type_name(&o));
 }
 
@@ -1131,6 +1153,7 @@ void pyrt_setitem(PV *obj, PV *key, PV *value) {
     l->items[seq_index(&o, &k, l->len)] = v;
     return;
   }
+  if (obj_setitem(&o, &k, &v)) return;
   pyrt_raise("TypeError", "'%s' object does not support item assignment", pyrt_type_name(&o));
 }
 
@@ -1239,7 +1262,7 @@ static void builtin_minmax(PV *dst, const Args *a, int want_max) {
 }
 
 static void call_builtin(PV *dst, int64_t id, const Args *a) {
-  const char *fname = builtin_names[id];
+  const char *fname = id < NBUILTINS ? builtin_names[id] : obj_builtin_name((int)(id - NBUILTINS));
   switch (id) {
     case 0:
       builtin_print(a);
@@ -1254,7 +1277,7 @@ static void call_builtin(PV *dst, int64_t id, const Args *a) {
         set_int(dst, n);
         return;
       }
-      if (!pyrt_is_seq(v) && v->tag != PV_STR && v->tag != PV_ITER) {
+      if (!pyrt_is_seq(v) && v->tag != PV_STR && v->tag != PV_ITER && v->tag != PV_DICT && v->tag != PV_DICTVIEW) {
         pyrt_raise("TypeError", "object of type '%s' has no len()", pyrt_type_name(v));
       }
       set_int(dst, pyrt_seq_len(v));
@@ -1454,13 +1477,14 @@ static void call_builtin(PV *dst, int64_t id, const Args *a) {
       set_list(dst, l);
       return;
     }
-    default: pyrt_raise("SystemError", "unknown builtin");
+    default: obj_call_builtin(dst, (int)(id - NBUILTINS), a); return;
   }
 }
 
 static int list_method_index(const char *name) {
-  static const char *const names[] = {"append", "pop", "extend", "copy"};
-  for (int k = 0; k < 4; ++k) {
+  static const char *const names[] = {"append", "pop", "extend", "copy", "sort", "reverse", "insert", "index", "count",
+                                      "remove"};
+  for (int k = 0; k < 10; ++k) {
     if (!strcmp(names[k], name)) return k;
   }
   return -1;
@@ -1468,8 +1492,71 @@ static int list_method_index(const char *name) {
 
 static void call_list_method(PV *dst, const char *name, const PV *self, const Args *a) {
   PyList *l = ptr_of(self);
+  int k = list_method_index(name);
+  if (k == 4) {   /* sort(*, key=None, reverse=False) */
+    static const char *const names[] = {"key", "reverse"};
+    PV *p[2];
+    if (a->npos) pyrt_raise("TypeError", "sort() takes no positional arguments");
+    bind_args("sort", a, names, 2, 0, p);
+    if (p[0] && p[0]->tag != PV_NONE) pyrt_raise("RuntimeError", "sort() with a key function is not lowered yet");
+    obj_sort(l->items, l->len, p[1] ? truth(p[1]) : 0);
+    set_none(dst);
+    return;
+  }
   no_kwargs(name, a);
-  switch (list_method_index(name)) {
+  switch (k) {
+    case 5:
+      if (a->npos) pyrt_raise("TypeError", "list.reverse() takes no arguments (%ld given)", a->npos);
+      for (int64_t i = 0; i < l->len / 2; ++i) {
+        PV t = l->items[i];
+        l->items[i] = l->items[l->len - 1 - i];
+        l->items[l->len - 1 - i] = t;
+      }
+      set_none(dst);
+      return;
+    case 6: {
+      if (a->npos != 2) pyrt_raise("TypeError", "insert expected 2 arguments, got %ld", a->npos);
+      int64_t i = pyrt_index(&a->pos[0]);
+      if (i < 0) i += l->len;
+      if (i < 0) i = 0;
+      if (i > l->len) i = l->len;
+      PV v = a->pos[1];
+      list_append(l, &v);
+      memmove(l->items + i + 1, l->items + i, (size_t)(l->len - 1 - i) * sizeof(PV));
+      l->items[i] = v;
+      set_none(dst);
+      return;
+    }
+    case 7:
+    case 8:
+    case 9: {
+      if (a->npos != 1) pyrt_raise("TypeError", "%s expected 1 argument, got %ld", name, a->npos);
+      int64_t cnt = 0;
+      for (int64_t i = 0; i < l->len; ++i) {
+        if (!pyrt_equal(&l->items[i], &a->pos[0])) continue;
+        if (k == 7) {
+          set_int(dst, i);
+          return;
+        }
+        if (k == 9) {
+          memmove(l->items + i, l->items + i + 1, (size_t)(l->len - i - 1) * sizeof(PV));
+          --l->len;
+          set_none(dst);
+          return;
+        }
+        ++cnt;
+      }
+      if (k == 8) {
+        set_int(dst, cnt);
+        return;
+      }
+      if (k == 7) {
+        Sb b = {0};
+        pyrt_repr_of(&b, &a->pos[0]);
+        pyrt_raise("ValueError", "%s is not in list", b.p);
+      }
+      pyrt_raise("ValueError", "list.remove(x): x not in list");
+    }
     case 0:
       if (a->npos != 1) pyrt_raise("TypeError", "list.append() takes exactly one argument (%ld given)", a->npos);
       list_append(l, &a->pos[0]);
@@ -1506,11 +1593,13 @@ static void call_list_method(PV *dst, const char *name, const PV *self, const Ar
 
 static int has_method(const PV *obj, const char *name) {
   if (obj->tag == PV_LIST) return list_method_index(name) >= 0;
+  if (obj->tag == PV_STR || obj->tag == PV_DICT) return obj_has_method(obj, name);
   return np_has_method(obj, name);
 }
 
 static void call_method(PV *dst, const char *name, const PV *self, const Args *a) {
   if (self->tag == PV_LIST) call_list_method(dst, name, self, a);
+  else if (self->tag == PV_STR || self->tag == PV_DICT) obj_call_method(dst, name, self, a);
   else np_call_method(dst, name, self, a);
 }
 
@@ -1622,6 +1711,13 @@ void pyrt_builtin(PV *dst, const char *name) {
       dst->b = dst->c = 0;
       return;
     }
+  }
+  int k = obj_builtin(name);
+  if (k >= 0) {
+    dst->tag = PV_BUILTIN;
+    dst->a = NBUILTINS + k;
+    dst->b = dst->c = 0;
+    return;
   }
   pyrt_raise("NameError", "name '%s' is not defined", name);
 }

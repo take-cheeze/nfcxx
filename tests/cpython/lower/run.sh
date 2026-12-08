@@ -35,6 +35,7 @@ c++ -std=c++17 -Wall -Wextra -o "$work/lower" "$src/cpy_marshal.cpp" "$src/cpy_l
   "$src/cpy_lower_main.cpp" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/pyrt.o" "$dir/runtime/pyrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/pynp.o" "$dir/runtime/pynp.c" || exit 1
+cc -std=c99 -Wall -Wextra -c -o "$work/pyobj.o" "$dir/runtime/pyobj.c" || exit 1
 cc -std=c99 -Wall -Wextra -c -o "$work/driver.o" "$dir/runtime/driver.c" || exit 1
 
 # compile FILE.py to FILE.pyc (CPython 3.13, timestamp-based, the default)
@@ -49,7 +50,7 @@ build() {
   "$root/scripts/mrb.rb" "$root/scripts/pathb-qbe-emit.rb" "$work/$base.ir" > "$work/$base.ssa" 2> "$work/$base.err" \
     || { echo "emitter: $(cat "$work/$base.err")"; return 1; }
   "$root/build/qbe/qbe" "$work/$base.ssa" > "$work/$base.s" 2> "$work/$base.err" || { echo "qbe: $(cat "$work/$base.err")"; return 1; }
-  cc -o "$work/$base.bin" "$work/$base.s" "$work/pyrt.o" "$work/pynp.o" "$work/driver.o" -lm || { echo "link"; return 1; }
+  cc -o "$work/$base.bin" "$work/$base.s" "$work/pyrt.o" "$work/pynp.o" "$work/pyobj.o" "$work/driver.o" -lm || { echo "link"; return 1; }
 }
 
 fail=0
