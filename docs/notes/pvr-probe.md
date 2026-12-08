@@ -196,6 +196,7 @@ The cost of each kick (0.25–0.9 ms of firmware start-up measured) is studied i
 | `gles_probe.c` | OpenGL ES 3.0 + EGL; six tests (below) |
 | `vk_probe.c`, `shaders/*.comp`, `shaders/*.spv.h` | Vulkan 1.0 compute: device features, submit blocking, compute dot. The SPIR-V headers are generated and committed, so a board needs no shader compiler |
 | `vk_peak.c`, `shaders/peak.comp`, `gen_peak.sh` | Vulkan peak ALU (fp32, mediump, fp16, int32/16/8, packed 8-bit dot) and memory bandwidth (D). `gen_peak.sh` builds its SPIR-V at build time, so it needs `glslangValidator` on the build host |
+| `cl_peak.c` | OpenCL peak ALU with the 8-bit dot built-ins, loading the driver with `dlopen` (D7). `-dump` saves the program binaries |
 | `gles_peak.c` | GLES 3.2 fragment-shader peak ALU, highp against mediump, with `-c` chains and `-u` unroll (D) |
 | `Makefile` | `make` builds `gles_probe` and `vk_probe` into `build/pvr-probe/`; `make peak` builds the two peak probes; `make spv` regenerates the committed SPIR-V |
 
@@ -427,6 +428,43 @@ The draws here are short (about 0.1 ms), so these are the latencies of small kic
 - **Keep about 10 FMA per byte loaded**, or the 5.6 GB/s memory bound dominates.
 - **Warm up before you time anything, and time on the CPU clock:** DVFS starts low, and Vulkan
   timestamps are off by 1008/500 here.
+
+### D7. OpenCL (`cl_peak`): the closed driver's third compiler
+
+Imagination's OpenCL is at `/vendor/lib64/libPVROCL.so`, and the adb shell user can load it with
+`dlopen` (Android has no ICD loader). It reports OpenCL 3.0, the driver `24.2@6643903`, a 1008 MHz
+maximum clock (matching D1), and `cl_khr_integer_dot_product`. Built with `make cl
+CL_INC=-I/path/to/OpenCL-Headers`; it needs no OpenCL library at link time.
+
+- **The capabilities are 0x3** (packed and unpacked 4×8 inputs), but **every `*_accelerated`
+  property, 8-bit and 4×8-bit packed, is 0**: the same answer as Vulkan.
+
+| Kernel (4 chains × 8 unrolled, 262144 work-items) | G MAC/s |
+|---|---|
+| `dot_4x8packed_uu_uint` + add | 9.5 |
+| `dot_acc_sat_4x8packed_uu_uint` | 9.5 |
+| `dot(uchar4, uchar4)` + add | 9.5 |
+| byte dot written out by hand | 9.5 |
+| `uchar16` / `ushort8` / `uint4` multiply-add (`x*x + c`) | 16.1 / 16.1 / 16.0 |
+| `mad_sat` on `uchar16` | 16.1 |
+| fp32 `fma` (`float4`) | 28.3 |
+| `half8` multiply-add | 33.6 |
+
+- **All four dot forms run at the same speed**, so they compile to the same emulation. `libusc.so`, the
+  compiler back end shared by the three APIs, has `imad8`/`umad8` opcodes (its strings), but nothing
+  measured here selects them.
+- **No 8- or 16-bit SIMD for integers either:** byte and short vectors run at 16 lanes a clock, the
+  int32 rate.
+- **Measuring integer throughput in OpenCL needs non-affine chains.** With `x = x*m + c` and a uniform
+  `m`, the LLVM front end composes the unrolled steps into one multiply-add, since wrap-around integer
+  arithmetic is affine. The first run reported 118–127 G MAC/s that way. `cl_peak` therefore squares
+  (`x*x + c`). Vulkan's compiler doesn't do this composition, so `vk_peak`'s figures stand.
+- `half8` in OpenCL reaches 33.6 G/s against 54 for Vulkan `mediump`: the OpenCL compiler pairs fewer
+  fp16 operations.
+
+To see `int8_16` at its own rate, the instruction would have to be written into a compiled binary. A
+program binary (`cl_peak -dump DIR`) holds the LLVM bitcode, then a `usc64` build group with the
+compiled code.
 
 ## Caveats
 
