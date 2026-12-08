@@ -56,6 +56,66 @@ static void php_curl_defaults(PHPCurl *c) {
   curl_easy_setopt(c->easy, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 }
 
+static void php_curl_version(PV *out) {
+  const curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+  if (!v) {
+    set_bool(out, 0);
+    return;
+  }
+  PArr *info = new_arr(16), *protocols = new_arr(2);
+  set_long(arr_set_cstr(info, "version_number"), v->version_num);
+  set_long(arr_set_cstr(info, "age"), v->age);
+  set_long(arr_set_cstr(info, "features"), v->features);
+  set_long(arr_set_cstr(info, "ssl_version_number"), 0);
+  set_pstr(arr_set_cstr(info, "version"), cstr(v->version));
+  set_pstr(arr_set_cstr(info, "host"), cstr(v->host));
+  set_pstr(arr_set_cstr(info, "ssl_version"), cstr(v->ssl_version ? v->ssl_version : ""));
+  set_pstr(arr_set_cstr(info, "libz_version"), cstr(v->libz_version ? v->libz_version : ""));
+  for (const char *const *p = v->protocols; p && *p; p++) {
+    if (!strcmp(*p, "http") || !strcmp(*p, "https")) set_pstr(arr_append(protocols), cstr(*p));
+  }
+  set_parr(arr_set_cstr(info, "protocols"), protocols);
+  set_pstr(arr_set_cstr(info, "ares"), cstr(v->ares ? v->ares : ""));
+  set_long(arr_set_cstr(info, "ares_num"), v->ares_num);
+  set_pstr(arr_set_cstr(info, "libidn"), cstr(v->libidn ? v->libidn : ""));
+  set_long(arr_set_cstr(info, "iconv_ver_num"), v->iconv_ver_num);
+  set_pstr(arr_set_cstr(info, "libssh_version"), cstr(v->libssh_version ? v->libssh_version : ""));
+  set_long(arr_set_cstr(info, "brotli_ver_num"), v->brotli_ver_num);
+  set_pstr(arr_set_cstr(info, "brotli_version"), cstr(v->brotli_version ? v->brotli_version : ""));
+  set_parr(out, info);
+}
+
+/* These PHP option IDs survive libcurl's deprecation of the bitmask API. */
+enum { PHP_CURL_PROTOCOLS_MASK = 181, PHP_CURL_REDIR_PROTOCOLS_MASK = 182 };
+
+/* Translate both PHP protocol option forms without broadening the HTTP(S) transport. */
+static CURLcode php_curl_protocols(PHPCurl *c, int64_t option, const PV *value) {
+  int64_t mask = 0;
+  if (option == CURLOPT_PROTOCOLS_STR || option == CURLOPT_REDIR_PROTOCOLS_STR) {
+    const PStr *list = to_str(value);
+    if (memchr(list->s, 0, list->len))
+      fatalf("ValueError", "curl_setopt(): Argument #3 ($value) must not contain any null bytes");
+    const char *end = list->s + list->len;
+    for (const char *p = list->s; p < end;) {
+      const char *comma = memchr(p, ',', (size_t)(end - p));
+      const char *next = comma ? comma : end;
+      if (next - p == 4 && !strncasecmp(p, "http", 4)) mask |= CURLPROTO_HTTP;
+      else if (next - p == 5 && !strncasecmp(p, "https", 5)) mask |= CURLPROTO_HTTPS;
+      else return CURLE_UNSUPPORTED_PROTOCOL;
+      if (comma && comma + 1 == end) return CURLE_UNSUPPORTED_PROTOCOL;
+      p = comma ? comma + 1 : end;
+    }
+  } else {
+    mask = get_long(value);
+  }
+  if (!mask || (mask & ~(int64_t)(CURLPROTO_HTTP | CURLPROTO_HTTPS))) return CURLE_UNSUPPORTED_PROTOCOL;
+  const char *allowed = mask == (CURLPROTO_HTTP | CURLPROTO_HTTPS) ? "http,https"
+                        : mask == CURLPROTO_HTTP ? "http" : "https";
+  CURLoption target = option == CURLOPT_PROTOCOLS_STR || option == PHP_CURL_PROTOCOLS_MASK
+                      ? CURLOPT_PROTOCOLS_STR : CURLOPT_REDIR_PROTOCOLS_STR;
+  return curl_easy_setopt(c->easy, target, allowed);
+}
+
 static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
   switch (option) {
     case 19913: /* CURLOPT_RETURNTRANSFER is specific to PHP. */
@@ -69,6 +129,11 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
       c->write_callback = pv_copy(value);
       c->return_transfer = 0;
       return CURLE_OK;
+    case PHP_CURL_PROTOCOLS_MASK:
+    case PHP_CURL_REDIR_PROTOCOLS_MASK:
+    case CURLOPT_PROTOCOLS_STR:
+    case CURLOPT_REDIR_PROTOCOLS_STR:
+      return php_curl_protocols(c, option, value);
     case CURLOPT_URL:
     case CURLOPT_CUSTOMREQUEST:
     case CURLOPT_USERAGENT:
@@ -98,6 +163,7 @@ static CURLcode php_curl_option(PHPCurl *c, int64_t option, const PV *value) {
     case CURLOPT_FOLLOWLOCATION:
     case CURLOPT_FAILONERROR:
     case CURLOPT_SSL_VERIFYPEER:
+    case CURLOPT_NOSIGNAL:
     case CURLOPT_VERBOSE:
       return curl_easy_setopt(c->easy, (CURLoption)option, (long)phprt_truthy(value));
     case CURLOPT_POSTFIELDS: {
@@ -154,6 +220,7 @@ static int php_curl_info(PHPCurl *c, int64_t option, PV *out) {
       set_long(out, value);
       return 1;
     }
+    case CURLINFO_APPCONNECT_TIME:
     case CURLINFO_TOTAL_TIME: {
       double value;
       if (curl_easy_getinfo(c->easy, (CURLINFO)option, &value) != CURLE_OK) return 0;
@@ -166,6 +233,10 @@ static int php_curl_info(PHPCurl *c, int64_t option, PV *out) {
 
 static int curl_builtin(PV *r, PV *args, int nargs) {
   const char *op = to_str(deref(&args[0]))->s;
+  if (!strcmp(op, "version")) {
+    php_curl_version(r);
+    return 1;
+  }
   if (!strcmp(op, "init")) {
     CURL *easy = curl_easy_init();
     if (!easy) {

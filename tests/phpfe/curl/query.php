@@ -1,6 +1,9 @@
 <?php
 $base = $argv[1];
 $ca = $argv[2];
+$version = curl_version();
+var_dump(is_int($version['version_number']), $version['version'] !== '',
+    ($version['features'] & CURL_VERSION_SSL) !== 0, in_array('https', $version['protocols'], true));
 $handle = curl_init($base . '/redirect');
 var_dump($handle instanceof CurlHandle, extension_loaded('curl'));
 curl_setopt_array($handle, [
@@ -9,9 +12,12 @@ curl_setopt_array($handle, [
     CURLOPT_FOLLOWLOCATION => true,
     CURLOPT_PROXY => '',
     CURLOPT_TIMEOUT => 5,
+    CURLOPT_PROTOCOLS_STR => 'HTTPS',
+    CURLOPT_NOSIGNAL => true,
 ]);
 var_dump(curl_exec($handle));
 var_dump(curl_getinfo($handle, CURLINFO_HTTP_CODE), curl_getinfo($handle, CURLINFO_REDIRECT_COUNT));
+var_dump(curl_getinfo($handle, CURLINFO_APPCONNECT_TIME) > 0);
 $info = curl_getinfo($handle);
 var_dump($info['content_type'], str_ends_with($info['url'], '/data'), curl_errno($handle), curl_error($handle));
 curl_setopt_array($handle, [
@@ -73,3 +79,13 @@ curl_setopt_array($callbacks, [
 ]);
 $statuses = [];
 var_dump(curl_exec($callbacks), $statuses, curl_errno($callbacks));
+curl_setopt_array($callbacks, [
+    CURLOPT_URL => $base . '/redirect',
+    CURLOPT_FOLLOWLOCATION => true,
+    CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP,
+]);
+var_dump(curl_exec($callbacks), curl_errno($callbacks) === CURLE_UNSUPPORTED_PROTOCOL);
+curl_setopt($callbacks, CURLOPT_REDIR_PROTOCOLS_STR, 'https');
+var_dump(curl_exec($callbacks));
+curl_setopt($callbacks, CURLOPT_PROTOCOLS, CURLPROTO_HTTP);
+var_dump(curl_exec($callbacks), curl_errno($callbacks) === CURLE_UNSUPPORTED_PROTOCOL);

@@ -40,6 +40,7 @@ final class CurlHandle {
 }
 
 function curl_init(?string $url = null): CurlHandle|false { return CurlHandle::open($url); }
+function curl_version(): array|false { return __phprt_curl('version'); }
 function curl_setopt(CurlHandle $handle, int $option, mixed $value): bool { return $handle->option($option, $value); }
 function curl_setopt_array(CurlHandle $handle, array $options): bool {
     foreach ($options as $option => $value) {
