@@ -11,9 +11,16 @@ Census of standalone op compiles on Intel NPU 5020 (OpenVINO 2026.4). Each op wa
 | Op | Class | Shape used |
 |---|---|---|
 | Add, Sub, MaxPool, AveragePool, GlobalAveragePool, ReduceMean, Resize (nearest), ConvTranspose | DPU-only | 1x64x28x28 (typical) |
-| Relu, LeakyRelu, Clip, Softmax, MatMul | mixed | 1x64x28x28, 1x1000, 1x512 |
+| Relu, LeakyRelu, Clip, MatMul | DPU-only (corrected, see below) | 1x64x28x28, 1x512 |
+| Softmax | SHAVE-only (corrected, see below) | 1x1000 |
 | Sigmoid, Tanh, Mul, Concat, Pad | SHAVE-only | 1x64x28x28 |
 | Transpose, Reshape | no-compute | 1x64x28x28 |
+
+Correction: the first pass classed Relu, LeakyRelu, Clip, Softmax and MatMul as "mixed" from section names alone.
+Counting the entries in each section changes that. At 1x64x28x28, Relu, LeakyRelu, Clip, a Relu after a conv, and
+MatMul (512 to 256) compile to DPU entries only, with no SHAVE code. Softmax (1x1000) is SHAVE only: 18 KB of SHAVE
+code and no DPU entries. The split depends on the shape: Relu at 1x64x112x112 has 9 DPU entries plus 832 bytes of
+SHAVE code.
 
 Caveats:
 - One shape per op. A SHAVE-only op may run on the DPU at other shapes or with fusion; this was not tested.
