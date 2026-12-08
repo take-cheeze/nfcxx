@@ -2,10 +2,11 @@
 # frozen_string_literal: true
 
 # FIXNUM_GUARD_BOUNDS (tools/bc2cpp/codegen_fixnum_guard_bounds.rb): an ADDI/SUBI/ADDILV/SUBILV whose operand a compare
-# bounds on every path drops the overflow arm of its Fixnum tier.
+# bounds on every path drops the overflow arm of its Fixnum tier. FIXNUM_INTERVAL_FITS
+# (tools/bc2cpp/codegen_fixnum_interval_fits.rb): so does a + - * whose operands have intervals that fit.
 #
 #   preprocessor (needs g++)
-#     - bc2cpp_fixnum_add_fits/sub_fits give the exact sum at the Fixnum edges, tagged and untagged, on a 64-bit word
+#     - bc2cpp_fixnum_add_fits/sub_fits/mul_fits give the exact result at the Fixnum edges, tagged and untagged, on a 64-bit word
 #       and on a 32-bit word with MRB_INT32 (run with g++ -m32, else compiled only with clang++'s i386 target).
 #   generated code (needs a host mrbc)
 #     - loops bounded by a literal, a constant expression, a local or ivar Array's size, a flipped or negated compare,
@@ -13,6 +14,8 @@
 #     - a bound that is a parameter, `<=` a size, a literal too close to FIXNUM_MAX for the step, a write between the
 #       compare and the add, and a path that skips the compare keep the overflow arm;
 #     - BC2CPP_FIXNUM_GUARD_BOUNDS=0 keeps every overflow arm.
+#     - constant and literal operands (one value or a join of several) whose interval fits take the fits tier; a
+#       product past FIXNUM_MAX and a parameter operand keep the overflow arm; BC2CPP_FIXNUM_INTERVAL_FITS=0 keeps them.
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
 #     - interpreted and compiled runs print the same at the 31-bit Fixnum edges, on the 64-bit build and, with
 #       BC2CPP_MRUBY_FULL32 + BC2CPP_MRBC32, on a 32-bit mrb_int one (31-bit Fixnums, the Wio/Emscripten width), and
@@ -64,6 +67,12 @@ if Bc2cppFixtureRuntime.compiler?
         eq(bc2cpp_fixnum_sub_fits(mrb_fixnum_value(MRB_FIXNUM_MIN + 1), one), MRB_FIXNUM_MIN);
         eq(bc2cpp_fixnum_sub_fits(mrb_fixnum_value(MRB_FIXNUM_MAX), two), MRB_FIXNUM_MAX - 2);
         eq(bc2cpp_fixnum_sub_fits(mrb_fixnum_value(0), one), -1);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(MRB_FIXNUM_MAX), one), MRB_FIXNUM_MAX);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(MRB_FIXNUM_MIN), one), MRB_FIXNUM_MIN);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(MRB_FIXNUM_MIN / 2), two), MRB_FIXNUM_MIN);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(-1), mrb_fixnum_value(MRB_FIXNUM_MAX)), -MRB_FIXNUM_MAX);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(-3), mrb_fixnum_value(-5)), 15);
+        eq(bc2cpp_fixnum_mul_fits(mrb_fixnum_value(0), mrb_fixnum_value(MRB_FIXNUM_MAX)), 0);
         printf("tagged=%d bad=%d\\n", BC2CPP_TAGGED_FIXNUM, bad);
         return bad;
       }
@@ -163,11 +172,26 @@ SRC = <<~'RUBY'
     # a path that skips the compare
     def skip(i, c); if c; return i unless i < 10; end; i + 1; end
   end
+  class GbIv
+    W = 24
+    H = W * 10
+    # constant operands
+    def cm; W * 3 + H - 7; end
+    # a join of literals, as a register pair and as immediates
+    def jn(c); x = c ? 5 : 7; [x * 1000, x - 9, x + 2]; end
+    # -- the overflow arm stays below
+    # a product past FIXNUM_MAX
+    def mx(c); x = c ? 5 : 1073741823; x * 2; end
+    # a parameter operand
+    def pm(a); a * 3; end
+  end
 RUBY
 
 FITS = %w[lit two cst down flip neg arr ivr].freeze
 KEEPS = %w[par lesz big wrt skip].freeze
-OWNERS = %w[GbOps].freeze
+OWNERS = %w[GbOps GbIv].freeze
+IV_FITS = %w[cm jn].freeze
+IV_KEEPS = %w[mx pm].freeze
 
 def code_of(code, name)
   code.scan(/^(?:static )?mrb_value #{name}_impl\w*\(mrb_state\* M.*?(?=^(?:static )?mrb_value \w+\(mrb_state\* M|\z)/m).join
@@ -194,7 +218,29 @@ KEEPS.each do |name|
   check.call("#{name}: the step keeps its overflow arm", body.match?(checked) && !body.match?(fits))
 end
 check.call('the core loops (Array#reverse_each) take the fits tier', code_of(code, 'Array_reverse_each').match?(fits))
-check.call('BC2CPP_FIXNUM_GUARD_BOUNDS=0: no fits tier', !off_code.sub(TaggedFixnum::PRELUDE, '').match?(fits))
+# GbIv's constant operands take FIXNUM_INTERVAL_FITS's tier whatever this switch is.
+check.call('BC2CPP_FIXNUM_GUARD_BOUNDS=0: no fits tier',
+           (FITS + KEEPS).none? { |name| code_of(off_code, "GbOps_#{name}").match?(fits) } &&
+             !code_of(off_code, 'Array_reverse_each').match?(fits))
+any_fits = /bc2cpp_fixnum_(?:add|sub|mul)_fits\(/
+any_checked = /bc2cpp_fixnum_(?:add|sub|mul)\(/
+IV_FITS.each do |name|
+  body = code_of(code, "GbIv_#{name}")
+  check.call("#{name}: every + - * takes the fits tier, with no overflow arm",
+             body.scan(any_fits).size == 3 && !body.match?(any_checked))
+end
+IV_KEEPS.each do |name|
+  body = code_of(code, "GbIv_#{name}")
+  check.call("#{name}: the product keeps its overflow arm", body.match?(/bc2cpp_fixnum_mul\(/) && !body.match?(any_fits))
+end
+saved = ENV.fetch('BC2CPP_FIXNUM_INTERVAL_FITS', nil)
+ENV['BC2CPP_FIXNUM_INTERVAL_FITS'] = '0'
+dirs['iv-off'] = Dir.mktmpdir('bc2cpp-gb-iv-off')
+iv_off, = Bc2cppFixtureRuntime.generate(SRC, dirs['iv-off'], core: true, only_owners: OWNERS)
+saved ? ENV['BC2CPP_FIXNUM_INTERVAL_FITS'] = saved : ENV.delete('BC2CPP_FIXNUM_INTERVAL_FITS')
+check.call('BC2CPP_FIXNUM_INTERVAL_FITS=0: the constant operands keep their overflow arms',
+           IV_FITS.all? { |name| !code_of(iv_off, "GbIv_#{name}").match?(any_fits) } &&
+             !iv_off.sub(TaggedFixnum::PRELUDE, '').match?(/bc2cpp_fixnum_mul_fits\(/))
 check.call('no #error in the generated code', !code.include?('#error') && !off_code.include?('#error'))
 
 DRIVER = <<~'RUBY'
@@ -222,6 +268,11 @@ DRIVER = <<~'RUBY'
   show.call('big') { [t.big(fmax - 1), t.big(fmax - 4)] }
   show.call('wrt') { [t.wrt(0, fmax), t.wrt(0, 3)] }
   show.call('skip') { [t.skip(fmax, true), t.skip(fmax, false), t.skip(3, true)] }
+  v = GbIv.new
+  show.call('cm') { v.cm }
+  show.call('jn') { [v.jn(true), v.jn(false)] }
+  show.call('mx') { [v.mx(true), v.mx(false)] }
+  show.call('pm') { [v.pm(3), v.pm(fmax), v.pm(fmin), v.pm(0.5)] }
   puts 'end'
 RUBY
 
