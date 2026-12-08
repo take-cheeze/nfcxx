@@ -332,6 +332,8 @@ void mrbbc_keyend(const MV *kdict);
  * value). Keys are compared by their value for symbols, integers and strings, and by identity otherwise. */
 void mrbbc_hash_new(MV *dst, long cap);
 void mrbbc_hash_set(MV *hash, const MV *key, const MV *value);
+/* HASH in one call: tmp (a root) = a new hash of the n pairs at pairs (key, value), then dst = tmp; dst may be pairs[0]. */
+void mrbbc_hash_lit(MV *dst, MV *tmp, const MV *pairs, long n);
 /* HASHCAT (`**h`): the pairs of a hash set into hash; any other value is a TypeError. mrbbc_kw_flag is the keyword flag of a
  * `**h` call: 1 when the hash has a key, 2 when it is empty. */
 void mrbbc_hash_cat(MV *hash, const MV *src);
@@ -533,6 +535,8 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep);
 /* dst = a OP b. Anything the runtime does not implement for these operands is an error, never a wrong value. Never
  * returns on an error. dst may alias a or b. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b);
+/* mrbbc_binop(op, a, a, a + 1): the VM's R[a] = R[a] OP R[a+1] */
+void mrbbc_binop_at(int op, MV *a);
 
 /* dst = an Integer/nil bounded Range; endpoints remain traced even when dst aliases first or last. */
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
@@ -557,6 +561,8 @@ void mrbbc_ary_new(MV *dst, long cap);
 
 /* ary.push(v). ary is an array register. */
 void mrbbc_ary_push(MV *ary, const MV *v);
+/* ARRAY in one call: tmp (a root) = a new array of the n values at src, then dst = tmp; dst may be in src. */
+void mrbbc_ary_lit(MV *dst, MV *tmp, const MV *src, long n);
 
 /* Splats (vm.c's mrb_ary_splat, see mrbrt.c): dst = splat(v); ARYCAT appends splat(src) to dst (or takes it when dst is nil).
  * A splat call's arguments are the elements of an array: mrbbc_splat_argv gives a vector of self and those elements (its count
@@ -576,6 +582,8 @@ long mrbbc_ary_len(const MV *ary);
 
 /* dst = recv[idx] (GETIDX). dst may alias recv. */
 void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx);
+/* mrbbc_getidx(a, a, a + 1): GETIDX's R[a] = R[a][R[a+1]] */
+void mrbbc_getidx_at(MV *a);
 
 /* dst = recv[0] (GETIDX0). dst may alias recv. */
 void mrbbc_getidx0(MV *dst, const MV *recv);
