@@ -70,7 +70,7 @@ class CodeGen
     return false if fallback.include?('NUMERIC_OPERAND_PROOF')
     return true if ENV['BC2CPP_HEAP_INTEGER_SLOW'] == '0'
 
-    lines = fallback.lines.map(&:strip).reject(&:empty?)
+    lines = fallback.lines.map(&:strip).reject { |l| l.empty? || l.start_with?('//') }
     key = NUMERIC_SLOW_KEYS.fetch(name)
     !(lines.size == 1 && lines.first.match?(/\Ar#{dest} = bc2cpp_slow_#{key}(?:_f)?\(M, r#{dest}, [^;]+\);\z/))
   end

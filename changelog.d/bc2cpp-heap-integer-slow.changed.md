@@ -1,0 +1,1 @@
+- bc2cpp: `+`, `-` and `*` on operands the compiler cannot type no longer carry their own heap-Integer arm (`mrb_num_add` and its siblings) when their fallback is the operator's slow-path helper. That helper's first arm already computes any Integer pair the way the VM does (HEAP_INTEGER_SLOW). `BC2CPP_HEAP_INTEGER_SLOW=0` keeps the arm.
