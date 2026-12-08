@@ -8328,15 +8328,21 @@ static unsigned long utf8_codepoint(const char *p, long len) {
   return u[0];
 }
 
-static void str_encode_buf(Buf *out, const MV *recv, unsigned char to, int inv, int undef) {
-  unsigned char from = str_of(recv)->enc;
+static void str_encode_buf(Buf *out, const MV *recv, unsigned char from, unsigned char to, int inv, int undef) {
   const char *p = str_of(recv)->p;
   long n = str_of(recv)->len, i = 0;
   MV scrubbed = nil_value(), nilv = nil_value();
   if (from == to) {
     if (from == MRBBC_ENC_UTF8 && inv) {
       /* the same encoding: its invalid sequences are replaced, one U+FFFD per maximal subpart */
-      mrbbc_str_scrub(&scrubbed, recv, &nilv, 0);
+      MV view = *recv;
+      int mark = 0;
+      if (str_of(recv)->enc != MRBBC_ENC_UTF8) {
+        view = new_str_enc(MRBBC_ENC_UTF8, p, n);
+        mark = gc_protect(&view);
+      }
+      mrbbc_str_scrub(&scrubbed, &view, &nilv, 0);
+      if (mark) gc_unprotect(mark);
       p = str_of(&scrubbed)->p;
       n = str_of(&scrubbed)->len;
     }
@@ -8423,16 +8429,17 @@ static void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc) {
 
 /* encode(to, **opts) and encode!(to, **opts): the converted copy, or the receiver rewritten in place (encode!). opts may be
  * NULL (no options). */
-void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang) {
+void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang) {
   Buf out = BUF_INIT;
-  unsigned char to;
+  unsigned char from, to;
   int inv, undef;
   if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
   if (bang) check_mutable(recv);
-  to = encoding_arg(arg);
+  to = (to_arg == NULL || tag_of(to_arg) == MRBBC_NIL) ? MRBBC_ENC_UTF8 : encoding_arg(to_arg);
+  from = (from_arg == NULL || tag_of(from_arg) == MRBBC_NIL) ? str_of(recv)->enc : encoding_arg(from_arg);
   inv = enc_replace_option(opts, "invalid");
   undef = enc_replace_option(opts, "undef");
-  str_encode_buf(&out, recv, to, inv, undef);
+  str_encode_buf(&out, recv, from, to, inv, undef);
   if (bang) {
     str_store(dst, (MV *)recv, &out, to);
   } else {
@@ -8440,6 +8447,10 @@ void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opt
     str_of(dst)->enc = to;
   }
   buf_release(&out);
+}
+
+void mrbbc_str_encode_opts(MV *dst, const MV *recv, const MV *arg, const MV *opts, int bang) {
+  mrbbc_str_encode2(dst, recv, arg, NULL, opts, bang);
 }
 
 /* scrub! (the replacement as scrub takes it): the receiver's invalid UTF-8 replaced in place; it gives the receiver */
@@ -14206,6 +14217,7 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
  * fsync, fileno and chmod act on it (fd_file_send). ---- */
 static const MStr *host_path_arg(const MV *v);
 static int64_t host_int_arg(const MV *v);
+static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, int which);
 typedef struct FdYield { MV roots[5]; long status; MV *home; } FdYield; /* block, argv (self, file), value, pending exit */
 
 static void fd_yield_body(void *data) {
@@ -14386,6 +14398,11 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     *dst = argv[0];
   } else if (strcmp(name, "sync=") == 0 && argc == 1) {
     *dst = argv[1];
+  } else if ((strcmp(name, "stat") == 0 || strcmp(name, "lstat") == 0) && argc == 0) {
+    MV p;
+    mrbbc_getiv(&p, &argv[0], "@path");
+    if (tag_of(&p) != MRBBC_STR) mrbbc_raise("IOError", "no path for stream");
+    file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
   } else {
     char msg[160];
     snprintf(msg, sizeof msg, "%s of a File open for writing is not lowered yet", name);
@@ -14451,6 +14468,13 @@ static void host_file_read(MV *dst, const MV *io, const MV *arg, const char *nam
   /* a File read whole is open for reading only */
   if ((strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0)) mrbbc_raise("IOError", "not opened for writing");
   mrbbc_getiv(&data, io, "file_data");
+  if ((strcmp(name, "stat") == 0 || strcmp(name, "lstat") == 0) && argc == 0) {
+    MV p;
+    mrbbc_getiv(&p, io, "@path");
+    if (tag_of(&p) != MRBBC_STR) mrbbc_raise("IOError", "no path for stream");
+    file_stat_of(dst, str_of(&p)->p, strcmp(name, "stat") == 0, name, 0);
+    return;
+  }
   if (strcmp(name, "readline") == 0 && argc == 0) {
     /* the next line (with its "\n"), the rest left to read; EOFError at the end */
     const MStr *s = str_of(&data);
@@ -18154,6 +18178,12 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       return;
     case MRBBC_M_CURRENT:
     case MRBBC_M_STAT:
+      if (tag_of(recv) == MRBBC_OBJ && (ivar_defined(recv, "file_fd") || ivar_defined(recv, "file_data"))) {
+        MV argv[1];
+        argv[0] = *recv;
+        mrbbc_host_send(dst, argv, 0, "stat");
+        return;
+      }
       sys_send0(dst, recv, m);
       return;
     case MRBBC_M_EACH_INDEX: {
