@@ -183,7 +183,9 @@ from `composer.json` and `vendor/composer/installed.json`:
 
 - **Required** (a refusal fails the build): every `*.php` of the project outside its vendor directory (`config.vendor-dir`;
   `.git` and `node_modules` are passed over), `vendor/autoload.php`, `vendor/composer/*.php`, and the files of every
-  installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`.
+  installed package's autoload paths (`psr-4`, `psr-0`, `classmap`, `files`) less its `exclude-from-classmap`. A file
+  of a package's `psr-4`, `psr-0` or `classmap` paths that php cannot parse is skipped instead: it is in a newer PHP's
+  syntax, which the package includes only behind a `PHP_VERSION_ID` test (symfony/polyfill-uuid's `bootstrap85.php`).
 - **Optional** (left out, named on stderr, when the front end refuses them): the packages' other `*.php` files, which
   their code includes by path (translation tables, Carbon's `lazy/`, resources), except those under a directory of
   tests, fixtures, docs, examples or benchmarks, which are not compiled at all.
@@ -199,6 +201,17 @@ against the project where it was built (data files, `installed.php`).
 Packagist off) and compares its bin with php's, built by `--composer` and, after `composer dump-autoload
 --classmap-authoritative`, by the driver. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
+
+A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of
+which `--composer` compiles 10500, in about 12 minutes on 4 cores) builds with no option but the entry:
+`scripts/php-build.sh artisan --composer DIR -o prog` skips only symfony/polyfill-uuid's `bootstrap85.php` (PHP 8.5
+syntax), and the program prints what `php artisan` prints for `--version`, `list`, `about`, `env`, `route:list`
+(`--json` too), `config:show app`, `migrate:status`, `event:list`, `schedule:list`, `help migrate`, `db:show`,
+`model:show User` and an unknown command (`inspire` differs in its random quote). Built from `public/index.php`, it
+answers under `prog --serve` as `php -S` does (`APP_DEBUG=false`): the welcome page byte for byte, `/up` but for its
+"rendered in" time, the 404 page, and 405 for a method a route does not take. The Blade views must be compiled before
+the build (see "Whole programs"): `php artisan view:cache` compiles the application's, but not the framework's own
+(`/up`'s `health-up.blade.php`), which php compiles into `storage/framework/views` the first time it serves the page.
 
 ## Runtime (tools/phpfe/runtime)
 

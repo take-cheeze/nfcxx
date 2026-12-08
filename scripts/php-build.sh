@@ -47,7 +47,8 @@ while [ $# -gt 0 ]; do
     *) if [ -z "$in" ]; then in=$1; else extra+=("$1"); fi; shift ;;
   esac
 done
-# The Composer project's files (KIND<TAB>PATH: E the entry by its composer.json, R required, O optional) and its entry.
+# The Composer project's files (KIND<TAB>PATH: E the entry by its composer.json, R required, P required unless php cannot
+# parse it, O optional) and its entry.
 composer_list=
 if [ -n "$composer" ]; then
   composer_list=$("${PHP:-php}" "$src/composer_files.php" "$composer") || exit 1
@@ -136,11 +137,13 @@ list=$work/files.txt
   realpath "$in"
   for f in "${extra[@]+"${extra[@]}"}"; do realpath "$f"; done
   for d in "${roots[@]+"${roots[@]}"}"; do find "$(realpath "$d")" -name '*.php' -type f | sort; done
-  [ -z "$composer_list" ] || printf '%s\n' "$composer_list" | sed -n 's/^[RO]\t//p'
+  [ -z "$composer_list" ] || printf '%s\n' "$composer_list" | sed -n 's/^[RPO]\t//p'
 } | awk '!seen[$0]++' > "$list"
 # the files that are left out when the front end refuses them: the Composer packages' files outside their autoload paths
-optional=$work/optional.txt
+# and those php cannot parse: the packages' autoloaded files of a newer PHP's syntax
+optional=$work/optional.txt parse_optional=$work/parse-optional.txt
 if [ -n "$composer_list" ]; then printf '%s\n' "$composer_list" | sed -n 's/^O\t//p'; fi > "$optional"
+if [ -n "$composer_list" ]; then printf '%s\n' "$composer_list" | sed -n 's/^P\t//p'; fi > "$parse_optional"
 entry=$(head -n 1 "$list")
 if [ "$strict_types" -eq 1 ]; then
   "$build/php_check" --files "$list" || exit $?
@@ -176,7 +179,8 @@ n=0
 while IFS= read -r f; do
   st=$(cat "$work/$n.status")
   if [ "$st" -ne 0 ]; then
-    if [ "$n" -ne 0 ] && { [ "$skip_refused" -eq 1 ] || grep -qxF -- "$f" "$optional"; }; then
+    if [ "$n" -ne 0 ] && { [ "$skip_refused" -eq 1 ] || grep -qxF -- "$f" "$optional" ||
+      { grep -q '^syntax error: ' "$work/$n.err" && grep -qxF -- "$f" "$parse_optional"; }; }; then
       awk -v f="$f" '{ print "php-build: skipped " f ": " $0 }' "$work/$n.err" >&2
     else
       cat "$work/$n.err" >&2
