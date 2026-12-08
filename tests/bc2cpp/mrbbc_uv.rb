@@ -301,6 +301,17 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     File.write("s.txt", "123")
     r << [File.stat("s.txt").size, File.mtime("s.txt") == File.stat("s.txt").mtime]
     File.delete("s.txt")
+    # File.realpath, ENV (a snapshot of the environment) and the Errno classes by name (rescue Errno::ENOENT)
+    FileUtils.mkdir_p("rp/sub")
+    r << [File.realpath("rp/sub/..") == File.join(cwd, "rp"), File.realpath("/"), File.realpath("rp/./sub/") == File.join(cwd, "rp/sub"),
+          (File.realpath("rp/nope") rescue [$!.class.name, $!.message]), (File.realpath("rp/nope/x") rescue $!.class.name)]
+    r << [begin; File.realpath("rp/nope"); rescue Errno::EACCES; :eacces; rescue Errno::ENOENT, Errno::ENOTDIR => e; e.message; end,
+          begin; Dir.rmdir("rp"); rescue Errno::ENOENT; :enoent; rescue Errno::ENOTEMPTY, Errno::EEXIST => e; e.class.name; end,
+          begin; File.size("nope"); rescue SystemCallError => e; e.is_a?(Errno::ENOENT); end, Errno::ECHILD.name,
+          (begin; Errno::NOSUCHNAME; rescue NameError; :name_error; end)]
+    FileUtils.rm_rf("rp")
+    r << [ENV["PATH"] == ENV.fetch("PATH"), ENV["NFCXX_MRBBC_NO_SUCH_VAR"], ENV.fetch("NFCXX_MRBBC_NO_SUCH_VAR", "dflt"),
+          ENV.key?("PATH"), ENV.key?("NFCXX_MRBBC_NO_SUCH_VAR"), ENV.to_h["PATH"] == ENV["PATH"], ENV["PATH"].to_s.empty?]
     r << Dir.children(".")
     $stdout.write(r.inspect)
   RUBY
@@ -319,7 +330,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'closed_write' => 'io = File.open("n", "w"); io.close; io.write("x")', 'exists' => 'File.exists?("f")',
     'join_type' => 'File.join("a", nil)', 'stat' => 'File.stat("m")', 'lstat' => 'File.lstat("m")',
     'mtime' => 'File.mtime("m")', 'atime' => 'File.atime("m")', 'stat_type' => 'File.stat(3)',
-    'utime' => 'File.utime(0, 0, "f", "m")', 'utime_type' => 'File.utime("x", 0, "f")'
+    'utime' => 'File.utime(0, 0, "f", "m")', 'utime_type' => 'File.utime("x", 0, "f")',
+    'realpath' => 'File.realpath("m")', 'realpath_notdir' => 'File.realpath("/dev/null/x")', 'realpath_type' => 'File.realpath(3)'
   }
   fs_tree = lambda do |path|
     FileUtils.rm_rf(path)

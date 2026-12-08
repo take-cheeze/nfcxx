@@ -53,6 +53,19 @@ module NfcxxMrbbc
     Helper.new(name: "nfcxx-link", var: "NFCXX_LINK_BACKEND",
                build: %w[scripts/nfcxx-link-core.rb scripts/nfcxx-link-main.rb], stale: %w[scripts/nfcxx-link.rb],
                status: true, script: "nfcxx-link.rb"),
+    Helper.new(name: "nfcxx-eccp-plan", var: "NFCXX_ECCP_PLAN_BACKEND",
+               build: %w[scripts/driver-state.rb scripts/host-sys.rb scripts/ecp-arg.rb scripts/nfcxx-linkargs.rb
+                         scripts/nfcxx-eccp-plan.rb scripts/nfcxx-eccp-plan-main.rb], stale: [],
+               status: true, script: "nfcxx-eccp-plan.rb"),
+    Helper.new(name: "nfcxx-eccp-run", var: "NFCXX_ECCP_RUN_BACKEND",
+               build: %w[scripts/nfcxx-eccp-run.rb scripts/nfcxx-eccp-run-main.rb], stale: [],
+               status: true, script: "nfcxx-eccp-run.rb"),
+    Helper.new(name: "nfcxx-modules-plan", var: "NFCXX_MODULES_PLAN_BACKEND",
+               build: %w[scripts/driver-state.rb scripts/nfcxx-modules-plan.rb scripts/nfcxx-modules-plan-main.rb], stale: [],
+               status: true, script: "nfcxx-modules-plan.rb"),
+    Helper.new(name: "nfcxx-second-pass", var: "NFCXX_SECOND_PASS_BACKEND",
+               build: %w[scripts/host-sys.rb scripts/trace.rb scripts/nfcxx-second-pass.rb scripts/nfcxx-second-pass-main.rb],
+               stale: [], status: true, script: "nfcxx-second-pass.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 

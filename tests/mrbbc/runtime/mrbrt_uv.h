@@ -20,6 +20,7 @@ int mrbbc_uv_unlink(const char *path);
 int mrbbc_uv_rmdir(const char *path);
 int mrbbc_uv_mkdir(const char *path, int mode);
 int mrbbc_uv_rename(const char *from, const char *to);
+int mrbbc_uv_realpath(const char *path, char **out);
 int mrbbc_uv_chmod(const char *path, int mode);
 int mrbbc_uv_fchmod(int fd, int mode);
 int mrbbc_uv_fsync(int fd);
@@ -56,4 +57,5 @@ int mrbbc_uv_needs_shell(const char *cmd);
 const char *mrbbc_uv_signal_name(int sig);
 const char *mrbbc_uv_error(int code);
 const char *mrbbc_uv_error_name(int code);
+int mrbbc_uv_errno_known(const char *name);
 #endif
