@@ -674,6 +674,7 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_
   # class's name, which a build without presym names (MRB_NO_PRESYM_NAMES) does not have. The sites keep their text.
   OWNER_PATH_TYPES = <<~CPP
     #include <array>
+    #include <type_traits>
     // OWNER_SYM_PATHS: an owner's constant path from Object, and whether it means that object's singleton class.
     // `never`: a segment no presym spells, so no constant of that name exists (every name a closed build makes is a
     // presym) and the path names nothing.
@@ -797,6 +798,15 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_
       return path.singleton ? mrb_class_ptr(mrb_singleton_class(M, cur)) : mrb_class_ptr(cur);"],
   ].freeze
 
+  # OWNER_PATH_NARROW: a segment is a presym id (bc2cpp_owner_path_of), so 16 bits hold it whenever every presym id
+  # does, and the count (at most 6) shares a byte with the flags: 14 bytes a path, not 28. The fields keep their names
+  # and meaning, so nothing that reads a path changes. BC2CPP_OWNER_PATH_NARROW=0 keeps the wide form.
+  OWNER_PATH_WIDE = "  mrb_sym seg[6];\n  uint8_t n;\n  bool singleton;\n  bool never;\n"
+  OWNER_SEG = 'std::conditional_t<(MRB_PRESYM_MAX <= 0xffff), uint16_t, mrb_sym>'
+  OWNER_PATH_NARROW = "  #{OWNER_SEG} seg[6];\n  uint8_t n : 3, singleton : 1, never : 1;\n".freeze
+
+  def owner_path_narrow?(env = ENV) = env['BC2CPP_OWNER_PATH_NARROW'] != '0'
+
   # The owner-call text with OWNER_SYM_EDITS: each edit's text must be there once and, for the macros, at least once.
   def owner_sym_paths(text)
     OWNER_SYM_EDITS.each do |from, to|
@@ -806,6 +816,11 @@ BC2CPP_SHARD_ONE_BODY static mrb_value bc2cpp_owner_call_argv(mrb_state* M, mrb_
       raise "OWNER_SYM_PATHS: the owner-call source no longer has #{from.lines.first.strip}" unless text.include?(from)
 
       text = text.gsub(from) { to }
+    end
+    if owner_path_narrow?
+      raise 'OWNER_PATH_NARROW: no wide bc2cpp_owner_path to narrow' unless text.include?(OWNER_PATH_WIDE)
+
+      text = text.sub(OWNER_PATH_WIDE) { OWNER_PATH_NARROW }
     end
     text.gsub(/static const char\* const names\[\] = \{ __VA_ARGS__, nullptr \}; (.*?)\{ names, /) do
       "static constexpr auto names = bc2cpp_owner_paths(__VA_ARGS__); #{Regexp.last_match(1)}{ names.data(), "
