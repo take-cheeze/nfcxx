@@ -172,7 +172,7 @@ if [ $have_nfcxx = 1 ] && [ -x "$root/build/shokado/bin/bto-c" ] && command -v s
 if [ $sk_ok = 1 ]; then
   skbuild() { "$root/scripts/sycl-build.rb" --backend=shokado --cxx="$nfcxx" "$1.cpp" -o "$out/sk_$1" > "$out/sk_$1.log" 2>&1; }
   skprobe=1
-  for t in vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom slices mulhi std_array calculate_offset usm_align big_tables vulkan_slab slab_inner slab_wide this_work_item fnptr_constexpr fattn_shim host_only_reach half2_ops vec_half kernel_properties fnptr_template_arg local_id_2d dispatch_cost bf16_to_half; do
+  for t in vecadd saxpy2d reduce bytes chain matmul usm usm_ptr tables libm groups barvar atomics redcustom slices mulhi std_array calculate_offset usm_align big_tables vulkan_slab slab_inner slab_wide this_work_item fnptr_constexpr fattn_shim host_only_reach half2_ops vec_half kernel_properties fnptr_template_arg local_id_2d dispatch_cost bf16_to_half subgroup_xor subgroup32 partial_subgroup subgroup_reduce_logical fence wgs_share wgs_fnptr sg_barrier_scope fattn_denominator_single_key bool_to_float math_extra; do
     if ! skbuild $t; then echo "shokado    $t: FAIL (build)"; grep -v prelinker "$out/sk_$t.log" | head -3; fail=1; continue; fi
     "$out/sk_$t" > "$out/sk_$t.out" 2> "$out/sk_$t.err"; rc=$?
     if [ $rc = 70 ] && grep -qE "Shokado runtime: (vkCreate|no Vulkan|no compute)" "$out/sk_$t.err"; then skprobe=0; break; fi

@@ -71,30 +71,31 @@ class rt_pipe {
       fail("the closure of " + std::string(key) + " is " + std::to_string(closure_bytes) + " bytes on the host but " +
            std::to_string(k->second.size) + " in the device pass (compile the host side with nfcxx)");
     if (closure_bytes > clos_size_) fail("the kernel's captured state is " + std::to_string(closure_bytes) + " bytes; the limit is " + std::to_string(clos_size_));
-    check_limits(l, lmem);
-    VkPipeline pipe = pipeline(k->second.entry, l, lmem);
-    idle();
-    if (closure_bytes) std::memcpy(clos_host_, closure, closure_bytes);
+    check_limits(l, lmem, k->second.wgs);
+    VkPipeline pipe = pipeline(k->second.entry, l, lmem, k->second.wgs);
+    unsigned slot = take_slot();
+    if (closure_bytes) std::memcpy(clos_host_ + slot * clos_size_, closure, closure_bytes);
+    uint32_t dyn = slot * clos_size_;
     // at most maxComputeWorkGroupCount groups per dimension: larger ranges run as several dispatches, with the group offset
     // in the push constants (the kernel adds it to its group id)
     uint32_t n[3], lim[3];
     for (int d = 0; d < 3; d++) { n[d] = (g[d] + l[d] - 1) / l[d]; lim[d] = limits_.maxComputeWorkGroupCount[d]; }
     if (trace_) std::fprintf(stderr, "sycl shokado: dispatch %s global %u,%u,%u local %u,%u,%u closure %u bytes\n", k->second.entry.c_str(), g[0], g[1], g[2], l[0], l[1], l[2], closure_bytes);
-    begin();
-    vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set_, 0, nullptr);
+    VkCommandBuffer cb = begin(slot);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &set_, 1, &dyn);
     for (uint32_t oz = 0; oz < n[2]; oz += lim[2])
       for (uint32_t oy = 0; oy < n[1]; oy += lim[1])
         for (uint32_t ox = 0; ox < n[0]; ox += lim[0]) {
-          uint32_t push[8] = {g[0], g[1], g[2], 0, ox, oy, oz, arena_hi_};
-          vkCmdPushConstants(cb_, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
-          vkCmdDispatch(cb_, std::min(lim[0], n[0] - ox), std::min(lim[1], n[1] - oy), std::min(lim[2], n[2] - oz));
+          uint32_t push[8] = {g[0], g[1], g[2], (uint32_t)(heap_size_ / 4 - 1), ox, oy, oz, arena_hi_};   // [3]: the heap's last word (ld32 clamps to it)
+          vkCmdPushConstants(cb, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+          vkCmdDispatch(cb, std::min(lim[0], n[0] - ox), std::min(lim[1], n[1] - oy), std::min(lim[2], n[2] - oz));
           VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
           mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
           mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-          vkCmdPipelineBarrier(cb_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+          vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
-    submit();
+    submit(slot);
   }
   unsigned wait() {
     idle();
@@ -123,7 +124,7 @@ class rt_pipe {
   void set_arena_hi(unsigned hi) { arena_hi_ = hi; }
 
  private:
-  struct kernel { std::string entry; unsigned size; };
+  struct kernel { std::string entry; unsigned size, wgs; };   // wgs: the words of its work-group statics
 
   rt_pipe() {
     const char *prefix = std::getenv("NFCXX_SYCL_IMAGE");
@@ -169,7 +170,10 @@ class rt_pipe {
     return s;
   }
 
-  void read_template(const std::string &path) { template_ = slurp(path); }
+  void read_template(const std::string &path) {
+    template_ = slurp(path);
+    shuffles_ = template_.find("const SH_WORDS: u32 = WG_ITEMS;") != std::string::npos;
+  }
 
   void read_manifest(const std::string &path) {
     std::string text = slurp(path);
@@ -189,7 +193,7 @@ class rt_pipe {
       }
       if (f.size() >= 3 && f[0] == "S") { static_size_ = std::strtoul(f[1].c_str(), nullptr, 10); static_hex_ = f[2]; }
       else if (f.size() >= 3 && f[0] == "R") relocs_.push_back({std::strtoul(f[1].c_str(), nullptr, 10), std::strtoul(f[2].c_str(), nullptr, 10)});
-      else if (f.size() >= 3 && !f[0].empty()) kernels_[f[1]] = kernel{f[0], (unsigned)std::strtoul(f[2].c_str(), nullptr, 10)};
+      else if (f.size() >= 3 && !f[0].empty()) kernels_[f[1]] = kernel{f[0], (unsigned)std::strtoul(f[2].c_str(), nullptr, 10), f.size() >= 4 ? (unsigned)std::strtoul(f[3].c_str(), nullptr, 10) : 0};
     }
   }
 
@@ -267,14 +271,15 @@ class rt_pipe {
     void *h = nullptr, *c = nullptr;
     heap_buf_ = make_buffer(heap_size_, &heap_mem_, &h);
     host_ = (uint8_t *)h;
-    clos_buf_ = make_buffer(clos_size_, &clos_mem_, &c);
+    if (clos_size_ % limits_.minStorageBufferOffsetAlignment) fail("the device's storage buffer offset alignment is above 4096");
+    clos_buf_ = make_buffer(clos_size_ * slots_, &clos_mem_, &c);
     clos_host_ = (uint8_t *)c;
     free_[8192] = (unsigned)heap_size_ - 8192;   // [0, 8192): the trap flag in word 1
 
     VkDescriptorSetLayoutBinding b[2] = {};
     for (uint32_t i = 0; i < 2; i++) {
       b[i].binding = i;
-      b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      b[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       b[i].descriptorCount = 1;
       b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
@@ -289,25 +294,25 @@ class rt_pipe {
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     check(vkCreatePipelineLayout(dev_, &plci, nullptr, &layout_), "vkCreatePipelineLayout");
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = 1;
-    dp.poolSizeCount = 1;
-    dp.pPoolSizes = &ps;
+    dp.poolSizeCount = 2;
+    dp.pPoolSizes = ps;
     check(vkCreateDescriptorPool(dev_, &dp, nullptr, &dpool_), "vkCreateDescriptorPool");
     VkDescriptorSetAllocateInfo dsa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsa.descriptorPool = dpool_;
     dsa.descriptorSetCount = 1;
     dsa.pSetLayouts = &dsl_;
     check(vkAllocateDescriptorSets(dev_, &dsa, &set_), "vkAllocateDescriptorSets");
-    VkDescriptorBufferInfo bi[2] = {{heap_buf_, 0, VK_WHOLE_SIZE}, {clos_buf_, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo bi[2] = {{heap_buf_, 0, VK_WHOLE_SIZE}, {clos_buf_, 0, clos_size_}};   // the closure: one slot, picked by the dynamic offset
     VkWriteDescriptorSet wd[2] = {};
     for (uint32_t i = 0; i < 2; i++) {
       wd[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
       wd[i].dstSet = set_;
       wd[i].dstBinding = i;
       wd[i].descriptorCount = 1;
-      wd[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      wd[i].descriptorType = b[i].descriptorType;
       wd[i].pBufferInfo = &bi[i];
     }
     vkUpdateDescriptorSets(dev_, 2, wd, 0, nullptr);
@@ -318,10 +323,10 @@ class rt_pipe {
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = pool_;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(dev_, &cbai, &cb_), "vkAllocateCommandBuffers");
+    cbai.commandBufferCount = slots_;
+    check(vkAllocateCommandBuffers(dev_, &cbai, cb_), "vkAllocateCommandBuffers");
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    check(vkCreateFence(dev_, &fci, nullptr, &fence_), "vkCreateFence");
+    for (unsigned i = 0; i < slots_; i++) check(vkCreateFence(dev_, &fci, nullptr, &fence_[i]), "vkCreateFence");
 
     // the statics: the constant tables and globals of the kernels, relocated to device addresses
     if (static_size_) {
@@ -338,7 +343,7 @@ class rt_pipe {
     }
   }
 
-  void check_limits(const unsigned *l, unsigned lmem) const {
+  void check_limits(const unsigned *l, unsigned lmem, unsigned wgs) const {
     uint64_t total = 1;
     for (int d = 0; d < 3; d++) {
       if (l[d] > limits_.maxComputeWorkGroupSize[d]) fail("a work-group of " + std::to_string(l[d]) + " work-items in one dimension; the device allows " + std::to_string(limits_.maxComputeWorkGroupSize[d]));
@@ -346,8 +351,11 @@ class rt_pipe {
     }
     if (total > limits_.maxComputeWorkGroupInvocations)
       fail("a work-group of " + std::to_string(total) + " work-items; the device allows " + std::to_string(limits_.maxComputeWorkGroupInvocations));
-    if (lmem + 1024 > limits_.maxComputeSharedMemorySize)
-      fail(std::to_string(lmem) + " bytes of local memory (plus 1024 kept for the group algorithms) exceed the device limit of " + std::to_string(limits_.maxComputeSharedMemorySize));
+    // the group algorithms' 256 scratch words, one word per work-item when a kernel shuffles (the sub-group emulation), and
+    // the work-group statics
+    uint64_t kept = 1024 + (shuffles_ ? 4 * total : 0) + 4 * (uint64_t)wgs;
+    if (lmem + kept > limits_.maxComputeSharedMemorySize)
+      fail(std::to_string(lmem) + " bytes of local memory (plus " + std::to_string(kept) + " kept for the group algorithms, sub-group shuffles and work-group statics) exceed the device limit of " + std::to_string(limits_.maxComputeSharedMemorySize));
   }
 
   // ---- compiling the template with Shokado
@@ -377,7 +385,7 @@ class rt_pipe {
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) fail(argv[0] + " failed:\n" + slurp(log));
   }
 
-  std::vector<uint32_t> compile(const std::string &entry, const unsigned *l, unsigned words) {
+  std::vector<uint32_t> compile(const std::string &entry, const unsigned *l, unsigned words, unsigned wgs) {
     if (tmp_.empty()) {
       char t[] = "/tmp/nfcxx-shokado-XXXXXX";
       if (!mkdtemp(t)) fail("mkdtemp");
@@ -388,6 +396,7 @@ class rt_pipe {
     src = replace_all(src, "@WGY@", std::to_string(l[1]));
     src = replace_all(src, "@WGZ@", std::to_string(l[2]));
     src = replace_all(src, "@WG_WORDS@", std::to_string(words));
+    src = replace_all(src, "@WGS_WORDS@", std::to_string(wgs));
     src = replace_all(src, "@STATIC_BASE@", std::to_string(statics_ ? statics_ : 0));
     std::FILE *f = std::fopen((tmp_ + "/k.bento").c_str(), "wb");
     if (!f) fail("cannot write " + tmp_ + "/k.bento");
@@ -401,13 +410,13 @@ class rt_pipe {
     return code;
   }
 
-  VkPipeline pipeline(const std::string &entry, const unsigned *l, unsigned lmem) {
+  VkPipeline pipeline(const std::string &entry, const unsigned *l, unsigned lmem, unsigned wgs) {
     unsigned words = lmem ? (lmem + 3) / 4 : 1;
     std::string k = entry + "/" + std::to_string(l[0]) + "," + std::to_string(l[1]) + "," + std::to_string(l[2]) + "/" + std::to_string(words);
     auto it = pipes_.find(k);
     if (it != pipes_.end()) return it->second;
     if (trace_) std::fprintf(stderr, "sycl shokado: compiling %s\n", k.c_str());
-    std::vector<uint32_t> code = compile(entry, l, words);
+    std::vector<uint32_t> code = compile(entry, l, words, wgs);
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = code.size() * 4;
     smci.pCode = code.data();
@@ -426,27 +435,45 @@ class rt_pipe {
     return p;
   }
 
-  // ---- submission: one command buffer in flight; the host waits for it before touching the heap or the closure
+  // ---- submission: a ring of slots_ slots, each a command buffer, a fence and a closure slot (the closure binding's dynamic
+  // offset), so up to slots_ dispatches are in flight and the host does not wait between kernels. Each command buffer starts
+  // with a compute-to-compute barrier, which orders it after every earlier submission to the queue (the kernels of a queue
+  // see each other's writes, as in order). The host waits for all of them before it touches the heap (idle).
 
-  void begin() {
-    check(vkResetCommandBuffer(cb_, 0), "vkResetCommandBuffer");
+  unsigned take_slot() {
+    unsigned slot = next_;
+    next_ = (next_ + 1) % slots_;
+    wait_slot(slot);
+    return slot;
+  }
+  void wait_slot(unsigned slot) {
+    if (!busy_[slot]) return;
+    check(vkWaitForFences(dev_, 1, &fence_[slot], VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    check(vkResetFences(dev_, 1, &fence_[slot]), "vkResetFences");
+    busy_[slot] = false;
+  }
+  VkCommandBuffer begin(unsigned slot) {
+    VkCommandBuffer cb = cb_[slot];
+    check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(vkBeginCommandBuffer(cb_, &bi), "vkBeginCommandBuffer");
+    check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer");
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    return cb;
   }
-  void submit() {
-    check(vkEndCommandBuffer(cb_), "vkEndCommandBuffer");
+  void submit(unsigned slot) {
+    check(vkEndCommandBuffer(cb_[slot]), "vkEndCommandBuffer");
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb_;
-    check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
-    busy_ = true;
+    si.pCommandBuffers = &cb_[slot];
+    check(vkQueueSubmit(queue_, 1, &si, fence_[slot]), "vkQueueSubmit");
+    busy_[slot] = true;
   }
   void idle() {
-    if (!busy_) return;
-    check(vkWaitForFences(dev_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    check(vkResetFences(dev_, 1, &fence_), "vkResetFences");
-    busy_ = false;
+    for (unsigned i = 0; i < slots_; i++) wait_slot(i);
   }
 
   std::string template_, tools_, tmp_, static_hex_;
@@ -455,7 +482,10 @@ class rt_pipe {
   std::vector<std::pair<unsigned long, unsigned long>> relocs_;
   unsigned long static_size_ = 0;
   unsigned statics_ = 0, arena_hi_ = 0;
-  bool trace_ = false, busy_ = false;
+  bool trace_ = false, shuffles_ = false;
+  static constexpr unsigned slots_ = 8;
+  bool busy_[slots_] = {};
+  unsigned next_ = 0;
   std::map<unsigned, unsigned> free_, used_;   // heap offset => bytes
   VkInstance inst_ = VK_NULL_HANDLE;
   VkPhysicalDevice pd_ = VK_NULL_HANDLE;
@@ -473,8 +503,8 @@ class rt_pipe {
   VkDescriptorSet set_ = VK_NULL_HANDLE;
   VkPipelineLayout layout_ = VK_NULL_HANDLE;
   VkCommandPool pool_ = VK_NULL_HANDLE;
-  VkCommandBuffer cb_ = VK_NULL_HANDLE;
-  VkFence fence_ = VK_NULL_HANDLE;
+  VkCommandBuffer cb_[slots_] = {};
+  VkFence fence_[slots_] = {};
 };
 
 }  // namespace detail

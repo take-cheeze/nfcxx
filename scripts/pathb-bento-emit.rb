@@ -30,7 +30,8 @@
 
 $nfcxx_wgsl_emit_library = true
 require_relative "pathb-wgsl-emit"
-
+STACK_HEADER = 64   # bytes of the stack before the first frame: gid, lid, wid, the global range (words 0..11), the arena's high word (12),
+                    # the sub-group size (13), the linear local id (14), the index of the heap's last word (15)
 STACK_HEADER = 64   # bytes of the stack before the first frame: gid, lid, wid, the global range (words 0..11), the arena's high word (12)
 
 # The stack word of each SYCL value (a load from the thread array `s`)
@@ -41,7 +42,7 @@ B_SYCL_VALUES = {
   "__nfcxx_sycl_grange_x" => "s[9]", "__nfcxx_sycl_grange_y" => "s[10]", "__nfcxx_sycl_grange_z" => "s[11]",
   "__nfcxx_sycl_lrange_x" => "WGX", "__nfcxx_sycl_lrange_y" => "WGY", "__nfcxx_sycl_lrange_z" => "WGZ",
   "__nfcxx_sycl_closure" => "(0xc0000000 as u32)", "__nfcxx_sycl_local_base" => "(0x40000000 as u32)",
-  "__nfcxx_sycl_sg_size" => "(16 as u32)",   # no sub-group operations: the shim's 16, as on WebGPU
+  "__nfcxx_sycl_sg_size" => "s[13]",   # 16, or the kernel's [[sycl::reqd_sub_group_size(N)]] (set by the entry)
   "__nfcxx_sycl_scratch" => "((0x40000000 as u32) + WG_WORDS * 4)",
 }
 
@@ -55,6 +56,7 @@ B_SYCL_MATH = {
   32 => "std::pow(X, Y)", 33 => "std::min(X, Y)", 34 => "std::max(X, Y)", 35 => "std::atan(X, Y)",
   36 => "(X - Y * std::trunc(X / Y))",
   37 => "std::uint_bits_to_float((std::float_bits_to_uint(X) & 0x7fffffff) | (std::float_bits_to_uint(Y) & 0x80000000))",
+  21 => "m_erf(X)", 22 => "m_expm1(X)", 23 => "m_log1p(X)",
   48 => "std::fma(X, Y, Z)", 49 => "std::clamp(X, Y, Z)", 50 => "std::mix(X, Y, Z)",
 }
 
@@ -73,6 +75,10 @@ B_LIBM_F32["__nfcxx_sycl_f2h"] = "std::pack_half2x16(f32x2 { X, 0.0 })"
 MEM_PARAMS = "h: &storage [array; _]u32, c: &storage [array; _]u32, w: &workgroup [array; WG_ALL]u32, s: &thread [array; STK_WORDS]u32"
 MEM_ARGS = "h, c, w, s"
 BARRIER_NAMES = %w[__nfcxx_sycl_barrier __nfcxx_sycl_sg_barrier].freeze
+# Sub-group shuffles go through work-group memory with barriers (sg_shuffle in the prelude), so they count as barriers for
+# uniformity: a sub-group of sycl.hpp is a block of consecutive local ids, which a hardware sub-group need not be.
+SHUFFLE_NAMES = { "__nfcxx_sycl_sg_shuffle_u32" => "sg_shuffle", "__nfcxx_sycl_sg_shuffle_xor_u32" => "sg_shuffle_xor" }.freeze
+SUBGROUP_SIZE = 16
 
 # ------------------------------------------------------------------ Bento spelling of values
 
@@ -162,6 +168,45 @@ class BMod < Mod
     super
     "(STATIC_BASE + (#{@statics[name]} as u32))"
   end
+
+  # Work-group statics (syclex::work_group_static<T>): the object, a slot whose struct type names work_group_static, is one
+  # per work-group, so it lives in work-group memory after the shuffle area and its address is a tag-01 pointer. wgs maps
+  # [function name, slot name] => byte offset in that region. A function's statics start after those of every function laid
+  # out before it that some kernel reaches together with it (wgs_groups: per kernel, the functions it reaches), so statics no
+  # kernel uses together share offsets; wgs_words(fns) is the region's size in words for a kernel reaching fns. The region's
+  # size is the template's @WGS_WORDS@, which the runtime fills per kernel from the manifest's fourth column.
+  attr_accessor :wgs_groups
+
+  def wgs
+    return @wgs if @wgs
+    @wgs = {}
+    @wgs_ends = {}
+    @defs.each do |fname, form|
+      next unless form.is_a?(Array)
+      list = form.select { |f| head_of(f) == "slot" && f.length == 5 && head_of(f[2]) == "struct" && wgs_type?(f[2]) }
+      next if list.empty?
+      peers = @wgs_groups ? @wgs_groups.select { |g| g.include?(fname) }.flatten.uniq : @wgs_ends.keys
+      off = peers.map { |n| @wgs_ends[n] || 0 }.max || 0
+      list.each do |f|
+        align = [as_int(f[4]), 4].max
+        off = (off + align - 1) / align * align
+        @wgs[[fname, f[1].to_s]] = off
+        off += as_int(f[3])
+      end
+      @wgs_ends[fname] = off
+    end
+    @wgs
+  end
+
+  def wgs_words(fns)
+    wgs
+    ((fns.map { |n| @wgs_ends[n] || 0 }.max || 0) + 3) / 4
+  end
+
+  def wgs_type?(t)
+    return t.to_s.include?("work_group_static") if t.is_a?(String) || t.is_a?(IRStr)
+    t.is_a?(Array) && t.any? { |y| wgs_type?(y) }
+  end
 end
 
 # ------------------------------------------------------------------ functions
@@ -195,7 +240,7 @@ class BFn < Fn
   def uniform_call?(x)
     return false unless head_of(x) == "call" && x[2].is_a?(IRSym) && x[2].sig == "&"
     n = x[2].name
-    return true if BARRIER_NAMES.include?(n)
+    return true if BARRIER_NAMES.include?(n) || SHUFFLE_NAMES.key?(n)
     f = @mod.fns[n]
     f.is_a?(BFn) && f.uniform
   end
@@ -254,6 +299,8 @@ class BFn < Fn
     return ["(0 as u32)", ["ptr"]] if h == "null"
     return operand(x[2]) if h == "sret" || h == "byval"
     if x.is_a?(IRSym) && x.sig == "$"
+      woff = @mod.wgs[[@name, x.name]]
+      return ["(0x40000000 + (WG_WORDS + 256 + SH_WORDS) * 4 + (#{woff} as u32))", ["ptr"]] if woff
       off = @slots[x.name]
       raise Refused, "address of the scalar slot #{x.name}" if off.nil? && @locals.key?(x.name)
       raise BadIR, "slot #{x.name} is not declared" if off.nil?
@@ -391,7 +438,8 @@ class BFn < Fn
     when "i2f", "u2f"
       wt(parse_type(x[1]))
       a, aty = operand(x[2])
-      raise Refused, "#{h} of bool" if bool_ty?(aty)
+      # a bool is 1 unsigned, -1 signed (an i1 of all ones)
+      return "b2f(#{a}, #{h == 'u2f' ? '1.0' : '-1.0'})" if bool_ty?(aty)
       "(#{a} as f32)"
     when "cf2i"
       ty = parse_type(x[1])
@@ -501,6 +549,17 @@ class BFn < Fn
     return B_SYCL_VALUES[name] if B_SYCL_VALUES.key?(name)
     if BARRIER_NAMES.include?(name)
       emit("barrier();")
+      return nil
+    end
+    if SHUFFLE_NAMES.key?(name)
+      need(:shuffle)
+      return "#{SHUFFLE_NAMES[name]}(#{MEM_ARGS}, #{args.map { |a| operand(a)[0] }.join(', ')})"
+    end
+    if name == "__nfcxx_sycl_fence"
+      order, scope = args
+      raise Refused, "#{name} with a non-literal order or scope" unless head_of(order) == "const" && head_of(scope) == "const"
+      # memory_scope: work_item 0, sub_group 1, work_group 2, device 3, system 4. Every order is an acquire-release fence here.
+      emit("std::fence(#{as_int(scope[2]) <= 2 ? '.Workgroup' : '.Dispatch'}, FENCE);")
       return nil
     end
     if name == "__nfcxx_sycl_fn1" || name == "__nfcxx_sycl_fn2" || name == "__nfcxx_sycl_fn3"
@@ -820,7 +879,10 @@ const WGX: u32 = @WGX@;
 const WGY: u32 = @WGY@;
 const WGZ: u32 = @WGZ@;
 const WG_WORDS: u32 = @WG_WORDS@;
-const WG_ALL: u32 = @WG_WORDS@ + 256;
+const WG_ITEMS: u32 = @WGX@ * @WGY@ * @WGZ@;
+const SH_WORDS: u32 = @SH_WORDS@;   // the shuffle area: one word per work-item when a kernel shuffles, else 0
+const WGS_WORDS: u32 = @WGS_WORDS@;   // the kernel's work-group statics (BMod#wgs; the runtime fills it per kernel)
+const WG_ALL: u32 = @WG_WORDS@ + 256 + SH_WORDS + WGS_WORDS;
 const STATIC_BASE: u32 = @STATIC_BASE@;
 const HEAP_BASE: u32 = 0x10000000;
 const STK_WORDS: u32 = @STK_WORDS@;
@@ -840,16 +902,52 @@ fn barrier() {
 fn hix(p: u32) -> u32 { return (p - HEAP_BASE) >> 2; }
 fn lix(p: u32) -> u32 { return (p & 0x3fffffff) >> 2; }
 
+fn b2f(b: b32, one: f32) -> f32 {
+	let r = 0.0;
+	thread if b { r = one; }
+	return r;
+}
+
+// erf, expm1 and log1p (math ops 21-23; std:: has none). erf: Abramowitz and Stegun 7.1.26 (absolute error below 1.5e-7);
+// expm1 and log1p: the exp and log of the rounded argument, corrected by the rounding (Goldberg's / Kahan's forms).
+fn m_erf(x: f32) -> f32 {
+	let a = std::abs(x);
+	let t = 1.0 / (1.0 + 0.3275911 * a);
+	let p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+	let r = 1.0 - p * std::exp(-a * a);
+	thread if x < 0.0 { r = -r; }
+	return r;
+}
+
+fn m_expm1(x: f32) -> f32 {
+	let u = std::exp(x);
+	let r = (u - 1.0) * x / std::log(u);
+	thread if u == 1.0 { r = x; }
+	thread if u - 1.0 == -1.0 { r = -1.0; }
+	thread if x > 88.0 { r = u; }
+	return r;
+}
+
+fn m_log1p(x: f32) -> f32 {
+	let u = 1.0 + x;
+	let r = std::log(u) * x / (u - 1.0);
+	thread if u == 1.0 { r = x; }
+	thread if u == 0.0 || x > 1.0e30 { r = std::log(u); }
+	return r;
+}
+
 fn trap(MEM, code: u32) {
 	std::atomic_max(&h[1], code, .Dispatch, 0);
 }
 
+// Every index is clamped to its array: the optimizer may flatten the branches into selects and load from all four memories
+// (lavapipe crashed reading the 4 KB closure buffer at a heap address's index). s[15] is the heap's last word.
 fn ld32(MEM, p: u32) -> u32 {
 	let sp = p >> 30;
-	thread if sp == 3 { return c[lix(p)]; }
-	thread if sp == 2 { return s[lix(p)]; }
-	thread if sp == 1 { return w[lix(p)]; }
-	return h[hix(p)];
+	thread if sp == 3 { return c[std::min(lix(p), 1023)]; }
+	thread if sp == 2 { return s[std::min(lix(p), STK_WORDS - 1)]; }
+	thread if sp == 1 { return w[std::min(lix(p), WG_ALL - 1)]; }
+	return h[std::min(hix(p), s[15])];
 }
 
 fn st32(MEM, p: u32, v: u32) {
@@ -865,6 +963,23 @@ fn ptr_hi(MEM, p: u32) -> u32 {
 	return 0;
 }
 
+// the word v of lane src of the caller's sub-group (a block of s[13] consecutive local ids; s[14] is the local linear id),
+// through the shuffle area of work-group memory. A lane past the end of the work-group gives the caller's own word.
+fn sg_shuffle(MEM, v: u32, src: u32) -> u32 {
+	let lin = s[14];
+	let base = WG_WORDS + 256;
+	barrier();
+	w[base + lin] = v;
+	barrier();
+	let from = (lin & ~(s[13] - 1)) + src;
+	let r = v;
+	thread if from < WG_ITEMS { r = w[std::min(base + from, WG_ALL - 1)]; }
+	return r;
+}
+fn sg_shuffle_xor(MEM, v: u32, mask: u32) -> u32 {
+	return sg_shuffle(h, c, w, s, v, (s[14] & (s[13] - 1)) ^ mask);
+}
+
 fn ld8(MEM, p: u32) -> u32 { return (ld32(h, c, w, s, p & 0xfffffffc) >> ((p & 3) * 8)) & 0xff; }
 fn ld16(MEM, p: u32) -> u32 { return (ld32(h, c, w, s, p & 0xfffffffc) >> ((p & 2) * 8)) & 0xffff; }
 
@@ -874,7 +989,7 @@ fn stsub(MEM, p: u32, v: u32, mask: u32, sh: u32) {
 	let m = ~(mask << sh);
 	let x = (v & mask) << sh;
 	thread if sp == 3 { trap(h, c, w, s, 7); return; }
-	thread if sp == 2 { let i = lix(p); s[i] = (s[i] & m) | x; return; }
+	thread if sp == 2 { let i = std::min(lix(p), STK_WORDS - 1); s[i] = (s[i] & m) | x; return; }
 	thread if sp == 1 {
 		std::atomic_and(&w[lix(p)], m, .Workgroup, 0);
 		std::atomic_or(&w[lix(p)], x, .Workgroup, 0);
@@ -946,12 +1061,15 @@ def emit_bento_module(src)
   forms = strip_eh_tables(parse_forms(tokenize(strip_comments(src))))
   mod = BMod.new
   sizes = {}
+  kernel_sg = {}   # function name => the sub-group size its [[sycl::reqd_sub_group_size(N)]] asks for
   forms.each do |f|
     h = head_of(f)
     if h == "function" then mod.defs[f[1].to_s] = f
     elsif h == "abi-type" then sizes[f[1].to_s] = as_int(f[2])
     elsif h == "global" then mod.globals[f[1].to_s] = f
     elsif h == "data" then mod.datas[f[1].to_s] = f
+    elsif h == "sycl-kernel-attr"
+      f.drop(2).each { |a| kernel_sg[f[1].to_s] = as_int(a[1]) if head_of(a) == "reqd-sub-group-size" }
     end
   end
   entries = mod.defs.keys.select { |n| n.include?("__nfcxx_sycl_entry_") }
@@ -980,7 +1098,25 @@ def emit_bento_module(src)
   end
   stk_bytes = STACK_HEADER
   order.each { |n| f = mod.fns[n]; stk_bytes = STACK_HEADER + f.base + f.frame if STACK_HEADER + f.base + f.frame > stk_bytes }
+  # the functions each kernel reaches: its sub-group size and its work-group statics
+  reach = lambda do |e|
+    seen = { e => true }
+    todo = [e]
+    until todo.empty?
+      collect_calls(mod.defs[todo.pop], []).each { |c| todo << c if mod.defs.key?(c) && !seen[c] && (seen[c] = true) }
+    end
+    seen.keys
+  end
+  mod.wgs_groups = entries.map { |e| reach.call(e) }
   callers_first.each { |n| mod.fns[n].compile }
+
+  # each kernel's sub-group size: 16, or what a function it reaches asks for
+
+  sg_sizes = entries.map do |e|
+    asked = reach.call(e).map { |n| kernel_sg[n] }.compact.uniq
+    raise Refused, "kernel #{e}: its functions ask for different sub-group sizes (#{asked.join(', ')})" if asked.length > 1
+    asked.first || SUBGROUP_SIZE
+  end
 
   manifest = []
   eps = []
@@ -989,7 +1125,7 @@ def emit_bento_module(src)
     raise Refused, "kernel #{e} takes parameters" unless f.ptypes.empty?
     key, struct = kernel_key(mod.defs[e])
     raise Refused, "kernel #{e}: cannot find the closure type (no cast of __nfcxx_sycl_closure())" if key.nil?
-    manifest << "k#{k}\t#{key}\t#{sizes[struct] || 0}"
+    manifest << "k#{k}\t#{key}\t#{sizes[struct] || 0}\t#{mod.wgs_words(mod.wgs_groups[k])}"
     eps << <<~BENTO
       [[stage(.Compute), workgroup_size(@WGX@, @WGY@, @WGZ@)]]
       fn k#{k}(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
@@ -1011,6 +1147,9 @@ def emit_bento_module(src)
       	stk[10] = cs.gsize.y;
       	stk[11] = cs.gsize.z;
       	stk[12] = cs.goff.w;
+      	stk[13] = #{sg_sizes[k]};
+      	stk[14] = group.thread.index;
+      	stk[15] = cs.gsize.w;
       	#{f.wname}(&cs.heap, &cs.clos, &wgm, &stk);
       }
     BENTO
@@ -1022,6 +1161,7 @@ def emit_bento_module(src)
   end
   out = +"// Generated by scripts/pathb-bento-emit.rb from the Path B IR; do not edit. A template: see the header of that script.\n"
   out << B_PRELUDE.gsub("MEM,", MEM_PARAMS + ",").sub("@STK_WORDS@", ((stk_bytes + 3) / 4).to_s)
+                  .sub("@SH_WORDS@", mod.need[:shuffle] ? "WG_ITEMS" : "0")
   SYCL_ATOMICS.each { |k| out << b_atomic_helper(k).gsub("MEM,", MEM_PARAMS + ",") if mod.need[:"atomic_#{k}"] }
   out << "\n"
   callers_first.reverse.each { |n| out << mod.fns[n].text << "\n" }

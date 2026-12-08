@@ -286,7 +286,7 @@ if backend == "shokado"
     usage_exit "sycl-build: Shokado is not built (scripts/setup-shokado.sh, or set NFCXX_SHOKADO)", 1
   end
   probe = "#{absout}.check"
-  text = File.read("#{absout}.bento").gsub(/@WG[XYZ]@/, "64").gsub("@WG_WORDS@", "1").gsub("@STATIC_BASE@", "0")
+  text = File.read("#{absout}.bento").gsub("@WGX@", "64").gsub(/@WG[YZ]@/, "1").gsub("@WG_WORDS@", "1").gsub("@WGS_WORDS@", "0").gsub("@STATIC_BASE@", "0")
   File.write("#{probe}.bento", text)
   st = run_status({}, [File.join(shokado, "bin/bto-c"), "-i", shokado, "-o", "#{probe}.sbc", "#{probe}.bento"])
   if st.zero?

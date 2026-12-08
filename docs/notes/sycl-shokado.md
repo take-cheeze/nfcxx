@@ -1,6 +1,6 @@
 # SYCL through Shokado (Bento)
 
-Status: **prototype, working on lavapipe**: 34 of the SYCL test programs pass (the list is in `tests/sycl/run.sh`, Shokado
+Status: **prototype, working on lavapipe**: 45 of the SYCL test programs pass (the list is in `tests/sycl/run.sh`, Shokado
 part; the WebGPU path runs 14), with the trap and the `double` refusal behaving as on the other paths. Shokado (<https://github.com/shokado/shokado>, MIT, `3rd/shokado`) is a GPU compiler library: an IR, an optimizer
 and code generators for SPIR-V (Vulkan), DXIL (Direct3D 12), AIR (Metal) and GLSL, with its own shading language, Bento.
 This path lowers SYCL kernels to Bento and lets Shokado do the rest, so one emitter reaches all four targets. Only the
@@ -46,7 +46,7 @@ host addresses whose low word is the device address. Two differences:
 | bits | memory | Bento |
 | --- | --- | --- |
 | `00` | the heap, storage buffer 0; byte *i* is `HEAP_BASE + i` (`0x10000000`) | `h: &storage [array; _]u32` |
-| `01` | work-group memory: `local_accessor` words, then 256 words of scratch | `w: &workgroup [array; WG_ALL]u32` |
+| `01` | work-group memory: `local_accessor` words, 256 words of scratch, the shuffle area, then the work-group statics | `w: &workgroup [array; WG_ALL]u32` |
 | `10` | the invocation's stack: a 64-byte header (global, local and group ids, global range), then the frames | `s: &thread [array; STK_WORDS]u32` |
 | `11` | the closure object, storage buffer 1 (4096 bytes, read-only) | `c: &storage [array; _]u32` |
 
@@ -55,10 +55,21 @@ takes the four memories as its first four parameters. The global range and the g
 constants (`[[immediate(0)]]`, `[[immediate(16)]]`). Plain loads and stores are plain array accesses; 1- and 2-byte stores
 are an atomic and/or pair on the word, as on the other paths.
 
+Sub-groups are emulated as on the shim: a sub-group is a block of consecutive linear local ids (16, or the kernel's
+`reqd_sub_group_size`, a value per kernel in the stack header). A shuffle writes the value to the shuffle area (one word
+per work-item, present only when the module shuffles), barriers, and reads its source's word; it is therefore a barrier for
+the uniformity rules, and each work-item must reach it, as for a group barrier. `sycl::atomic_fence` is `std::fence` with
+the scope and acquire-release semantics on work-group and storage memory.
+
+A `syclex::work_group_static` object (a slot whose struct type names `work_group_static`) is placed in the work-group
+statics area, so its address is a tag-`01` pointer shared by the group. The offsets come from the functions each kernel
+reaches: statics no kernel uses together share offsets (the SPIR-V emitter's layout), and the size of the area,
+`@WGS_WORDS@`, is per kernel (the fourth column of the manifest's kernel lines).
+
 ## The template
 
 Bento's `workgroup_size` is a literal and work-group arrays have a fixed length, while SYCL picks the local size at each
-launch. The emitted Bento is therefore a template with `@WGX@`, `@WGY@`, `@WGZ@`, `@WG_WORDS@` and `@STATIC_BASE@`; the runtime
+launch. The emitted Bento is therefore a template with `@WGX@`, `@WGY@`, `@WGZ@`, `@WG_WORDS@`, `@WGS_WORDS@` and `@STATIC_BASE@`; the runtime
 fills them in and compiles one module per (kernel, local size, local words), on the first dispatch, by running `bto-c` and
 `skd-llc` from `NFCXX_SHOKADO` (default: `build/shokado`, baked in by `sycl-build.rb`). A compile is in the order of 0.1 s.
 `sycl-build.rb` compiles the template once with placeholder sizes, every kernel, and runs `spirv-val`, so Bento's checks fail
@@ -88,17 +99,23 @@ As on WebGPU: a failed check sets the trap flag (atomic max into heap word 1) an
 reads the flag at the next wait and exits 71. A division by zero (or `INT_MIN / -1`) divides by 1 instead, as the
 instruction is undefined in SPIR-V; a shift count is masked to 5 bits.
 
+Every index into the four memories is clamped to its array (the heap to its last word, which the runtime passes in push
+constant word 3 and the entry keeps in stack word 15). A load picks its memory by the pointer's tag in `if` arms, and the
+optimizer may flatten those into selects that load from all four: on lavapipe, `tables.cpp` crashed about one run in five
+reading the 4 KB closure buffer at a heap address's index.
+
 ## Limits
 
 - No `double`: Bento has no `f64` (refused, exit 3; `copysign.cpp`, `wgs_storage_class.cpp`, `refuse_double.cpp`).
 - Pointers are 32-bit device addresses: a heap of at most 768 MB (lavapipe's limit is 128 MB).
-- No sub-group operations (the shim's sub-group of 16, as on WebGPU): `__nfcxx_sycl_sg_shuffle*` is refused. Bento has
-  `simdgroup_*` operations; they are not wired up. The memory fence intrinsic (`fence.cpp`) and math operation 21
-  (`math_extra.cpp`) are refused as on WebGPU.
-- `work_group_static` (`wgs_*.cpp`) is not supported: the SPIR-V emitter clones the functions a kernel reaches to place the
-  object in work-group memory; this emitter treats it as an ordinary static, shared by the whole dispatch, so those programs
-  give wrong values. Zero-initialized globals (`static_closure.cpp`) and `bool` to `float` conversions
-  (`bool_to_float.cpp`) are refused, as by the WGSL emitter.
-- Each dispatch is submitted and waited for before the next (one closure buffer).
+- Sub-group shuffles go through work-group memory with two barriers each, not Bento's `simdgroup_*` operations (a hardware
+  sub-group need not be a block of consecutive local ids), so the whole work-group must reach each shuffle.
+- `erf`, `expm1` and `log1p` (math operations 21 to 23) are prelude functions (an approximation of `erf` with an absolute
+  error below 1.5e-7), as `std::` has none.
+- Local memory is the device's: lavapipe gives 32 KB, so `wgs_disjoint.cpp` (48 KB of work-group statics in one kernel)
+  is stopped by the runtime's check (exit 70).
+- Zero-initialized globals (`static_closure.cpp`) are refused, as by the WGSL emitter.
+- Up to 8 dispatches are in flight (a ring of command buffers and closure slots); the host waits for all of them before it
+  reads or writes the heap.
 - DXIL, AIR and GLSL are compiled at build time on request, not run: there is no Windows, macOS or GL runtime here.
 - The runtime needs Shokado's tools at run time, not only at build time.
