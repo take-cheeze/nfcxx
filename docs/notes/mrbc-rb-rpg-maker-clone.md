@@ -161,6 +161,19 @@ the C++ route, in the `verify` and `snapshot` modes below (they compare with wha
 which would compile the call: what needs the fallback fails instead. On the mrbbc route a file the emitter does not cover
 still goes to the mrbc fallback when there is one (`BC2CPP_NO_MRBC` unset), and its `it` is then the call.
 
+### mruby 4.1's language (`--mruby41`, opt in)
+
+mruby 4.1 (Prism as its parser) reads two forms differently from the 4.0-based fork, and so does CRuby: `it` as above, and
+brace-less interpolation, `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` (`#$1`, `#$~` too) in strings, symbols, backticks, regexps,
+`%W`/`%I` words and heredocs, which the fork reads as the characters. `bin/mrbc_rb --mruby41` turns both on (`--it-param`
+alone stays). The interpolation is `MrbcRb.with_options(embedded_vars: true)` and `run_mrbc(..., embedded_vars: true)`:
+`MrbcRb.embedded_vars` rewrites each Prism `EmbeddedVariableNode` to the `EmbeddedStatementsNode` of `#{var}`, since
+mruby 4.1.0's mrbc compiles each of those literals to the same bytes as its `#{...}` form. The RITE format (`RITE0400`) and
+the opcodes did not change in 4.1, so the emitter's `.mrb` runs on mruby 4.1. `embedded_vars_test.rb` checks the option on
+and off (no oracle needed); with `MRUBY41=<bin dir of a 4.1 build>` it also runs each program's `.mrb` there and compares
+with that mruby running the source. Where it is on and off is as for `it_param` (on for `--backend=mrbbc` and the Discourse
+census; `tests/bc2cpp/mrbbc_embedded_vars.rb` compares programs with CRuby), and `--mruby41` has no fallback either.
+
 ## Verification modes and the CI policy (`BC2CPP_MRBC_RB`)
 
 | Mode | Needs a mrbc | What it checks |

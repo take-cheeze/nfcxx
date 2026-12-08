@@ -39,12 +39,14 @@ static inline nfcx_frame *nfcx_top_frame(void) {
 typedef struct nfcx_native {
   mrb_func_t fn;
   mrb_aspec aspec;
+  uintptr_t owner;
+  const char *name;
 } nfcx_native;
 
 inline nfcx_native *nfcx_natives = NULL;
 inline int nfcx_native_n = 0, nfcx_native_cap = 0;
 
-static inline int nfcx_native_add(mrb_func_t fn, mrb_aspec aspec) {
+static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t fn, mrb_aspec aspec) {
   if (nfcx_native_n == nfcx_native_cap) {
     int cap = nfcx_native_cap ? nfcx_native_cap * 2 : 64;
     nfcx_native *p = (nfcx_native *)realloc(nfcx_natives, sizeof *p * (size_t)cap);
@@ -54,6 +56,8 @@ static inline int nfcx_native_add(mrb_func_t fn, mrb_aspec aspec) {
   }
   nfcx_natives[nfcx_native_n].fn = fn;
   nfcx_natives[nfcx_native_n].aspec = aspec;
+  nfcx_natives[nfcx_native_n].owner = owner;
+  nfcx_natives[nfcx_native_n].name = name;
   return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
 }
 
@@ -125,11 +129,8 @@ static inline mrb_value nfcx_class_value(RClass *c) {
   return v;
 }
 
-/* the class a method is defined on: a program or gem class, or Object (a top-level method). Methods of other core classes
- * would be ignored by the runtime's dispatch, so they are refused. */
+/* the class a method is defined on: a program, gem, or core class. */
 static inline mrb_value nfcx_method_target(RClass *c) {
-  if (c->builtin && strcmp(c->name, "Object") != 0)
-    mrbbc_raise("NotImplementedError", "native methods of a core class are not supported yet");
   return nfcx_class_value(c);
 }
 
@@ -137,7 +138,7 @@ static inline void nfcx_define(mrb_value *target, int singleton, const char *nam
   long min = 0, max = 0;
   int id;
   nfcx_arity(aspec, &min, &max);
-  id = nfcx_native_add(fn, aspec);
+  id = nfcx_native_add(singleton ? (uintptr_t)0 : mrbbc_obj_identity(target), name, fn, aspec);
   if (singleton) mrbbc_def_singleton(target, name, id, min, max, 0);
   else mrbbc_def_in(target, name, id, min, max, 0);
 }
@@ -183,6 +184,18 @@ static inline void mrb_define_class_method(mrb_state *M, RClass *c, const char *
 /* a module function is a singleton method here; mruby's private instance copy is not made */
 static inline void mrb_define_module_function(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) {
   mrb_define_class_method(M, c, name, fn, aspec);
+}
+static inline void mrb_define_alias(mrb_state *M, RClass *c, const char *alias_name, const char *orig_name) {
+  mrb_value t = nfcx_method_target(c);
+  uintptr_t owner = mrbbc_obj_identity(&t);
+  for (int i = nfcx_native_n - 1; i >= 0; i--) {
+    if (nfcx_natives[i].owner == owner && nfcx_natives[i].name != NULL &&
+        strcmp(nfcx_natives[i].name, orig_name) == 0) {
+      mrb_define_method(M, c, alias_name, nfcx_natives[i].fn, nfcx_natives[i].aspec);
+      return;
+    }
+  }
+  mrbbc_raise("NotImplementedError", "mrb_define_alias of a non-native method is not lowered yet");
 }
 
 /* ---- method tables: rows of a static table, as the fork's ROM method tables (MRB_MT_ENTRY) are ----
@@ -324,6 +337,12 @@ static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
   mrb_int argc = nfcx_get_args_v(M, fmt, ap);
   va_end(ap);
   return argc;
+}
+
+static inline mrb_value mrb_get_arg1(mrb_state *M) {
+  mrb_value v = mrb_nil_value();
+  mrb_get_args(M, "o", &v);
+  return v;
 }
 
 /* ---- blocks and yield ---- */
@@ -734,33 +753,48 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
-static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass **c, mrb_sym sym) {
+static inline mrb_value nfcx_array_sort_bang(mrb_state *M, mrb_value self) {
+  mrb_value blk = mrb_nil_value();
+  mrb_value ret = mrb_nil_value();
+  mrb_get_args(M, "&", &blk);
+  if (mrb_nil_p(blk)) mrbbc_ary_sort_bang(&ret, &self);
+  else mrbbc_blk_misc(&ret, &self, &blk, NULL, 0, MRBBC_B_SORT_BANG);
+  return ret;
+}
+static inline mrb_method_t nfcx_method_search(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_method_t m;
-  (void)M; (void)c; (void)sym;
+  const char *name = mrb_sym2name(M, sym);
   m.flags = 0;
   m.as.func = NULL;
+  if (!c || !name) return m;
+  if (c->builtin && c->name && strcmp(c->name, "Array") == 0 && strcmp(name, "sort!") == 0) {
+    m.flags = MRB_METHOD_FUNC_FL;
+    m.as.func = nfcx_array_sort_bang;
+    return m;
+  }
+  mrb_value t = nfcx_method_target(c);
+  uintptr_t owner = mrbbc_obj_identity(&t);
+  for (int i = nfcx_native_n - 1; i >= 0; i--) {
+    if (nfcx_natives[i].owner == owner && nfcx_natives[i].name != NULL &&
+        strcmp(nfcx_natives[i].name, name) == 0) {
+      m.flags = MRB_METHOD_FUNC_FL;
+      m.as.func = nfcx_natives[i].fn;
+      return m;
+    }
+  }
   return m;
+}
+static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass **c, mrb_sym sym) {
+  return nfcx_method_search(M, c ? *c : NULL, sym);
 }
 static inline mrb_method_t mrb_method_search_vm(mrb_state *M, RClass *c, mrb_sym sym) {
-  mrb_method_t m;
-  (void)M; (void)c; (void)sym;
-  m.flags = 0;
-  m.as.func = NULL;
-  return m;
+  return nfcx_method_search(M, c, sym);
 }
 static inline mrb_method_t mrb_method_search(mrb_state *M, RClass **c, mrb_sym sym) {
-  mrb_method_t m;
-  (void)M; (void)c; (void)sym;
-  m.flags = 0;
-  m.as.func = NULL;
-  return m;
+  return nfcx_method_search(M, c ? *c : NULL, sym);
 }
 static inline mrb_method_t mrb_method_search(mrb_state *M, RClass *c, mrb_sym sym) {
-  mrb_method_t m;
-  (void)M; (void)c; (void)sym;
-  m.flags = 0;
-  m.as.func = NULL;
-  return m;
+  return nfcx_method_search(M, c, sym);
 }
 #define MRB_SET_INSTANCE_TT(c, tt) ((void)(c), (void)(tt))
 /* operator symbols come from the generated table (an operator's name is its method name, e.g. "==") */

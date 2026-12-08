@@ -350,6 +350,7 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
 #define MRB_INT_MAX INT64_MAX
+#define MRB_INT_MIN INT64_MIN
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {
@@ -581,6 +582,64 @@ static inline mrb_int mrb_obj_id(mrb_value v) { return (mrb_int)(intptr_t)mrbbc_
 
 /* native mrbgems: method registration, mrb_get_args, yield, C data (see mruby_native.h) */
 #include "mruby_native.h"
+
+typedef mrb_value mrb_protect_error_func(mrb_state *mrb, void *userdata);
+struct nfcx_protect_ctx {
+  mrb_state *mrb;
+  mrb_protect_error_func *body;
+  void *userdata;
+  mrb_value result;
+};
+static inline void nfcx_protect_trampoline(void *p) {
+  struct nfcx_protect_ctx *ctx = (struct nfcx_protect_ctx *)p;
+  ctx->result = ctx->body(ctx->mrb, ctx->userdata);
+}
+static inline mrb_value mrb_protect_error(mrb_state *mrb, mrb_protect_error_func *body, void *userdata, mrb_bool *error) {
+  struct nfcx_protect_ctx ctx = {mrb, body, userdata, mrb_nil_value()};
+  MrbbcCallError err;
+  memset(&err, 0, sizeof err);
+  if (mrbbc_protect(nfcx_protect_trampoline, &ctx, &err)) {
+    if (error) *error = 0;
+    return ctx.result;
+  }
+  if (error) *error = 1;
+  if (!mrb_nil_p(err.exception)) return err.exception;
+  mrb_value msg = mrb_str_new_cstr(mrb, err.message);
+  const char *kname = err.kind[0] ? err.kind : "RuntimeError";
+  RClass *k = mrb_class_defined(mrb, kname) ? mrb_class_get(mrb, kname) : mrb->object_class;
+  mrb_value obj = mrb_obj_value(mrb_data_object_alloc(mrb, k, NULL, NULL));
+  mrb_iv_set(mrb, obj, mrb_intern_lit(mrb, "@mesg"), msg);
+  return obj;
+}
+static inline RException *mrb_exc_ptr(mrb_value e) {
+  static RException exc_buf;
+  static RBasic mesg_buf;
+  mrb_value m = mrb_iv_get(nfcx_M, e, mrb_intern_lit(nfcx_M, "@mesg"));
+  if (mrb_string_p(m)) {
+    mesg_buf.v = m;
+    mesg_buf.tt = MRB_TT_STRING;
+    exc_buf.mesg = &mesg_buf;
+  } else {
+    exc_buf.mesg = NULL;
+  }
+  exc_buf.v = e;
+  return &exc_buf;
+}
+#define MRB_EXC_EXIT_P(exc) (strcmp(mrb_class(NULL, mrb_obj_value(exc))->name, "SystemExit") == 0)
+static inline void mrb_gc_register(mrb_state *M, mrb_value v) { (void)M; mrbbc_gc_register(&v); }
+static inline void mrb_gc_unregister(mrb_state *M, mrb_value v) { (void)M; mrbbc_gc_unregister(&v); }
+static inline void mrb_gv_set(mrb_state *M, mrb_sym sym, mrb_value v) { (void)M; mrbbc_setglobal(nfcx_sym_name(sym), &v); }
+static inline RClass *mrb_class_get_under(mrb_state *M, RClass *outer, const char *name) {
+  return mrb_class_get_under_id(M, outer, mrb_intern_cstr(M, name));
+}
+static inline RClass *mrb_module_get_under(mrb_state *M, RClass *outer, const char *name) {
+  return mrb_class_get_under(M, outer, name);
+}
+static inline mrb_state *mrb_open_core(void) {
+  mrb_state *M = (mrb_state *)calloc(1, sizeof *M);
+  if (M) nfcx_state_init(M);
+  return M;
+}
 
 #endif /* C++ declarations */
 

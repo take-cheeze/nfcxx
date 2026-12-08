@@ -11,12 +11,21 @@ int nfcx_c_string_p(mrb_value v) { return mrb_string_p(v); }
 mrb_value nfcx_c_fixnum_value(mrb_int n) { return mrb_fixnum_value(n); }
 mrb_int nfcx_c_fixnum(mrb_value v) { return static_cast<mrb_int>(mrbbc_int_require(&v)); }
 mrb_value nfcx_c_int_value(mrb_state *M, mrb_int n) { return mrb_int_value(M, n); }
+mrb_value nfcx_c_float_value(mrb_state *M, double d) { return mrb_float_value(M, d); }
+double nfcx_c_as_float(mrb_state *M, mrb_value v) { return mrb_as_float(M, v); }
 void *nfcx_c_malloc(mrb_state *M, size_t n) { return mrb_malloc(M, n); }
 void nfcx_c_free(mrb_state *M, void *p) { mrb_free(M, p); }
 RClass *nfcx_c_class_get(mrb_state *M, const char *name) { return mrb_class_get(M, name); }
 int nfcx_c_class_defined(mrb_state *M, const char *name) { return mrb_class_defined(M, name); }
 RClass *nfcx_c_define_class(mrb_state *M, const char *name, RClass *super) { return mrb_define_class(M, name, super); }
+RClass *nfcx_c_define_class_under(mrb_state *M, RClass *outer, const char *name, RClass *super) { return mrb_define_class_under(M, outer, name, super); }
+RClass *nfcx_c_define_module(mrb_state *M, const char *name) { return mrb_define_module(M, name); }
+RClass *nfcx_c_define_module_under(mrb_state *M, RClass *outer, const char *name) { return mrb_define_module_under(M, outer, name); }
 void nfcx_c_define_const(mrb_state *M, RClass *c, const char *name, mrb_value v) { mrb_define_const(M, c, name, v); }
+void nfcx_c_define_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_method(M, c, name, fn, aspec); }
+void nfcx_c_define_class_method(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_class_method(M, c, name, fn, aspec); }
+void nfcx_c_define_module_function(mrb_state *M, RClass *c, const char *name, mrb_func_t fn, mrb_aspec aspec) { mrb_define_module_function(M, c, name, fn, aspec); }
+void nfcx_c_define_alias(mrb_state *M, RClass *c, const char *alias_name, const char *orig_name) { mrb_define_alias(M, c, alias_name, orig_name); }
 void nfcx_c_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) { nfcx_mt_init_rom(M, c, rows, n); }
 mrb_value nfcx_c_class_value(RClass *c) { return mrb_obj_value(c); }
 mrb_value nfcx_c_object_value(RObject *o) { return mrb_obj_value(o); }
@@ -35,6 +44,7 @@ mrb_int nfcx_c_get_args(mrb_state *M, const char *fmt, ...) {
   va_end(ap);
   return n;
 }
+mrb_value nfcx_c_get_arg1(mrb_state *M) { return mrb_get_arg1(M); }
 mrb_value nfcx_c_funcall(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, ...) {
   if (argc < 0 || argc > 16) mrbbc_raise("ArgumentError", "argument count outside compatibility layer limit (0..16)");
   mrb_value args[16];

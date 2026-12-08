@@ -236,6 +236,8 @@ class CodeGen
     owners.to_h do |owner|
       kind = NativeResultFacts.kind(name, owner)
       return nil unless kind && NativeDirect.registration_count(name, owner, paths) == 1
+      # SELF_RESULTS: the receiver here is any instance the name reaches, so only an owner nothing subclasses.
+      return nil if NativeResultFacts.self_result?(name, owner) && !@closed_world.native_subclass_free?([owner])
       return nil if kind.is_a?(String) && !@closed_world.native_class_constant_stable?(kind)
 
       [owner, kind]
@@ -297,11 +299,17 @@ class CodeGen
     native_result_flow_mask(insn.sym, exact_flow_mask(irep, index, insn.reg), classes: false)
   end
 
-  # FIXNUM_RETURN_PROOF's native source: the send provably returns mrb_fixnum_value(..). INT alone
-  # means every class bit of the receiver had a :fixnum fact (a bit without one adds OTHER).
+  # FIXNUM_RETURN_PROOF's native source: the send provably returns mrb_fixnum_value(..). INT alone means every
+  # class bit of the receiver had an Integer fact (a bit without one adds OTHER); INT also admits :integer, which
+  # may be a heap Integer, so each fact must be :fixnum itself.
   def native_fixnum_result?(irep, index, insn)
     return false unless @native_results_ready && %i[SEND SEND0].include?(insn.op)
 
-    native_result_flow_mask(insn.sym, exact_flow_mask(irep, index, insn.reg), classes: false) == NumericFlow::INT
+    recv = exact_flow_mask(irep, index, insn.reg)
+    return false unless native_result_flow_mask(insn.sym, recv, classes: false) == NumericFlow::INT
+
+    native_result_class_bits.all? do |klass, _bit, position|
+      recv[position] != 1 || [nil, :fixnum].include?(native_result_kind(insn.sym, klass))
+    end
   end
 end

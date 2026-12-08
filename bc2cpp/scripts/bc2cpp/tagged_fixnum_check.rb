@@ -14,10 +14,13 @@
 #       mrb_num_*; the Float arms and the by-name fallback stay;
 #     - < <= > >= == != have a Fixnum-pair arm on the words ahead of the Integer pair (whose tag test also takes a
 #       heap Integer), and `==` keeps that arm ahead of mrb_obj_eq;
+#     - `x == lit` and `x == CONST` of a folded Integer constant are the word identity (LITERAL_EQ_IDENTITY,
+#       LITERAL_EQ_FOLDED_CONST), each switch giving the full compare back;
 #     - & | ^ are word operations in the default world, and a world that reopens Integer#& keeps its send;
 #     - CMP_NUM_OUTLINE and INT_BOX_OUTLINE (int_box_outline.rb): the compares past the Fixnum pair call one shared
 #       helper, Integer#/ of a pair, an Array size and a block's register addresses take their helpers, and the
-#       switches set to 0 give the inline forms back.
+#       switches set to 0 give the inline forms back; mrb_as_int of a Fixnum the compiler sees (AS_INT_CONST) is read
+#       without the helper call.
 #   behaviour (needs a full-core libmruby, see Bc2cppFixtureRuntime.full_or_build)
 #     - interpreted and compiled runs print the same at the fixnum edges (FIXNUM_MAX/MIN +- 1, the heap Integers
 #       up to 2**63, bigints, overflow to bigint and back), for Floats, mixed and non-numeric operands, in the default
@@ -108,6 +111,31 @@ if Bc2cppFixtureRuntime.compiler?
     else
       puts '  SKIP 32-bit word: neither g++ -m32 nor clang++ --target=i386-linux-gnu compiles here'
     end
+    # AS_INT_CONST: a Fixnum the compiler can see is read inline; any other operand, and the switch off, keep the call.
+    as_int_asm = lambda do |runtime|
+      src = File.join(dir, 'as_int.cpp')
+      File.write(src, <<~CPP)
+        #include <mruby.h>
+        #{runtime}
+        extern "C" mrb_int as_int_lit(mrb_state* M) { return mrb_as_int(M, mrb_fixnum_value(-7)); }
+        extern "C" mrb_int as_int_var(mrb_state* M, mrb_value v) { return mrb_as_int(M, v); }
+      CPP
+      out, status = Open3.capture2e(HostCxx.pick('g++'), '-std=c++17', '-O2', '-S', '-o', '-', '-DMRB_PRESYM_SCANNING',
+                                    "-I#{ROOT}/3rd/mruby/include", src)
+      next out unless status.success?
+
+      %w[as_int_lit as_int_var].to_h { |fn| [fn, out[/^#{fn}:.*?(?=^\s*\.size\s+#{fn}\b|\z)/m].to_s.include?('bc2cpp_as_int')] }
+    end
+    saved = ENV.fetch('BC2CPP_AS_INT_CONST', nil)
+    with_const = as_int_asm.call(IntBoxOutline.as_int_runtime)
+    ENV['BC2CPP_AS_INT_CONST'] = '0'
+    without = as_int_asm.call(IntBoxOutline.as_int_runtime)
+    saved.nil? ? ENV.delete('BC2CPP_AS_INT_CONST') : ENV['BC2CPP_AS_INT_CONST'] = saved
+    check.call('AS_INT_CONST: a literal Fixnum reads inline, a register still calls bc2cpp_as_int',
+               with_const == { 'as_int_lit' => false, 'as_int_var' => true })
+    check.call('AS_INT_CONST: BC2CPP_AS_INT_CONST=0 calls bc2cpp_as_int for the literal too',
+               without == { 'as_int_lit' => true, 'as_int_var' => true })
+    puts with_const, without unless with_const.is_a?(Hash) && without.is_a?(Hash)
   end
 else
   puts '  SKIP: no g++'
@@ -120,6 +148,7 @@ end
 
 SRC = <<~'RUBY'
   class TfOps
+    KONE = 1
     def initialize; @c = 0; @k = 0; end
     def add(a, b); a + b; end
     def sub(a, b); a - b; end
@@ -147,6 +176,8 @@ SRC = <<~'RUBY'
     def eq_false(a); a == false; end
     def sym_eq(a); :tag == a; end
     def eq_one(a); a == 1; end
+    # LITERAL_EQ_FOLDED_CONST: KONE folds to the literal 1 (INTEGER_CONSTANT_VALUE_PROOF).
+    def eq_kone(a); a == KONE; end
     def kinc; @k += 1; end
     def eq_k1; @k == 1; end
   end
@@ -306,10 +337,22 @@ eq_one = code_of(code, 'TfOps_eq_one')
 check.call('eq_one: an operand that may be a Float (1 == 1.0) is the word test, else the Float compare',
            eq_one.match?(/= mrb_fixnum_p\((r\d+)\) \? mrb_bool_value\(BC2CPP_SAME_WORD\(\1, r\d+\)\) : bc2cpp_eq_lit_num\(\1, r\d+\);/) &&
              !eq_one.include?('mrb_equal(') && !eq_one.include?('bc2cpp_cmp_num_eq('))
+eq_kone = code_of(code, 'TfOps_eq_kone')
+check.call('eq_kone: == against a folded Integer constant is the literal compare (LITERAL_EQ_FOLDED_CONST)',
+           eq_kone.match?(/= mrb_fixnum_p\((r\d+)\) \? mrb_bool_value\(BC2CPP_SAME_WORD\(\1, r\d+\)\) : bc2cpp_eq_lit_num\(\1, r\d+\);/) &&
+             !eq_kone.include?('mrb_equal(') && !eq_kone.include?('bc2cpp_cmp_num_eq('))
+dirs['folded off'] = Dir.mktmpdir('bc2cpp-tf-folded-off')
+saved_folded = ENV.fetch('BC2CPP_LITERAL_EQ_FOLDED_CONST', nil)
+ENV['BC2CPP_LITERAL_EQ_FOLDED_CONST'] = '0'
+folded_off_code, = Bc2cppFixtureRuntime.generate(SRC, dirs['folded off'], core: true, only_owners: OWNERS)
+saved_folded.nil? ? ENV.delete('BC2CPP_LITERAL_EQ_FOLDED_CONST') : ENV['BC2CPP_LITERAL_EQ_FOLDED_CONST'] = saved_folded
+check.call('eq_kone: BC2CPP_LITERAL_EQ_FOLDED_CONST=0 keeps the numeric compare, eq_one its literal one',
+           code_of(folded_off_code, 'TfOps_eq_kone').include?('bc2cpp_cmp_num_eq(') &&
+             code_of(folded_off_code, 'TfOps_eq_one').include?('bc2cpp_eq_lit_num('))
 check.call('eq_one: BC2CPP_LITERAL_EQ_IDENTITY=0 keeps the numeric compare',
            code_of(inline_code, 'TfOps_eq_one').include?('mrb_equal(') && !code_of(inline_code, 'TfOps_eq_one').include?('bc2cpp_eq_lit_num('))
 check.call('a program == (TfAny) keeps every literal compare a send',
-           %w[eq_sym eq_nil eq_true eq_false eq_k1 eq_one].none? { |name| identity.call(reopen_code, name) })
+           %w[eq_sym eq_nil eq_true eq_false eq_k1 eq_one eq_kone].none? { |name| identity.call(reopen_code, name) })
 check.call('a reopened Integer#+ leaves OP_ADD its word arm, as the VM does',
            code_of(reopen_code, 'TfOps_add').include?('bc2cpp_fixnum_add('))
 methods = code.sub(TaggedFixnum::PRELUDE, '')
@@ -361,7 +404,7 @@ DRIVER = <<~'RUBY'
     show.call("addi/subi #{i}") { [t.addi(a), t.subi(a), t.subi(t.addi(a)), t.addi(t.subi(a))] }
   end
   vals.each_with_index do |a, i|
-    show.call("literal == #{i}") { %i[eq_sym eq_nil eq_true eq_false sym_eq eq_one].map { |op| t.__send__(op, a) } }
+    show.call("literal == #{i}") { %i[eq_sym eq_nil eq_true eq_false sym_eq eq_one eq_kone].map { |op| t.__send__(op, a) } }
   end
   show.call('eq_k1') { r = [t.eq_k1]; t.kinc; r << t.eq_k1; t.kinc; r << t.eq_k1 }
   show.call('back to fixnum') { [t.sub(t.add(fmax, 1), 1), t.add(t.sub(fmin, 1), 1), t.sub(t.mul(fmax, 2), fmax)] }

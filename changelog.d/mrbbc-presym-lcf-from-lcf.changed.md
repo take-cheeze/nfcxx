@@ -1,0 +1,1 @@
+- mrbbc compat: the presym header names `from_lcf` and `pack_int8`, the LCF natives rpg-maker-clone adds when its engine drops `Array#pack`.

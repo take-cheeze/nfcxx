@@ -103,6 +103,8 @@ SRC = <<~'RUBY'
     end
     def left_triple; [@base, @left, @shared]; end
   end
+  # The driver lists ivars, so the world names instance_variables and the slots stay undef (UNSET_NIL).
+  $sa_x.instance_variables if $sa_never
 RUBY
 
 OWNERS = %w[SaPlain SaFlag SaBranch SaEscape SaRaise SaBase SaLeft].freeze

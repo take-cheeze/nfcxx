@@ -244,10 +244,9 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
-/* argv[0].name(argv[1..argc]) of File, Dir or FileUtils itself (the lowering's host_class_method names): File's path methods
- * (dirname, basename with a suffix, join, split, expand_path, absolute_path, absolute_path?), and with MRBBC_LIBUV=1 the
- * file system's (File.size, delete, rename, chmod, readlines, Dir.entries, glob, mkdir, FileUtils.mkdir_p, rm_rf, ...). */
+/* argv[0].name(argv[1..argc]) of File, Dir, FileUtils, Base64 or SecureRandom itself (the lowering's host_class_method names). */
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
+void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, const MV *kw_val, const char *name);
 /* URI (CRuby's uri library): Kernel#URI (argv[0] self, argv[1] the argument), and the URI builtins by name (argv[0] the
  * receiver, argv[1..argc] the arguments): URI.parse and the module's methods, URI::DEFAULT_PARSER's, a URI's readers and
  * setters */
@@ -412,6 +411,7 @@ void mrbbc_str_any(MV *dst, const MV *argv, long argc, int which);
 void mrbbc_str_any_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang);
 void mrbbc_str_codepoints(MV *dst, const MV *recv);
+void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv);
 /* The chomp family (mrbbc_str_chomp; the codes of mrb_lower.cpp): chomp, chomp!, chop and chop! of recv, with the
  * separator arg when n is 1. The no-argument strip/lstrip/rstrip and case mappings, and their bang forms, are
  * mrbbc_str_mut; byteslice, index and rindex (one or two arguments) are mrbbc_str_idx. dst may alias recv. */
@@ -427,6 +427,7 @@ void mrbbc_str_chomp(MV *dst, const MV *recv, const MV *arg, long n, int which);
 void mrbbc_str_mut(MV *dst, const MV *recv, int which);
 /* String#each_char without a block: an Array of the one-byte Strings of recv */
 void mrbbc_str_chars(MV *dst, const MV *recv);
+void mrbbc_str_lines(MV *dst, const MV *recv);
 /* the case mappings with CRuby option arguments (argv: the receiver and argc - 1 options; which: enum mrbbc_str_mut) */
 void mrbbc_str_case_opts(MV *dst, const MV *argv, long argc, int which);
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which);
@@ -484,7 +485,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat);
 void mrbbc_str_split_limit(MV *dst, const MV *recv, const MV *pat, const MV *limit);
 /* The one-argument reflection methods (mrbbc_reflect): is_a? and kind_of?, respond_to? and instance_of?. */
 enum mrbbc_reflection { MRBBC_R_IS_A, MRBBC_R_RESPOND_TO, MRBBC_R_INSTANCE_OF };
-enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG, MRBBC_I_DETECT, MRBBC_I_FIND_ALL, MRBBC_I_TRANSFORM_KEYS };
+enum mrbbc_iterator { MRBBC_I_MAP, MRBBC_I_FIND, MRBBC_I_EACH, MRBBC_I_REJECT, MRBBC_I_MAP_BANG, MRBBC_I_FILTER, MRBBC_I_FLAT_MAP, MRBBC_I_FILTER_MAP, MRBBC_I_EACH_BYTE, MRBBC_I_EACH_OBJ, MRBBC_I_EACH_CHAR, MRBBC_I_SELECT, MRBBC_I_ANY, MRBBC_I_GROUP_BY, MRBBC_I_TRANSFORM_VALUES, MRBBC_I_TO_H, MRBBC_I_ALL, MRBBC_I_TAKE_WHILE, MRBBC_I_EACH_KEY, MRBBC_I_EACH_VALUE, MRBBC_I_EACH_INDEX, MRBBC_I_REJECT_BANG, MRBBC_I_TRANSFORM_VALUES_BANG, MRBBC_I_DETECT, MRBBC_I_FIND_ALL, MRBBC_I_TRANSFORM_KEYS, MRBBC_I_DROP_WHILE, MRBBC_I_SLICE_WHEN, MRBBC_I_CHUNK };
 /* Builtin Array/String append, Array/Hash iteration, and String each_byte/each_char with an explicit block. dst may alias recv. */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value);
 /* dst = recv.push(value) for an Array receiver (NoMethodError for any other); dst may alias recv. */
@@ -571,7 +572,8 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
 /* The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc, by code. */
 enum mrbbc_send1_more { MRBBC_S1_TO_I, MRBBC_S1_COUNT, MRBBC_S1_TAKE, MRBBC_S1_DELETE_AT, MRBBC_S1_REPLACE, MRBBC_S1_CLOCK_GETTIME,
                        MRBBC_S1_SLICE_BANG, MRBBC_S1_COVER,
-                       MRBBC_S1_EACH_SLICE };
+                       MRBBC_S1_EACH_SLICE, MRBBC_S1_EACH_CONS, MRBBC_S1_HASH_DEFAULT_EQ,
+                       MRBBC_S1_MATCH_BEGIN, MRBBC_S1_MATCH_END, MRBBC_S1_MATCH_OFFSET };
 void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which);
 enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SORT, MRBBC_B_SORT_BANG, MRBBC_B_INJECT, MRBBC_B_EACH_CONS,
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
@@ -666,6 +668,8 @@ void mrbbc_set_bool(MV *dst, int truth);
 
 /* Kernel#puts of argv[1..n] (argv[0] is self, replaced by $stdout once the program set it): see mrbbc_puts in mrbrt.c. */
 void mrbbc_puts(MV *argv, long n);
+/* Kernel#warn of argv[1..n] (argv[0] is self, replaced by $stderr once the program set it): see mrbbc_warn in mrbrt.c. */
+void mrbbc_warn(MV *argv, long n);
 /* Prints a value the way mruby's p prints it (inspect), then a newline. */
 void mrbbc_print(const MV *v);
 
@@ -698,6 +702,8 @@ int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
+void mrbbc_gc_register(const MV *v);
+void mrbbc_gc_unregister(const MV *v);
 
 #ifdef __cplusplus
 }
@@ -773,6 +779,8 @@ void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc);
 /* Kernel#sleep(seconds): argv[1] is the time, an Integer or a Float; the value is the whole seconds slept (mruby's) */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc);
+/* Kernel#__dir__: canonicalized directory of the NUL-terminated source filename, or nil */
+void mrbbc_kernel_dir(MV *dst, const char *file, long len);
 void mrbbc_ary_to_h(MV *dst, const MV *recv);
 void mrbbc_any(MV *dst, const MV *recv);
 /* recv.call(args) on a block or lambda: argv[0] is the receiver, argv[1..argc] the arguments */
@@ -788,6 +796,8 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
 /* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
 void mrbbc_exit(MV *dst, const MV *status);
+/* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
+void mrbbc_abort(MV *dst, const MV *msg, long argc);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
@@ -824,6 +834,9 @@ void mrbbc_send_unknown_const(const MV *recv, const char *name);
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */
 void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+/* child processes: Kernel#` system spawn, Process.pid wait wait2 waitpid last_status, Open3.capture*, Process::Status; $? */
+void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char *name);
+void mrbbc_child_status(MV *dst);
 /* recv.mtime, atime, file?, directory? or symlink? of no argument (a name the program does not define): File::Stat's;
  * NotImplementedError for a File's, NoMethodError for anything else. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name);

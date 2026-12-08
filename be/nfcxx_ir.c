@@ -347,6 +347,18 @@ static int ir_pointee_is_volatile(a_type_ptr t)
   return 0;
 }
 
+/* Is T a restrict-qualified pointer to a const object (`const float *__restrict__ x`)? Nothing writes that object while the
+   pointer is live, which for a kernel's parameter is the whole launch: nvcc reads it through the non-coherent (read-only
+   data) cache, ld.global.nc, and so does the PTX emitter for a parameter the IR marks (noalias-ro). */
+static int ir_is_restrict_ro(a_type_ptr t)
+{
+  a_type_ptr s;
+  if (t == NULL || (get_type_qualifiers(t) & TQ_RESTRICT) == 0) return 0;
+  s = skip_typerefs(t);
+  if (s->kind != tk_pointer) return 0;
+  return (get_type_qualifiers(s->variant.pointer.type) & (TQ_CONST | TQ_VOLATILE)) == TQ_CONST;
+}
+
 /* The va_list object. EDG's front end is configured for the x86-64 target, so its __va_list_tag is the System V 24-byte
    struct. On an aarch64 host the va_start that QBE emits fills the 32-byte AAPCS64 __va_list (__stack, __gr_top, __vr_top,
    __gr_offs, __vr_offs): a 24-byte slot overlapped the next local (sqlite3_mprintf's StrAccum overwrote gr_offs). */
@@ -1218,6 +1230,7 @@ static ir_val ir_var_addr(a_variable_ptr var, a_type_ptr t, int vol)
    other state is created, so the default output is unchanged. */
 
 static int ir_borrow = 0;               /* NFCXX_PATHB_BORROW=1: print the (decl), (scope-end), (rref-arg) and drop facts */
+static int ir_restrict_attr = 0;       /* NFCXX_IR_RESTRICT=1 (CUDA device units): a `const T *__restrict__` parameter is marked (noalias-ro) */
 static int ir_noinline_attr = 0;       /* NFCXX_IR_NOINLINE=1: a function with __attribute__((noinline)) has a (noinline) head, which the inliner respects */
 static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686): va_list is `char *`, the pointer to the next argument (i386), not the System V tag */
 static int ir_auto_zero = 0;            /* NFCXX_IR_AUTO_INIT=zero: -ftrivial-auto-var-init=zero, see ir_decl_zero */
@@ -8772,6 +8785,7 @@ static void ir_function(a_routine_ptr rout)
          the module passes the destination as that argument (scripts/pathb-ssa-qbe.rb, hidden_defs) */
       if (param == scope->variant.routine.parameters && ir_makes_first_arg_def(fn_type)) fputs(" (hidden-result)", nf_out);
 #endif
+      if (ir_restrict_attr && ir_is_restrict_ro(param->type)) fputs(" (noalias-ro)", nf_out);
       fputc(')', nf_out);
       if (npending < 256) {
         pending[npending].var = param;
@@ -9052,6 +9066,10 @@ void nfcxx_ir_back_end(void)
   {
     const char *nf = getenv("NFCXX_IR_NOINLINE");
     ir_noinline_attr = nf != NULL && strcmp(nf, "1") == 0;
+  }
+  {
+    const char *ra = getenv("NFCXX_IR_RESTRICT");
+    ir_restrict_attr = ra != NULL && strcmp(ra, "1") == 0;
   }
   {
     const char *vp = getenv("NFCXX_IR_VALIST_PTR");

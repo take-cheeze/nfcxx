@@ -48,6 +48,11 @@ std::string FnCtx::space_of(const std::string &areg, std::string &at) {
   return "";
 }
 
+std::string FnCtx::load_space_of(const std::string &areg, std::string &at) {
+  std::string sp = space_of(areg, at);
+  return sp == ".global" && nc_regs.count(areg) ? ".global.nc" : sp;
+}
+
 const RegInfo *FnCtx::promoted_slot(const Node &addr) const {
   if (!(addr.kind == Node::Sym && addr.sig == '$')) return nullptr;
   auto it = promoted.find(addr.text);
@@ -246,7 +251,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       std::string areg = reg_of(addr.text, addr.ty);
       if (g_local_trace && frame_origin.count(areg)) emit("// frame " + frame_origin[areg] + " load");
       std::string at_;
-      const std::string sp_ = space_of(areg, at_);
+      const std::string sp_ = load_space_of(areg, at_);
       emit("ld" + sp_ + "." + mem_type(ty) + " " + dest + ", " + at_ + ";");
     }
     return true;
@@ -272,6 +277,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
     if (shared_regs.count(reg_of(v.text, v.ty))) shared_regs.insert(dest);
     if (auto tw = shared_twin.find(reg_of(v.text, v.ty)); tw != shared_twin.end()) shared_twin[dest] = tw->second;
     if (global_regs.count(reg_of(v.text, v.ty))) global_regs.insert(dest);
+    if (nc_regs.count(reg_of(v.text, v.ty))) nc_regs.insert(dest);
     if (auto lt = local_regs.find(reg_of(v.text, v.ty)); lt != local_regs.end()) local_regs[dest] = lt->second;
     return true;
   }
@@ -293,6 +299,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       shared_twin[dest] = t;
     }
     if (global_regs.count(breg0)) global_regs.insert(dest);
+    if (nc_regs.count(breg0)) nc_regs.insert(dest);
     if (auto lt = local_regs.find(breg0); lt != local_regs.end()) {
       std::string tl = fresh("rd");
       emit("add.s64 " + tl + ", " + lt->second + ", " + i128_text(n) + ";");
@@ -341,6 +348,7 @@ bool FnCtx::memory(const std::string &h, const Node &x, const std::string &dest,
       shared_twin[dest] = t;
     }
     if (global_regs.count(breg)) global_regs.insert(dest);
+    if (nc_regs.count(breg)) nc_regs.insert(dest);
     if (auto lt = local_regs.find(breg); lt != local_regs.end()) {
       // the same element of the local address: dest - breg is the byte offset the lines above computed
       std::string d = fresh("rd"), tl = fresh("rd");

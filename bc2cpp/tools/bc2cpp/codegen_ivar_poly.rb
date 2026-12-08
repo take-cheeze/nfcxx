@@ -222,7 +222,7 @@ class CodeGen
     if self_of_klass
       field = "((#{struct_name(klass)}*)DATA_PTR(#{recv}))->#{ivar_field_name(ivar)}"
       value = if type != :value then "#{TYPE_OPS.fetch(type)[:box]}(#{field})"
-              elsif irep_label && slot_read_assured?(klass, ivar, irep_label) then field
+              elsif unset_nil? || (irep_label && slot_read_assured?(klass, ivar, irep_label)) then field
               else "(mrb_undef_p(#{field}) ? mrb_nil_value() : #{field})"
               end
       "#{dst} = #{value};"
@@ -249,7 +249,7 @@ class CodeGen
     type = embed_type(owner, ivar)
     field = "((#{struct_name(owner)}*)DATA_PTR(#{recv}))->#{ivar_field_name(ivar)}"
     if type != :value then "#{TYPE_OPS.fetch(type)[:box]}(#{field})"
-    elsif slot_reader_assured?(owner, ivar) then field
+    elsif unset_nil? || slot_reader_assured?(owner, ivar) then field
     else "(mrb_undef_p(#{field}) ? mrb_nil_value() : #{field})"
     end
   end
@@ -276,7 +276,13 @@ class CodeGen
         # EMBED_STORE_OUTLINED: an IMMEDIATE_BARRIER store has no barrier to share, so it stays inline.
         if !immediate && ENV['BC2CPP_EMBED_STORE_OUTLINED'] != '0'
           helper = frozen ? 'bc2cpp_embed_store' : 'bc2cpp_embed_store_unfrozen'
-          return "#{indent}#{helper}(M, #{recv}, &#{field}, #{src});#{tail}"
+          if ENV['BC2CPP_EMBED_STORE_AT'] == '0'
+            return "#{indent}#{helper}(M, #{recv}, &#{field}, #{src});#{tail}"
+          end
+
+          # EMBED_STORE_AT (bc2cpp.rb). BC2CPP_EMBED_STORE_AT=0 passes the slot's address.
+          at = "offsetof(#{struct_name(klass)}, #{ivar_field_name(ivar)}) / alignof(mrb_value)"
+          return "#{indent}#{helper.sub('store', 'store_at')}(M, #{src}, #{recv}, #{at});#{tail}"
         end
         # BC2CPP_IMMEDIATE_BARRIER=verify aborts where the proof would be wrong instead, for a sweep.
         barrier = if immediate && ENV['BC2CPP_IMMEDIATE_BARRIER'] == 'verify'

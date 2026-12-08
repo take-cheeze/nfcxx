@@ -1514,7 +1514,7 @@ module StaticDispatchRegistrations
       core_excluded: core_excluded, initializers_proven: closed_only ? initializers_proven : Set.new,
       ctor_rows: closed_only ? ctor_rows(repo_root, candidates, ireps, superclass_of, symbol_lookups, super_reach, super_unknown,
                                          gens: runs.values.map { |r| NativeFrameUse.strip_rows(r[:gen]) }) : Set.new,
-      engine_rows: closed_only ? engine_rows(candidates, core_excluded&.at(4), super_reach, super_unknown, class_owners) : Set.new,
+      engine_rows: closed_only ? engine_rows(candidates, core_excluded&.at(4), super_reach, super_unknown, class_owners, respond_to) : Set.new,
       frame_free: closed_only ? frame_free_names(repo_root, registry) : [Set.new, Set.new, Set.new] }
   end
 
@@ -1536,8 +1536,10 @@ module StaticDispatchRegistrations
   # which read the engine, the core Ruby, the natives and the generated code by those rules) finds no other lookup of
   # its name, and no `super` may reach it. A plain compiled registration is a row of its generated table, a native ROM
   # entry one through the exclusion header (2, CoreNativeCandidates.header's engine_rows); a native outside a ROM table,
-  # an accessor and a guarded registration stay entries. Constructor names are CTOR_ROWS'.
-  def engine_rows(candidates, row_reach, super_reach, super_unknown, class_owners)
+  # an accessor and a guarded registration stay entries. Constructor names are CTOR_ROWS'. A name a respond_to? may be
+  # asked about (`respond_to`, RESPOND_TO_NAMES) stays an entry too: respond_to? does not see rows, and a site it is not
+  # folded at (or a verify build's check of one it is) asks the method table.
+  def engine_rows(candidates, row_reach, super_reach, super_unknown, class_owners, respond_to = nil)
     return Set.new unless row_reach
 
     names, fragments = row_reach
@@ -1546,7 +1548,7 @@ module StaticDispatchRegistrations
       name = m[:name]
       next unless owner.is_a?(String) && owner.match?(CLOSED_OWNER_RE) && !m[:accessor] && !m[:guard]
       next unless m[:native] ? m[:rom] : m[:entry]
-      next if CTOR_ROW_NAMES.include?(name) || super_unknown.include?(name)
+      next if CTOR_ROW_NAMES.include?(name) || super_unknown.include?(name) || respond_to&.include?(name)
       next if dynamic_name?(name, names, fragments) || super_reached?(super_reach, class_owners, owner, name)
 
       "#{owner}##{name}"
@@ -1793,7 +1795,8 @@ module StaticDispatchRegistrations
   def fiber_free_proof(proof, native, left_out = Set.new)
     result = proof.call
     fiber = CoreFiberFree.prove(@enumerator_free_inputs, enumerator_free: -> { result.holds }, left_out: left_out,
-                                defining: -> { fiber_c_makers(native).empty? })
+                                defining: -> { fiber_c_makers(native).empty? },
+                                context_setters: CoreFiberFree.context_setters(native, method(:strip_c_comments)))
     warn "CORE_FIBER_FREE unproven: #{fiber.unproven.first(10).join('; ')}" unless fiber.holds
     fiber
   end

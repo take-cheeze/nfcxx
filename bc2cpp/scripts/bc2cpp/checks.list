@@ -27,6 +27,8 @@ ruby scripts/bc2cpp/optcarrot_probe_scan_check.rb
 ruby scripts/bc2cpp/block_step_layout_check.rb
 ruby scripts/bc2cpp/step_closures_check.rb
 ruby scripts/bc2cpp/proc_spec_lazy_check.rb
+ruby scripts/bc2cpp/fiber_free_plain_check.rb
+ruby scripts/bc2cpp/root_context_only_check.rb
 ruby scripts/bc2cpp/kwarg_no_hash_check.rb
 ruby scripts/bc2cpp/ssend_helper_check.rb
 ruby scripts/bc2cpp/enumerator_next_check.rb
@@ -64,6 +66,8 @@ ruby scripts/bc2cpp/native_data_embed_check.rb
 ruby scripts/bc2cpp/integer_bit_aref_check.rb
 ruby scripts/bc2cpp/array_hash_check.rb
 ruby scripts/bc2cpp/slot_assured_check.rb
+ruby scripts/bc2cpp/unset_nil_check.rb
+ruby scripts/bc2cpp/inline_receiver_proven_check.rb
 ruby scripts/bc2cpp/numeric_ivar_scope_check.rb
 ruby scripts/bc2cpp/collect_direct_check.rb
 ruby scripts/bc2cpp/range_collect_direct_check.rb
@@ -72,6 +76,7 @@ ruby scripts/bc2cpp/array_times_result_check.rb
 ruby scripts/bc2cpp/core_definer_mono_check.rb
 ruby scripts/bc2cpp/integer_fast_arms_check.rb
 ruby scripts/bc2cpp/tagged_fixnum_check.rb
+ruby scripts/bc2cpp/fixnum_guard_bounds_check.rb
 ruby scripts/bc2cpp/bigint_slow_arms_check.rb
 ruby scripts/bc2cpp/array_write_inline_check.rb
 ruby scripts/bc2cpp/rotate_small_shift_check.rb
@@ -79,6 +84,7 @@ ruby scripts/bc2cpp/branch_hints_check.rb
 ruby scripts/bc2cpp/hot_inline_check.rb
 ruby scripts/bc2cpp/unsigned_index_check.rb
 ruby scripts/bc2cpp/fresh_freeze_check.rb
+ruby scripts/bc2cpp/shared_shapes_check.rb
 ruby scripts/bc2cpp/splat_row_memo_check.rb
 ruby scripts/bc2cpp/resumable_locals_check.rb
 ruby scripts/bc2cpp/resumable_args_check.rb
@@ -147,6 +153,7 @@ ruby scripts/bc2cpp/optional_param_block_check.rb
 ruby scripts/bc2cpp/nested_lambda_check.rb
 ruby scripts/bc2cpp/implicit_superclass_zsuper_check.rb
 ruby scripts/bc2cpp/strict_mixed_rest_check.rb
+ruby scripts/bc2cpp/strict_arity_flag_check.rb
 ruby scripts/bc2cpp/lambda_rest_check.rb
 ruby scripts/bc2cpp/keyword_yield_check.rb
 ruby scripts/bc2cpp/optional_region_yield_check.rb

@@ -1,0 +1,1 @@
+- bc2cpp: a compiled engine method whose name a `respond_to?` may be asked about stays a method-table entry instead of an ENGINE_ROWS row, which `respond_to?` cannot see.

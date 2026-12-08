@@ -49,6 +49,11 @@ struct Catch {
 // One irep: the header counts, the iseq bytes, the catch table, the pool, the symbols (sym_null marks a null symbol,
 // which dump.c writes as length 0xFFFF), the local variable names when an LVAR section gives them (lv[i] names register
 // i + 1; "" when the file has none), and the child ireps.
+struct DbgFile {
+  std::uint32_t start_pos = 0;
+  std::uint16_t name_idx = 0;
+};
+
 struct Irep {
   std::uint16_t nlocals = 0, nregs = 0;
   std::vector<std::uint8_t> iseq;  // ilen bytes
@@ -59,6 +64,7 @@ struct Irep {
   std::vector<std::string> lv;
   bool has_lv = false;
   bool has_dbg = false;
+  std::vector<DbgFile> dbg_files;
   std::vector<Irep> reps;
 };
 
@@ -66,6 +72,7 @@ struct Module {
   std::uint32_t binary_size = 0;
   std::string compiler;          // "MATZ"
   std::string compiler_version;  // "0000"
+  std::vector<std::string> dbg_filenames;
   Irep root;                     // the top-level irep (the main program is irep 0)
 };
 

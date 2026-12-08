@@ -6,8 +6,9 @@
 #
 #   - the rule: a plain compiled entry of an engine owner (a module's singleton too) and a native ROM entry are rows;
 #     a name the rows run reaches or a fragment may build, a `super` that may reach the owner or of unknown reach, a
-#     native outside a ROM table, an accessor, a guarded registration, a constructor name (CTOR_ROWS'), an outside
-#     owner and an operator each keep the entry, and without the rows run nothing is a row;
+#     native outside a ROM table, an accessor, a guarded registration, a constructor name (CTOR_ROWS'), a name a
+#     respond_to? may be asked about (RESPOND_TO_NAMES), an outside owner and an operator each keep the entry, and
+#     without the rows run nothing is a row;
 #   - the outputs: the lists read without the key as empty, the closed build's ROM tables mark a compiled engine row
 #     MRB_MT_ENTRY_CTOR_ (MRB_MT_CTOR_ROW) like a constructor row while any other build marks none, and the exclusion
 #     header defines a native engine row to 2 (a caller passing no engine_rows keeps it an entry);
@@ -62,6 +63,9 @@ suite.check('a native outside a ROM table, an accessor and a guarded registratio
 suite.check('a constructor name is CTOR_ROWS\', an outside owner and an operator stay',
             (others & Set['Game::Map#initialize', 'Array#update', 'Game::Map#==']).empty?)
 suite.check('without the rows run nothing is a row', SDR.engine_rows(cands, nil, {}, Set.new, Set.new).empty?)
+asked = SDR.engine_rows(cands, [Set.new, Set.new], {}, Set.new, Set['Game::Map'], Set['update'])
+suite.check('a name a respond_to? may be asked about keeps the entry (respond_to? does not see rows)',
+            !asked.include?('Game::Map#update') && !asked.include?('RGSS.singleton#update') && asked.include?('Game::Map#refresh'))
 
 lists = StaticDispatchLists.parse(JSON.generate(StaticDispatchLists::REQUIRED_KEYS.to_h { |k| [k, []] }.merge('digest' => 'x')))
 suite.check('lists without engine_rows read it as empty', lists.engine_rows.empty?)

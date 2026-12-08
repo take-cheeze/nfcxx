@@ -229,8 +229,9 @@ class CodeGen
   # Matches a bare `GETCONST ... Fiber` in the receiver register, following
   # MOVEs only. A miss only means the site is treated as before. Generic name
   # because calls_fiber_yield? reuses it for a plain SEND receiver.
+  # FIBER_FREE_PLAIN: no Fiber call runs, so none is a Fiber site.
   def fiber_const_receiver?(irep, call_idx, dest_reg)
-    const_receiver?(irep, call_idx, dest_reg, 'Fiber')
+    !(respond_to?(:fiber_free_plain?, true) && fiber_free_plain?) && const_receiver?(irep, call_idx, dest_reg, 'Fiber')
   end
 
   def array_const_receiver?(irep, call_idx, dest_reg)
@@ -1524,6 +1525,27 @@ class CodeGen
     out
   end
 
+  # STRICT_ARITY_FLAG: the strict (lambda) count check of a plain `|a, b|` entry moves into the flag word of its env
+  # (bc2cpp_block_strict_arity, run by the two callers that pass strict = true), one check for all blocks. True when the
+  # entry may leave it out: no proc over it was built before with a flag word that lacks the count.
+  # BC2CPP_STRICT_ARITY_FLAG=0 keeps the check in every entry.
+  def strict_arity_flag(fn_name, mand)
+    entry = "#{fn_name}_direct"
+    return false if ENV['BC2CPP_STRICT_ARITY_FLAG'] == '0' || mand >= 0xfff || @arity_unflagged_entries&.include?(entry)
+
+    (@strict_arity_entries ||= {})[entry] = mand
+    true
+  end
+
+  # The flag word bits of STRICT_ARITY_FLAG for a proc over +entry+ (0 when its entry checks the count itself).
+  def strict_arity_bits(entry)
+    mand = @strict_arity_entries&.[](entry)
+    return (mand + 1) << 4 if mand
+
+    (@arity_unflagged_entries ||= Set.new) << entry
+    0
+  end
+
   def emit_block_direct_entry(fn_name, impl_name, region, upvar_regs, needs_blk, mand, arg_names, rest_block,
                               mixed_rest: false, cells: [[], 0], opt: 0)
     out = String.new
@@ -1552,10 +1574,12 @@ class CodeGen
       out << mixed_rest_unpack(arg_names, mand, 'bc2cpp_argc', 'bc2cpp_argv', strict: 'bc2cpp_strict')
       out << "  return #{impl_name}(M, #{call_args}, #{arg_names.join(', ')});\n"
     elsif mand.zero?
-      out << "  if (bc2cpp_strict && bc2cpp_argc != 0) mrb_argnum_error(M, bc2cpp_argc, 0, 0);\n"
+      out << "  if (bc2cpp_strict && bc2cpp_argc != 0) mrb_argnum_error(M, bc2cpp_argc, 0, 0);\n" unless strict_arity_flag(fn_name, mand)
       out << "  return #{impl_name}(M, #{call_args});\n"
     else
-      out << "  if (bc2cpp_strict && bc2cpp_argc != #{mand}) mrb_argnum_error(M, bc2cpp_argc, #{mand}, #{mand});\n"
+      unless strict_arity_flag(fn_name, mand)
+        out << "  if (bc2cpp_strict && bc2cpp_argc != #{mand}) mrb_argnum_error(M, bc2cpp_argc, #{mand}, #{mand});\n"
+      end
       arg_names.each { |a| out << "  mrb_value #{a};\n" }
       if mand > 1
         out << "  if (bc2cpp_argc == 1 && mrb_array_p(bc2cpp_argv[0])) {\n"
@@ -1630,9 +1654,9 @@ class CodeGen
       # BLOCK_STEP: the maker of the block's step frame sits just before the entry (the readers index from the end).
       env_entries << ptr.call("&#{step_maker}") if step_maker
       env_entries << ptr.call("&#{direct_entry}")
-      # The flag slot: YIELD_FREE (bit 0), the BLOCK_SELF_WORLD check (bit 1) and BLOCK_STEP (bit 2: the maker slot is
-      # present), read by bc2cpp_block_thunk and the C++ Fiber's adapter.
-      env_entries << "mrb_int_value(M, #{(yield_free ? 1 : 0) | (block_self_check? ? 2 : 0) | (step_maker ? 4 : 0) | (step_maker && unwind_targets ? 8 : 0)})"
+      # The flag slot: YIELD_FREE (bit 0), the BLOCK_SELF_WORLD check (bit 1), BLOCK_STEP (bit 2: the maker slot is
+      # present) and STRICT_ARITY_FLAG (bits 4..15), read by bc2cpp_block_thunk and the C++ Fiber's adapter.
+      env_entries << "mrb_int_value(M, #{(yield_free ? 1 : 0) | (block_self_check? ? 2 : 0) | (step_maker ? 4 : 0) | (step_maker && unwind_targets ? 8 : 0) | strict_arity_bits(direct_entry)})"
     end
     # BLOCK_STEP_UNWIND: a block that returns or breaks has no direct entry (its plain body reads its tokens from a cfunc frame),
     # so it stays an ordinary cfunc proc; the trailer marks it for the fiber's adapter with a magic flag word.

@@ -86,6 +86,7 @@ SOURCE = <<~RUBY
       @table = { a: "va" + "x", b: "vb" + "y" }
       @cells = ["c0" + "x", "c1" + "x", "c2" + "x"]
       @cur = "cur" + "x"
+      @peer = self
       # IMMEDIATE_OLD: @flag only ever holds immediates; @mode also holds a String, so it keeps its root.
       @flag = :on
       @mode = "busy" + "x"
@@ -477,6 +478,16 @@ SOURCE = <<~RUBY
       r.inspect
     end
 
+    # A writer called on another receiver runs the synthesized `cur=` (GcRoot_cur_eq_impl), whose store roots what it
+    # replaces through the shared embedded store (EMBED_STORE_OUTLINED).
+    def peer_attr_overwrite
+      o = @peer
+      r = o.cur
+      o.cur = nil
+      churn
+      r.inspect
+    end
+
     # ELEMENT_READ_SUMMARY: a compiled callee (a `$`-escaped name) that unlinks the element by name and collects. The
     # caller's only call between the read and the use is that direct call, and its root must stay.
     def zap!
@@ -591,12 +602,14 @@ RUBY
 
 OWNERS = %w[GcRoot].freeze
 CASES = %w[ivar_return ivar_local gvar_overwrite ary_overwrite hash_overwrite ary_clear ary_replace
-           attr_overwrite ary_clear_by_name ary_store_by_name hash_clear_by_name hash_store_by_name
+           attr_overwrite peer_attr_overwrite ary_clear_by_name ary_store_by_name hash_clear_by_name hash_store_by_name
            each_clear_by_name map_clear_by_name map_proc_clear arg_clear_by_name mixed_slot_overwrite
            batch_overwrite callee_unlinks rescue_clear_by_name block_clear_by_name block_rescue_clear_by_name
            rescue_block_clear_by_name nested_rescue_clear_by_name ensure_clear_by_name loop_body_clear_by_name
            rescue_alias_clear_by_name block_copy_clear_by_name loop_inline_clear_by_name loop_out_clear_by_name loop_break_clear_by_name
            loop_next_iter_clear_by_name callee_store_kept].freeze
+# Stores through an attr writer, inlined (attr_overwrite) or the synthesized writer (peer_attr_overwrite).
+WRITER_CASES = %w[attr_overwrite peer_attr_overwrite].freeze
 # CALLEE_ARENA: a value a callee's store root keeps across that callee's arena exit (BC2CPP_CALLEE_ARENA_KEPT=0
 # drops it).
 KEPT_CASES = %w[callee_store_kept].freeze
@@ -635,10 +648,13 @@ build = ENV['CC_GENERATED_ONLY'] == '1' ? nil : Bc2cppFixtureRuntime.full_or_bui
 
 Dir.mktmpdir('bc2cpp-gc-root') do |dir|
   code, err = Bc2cppFixtureRuntime.generate(SOURCE, dir, core: true, only_owners: OWNERS)
-  # EMBED_STORE_OUTLINED: bc2cpp_embed_store keeps the old slot value itself (bc2cpp.rb).
+  # EMBED_STORE_OUTLINED: bc2cpp_embed_store keeps the old slot value itself (bc2cpp.rb); EMBED_STORE_AT names the
+  # slot by its offset.
+  embed_at = ->(field) { /bc2cpp_embed_store_at(?:_unfrozen)?\(M, \w+, self, offsetof\(GcRoot_ivars, #{field}\) \/ / }
   embedded_store = lambda do |field|
     code.include?("bc2cpp_keep_old(M, ((GcRoot_ivars*)DATA_PTR(self))->#{field});") ||
-      code.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->#{field}, /)
+      code.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->#{field}, /) ||
+      code.match?(embed_at.call(field))
   end
   suite.check('an embedded ivar store roots the value it replaces',
               code.include?('bc2cpp_keep_old(M, ((GcRoot_ivars*)') || code.include?('bc2cpp_embed_store'))
@@ -660,6 +676,23 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
   suite.check('a slot that also holds a String roots the value an immediate store replaces',
               embedded_store.call('ivar_mode'))
   body_of = ->(text, name) { text[/GcRoot_#{name}_impl\(mrb_state\* M, mrb_value self\) \{.*?\n\}\n/m].to_s }
+  writer_body = ->(text) { text[/GcRoot_cur_eq_impl\(mrb_state\* M, mrb_value self, mrb_value arg\) \{.*?\n\}\n/m].to_s }
+  suite.check('the synthesized attr_writer stores through the shared embedded store (EMBED_STORE_OUTLINED)',
+              writer_body.call(code).include?('return bc2cpp_embed_store_unfrozen(M, self, ' \
+                                              '&((GcRoot_ivars*)DATA_PTR(self))->ivar_cur, arg);') &&
+              body_of.call(code, 'peer_attr_overwrite').include?('GcRoot_cur_eq_impl(M, '))
+  Dir.mktmpdir('bc2cpp-gc-root-inline-store') do |inline_dir|
+    ENV['BC2CPP_EMBED_STORE_OUTLINED'] = '0'
+    begin
+      inline, = Bc2cppFixtureRuntime.generate(SOURCE, inline_dir, core: true, only_owners: OWNERS)
+    ensure
+      ENV.delete('BC2CPP_EMBED_STORE_OUTLINED')
+    end
+    suite.check('BC2CPP_EMBED_STORE_OUTLINED=0 keeps and stores in the writer itself',
+                writer_body.call(inline).include?('bc2cpp_keep_old(M, ((GcRoot_ivars*)DATA_PTR(self))->ivar_cur);') &&
+                writer_body.call(inline).include?('return arg;') &&
+                !writer_body.call(inline).include?('bc2cpp_embed_store'))
+  end
   suite.check('a read held across a direct call that unlinks it keeps its root',
               body_of.call(code, 'callee_unlinks').include?('bc2cpp_keep(M, ') &&
               body_of.call(code, 'callee_unlinks').include?('GcRoot_zap$21_impl(M, '))
@@ -714,7 +747,21 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                 batch_body.call(imm_off).scan('bc2cpp_keep_old(M, ').size == 2)
     suite.check('BC2CPP_IMMEDIATE_OLD=0 roots it again', !imm_off.include?('/* IMMEDIATE_OLD */') &&
                 (imm_off.include?('bc2cpp_keep_old(M, ((GcRoot_ivars*)DATA_PTR(self))->ivar_flag);') ||
-                 imm_off.include?('&((GcRoot_ivars*)DATA_PTR(self))->ivar_flag, ')))
+                 imm_off.include?('&((GcRoot_ivars*)DATA_PTR(self))->ivar_flag, ') ||
+                 imm_off.match?(embed_at.call('ivar_flag'))))
+  end
+  suite.check('an outlined slot store names the slot by its offset, value first (EMBED_STORE_AT)',
+              code.match?(embed_at.call('ivar_cur')))
+  Dir.mktmpdir('bc2cpp-gc-root-store-at') do |at_dir|
+    ENV['BC2CPP_EMBED_STORE_AT'] = '0'
+    begin
+      at_off, = Bc2cppFixtureRuntime.generate(SOURCE, at_dir, core: true, only_owners: OWNERS)
+    ensure
+      ENV.delete('BC2CPP_EMBED_STORE_AT')
+    end
+    suite.check('BC2CPP_EMBED_STORE_AT=0 passes the slot address again',
+                !at_off.match?(embed_at.call('ivar_cur')) &&
+                at_off.match?(/bc2cpp_embed_store(?:_unfrozen)?\(M, self, &\(\(GcRoot_ivars\*\)DATA_PTR\(self\)\)->ivar_cur, /))
   end
   Dir.mktmpdir('bc2cpp-gc-root-summary') do |summary_dir|
     ENV['BC2CPP_ELEMENT_READ_SUMMARY'] = '0'
@@ -814,6 +861,18 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                   rooted['loop_flat'][:ok] && loop_growth && loop_growth < 16)
     end
 
+    Dir.mktmpdir('bc2cpp-gc-root-inline-store-run') do |inline_dir|
+      ENV['BC2CPP_EMBED_STORE_OUTLINED'] = '0'
+      begin
+        _, inline_runs, inline_built = run_cases(inline_dir, build, WRITER_CASES)
+      ensure
+        ENV.delete('BC2CPP_EMBED_STORE_OUTLINED')
+      end
+      suite.check('BC2CPP_EMBED_STORE_OUTLINED=0: the inline writer stores keep their values too',
+                  inline_built && WRITER_CASES.all? do |name|
+                    inline_runs[name][:ok] && inline_runs[name][:compiled] == inline_runs[name][:interpreted]
+                  end)
+    end
     Dir.mktmpdir('bc2cpp-gc-root-kept-off') do |kept_dir|
       ENV['BC2CPP_CALLEE_ARENA_KEPT'] = '0'
       begin

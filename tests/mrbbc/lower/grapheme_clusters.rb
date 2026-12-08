@@ -1,0 +1,1 @@
+["".grapheme_clusters, "a\r\nb".grapheme_clusters, "e\u0301".grapheme_clusters.map(&:bytes), "\u{1F1EF}\u{1F1F5}\u{1F1FA}\u{1F1F8}".grapheme_clusters.map(&:bytes), "\u{1F469}\u{1F3FD}\u{200D}\u{1F52C}".grapheme_clusters.map(&:bytes), "a\xFFb".grapheme_clusters.map(&:bytes), "a\r\nb".b.grapheme_clusters]

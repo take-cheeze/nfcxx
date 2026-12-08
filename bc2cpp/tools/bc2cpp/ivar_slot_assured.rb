@@ -128,6 +128,12 @@ class CodeGen
   # Why code the scans do not see could run, or every object be reached (each_object), or nil.
   def slot_opening_call
     return 'each_object is defined and named' if slot_name_definable?('each_object') && slot_world_names?('each_object')
+
+    slot_eval_call
+  end
+
+  # Why source no scan sees could run (eval, a String *_eval), or nil.
+  def slot_eval_call
     return nil unless slot_name_definable?('eval')
     return 'eval is defined and named' if slot_world_names?('eval')
 

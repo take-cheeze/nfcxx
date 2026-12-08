@@ -188,6 +188,17 @@ static void define_natives(void) {
   mrb_define_method(&M, box_cls, "payload", box_payload, MRB_ARGS_NONE());
 }
 
+static mrb_value protect_ok(mrb_state *mrb, void *ud) {
+  (void)mrb;
+  return mrb_fixnum_value(*(int *)ud + 1);
+}
+
+static mrb_value protect_raise(mrb_state *mrb, void *ud) {
+  (void)ud;
+  mrb_raise(mrb, mrb_class_get(mrb, "RuntimeError"), "protected failure");
+  return mrb_nil_value();
+}
+
 static void entry(MV *ret) {
   mrb_value c, c2, out, u, s, sum, box, third;
   /* NATIVE_GC_STRESS=1 collects at every allocation the runtime can, so a value the native code does not root is caught */
@@ -202,6 +213,11 @@ static void entry(MV *ret) {
     mrb_value part = mrb_funcall(&M, stream, "slice", 2, mrb_fixnum_value(1), mrb_fixnum_value(3));
     check(RSTRING_LEN(part) == 3 && memcmp(RSTRING_PTR(part), "ell", 3) == 0,
           "C gem parses arguments, slices a String and calls back into the runtime");
+    mrb_value len = mrb_funcall(&M, stream, "size", 0);
+    check(mrb_fixnum(len) == 5, "C gem mrb_define_method and mrb_define_alias");
+    mrb_value cmod = mrb_obj_value(mrb_class_get(&M, "CMathMod"));
+    mrb_value half = mrb_funcall(&M, cmod, "half", 1, mrb_fixnum_value(7));
+    check(mrbbc_tag(&half) == MRBBC_FLT && mrb_float(half) == 3.5, "C gem float and module helpers");
     mrb_value io = mrb_obj_value(mrb_class_get(&M, "IO")), seek;
     mrbbc_getmcnst(&seek, &io, "SEEK_SET");
     check(mrb_fixnum(seek) == 0, "C gem supplies IO constants without host I/O");
@@ -342,6 +358,53 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_hash_fetch(&M, mrb_hash_new(&M), mrb_fixnum_value(1), mrb_fixnum_value(4))) == 4,
         "mrb_hash_fetch returns the default for a missing key");
 
+  {
+    mrb_state *core = mrb_open_core();
+    check(core != NULL && core->exc == NULL, "mrb_open_core allocates initialized state");
+    core->gc.step_ratio = 200;
+    core->gc.interval_ratio = 200;
+    int arg = 41;
+    mrb_bool failed = 1;
+    mrb_value okv = mrb_protect_error(core, protect_ok, &arg, &failed);
+    check(!failed && mrb_fixnum(okv) == 42, "mrb_protect_error returns body result when no error");
+    mrb_value errv = mrb_protect_error(core, protect_raise, NULL, &failed);
+    check(failed && !mrb_nil_p(errv), "mrb_protect_error catches raised error");
+    RBasic *mesg = mrb_exc_ptr(errv)->mesg;
+    check(mesg != NULL && mesg->tt == MRB_TT_STRING && strcmp(RSTRING_PTR(mrb_obj_value(mesg)), "protected failure") == 0,
+          "mrb_exc_ptr->mesg exposes exception message");
+    check(!MRB_EXC_EXIT_P(mrb_obj_ptr(errv)), "MRB_EXC_EXIT_P is false for RuntimeError");
+    mrb_value reg = mrb_str_new_cstr(core, "pinned-by-gc-register");
+    mrb_gc_register(core, reg);
+    reg = mrb_nil_value();
+    mrbbc_gc_collect();
+    mrb_gc_unregister(core, mrb_nil_value());
+    mrb_gv_set(core, mrb_intern_lit(core, "$compat_gv"), mrb_fixnum_value(77));
+    MV gv_out = mrb_nil_value();
+    mrbbc_getglobal(&gv_out, "$compat_gv");
+    check(mrb_fixnum(gv_out) == 77, "mrb_gv_set sets runtime global");
+    check(MRB_INT_MIN < 0 && MRB_INT_MIN < MRB_INT_MAX, "MRB_INT_MIN is defined and less than MRB_INT_MAX");
+
+    mrb_method_t sort_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "sort!"));
+    check(MRB_METHOD_FUNC_P(sort_m), "mrb_method_search finds Array#sort! as a C function");
+    mrb_define_method(core, core->array_class, "_compat_sort!", MRB_METHOD_FUNC(sort_m), MRB_ARGS_NONE());
+    mrb_method_t alias_m = mrb_method_search(core, core->array_class, mrb_intern_lit(core, "_compat_sort!"));
+    check(MRB_METHOD_FUNC_P(alias_m) && MRB_METHOD_FUNC(alias_m) == MRB_METHOD_FUNC(sort_m),
+          "mrb_define_method on core Array registers method searchable by mrb_method_search");
+
+    MV pkg = mrb_nil_value(), pkg_tgt = mrb_nil_value(), nilv = mrb_nil_value(), nested_file = mrb_nil_value();
+    mrbbc_module(&pkg, &nilv, "CompatPkg", &pkg_tgt);
+    mrbbc_class(&nested_file, &pkg, &nilv, "File", &pkg);
+    check(mrbbc_tag(&nested_file) == MRBBC_CLS, "nested CompatPkg::File class is allowed");
+
+    MV obj_cls = mrb_nil_value(), err_cls = mrb_nil_value(), std_err = mrb_nil_value(), no_meth = mrb_nil_value();
+    mrbbc_class(&obj_cls, &nilv, &nilv, "Object", &nilv);
+    mrbbc_getconst(&std_err, "StandardError");
+    mrbbc_class(&err_cls, &nilv, &std_err, "NameError", &nilv);
+    mrbbc_class(&no_meth, &nilv, &err_cls, "NoMethodError", &nilv);
+    check(mrbbc_tag(&obj_cls) == MRBBC_CLS && mrbbc_tag(&no_meth) == MRBBC_CLS,
+          "reopening Object, NameError < StandardError, and NoMethodError < NameError succeed");
+    free(core);
+  }
   *ret = mrb_nil_value();
 }
 

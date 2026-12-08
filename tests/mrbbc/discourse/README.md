@@ -221,3 +221,16 @@ The boundary: the runtime's case mappings without an option are ASCII-only, as t
 maps ASCII letters, U+0130, U+0131 and caseless characters only. So the inputs change case only in those characters; a
 Turkish title that needs another non-ASCII mapping (`ÇOK GÜZEL`) is checked to stop with NotImplementedError in each layout
 (3 more checks), rather than being mapped differently from CRuby. Unicode case mapping in general remains outside.
+
+## Whole files: BrowserDetection and ContentBuffer
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_utils.rb` compiles the pinned `lib/browser_detection.rb` and
+`lib/content_buffer.rb` whole and unchanged: no method is extracted, adapted or replaced, and neither has external
+dependencies. The CRuby reference requires the same snapshots. `utils_entry.rb` exercises:
+
+- `BrowserDetection.browser`, `.device` and `.os`: nil, empty string, unknown user agents, and all supported browser,
+  device and OS patterns (19 cases).
+- `ContentBuffer#initialize`, `apply_transform!` (`:delete` single-line and multi-line, `:insert` single-line and
+  multi-line) and `to_s` (4 cases).
+
+The 23 cases run in three layouts with default/stress GC (138 differential checks).

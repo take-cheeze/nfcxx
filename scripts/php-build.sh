@@ -69,7 +69,7 @@ if [ "$strict_types" -eq 1 ] && stale "$build/php_check" "$src"/php_tree.cpp "$s
   mv "$build/php_check.tmp.$$" "$build/php_check"
 fi
 rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
-  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/runtime/phprt_http.inc "$src"/runtime/phprt_session.inc "$src"/runtime/phprt_highlight.inc "$src"/runtime/phprt_builtins_openssl.inc "$src"/runtime/phprt_builtins_password.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
+  "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/runtime/phprt_builtins_mysqli.inc "$src"/runtime/phprt_builtins_fileinfo.inc "$src"/runtime/phprt_http.inc "$src"/runtime/phprt_session.inc "$src"/runtime/phprt_highlight.inc "$src"/runtime/phprt_builtins_openssl.inc "$src"/runtime/phprt_builtins_password.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
   cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c
   cc -std=c11 -O2 -c -o "$build/phprt_obj.o.tmp.$$" "$src"/runtime/phprt_obj.c
@@ -84,7 +84,7 @@ fi
 
 # The classes written in PHP (runtime/spl.php, runtime/reflection.php, runtime/date.php), each compiled once to $build/NAME.o: the
 # driver runs them before the program.
-preludes=(spl reflection date dom random)
+preludes=(spl reflection date dom random mysqli fileinfo)
 for p in "${preludes[@]}"; do
   if stale "$build/$p.o" "$src/runtime/$p.php" "${fe_srcs[@]}" "$root"/scripts/pathb-qbe-emit.rb; then
     [ -x "$root/build/qbe/qbe" ] || "$root/scripts/setup-qbe.sh" >&2
@@ -177,4 +177,4 @@ entry_esc=$(printf '%s' "$entry" | sed 's/\\/\\\\/g; s/"/\\"/g')
 # the declarations before their use
 { head -n 1 "$work/files.c"; echo "$decls"; tail -n +2 "$work/files.c"; } > "$work/files2.c"
 cc -std=c11 -O2 -I "$src/runtime" -c -o "$work/files.o" "$work/files2.c"
-cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/driver.o" -lpcre2-8 -lsqlite3 -luv -lhttp_parser -lcrypto -lcrypt -largon2 -lm
+cc -o "$out" "${objs[@]}" "$work/files.o" "$build/phprt.o" "$build/spl.o" "$build/reflection.o" "$build/date.o" "$build/dom.o" "$build/random.o" "$build/mysqli.o" "$build/fileinfo.o" "$build/driver.o" -lpcre2-8 -lsqlite3 -lmariadb -lmagic -luv -lhttp_parser -lcrypto -lcrypt -largon2 -lm

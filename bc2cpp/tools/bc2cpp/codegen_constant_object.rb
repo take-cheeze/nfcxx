@@ -61,10 +61,14 @@ class CodeGen
 
     impl = "#{cpp_name(target.owner, target.name)}_impl"
     call_argv, = direct_call_args(target, argv, impl)
-    "  // CONSTANT_OBJECT_CORE_BLOCK :#{name} -> #{target.owner}##{target.name} (stable class constant, compiled core " \
-      "class method) at the root context with the block\n" \
+    note = "  // CONSTANT_OBJECT_CORE_BLOCK :#{name} -> #{target.owner}##{target.name} (stable class constant, compiled core " \
+           'class method)'
+    call = "r#{d} = #{impl}(M, #{([recv] + call_argv).join(', ')});"
+    return "#{note}, root context only (ROOT_CONTEXT_ONLY)\n  #{call}\n" if root_context_only?
+
+    "#{note} at the root context with the block\n" \
       "  if (M->c == M->root_c) {\n" \
-      "    r#{d} = #{impl}(M, #{([recv] + call_argv).join(', ')});\n" \
+      "    #{call}\n" \
       "  } else {\n" \
       "  #{dynamic_dispatch_line(d, recv, name, argv)}" \
       "  }\n"
@@ -217,6 +221,8 @@ class CodeGen
     class_name = straight_line_constant_name(irep, idx, reg)
     return nil unless class_name && UniqueClassNames.table&.value?(class_name)
     return nil if (@registry[name] || []).any? { |definition| definition.owner == "#{class_name}.singleton" }
+    # FIBER_FREE_PLAIN: Fiber's functions are the fiber runtime's, which is not emitted.
+    return nil if class_name == 'Fiber' && fiber_free_plain?
 
     NativeSingletons.c_function(class_name, name)
   end

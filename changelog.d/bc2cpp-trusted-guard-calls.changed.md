@@ -1,0 +1,1 @@
+- bc2cpp: under `BC2CPP_TRUST_DECLARED`, the declaration checks that accept nil or an Integer (`@x: Integer`, `@x: Integer?`, `@x: C?`) are assumptions like the others, and the class test `bc2cpp_is_owner` is pure, so a trusted check no longer leaves a call behind. This saves 8.9 KB on rpg-maker-clone's Wio build (1,464 B internal flash, 7,428 B QSPI).

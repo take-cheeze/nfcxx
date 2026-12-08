@@ -278,18 +278,23 @@ PV *arr_append(PArr *a) {
   return &a->vals[e];
 }
 
+/* An element copied into the new element D, the way php copies array elements (zend_array_dup, array_values,
+ * array_merge, ...): a reference with other holders stays one, a lone one is copied as its value. */
+static void elem_copy(PV *d, const PV *x) {
+  if (x->tag == PHP_REFERENCE && ref_of(x)->rc > 1) {
+    if (d->tag == PHP_REFERENCE || d->tag == PHP_ARRAY) phprt_release(d);
+    ref_of(x)->rc++;
+    *d = *x;
+  } else {
+    phprt_assign(d, deref(x));
+  }
+}
+
 PArr *arr_copy(const PArr *s) {
   PArr *a = new_arr(s->n);
   for (int64_t e = 0; e < s->n; e++) {
     PV *v = arr_lookup_w(a, &s->keys[e]);
-    const PV *x = &s->vals[e];
-    if (x->tag == PHP_REFERENCE && ref_of(x)->rc > 1) {
-      /* a reference with other holders stays one (zend_array_dup); a lone one is copied as its value */
-      ref_of(x)->rc++;
-      *v = *x;
-    } else {
-      *v = pv_copy(x);
-    }
+    elem_copy(v, &s->vals[e]);
   }
   a->next = s->next;
   a->ipos = s->ipos;
@@ -410,9 +415,9 @@ void phprt_array_spread(PV *a, const PV *src) {
   s->rc++;
   for (int64_t e = 0; e < s->n; e++) {
     if (s->vals[e].tag == PHP_UNDEF) continue;
-    const PV *v = deref(&s->vals[e]);
-    if (s->keys[e].tag == PHP_STRING) phprt_assign(arr_lookup_w(arr(a), &s->keys[e]), v);
-    else phprt_assign(arr_append(arr(a)), v);
+    /* a reference with other holders stays one (ZEND_ADD_ARRAY_UNPACK): f(...[&$x]) passes $x to a by-reference
+     * parameter */
+    elem_copy(s->keys[e].tag == PHP_STRING ? arr_lookup_w(arr(a), &s->keys[e]) : arr_append(arr(a)), &s->vals[e]);
   }
   s->rc--;
 }
@@ -638,6 +643,14 @@ int phprt_fe_fetch_ref(PV *iter, PV *pos, PV *key, PV *val) {
   PV *s = ptr_of(iter);
   if (!s || s->tag != PHP_ARRAY) return 0;
   PArr *a = separate(s);
+  /* unset() in the body takes entries out (the later ones move down): the place after the element VAL is bound to,
+   * found again; that element itself unset, the one that moved into its place */
+  if (pos->v > 0 && (pos->v > a->n || a->vals[pos->v - 1].tag != PHP_REFERENCE || val->tag != PHP_REFERENCE ||
+                     ref_of(&a->vals[pos->v - 1]) != ref_of(val))) {
+    int64_t i = (pos->v < a->n ? pos->v : a->n) - 1;
+    while (i >= 0 && !(val->tag == PHP_REFERENCE && a->vals[i].tag == PHP_REFERENCE && ref_of(&a->vals[i]) == ref_of(val))) i--;
+    pos->v = i >= 0 ? i + 1 : pos->v - 1;
+  }
   if (pos->v >= a->n) return 0;
   phprt_assign_ref(val, &a->vals[pos->v]);
   if (key) phprt_assign(key, &a->keys[pos->v]);
@@ -1300,6 +1313,22 @@ static PStr *str_inc(const PStr *s) {
     char lead[1] = {carry};
     return concat(new_str(lead, 1), p);
   }
+  return p;
+}
+
+static PStr *str_dec(const PStr *s) {
+  PStr *p = new_str(s->s, s->len);
+  int64_t i = p->len - 1;
+  for (; i >= 0; i--) {
+    switch (p->s[i]) {
+      case 'a': p->s[i] = 'z'; continue;
+      case 'A': p->s[i] = 'Z'; continue;
+      case '0': p->s[i] = '9'; continue;
+      default: p->s[i]--; break;
+    }
+    break;
+  }
+  if (i < 0 || (p->len > 1 && p->s[0] == '0')) return new_str(p->s + 1, p->len - 1);
   return p;
 }
 
@@ -2020,7 +2049,9 @@ int builtin_lookup(const char *lname) {
   return -1;
 }
 
-const char *builtin_name(int id) { return builtin_info[id].name; }
+const char *builtin_name(int id) {
+  return id >= 0 && id < B_COUNT_ ? builtin_info[id].name : NULL;
+}
 int64_t builtin_byref(int id) { return builtin_info[id].byref; }
 
 /* A builtin called through a value (a callable): its argument count is checked here (the front end checks direct calls). */
@@ -2111,6 +2142,30 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         break;
       }
       set_long(&r, arr(a)->n);
+      break;
+    }
+    case B_STR_INCREMENT:
+    case B_STR_DECREMENT: {
+      int increment = id == B_STR_INCREMENT;
+      const char *fn = increment ? "str_increment" : "str_decrement";
+      PV arg = *deref(&args[0]);
+      if (!phprt_strict && arg.tag == PHP_NULL) {
+        deprecatedf("%s(): Passing null to parameter #1 ($string) of type string is deprecated", fn);
+        set_pstr(&arg, cstr(""));
+      } else if (arg.tag != PHP_STRING &&
+                 (phprt_strict || arg.tag == PHP_RESOURCE || !coerce_core(&arg, PHPTYPE_STRING, 0))) {
+        fatalf("TypeError", "%s(): Argument #1 ($string) must be of type string, %s given", fn, type_name(&arg));
+      }
+      const PStr *s = str(&arg);
+      if (!s->len) fatalf("ValueError", "%s(): Argument #1 ($string) cannot be empty", fn);
+      for (int64_t i = 0; i < s->len; i++) {
+        unsigned char c = s->s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')))
+          fatalf("ValueError", "%s(): Argument #1 ($string) must be composed only of alphanumeric ASCII characters", fn);
+      }
+      if (!increment && (s->s[0] == '0' || (s->len == 1 && (s->s[0] == 'a' || s->s[0] == 'A'))))
+        fatalf("ValueError", "str_decrement(): Argument #1 ($string) \"%s\" is out of decrement range", s->s);
+      set_pstr(&r, increment ? str_inc(s) : str_dec(s));
       break;
     }
     case B_STR_REPEAT: {
@@ -2326,7 +2381,10 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         set_parr(&r, o);
         break;
       }
-      for (int64_t e = 0; e < a->n; e++) phprt_assign(arr_append(o), id == B_ARRAY_KEYS ? &a->keys[e] : &a->vals[e]);
+      for (int64_t e = 0; e < a->n; e++) {
+        if (id == B_ARRAY_KEYS) phprt_assign(arr_append(o), &a->keys[e]);
+        else elem_copy(arr_append(o), &a->vals[e]);
+      }
       set_parr(&r, o);
       break;
     }
@@ -2336,7 +2394,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
         PArr *a = arg_array(&args[i], "array_merge", i + 1, "arrays");
         for (int64_t e = 0; e < a->n; e++) {
           PV *slot = a->keys[e].tag == PHP_LONG ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
-          phprt_assign(slot, &a->vals[e]);
+          elem_copy(slot, &a->vals[e]);
         }
       }
       set_parr(&r, o);
@@ -2348,7 +2406,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       int keep = nargs > 1 && phprt_truthy(&args[1]);
       for (int64_t e = a->n - 1; e >= 0; e--) {
         PV *slot = a->keys[e].tag == PHP_LONG && !keep ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
-        phprt_assign(slot, &a->vals[e]);
+        elem_copy(slot, &a->vals[e]);
       }
       set_parr(&r, o);
       break;
@@ -2386,7 +2444,7 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       int keep = nargs > 3 && phprt_truthy(&args[3]);
       for (int64_t e = off; e < off + len; e++) {
         PV *slot = a->keys[e].tag == PHP_LONG && !keep ? arr_append(o) : arr_lookup_w(o, &a->keys[e]);
-        phprt_assign(slot, &a->vals[e]);
+        elem_copy(slot, &a->vals[e]);
       }
       set_parr(&r, o);
       break;
@@ -2409,17 +2467,57 @@ void phprt_builtin(int id, PV *ret, PV *args, int nargs) {
       break;
     }
     case B_RANGE: {
-      const PV *lo = deref(&args[0]), *hi = deref(&args[1]);
+      const PV *ends[2] = {deref(&args[0]), deref(&args[1])};
       PArr *o = new_arr(4);
-      int is_float = lo->tag == PHP_DOUBLE || hi->tag == PHP_DOUBLE || (nargs > 2 && deref(&args[2])->tag == PHP_DOUBLE);
-      if (lo->tag == PHP_STRING || hi->tag == PHP_STRING) phprt_fatal("Error", "range() of strings is not supported by the PHP front end");
+      /* php 8.3's range(): a string end is a number when numeric, else its first byte (an empty string is 0); a
+       * one-byte numeric string is either (a byte when the other end is a byte too). Bytes give a range of
+       * one-byte strings. */
+      enum { R_LONG, R_DOUBLE, R_BYTE, R_DIGIT };
+      int kind[2];
+      int64_t lv[2];
+      double dv[2];
+      for (int k = 0; k < 2; k++) {
+        const PV *e = ends[k];
+        kind[k] = e->tag == PHP_DOUBLE ? R_DOUBLE : R_LONG;
+        if (e->tag == PHP_STRING) {
+          PStr *sv = str(e);
+          int t = sv->len ? numeric_str(sv->s, sv->len, &lv[k], &dv[k], NULL) : 2;
+          if (!sv->len) lv[k] = 0;
+          kind[k] = t == 1 ? R_DOUBLE : t == 2 ? (sv->len == 1 ? R_DIGIT : R_LONG) : R_BYTE;
+          if (t == 1) lv[k] = (int64_t)dv[k];
+          else dv[k] = (double)lv[k];
+          if (kind[k] == R_BYTE || kind[k] == R_DIGIT) dv[k] = (double)(unsigned char)sv->s[0];
+          if (kind[k] == R_BYTE && sv->len > 1)
+            warnf("range(): Argument #%d ($%s) must be a single byte, subsequent bytes are ignored", k + 1, k ? "end" : "start");
+        } else {
+          lv[k] = get_long(e);
+          dv[k] = get_double(e);
+        }
+      }
+      int is_float = kind[0] == R_DOUBLE || kind[1] == R_DOUBLE || (nargs > 2 && deref(&args[2])->tag == PHP_DOUBLE);
+      int bytes = kind[0] >= R_BYTE && kind[1] >= R_BYTE;
+      if (bytes && !(nargs > 2 && deref(&args[2])->tag == PHP_DOUBLE && get_double(&args[2]) != floor(get_double(&args[2])))) {
+        int64_t a = (int64_t)dv[0], b = (int64_t)dv[1], st = nargs > 2 ? get_long(&args[2]) : 1;
+        if (st < 0) st = -st;
+        if (st == 0) phprt_fatal("ValueError", "range(): Argument #3 ($step) cannot be 0");
+        for (int64_t i = a;; i += a <= b ? st : -st) {
+          char ch = (char)i;
+          set_pstr(arr_append(o), new_str(&ch, 1));
+          if (a <= b ? b - i < st : i - b < st) break;
+        }
+        set_parr(&r, o);
+        break;
+      }
+      for (int k = 0; k < 2; k++)
+        if (kind[k] == R_BYTE) lv[k] = 0, dv[k] = 0; /* a non-numeric string against a number: 0 */
+        else if (kind[k] == R_DIGIT) dv[k] = (double)lv[k];
       if (is_float) {
-        double a = get_double(lo), b = get_double(hi), st = nargs > 2 ? fabs(get_double(&args[2])) : 1.0;
+        double a = dv[0], b = dv[1], st = nargs > 2 ? fabs(get_double(&args[2])) : 1.0;
         if (st == 0) phprt_fatal("ValueError", "range(): Argument #3 ($step) cannot be 0");
         int64_t cnt = (int64_t)floor(fabs(b - a) / st);
         for (int64_t i = 0; i <= cnt; i++) set_double(arr_append(o), a < b || a == b ? a + i * st : a - i * st);
       } else {
-        int64_t a = get_long(lo), b = get_long(hi), st = nargs > 2 ? get_long(&args[2]) : 1;
+        int64_t a = lv[0], b = lv[1], st = nargs > 2 ? get_long(&args[2]) : 1;
         if (st < 0) st = -st;
         if (st == 0) phprt_fatal("ValueError", "range(): Argument #3 ($step) cannot be 0");
         if (a <= b) for (int64_t i = a; i <= b; i += st) { set_long(arr_append(o), i); if (b - i < st) break; }

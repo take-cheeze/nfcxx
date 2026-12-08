@@ -11,10 +11,13 @@
 # and factories, a virtual base's postfix operators, wide enums, a reference type's opAssign), kinds.cpp (scoped and
 # nohandle reference types, weak references through the weakref add-on), conversions.cpp (functions, operators,
 # constructors and factories not called when an argument does not convert; containers and pointers to value types in
-# callbacks), templates.cpp (C++ class templates as script template types, each instance an explicit template
-# specialization) and fntemplates.cpp (function and member function templates, each listed specialization a function of
-# its own) are built with nfcxx -std=c++26 -freflection once
-# per backend, run, and their output compared with expected.txt and <name>.expected.txt. Each is built twice per backend:
+# callbacks), templates.cpp (class templates), fntemplates.cpp (function templates), optionals.cpp (optional value types),
+# smartptrs.cpp (smart pointers of counted reference types as plain handles), smartptrs2.cpp (user intrusive pointer
+# types, smart pointer namespace variables, optionals of smart pointers, smart pointers in script interface methods, script
+# template instances with handle and const subtypes) and containers2.cpp (std::deque, std::list and the sets as array<T>,
+# fixed-extent spans, containers of containers, std::pair as pair<A, B>, maps with other keys than std::string as map<K, V>)
+# are built with nfcxx -std=c++26 -freflection and compared with expected.txt and <name>.expected.txt.
+# Each is built twice per backend:
 # with native calls against libangelscript.a, and with -DAS_MAX_PORTABILITY (every registration through the generic
 # calling convention) against libangelscript-portable.a, which has no native calls, so a registration that is not generic
 # fails; the output must be the same.
@@ -29,24 +32,40 @@ as=build/angelscript
 if { [ ! -f "$as/libangelscript.a" ] || [ ! -f "$as/libangelscript-portable.a" ] || [ ! -f "$as/scriptarray.o" ] || [ ! -f "$as/scriptdictionary.o" ] || [ ! -f "$as/weakref.o" ]; } && ! scripts/setup-angelscript.sh >"$tmp/setup.log" 2>&1; then
   echo "SKIP angelscript: scripts/setup-angelscript.sh failed (network?)"; tail -3 "$tmp/setup.log"; exit 0
 fi
+jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+ver=$(sed -n 's/^version: //p' "$as/MANIFEST")
 for be in $backends; do
+  pids=()
+  tags=()
   for mode in native generic; do
-  lib=$as/libangelscript.a; flags=
-  [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
-  for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates fntemplates; do
-    want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
-    bin=$tmp/$prog-$be-$mode
-    addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
-    if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
-                 $addons "$lib" -lpthread -o "$bin" 2>&1); then
-      echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; fail=1; continue
-    fi
-    if "$bin" >"$bin.out" 2>&1 && diff -u "$want" "$bin.out" >"$bin.diff"; then
-      echo "ok   $be $mode angelscript $prog ($(sed -n 's/^version: //p' "$as/MANIFEST"))"
-    else
-      echo "FAIL $be $mode $prog: output"; head -30 "$bin.diff" "$bin.out"; fail=1
-    fi
+    lib=$as/libangelscript.a; flags=
+    [ $mode = generic ] && { lib=$as/libangelscript-portable.a; flags=-DAS_MAX_PORTABILITY; }
+    for prog in game world extras calls spaces cycles handles lists behaviors containers pointers kinds conversions templates fntemplates optionals smartptrs smartptrs2 containers2; do
+      tag="$be-$mode-$prog"
+      tags+=("$tag")
+      while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 0.05; done
+      (
+        want=tests/angelscript/$prog.expected.txt; [ $prog = game ] && want=tests/angelscript/expected.txt
+        bin=$tmp/$tag
+        addons="$as/scriptstdstring.o $as/scriptarray.o $as/scriptdictionary.o"; [ $prog = kinds ] && addons="$addons $as/weakref.o"
+        if ! out=$(NFCXX_BACKEND=$be ./nfcxx -std=c++26 -freflection $flags -Ilib/asbind -I"$as/include" tests/angelscript/$prog.cpp \
+                     $addons "$lib" -lpthread -o "$bin" 2>&1); then
+          { echo "FAIL $be $mode $prog: compile"; grep -m10 -A3 ' error' <<<"$out" || head -10 <<<"$out"; } > "$bin.msg"
+          touch "$bin.fail"
+        elif "$bin" >"$bin.out" 2>&1 && diff -u "$want" "$bin.out" >"$bin.diff"; then
+          echo "ok   $be $mode angelscript $prog ($ver)" > "$bin.msg"
+        else
+          { echo "FAIL $be $mode $prog: output"; head -30 "$bin.diff" "$bin.out"; } > "$bin.msg"
+          touch "$bin.fail"
+        fi
+      ) &
+      pids+=($!)
+    done
   done
+  for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
+  for tag in "${tags[@]}"; do
+    [ -f "$tmp/$tag.msg" ] && cat "$tmp/$tag.msg"
+    [ -f "$tmp/$tag.fail" ] && fail=1
   done
 done
 exit $fail

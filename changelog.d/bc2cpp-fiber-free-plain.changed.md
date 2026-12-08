@@ -1,0 +1,1 @@
+- bc2cpp: when CORE_FIBER_FREE holds, no method or block takes a resumable form and the fiber runtime is not generated. This saves 16.6 KB on the Wio (3,528 B internal flash, 13,104 B QSPI). `BC2CPP_FIBER_FREE_PLAIN=0` keeps the resumable forms.

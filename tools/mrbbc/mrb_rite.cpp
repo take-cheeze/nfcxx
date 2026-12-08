@@ -208,9 +208,10 @@ void skip_debug_record(Reader &r, Irep &irep, std::size_t flen_names, int depth)
   const std::uint32_t rec_size = r.u32("DBG record size");
   const std::uint16_t flen = r.u16("DBG file count");
   for (std::uint16_t f = 0; f < flen; ++f) {
-    r.u32("DBG start position");
+    const std::uint32_t start_pos = r.u32("DBG start position");
     const std::uint16_t name = r.u16("DBG file name index");
     if (name >= flen_names) throw ReadError("DBG file name index " + std::to_string(name) + " out of range");
+    irep.dbg_files.push_back({start_pos, name});
     const std::uint32_t count = r.u32("DBG line entry count");
     const std::uint8_t type = r.u8("DBG line type");
     switch (type) {
@@ -305,6 +306,7 @@ Module read_module(const std::uint8_t *data, std::size_t size) {
         r.p += len;
       }
       skip_debug_record(r, m.root, names, 0);
+      m.dbg_filenames = std::move(filenames);
       if (r.p != sec_end) throw ReadError("DBG section size does not match its records");
     } else if (std::memcmp(ident, "LVAR", 4) == 0) {
       if (!have_irep) throw ReadError("LVAR section before IREP");

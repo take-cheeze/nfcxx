@@ -12,6 +12,9 @@
 #
 # INT_PAIR_OUTLINE: mrb_as_int is two out-of-line calls (mrb_ensure_int_type, mrb_integer_func) and Integer#/ of a
 # pair three; one shared helper per form runs the same calls in the same order.
+#
+# AS_INT_CONST: a site whose operand the C++ compiler sees is a Fixnum (a LOADI register, mostly) reads it with
+# mrb_fixnum instead of calling the shared helper; mrb_as_int of a Fixnum is that value, with no coercion to run.
 module IntBoxOutline
   module_function
 
@@ -25,6 +28,10 @@ module IntBoxOutline
 
   def pair_on?
     ENV['BC2CPP_INT_PAIR_OUTLINE'] != '0'
+  end
+
+  def as_int_const_on?
+    ENV['BC2CPP_AS_INT_CONST'] != '0'
   end
 
   # The env slot for register address `expr`, or nil for the mrb_int_value form.
@@ -77,9 +84,24 @@ module IntBoxOutline
   CPP
 
   # mrb_as_int keeps its spelling at every site (mruby.h's macro); the one call it becomes holds both reads.
-  AS_INT = <<~CPP
+  AS_INT_HELPER = <<~CPP
     [[gnu::noinline]] inline mrb_int bc2cpp_as_int(mrb_state* M, mrb_value v) { return mrb_as_int(M, v); }
     #undef mrb_as_int
-    #define mrb_as_int(mrb, val) bc2cpp_as_int(mrb, val)
   CPP
+
+  AS_INT_CALL = "#define mrb_as_int(mrb, val) bc2cpp_as_int(mrb, val)\n"
+
+  AS_INT_CONST = <<~CPP
+    static inline mrb_int bc2cpp_as_int_c(mrb_state* M, mrb_value v) {
+    #ifdef __GNUC__
+      if (__builtin_constant_p(mrb_fixnum_p(v)) && mrb_fixnum_p(v)) return mrb_fixnum(v);
+    #endif
+      return bc2cpp_as_int(M, v);
+    }
+    #define mrb_as_int(mrb, val) bc2cpp_as_int_c(mrb, val)
+  CPP
+
+  def as_int_runtime
+    AS_INT_HELPER + (as_int_const_on? ? AS_INT_CONST : AS_INT_CALL)
+  end
 end
