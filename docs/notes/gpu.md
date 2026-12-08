@@ -457,10 +457,10 @@ limited to |x| < 2^31 * pi / 2 (about 3.4e9): the nearest multiple is an `int`. 
 GPUs); a float-only form would need a Payne-Hanek reduction for large arguments.
 
 `tests/cuda/intrinsics/math.cu` checks these on the GPU against the host: exact functions bit for bit, the
-approximate ones within the tolerance above. It is not yet in `tests/cuda/intrinsics/run.sh`: its host copy needs
-host placeholders for `__fdividef`, `__saturatef`, `__ldg` and `__dp4a` in `lib/cuda/nfcxx_cuda.h`. Until those land,
-the device side was checked by lowering the kernel to PTX, assembling it, and running it with a harness that
-loads the cubin (0 mismatches over 57,344 checks; the mutant max -> min gives 4094 mismatches).
+approximate ones within the tolerance above. It is in `tests/cuda/intrinsics/run.sh` and passes on the GPU (57,344 checks,
+0 mismatches). Its host copy uses the placeholders of `lib/cuda/nfcxx_cuda.h`: `__fdividef` (0 for a divisor in
+(2^126, 2^128), as CUDA), `__saturatef` (clamps to [0, 1], NaN to 0), `__ldg` (a plain load) and `__dp4a` (the signed dot
+product of the four int8 lanes plus the third argument). The host copy never runs them, so the test does not check them on the host.
 
 ## SPIR-V kernel emitter for OpenCL (Intel XPU)
 
