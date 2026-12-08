@@ -17,6 +17,7 @@ require 'tmpdir'
 require_relative 'check_support'
 require_relative 'fixture_runtime'
 require_relative '../../tools/bc2cpp/keep_summary'
+require_relative '../../tools/bc2cpp/keep_fuse'
 
 suite = FixtureCheck.new('gc_root_check')
 suite.require_mrbc!
@@ -34,6 +35,33 @@ call_scans.each do |body|
   raise "call-name scan differs for #{body.inspect}" unless actual == body.scan(KeepSummary::NAME).flatten
 end
 suite.check("the call-name scanner preserves #{call_scans.size} lexical cases", true)
+
+# KEEP_FUSE: a read rooted right after it calls its `_kept` form; anything but an immediate load into another register
+# between them, a read the unit has no `_kept` form for, or a guarded read whose other arm is a register stays apart.
+fuse_defs = "static inline mrb_value bc2cpp_getidx_kept(mrb_state* M, mrb_value recv, mrb_value key) {\n" \
+            "static inline mrb_value bc2cpp_ary_entry_kept(mrb_state* M, mrb_value ary, mrb_int n) {\n"
+fuse = lambda do |body|
+  KeepFuse.apply("#{fuse_defs}#{body}").delete_prefix(fuse_defs)
+end
+suite.check('a rooted read calls its _kept form, across immediate loads into other registers (KEEP_FUSE)',
+            fuse.call("  r5 = bc2cpp_getidx(M, r5, r6);\n  bc2cpp_keep(M, r5);\n") ==
+              "  r5 = bc2cpp_getidx_kept(M, r5, r6);\n" &&
+            fuse.call("r9 = bc2cpp_ary_entry(M, r4, bc2cpp_i);\nr10 = mrb_fixnum_value(bc2cpp_i);\nbc2cpp_keep(M, r9);\n") ==
+              "r9 = bc2cpp_ary_entry_kept(M, r4, bc2cpp_i);\nr10 = mrb_fixnum_value(bc2cpp_i);\n" &&
+            fuse.call("  r6 = mrb_array_p(r5) ? bc2cpp_ary_entry(M, r5, 1) : (1 == 0 ? r5 : mrb_nil_value());\n" \
+                      "  bc2cpp_keep(M, r6);\n") ==
+              "  r6 = mrb_array_p(r5) ? bc2cpp_ary_entry_kept(M, r5, 1) : (1 == 0 ? r5 : mrb_nil_value());\n")
+kept_apart = [
+  "  r5 = bc2cpp_getidx(M, r5, r6);\n  r7 = f(M, r5);\n  bc2cpp_keep(M, r5);\n",
+  "  r5 = bc2cpp_getidx(M, r5, r6);\n  r5 = mrb_nil_value();\n  bc2cpp_keep(M, r5);\n",
+  "  r5 = bc2cpp_getidx(M, r5, r6);\nL_3:;\n  bc2cpp_keep(M, r5);\n",
+  "  r5 = bc2cpp_getidx(M, r5, r6);\n  bc2cpp_keep(M, r6);\n",
+  "  r5 = bc2cpp_getidx0(M, r5);\n  bc2cpp_keep(M, r5);\n",
+  "  r5 = bc2cpp_getidx(M, r5, r6) ? r1 : (r2);\n  bc2cpp_keep(M, r5);\n",
+  "  r6 = mrb_array_p(r5) ? bc2cpp_ary_entry(M, r5, 0) : (0 == 0 ? r5 : mrb_nil_value());\n  bc2cpp_keep(M, r6);\n"
+]
+suite.check('a call, a write of the read register, a label, another register, an undefined form and a register arm ' \
+            'keep the root apart', kept_apart.all? { |body| fuse.call(body) == body })
 
 # LOOP_ARENA: a numeric op's scoped temporary, a yield's argument buffer and an Array literal's elements do not refuse
 # the method's loops; any other mrb_value local does.
@@ -723,15 +751,18 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
               code.include?('bc2cpp_gv_set(M,') && code.include?('bc2cpp_keep_old(M, ARY_PTR(a)[n]);') &&
               embedded_store.call('ivar_cur'))
   suite.check('a Hash store looks the old value up first', code.include?('bc2cpp_hash_aset(M,'))
-  suite.check('an element read is rooted where a by-name call may unlink it',
-              code.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);.*?bc2cpp_keep\(M, r\d+\);/m))
+  # KEEP_FUSE: a root right after its read is the read's `_kept` form (checked with BC2CPP_KEEP_FUSE=0 below).
+  rooted_read = /bc2cpp_ary_entry_kept\(M, r\d+, 0\);|bc2cpp_ary_entry\(M, r\d+, 0\);.*?bc2cpp_keep\(M, r\d+\);/m
+  fused_names = KeepFuse::KEPT.values
+  roots = ->(text) { text.include?('bc2cpp_keep(') || fused_names.any? { |name| text.include?("#{name}(M, ") } }
+  suite.check('an element read is rooted where a by-name call may unlink it', code.match?(rooted_read))
   pure_body = ->(text) { text[/GcRoot_pure_between_impl\(mrb_state\* M, mrb_value self\) \{.*?\n\}\n/m].to_s }
   suite.check('an element read followed only by PURE_CALLS is not rooted',
-              pure_body.call(code).include?('bc2cpp_ary_entry(M,') && !pure_body.call(code).include?('bc2cpp_keep('))
+              pure_body.call(code).include?('bc2cpp_ary_entry(M,') && !roots.call(pure_body.call(code)))
   literal_body = code[/GcRoot_literal_between_impl\(mrb_state\* M, mrb_value self\) \{.*?\n\}\n/m].to_s
   suite.check('a read held across a literal-keyed Hash literal and a literal `===` is not rooted',
               literal_body.include?('mrb_hash_new_capa(M, 3)') && literal_body.include?('bc2cpp_equal_literal(M, ') &&
-              !literal_body.include?('bc2cpp_keep('))
+              !roots.call(literal_body))
   suite.check('a slot holding only immediates replaces its value unrooted (IMMEDIATE_OLD)',
               !embedded_store.call('ivar_flag') && code.include?('/* IMMEDIATE_OLD */'))
   suite.check('a slot that also holds a String roots the value an immediate store replaces',
@@ -755,15 +786,14 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
                 !writer_body.call(inline).include?('bc2cpp_embed_store'))
   end
   suite.check('a read held across a direct call that unlinks it keeps its root',
-              body_of.call(code, 'callee_unlinks').include?('bc2cpp_keep(M, ') &&
+              roots.call(body_of.call(code, 'callee_unlinks')) &&
               body_of.call(code, 'callee_unlinks').include?('GcRoot_zap$21_impl(M, '))
   suite.check('a read held only across clean direct calls is not rooted (ELEMENT_READ_SUMMARY)',
               body_of.call(code, 'clean_callee_between').include?('GcRoot_mark_all_impl(M, ') &&
-              !body_of.call(code, 'clean_callee_between').include?('bc2cpp_keep(') && !code.include?('KEEP_SUMMARY'))
+              !roots.call(body_of.call(code, 'clean_callee_between')) && !code.include?('KEEP_SUMMARY'))
   try_body = code[/GcRoot_rescue_clear_by_name_impl_rescue_try\(mrb_state\* M, void\* ud\) \{.*?\n\}\n/m].to_s
   suite.check('a try body roots its element read, and the method around it does not',
-              try_body.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);.*?bc2cpp_keep\(M, r\d+\);/m) &&
-              !body_of.call(code, 'rescue_clear_by_name').include?('bc2cpp_keep('))
+              try_body.match?(rooted_read) && !roots.call(body_of.call(code, 'rescue_clear_by_name')))
   # ELEMENT_READ_BODIES: the read whose value only feeds a branch is not rooted in a try body, a block function or an
   # inlined loop body; BC2CPP_ELEMENT_READ_BODIES=0 roots each again.
   dead_bodies = lambda do |text|
@@ -774,8 +804,8 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
   end
   # The `@cells[0]` read's destination is never rooted (a loop's own element root is another register).
   read_rooted = lambda do |body|
-    dest = body[/(r\d+) = bc2cpp_ary_entry\(M, r\d+, (?!bc2cpp_each_i)[^;]*\);/, 1]
-    dest && body.include?("bc2cpp_keep(M, #{dest});")
+    dest, kept = body.match(/(r\d+) = bc2cpp_ary_entry(_kept)?\(M, r\d+, (?!bc2cpp_each_i)[^;]*\);/)&.captures
+    dest && (kept || body.include?("bc2cpp_keep(M, #{dest});"))
   end
   dead = dead_bodies.call(code)
   suite.check('a dead read in a try body, a block function and a loop body is not rooted (ELEMENT_READ_BODIES)',
@@ -832,7 +862,7 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
       ENV.delete('BC2CPP_ELEMENT_READ_SUMMARY')
     end
     suite.check('BC2CPP_ELEMENT_READ_SUMMARY=0 roots it again',
-                body_of.call(unsummarised, 'clean_callee_between').include?('bc2cpp_keep('))
+                roots.call(body_of.call(unsummarised, 'clean_callee_between')))
   end
   Dir.mktmpdir('bc2cpp-gc-root-impure') do |impure_dir|
     ENV['BC2CPP_ELEMENT_READ_PURE'] = '0'
@@ -841,7 +871,21 @@ Dir.mktmpdir('bc2cpp-gc-root') do |dir|
     ensure
       ENV.delete('BC2CPP_ELEMENT_READ_PURE')
     end
-    suite.check('BC2CPP_ELEMENT_READ_PURE=0 roots that read again', pure_body.call(impure).include?('bc2cpp_keep('))
+    suite.check('BC2CPP_ELEMENT_READ_PURE=0 roots that read again', roots.call(pure_body.call(impure)))
+  end
+  suite.check('a rooted element read calls bc2cpp_ary_entry_kept (KEEP_FUSE)',
+              code.match?(/bc2cpp_ary_entry_kept\(M, r\d+, 0\);/) &&
+              !code.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);\n\s*bc2cpp_keep\(M, r\d+\);/))
+  Dir.mktmpdir('bc2cpp-gc-root-fuse') do |fuse_dir|
+    ENV['BC2CPP_KEEP_FUSE'] = '0'
+    begin
+      unfused, = Bc2cppFixtureRuntime.generate(SOURCE, fuse_dir, core: true, only_owners: OWNERS)
+    ensure
+      ENV.delete('BC2CPP_KEEP_FUSE')
+    end
+    suite.check('BC2CPP_KEEP_FUSE=0 roots each read on its own line',
+                unfused.match?(/bc2cpp_ary_entry\(M, r\d+, 0\);\n\s*bc2cpp_keep\(M, r\d+\);/) &&
+                !fused_names.any? { |name| unfused.include?(name) })
   end
 
   if build.nil?

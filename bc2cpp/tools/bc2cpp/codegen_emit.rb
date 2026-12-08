@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'branch_hints'
+require_relative 'keep_fuse'
 require_relative 'presym_spelling'
 require_relative 'core_native_candidates'
 require_relative 'native_frame_use'
@@ -1430,6 +1431,7 @@ class CodeGen
       }
 
     CPP
+      .then { |text| text + KeepFuse.wrapper('bc2cpp_ary_entry', 'mrb_value ary, mrb_int n', 'ary, n') }
   end
 
   # ARY_WRITE_INLINE: same-TU fast paths in front of mrb_ary_push, mrb_ary_set and mrb_ary_splice (src/array.c), for
