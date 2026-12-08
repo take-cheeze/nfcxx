@@ -1036,6 +1036,18 @@ Sanitizer option tokens are text; the native world's existing malformed-UTF-8 bo
 - the state records the body hands to the modules planner and the eccp planner (`NfcxxBody.state_records`) come from
   `nfcxx-state-records`.
 
+Planner subprocesses the body would start as `ruby scripts/X.rb` run the registered helper instead (`NfcxxBody#script_cmd`,
+same argv, stdin, output and status; about 1 ms against about 40 ms for a Ruby start):
+
+- `nfcxx-early-exit` (`NFCXX_EARLY_EXIT_BACKEND`): `scripts/nfcxx-early-exit.rb` compiled unchanged, the `pre` and `post`
+  checks of `early_pre`/`post_early` (world `nfcxx_early_exit_mrbbc`);
+- `nfcxx-link` (`NFCXX_LINK_BACKEND`): `nfcxx-link-core.rb` + `nfcxx-link-main.rb`, the `records-rm` and `compile-clean`
+  steps (world `nfcxx_link`, `tests/bc2cpp/mrbbc_fixture_world.rb`: each case in a fresh directory, the files left compared
+  too). Its rm -rf step is not named `rm_rf`: a program method of that name takes `FileUtils.rm_rf` from the host (the
+  host-constant send is lowered only for names the program does not define).
+- `scripts/nfcxx-cache-check.rb` stays Ruby: it needs `ENV` (no host object), `Digest::SHA256`, `Find`, `File.realpath`,
+  `Regexp.last_match`, `StringIO#string`, `STDOUT.dup`/`reopen` and Open3's `err:` option, none of which the runtime has.
+
 Otherwise the driver does the same work in-process, as before, so a checkout that never ran
 `scripts/setup-mrbbc-scripts.rb` is unchanged. It does not go through the bash launchers, whose fallback would start a
 second Ruby. Freshness is the launchers' check: the executable must be newer than every listed source. Each launcher has its

@@ -447,7 +447,7 @@ module NfcxxBody
   # the early exits before the setup (scripts/nfcxx-early-exit.rb pre), and the --emit-hip route (status 3)
   def early_pre
     recs = early_records
-    _out, err, st = capture(ruby_cmd, script("nfcxx-early-exit.rb"), "pre", stdin: recs, env: @env)
+    _out, err, st = capture(*script_cmd("nfcxx-early-exit.rb"), "pre", stdin: recs, env: @env)
     $stderr.write(err)
     case st
     when 0 then nil
@@ -470,7 +470,7 @@ module NfcxxBody
   end
 
   def post_early
-    _out, err, st = capture(ruby_cmd, script("nfcxx-early-exit.rb"), "post", stdin: early_records, env: @env)
+    _out, err, st = capture(*script_cmd("nfcxx-early-exit.rb"), "post", stdin: early_records, env: @env)
     $stderr.write(err)
     raise Exit.new(st) unless st == 0
   end
@@ -1094,20 +1094,20 @@ module NfcxxBody
       end
     end
     compile_clean(eccp_out) if flag?("compile_only") && v("ncpp").to_i > 0
-    run_cmd(ruby_cmd, script("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
+    run_cmd(*script_cmd("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
     cache_check
     envs_hash = envs.to_h { |e| e.split("=", 2) }
     st = run_cmd(ruby_cmd, script("nfcxx-eccp-run.rb"), *(cd ? ["--cd=#{cd}"] : []), *envs.map { |e| "--env=#{e}" }, "--", *argv,
                  env: @env)
     raise Exit.new(st) unless st == 0
-    run_cmd(ruby_cmd, script("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
+    run_cmd(*script_cmd("nfcxx-link.rb"), "records-rm", "--", *a("files"), env: @env)
     second_pass(eccp_out)
     cache_store(eccp_out)
     depmode(eccp_out)
   end
 
   def compile_clean(out)
-    run_cmd(ruby_cmd, script("nfcxx-link.rb"), "compile-clean", out, *a("srcs"), env: @env)
+    run_cmd(*script_cmd("nfcxx-link.rb"), "compile-clean", out, *a("srcs"), env: @env)
   end
 
   def second_pass(out)
