@@ -1054,8 +1054,9 @@ spawns, that is small. `tests/driver-mrbbc/run.rb` checks each hook's answers th
 in-process Ruby; in CI's mrbbc step, it also requires the helpers to be built.
 
 The planner scripts the body runs as `ruby scripts/NAME.rb` subprocesses go through `NfcxxBody#script_cmd`, which runs the
-helper registered for NAME (`HELPER_LIST`, `script:`) when it is fresh. Here a helper replaces a CRuby start (about 45 ms of
-CPU, 60 to 120 ms of wall time on a loaded machine) with a start of a few milliseconds. Each script keeps its command line in
+helper registered for NAME (`HELPER_LIST`, `script:`) when it is fresh. Here a helper replaces a CRuby start (8 to 15 ms
+with the driver's --disable=gems, idle machine) with one of 2 to 4 ms: about 50 ms less per compile (9 starts for
+`-MD -c`, 8 to link, 5 for `-E`; wall and CPU time, best and median of 21 runs). Each script keeps its command line in
 a `main` of its module; the `.rb` entry runs `exit Module.main(ARGV)` and the helper's entry (`NAME-main.rb`) is
 `Module.main(ARGV)`, with `status: true`. The worlds `tests/bc2cpp/run_nfcxx_<name>.sh` compare each helper with its Ruby script
 (stdout, stderr, status, and side effects) through `tests/bc2cpp/mrbbc_planner_world.rb`, which builds the helper from its
