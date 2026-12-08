@@ -327,6 +327,10 @@ struct Ctx {
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
+  bool unwind_exit = false;  // a check jumps to the function's one unwind exit (emit_unwind_check, close_unwind_exit)
+  // a method's bind that root_frame emits with its entry (mrbbc_method_enter_bind): the count register and the shape
+  std::string enter_given;
+  unsigned long enter_shape = 0;
   std::ostringstream body;
   std::vector<std::pair<std::string, std::size_t>> slots;
 
@@ -2311,14 +2315,31 @@ void emit_gem_guard(Ctx &c, const std::string &recv, const std::string &name) {
          symbol_data(c.sh, " " + tokens + " ") + "\"))");
 }
 
+// Jumps to the function's unwind exit when pending (a bool) holds; close_unwind_exit places the exit.
+void emit_unwind_exit(Ctx &c, const std::string &pending) {
+  c.unwind_exit = true;
+  c.line("(if " + pending + " (then (goto \"unwind_exit\")))");
+}
+
+// The end of a body whose checks jump to the unwind exit: there a pending return whose home is this frame is taken into %0
+// (what each check did in place before), and the function returns. The body itself returns before it.
+void close_unwind_exit(Ctx &c) {
+  if (!c.unwind_exit) return;
+  const char *fn = c.kind == Kind::Main ? "mrbbc_unwind_top_check" : "mrbbc_unwind_check";
+  c.line("(return)");
+  c.line("(label \"unwind_exit\")");
+  c.line("(let " + c.fresh() + " bool (call bool &\"" + std::string(fn) + "\" %0 $\"frame\"))");
+  c.line("(return)");
+}
+
 // Whether the value of a call's result must be checked for a `return` leaving a block: the calls of a method or a block
 // may run a block that returns out of the method, and the check (mrbbc_unwinding) passes the pending return on.
+// Every check of a function jumps to one exit that takes the pending exit (root_frame), so a check site passes no arguments.
 void emit_unwind_check(Ctx &c) {
   if (c.kind == Kind::Main && !c.sh.top_return) return;
   std::string p = c.fresh();
-  const char *fn = c.kind == Kind::Main ? "mrbbc_unwind_top_check" : "mrbbc_unwind_check";
-  c.line("(let " + p + " bool (call bool &\"" + fn + "\" %0 $\"frame\"))");
-  c.line("(if " + p + " (then (return)))");
+  c.line("(let " + p + " bool (call bool &\"mrbbc_unwinding\"))");
+  emit_unwind_exit(c, p);
 }
 
 // argv[i] = R[a+i] for i in 1..n (argv[0] is the caller's).
@@ -4432,9 +4453,23 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "  (eval (call void &\"mrbbc_method_frame\" $\"gcf\"))\n";
     }
   } else if (c.kind == Kind::Method && region_data.empty()) {
-    out << "  (eval (call void &\"mrbbc_method_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ") %1))\n";
-    if (errors) {
-      out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+    const std::size_t n = frame_regs + slot_values(c);
+    // the frame's size and the bind's shape in one word (mrbbc_method_enter_bind): 22 bits of shape, 9 of size, so the word
+    // is a positive 32-bit long
+    if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22)) {
+      out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
+          << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
+    } else {
+      out << "  (eval (call void &\"mrbbc_method_enter\" $\"gcf\" $\"frame\" (const long " << n << ") %1))\n";
+      if (errors) {
+        out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+      }
+      if (!c.enter_given.empty()) {
+        const std::string r1 = c.fresh();
+        out << "  (let " << r1 << " (ptr unsigned_char) (offset $\"frame\" " << kV() << "))\n"
+            << "  (let " << c.enter_given << " long (call long &\"mrbbc_bind\" " << r1 << " %1 %3 %4 (const long "
+            << c.enter_shape << ")))\n";
+      }
     }
   } else {
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
@@ -4926,8 +4961,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                                 (static_cast<unsigned long>(pr.kd & 1) << 19) |
                                 (strict_f << 20) |
                                 (fast_f << 21);
-    c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
-           kwop + " (const long " + std::to_string(shape) + ")))");
+    if (method && !c.heap && !pr.noblock) {
+      c.enter_given = c.given;
+      c.enter_shape = shape;
+    } else {
+      c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
+             kwop + " (const long " + std::to_string(shape) + ")))");
+    }
     if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
     // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
     if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
@@ -7807,6 +7847,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
+  close_unwind_exit(c);
   const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
@@ -7897,6 +7938,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     rfn << pre.str();
     // the body's `$"frame"` is the function's register frame (fpv, see above); the region's own slot named frame is its roots
+    close_unwind_exit(rc);
     std::string rbody = rc.body.str();
     const std::string frame_tok = "$\"frame\"";
     for (std::size_t at = rbody.find(frame_tok); at != std::string::npos; at = rbody.find(frame_tok, at + fpv.size())) {
