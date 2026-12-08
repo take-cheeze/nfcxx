@@ -66,15 +66,25 @@ module NfcxxDepmode
     scalars, arrays = parse(args)
     words(scalars, arrays).map { |w| w.b + "\0".b }.join
   end
+
+  # the command line: the plan on standard output and status 0, or a message on standard error and status 1. The Ruby entry
+  # below and the compiled helper (nfcxx-depmode-main.rb, scripts/nfcxx-mrbbc.rb) both run it.
+  def main(argv)
+    unless argv.first == "plan"
+      # the word as bytes, so the message is the same in any locale (and in the compiled helper)
+      $stderr.write("nfcxx-depmode: plan key=value... (got #{(argv.first && argv.first.b).inspect})\n")
+      return 1
+    end
+    begin
+      data = plan(argv.drop(1))
+    rescue ArgumentError => e
+      $stderr.write("nfcxx-depmode: #{e.message}\n")
+      return 1
+    end
+    $stdout.binmode
+    $stdout.write(data)
+    0
+  end
 end
 
-if $PROGRAM_NAME == __FILE__
-  abort "nfcxx-depmode: plan key=value... (got #{ARGV.first.inspect})" unless ARGV.first == "plan"
-  begin
-    data = NfcxxDepmode.plan(ARGV.drop(1))
-  rescue ArgumentError => e
-    abort "nfcxx-depmode: #{e.message}"
-  end
-  STDOUT.binmode
-  STDOUT.write(data)
-end
+exit NfcxxDepmode.main(ARGV) if $PROGRAM_NAME == __FILE__

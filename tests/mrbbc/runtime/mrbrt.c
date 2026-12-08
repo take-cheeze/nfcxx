@@ -387,6 +387,7 @@ static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a re
 static int host_argc;
 static char **host_argv;
 static MV host_args, host_streams[3];
+static MV host_env; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
 static MV thread_current_v, thread_locals_v; /* Thread.current and its fiber-local variables (sys_send0) */
 static MV child_status_v; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
 static int status_obj(const MV *v);
@@ -405,6 +406,7 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg);
 static void slice_bang(MV *dst, const MV *recv, const MV *args, long nargs);
 static int host_args_ready;
 static int host_constant(MV *dst, const char *name);
+static MClass *host_class(const char *name);
 /* URI (the uri library; see "URI" at the end) */
 static MClass *uri_module_cls(void);
 static int is_uri_object(const MV *v);
@@ -2383,6 +2385,13 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   snprintf(full, sizeof full, "%s::%s", c->name, name);
   c = find_full(full);
   if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
+#if MRBBC_LIBUV
+  /* Errno::ENOENT and the others (a SystemCallError, host_class), before any error of the kind was raised */
+  if (strcmp(cls_of(cbase)->name, "Errno") == 0 && cls_of(cbase)->is_module && mrbbc_uv_errno_known(name)) {
+    set_obj(dst, MRBBC_CLS, host_class(full));
+    return;
+  }
+#endif
   /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
   if ((core = core_class(full)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   {
@@ -14166,6 +14175,49 @@ static int host_constant(MV *dst, const char *name) {
     *dst = host_args;
     return 1;
   }
+  /* Errno (libuv runtime): the module of the host's error classes, so that `rescue Errno::ENOENT` names the class a failed
+   * host call raises (host_error; mrbbc_getmcnst makes Errno::NAME) */
+#if MRBBC_LIBUV
+  if (strcmp(name, "Errno") == 0) {
+    set_obj(dst, MRBBC_CLS, host_class("Errno"));
+    cls_of(dst)->is_module = 1;
+    return 1;
+  }
+#endif
+  /* ENV (libuv runtime): the process's environment when the program first reads ENV, as a frozen Hash of frozen Strings
+   * (NAME => value). Reads (ENV["X"], fetch, key?, to_h, each) are Hash's; a write raises FrozenError where CRuby's ENV would
+   * change the process's environment, which the runtime does not model. Child processes get the real environment. */
+  if (strcmp(name, "ENV") == 0) {
+#if MRBBC_LIBUV
+    if (tag_of(&host_env) != MRBBC_HASH) {
+      char **items = mrbbc_uv_env_merge(NULL, NULL, 0, 0);
+      MV roots[3];
+      MrbbcGCFrame frame;
+      long i;
+      if (items == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      mrbbc_gc_enter(&frame, roots, 3);
+      roots[0] = roots[1] = roots[2] = nil_value();
+      mrbbc_hash_new(&roots[0], 0);
+      for (i = 0; items[i] != NULL; i++) {
+        const char *eq = strchr(items[i], '=');
+        if (eq == NULL) continue;
+        roots[1] = new_str_value(items[i], (long)(eq - items[i]));
+        HDR(ptr_of(&roots[1]))->frozen = 1;
+        roots[2] = new_str_value(eq + 1, (long)strlen(eq + 1));
+        HDR(ptr_of(&roots[2]))->frozen = 1;
+        if (hash_index(hash_of(&roots[0]), &roots[1]) < 0) mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
+      }
+      mrbbc_uv_env_free(items);
+      HDR(ptr_of(&roots[0]))->frozen = 1;
+      host_env = roots[0];
+      mrbbc_gc_leave(&frame);
+    }
+    *dst = host_env;
+#else
+    mrbbc_raise("NotImplementedError", "ENV requires the libuv runtime (MRBBC_LIBUV=1)");
+#endif
+    return 1;
+  }
   if (strcmp(name, "Base64") == 0 || strcmp(name, "SecureRandom") == 0) {
     name = strcmp(name, "Base64") == 0 ? "Base64" : "SecureRandom";
     set_obj(dst, MRBBC_CLS, host_class(name));
@@ -15783,6 +15835,25 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
           if (r < 0) host_error_at(r, "apply2files", str_of(&args[i])->p);
         }
         *dst = int_value(argc - 1);
+      } else if (strcmp(name, "realpath") == 0) {
+        /* File.realpath(path): realpath(3); an error names CRuby's function (realpath_rec for ENOTDIR, as CRuby's
+         * fallback reports it) and the path as given */
+        char *real = NULL;
+        const char *path;
+        host_path_arg(&args[0]);
+        path = host_string(&args[0], 1);
+        r = mrbbc_uv_realpath(path, &real);
+        if (r < 0 && strcmp(mrbbc_uv_error_name(r), "ENOTDIR") == 0 && path[0] != '/') {
+          /* CRuby's realpath_rec names the path made absolute against the working directory */
+          char cwd[4096], abs[8200];
+          if (mrbbc_uv_cwd(cwd, sizeof cwd) == 0) {
+            snprintf(abs, sizeof abs, "%s/%s", cwd, path);
+            host_error_at(r, "realpath_rec", abs);
+          }
+        }
+        if (r < 0) host_error_at(r, strcmp(mrbbc_uv_error_name(r), "ENOTDIR") == 0 ? "realpath_rec" : "rb_check_realpath_internal", path);
+        *dst = new_str_value(real, (long)strlen(real));
+        free(real);
       } else if (strcmp(name, "readlines") == 0) {
         const char *path = host_string(&args[0], 1);
         int fd = mrbbc_uv_open(path, 0);
@@ -16183,6 +16254,7 @@ static void status_new(MV *dst, int pid, int raw) {
 }
 
 static int child_truthy(const MV *v);
+static int child_redirect_fd(const MV *v);
 
 /* A command of system, spawn, backticks or Open3: the program, its argv and environment, and the options (keywords) */
 typedef struct {
@@ -16237,6 +16309,8 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   int unsetenv = 0;
   memset(cc, 0, sizeof *cc);
   cc->o.in_mode = cc->o.out_mode = cc->o.err_mode = MRBBC_UV_INHERIT;
+  cc->o.out_fd = 1;
+  cc->o.err_fd = 2;
   if (kwh != NULL && tag_of(kwh) == MRBBC_HASH) {
     const MHash *h = hash_of(kwh);
     for (i = 0; i < h->len; i++) {
@@ -16250,7 +16324,11 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
         cc->stdin_data = val;
         if (tag_of(val) != MRBBC_NIL) child_string(val);
       } else if (open3 && strcmp(kn, "binmode") == 0) cc->binmode = child_truthy(val);
-      else {
+      else if (!open3 && (strcmp(kn, "out") == 0 || strcmp(kn, "err") == 0) && child_redirect_fd(val) > 0) {
+        /* spawn / system (..., out: $stderr, err: :out): the child's stdout / stderr is the host's stdout or stderr */
+        if (kn[0] == 'o') cc->o.out_fd = child_redirect_fd(val);
+        else cc->o.err_fd = child_redirect_fd(val);
+      } else {
         Buf b = BUF_INIT;
         inspect_value(&b, key);
         snprintf(msg, sizeof msg, "%s option %.*s is not lowered yet", who, (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
@@ -16374,6 +16452,15 @@ static void child_failed(const MV *status, ChildCmd *cc) {
 }
 
 static int child_truthy(const MV *v) { return tag_of(v) != MRBBC_NIL && tag_of(v) != MRBBC_FALSE; }
+
+/* The host descriptor a redirection's target names when it is the host's stdout or stderr (a standard stream object, the
+ * Integer 1 or 2, or :out / :err), else -1 (another target stays NotImplementedError). */
+static int child_redirect_fd(const MV *v) {
+  int fd = host_stream_fd(v);
+  if (tag_of(v) == MRBBC_INT) fd = int_of(v) == 1 || int_of(v) == 2 ? (int)int_of(v) : -1;
+  if (tag_of(v) == MRBBC_SYM) fd = strcmp(sym_of(v), "out") == 0 ? 1 : strcmp(sym_of(v), "err") == 0 ? 2 : -1;
+  return fd == 1 || fd == 2 ? fd : -1;
+}
 
 static int child_flush(void) {
   fflush(stdout);
@@ -16600,7 +16687,7 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
  *   - owners: the class of each method number (its classes are in the registry; marked again for the record);
  *   - unwind_value: a pending return or break value, held until its home takes it;
  *   - inspecting: the arrays being inspected;
- *   - host_args and host_streams: the shared ARGV array and borrowed standard-stream objects;
+ *   - host_args, host_env and host_streams: the shared ARGV array, ENV's Hash and borrowed standard-stream objects;
  *   - entry_ret: the result slot of the entry, which the program writes when it returns.
  * The traversal follows each kind's fields: an array's items, a hash's keys and values, an argument vector's items, an
  * object's class and instance variables, an instance variable's value and next, a method's next, a class's methods,
@@ -17154,6 +17241,7 @@ static void mark_roots(void) {
   if (throw_ready) mark_value(&throw_value);
   if (explicit_cause_set) mark_value(&explicit_cause);
   mark_value(&host_args);
+  mark_value(&host_env);
   for (i = 0; i < 3; i++) mark_value(&host_streams[i]);
   mark_value(&thread_current_v);
   mark_value(&thread_locals_v);

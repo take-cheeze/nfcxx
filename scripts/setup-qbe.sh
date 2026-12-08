@@ -22,3 +22,10 @@ find "$root/build/$p" \( -name '*.o' -o -name "$p" \) -type f -delete
 rm -f "$root/build/$p/config.h"
 make -C "$root/build/qbe" -j"$jobs" CC="$cc_wrap" >/dev/null
 echo "built: $root/build/qbe/qbe"
+# The driver's compiled helpers (scripts/nfcxx-mrbbc.rb) are built with this QBE: build them now when their prerequisites are
+# here. scripts/setup-mrbbc-scripts.sh says in one line why not otherwise, never fails this setup, and only refreshes helpers
+# whose inputs are unchanged (a rebuilt QBE is the same bytes). NFCXX_SETUP_MRBBC_SCRIPTS=1|0 overrides the default: on, except
+# under CI (CI set), where the jobs that use the helpers build them themselves (.github/workflows/ci.yml).
+if [ "${NFCXX_SETUP_MRBBC_SCRIPTS:-$([ -n "${CI:-}" ] && echo 0 || echo 1)}" = 1 ]; then
+  "$root/scripts/setup-mrbbc-scripts.sh" || true
+fi
