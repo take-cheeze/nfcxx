@@ -51,8 +51,8 @@ string data goes through it as text: php_lower writes printable bytes as themsel
 linked as a position-dependent executable (QBE's code is not position-independent; GNU ld spent 20 seconds on the
 text relocations of a PIE over 10000 objects) and by lld (half a second) or gold when the system has one.
 
-For the Laravel application below, on 4 cores: 12.5 minutes before these changes, 6.6 minutes now from an empty cache,
-4.4 seconds when nothing changed and 4.7 seconds after an edit of one file. What remains of a cold build is the
+For the Laravel application below, on 4 cores: 12.5 minutes before these changes, 6.6 minutes from an empty cache, and
+5.3 since `--composer` leaves out hidden directories (10500 files to 8700); 4.4 seconds when nothing changed and 4.7 seconds after an edit of one file. What remains of a cold build is the
 emitter's work, in proportion to the IR's size: a native emitter, or less IR per PHP construct, is what would cut it.
 
 The front end is a producer in the sense of docs/notes/pathb-stage2.md section 1: it emits only forms the IR already
@@ -234,7 +234,7 @@ Packagist off) and compares its bin with php's, built by `--composer` and, after
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
 
 A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of
-which `--composer` compiles 10500, in about 6.6 minutes on 4 cores, then seconds from the cache; "Build cost") builds with no option but the entry:
+which `--composer` compiles 8700, in about 5.3 minutes on 4 cores, then seconds from the cache; "Build cost") builds with no option but the entry:
 `scripts/php-build.sh artisan --composer DIR -o prog` skips only symfony/polyfill-uuid's `bootstrap85.php` (PHP 8.5
 syntax), and the program prints what `php artisan` prints for `--version`, `list`, `about`, `env`, `route:list`
 (`--json` too), `config:show app`, `migrate:status`, `event:list`, `schedule:list`, `help migrate`, `db:show`,
