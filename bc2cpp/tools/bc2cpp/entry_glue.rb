@@ -58,18 +58,17 @@ module EntryGlue
       "  return bc2cpp_cfunc_result(e.v, e.M, e.ai);\n}\n"
   end
 
-  # ARGS_O's helper, printed with the runtime.
+  # ARGS_O's helper, printed with the runtime: the format's tail of ARGS_O_MAX `o`s names exactly n of the pointers,
+  # and mrb_get_args reads no pointer its format does not name.
   def args_runtime
     return '' unless on?
 
-    cases = (1..ARGS_O_MAX).map do |n|
-      ptrs = (0...n).map { |i| "&v[#{i}]" }.join(', ')
-      "    case #{n}: mrb_get_args(M, \"#{'o' * n}\", #{ptrs}); break;\n"
-    end.join
+    ptrs = (0...ARGS_O_MAX).map { |i| "&v[#{i}]" }.join(', ')
     "// ARGS_O (entry_glue.rb): a wrapper's all-`o` mrb_get_args, one copy for the link.\n" \
     "[[gnu::noinline, maybe_unused]] inline const mrb_value* bc2cpp_args_o(mrb_state* M, int n) {\n" \
     "  static mrb_value v[#{ARGS_O_MAX}];\n" \
-    "  switch (n) {\n#{cases}  }\n  return v;\n}\n"
+    "  mrb_get_args(M, \"#{'o' * ARGS_O_MAX}\" + (#{ARGS_O_MAX} - n), #{ptrs});\n" \
+    "  return v;\n}\n"
   end
 
   # The wrapper lines that read +names+ (all mandatory `o`), or nil when ARGS_O does not take them.
