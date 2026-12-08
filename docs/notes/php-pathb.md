@@ -202,6 +202,17 @@ Packagist off) and compares its bin with php's, built by `--composer` and, after
 --classmap-authoritative`, by the driver. A Symfony Console 7 application with Monolog 3, ramsey/uuid 4 and Carbon 3
 (about 3200 files in vendor/, half of them tests that `--composer` leaves out) prints what php prints for its commands.
 
+A fresh Laravel 13.45 application (`composer create-project laravel/laravel`, SQLite, about 17800 files in vendor/ of
+which `--composer` compiles 10500, in about 12 minutes on 4 cores) builds with no option but the entry:
+`scripts/php-build.sh artisan --composer DIR -o prog` skips only symfony/polyfill-uuid's `bootstrap85.php` (PHP 8.5
+syntax), and the program prints what `php artisan` prints for `--version`, `list`, `about`, `env`, `route:list`
+(`--json` too), `config:show app`, `migrate:status`, `event:list`, `schedule:list`, `help migrate`, `db:show`,
+`model:show User` and an unknown command (`inspire` differs in its random quote). Built from `public/index.php`, it
+answers under `prog --serve` as `php -S` does (`APP_DEBUG=false`): the welcome page byte for byte, `/up` but for its
+"rendered in" time, the 404 page, and 405 for a method a route does not take. The Blade views must be compiled before
+the build (see "Whole programs"): `php artisan view:cache` compiles the application's, but not the framework's own
+(`/up`'s `health-up.blade.php`), which php compiles into `storage/framework/views` the first time it serves the page.
+
 ## Runtime (tools/phpfe/runtime)
 
 `phprt.c` holds the values, operators, arrays and builtins; `phprt_obj.c` the references, classes, objects, closures
