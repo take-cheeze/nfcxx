@@ -41,15 +41,16 @@ the sum; this is unverified.
 
 ## Coverage (tests/uop/tinygrad_compare/coverage.py)
 
-Tinygrad's WGSL renderer accepts graphs that our renderer refuses: permute (movement op), cast to int32, reduce max,
-a bare leaf as root (0 kernels), reshape. Tinygrad refuses float64 (KeyError: dtypes.double), which is the same class of
-refusal as ours. Dynamic (symbolic) shapes were not tested.
+When this comparison was written, tinygrad's WGSL renderer accepted graphs that ours refused: permute (movement op), cast
+to int32, reduce max, a bare leaf as root (0 kernels), reshape. `render_wgsl` now renders all of them, and the other ALU
+ops, movement ops and Int32/Bool (docs/notes/uop-wgsl.md); every case runs on WebGPU against the interpreter. Both refuse
+float64 (tinygrad: KeyError: dtypes.double). Dynamic (symbolic) shapes were not tested.
 
 ## Recommendation
 
 - Use tinygrad only for comparison. Its WGSL output is shaped for its own scheduler (fused kernels, reciprocal
   multiplies, folded negations), which breaks the one-node-per-kernel mapping that our goldens and the ULP-exact
   checks rely on. Adopting it as our renderer would change numerics and goldens for no gain in coverage on these graphs.
-- Keep `render_wgsl`. Its extra coverage (for example, the refusals of unsupported dtypes and movement ops) is a matter of
-  choice. tinygrad's broader coverage (permute, int casts, reduce max) would be worth copying as kernels, not renderer output.
+- Keep `render_wgsl`. tinygrad's broader op coverage (permute, int casts, reduce max) has been copied as kernels, not as
+  renderer output; what tinygrad still has that we do not is fusion.
 - Open question for the uop WebGPU path: the 1-ulp WebGPU gap for tinygrad's fused reduce. It is not a bug in our code.
