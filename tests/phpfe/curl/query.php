@@ -6,6 +6,8 @@ var_dump(is_int($version['version_number']), $version['version'] !== '',
     ($version['features'] & CURL_VERSION_SSL) !== 0, in_array('https', $version['protocols'], true));
 $handle = curl_init($base . '/redirect');
 var_dump($handle instanceof CurlHandle, extension_loaded('curl'));
+$initialInfo = curl_getinfo($handle);
+var_dump($initialInfo['scheme'], $initialInfo['primary_ip'], $initialInfo['content_type'], $initialInfo['total_time_us']);
 curl_setopt_array($handle, [
     CURLOPT_CAINFO => $ca,
     CURLOPT_RETURNTRANSFER => true,
@@ -20,12 +22,23 @@ var_dump(curl_getinfo($handle, CURLINFO_HTTP_CODE), curl_getinfo($handle, CURLIN
 var_dump(curl_getinfo($handle, CURLINFO_APPCONNECT_TIME) > 0);
 $info = curl_getinfo($handle);
 var_dump($info['content_type'], str_ends_with($info['url'], '/data'), curl_errno($handle), curl_error($handle));
+var_dump($info['primary_ip'], $info['primary_port'] === (int) parse_url($base, PHP_URL_PORT),
+    $info['local_ip'], $info['local_port'] > 0, $info['scheme']);
+var_dump(curl_getinfo($handle, CURLINFO_PRIMARY_IP) === $info['primary_ip'],
+    curl_getinfo($handle, CURLINFO_PRIMARY_PORT) === $info['primary_port'],
+    curl_getinfo($handle, CURLINFO_SCHEME) === $info['scheme']);
+var_dump($info['size_download'], $info['download_content_length'],
+    curl_getinfo($handle, CURLINFO_SIZE_DOWNLOAD_T), curl_getinfo($handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T));
+var_dump($info['total_time_us'] === curl_getinfo($handle, CURLINFO_TOTAL_TIME_T),
+    $info['total_time_us'] >= $info['appconnect_time_us'],
+    is_float($info['connect_time']), is_float($info['starttransfer_time']));
 curl_setopt_array($handle, [
     CURLOPT_URL => $base . '/echo',
     CURLOPT_POSTFIELDS => "a\x00b",
     CURLOPT_HTTPHEADER => ['X-Curl-Test: yes'],
 ]);
 var_dump(bin2hex(curl_exec($handle)));
+var_dump(curl_getinfo($handle, CURLINFO_SIZE_UPLOAD_T), curl_getinfo($handle, CURLINFO_CONTENT_LENGTH_UPLOAD_T));
 curl_setopt_array($handle, [
     CURLOPT_URL => $base . '/missing',
     CURLOPT_HTTPGET => true,

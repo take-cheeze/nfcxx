@@ -232,6 +232,9 @@ static int php_curl_info(PHPCurl *c, int64_t option, PV *out) {
   switch (option) {
     case CURLINFO_EFFECTIVE_URL:
     case CURLINFO_CONTENT_TYPE:
+    case CURLINFO_PRIMARY_IP:
+    case CURLINFO_LOCAL_IP:
+    case CURLINFO_SCHEME:
     case CURLINFO_REDIRECT_URL: {
       char *s = NULL;
       if (curl_easy_getinfo(c->easy, (CURLINFO)option, &s) != CURLE_OK) return 0;
@@ -243,6 +246,8 @@ static int php_curl_info(PHPCurl *c, int64_t option, PV *out) {
     case CURLINFO_HEADER_SIZE:
     case CURLINFO_REQUEST_SIZE:
     case CURLINFO_REDIRECT_COUNT:
+    case CURLINFO_PRIMARY_PORT:
+    case CURLINFO_LOCAL_PORT:
     case CURLINFO_HTTP_VERSION: {
       long value;
       if (curl_easy_getinfo(c->easy, (CURLINFO)option, &value) != CURLE_OK) return 0;
@@ -250,10 +255,31 @@ static int php_curl_info(PHPCurl *c, int64_t option, PV *out) {
       return 1;
     }
     case CURLINFO_APPCONNECT_TIME:
+    case CURLINFO_NAMELOOKUP_TIME:
+    case CURLINFO_CONNECT_TIME:
+    case CURLINFO_PRETRANSFER_TIME:
+    case CURLINFO_STARTTRANSFER_TIME:
+    case CURLINFO_REDIRECT_TIME:
     case CURLINFO_TOTAL_TIME: {
       double value;
       if (curl_easy_getinfo(c->easy, (CURLINFO)option, &value) != CURLE_OK) return 0;
       set_double(out, value);
+      return 1;
+    }
+    case CURLINFO_SIZE_DOWNLOAD_T:
+    case CURLINFO_SIZE_UPLOAD_T:
+    case CURLINFO_CONTENT_LENGTH_DOWNLOAD_T:
+    case CURLINFO_CONTENT_LENGTH_UPLOAD_T:
+    case CURLINFO_NAMELOOKUP_TIME_T:
+    case CURLINFO_CONNECT_TIME_T:
+    case CURLINFO_APPCONNECT_TIME_T:
+    case CURLINFO_PRETRANSFER_TIME_T:
+    case CURLINFO_STARTTRANSFER_TIME_T:
+    case CURLINFO_REDIRECT_TIME_T:
+    case CURLINFO_TOTAL_TIME_T: {
+      curl_off_t value;
+      if (curl_easy_getinfo(c->easy, (CURLINFO)option, &value) != CURLE_OK) return 0;
+      set_long(out, value);
       return 1;
     }
   }
@@ -357,12 +383,32 @@ static int curl_builtin(PV *r, PV *args, int nargs) {
         {CURLINFO_REQUEST_SIZE, "request_size"}, {CURLINFO_REDIRECT_COUNT, "redirect_count"},
         {CURLINFO_REDIRECT_URL, "redirect_url"}, {CURLINFO_HTTP_VERSION, "http_version"},
         {CURLINFO_TOTAL_TIME, "total_time"},
+        {CURLINFO_NAMELOOKUP_TIME, "namelookup_time"}, {CURLINFO_CONNECT_TIME, "connect_time"},
+        {CURLINFO_PRETRANSFER_TIME, "pretransfer_time"}, {CURLINFO_STARTTRANSFER_TIME, "starttransfer_time"},
+        {CURLINFO_REDIRECT_TIME, "redirect_time"},
+        {CURLINFO_PRIMARY_IP, "primary_ip"}, {CURLINFO_PRIMARY_PORT, "primary_port"},
+        {CURLINFO_LOCAL_IP, "local_ip"}, {CURLINFO_LOCAL_PORT, "local_port"},
+        {CURLINFO_SCHEME, "scheme"},
+        {CURLINFO_NAMELOOKUP_TIME_T, "namelookup_time_us"}, {CURLINFO_CONNECT_TIME_T, "connect_time_us"},
+        {CURLINFO_APPCONNECT_TIME_T, "appconnect_time_us"}, {CURLINFO_PRETRANSFER_TIME_T, "pretransfer_time_us"},
+        {CURLINFO_STARTTRANSFER_TIME_T, "starttransfer_time_us"}, {CURLINFO_REDIRECT_TIME_T, "redirect_time_us"},
+        {CURLINFO_TOTAL_TIME_T, "total_time_us"},
       };
       PArr *a = new_arr(sizeof(infos) / sizeof(infos[0]));
       for (size_t i = 0; i < sizeof(infos) / sizeof(infos[0]); i++) {
         PV *value = arr_set_cstr(a, infos[i].key);
         if (php_curl_info(c, infos[i].option, value) && value->tag == PHP_NULL &&
-            infos[i].option == CURLINFO_REDIRECT_URL) set_pstr(value, cstr(""));
+            infos[i].option != CURLINFO_CONTENT_TYPE) set_pstr(value, cstr(""));
+      }
+      static const struct { CURLINFO option; const char *key; } sizes[] = {
+        {CURLINFO_SIZE_UPLOAD_T, "size_upload"}, {CURLINFO_SIZE_DOWNLOAD_T, "size_download"},
+        {CURLINFO_CONTENT_LENGTH_UPLOAD_T, "upload_content_length"},
+        {CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, "download_content_length"},
+      };
+      for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        PV value;
+        if (php_curl_info(c, sizes[i].option, &value))
+          set_double(arr_set_cstr(a, sizes[i].key), (double)value.v);
       }
       set_parr(r, a);
     }
