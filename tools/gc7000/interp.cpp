@@ -36,7 +36,7 @@ struct Run {
   std::map<uint32_t, Ptr> ptr;                    // SSA id -> pointer
   std::map<uint32_t, uint32_t> sampler;           // SSA id -> the sampler variable it came from
   std::string err;
-  bool killed = false;
+  bool killed = false, undefined = false;
   float dx[4] = {}, dy[4] = {};
 
   Run(const Module &mod, const Env &e) : m(mod), env(e) {}
@@ -235,6 +235,15 @@ bool Run::step(const Inst &in, uint32_t &next, uint32_t prev, bool &done) {
     set(r);
     return true;
   }
+  case OpVectorExtractDynamic: case OpVectorInsertDynamic: {
+    // an index past the end reads or writes the last component, as access chains do here
+    bool ins = in.op == OpVectorInsertDynamic;
+    std::vector<uint32_t> v = A(0);
+    size_t i = std::min((size_t)A(ins ? 2 : 1)[0], v.size() - 1);
+    if (ins) v[i] = A(1)[0], set(v);
+    else set({v[i]});
+    return true;
+  }
   case OpVectorShuffle: {
     const std::vector<uint32_t> &a = A(0), &b = A(1);
     std::vector<uint32_t> r;
@@ -257,13 +266,21 @@ bool Run::step(const Inst &in, uint32_t &next, uint32_t prev, bool &done) {
   case OpIAdd: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return x + y; })); return true;
   case OpISub: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return x - y; })); return true;
   case OpIMul: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return x * y; })); return true;
-  case OpUDiv: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return y ? x / y : 0xffffffffu; })); return true;
-  case OpUMod: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return y ? x % y : 0u; })); return true;
+  // a zero divisor is undefined (SPIR-V and GLSL): the run is not compared
+  case OpUDiv: set(map2(A(0), A(1), [&](uint32_t x, uint32_t y) { return y ? x / y : (undefined = true, 0u); })); return true;
+  case OpUMod: set(map2(A(0), A(1), [&](uint32_t x, uint32_t y) { return y ? x % y : (undefined = true, 0u); })); return true;
   case OpSDiv:
-    set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return y ? (uint32_t)((int32_t)x / (int32_t)y) : 0u; }));
+    set(map2(A(0), A(1), [&](uint32_t x, uint32_t y) {
+      return y ? (uint32_t)((int32_t)x / (int32_t)y) : (undefined = true, 0u);
+    }));
     return true;
-  case OpSMod: case OpSRem:
-    set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return y ? (uint32_t)((int32_t)x % (int32_t)y) : 0u; }));
+  case OpSRem: case OpSMod:  // SRem takes the dividend's sign, SMod the divisor's
+    set(map2(A(0), A(1), [&, mod = in.op == OpSMod](uint32_t x, uint32_t y) {
+      if (!y) return undefined = true, 0u;
+      int32_t r = (int32_t)x % (int32_t)y;
+      if (mod && r && (r < 0) != ((int32_t)y < 0)) r += (int32_t)y;
+      return (uint32_t)r;
+    }));
     return true;
   case OpBitwiseAnd: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return x & y; })); return true;
   case OpBitwiseOr: set(map2(A(0), A(1), [](uint32_t x, uint32_t y) { return x | y; })); return true;
@@ -545,6 +562,7 @@ Result Run::run() {
   }
   r.error = err;
   r.killed = killed;
+  r.undefined = undefined;
   if (!err.empty() || killed) return r;
   // outputs
   for (uint32_t id : m.var_order) {
