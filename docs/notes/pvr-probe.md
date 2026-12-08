@@ -1,8 +1,9 @@
 # PowerVR: 8-bit dot throughput and hiding transfer latency, findings and a board test plan
 
-Status: a study from source code, written 2026-12-08. **No PowerVR board has run any of this yet.** The
-probes in `tools/pvr-probe` were built and run only on Mesa's software drivers (llvmpipe, lavapipe) to
-check that they work. Their timings there say nothing about a GPU.
+Status: a study from source code, written 2026-12-08. Sections A to C come from reading the sources.
+Section D is the first run on a PowerVR board: an Allwinner A733 tablet (BXM-4-64, Imagination's closed
+driver on Android), where `vk_peak` and `gles_peak` also measured the GPU's peak throughput. yakogl
+(configuration 1) and Mesa (configuration 3) have not run on a board yet.
 
 Sources read:
 
@@ -194,7 +195,9 @@ The cost of each kick (0.25–0.9 ms of firmware start-up measured) is studied i
 |---|---|
 | `gles_probe.c` | OpenGL ES 3.0 + EGL; six tests (below) |
 | `vk_probe.c`, `shaders/*.comp`, `shaders/*.spv.h` | Vulkan 1.0 compute: device features, submit blocking, compute dot. The SPIR-V headers are generated and committed, so a board needs no shader compiler |
-| `Makefile` | `make` builds both into `build/pvr-probe/`; `make spv` regenerates the SPIR-V |
+| `vk_peak.c`, `shaders/peak.comp`, `gen_peak.sh` | Vulkan peak ALU (fp32, mediump, fp16, int32/16/8, packed 8-bit dot) and memory bandwidth (D). `gen_peak.sh` builds its SPIR-V at build time, so it needs `glslangValidator` on the build host |
+| `gles_peak.c` | GLES 3.2 fragment-shader peak ALU, highp against mediump, with `-c` chains and `-u` unroll (D) |
+| `Makefile` | `make` builds `gles_probe` and `vk_probe` into `build/pvr-probe/`; `make peak` builds the two peak probes; `make spv` regenerates the committed SPIR-V |
 
 ### Building
 
@@ -297,9 +300,133 @@ the parameters, and every `result:` line. Then fill in:
 | Configuration | dot ns/element fp32 / unorm8 / u32 / u8packed | texsub single / ring per iteration (µs) | readback (b) call / map (µs) | unsync plain / UNSYNC (µs) | attrib CPU float32 / unorm8 (µs) | fence light median (µs) | vk submit 2nd..mth call (µs) |
 |---|---|---|---|---|---|---|---|
 | 1 yakogl | | | | | | | — |
-| 2 closed GLES | | | | | | | — |
+| 2 closed GLES (A733, Android, D) | not measurable: the closed compiler folds the loop (D3) | 1246 / 868 | 349 / 2073 | 357 / 356 | 10.9 / 25.7 | 372 | — |
 | 3 Mesa Vulkan | — | — | — | — | — | — | |
-| 4 closed Vulkan | — | — | — | — | — | — | |
+| 4 closed Vulkan (A733, Android, D) | — | — | — | — | — | — | 11.5–14.3 (does not block) |
+
+## D. On a board: Allwinner A733, PowerVR BXM-4-64, closed driver
+
+Run 2026-12-08 on an Allwinner A733 tablet (ALLDOCUBE iPlay 70 S, `ro.board.platform=sun60iw2p1`) on
+Android 15. The GPU is `PowerVR B-Series BXM-4-64 MC1`, with Imagination's closed driver: GLES
+`OpenGL ES 3.2 build 24.2@6643903`, Vulkan driver version `0x6560bf`, API 1.3. Everything ran as the adb
+shell user, so the GPU clock could not be read or pinned (D1). Built with NDK r28
+(`aarch64-linux-android34-clang`); Android's GLES 3 library is `-lGLESv3`:
+
+```bash
+make -C tools/pvr-probe all peak CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
+    GLES_LIBS="-lEGL -lGLESv3" OUT=$PWD/build/pvr-probe-android
+adb push build/pvr-probe-android/{gles_probe,vk_probe,vk_peak,gles_peak} /data/local/tmp/
+```
+
+This is configurations 2 and 4 of C, on Android rather than the TI SDK's Linux.
+
+### D1. Clock, and the peak to compare against
+
+- **The GPU ran at 1008 MHz.** The device tree's `gpu-opp-table` lists 400, 600, 800 and 1008 MHz. Its
+  values aren't readable as the shell user, but the node names give the frequencies.
+- **Vulkan timestamps are mis-scaled.** `timestampPeriod` says 512 ns. Under load, GPU timestamp deltas
+  are 2.016 × the CPU clock's. 2.016 = 1008 / 500: the counter ticks at the GPU clock / 256, and the
+  driver assumes a 500 MHz clock. While the clock was still ramping, the ratio read 1.59 (≈ 800 MHz).
+  `vk_peak` therefore times on the CPU clock, and prints the ratio, which shows the GPU clock.
+- **DVFS:** the first dispatches run at a lower clock. Every probe in D keeps the GPU busy for about a
+  second before it measures, and compares k with 2k iterations.
+- **Peak at 1008 MHz:** BXM-4-64 is rated at 64 FP32 FLOPs a clock, i.e. 32 FMA/clock =
+  **32.3 G FMA/s fp32**. The measured fp16 path runs at twice that, **64.5 G FMA/s**.
+
+### D2. Peak ALU throughput (`vk_peak`, `gles_peak`)
+
+The kernels run independent dependency chains, so nothing folds and there is ILP. "c4u8" means 4 chains
+of a vec4, written out 8 times per loop iteration. Medians; runs repeated within about 2%.
+
+| Operation | Vulkan compute (`vk_peak`) | GLES fragment (`gles_peak`) | Share of peak |
+|---|---|---|---|
+| fp32 FMA, 8 chains, no unroll | 24.2 G/s (`f32`) | 25.7 G/s (`-c 8 -u 1`) | 75–80% of 32.3 |
+| fp32 FMA, unrolled | **29.8 G/s** (`f32_c2u8`) | **29.5 G/s** (`-c 4 -u 8`) | 92% |
+| mediump / RelaxedPrecision, no unroll | 29.0 G/s (`f32mp`) | 25.2 G/s | — |
+| mediump / RelaxedPrecision, unrolled | **54.0 G/s** (`f32mp_c4u8`) | **48.0 G/s** | 84% / 74% of 64.5 |
+| explicit `float16_t` (`f16vec4`), no unroll | 7.5 G/s (`f16`) | — | 12% |
+| explicit `float16_t`, unrolled, `a*m+c` | 38.2 G/s (`f16_c4u8`) | — | 59% |
+| int32 / int16 / int8 multiply-add | 15.6–16.0 G/s, all three | 16.0 G/s (int32, mediump int) | 16 a clock: half the fp32 rate |
+| `dotPacked4x8EXT` + add | 8.0 G MAC/s (`dot8`) | — | — |
+| `dotPacked4x8AccSatEXT` | 6.4 G MAC/s (`dot8sat`) | — | — |
+| byte dot written out by hand (shifts, masks, `imul`) | 8.0 G MAC/s (`emu8`): the same as `dot8` | — | — |
+| `unpackUnorm4x8` then fp32 `dot` | 11.9 G MAC/s (`u8f`) | — | — |
+
+What this shows:
+
+1. **fp32 is close to peak** (92%) once the shader has enough independent work. Unrolling with 2–4
+   chains does better than 8 or 16 chains without unrolling. Local sizes from 32 to 512 made no
+   difference.
+2. **The fp16 rate is real, but only through precision qualifiers and pairable operations.** mediump
+   (SPIR-V `RelaxedPrecision`) with unrolled independent FMAs reaches 54 G/s, 1.8× fp32. With dependent
+   chains and no unroll, mediump gains only 1.2× in Vulkan and nothing in GLES. The compiler seems to
+   pair two independent fp16 ops into one issue slot.
+3. **Explicit 16-bit types are slow on this driver.** `f16vec4` with `fma` runs at 7.5 G/s, ¼ of fp32,
+   even though `shaderFloat16` is offered. Unrolled `a*m+c` recovers 38 G/s, still below mediump.
+   Use `mediump`/`RelaxedPrecision` on 32-bit types, not `float16_t`.
+4. **No 8-bit rate.** `VK_KHR_shader_integer_dot_product`, `shaderInt8` and 8/16-bit storage are all
+   offered, but every `integerDotProduct*Accelerated` property is 0. `dotPacked4x8EXT` runs at exactly the
+   speed of the hand-written byte extraction, and `i8vec4`/`i16vec4` arithmetic runs at the int32 rate.
+   This answers A's question for the closed driver as well: its compiler doesn't use `int8_16` either,
+   at least not from Vulkan.
+5. **The fastest way to use 8-bit data is to convert it to floats.** Unpacking with
+   `unpackUnorm4x8` and doing a float dot (11.9 G MAC/s) beats the "native" packed dot (8.0). In a
+   real kernel, unpack each loaded byte once and reuse it in mediump FMAs: the bound then approaches the
+   54 G/s mediump rate, against 8 for the packed dot.
+6. **Integer multiply-add is half rate** (16/clock), whatever the width.
+
+### D3. The `gles_probe` `dot` test does not survive an optimising compiler
+
+At k = 2048 (2.6 ms a draw, so the kick's cost is gone), `dot fp32` reports 0.0187 ns per pixel per
+iteration. That is 0.6 lane-instructions per iteration at 32 lanes and 1008 MHz, for a body of 4 adds and
+4 FMAs. The closed compiler rewrites `a += u_step; acc += dot(a, b)` in closed form (the dot of a linear
+sequence is linear in the loop counter), so the timing measures the loop counter, not the dot. Its
+`dot` figures are therefore no ALU cost on this driver, and could mislead on any compiler that does
+strength reduction. `vk_peak`/`gles_peak` don't have this problem: each step depends non-linearly on the
+previous one (`x = x*m + c` repeated, or a dot of the previous result). On yakogl the test stays useful,
+because yakogl's compiler doesn't do this rewrite (A2).
+
+### D4. Memory bandwidth (`vk_peak -t mem`)
+
+| | GB/s |
+|---|---|
+| GPU copy, 64 MiB → 64 MiB (counted as read + write) | 6.5 |
+| GPU read of 64 MiB | 5.6 |
+| CPU read, 1 / 2 / 4 / 8 threads (a throwaway benchmark) | 5.0 / 7.9 / 9.6 / 10.0 |
+
+The four Vulkan memory types (device-local alone, lazily allocated, host-coherent, host-cached) give the
+same GPU bandwidth within 2% (`-M`). The GPU gets about 55–65% of what the CPU cores get from the same
+DRAM (`ro.boot.dramfreq` 1800). A kernel that does fewer than about 10 fp32 FMA per byte loaded (54
+G/s mediump ÷ 5.6 GB/s) is memory-bound on this board.
+
+### D5. Transfer and latency (`gles_probe`, `vk_probe`, defaults: 256×256, k = 64)
+
+The draws here are short (about 0.1 ms), so these are the latencies of small kicks.
+
+- **texsub:** one texture, 1246 µs per iteration; a ring of 5, 868 µs. The upload alone takes
+  562 µs. The closed driver also waits, or copies, when the texture is still in use, and the ring hides
+  about 380 µs. Rotating textures (B1's advice) helps here too.
+- **readback:** `glReadPixels` into a pack buffer returns after 349 µs, and the map waits 2073 µs.
+  Client-memory `glReadPixels` takes 2892 µs. So the readback is asynchronous: the wait moves to the map.
+- **unsync:** mapping 4 KiB of a busy 4 MiB buffer takes 357 µs with `GL_MAP_UNSYNCHRONIZED_BIT` and
+  356 µs without. The flag saves nothing on this driver either.
+- **attrib:** `glDrawArrays` of 1 M vertices costs 10.9 µs of CPU with float32 and 25.7 µs with unorm8.
+  The vertices aren't converted on the CPU per draw (that would cost milliseconds).
+- **fence:** a light draw plus `glClientWaitSync` has a median of 372 µs, with no clustering on whole
+  milliseconds. Completion is interrupt-driven.
+- **vk submit:** each `vkQueueSubmit` takes 11.5–17.5 µs back to back while a dispatch runs 3.4 ms.
+  Unlike Mesa (B2), the closed Vulkan driver doesn't wait for the previous submit.
+
+### D6. How to get peak throughput from this GPU (closed driver)
+
+- Write float kernels with **`mediump` (GLES) or `RelaxedPrecision` (Vulkan GLSL `mediump`)** on 32-bit
+  types, and give each invocation **several independent FMAs per step** (unroll by 4–8, 2–4
+  accumulators): 48–54 G FMA/s. Highp fp32 tops out at about 30.
+- **Avoid `float16_t`/`f16vec*` and `dotPacked4x8EXT`.** Both are offered but slow on this driver.
+- **8-bit data:** load packed, `unpackUnorm4x8`/`unpackSnorm4x8` once, compute in mediump.
+- **Keep about 10 FMA per byte loaded**, or the 5.6 GB/s memory bound dominates.
+- **Warm up before you time anything, and time on the CPU clock:** DVFS starts low, and Vulkan
+  timestamps are off by 1008/500 here.
 
 ## Caveats
 
