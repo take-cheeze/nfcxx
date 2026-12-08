@@ -54,6 +54,8 @@ Options (experiments; none changes a value):
   for the host and qemu (below). `--dma=shim` (the default) is the copy shim.
 - `--vtcm[=MIN_BYTES]` (Hexagon): an operand that every outer iteration reads whole by vector loads (`B` of a matmul) is copied into
   the caller's VTCM once per kernel (below).
+- `--auto` (Hexagon): the choice among those per kernel: the copies for a reduction, `l2fetch` for the rest, and `--vtcm`'s staging
+  (below).
 
 An int8 matmul is rendered with `vrmpy` without an option (below).
 
@@ -209,6 +211,24 @@ against llvm-mc encodings of all 12 forms).
 On a V68 cDSP the `[16,1024] @ [1024,256]` int32 matmul runs in 628 µs with `--dma=udma --vtcm`, against about 1,950 µs plain and
 1,440 µs with `--dma=udma` (`docs/notes/uop-hexagon-measure.md`, "On a device").
 
+### Per kernel (`--auto`)
+
+On the device no one option wins every case: the copies (`--dma=udma`, with `B` staged by `--vtcm`) win the matmuls, `--prefetch`
+wins the streaming elementwise kernels, and each costs the other's kernels time (the user DMA takes the large elementwise case from
+about 430 µs to 770 µs; `--prefetch` makes the K×8 matmul slower than plain HVX). A program has kernels of both kinds, so `--auto`
+chooses per kernel:
+
+- a **reduction** (a sum over `k`: its operands are read by more than one output row, and what pays is copying the rows of `A`
+  beside the compute) gets the double-buffered copies, as `--overlap=dma`;
+- **any other kernel** (each element read once: what pays is fetching the next row into L2 early) gets `l2fetch`, as `--prefetch`;
+- **both** stage an operand that every outer iteration reads whole, as `--vtcm` (its `MIN_BYTES` if given, else 256 KB).
+
+`--dma` still picks the engine (the shim by default, so `--auto` alone runs anywhere; `--auto --dma=udma` is the device's form).
+A prefetch skips a buffer that is copied or staged. Tests: `script_runs` renders every batch with `--auto` and
+`--auto --vtcm=0 --dma=udma --tile=2`, and at least two programs must get both copies and `l2fetch`. On the V68 cDSP
+`--auto --dma=udma` was within the run-to-run noise of the fastest single option in each of the six cases
+(`docs/notes/uop-hexagon-measure.md`, "On a device").
+
 ### Alignment
 
 With `--overlap=dma` the vector loads and stores that the renderer can prove 128-byte aligned are written `nfc_vlda` / `nfc_vsta`
@@ -277,7 +297,7 @@ graphs, the matmuls and the numpy layer's `relu(x @ w + bias)`) join the batches
 built for Hexagon with the HVX checks on their assembly, then run under qemu-hexagon in CI. Each batch is also rendered with
 `--prefetch`, `--prefetch --tile=2`, `--overlap=dma` and `--overlap=dma --tile=2 --prefetch`; those that prefetch or copy something
 join the batches too (an `l2fetch` in their assembly where they prefetch). So do `--dma=udma` and `--dma=udma --tile=2 --prefetch`,
-with the engine's model, and each is also built without it ("The user DMA engine", above). An
+with the engine's model, and each is also built without it ("The user DMA engine", above), and the `--vtcm` and `--auto` renderings. An
 unknown option is an `Error`. Also run by
 hand with `NFCUOP_KERNEL_SCRIPT` set: `test_nn` (157 checks) and `np_compat` (its results byte-identical to `render_c`'s).
 
