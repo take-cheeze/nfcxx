@@ -1,56 +1,7 @@
 /* mrbrt: the runtime of the mruby bytecode producer (mrbrt.h). C99, -Wall -Wextra clean. The messages are the ones of the
  * pinned mruby 4.0.0 (probed with build/mruby-tool/bin/mruby; docs/notes/mrbbc-pathb.md, "Runtime errors"). */
-#if MRBBC_VALUE == 4 && defined(__x86_64__)
-#define _GNU_SOURCE /* MAP_32BIT, see raw_alloc */
-#include <sys/mman.h>
-#elif !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L /* clock_gettime (Process.clock_gettime) */
-#define _DEFAULT_SOURCE         /* MAP_ANONYMOUS (MRBBC_FIBER_GUARD_PAGE stacks, see "Fiber") */
-#endif
-#include "mrbrt.h"
-#if MRBBC_LIBUV
-#include "mrbrt_uv.h"
-#include <errno.h> /* the error codes of a child's command (libuv's are -errno on a POSIX host) */
-#endif
-
-#include <setjmp.h>
-#include <ctype.h>
-#include <float.h>
-#include <limits.h>
-#include <math.h>
-#include <time.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-/* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. */
-#include <onigmo.h>
-
-/* sin, cos, atan2, hypot and pow, whose last bits a program prints (Complex.polar, Complex#abs and #arg, Float#**,
- * Math.sin and Math.cos): the C library's on a hosted target; elsewhere (MRBBC_CRMATH=1 by default: the Wio Terminal's
- * newlib, whose functions differ from glibc's in the last bit on 3% to 18% of the inputs) mrbrt_crmath.c's, CORE-MATH's
- * correctly rounded sin, cos, atan2 and hypot and glibc's own pow, so that a program prints what it prints on x86-64
- * glibc (docs/notes/mrbbc-pathb.md, "The C backend and the Wio Terminal"). */
-#ifndef MRBBC_CRMATH
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define MRBBC_CRMATH 0
-#else
-#define MRBBC_CRMATH 1
-#endif
-#endif
-#if MRBBC_CRMATH
-#include "mrbrt_crmath.c"
-#define rt_sin mrbbc_crm_sin
-#define rt_cos mrbbc_crm_cos
-#define rt_atan2 mrbbc_crm_atan2
-#define rt_hypot mrbbc_crm_hypot
-#define rt_pow mrbbc_crm_pow
-#else
-#define rt_sin sin
-#define rt_cos cos
-#define rt_atan2 atan2
-#define rt_hypot hypot
-#define rt_pow pow
-#endif
+#define MRBBC_RT_CORE 1
+#include "mrbrt_internal.h"
 
 const char *mrbbc_progname = "mrbbc";
 
@@ -61,41 +12,7 @@ int __nfcxx_smul64_ovf(long a, long b) {
   return __builtin_mul_overflow(a, b, &r);
 }
 
-/* Every heap object is allocated by gc_alloc, which puts a GCHdr in front of it: the object's address (the int64 of its MV)
- * is the word after the header, so the MV keeps the address the object was allocated at. The kind says how the collector
- * traverses the object and which buffers it owns (freed with it). size is what the object counts for the threshold: its
- * payload and the buffers it owns, which grow with them (gc_grow). See "the collector" below. */
-typedef struct GCHdr {
-  struct GCHdr *next;  /* every object, newest first */
-  uint32_t size;
-  uint8_t kind;
-  uint8_t marked : 1;
-  uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
-  /* An Array that stands for an Enumerator whose each yields several values per element (a blockless each_with_index's
-   * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
-   * enum_multi_block */
-  uint8_t multi : 2;
-  uint16_t block; /* the arena's size class of the block (raw_free) */
-} GCHdr;
-#define HDR(p) (((GCHdr *)(p)) - 1)
-enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
-enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
-/* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
-typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
-
-/* A Regexp: the compiled pattern (NULL until its initialize runs), its source bytes (owned) and its flags (the Ruby
- * IGNORECASE 1, EXTENDED 2 and MULTILINE 4, which are the Onigmo option bits). A MatchData: a copy of the subject (an
- * MV, traversed), and the byte range of each group, pos[2k] and pos[2k+1] (-1 for a group that did not match), n groups
- * (group 0 is the whole match). */
-typedef struct MRegex { OnigRegex re; char *src; long srclen; int flags; } MRegex;
-typedef struct MMatch { MV str; long n; long *pos; } MMatch;
-typedef struct MRange { MV first, last; int exclude; } MRange;
-/* A Complex (the tag MRBBC_CPX): its real and imaginary parts, each an Integer or a Float; frozen, as CRuby's. */
-typedef struct MCpx { MV re, im; } MCpx;
-
-static void *gc_alloc(uint8_t kind, size_t size);
 /* The innermost frame the lowered code registered (mrbbc_gc_enter), and the values a helper protects while it allocates:
  * precise roots (MRBBC_GC_CONSERVATIVE 0, the default), see "the collector". */
 static MrbbcGCFrame *gc_top = NULL;
@@ -110,7 +27,7 @@ static int protect_n = 0;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdangling-pointer"
 #endif
-static int gc_protect(const MV *v) {
+RT_SHARED int gc_protect(const MV *v) {
   if (protect_n == PROTECT_MAX) mrbbc_raise("RuntimeError", "too many values protected from the collector");
   protected[protect_n++] = v;
   return protect_n - 1;
@@ -118,24 +35,13 @@ static int gc_protect(const MV *v) {
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
 #pragma GCC diagnostic pop
 #endif
-static void gc_unprotect(int mark) { protect_n = mark; }
+RT_SHARED void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
-static void check_mutable(const MV *v);
+RT_SHARED void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
 
-/* Strings and arrays own growable buffers; their object addresses stay stable when an alias appends to them. */
-#define MRBBC_STR_INLINE 32
-typedef struct MStr {
-  long len;
-  size_t cap;
-  char *p;
-  unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
-  char inline_buf[MRBBC_STR_INLINE];
-} MStr;
 static void str_reserve(MStr *s, size_t need);
-/* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
-enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
  * "BINARY (ASCII-8BIT)". */
 static const char *enc_conv_name(unsigned char enc) {
@@ -150,23 +56,9 @@ static void raise_incompatible(unsigned char a, unsigned char b) {
   mrbbc_raise("Encoding::CompatibilityError", msg);
 }
 
-/* A growable byte buffer for inspect and to_s. */
-typedef struct Buf {
-  char *p;
-  size_t n, cap;
-  struct Buf *guard_next;
-  struct RuntimeGuard *guard;
-} Buf;
-#define BUF_INIT {NULL, 0, 0, NULL, NULL}
-
-typedef struct RuntimeGuard {
-  jmp_buf jump;
-  MrbbcCallError *error;
-  Buf *buffers;
-} RuntimeGuard;
 static RuntimeGuard *runtime_guard;
 
-static void buf_release(Buf *b) {
+RT_SHARED void buf_release(Buf *b) {
   if (b->guard) {
     Buf **at = &b->guard->buffers;
     while (*at && *at != b) at = &(*at)->guard_next;
@@ -177,34 +69,35 @@ static void buf_release(Buf *b) {
   b->p = NULL;
 }
 
-static void inspect_value(Buf *b, const MV *v);
+RT_SHARED void inspect_value(Buf *b, const MV *v);
 static int is_encoding_object(const MV *v);
-static MV to_s_string(const MV *v);
+RT_SHARED MV to_s_string(const MV *v);
 static void str_format(MV *dst, const MV *fmt, const MV *arg);
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
 /* An Integer argument (mrb_as_int), defined with the String builtins below. */
-static int64_t int_arg(const MV *v);
+RT_SHARED int64_t int_arg(const MV *v);
 /* Complex (the section at the end) */
-static void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
-static int cpx_send0(MV *dst, const MV *recv, int m);
-static void cpx_format(Buf *b, const MV *v);
-static int cpx_eq(const MV *a, const MV *b);
-static void num_complex_send0(MV *dst, const MV *recv, int m);
-static void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
+RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b);
+RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m);
+RT_SHARED void cpx_format(Buf *b, const MV *v);
+RT_SHARED int cpx_eq(const MV *a, const MV *b);
+RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
+RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar);
 /* Time (the section at the end) */
-static int time_send0(MV *dst, const MV *recv, int m);
-static void time_binop(int op, MV *dst, const MV *a, const MV *b);
+RT_SHARED int time_send0(MV *dst, const MV *recv, int m);
+RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name);
+RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b);
 struct MTime;
-static void time_inspect_buf(Buf *b, const struct MTime *t);
-static int time_eq_values(const MV *a, const MV *b);
-static int time_key_cmp(const MV *a, const MV *b);
-static void time_init(const MV *obj, long argc, long kw);
-static void time_alloc(MV *dst);
-static int time_class_p(const MV *v);
-static int time_responds(const char *name);
-static void time_floor_ceil(MV *dst, const MV *recv, int mode);
+RT_SHARED void time_inspect_buf(Buf *b, const struct MTime *t);
+RT_SHARED int time_eq_values(const MV *a, const MV *b);
+RT_SHARED int time_key_cmp(const MV *a, const MV *b);
+RT_SHARED void time_init(const MV *obj, long argc, long kw);
+RT_SHARED void time_alloc(MV *dst);
+RT_SHARED int time_class_p(const MV *v);
+RT_SHARED int time_responds(const char *name);
+RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode);
 /* grep, fill, uniq with a block, uniq! and Hash#invert (the section at the end) */
 static void enum_grep(MV *dst, const MV *recv, const MV *pat, const MV *blk, int invert);
 static void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, const MV *blk);
@@ -228,20 +121,6 @@ static int set_class_aref(MV *dst, const MV *cls, const MV *args, long nargs);
 static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_when_same);
 static void hash_of_value(MV *dst, const MV *v);
 static int user_key_eql(const MV *x, const MV *y);
-/* A Set receiver of an Enumerable method (recv): CALL runs with set_ary_ (the elements' Array) in its place, and the value is
- * the Set itself when self_value is set (each and its kind); the caller returns after it. */
-#define SET_AS_ARRAY(recv, self_value, CALL)                         \
-  do {                                                              \
-    MV set_r_[2];                                                   \
-    MrbbcGCFrame set_f_;                                            \
-    const MV *set_ary_ = &set_r_[1];                                \
-    mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
-    set_r_[0] = *(recv);                                            \
-    set_elements(&set_r_[1], &set_r_[0]);                           \
-    CALL;                                                           \
-    if (self_value) *dst = set_r_[0];                               \
-    mrbbc_gc_leave(&set_f_);                                        \
-  } while (0)
 static int enum_multi_block(MV *out, const MV *recv, const MV *blk);
 static void multi_pairs_firsts(MV *dst, const MV *pairs);
 static void enum_inject(MV *dst, const MV *recv, const MV *blk, const MV *init, const MV *op, const char *name);
@@ -249,139 +128,27 @@ static int ary_spaceship(const MV *a, const MV *b);
 static void regex_inspect(Buf *b, const MV *v);
 static void match_inspect(Buf *b, const MV *v);
 static void regex_init(const MV *obj, long argc, long kw);
-static void random_init(const MV *obj, long argc, long kw);
-static int lazy_value(const MV *v);
-static void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
-static void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
-static void lazy_of(MV *dst, const MV *recv);
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE };
+RT_SHARED void random_init(const MV *obj, long argc, long kw);
+RT_SHARED int lazy_value(const MV *v);
+RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one);
+RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val);
+RT_SHARED void lazy_of(MV *dst, const MV *recv);
 static void count_set(unsigned char table[256], const MStr *set);
 static long utf8_span(const char *p, long len);
 static int64_t utf8_decode(const unsigned char *p, long n, long *pos);
 static long str_char_span(const MStr *s, long i);
 
-typedef struct MAry {
-  long len, cap;
-  MV *items;
-} MAry;
 
-/* A hash of the program: pairs of keys and values in order (a key set again keeps its place). */
-typedef struct MHash {
-  long len, cap;
-  MV *keys, *vals;
-  MV dflt; /* the default proc of Hash.new { }: a BLK value, or nil when there is none */
-  MV dflt_val; /* the default value of Hash.new(x), when has_dflt */
-  int has_dflt;
-  int ident;    /* compare_by_identity: the keys are compared by identity, not by eql? */
-  /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
-   * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
-   * code (an object, a bignum, ...), so the hash is searched in order until it changes. */
-  long *idx;
-  long idx_cap, idx_n;
-  int idx_off;
-} MHash;
 static void hash_dirty(MHash *h);
-static MHash *hash_of(const MV *v);
+RT_SHARED MHash *hash_of(const MV *v);
 
-/* Classes and objects. A method of the program is an MDef in the list of its class (newest first, so a redefinition wins),
- * and a top-level one is in object_class's list. A class has its name (the full one, A::B for a nested class), the key
- * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
- * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
-typedef struct MDef {
-  const char *name;
-  long sym;
-  int id;
-  long min;  /* the required and post parameters: the fewest arguments */
-  long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
-  int kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
-  int visibility; /* 0 public, 1 private, 2 protected */
-  int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
-  struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
-  const char *ivar; /* an accessor attr_* defined with a name known at run time (mrbbc_attr_dyn): its "@name", else NULL */
-  /* a method define_method or define_singleton_method made (mrbbc_define_method): has_proc is set and proc is its block,
-   * which the lowering's define_method body (mrbbc_dm_call) runs with the receiver as self */
-  int has_proc;
-  MV proc;
-  /* the class define_method defined it on, the name it defined and the owner's kind (OWNER_*: dm_owner is NULL for an object's
-   * singleton method): the super of the body (mrbbc_dm_super) starts there, whatever name an alias calls it by */
-  struct MClass *dm_owner;
-  long dm_sym;
-  int dm_kind;
-  struct MDef *next;
-} MDef;
-
-/* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
-static void dm_copy(MDef *dst, const MDef *src) {
-  dst->has_proc = src->has_proc;
-  dst->proc = src->proc;
-  dst->dm_owner = src->dm_owner;
-  dst->dm_sym = src->dm_sym;
-  dst->dm_kind = src->dm_kind;
-}
-
-typedef struct MIvar {
-  const char *name;
-  MV val;
-  struct MIvar *next;
-  long sym;
-} MIvar;
-
-/* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
-typedef struct MConst {
-  const char *name;
-  long sym;
-  MV val;
-  int priv;  /* made private by private_constant: an explicit scope's read (A::B, mrbbc_getmcnst) is a NameError */
-  struct MConst *next;
-} MConst;
-
-typedef struct MClass {
-  const char *key, *name;
-  char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
-  MDef *defs;
-  MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
-  MIvar *ivars;
-  struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
-  struct MClass *next;
-  int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
-  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
-  MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
-  int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  int anon;             /* a Struct class not yet named by a constant */
-  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
-  long nsmembers;
-  /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
-   * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
-  struct MClass **incs, **exts;
-  long ninc, capinc, next_, capext;
-  /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
-   * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
-  struct MClass **pres;
-  long npre, cappre;
-  int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
-} MClass;
-
-typedef struct MObj {
-  MClass *cls;
-  MIvar *ivars;
-  MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
-  struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
-} MObj;
 
 static MClass *object_cls(void);
-/* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
-enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
-       BC_MODULE, BC_REGEXP, BC_MATCH, BC_RANGE, BC_EXCEPTION, BC_STANDARD_ERROR, BC_RUNTIME_ERROR, BC_ARGUMENT_ERROR,
-       BC_TYPE_ERROR, BC_SYSTEM_CALL_ERROR, BC_STRUCT, BC_ENCODING, BC_NAME_ERROR, BC_NO_METHOD_ERROR,
-       BC_ZERO_DIVISION_ERROR, BC_INDEX_ERROR, BC_ENCODING_ERROR, BC_ENC_UNDEF, BC_ENC_INVALID, BC_ENC_COMPAT, BC_FLOAT,
-       BC_MATH_DOMAIN_ERROR, BC_METHOD, BC_FIBER, BC_FIBER_ERROR, BC_COMPLEX, BC_LOCAL_JUMP_ERROR, BC_DATA, BC_FROZEN_ERROR,
-       BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
-       BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_COUNT };
-static MClass *builtin_cls(int k);
+RT_SHARED MClass *builtin_cls(int k);
 static void set_new(MV *dst, MClass *cls);
 static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
-static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
@@ -429,10 +196,6 @@ static int pending_dm_kind = 0;
 static long dm_entry_kw = 0;
 static MClass **owners = NULL;
 static int owners_n = 0;
-/* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
- * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in
- * the class of self, which is the object it was defined on) */
-enum { OWNER_INSTANCE = 0, OWNER_CLASS_SINGLETON = 1, OWNER_OBJECT_SINGLETON = 2 };
 static unsigned char *owner_kinds = NULL;
 /* the owners of the native methods (ids from MRBBC_NATIVE_ID_BASE on), by id - MRBBC_NATIVE_ID_BASE: kept apart, so the
  * first one does not grow the program's table to MRBBC_NATIVE_ID_BASE entries (80 KB, much of a microcontroller's RAM) */
@@ -486,7 +249,6 @@ static MClass *owner_of(int id, int *kind) {
   return NULL;
 }
 
-static MV nil_value(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void raise_record(const char *cls, const char *message, const MV *exception) {
   if (runtime_guard) {
@@ -594,101 +356,7 @@ static void raw_free(void *p, unsigned block) {
 }
 #endif
 
-#if MRBBC_VALUE != 16
-/* The tag of the values that point to an object of a kind (only these kinds are values). */
-/* the tag of an object's kind: a table, since tag_of runs on nearly every value the runtime touches (a kind that is not a
- * value's, and GC_INT, read as MRBBC_INT) */
-static const unsigned char kind_tags[GC_TIME + 1] = {
-    MRBBC_INT,     MRBBC_STR, MRBBC_ARY,   MRBBC_HASH,    MRBBC_INT, MRBBC_OBJ,   MRBBC_INT,   MRBBC_INT,  MRBBC_CLS,
-    MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX,
-    MRBBC_TIME};
-static inline int kind_tag(int kind) { return (unsigned)kind <= GC_TIME ? kind_tags[kind] : MRBBC_INT; }
-#endif
 
-/* The value representation (mrbrt.h, MRBBC_VALUE). The rest of the runtime reads and makes values only through these. */
-#if MRBBC_VALUE == 16
-static inline int tag_of(const MV *v) { return v->tag; }
-static int64_t int_of(const MV *v) { return v->i; }
-static void *ptr_of(const MV *v) { return (void *)(intptr_t)v->i; }
-static int same_value(const MV *a, const MV *b) { return a->tag == b->tag && a->i == b->i; }
-static MV make_value(int tag, int64_t i) {
-  MV v;
-  v.tag = (uint8_t)tag;
-  v.i = i;
-  return v;
-}
-static MV nil_value(void) { return make_value(MRBBC_NIL, 0); }
-static MV bool_value(int truth) { return make_value(truth ? MRBBC_TRUE : MRBBC_FALSE, 0); }
-static MV int_value(int64_t i) { return make_value(MRBBC_INT, i); }
-/* a Float keeps its bits in the int64 (no object) */
-static double flt_of(const MV *v) {
-  double d;
-  memcpy(&d, &v->i, sizeof d);
-  return d;
-}
-static MV flt_value(double d) {
-  int64_t i;
-  memcpy(&i, &d, sizeof i);
-  return make_value(MRBBC_FLT, i);
-}
-static MV ptr_value(int tag, const void *p) { return make_value(tag, (int64_t)(intptr_t)p); }
-static MV sym_value(long index) { return make_value(MRBBC_SYM, index); }
-static long sym_index(const MV *v) { return (long)v->i; }
-#else
-/* A word: an integer in the small range is (i << 1) | 1, a symbol (index << 2) | 2, nil, false and true the constants of
- * mrbrt.h, and anything else the address of an object (8-aligned), whose header has its tag. An integer outside the small
- * range is a boxed one (an object of tag MRBBC_INT), so the integers are exact to 64 bits in every layout. */
-typedef MRBBC_SWORD SWord;
-#define SMALL_BITS (MRBBC_VALUE * 8 - 1)
-#define SMALL_MAX (((int64_t)1 << (SMALL_BITS - 1)) - 1)
-#define SMALL_MIN (-((int64_t)1 << (SMALL_BITS - 1)))
-static inline int tag_of(const MV *v) {
-  MRBBC_WORD w = v->w;
-  if (w & 1) return MRBBC_INT;
-  if ((w & 3) == 2) return MRBBC_SYM;
-  if (w == MRBBC_W_NIL) return MRBBC_NIL;
-  if (w == MRBBC_W_FALSE) return MRBBC_FALSE;
-  if (w == MRBBC_W_TRUE) return MRBBC_TRUE;
-  return kind_tag(((const GCHdr *)(uintptr_t)w - 1)->kind);
-}
-static int64_t int_of(const MV *v) {
-  if (v->w & 1) return (int64_t)((SWord)v->w >> 1);
-  return *(const int64_t *)(uintptr_t)v->w;
-}
-static void *ptr_of(const MV *v) { return (void *)(uintptr_t)v->w; }
-static int same_value(const MV *a, const MV *b) { return a->w == b->w; }
-static MV word_value(MRBBC_WORD w) {
-  MV v;
-  v.w = w;
-  return v;
-}
-static MV nil_value(void) { return word_value(MRBBC_W_NIL); }
-static MV bool_value(int truth) { return word_value(truth ? MRBBC_W_TRUE : MRBBC_W_FALSE); }
-static MV ptr_value(int tag, const void *p) {
-  (void)tag; /* the object's header has it */
-  return word_value((MRBBC_WORD)(uintptr_t)p);
-}
-static MV int_value(int64_t i) {
-  int64_t *b;
-  if (i >= SMALL_MIN && i <= SMALL_MAX) return word_value(((MRBBC_WORD)i << 1) | 1);
-  b = gc_alloc(GC_INT, sizeof *b); /* a boxed integer */
-  *b = i;
-  return ptr_value(MRBBC_INT, b);
-}
-/* a Float is a boxed double in the word layouts (the collector traces it as a leaf) */
-static double flt_of(const MV *v) {
-  double d;
-  memcpy(&d, (const void *)(uintptr_t)v->w, sizeof d);
-  return d;
-}
-static MV flt_value(double d) {
-  double *b = gc_alloc(GC_FLT, sizeof *b);
-  *b = d;
-  return ptr_value(MRBBC_FLT, b);
-}
-static MV sym_value(long index) { return word_value(((MRBBC_WORD)index << 2) | 2); }
-static long sym_index(const MV *v) { return (long)(v->w >> 2); }
-#endif
 
 void mrbbc_int_new(MV *dst, long long i) { *dst = int_value((int64_t)i); }
 
@@ -719,12 +387,10 @@ long long mrbbc_flt_bits(const MV *v) {
 }
 
 /* The numeric tags: an Integer or a Float. A Float is compared as a double, as mruby does (an Integer past 2**53 is rounded). */
-static int big_cmp_mv(const MV *a, const MV *b);
-static double big_double_mv(const MV *v);
-static char *big_text_of(const MV *v);
+RT_SHARED int big_cmp_mv(const MV *a, const MV *b);
+
+RT_SHARED char *big_text_of(const MV *v);
 static void str_to_i(MV *dst, const MStr *s);
-static int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
-static double num_double(const MV *v) { return tag_of(v) == MRBBC_FLT ? flt_of(v) : tag_of(v) == MRBBC_BIG ? big_double_mv(v) : (double)int_of(v); }
 
 int mrbbc_tag(const MV *v) { return tag_of(v); }
 int mrbbc_truthy_ptr(const void *v) {
@@ -789,12 +455,9 @@ static long intern_lookup(const char *name) {
   return -1;
 }
 
-static const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
+RT_SHARED const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
 
-static MStr *str_of(const MV *v) { return (MStr *)ptr_of(v); }
-static MAry *ary_of(const MV *v) { return (MAry *)ptr_of(v); }
 
-static void set_obj(MV *dst, int tag, const void *p) { *dst = ptr_value(tag, p); }
 
 static MStr *new_str_storage(long n) {
   MStr *s;
@@ -813,7 +476,7 @@ static MStr *new_str_storage(long n) {
   return s;
 }
 
-static MV new_str_value(const char *p, long n) {
+RT_SHARED MV new_str_value(const char *p, long n) {
   MStr *s = new_str_storage(n);
   MV v;
   if (n > 0) memcpy(s->p, p, (size_t)n);
@@ -822,7 +485,7 @@ static MV new_str_value(const char *p, long n) {
 }
 
 /* A new String of the bytes, tagged enc: the derived Strings (slices, case mappings, splits) take their receiver's tag */
-static MV new_str_enc(unsigned char enc, const char *p, long n) {
+RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n) {
   MV v = new_str_value(p, n);
   str_of(&v)->enc = enc;
   return v;
@@ -894,7 +557,7 @@ static MClass *object_cls(void) {
   return object;
 }
 
-static const char *class_name(const MV *v);
+RT_SHARED const char *class_name(const MV *v);
 
 /* The methods and classes of the program (see MDef and MClass above). mrbbc_def and mrbbc_def_in add an entry to the list
  * of Object or of a class, so a redefinition wins. A self call (mrbbc_find) looks in the class of self when self is an
@@ -1012,8 +675,6 @@ static int check_arity(const MDef *d, long argc, long kw) {
   return d->id;
 }
 
-static MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
-static MObj *obj_of(const MV *v) { return (MObj *)ptr_of(v); }
 
 /* The method of the name in the modules c includes (mrbbc_include): the last included first, each module before the modules it
  * includes itself (Ruby's ancestors: C, M2, M2's modules, M1, ...), and after the modules it prepends (mrbbc_prepend). where
@@ -1372,7 +1033,7 @@ static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m) {
 
 static MClass *kernel_mod;
 
-static MClass *kernel_module(void) {
+RT_SHARED MClass *kernel_module(void) {
   if (kernel_mod == NULL) {
     MClass *object = object_cls();
     MClass *kernel = gc_alloc(GC_CLS, sizeof *kernel);
@@ -1483,7 +1144,7 @@ void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
   *dst = *recv;
 }
 
-static MV new_ary_value(long cap);
+RT_SHARED MV new_ary_value(long cap);
 /* recv.prepend(args) of a call with a receiver: a class's or module's prepend (mrbbc_prepend), otherwise Array#prepend
  * (mrbbc_send_more's unshift). args[0..nargs) are the arguments; nargs -1 is a splat, args[0] its Array. */
 void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs) {
@@ -1791,8 +1452,8 @@ static const char *member_name(const MClass *c, long i) {
   return key[0] == '@' ? key + 1 : key;
 }
 
-static void inspect_value(Buf *b, const MV *v);
-static void buf_str(Buf *b, const char *s);
+RT_SHARED void inspect_value(Buf *b, const MV *v);
+RT_SHARED void buf_str(Buf *b, const char *s);
 
 /* new of a Data class (CRuby's Data#initialize): the positional arguments are the members in order, or the keywords name
  * them (a Symbol or a String key); a missing member is ArgumentError "missing keyword(s): :a, :b" (before an unknown key's
@@ -1886,7 +1547,7 @@ static void inherit_members(MClass *c, const MClass *sup) {
   c->nsmembers = sup->nsmembers;
 }
 
-static const char *type_text(const MV *v);
+RT_SHARED const char *type_text(const MV *v);
 
 static int exception_class(MClass *c);
 
@@ -2750,7 +2411,7 @@ void mrbbc_getconst(MV *dst, const char *name) {
 }
 
 static long intern_copy(const char *name);
-static MV new_ary_value(long cap);
+RT_SHARED MV new_ary_value(long cap);
 /* Array#sort! of no block: the receiver's elements sorted as sort sorts them (mrbbc_send0's sort), in place; the value is the
  * receiver. */
 void mrbbc_ary_sort_bang(MV *dst, const MV *recv) {
@@ -3203,7 +2864,7 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
   for (k = 0; k < nd; k++) c->disp[k + 1] = ((MV *const *)pdisp)[k];
 }
 
-static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 
 /* b.call(args) on a block parameter (a method's &b): the block is yielded; a nil block is NoMethodError, as mruby's call on nil. */
 void mrbbc_call_block(MV *ret, const MV *blk, MV *argv, long argc) {
@@ -3252,9 +2913,9 @@ MV *mrbbc_blk_home(const MV *blk) {
 /* A return out of a block. The value is pending for home: every call on the way returns at once (mrbbc_unwinding is
  * checked after each call of a method or a block) until the function whose frame is home takes it (mrbbc_unwind_take),
  * and that function returns the value. */
-static int unwind_pending = 0;
-static int unwind_break = 0; /* the pending exit is a break (its home is the frame of the call the block was passed to) */
-static MV *unwind_home = NULL;
+RT_STATE(int unwind_pending, 0);
+RT_STATE(int unwind_break, 0); /* the pending exit is a break (its home is the frame of the call the block was passed to) */
+RT_STATE(MV *unwind_home, NULL);
 static MV unwind_value;
 
 void mrbbc_return_block(const MV *value, MV *home) {
@@ -3368,7 +3029,7 @@ void mrbbc_blk_given(MV *dst, const MV *blk) {
 }
 
 /* The class of a value, as NoMethodError and ArgumentError name it. */
-static const char *class_name(const MV *v) {
+RT_SHARED const char *class_name(const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: return "NilClass";
     case MRBBC_TRUE: return "TrueClass";
@@ -3401,7 +3062,7 @@ static int value_frozen(const MV *v) {
   }
 }
 
-static void check_mutable(const MV *v) {
+RT_SHARED void check_mutable(const MV *v) {
   if (value_frozen(v)) {
     char msg[256];
     const char *name = tag_of(v) == MRBBC_CLS && cls_of(v)->is_module ? "Module" : class_name(v);
@@ -3410,7 +3071,7 @@ static void check_mutable(const MV *v) {
   }
 }
 
-static const char *type_text(const MV *v) {
+RT_SHARED const char *type_text(const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: return "nil";
     case MRBBC_TRUE: return "true";
@@ -3419,7 +3080,7 @@ static const char *type_text(const MV *v) {
   }
 }
 
-static const char *op_method(int op) {
+RT_SHARED const char *op_method(int op) {
   switch (op) {
     case MRBBC_OP_ADD: return "+";
     case MRBBC_OP_SUB: return "-";
@@ -3441,9 +3102,9 @@ static const char *op_method(int op) {
   }
 }
 
-static void no_method(const char *name, const MV *recv) __attribute__((noreturn));
+RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 
-static void no_method(const char *name, const MV *recv) {
+RT_SHARED void no_method(const char *name, const MV *recv) {
   char msg[160];
   snprintf(msg, sizeof msg, "undefined method '%s' for %s", name, class_name(recv));
   mrbbc_raise("NoMethodError", msg);
@@ -3653,7 +3314,7 @@ static void call_user(MV *ret, int id, const MV *recv, const MV *arg) {
   mrbbc_user_call(id, ret, argv, &blk, arg != NULL ? 1 : 0);
 }
 
-static void buf_put(Buf *b, const char *s, size_t n) {
+RT_SHARED void buf_put(Buf *b, const char *s, size_t n) {
   if (!b->p && runtime_guard) {
     b->guard = runtime_guard;
     b->guard_next = runtime_guard->buffers;
@@ -3674,9 +3335,9 @@ static void buf_put(Buf *b, const char *s, size_t n) {
   b->p[b->n] = '\0';
 }
 
-static void buf_str(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
+RT_SHARED void buf_str(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
 
-static void buf_char(Buf *b, char c) { buf_put(b, &c, 1); }
+RT_SHARED void buf_char(Buf *b, char c) { buf_put(b, &c, 1); }
 
 /* String#inspect of this build (byte strings): the named escapes, \# before #{ #$ #@, \xHH for other bytes that are
  * not printable ASCII. */
@@ -3824,7 +3485,7 @@ static int inspect_depth;
 /* The text of a Float as CRuby's flo_to_s gives it: the shortest digits that read back as the same double (up to 17, where
  * the pinned mruby's printf stops at 15), laid out by the place of the decimal point (decpt): fixed when -4 < decpt <= 15,
  * else d.ddde+XX. out has room for 96 bytes. */
-static void flo_format(char *out, double f) {
+RT_SHARED void flo_format(char *out, double f) {
   char buf[64], digits[32], fmt[16];
   int p, neg, nd = 0, exp10, decpt, i, o = 0;
   const char *c;
@@ -3921,7 +3582,7 @@ static void data_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
-static void inspect_value(Buf *b, const MV *v) {
+RT_SHARED void inspect_value(Buf *b, const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: buf_str(b, "nil"); break;
     case MRBBC_TRUE: buf_str(b, "true"); break;
@@ -4234,7 +3895,7 @@ static int method_eq(const MV *a, const MV *b) {
   if (!x->meth || !y->meth || !same_value(&x->self, &y->self)) return 0;
   return x->mid >= 0 ? x->mid == y->mid : y->mid < 0 && x->mbuiltin == y->mbuiltin;
 }
-static int value_eq(const MV *a, const MV *b) {
+RT_SHARED int value_eq(const MV *a, const MV *b) {
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
   if (tag_of(a) == MRBBC_TIME) return time_eq_values(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
@@ -4327,7 +3988,7 @@ static int str_order(const MV *a, const MV *b) {
   return str_of(a)->len < str_of(b)->len ? -1 : str_of(a)->len > str_of(b)->len;
 }
 
-static int compare_result(int op, int c) {
+RT_SHARED int compare_result(int op, int c) {
   switch (op) {
     case MRBBC_OP_LT: return c < 0;
     case MRBBC_OP_LE: return c <= 0;
@@ -4349,7 +4010,7 @@ static void ary_reserve(MAry *a, long need) {
   a->cap = cap;
 }
 
-static MV new_ary_value(long cap) {
+RT_SHARED MV new_ary_value(long cap) {
   MAry *a = gc_alloc(GC_ARY, sizeof(MAry));
   MV v;
   a->len = 0;
@@ -4577,7 +4238,7 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
 }
 
 /* KEY_P, KARG and KEYEND on the kdict, a hash of symbols by their names. */
-static MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
+RT_SHARED MHash *hash_of(const MV *v) { return (MHash *)ptr_of(v); }
 
 
 /* eql? of two Hash keys: the same class and value, an Array's elements eql? in turn (so [1] and [1.0] are different keys) */
@@ -5548,7 +5209,7 @@ static double bn_double(const MBig *x) {
 
 /* the bignum's value as a double (an INT or BIG value) */
 /* the decimal text of an Integer value (malloc'd; the caller frees it) */
-static char *big_text_of(const MV *v) {
+RT_SHARED char *big_text_of(const MV *v) {
   MBig x;
   size_t cap;
   char *s;
@@ -5561,7 +5222,7 @@ static char *big_text_of(const MV *v) {
   return s;
 }
 
-static double big_double_mv(const MV *v) {
+RT_SHARED double big_double_mv(const MV *v) {
   MBig x;
   double d;
   bn_of(&x, v);
@@ -5571,7 +5232,7 @@ static double big_double_mv(const MV *v) {
 }
 
 /* a <=> b of two Integers (INT or BIG) */
-static int big_cmp_mv(const MV *a, const MV *b) {
+RT_SHARED int big_cmp_mv(const MV *a, const MV *b) {
   MBig x, y;
   int c;
   bn_of(&x, a);
@@ -6866,7 +6527,7 @@ void mrbbc_str_split(MV *dst, const MV *recv, const MV *pat) {
 /* An Integer argument (mrb_as_int): an Integer itself, or a Float truncated (mrb_float_to_integer, then flo_to_i: NaN
  * and infinite ones are "float %f out of range" (RangeError), huge finite ones "integer out of range", as mruby's
  * formatting gives), else "X cannot be converted to Integer" (TypeError, nil included). */
-static int64_t int_arg(const MV *v) {
+RT_SHARED int64_t int_arg(const MV *v) {
   if (tag_of(v) == MRBBC_INT) return int_of(v);
   if (tag_of(v) == MRBBC_FLT) {
     double f = flt_of(v);
@@ -7229,7 +6890,7 @@ static int is_encoding_object(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_ENCODING);
 }
 
-static MClass *builtin_cls(int k) {
+RT_SHARED MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
                                                "Regexp",  "MatchData", "Range", "Exception", "StandardError", "RuntimeError", "ArgumentError",
@@ -9696,7 +9357,7 @@ void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value) {
 
 /* The string of a value as mrb_obj_as_string gives it (an interpolation, a p of a value): a string itself, else its to_s.
  * A to_s that gives no string falls back to mruby's default one, which prints an address: not lowered. */
-static MV to_s_string(const MV *v) {
+RT_SHARED MV to_s_string(const MV *v) {
   MV r;
   if (tag_of(v) == MRBBC_STR) return *v;
   mrbbc_send0(&r, v, MRBBC_M_TO_S);
@@ -15190,7 +14851,7 @@ static int stat_obj_p(const MV *v) {
          ivar_defined(v, "stat_kind");
 }
 #if MRBBC_LIBUV
-static MV time_from_ns(int64_t sec, int32_t nsec);
+RT_SHARED MV time_from_ns(int64_t sec, int32_t nsec);
 /* stat (follow 1) or lstat of path: a File::Stat in *dst (which 0), or its atime (1) or mtime (2); an Errno error names fn */
 static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, int which) {
   static const char *const keys[3] = {"stat_atime", "stat_mtime", "stat_ctime"};
@@ -15231,7 +14892,7 @@ static void file_stat_of(MV *dst, const char *path, int follow, const char *fn, 
 
 /* A time argument of File.utime in seconds: a Time, an Integer or a Float (Time.at's), nil the current time; anything else
  * is CRuby's TypeError. */
-static double time_arg_seconds(const MV *v);
+RT_SHARED double time_arg_seconds(const MV *v);
 #endif
 
 /* File::Stat's mtime, atime, ctime, file?, directory?, symlink? and size (recv a File::Stat): *dst gets the value; 0 for
@@ -16777,7 +16438,7 @@ static void set_remove(const void *p) {
 #define GC_KIND_LIMIT 18
 static size_t kind_live[GC_KIND_LIMIT], kind_allocs[GC_KIND_LIMIT];
 
-static void *gc_alloc(uint8_t kind, size_t size) {
+RT_SHARED void *gc_alloc(uint8_t kind, size_t size) {
   size_t need = sizeof(GCHdr) + size;
   unsigned block;
   GCHdr *h;
@@ -19713,8 +19374,8 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
 
 /* What CRuby's failed comparison names for an operand (rb_cmperr): nil, true, false, an Integer, a Symbol or a Float by its
  * inspect, anything else by its class. */
-static void cmp_fail(const MV *a, const MV *b) __attribute__((noreturn));
-static void cmp_fail(const MV *a, const MV *b) {
+RT_SHARED void cmp_fail(const MV *a, const MV *b) __attribute__((noreturn));
+RT_SHARED void cmp_fail(const MV *a, const MV *b) {
   char msg[200];
   Buf o = BUF_INIT;
   if (tag_of(b) == MRBBC_NIL || tag_of(b) == MRBBC_TRUE || tag_of(b) == MRBBC_FALSE || tag_of(b) == MRBBC_INT ||
@@ -20442,693 +20103,13 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
   }
 }
 
-/* ---- Random, Kernel#rand and srand, Array#shuffle and sample ----
- * CRuby's generator: MT19937 (mt19937.c), seeded as CRuby's rand_init does (an Integer seed of one 32-bit word, its
- * absolute value, is init_genrand's; a longer one init_by_array's of its words, the lowest first, without a top word of 1),
- * so a seeded Random (Random.new(seed), Kernel#srand(seed)) gives CRuby's numbers: rand(n) is limited_rand's masked
- * retry, a Float genrand_res53 (an inclusive Float range int_pair_to_real_inclusive), and shuffle and sample draw as
- * array.c's RAND_UPTO does. The default generator is seeded from the clock when first used (CRuby reads the system's
- * entropy; only the numbers' properties hold). A Random is an instance of the builtin class Random whose hidden ivar "mt" is
- * a String holding its state and "seed" its seed. Bignum bounds and seeds raise NotImplementedError. */
-#define MT_N 624
-#define MT_M 397
-typedef struct MtState { uint32_t s[MT_N]; int i; } MtState;
-static MtState mt_default;
-static int64_t mt_default_seed;
-static int mt_default_ready;
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_random.c"
+#endif
 
-static void mt_init_genrand(MtState *m, uint32_t seed) {
-  int j;
-  m->s[0] = seed;
-  for (j = 1; j < MT_N; j++) m->s[j] = 1812433253u * (m->s[j - 1] ^ (m->s[j - 1] >> 30)) + (uint32_t)j;
-  m->i = MT_N;
-}
-
-static void mt_init_by_array(MtState *m, const uint32_t *key, int len) {
-  int i = 1, j = 0, k;
-  mt_init_genrand(m, 19650218u);
-  for (k = MT_N > len ? MT_N : len; k; k--) {
-    m->s[i] = (m->s[i] ^ ((m->s[i - 1] ^ (m->s[i - 1] >> 30)) * 1664525u)) + key[j] + (uint32_t)j;
-    i++;
-    j++;
-    if (i >= MT_N) { m->s[0] = m->s[MT_N - 1]; i = 1; }
-    if (j >= len) j = 0;
-  }
-  for (k = MT_N - 1; k; k--) {
-    m->s[i] = (m->s[i] ^ ((m->s[i - 1] ^ (m->s[i - 1] >> 30)) * 1566083941u)) - (uint32_t)i;
-    i++;
-    if (i >= MT_N) { m->s[0] = m->s[MT_N - 1]; i = 1; }
-  }
-  m->s[0] = 0x80000000u;
-  m->i = MT_N;
-}
-
-static uint32_t mt_next(MtState *m) {
-  uint32_t y;
-  if (m->i >= MT_N) {
-    int k;
-    for (k = 0; k < MT_N; k++) {
-      y = (m->s[k] & 0x80000000u) | (m->s[(k + 1) % MT_N] & 0x7fffffffu);
-      m->s[k] = m->s[(k + MT_M) % MT_N] ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
-    }
-    m->i = 0;
-  }
-  y = m->s[m->i++];
-  y ^= y >> 11;
-  y ^= (y << 7) & 0x9d2c5680u;
-  y ^= (y << 15) & 0xefc60000u;
-  y ^= y >> 18;
-  return y;
-}
-
-static void mt_seed(MtState *m, int64_t seed) {
-  uint64_t a = seed < 0 ? (uint64_t)0 - (uint64_t)seed : (uint64_t)seed;
-  if (a <= 0xffffffffu) {
-    mt_init_genrand(m, (uint32_t)a);
-  } else {
-    uint32_t key[2];
-    key[0] = (uint32_t)a;
-    key[1] = (uint32_t)(a >> 32);
-    mt_init_by_array(m, key, key[1] == 1 ? 1 : 2);
-  }
-}
-
-/* a value in 0..limit (limited_rand: the words under the limit's mask, drawn again while past the limit) */
-static uint64_t mt_limited(MtState *m, uint64_t limit) {
-  uint64_t mask = limit, v;
-  int i;
-  if (limit == 0) return 0;
-  mask |= mask >> 1; mask |= mask >> 2; mask |= mask >> 4; mask |= mask >> 8; mask |= mask >> 16; mask |= mask >> 32;
-retry:
-  v = 0;
-  for (i = 1; i >= 0; i--) {
-    if ((mask >> (i * 32)) & 0xffffffffu) {
-      v |= (uint64_t)mt_next(m) << (i * 32);
-      v &= mask;
-      if (limit < v) goto retry;
-    }
-  }
-  return v;
-}
-
-/* [0, 1): genrand_res53 */
-static double mt_real(MtState *m) {
-  uint32_t a = mt_next(m) >> 5, b = mt_next(m) >> 6;
-  return (a * 67108864.0 + b) * (1.0 / 9007199254740992.0);
-}
-
-/* [0, 1]: int_pair_to_real_inclusive, ((a << 32 | b) * (2**53 + 1)) >> 64 scaled by 2**-53, without 128-bit arithmetic */
-static double mt_real_incl(MtState *m) {
-  uint32_t a = mt_next(m), b = mt_next(m);
-  uint64_t x = ((uint64_t)a << 32) | b, lo = x << 53, hi = x >> 11, sum = lo + x;
-  return ldexp((double)(hi + (sum < lo)), -53);
-}
-
-static MtState *mt_of_default(void) {
-  if (!mt_default_ready) {
-    mt_default_seed = (int64_t)time(NULL) ^ ((int64_t)clock() << 20) ^ (int64_t)(uintptr_t)&mt_default;
-    if (mt_default_seed < 0) mt_default_seed = -mt_default_seed;
-    mt_seed(&mt_default, mt_default_seed);
-    mt_default_ready = 1;
-  }
-  return &mt_default;
-}
-
-static int random_object(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_RANDOM); }
-
-/* the state of a generator value: a Random's, or the default one for the Random class, Kernel and nil */
-static MtState *mt_of(const MV *gen) {
-  if (random_object(gen)) {
-    MV st;
-    mrbbc_getiv(&st, gen, "mt");
-    if (tag_of(&st) != MRBBC_STR || str_of(&st)->len != (long)sizeof(MtState))
-      mrbbc_raise("NotImplementedError", "a Random without its state is not lowered yet");
-    return (MtState *)(void *)str_of(&st)->p;
-  }
-  return mt_of_default();
-}
-
-static int64_t seed_arg(const MV *v) {
-  if (tag_of(v) == MRBBC_FLT) {
-    double d = flt_of(v);
-    if (d != d || d >= 9.2e18 || d <= -9.2e18) mrbbc_raise("NotImplementedError", "a Bignum seed is not lowered yet");
-    return (int64_t)d;
-  }
-  if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum seed is not lowered yet");
-  if (tag_of(v) != MRBBC_INT) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(v));
-    mrbbc_raise("TypeError", msg);
-  }
-  return int_of(v);
-}
-
-/* Random.new([seed]): obj[1] is the seed (none: one from the default generator, as CRuby makes a new one) */
-static void random_init(const MV *obj, long argc, long kw) {
-  MV roots[2];
-  MrbbcGCFrame frame;
-  int64_t seed;
-  if (kw != 0 || argc > 1) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", argc + (kw != 0));
-    mrbbc_raise("ArgumentError", msg);
-  }
-  seed = argc == 1 ? seed_arg(&obj[1]) : (int64_t)(mt_limited(mt_of_default(), ((uint64_t)1 << 62) - 1));
-  mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = *obj;
-  roots[1] = new_str_value("", 0);
-  mrbbc_str_resize(&roots[1], (long)sizeof(MtState));
-  mt_seed((MtState *)(void *)str_of(&roots[1])->p, seed);
-  mrbbc_setiv(&roots[0], "mt", &roots[1]);
-  roots[1] = int_value(seed);
-  mrbbc_setiv(&roots[0], "seed", &roots[1]);
-  mrbbc_gc_leave(&frame);
-}
-
-static void random_invalid(const MV *v) __attribute__((noreturn));
-static void random_invalid(const MV *v) {
-  char msg[200];
-  Buf b = BUF_INIT;
-  inspect_value(&b, v);
-  snprintf(msg, sizeof msg, "invalid argument - %.*s", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "");
-  buf_release(&b);
-  mrbbc_raise("ArgumentError", msg);
-}
-
-/* rand of a generator: none (or nil for Kernel's) a Float in [0, 1); an Integer n, 0...n (Kernel's: its absolute value, and
- * 0 is a Float); a Float x, [0, x) (Kernel's: its Integer part, as rb_f_rand converts it); a Range of Integers or Floats,
- * a value in it. kernel is Kernel#rand's laxer checks (Random's: ArgumentError "invalid argument"). */
-static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int kernel) {
-  const MV *a = nargs >= 1 ? &args[0] : NULL;
-  if (nargs > 1) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (a == NULL || (kernel && tag_of(a) == MRBBC_NIL)) {
-    *dst = flt_value(mt_real(m));
-    return;
-  }
-  if (tag_of(a) == MRBBC_RANGE) {
-    const MRange *r = (const MRange *)ptr_of(a);
-    if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT) {
-      int64_t lo = int_of(&r->first), hi = int_of(&r->last) - (r->exclude ? 1 : 0);
-      if (hi < lo) {
-        if (kernel) *dst = nil_value();
-        else random_invalid(a);
-        return;
-      }
-      *dst = int_value(lo + (int64_t)mt_limited(m, (uint64_t)(hi - lo)));
-      return;
-    }
-    if ((tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_FLT) &&
-        (tag_of(&r->last) == MRBBC_INT || tag_of(&r->last) == MRBBC_FLT)) {
-      double lo = num_double(&r->first), max = num_double(&r->last) - lo;
-      if (isinf(max) || isnan(max)) mrbbc_raise("NotImplementedError", "rand of an infinite Float Range is not lowered yet");
-      if (max > 0.0) {
-        *dst = flt_value(lo + (r->exclude ? mt_real(m) : mt_real_incl(m)) * max);
-      } else if (max == 0.0 && !r->exclude) {
-        *dst = flt_value(lo + 0.0);
-      } else if (kernel) {
-        *dst = nil_value();
-      } else {
-        random_invalid(a);
-      }
-      return;
-    }
-    mrbbc_raise("NotImplementedError", "rand of a Range of these values is not lowered yet");
-  }
-  if (tag_of(a) == MRBBC_FLT && !kernel) {
-    double max = flt_of(a);
-    if (!(max > 0.0) || isinf(max)) random_invalid(a);
-    *dst = flt_value(mt_real(m) * max);
-    return;
-  }
-  if (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) {
-    int64_t n;
-    if (tag_of(a) == MRBBC_FLT) {
-      double d = flt_of(a);
-      if (d != d || d >= 9.2e18 || d <= -9.2e18) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
-      n = (int64_t)d;
-    } else {
-      n = int_of(a);
-    }
-    if (n < 0 && kernel) n = -n;
-    if (n <= 0) {
-      if (kernel) *dst = flt_value(mt_real(m));
-      else random_invalid(a);
-      return;
-    }
-    *dst = int_value((int64_t)mt_limited(m, (uint64_t)n - 1));
-    return;
-  }
-  if (tag_of(a) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
-  if (kernel) {
-    char msg[160];
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(a));
-    mrbbc_raise("TypeError", msg);
-  }
-  random_invalid(a);
-}
-
-/* the random: keyword of shuffle and sample (key nil: none): a Random, or the Random class or Kernel for the default */
-static MtState *random_kw(const MV *key, const MV *val) {
-  if (tag_of(key) == MRBBC_NIL) return mt_of_default();
-  if (tag_of(key) != MRBBC_SYM || strcmp(sym_of(key), "random") != 0) {
-    char msg[300];
-    Buf b = BUF_INIT;
-    inspect_value(&b, key);
-    snprintf(msg, sizeof msg, "unknown keyword: %.*s", (int)(b.n < 200 ? b.n : 200), b.p ? b.p : "");
-    buf_release(&b);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (random_object(val) || (tag_of(val) == MRBBC_CLS && (cls_of(val) == builtin_cls(BC_RANDOM) || cls_of(val) == kernel_module())))
-    return mt_of(val);
-  mrbbc_raise("NotImplementedError", "a random: generator that is not a Random is not lowered yet");
-}
-
-/* RAND_UPTO(max) of array.c: 0...max */
-static long rand_upto(MtState *m, long max) { return (long)mt_limited(m, (uint64_t)(max - 1)); }
-
-void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val, int which) {
-  switch (which) {
-    case MRBBC_RND_KERNEL_RAND:
-      random_rand(dst, mt_of_default(), args, nargs, 1);
-      return;
-    case MRBBC_RND_RAND:
-      /* recv.rand: a Random, the Random class (its default generator, with Random#rand's checks), or Kernel */
-      if (random_object(recv) || (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_RANDOM))) {
-        random_rand(dst, mt_of(recv), args, nargs, 0);
-        return;
-      }
-      if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == kernel_module()) {
-        random_rand(dst, mt_of_default(), args, nargs, 1);
-        return;
-      }
-      no_method("rand", recv);
-    case MRBBC_RND_SRAND:
-    case MRBBC_RND_KERNEL_SRAND: {
-      /* Kernel#srand([seed]) and Random.srand: the default generator seeded again; the previous seed is the value */
-      int64_t old;
-      if (nargs > 1) {
-        char msg[96];
-        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      if (which == MRBBC_RND_SRAND && !(tag_of(recv) == MRBBC_CLS && (cls_of(recv) == builtin_cls(BC_RANDOM) || cls_of(recv) == kernel_module())))
-        no_method("srand", recv);
-      mt_of_default();
-      old = mt_default_seed;
-      mt_default_seed = nargs == 1 ? seed_arg(&args[0]) : (int64_t)mt_limited(&mt_default, ((uint64_t)1 << 62) - 1);
-      mt_seed(&mt_default, mt_default_seed);
-      *dst = int_value(old);
-      return;
-    }
-    case MRBBC_RND_SEED:
-      if (!random_object(recv)) no_method("seed", recv);
-      mrbbc_getiv(dst, recv, "seed");
-      return;
-    case MRBBC_RND_SHUFFLE:
-    case MRBBC_RND_SHUFFLE_BANG: {
-      /* array.c's shuffle!: from the last position down, each swapped with one at or before it */
-      MtState *m;
-      MV out;
-      long i;
-      int mark;
-      if (tag_of(recv) != MRBBC_ARY) no_method(which == MRBBC_RND_SHUFFLE ? "shuffle" : "shuffle!", recv);
-      if (nargs != 0) {
-        char msg[96];
-        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", nargs);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      m = random_kw(key, val);
-      if (which == MRBBC_RND_SHUFFLE_BANG) {
-        check_mutable(recv);
-        out = *recv;
-      } else {
-        out = new_ary_value(ary_of(recv)->len);
-        mark = gc_protect(&out);
-        for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
-        gc_unprotect(mark);
-      }
-      for (i = ary_of(&out)->len; i;) {
-        long j = rand_upto(m, i--);
-        MV t = ary_of(&out)->items[i];
-        ary_of(&out)->items[i] = ary_of(&out)->items[j];
-        ary_of(&out)->items[j] = t;
-      }
-      *dst = out;
-      return;
-    }
-    case MRBBC_RND_SAMPLE: {
-      /* array.c's sample: one element (nil for an empty Array), or n distinct positions drawn as it draws them (1, 2 and
-       * 3 by their own formulas, up to 10 into a sorted list, more by a partial Fisher-Yates shuffle) */
-      MtState *m;
-      const MAry *a;
-      long len, n, i, j, k;
-      MV out;
-      int mark;
-      if (tag_of(recv) != MRBBC_ARY) no_method("sample", recv);
-      if (nargs > 1) {
-        char msg[96];
-        snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", nargs);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      m = random_kw(key, val);
-      a = ary_of(recv);
-      len = a->len;
-      if (nargs == 0) {
-        if (len == 0) *dst = nil_value();
-        else *dst = a->items[len == 1 ? 0 : rand_upto(m, len)];
-        return;
-      }
-      if (tag_of(&args[0]) != MRBBC_INT) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(&args[0]));
-        mrbbc_raise("TypeError", msg);
-      }
-      n = (long)int_of(&args[0]);
-      if (n < 0) mrbbc_raise("ArgumentError", "negative sample number");
-      if (n > len) n = len;
-      out = new_ary_value(n);
-      mark = gc_protect(&out);
-      if (n <= 3) {
-        long idx[3];
-        if (n >= 1) idx[0] = rand_upto(m, len);
-        if (n >= 2) {
-          j = rand_upto(m, len - 1);
-          if (n == 2) {
-            if (j >= idx[0]) j++;
-            idx[1] = j;
-          } else {
-            long l = j, g = idx[0];
-            k = rand_upto(m, len - 2);
-            if (j >= idx[0]) { l = idx[0]; g = ++j; }
-            if (k >= l && (++k >= g)) ++k;
-            idx[1] = j;
-            idx[2] = k;
-          }
-        }
-        for (i = 0; i < n; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[idx[i]]);
-      } else if (n <= 10) {
-        long idx[10], sorted[10], left = len;
-        sorted[0] = idx[0] = rand_upto(m, left);
-        for (i = 1; i < n; i++) {
-          k = rand_upto(m, --left);
-          for (j = 0; j < i; ++j) {
-            if (k < sorted[j]) break;
-            ++k;
-          }
-          memmove(&sorted[j + 1], &sorted[j], sizeof sorted[0] * (size_t)(i - j));
-          sorted[j] = idx[i] = k;
-        }
-        for (i = 0; i < n; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[idx[i]]);
-      } else {
-        for (i = 0; i < len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
-        for (i = 0; i < n; i++) {
-          MV t;
-          j = rand_upto(m, len - i) + i;
-          t = ary_of(&out)->items[j];
-          ary_of(&out)->items[j] = ary_of(&out)->items[i];
-          ary_of(&out)->items[i] = t;
-        }
-        ary_of(&out)->len = n;
-      }
-      *dst = out;
-      gc_unprotect(mark);
-      return;
-    }
-    default:
-      mrbbc_raise("NotImplementedError", "this method is not lowered yet");
-  }
-}
-
-/* ---- Enumerator::Lazy (lazy, and its map, select, filter, reject, filter_map, take_while, take, each_slice, first, to_a,
- * force, each and find) ----
- * recv.lazy of an Array, a Hash (its [key, value] pairs) or a Range of Integers (an endless one too) is an instance of the
- * builtin class Enumerator::Lazy with the source in its hidden ivar "src" and its stages in "ops", an Array of [code, block
- * or count] pairs; each stage method gives a new Lazy with one more. first, first(n), to_a, force, each and find run the
- * elements through the stages one at a time, as CRuby's, and stop once they have what they need (a take that has taken its
- * count, a take_while whose block is falsy, or the count of first): a block runs only for the elements that reach it. */
-static int lazy_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_LAZY); }
-
-static void lazy_new(MV *dst, const MV *src, const MV *ops) {
-  MV roots[3];
-  MrbbcGCFrame frame;
-  MObj *o;
-  MClass *cls;
-  mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *src;
-  roots[1] = *ops;
-  cls = builtin_cls(BC_LAZY);  /* made (allocated) before the object, which nothing roots yet */
-  o = gc_alloc(GC_OBJ, sizeof *o);
-  o->cls = cls;
-  set_obj(&roots[2], MRBBC_OBJ, o);
-  mrbbc_setiv(&roots[2], "src", &roots[0]);
-  mrbbc_setiv(&roots[2], "ops", &roots[1]);
-  *dst = roots[2];
-  mrbbc_gc_leave(&frame);
-}
-
-/* recv.lazy */
-static void lazy_of(MV *dst, const MV *recv) {
-  MV roots[1];
-  MrbbcGCFrame frame;
-  if (lazy_value(recv)) {
-    *dst = *recv;
-    return;
-  }
-  if (tag_of(recv) == MRBBC_RANGE) {
-    const MRange *r = (const MRange *)ptr_of(recv);
-    if (tag_of(&r->first) != MRBBC_INT || (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
-      mrbbc_raise("NotImplementedError", "lazy of a Range of non-Integers is not lowered yet");
-  } else if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) {
-    if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "lazy of an object is not lowered yet");
-    no_method("lazy", recv);
-  }
-  mrbbc_gc_enter(&frame, roots, 1);
-  roots[0] = new_ary_value(0);
-  lazy_new(dst, recv, &roots[0]);
-  mrbbc_gc_leave(&frame);
-}
-
-static void lazy_add(MV *dst, const MV *lz, int op, const MV *val) {
-  MV roots[4];
-  MrbbcGCFrame frame;
-  long i;
-  mrbbc_gc_enter(&frame, roots, 4);
-  roots[0] = *lz;
-  roots[3] = *val;
-  mrbbc_getiv(&roots[1], &roots[0], "ops");
-  roots[2] = new_ary_value(ary_of(&roots[1])->len + 1);
-  for (i = 0; i < ary_of(&roots[1])->len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[1])->items[i]);
-  roots[1] = new_ary_value(2);
-  {
-    MV code = int_value(op);
-    mrbbc_ary_push(&roots[1], &code);
-  }
-  mrbbc_ary_push(&roots[1], &roots[3]);
-  mrbbc_ary_push(&roots[2], &roots[1]);
-  mrbbc_getiv(&roots[1], &roots[0], "src");
-  lazy_new(dst, &roots[1], &roots[2]);
-  mrbbc_gc_leave(&frame);
-}
-
-/* The run of a Lazy: roots[0] its ops, roots[1] the result Array (or nil), roots[2] the each block (or nil), roots[3] the
- * per-stage state (an Array: a take's count so far, an each_slice's buffer). */
-typedef struct LazyRun {
-  MV roots[4];
-  long limit; /* the count the result stops at (-1: none) */
-} LazyRun;
-
-enum { LZ_GO = 0, LZ_FULL = 1, LZ_UNWIND = 2, LZ_END = 3 }; /* LZ_END + i: stage i ended the source */
-
-static int lazy_yield(MV *out, const MV *blk, const MV *v) {
-  MV argv[2];
-  int mark;
-  if (tag_of(blk) == MRBBC_BLK) mrbbc_blk_args(argv, blk);
-  else argv[0] = nil_value();  /* a Symbol block (&:name) */
-  argv[1] = *v;
-  mark = gc_protect(&argv[1]);
-  gc_protect(&argv[0]);
-  mrbbc_yield(out, blk, argv, 1);
-  gc_unprotect(mark);
-  return mrbbc_unwinding();
-}
-
-static int lazy_push(LazyRun *run, long i, const MV *v) {
-  MV roots[3];
-  MrbbcGCFrame frame;
-  int rc = LZ_GO;
-  long nops = ary_of(&run->roots[0])->len;
-  mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *v;
-  if (i == nops) {
-    if (tag_of(&run->roots[2]) != MRBBC_NIL) {
-      if (lazy_yield(&roots[1], &run->roots[2], &roots[0])) rc = LZ_UNWIND;
-    } else {
-      mrbbc_ary_push(&run->roots[1], &roots[0]);
-      if (run->limit >= 0 && ary_of(&run->roots[1])->len >= run->limit) rc = LZ_FULL;
-    }
-    mrbbc_gc_leave(&frame);
-    return rc;
-  }
-  {
-    const MV *pair = &ary_of(&run->roots[0])->items[i];
-    int op = (int)int_of(&ary_of(pair)->items[0]);
-    roots[2] = ary_of(pair)->items[1];
-    switch (op) {
-      case LZ_MAP:
-      case LZ_SELECT:
-      case LZ_REJECT:
-      case LZ_FILTER_MAP:
-      case LZ_TAKE_WHILE: {
-        int truth;
-        if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
-        truth = mrbbc_truthy_ptr(&roots[1]);
-        if (op == LZ_MAP || (op == LZ_FILTER_MAP && truth)) rc = lazy_push(run, i + 1, &roots[1]);
-        else if ((op == LZ_SELECT && truth) || (op == LZ_REJECT && !truth) || (op == LZ_TAKE_WHILE && truth))
-          rc = lazy_push(run, i + 1, &roots[0]);
-        else if (op == LZ_TAKE_WHILE) rc = LZ_END + (int)i;
-        break;
-      }
-      case LZ_DROP_WHILE: {
-        MV *done = &ary_of(&run->roots[3])->items[i];
-        if (int_of(done)) {
-          rc = lazy_push(run, i + 1, &roots[0]);
-        } else {
-          if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
-          if (!mrbbc_truthy_ptr(&roots[1])) {
-            *done = int_value(1);
-            rc = lazy_push(run, i + 1, &roots[0]);
-          }
-        }
-        break;
-      }
-      case LZ_TAKE: {
-        MV *count = &ary_of(&run->roots[3])->items[i];
-        int64_t taken = int_of(count) + 1;
-        *count = int_value(taken);
-        rc = lazy_push(run, i + 1, &roots[0]);
-        if (rc == LZ_GO && taken >= int_of(&roots[2])) rc = LZ_END + (int)i;
-        break;
-      }
-      case LZ_EACH_SLICE: {
-        MV *buf = &ary_of(&run->roots[3])->items[i];
-        if (tag_of(buf) == MRBBC_NIL) {
-          roots[1] = new_ary_value(4);
-          ary_of(&run->roots[3])->items[i] = roots[1];
-          buf = &ary_of(&run->roots[3])->items[i];
-        }
-        mrbbc_ary_push(buf, &roots[0]);
-        buf = &ary_of(&run->roots[3])->items[i];
-        if (ary_of(buf)->len >= int_of(&roots[2])) {
-          roots[1] = *buf;
-          ary_of(&run->roots[3])->items[i] = nil_value();
-          rc = lazy_push(run, i + 1, &roots[1]);
-        }
-        break;
-      }
-      default:
-        mrbbc_raise("NotImplementedError", "this stage of Enumerator::Lazy is not lowered yet");
-    }
-  }
-  mrbbc_gc_leave(&frame);
-  return rc;
-}
-
-/* the end of the source (or of stage from - 1's): each_slice buffers after it pass their last, shorter slice on */
-static int lazy_flush(LazyRun *run, long from) {
-  long i, nops = ary_of(&run->roots[0])->len;
-  for (i = from; i < nops; i++) {
-    MV *buf = &ary_of(&run->roots[3])->items[i];
-    if (tag_of(buf) == MRBBC_ARY && ary_of(buf)->len > 0) {
-      MV slice = *buf;
-      int mark = gc_protect(&slice), rc;
-      ary_of(&run->roots[3])->items[i] = nil_value();
-      rc = lazy_push(run, i + 1, &slice);
-      gc_unprotect(mark);
-      if (rc == LZ_FULL || rc == LZ_UNWIND) return rc;
-      if (rc >= LZ_END) return lazy_flush(run, rc - LZ_END + 1);
-    }
-  }
-  return LZ_GO;
-}
-
-/* Runs the Lazy: into an Array of at most limit elements (-1: all; one: the first element or nil instead), or yielding each
- * to each_blk (the value is then nil; the caller gives the receiver) */
-static void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
-  LazyRun run;
-  MrbbcGCFrame frame;
-  MV src;
-  long i, nops;
-  int rc = LZ_GO, mark;
-  mrbbc_gc_enter(&frame, run.roots, 4);
-  mrbbc_getiv(&run.roots[0], lz, "ops");
-  run.roots[1] = new_ary_value(0);
-  run.roots[2] = each_blk != NULL ? *each_blk : nil_value();
-  run.limit = limit;
-  nops = ary_of(&run.roots[0])->len;
-  run.roots[3] = new_ary_value(nops);
-  for (i = 0; i < nops; i++) {
-    MV none = int_value(0);
-    const MV *pair = &ary_of(&run.roots[0])->items[i];
-    if (int_of(&ary_of(pair)->items[0]) == LZ_EACH_SLICE) none = nil_value();
-    mrbbc_ary_push(&run.roots[3], &none);
-  }
-  mrbbc_getiv(&src, lz, "src");
-  mark = gc_protect(&src);
-  if (limit == 0) rc = LZ_FULL;
-  for (i = 0; i < nops && rc == LZ_GO; i++) {  /* a take(0) ends the source before the first element */
-    const MV *pair = &ary_of(&run.roots[0])->items[i];
-    if (int_of(&ary_of(pair)->items[0]) == LZ_TAKE && int_of(&ary_of(pair)->items[1]) == 0) rc = LZ_END + (int)i;
-  }
-  if (rc == LZ_GO) {
-    if (tag_of(&src) == MRBBC_RANGE) {
-      const MRange *r = (const MRange *)ptr_of(&src);
-      int64_t k = int_of(&r->first), last = 0;
-      int endless = tag_of(&r->last) == MRBBC_NIL;
-      if (!endless) last = int_of(&r->last) - (r->exclude ? 1 : 0);
-      for (; rc == LZ_GO && (endless || k <= last); k++) {
-        MV item = int_value(k);
-        rc = lazy_push(&run, 0, &item);
-      }
-    } else if (tag_of(&src) == MRBBC_ARY) {
-      for (i = 0; rc == LZ_GO && i < ary_of(&src)->len; i++) {
-        MV item = ary_of(&src)->items[i];
-        rc = lazy_push(&run, 0, &item);
-      }
-    } else {
-      for (i = 0; rc == LZ_GO && i < hash_of(&src)->len; i++) {
-        MV pair = new_ary_value(2);
-        int m2 = gc_protect(&pair);
-        mrbbc_ary_push(&pair, &hash_of(&src)->keys[i]);
-        mrbbc_ary_push(&pair, &hash_of(&src)->vals[i]);
-        rc = lazy_push(&run, 0, &pair);
-        gc_unprotect(m2);
-      }
-    }
-  }
-  if (rc == LZ_GO) rc = lazy_flush(&run, 0);
-  else if (rc >= LZ_END) rc = lazy_flush(&run, rc - LZ_END + 1);
-  gc_unprotect(mark);
-  if (rc == LZ_UNWIND && each_blk == NULL) {
-    /* a break or a return out of a stage's block while first, to_a or force runs it: the call that took the block has
-     * returned (CRuby's break is LocalJumpError there too; its return would leave the block's method, which the lowering's
-     * first and to_a do not check for) */
-    int brk = unwind_break;
-    unwind_pending = 0;
-    unwind_break = 0;
-    unwind_home = NULL;
-    mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "a return out of a block of Enumerator::Lazy is not lowered yet");
-  }
-  if (rc != LZ_UNWIND) {
-    if (each_blk != NULL) *dst = nil_value();
-    else if (one) *dst = ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value();
-    else *dst = run.roots[1];
-  }
-  mrbbc_gc_leave(&frame);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_enum_lazy.c"
+#endif
 
 /* The block's comparison of two elements (sort { |a, b| ... }): the sign of its Integer or Float result. nil (or any other
  * value) is the ArgumentError of CRuby's failed comparison. *stop is set when the block unwinds. */
@@ -22099,12 +21080,6 @@ static void sys_send0(MV *dst, const MV *recv, int m) {
   }
 }
 
-/* A target without the POSIX clocks (newlib on a microcontroller) has no Process.clock_gettime: NotImplementedError. */
-#if defined(CLOCK_REALTIME) && defined(CLOCK_MONOTONIC) && defined(CLOCK_PROCESS_CPUTIME_ID)
-#define MRBBC_HAS_CLOCK_GETTIME 1
-#else
-#define MRBBC_HAS_CLOCK_GETTIME 0
-#endif
 static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
 #if MRBBC_HAS_CLOCK_GETTIME
   struct timespec ts;
@@ -22269,536 +21244,9 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
   mrbbc_gc_leave(&frame);
 }
 
-/* ---- Complex ----
- * A Complex is an object of tag MRBBC_CPX holding its real and imaginary parts (Integers or Floats; a Rational part is not
- * lowered). The arithmetic follows CRuby's complex.c, so a Float result has CRuby's bits: f_add's exact-zero shortcuts
- * (0 + y is y, x + 0 is x), comp_mul's safe_mul (a zero part times an infinite one is a signed zero, not NaN), f_divide's
- * scaled quotient, and Complex.polar's special angles (0, PI/2, PI and PI/2 + PI). Integer-only division gives Integers when it is
- * exact (CRuby's Rational canonicalized) and NotImplementedError when the quotient is a Rational. */
-static MCpx *cpx_of(const MV *v) { return (MCpx *)ptr_of(v); }
-static int is_real(const MV *v) { int t = tag_of(v); return t == MRBBC_INT || t == MRBBC_FLT || t == MRBBC_BIG; }
-/* f_zero_p: an Integer 0 or a Float zero (either sign) */
-static int r_zero(const MV *v) {
-  return (tag_of(v) == MRBBC_INT && int_of(v) == 0) || (tag_of(v) == MRBBC_FLT && flt_of(v) == 0.0);
-}
-static int r_exact_zero(const MV *v) { return tag_of(v) == MRBBC_INT && int_of(v) == 0; }
-
-static MV cpx_new(MV re, MV im) {
-  int mark = gc_protect(&re);
-  MCpx *c;
-  gc_protect(&im);
-  c = gc_alloc(GC_CPX, sizeof *c);
-  c->re = re;
-  c->im = im;
-  HDR(c)->frozen = 1;
-  gc_unprotect(mark);
-  return ptr_value(MRBBC_CPX, c);
-}
-
-/* the parts of a numeric value: a real one is itself and an Integer 0 */
-static void cpx_parts(const MV *v, MV *re, MV *im) {
-  if (tag_of(v) == MRBBC_CPX) {
-    *re = cpx_of(v)->re;
-    *im = cpx_of(v)->im;
-  } else {
-    *re = *v;
-    *im = int_value(0);
-  }
-}
-
-/* complex.c's f_add, f_sub and f_mul on real parts */
-static void r_add(MV *dst, const MV *x, const MV *y) {
-  if (r_exact_zero(x)) { *dst = *y; return; }
-  if ((tag_of(x) == MRBBC_INT || tag_of(x) == MRBBC_FLT) && r_exact_zero(y)) { *dst = *x; return; }
-  mrbbc_binop(MRBBC_OP_ADD, dst, x, y);
-}
-static void r_sub(MV *dst, const MV *x, const MV *y) {
-  if (r_exact_zero(y)) { *dst = *x; return; }
-  mrbbc_binop(MRBBC_OP_SUB, dst, x, y);
-}
-static void r_mul(MV *dst, const MV *x, const MV *y) { mrbbc_binop(MRBBC_OP_MUL, dst, x, y); }
-/* safe_mul: a non-zero Float times a zero is its sign times the zero (so Infinity * 0 is a signed zero, not NaN) */
-static void r_safe_mul(MV *dst, const MV *a, const MV *b) {
-  int az = r_zero(a), bz = r_zero(b);
-  if (!az && bz && tag_of(a) == MRBBC_FLT && !isnan(flt_of(a))) {
-    *dst = flt_value((signbit(flt_of(a)) ? -1.0 : 1.0) * num_double(b));
-    return;
-  }
-  if (!bz && az && tag_of(b) == MRBBC_FLT && !isnan(flt_of(b))) {
-    *dst = flt_value(num_double(a) * (signbit(flt_of(b)) ? -1.0 : 1.0));
-    return;
-  }
-  r_mul(dst, a, b);
-}
-/* x.quo(y): a Float quotient when either is a Float; of two Integers, the Integer quotient when it is exact (a Rational
- * otherwise, which is not lowered, unless inexact is set: the Float division then, for a step of a Float result) */
-static void r_quo(MV *dst, const MV *x, const MV *y, int inexact) {
-  if (tag_of(x) == MRBBC_FLT || tag_of(y) == MRBBC_FLT) {
-    *dst = flt_value(num_double(x) / num_double(y));
-    return;
-  }
-  if (tag_of(x) == MRBBC_INT && tag_of(y) == MRBBC_INT) {
-    if (int_of(y) == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
-    if (int_of(y) == -1 || int_of(x) % int_of(y) == 0) {
-      mrbbc_binop(MRBBC_OP_DIV, dst, x, y);
-      return;
-    }
-  }
-  if (inexact) {
-    *dst = flt_value(num_double(x) / num_double(y));
-    return;
-  }
-  mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
-}
-static void r_neg(MV *dst, const MV *x) { mrbbc_send0(dst, x, MRBBC_M_UMINUS); }
-static void r_abs(MV *dst, const MV *x) { mrbbc_send0(dst, x, MRBBC_M_ABS); }
-/* f_tpositive_p: not negative (a NaN is positive, -0.0 is not) */
-static int r_tpositive(const MV *v) {
-  if (tag_of(v) == MRBBC_FLT) return isnan(flt_of(v)) || !signbit(flt_of(v));
-  if (tag_of(v) == MRBBC_BIG) return big_double_mv(v) > 0;
-  return int_of(v) >= 0;
-}
-/* the comparison of two reals: -1, 0, 1, or 2 when they are unordered (a NaN) */
-static int r_cmp(const MV *x, const MV *y) {
-  double a, b;
-  if (tag_of(x) == MRBBC_INT && tag_of(y) == MRBBC_INT) return int_of(x) < int_of(y) ? -1 : int_of(x) > int_of(y);
-  if ((tag_of(x) == MRBBC_BIG || tag_of(x) == MRBBC_INT) && (tag_of(y) == MRBBC_BIG || tag_of(y) == MRBBC_INT)) {
-    int c = big_cmp_mv(x, y);
-    return c < 0 ? -1 : c > 0;
-  }
-  a = num_double(x);
-  b = num_double(y);
-  if (isnan(a) || isnan(b)) return 2;
-  return a < b ? -1 : a > b;
-}
-
-static void real_check(const MV *v) {
-  if (!is_real(v)) mrbbc_raise("TypeError", "not a real");
-}
-
-/* f_complex_polar_real: abs and arg are reals */
-static void cpx_polar(MV *dst, const MV *abs, const MV *arg) {
-  MV r[3];
-  MrbbcGCFrame frame;
-  mrbbc_gc_enter(&frame, r, 3);
-  r[0] = *abs;
-  r[1] = *arg;
-  if (r_zero(&r[0]) || r_zero(&r[1])) {
-    r[2] = flt_value(0.0);
-    *dst = cpx_new(r[0], r[2]);
-  } else if (tag_of(&r[1]) == MRBBC_FLT) {
-    const double a = flt_of(&r[1]);
-    if (a == M_PI) {
-      r_neg(&r[1], &r[0]);
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[1], r[2]);
-    } else if (a == M_PI_2) {
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[2], r[0]);
-    } else if (a == M_PI_2 + M_PI) {
-      r_neg(&r[1], &r[0]);
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[2], r[1]);
-    } else if (tag_of(&r[0]) == MRBBC_FLT) {
-      const double m = flt_of(&r[0]), re = m * rt_cos(a), im = m * rt_sin(a);
-      r[1] = flt_value(re);
-      r[2] = flt_value(im);
-      *dst = cpx_new(r[1], r[2]);
-    } else {
-      const double ax = rt_sin(a), ay = rt_cos(a);
-      r[2] = flt_value(ax);
-      r_mul(&r[2], &r[0], &r[2]);
-      r[1] = flt_value(ay);
-      r_mul(&r[1], &r[0], &r[1]);
-      *dst = cpx_new(r[1], r[2]);
-    }
-  } else {
-    /* an Integer angle: abs * cos(arg) and abs * sin(arg) of the Float functions */
-    const double a = num_double(&r[1]);
-    r[1] = flt_value(rt_cos(a));
-    r_mul(&r[1], &r[0], &r[1]);
-    r[2] = flt_value(rt_sin(a));
-    r_mul(&r[2], &r[0], &r[2]);
-    *dst = cpx_new(r[1], r[2]);
-  }
-  mrbbc_gc_leave(&frame);
-}
-
-/* a / b of two Complex values given by their parts (f_divide with quo) */
-static void cpx_divide(MV *dst, const MV *ar, const MV *ai, const MV *br, const MV *bi) {
-  MV r[10];
-  MrbbcGCFrame frame;
-  int flo = tag_of(ar) == MRBBC_FLT || tag_of(ai) == MRBBC_FLT || tag_of(br) == MRBBC_FLT || tag_of(bi) == MRBBC_FLT;
-  mrbbc_gc_enter(&frame, r, 10);
-  r[0] = *ar; r[1] = *ai; r[2] = *br; r[3] = *bi;
-  if (!flo) {
-    /* Integers: ((ac + bd) + (bc - ad)i) / (c*c + d*d), exact or not lowered (CRuby's Rational parts) */
-    int64_t a, b, c, d, ac, bd, bc, ad, cc, dd, n, x, y;
-    if (tag_of(&r[0]) != MRBBC_INT || tag_of(&r[1]) != MRBBC_INT || tag_of(&r[2]) != MRBBC_INT || tag_of(&r[3]) != MRBBC_INT)
-      mrbbc_raise("NotImplementedError", "Complex division of Bignum parts is not lowered yet");
-    a = int_of(&r[0]); b = int_of(&r[1]); c = int_of(&r[2]); d = int_of(&r[3]);
-    if (c == 0 && d == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
-    if (__builtin_mul_overflow(a, c, &ac) || __builtin_mul_overflow(b, d, &bd) || __builtin_mul_overflow(b, c, &bc) ||
-        __builtin_mul_overflow(a, d, &ad) || __builtin_mul_overflow(c, c, &cc) || __builtin_mul_overflow(d, d, &dd) ||
-        __builtin_add_overflow(cc, dd, &n) || __builtin_add_overflow(ac, bd, &x) || __builtin_sub_overflow(bc, ad, &y))
-      mrbbc_raise("NotImplementedError", "Complex division past 64 bits is not lowered yet");
-    if (x % n != 0 || y % n != 0) mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
-    r[4] = int_value(x / n);
-    r[5] = int_value(y / n);
-    *dst = cpx_new(r[4], r[5]);
-    mrbbc_gc_leave(&frame);
-    return;
-  }
-  r_abs(&r[4], &r[2]);
-  r_abs(&r[5], &r[3]);
-  r[9] = int_value(1);
-  if (r_cmp(&r[4], &r[5]) == 1) {
-    /* r = bi / br; n = br * (1 + r*r); x = (ar + ai*r) / n; y = (ai - ar*r) / n */
-    r_quo(&r[4], &r[3], &r[2], 1);
-    r_mul(&r[5], &r[4], &r[4]);
-    r_add(&r[5], &r[9], &r[5]);
-    r_mul(&r[5], &r[2], &r[5]);
-    r_mul(&r[6], &r[1], &r[4]);
-    r_add(&r[6], &r[0], &r[6]);
-    r_quo(&r[7], &r[6], &r[5], 1);
-    r_mul(&r[6], &r[0], &r[4]);
-    r_sub(&r[6], &r[1], &r[6]);
-    r_quo(&r[8], &r[6], &r[5], 1);
-  } else {
-    /* r = br / bi; n = bi * (1 + r*r); x = (ar*r + ai) / n; y = (ai*r - ar) / n */
-    r_quo(&r[4], &r[2], &r[3], 1);
-    r_mul(&r[5], &r[4], &r[4]);
-    r_add(&r[5], &r[9], &r[5]);
-    r_mul(&r[5], &r[3], &r[5]);
-    r_mul(&r[6], &r[0], &r[4]);
-    r_add(&r[6], &r[6], &r[1]);
-    r_quo(&r[7], &r[6], &r[5], 1);
-    r_mul(&r[6], &r[1], &r[4]);
-    r_sub(&r[6], &r[6], &r[0]);
-    r_quo(&r[8], &r[6], &r[5], 1);
-  }
-  *dst = cpx_new(r[7], r[8]);
-  mrbbc_gc_leave(&frame);
-}
-
-/* Complex == other (nucomp_eqeq_p), with one Complex operand */
-static int cpx_eq(const MV *a, const MV *b) {
-  const MV *c = tag_of(a) == MRBBC_CPX ? a : b, *o = c == a ? b : a;
-  if (tag_of(o) == MRBBC_CPX) return value_eq(&cpx_of(c)->re, &cpx_of(o)->re) && value_eq(&cpx_of(c)->im, &cpx_of(o)->im);
-  if (is_real(o)) return value_eq(&cpx_of(c)->re, o) && r_zero(&cpx_of(c)->im);
-  return 0;
-}
-
-/* the binary operators with a Complex operand (the other an Integer, a Float or a Complex; mrbbc_binop) */
-static void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
-  MV r[8];
-  MrbbcGCFrame frame;
-  const MV *c = tag_of(a) == MRBBC_CPX ? a : b;
-  int ac = tag_of(a) == MRBBC_CPX, bc = tag_of(b) == MRBBC_CPX;
-  if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
-    int eq = cpx_eq(a, b);
-    *dst = bool_value(op == MRBBC_OP_EQ ? eq : !eq);
-    return;
-  }
-  if (op == MRBBC_OP_CMP) {
-    /* nucomp_cmp: only between values whose imaginary parts are zero; nil otherwise */
-    int k;
-    if ((!is_real(a) && !ac) || (!is_real(b) && !bc) || (ac && !r_zero(&cpx_of(a)->im)) || (bc && !r_zero(&cpx_of(b)->im))) {
-      *dst = nil_value();
-      return;
-    }
-    k = r_cmp(ac ? &cpx_of(a)->re : a, bc ? &cpx_of(b)->re : b);
-    *dst = k == 2 ? nil_value() : int_value(k);
-    return;
-  }
-  if (op != MRBBC_OP_ADD && op != MRBBC_OP_SUB && op != MRBBC_OP_MUL && op != MRBBC_OP_DIV) {
-    if (op == MRBBC_OP_POW) mrbbc_raise("NotImplementedError", "Complex#** is not lowered yet");
-    no_method(op_method(op), c);
-  }
-  if (!ac || !bc) {
-    const MV *o = ac ? b : a;
-    if (!is_real(o)) {
-      char msg[160];
-      snprintf(msg, sizeof msg, "%s can't be coerced into Complex", type_text(o));
-      mrbbc_raise("TypeError", msg);
-    }
-  }
-  mrbbc_gc_enter(&frame, r, 8);
-  cpx_parts(a, &r[0], &r[1]);
-  cpx_parts(b, &r[2], &r[3]);
-  switch (op) {
-    case MRBBC_OP_ADD:
-      /* Complex + real is (re + x, im); real + Complex is the same sum (Integer#+ and Float#+ of a Complex) */
-      if (ac && bc) { r_add(&r[4], &r[0], &r[2]); r_add(&r[5], &r[1], &r[3]); }
-      else if (ac) { r_add(&r[4], &r[0], &r[2]); r[5] = r[1]; }
-      else { r_add(&r[4], &r[2], &r[0]); r[5] = r[3]; }
-      break;
-    case MRBBC_OP_SUB:
-      /* real - Complex is Complex(real, 0) - Complex (the coerced subtraction) */
-      if (ac && !bc) { r_sub(&r[4], &r[0], &r[2]); r[5] = r[1]; }
-      else { r_sub(&r[4], &r[0], &r[2]); r_sub(&r[5], &r[1], &r[3]); }
-      break;
-    case MRBBC_OP_MUL:
-      if (ac && bc) {
-        /* comp_mul */
-        r_safe_mul(&r[6], &r[0], &r[2]);
-        r_safe_mul(&r[7], &r[1], &r[3]);
-        r_sub(&r[4], &r[6], &r[7]);
-        r_safe_mul(&r[6], &r[0], &r[3]);
-        r_safe_mul(&r[7], &r[1], &r[2]);
-        r_add(&r[5], &r[6], &r[7]);
-      } else if (ac) {
-        r_mul(&r[4], &r[0], &r[2]);
-        r_mul(&r[5], &r[1], &r[2]);
-      } else {
-        r_mul(&r[4], &r[2], &r[0]);
-        r_mul(&r[5], &r[3], &r[0]);
-      }
-      break;
-    default: /* MRBBC_OP_DIV */
-      if (ac && !bc) {
-        r_quo(&r[4], &r[0], &r[2], 0);
-        r_quo(&r[5], &r[1], &r[2], 0);
-      } else {
-        cpx_divide(&r[6], &r[0], &r[1], &r[2], &r[3]);
-        *dst = r[6];
-        mrbbc_gc_leave(&frame);
-        return;
-      }
-      break;
-  }
-  *dst = cpx_new(r[4], r[5]);
-  mrbbc_gc_leave(&frame);
-}
-
-/* f_format: the real part, the sign of the imaginary part, its magnitude ("*" after a non-digit) and "i" */
-static void cpx_format(Buf *b, const MV *v) {
-  const MV *re = &cpx_of(v)->re, *im = &cpx_of(v)->im;
-  char h[96];
-  char last;
-  inspect_value(b, re);
-  buf_char(b, r_tpositive(im) ? '+' : '-');
-  if (tag_of(im) == MRBBC_FLT) {
-    flo_format(h, fabs(flt_of(im)));
-    buf_str(b, h);
-    last = h[strlen(h) - 1];
-  } else if (tag_of(im) == MRBBC_BIG) {
-    char *s = big_text_of(im);
-    buf_str(b, s[0] == '-' ? s + 1 : s);
-    free(s);
-    last = '0';
-  } else {
-    snprintf(h, sizeof h, "%llu", (unsigned long long)(int_of(im) < 0 ? -(uint64_t)int_of(im) : (uint64_t)int_of(im)));
-    buf_str(b, h);
-    last = '0';
-  }
-  if (!(last >= '0' && last <= '9')) buf_char(b, '*');
-  buf_char(b, 'i');
-}
-
-/* Math.atan2(y, x) as CRuby's (the signed zeros first) */
-static double ruby_atan2(double y, double x) {
-  if (x == 0.0 && y == 0.0) {
-    if (!signbit(x)) return y;
-    if (!signbit(y)) return M_PI;
-    return -M_PI;
-  }
-  return rt_atan2(y, x);
-}
-
-/* Complex#abs */
-static void cpx_abs(MV *dst, const MV *v) {
-  MV r[3];
-  MrbbcGCFrame frame;
-  mrbbc_gc_enter(&frame, r, 3);
-  r[0] = cpx_of(v)->re;
-  r[1] = cpx_of(v)->im;
-  if (r_zero(&r[0])) {
-    r_abs(&r[2], &r[1]);
-    if (tag_of(&r[0]) == MRBBC_FLT && tag_of(&r[1]) != MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
-  } else if (r_zero(&r[1])) {
-    r_abs(&r[2], &r[0]);
-    if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
-  } else {
-    r[2] = flt_value(rt_hypot(num_double(&r[0]), num_double(&r[1])));
-  }
-  *dst = r[2];
-  mrbbc_gc_leave(&frame);
-}
-
-/* the methods of SEND0 that a Complex answers itself; 0 for the others (class, frozen?, dup, ...: the general ones) */
-static int cpx_send0(MV *dst, const MV *recv, int m) {
-  MV r[4];
-  MrbbcGCFrame frame;
-  switch (m) {
-    case MRBBC_M_TO_S:
-    case MRBBC_M_INSPECT: {
-      Buf b = BUF_INIT;
-      if (m == MRBBC_M_INSPECT) buf_char(&b, '(');
-      cpx_format(&b, recv);
-      if (m == MRBBC_M_INSPECT) buf_char(&b, ')');
-      *dst = new_str_value(b.p ? b.p : "", (long)b.n);
-      buf_release(&b);
-      return 1;
-    }
-    case MRBBC_M_ABS:
-      cpx_abs(dst, recv);
-      return 1;
-    case MRBBC_M_UPLUS:
-      *dst = *recv;
-      return 1;
-    case MRBBC_M_ZERO_P:
-      *dst = bool_value(r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im));
-      return 1;
-    case MRBBC_M_NONZERO_P:
-      if (r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)) *dst = nil_value();
-      else *dst = *recv;
-      return 1;
-    case MRBBC_M_TO_F:
-    case MRBBC_M_TO_I:
-      /* only of an exact-zero imaginary part (a Float one, even 0.0, is RangeError, as CRuby's) */
-      if (!r_exact_zero(&cpx_of(recv)->im)) {
-        Buf b = BUF_INIT;
-        char msg[200];
-        cpx_format(&b, recv);
-        snprintf(msg, sizeof msg, "can't convert %.*s into %s", (int)(b.n < 150 ? b.n : 150), b.p ? b.p : "",
-                 m == MRBBC_M_TO_F ? "Float" : "Integer");
-        buf_release(&b);
-        mrbbc_raise("RangeError", msg);
-      }
-      mrbbc_send0(dst, &cpx_of(recv)->re, m);
-      return 1;
-    case MRBBC_M_UMINUS:
-    case MRBBC_M_CONJ:
-      mrbbc_gc_enter(&frame, r, 4);
-      r[0] = *recv;
-      if (m == MRBBC_M_UMINUS) r_neg(&r[1], &cpx_of(&r[0])->re);
-      else r[1] = cpx_of(&r[0])->re;
-      r_neg(&r[2], &cpx_of(&r[0])->im);
-      *dst = cpx_new(r[1], r[2]);
-      mrbbc_gc_leave(&frame);
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-/* real, imaginary (imag), conjugate (conj), arg (angle, phase), abs2, rectangular (rect), polar and real? of a Complex or
- * a real Integer or Float (Numeric's: itself, 0, itself, 0 or PI, ...); polar of the Complex class is its arity error */
-static void num_complex_send0(MV *dst, const MV *recv, int m) {
-  static const char *const names[] = {"real", "imaginary", "conjugate", "arg", "abs2", "rectangular", "polar", "real?"};
-  MV r[4];
-  MrbbcGCFrame frame;
-  int cpx = tag_of(recv) == MRBBC_CPX;
-  if (m == MRBBC_M_POLAR && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_COMPLEX))
-    mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1..2)");
-  if (!cpx && !is_real(recv)) no_method(names[m - MRBBC_M_REAL], recv);
-  mrbbc_gc_enter(&frame, r, 4);
-  r[0] = *recv;
-  cpx_parts(&r[0], &r[1], &r[2]);
-  switch (m) {
-    case MRBBC_M_REAL: r[3] = r[1]; break;
-    case MRBBC_M_IMAG: r[3] = r[2]; break;
-    case MRBBC_M_CONJ:
-      if (cpx) cpx_send0(&r[3], &r[0], MRBBC_M_CONJ);
-      else r[3] = r[0];
-      break;
-    case MRBBC_M_ARG:
-      if (cpx) r[3] = flt_value(ruby_atan2(num_double(&r[2]), num_double(&r[1])));
-      else if (tag_of(&r[0]) == MRBBC_FLT && isnan(flt_of(&r[0]))) r[3] = r[0];
-      else if (r_tpositive(&r[0])) r[3] = int_value(0);
-      else r[3] = flt_value(M_PI);
-      break;
-    case MRBBC_M_ABS2:
-      r_mul(&r[3], &r[1], &r[1]);
-      if (cpx) {
-        r_mul(&r[2], &r[2], &r[2]);
-        r_add(&r[3], &r[3], &r[2]);
-      }
-      break;
-    case MRBBC_M_RECT:
-    case MRBBC_M_POLAR:
-      if (m == MRBBC_M_POLAR) {
-        if (cpx) {
-          cpx_abs(&r[1], &r[0]);
-          r[2] = flt_value(ruby_atan2(num_double(&cpx_of(&r[0])->im), num_double(&cpx_of(&r[0])->re)));
-        } else {
-          r_abs(&r[1], &r[0]);
-          num_complex_send0(&r[2], &r[0], MRBBC_M_ARG);
-        }
-      }
-      r[3] = new_ary_value(2);
-      mrbbc_ary_push(&r[3], &r[1]);
-      mrbbc_ary_push(&r[3], &r[2]);
-      break;
-    default: /* MRBBC_M_REAL_P */
-      r[3] = bool_value(!cpx);
-      break;
-  }
-  *dst = r[3];
-  mrbbc_gc_leave(&frame);
-}
-
-/* Complex.polar(abs[, arg]) and Complex.rect(real[, imag]) (and rectangular) of the Complex class (mrbbc_send_more) */
-static void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar) {
-  MV zero = int_value(0);
-  if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_COMPLEX)) {
-    if (tag_of(recv) == MRBBC_CPX) {
-      char msg[96];
-      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", nargs);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    no_method(polar ? "polar" : "rect", recv);
-  }
-  if (nargs < 1 || nargs > 2) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", nargs);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  real_check(&args[0]);
-  if (nargs == 2) real_check(&args[1]);
-  if (polar) cpx_polar(dst, &args[0], nargs == 2 ? &args[1] : &zero);
-  else *dst = cpx_new(args[0], nargs == 2 ? args[1] : zero);
-}
-
-/* Kernel#Complex(a[, b]) (nucomp_convert) of numbers; a String is not lowered */
-void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) {
-  MV r[5];
-  MrbbcGCFrame frame;
-  long i;
-  if (argc < 1 || argc > 2) {
-    char msg[96];
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..2)", argc);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  for (i = 1; i <= argc; i++) {
-    if (tag_of(&argv[i]) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Complex");
-    if (tag_of(&argv[i]) == MRBBC_STR) mrbbc_raise("NotImplementedError", "Complex() of a String is not lowered yet");
-    if (!is_real(&argv[i]) && tag_of(&argv[i]) != MRBBC_CPX) {
-      char msg[160];
-      snprintf(msg, sizeof msg, "can't convert %s into Complex", type_text(&argv[i]));
-      mrbbc_raise("TypeError", msg);
-    }
-  }
-  mrbbc_gc_enter(&frame, r, 5);
-  r[0] = argv[1];
-  r[1] = argc == 2 ? argv[2] : int_value(0);
-  /* a Complex argument of an exact-zero imaginary part is its real part */
-  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) r[0] = cpx_of(&r[0])->re;
-  if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) r[1] = cpx_of(&r[1])->re;
-  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&r[1])) {
-    r[4] = r[0];
-  } else if (tag_of(&r[0]) != MRBBC_CPX && tag_of(&r[1]) != MRBBC_CPX) {
-    r[4] = cpx_new(r[0], r[1]);
-  } else {
-    /* a + b * i */
-    r[2] = cpx_new(int_value(0), int_value(1));
-    mrbbc_binop(MRBBC_OP_MUL, &r[3], &r[1], &r[2]);
-    mrbbc_binop(MRBBC_OP_ADD, &r[4], &r[0], &r[3]);
-  }
-  *dst = r[4];
-  mrbbc_gc_leave(&frame);
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_complex.c"
+#endif
 
 /* ---- grep, fill, uniq with a block, uniq!, Hash#invert and the fused with_index ---- */
 
@@ -24968,1240 +23416,9 @@ static int uri_hook(MV *dst, const MV *recv, const MV *arg, const char *name) {
   return 1;
 }
 
-/* ---- Time ----
- * A Time (the tag MRBBC_TIME, the class Time) is its instant and its zone mode, following CRuby 4.0's time.c and strftime.c.
- * The instant is whole seconds since the Epoch (floored) and a fraction: an exact count of nanoseconds (TF_NS: Integer
- * seconds and subseconds), a Float's exact fraction when it is not a whole number of nanoseconds (TF_DY: the double, a
- * dyadic rational, whose nanoseconds are floored exactly), or an approximation of a sum of the two (TF_AP: CRuby's exact
- * Rational has no double; its inspect and its digits past the ninth are NotImplementedError). The zone mode is UTC, a fixed
- * offset (Time.at(x, in: "+09:00"), getlocal("+09:00"): no zone name), or local: the C library's localtime_r and mktime
- * in the process's TZ, the offset and the zone abbreviation read for each instant. Calendar fields of UTC and fixed-offset
- * times are proleptic Gregorian over 64-bit days (days_from_civil). Rational values (subsec, to_r, a Rational argument)
- * are not lowered: the runtime has no Rational. */
-enum { TM_LOCAL = 0, TM_UTC = 1, TM_FIXED = 2 };
-enum { TF_NS = 0, TF_DY = 1, TF_AP = 2 };
-typedef struct TV { int64_t sec; int32_t nsec; int kind; double fd; } TV;
-typedef struct MTime { TV v; int32_t off; int mode; } MTime;
-typedef struct TFields {
-  int64_t year;
-  int mon, mday, hour, min, sec, wday, yday, isdst;
-  long off;
-  int zone_kind; /* 0: no zone (nil), 1: "UTC", 2: the local abbreviation in zone */
-  char zone[64];
-} TFields;
-
-static MTime *time_of(const MV *v) { return (MTime *)ptr_of(v); }
-static int time_class_p(const MV *v) { return tag_of(v) == MRBBC_CLS && cls_of(v) == builtin_cls(BC_TIME); }
-
-static int64_t t_fdiv(int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); }
-static int64_t t_fmod(int64_t a, int64_t b) { return a - t_fdiv(a, b) * b; }
-
-static int64_t days_from_civil(int64_t y, int m, int d) {
-  int64_t era, yoe, doy, doe;
-  y -= m <= 2;
-  era = t_fdiv(y, 400);
-  yoe = y - era * 400;
-  doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-  doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-  return era * 146097 + doe - 719468;
-}
-static void civil_from_days(int64_t z, int64_t *y, int *m, int *d) {
-  int64_t era, doe, yoe, doy, mp;
-  z += 719468;
-  era = t_fdiv(z, 146097);
-  doe = z - era * 146097;
-  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-  doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  mp = (5 * doy + 2) / 153;
-  *d = (int)(doy - (153 * mp + 2) / 5 + 1);
-  *m = (int)(mp < 10 ? mp + 3 : mp - 9);
-  *y = yoe + era * 400 + (*m <= 2);
-}
-/* the three bytes of s equal t's, ignoring the ASCII case */
-static int t_casecmp3(const char *s, const char *t) {
-  int i;
-  for (i = 0; i < 3; i++)
-    if (tolower((unsigned char)s[i]) != tolower((unsigned char)t[i])) return 0;
-  return 1;
-}
-static int t_leap(int64_t y) { return (t_fmod(y, 4) == 0 && t_fmod(y, 100) != 0) || t_fmod(y, 400) == 0; }
-
-/* the fields of the local second ls (the instant plus the offset) */
-static void tfields_of_local(TFields *f, int64_t ls) {
-  int64_t days = t_fdiv(ls, 86400), rem = ls - days * 86400;
-  civil_from_days(days, &f->year, &f->mon, &f->mday);
-  f->hour = (int)(rem / 3600);
-  f->min = (int)(rem / 60 % 60);
-  f->sec = (int)(rem % 60);
-  f->wday = (int)t_fmod(days + 4, 7);
-  f->yday = (int)(days - days_from_civil(f->year, 1, 1) + 1);
-}
-
-/* the local time of sec in the process's zone: its offset, DST flag and abbreviation (ArgumentError past time_t) */
-static void local_tm(int64_t sec, struct tm *tm) {
-  time_t tt = (time_t)sec;
-  if ((int64_t)tt != sec || localtime_r(&tt, tm) == NULL) mrbbc_raise("ArgumentError", "time out of range");
-}
-static long local_offset_of(const struct tm *tm, int64_t sec) {
-  return (long)(days_from_civil((int64_t)tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday) * 86400 + tm->tm_hour * 3600 +
-                tm->tm_min * 60 + tm->tm_sec - sec);
-}
-
-static void time_fields(const MTime *t, TFields *f) {
-  memset(f, 0, sizeof *f);
-  if (t->mode == TM_LOCAL) {
-    struct tm tm;
-    local_tm(t->v.sec, &tm);
-    f->off = local_offset_of(&tm, t->v.sec);
-    f->isdst = tm.tm_isdst > 0;
-    f->zone_kind = 2;
-    if (strftime(f->zone, sizeof f->zone, "%Z", &tm) == 0) f->zone[0] = 0;
-  } else if (t->mode == TM_UTC) {
-    f->zone_kind = 1;
-    strcpy(f->zone, "UTC");
-  } else {
-    f->off = t->off;
-  }
-  tfields_of_local(f, t->v.sec + f->off);
-}
-
-/* ---- the instant: exact nanoseconds, a Float's dyadic fraction, or an approximation ---- */
-/* floor(m * 10^9 / 2^k) for an odd m < 2^53 and k > 9 */
-static int32_t dy_nsec(uint64_t m, int k) {
-  uint64_t mh = m >> 32, ml = m & 0xffffffffu, a = mh * 1953125u, b = ml * 1953125u, h = a + (b >> 32), bl = b & 0xffffffffu;
-  int s = k - 9;
-  if (s >= 32) return s - 32 >= 64 ? 0 : (int32_t)(h >> (s - 32));
-  return (int32_t)((h << (32 - s)) + (bl >> s));
-}
-/* the odd numerator and the power of two of a fraction fd in (0, 1) */
-static void dy_parts(double fd, uint64_t *m, int *k) {
-  int e;
-  double f = frexp(fd, &e);
-  *m = (uint64_t)ldexp(f, 53);
-  *k = 53 - e;
-  while (*k > 0 && (*m & 1) == 0) { *m >>= 1; (*k)--; }
-}
-/* sec + fd exactly, fd in [0, 1) */
-static TV tv_frac(int64_t sec, double fd) {
-  TV r;
-  uint64_t m;
-  int k;
-  r.sec = sec;
-  r.fd = fd;
-  r.kind = TF_NS;
-  r.nsec = 0;
-  if (fd == 0) return r;
-  dy_parts(fd, &m, &k);
-  if (k <= 9) {
-    r.nsec = (int32_t)((m * 1953125u) << (9 - k));
-  } else {
-    r.kind = TF_DY;
-    r.nsec = dy_nsec(m, k);
-  }
-  return r;
-}
-static TV tv_ns(int64_t sec, int64_t nsec) {
-  TV r;
-  r.sec = sec + t_fdiv(nsec, 1000000000);
-  r.nsec = (int32_t)t_fmod(nsec, 1000000000);
-  r.kind = TF_NS;
-  r.fd = r.nsec / 1e9;
-  return r;
-}
-static TV tv_approx(int64_t sec, double fd) {
-  TV r;
-  if (fd >= 1.0) { sec++; fd -= 1.0; }
-  if (fd < 0.0) { sec--; fd += 1.0; }
-  r.sec = sec;
-  r.fd = fd;
-  r.kind = TF_AP;
-  r.nsec = (int32_t)floor(fd * 1e9);
-  if (r.nsec > 999999999) r.nsec = 999999999;
-  if (r.nsec < 0) r.nsec = 0;
-  return r;
-}
-static double tv_fd(const TV *v) { return v->kind == TF_NS ? v->nsec / 1e9 : v->fd; }
-
-static void tv_range_fail(void) __attribute__((noreturn));
-static void tv_range_fail(void) { mrbbc_raise("RangeError", "time out of range"); }
-
-static TV tv_of_double(double x) {
-  double fl;
-  if (isnan(x)) mrbbc_raise("FloatDomainError", "NaN");
-  if (isinf(x)) mrbbc_raise("FloatDomainError", x > 0 ? "Infinity" : "-Infinity");
-  fl = floor(x);
-  if (!(fl >= -9.2e18 && fl < 9.2e18)) tv_range_fail();
-  if (x >= 0 || x <= -1) return tv_frac((int64_t)fl, x - fl);
-  {
-    double fd = x + 1.0; /* -1 < x < 0: exact when fd - 1 gives x back */
-    if (fd < 1.0 && fd - 1.0 == x) return tv_frac(-1, fd);
-    return tv_approx(-1, fd);
-  }
-}
-
-/* num_exact: an Integer or a Float as an instant (CRuby's TypeError for anything else) */
-static TV tv_of_num(const MV *v) {
-  char msg[160];
-  switch (tag_of(v)) {
-    case MRBBC_INT: return tv_ns(int_of(v), 0);
-    case MRBBC_FLT: return tv_of_double(flt_of(v));
-    case MRBBC_BIG: mrbbc_raise("NotImplementedError", "a Time past 64-bit seconds is not lowered yet");
-    default: break;
-  }
-  snprintf(msg, sizeof msg, "can't convert %s into an exact number", class_name(v));
-  mrbbc_raise("TypeError", msg);
-}
-
-static int64_t tv_add_sec(int64_t a, int64_t b) {
-  int64_t r;
-  if (__builtin_add_overflow(a, b, &r)) tv_range_fail();
-  return r;
-}
-static TV tv_add(TV a, TV b) {
-  int64_t sec = tv_add_sec(a.sec, b.sec);
-  if (a.kind == TF_NS && b.kind == TF_NS) return tv_ns(sec, (int64_t)a.nsec + b.nsec);
-  if (a.kind == TF_NS && a.nsec == 0) { b.sec = sec; return b; }
-  if (b.kind == TF_NS && b.nsec == 0) { a.sec = sec; return a; }
-  if (a.kind == TF_DY && b.kind == TF_DY) {
-    double s = a.fd + b.fd, err = a.fd >= b.fd ? b.fd - (s - a.fd) : a.fd - (s - b.fd);
-    if (err == 0) return s >= 1.0 ? tv_frac(tv_add_sec(sec, 1), s - 1.0) : tv_frac(sec, s);
-  }
-  {
-    TV r = tv_approx(sec, tv_fd(&a) + tv_fd(&b));
-    int64_t ns = (int64_t)a.nsec + b.nsec;
-    if (r.sec == sec + (ns >= 1000000000)) r.nsec = (int32_t)(ns % 1000000000);
-    return r;
-  }
-}
-static TV tv_neg(TV a) {
-  if (a.sec == INT64_MIN) tv_range_fail();
-  if (a.kind == TF_NS) return a.nsec == 0 ? tv_ns(-a.sec, 0) : tv_ns(-a.sec - 1, 1000000000 - a.nsec);
-  {
-    double r = 1.0 - a.fd;
-    if (a.kind == TF_DY && 1.0 - r == a.fd) return tv_frac(-a.sec - 1, r);
-    {
-      TV t = tv_approx(-a.sec - 1, r);
-      t.nsec = 999999999 - a.nsec;
-      return t;
-    }
-  }
-}
-/* -1, 0 or 1: the exact order where it is known (an inexact fraction past the nanoseconds is above an exact one) */
-static int tv_cmp(const TV *a, const TV *b) {
-  if (a->sec != b->sec) return a->sec < b->sec ? -1 : 1;
-  if (a->nsec != b->nsec) return a->nsec < b->nsec ? -1 : 1;
-  if (a->kind == TF_NS && b->kind == TF_NS) return 0;
-  if (a->kind == TF_NS) return -1;
-  if (b->kind == TF_NS) return 1;
-  return a->fd < b->fd ? -1 : a->fd > b->fd;
-}
-/* the instant as a Float (CRuby's rb_time_unmagnify_to_float: the nanoseconds as a double over 1e9) */
-static double tv_to_f(const TV *v) {
-  int64_t ns;
-  if (v->kind == TF_NS && !__builtin_mul_overflow(v->sec, (int64_t)1000000000, &ns) &&
-      !__builtin_add_overflow(ns, (int64_t)v->nsec, &ns)) {
-    if (ns % 1000000000 == 0) return (double)(ns / 1000000000);
-    return (double)ns / 1e9;
-  }
-  return (double)v->sec + tv_fd(v);
-}
-
-static MV time_value(TV v, int mode, int32_t off) {
-  MTime *t = gc_alloc(GC_TIME, sizeof *t);
-  t->v = v;
-  t->mode = mode;
-  t->off = mode == TM_FIXED ? off : 0;
-  return ptr_value(MRBBC_TIME, t);
-}
-
-#if MRBBC_LIBUV
-/* a local Time of whole seconds and nanoseconds (File.mtime's, File::Stat's) */
-static MV time_from_ns(int64_t sec, int32_t nsec) { return time_value(tv_ns(sec, nsec), TM_LOCAL, 0); }
-
-static TV time_now_tv(void);
-/* File.utime's time argument in seconds (see its declaration in the File section) */
-static double time_arg_seconds(const MV *v) {
-  char msg[160];
-  TV now;
-  switch (tag_of(v)) {
-    case MRBBC_TIME: return tv_to_f(&time_of(v)->v);
-    case MRBBC_INT: return (double)int_of(v);
-    case MRBBC_FLT: return flt_of(v);
-    case MRBBC_NIL: now = time_now_tv(); return tv_to_f(&now);
-    default:
-      snprintf(msg, sizeof msg, "can't convert %s into time", class_name(v));
-      mrbbc_raise("TypeError", msg);
-  }
-  return 0;
-}
+#if !MRBBC_SEPARATE_GEMS
+#include "mrbrt_gem_time.c"
 #endif
-
-/* ---- zones: utc_offset_arg ---- */
-/* 1: UTC, 2: the offset *off, 0: not an offset (a String CRuby would look up as a zone name) */
-static int utc_offset_str(const char *s, long len, long *off) {
-  long n = 0;
-  const char *min = NULL, *sec = NULL;
-  switch (len) {
-    case 1:
-      if (s[0] == 'Z') return 1;
-      if (s[0] >= 'A' && s[0] <= 'I') n = s[0] - 'A' + 1;
-      else if (s[0] >= 'K' && s[0] <= 'M') n = s[0] - 'A';
-      else if (s[0] >= 'N' && s[0] <= 'Y') n = 'M' - s[0];
-      else return 0;
-      *off = n * 3600;
-      return 2;
-    case 3:
-      if (t_casecmp3(s, "UTC")) return 1;
-      break;
-    case 7: sec = s + 5; /* fallthrough */
-    case 5: min = s + 3; break;
-    case 9:
-      if (s[6] != ':') return 0;
-      sec = s + 7;
-      /* fallthrough */
-    case 6:
-      if (s[3] != ':') return 0;
-      min = s + 4;
-      break;
-    default: return 0;
-  }
-  if (sec) {
-    if (sec == s + 7 && sec[-1] != ':') return 0;
-    if (!isdigit((unsigned char)sec[0]) || !isdigit((unsigned char)sec[1])) return 0;
-    n += (sec[0] - '0') * 10 + sec[1] - '0';
-  }
-  if (min) {
-    if (min == s + 4 && min[-1] != ':') return 0;
-    if (!isdigit((unsigned char)min[0]) || !isdigit((unsigned char)min[1]) || min[0] > '5') return 0;
-    n += ((min[0] - '0') * 10 + min[1] - '0') * 60;
-  }
-  if (s[0] != '+' && s[0] != '-') return 0;
-  if (!isdigit((unsigned char)s[1]) || !isdigit((unsigned char)s[2])) return 0;
-  n += ((s[1] - '0') * 10 + s[2] - '0') * 3600;
-  if (s[0] == '-') {
-    if (n == 0) return 1;
-    n = -n;
-  }
-  *off = n;
-  return 2;
-}
-static void time_offset_range(long off) {
-  if (off <= -86400 || off >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
-}
-/* a zone argument (in:, the zone of Time.new, getlocal's): 1 UTC, 2 a fixed offset; the errors are CRuby's */
-static int time_zone_arg(const MV *z, long *off) {
-  char msg[256];
-  if (tag_of(z) == MRBBC_STR) {
-    int r = utc_offset_str(str_of(z)->p, str_of(z)->len, off);
-    if (r == 0) {
-      snprintf(msg, sizeof msg, "\"+HH:MM\", \"-HH:MM\", \"UTC\" or \"A\"..\"I\",\"K\"..\"Z\" expected for utc_offset: %.*s",
-               (int)(str_of(z)->len < 120 ? str_of(z)->len : 120), str_of(z)->p);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    if (r == 2) time_offset_range(*off);
-    return r;
-  }
-  if (tag_of(z) == MRBBC_INT) {
-    if (int_of(z) <= -86400 || int_of(z) >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
-    *off = (long)int_of(z);
-    return 2;
-  }
-  if (tag_of(z) == MRBBC_FLT && flt_of(z) == floor(flt_of(z))) {
-    double d = flt_of(z);
-    if (d <= -86400 || d >= 86400) mrbbc_raise("ArgumentError", "utc_offset out of range");
-    *off = (long)d;
-    return 2;
-  }
-  if (tag_of(z) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "a Rational UTC offset is not lowered yet");
-  if (tag_of(z) == MRBBC_SYM) mrbbc_raise("NotImplementedError", "a :dst or :std zone is not lowered yet");
-  (void)tv_of_num(z);
-  mrbbc_raise("NotImplementedError", "a timezone object is not lowered yet");
-}
-/* the zone of t becomes the argument's (time_zonelocal); nil leaves it */
-static void time_set_zone(MTime *t, const MV *z) {
-  long off = 0;
-  if (tag_of(z) == MRBBC_NIL) return;
-  if (time_zone_arg(z, &off) == 1) {
-    t->mode = TM_UTC;
-    t->off = 0;
-  } else {
-    t->mode = TM_FIXED;
-    t->off = (int32_t)off;
-  }
-}
-
-/* the keywords of Time.now, Time.at and Time.new: in: (and precision:, ignored, for new) */
-static MV time_kw_in(const MV *argv, long argc, long kw, int allow_precision) {
-  MV in = nil_value();
-  long i;
-  const MHash *h;
-  char msg[200];
-  if (kw != 1) return in;
-  h = hash_of(&argv[argc + 1]);
-  for (i = 0; i < h->len; i++) {
-    const MV *key = &h->keys[i];
-    if (tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "in") == 0) in = h->vals[i];
-    else if (!(allow_precision && tag_of(key) == MRBBC_SYM && strcmp(sym_of(key), "precision") == 0)) {
-      Buf b = BUF_INIT;
-      inspect_value(&b, key);
-      snprintf(msg, sizeof msg, "unknown keyword: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
-      buf_release(&b);
-      mrbbc_raise("ArgumentError", msg);
-    }
-  }
-  return in;
-}
-
-/* ---- Time.utc, Time.local and Time.new: the calendar arguments (time_arg) ---- */
-static int64_t time_obj2int64(const MV *v) {
-  char msg[200];
-  if (tag_of(v) == MRBBC_STR) {
-    const MStr *s = str_of(v);
-    long i = 0, start;
-    int neg = 0;
-    int64_t r = 0;
-    while (i < s->len && isspace((unsigned char)s->p[i])) i++;
-    if (i < s->len && (s->p[i] == '+' || s->p[i] == '-')) neg = s->p[i++] == '-';
-    start = i;
-    for (; i < s->len && (isdigit((unsigned char)s->p[i]) || (s->p[i] == '_' && i > start && i + 1 < s->len &&
-                                                               isdigit((unsigned char)s->p[i + 1]))); i++) {
-      if (s->p[i] == '_') continue;
-      if (__builtin_mul_overflow(r, (int64_t)10, &r) || __builtin_add_overflow(r, (int64_t)(s->p[i] - '0'), &r))
-        mrbbc_raise("NotImplementedError", "a Time past 64-bit fields is not lowered yet");
-    }
-    while (i < s->len && isspace((unsigned char)s->p[i])) i++;
-    if (i == start || i != s->len) {
-      Buf b = BUF_INIT;
-      inspect_value(&b, v);
-      snprintf(msg, sizeof msg, "invalid value for Integer(): %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
-      buf_release(&b);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    return neg ? -r : r;
-  }
-  if (tag_of(v) == MRBBC_INT) return int_of(v);
-  if (tag_of(v) == MRBBC_FLT) return int_arg(v);
-  if (tag_of(v) == MRBBC_NIL) mrbbc_raise("TypeError", "no implicit conversion from nil to integer");
-  if (tag_of(v) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Time past 64-bit fields is not lowered yet");
-  snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", class_name(v));
-  mrbbc_raise("TypeError", msg);
-}
-/* obj2ubits: a field that must fit in bits (NUM2INT, so past 32 bits is CRuby's RangeError) */
-static int time_ubits(const MV *v, unsigned bits) {
-  int64_t r = time_obj2int64(v);
-  char msg[120];
-  if (r < INT_MIN || r > INT_MAX) {
-    snprintf(msg, sizeof msg, "integer %lld too %s to convert to 'int'", (long long)r, r < 0 ? "small" : "big");
-    mrbbc_raise("RangeError", msg);
-  }
-  if (r < 0 || r > (int64_t)((1u << bits) - 1)) mrbbc_raise("ArgumentError", "argument out of range");
-  return (int)r;
-}
-static int time_month_arg(const MV *v) {
-  static const char months[][4] = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"};
-  int i;
-  if (tag_of(v) == MRBBC_STR && str_of(v)->len == 3) {
-    for (i = 0; i < 12; i++)
-      if (t_casecmp3(str_of(v)->p, months[i])) return i + 1;
-  }
-  return time_ubits(v, 4);
-}
-/* the seconds argument: whole seconds and the subsecond instant (obj2subsecx) */
-static int time_sec_arg(const MV *v, TV *sub) {
-  TV t;
-  *sub = tv_ns(0, 0);
-  if (tag_of(v) == MRBBC_STR) return time_ubits(v, 6);
-  t = tv_of_num(v);
-  *sub = t;
-  sub->sec = 0;
-  if (t.sec < 0 || t.sec > 63) mrbbc_raise("ArgumentError", "argument out of range");
-  return (int)t.sec;
-}
-/* the usec argument (Time.utc's seventh): its instant in seconds */
-static TV time_usec_arg(const MV *v) {
-  if (tag_of(v) == MRBBC_STR) return tv_ns(0, time_obj2int64(v) * 1000);
-  if (tag_of(v) == MRBBC_INT) {
-    int64_t ns;
-    if (__builtin_mul_overflow(int_of(v), (int64_t)1000, &ns)) tv_range_fail();
-    return tv_ns(0, ns);
-  }
-  if (tag_of(v) == MRBBC_FLT) {
-    double ns = flt_of(v) * 1000.0;
-    if (ns == floor(ns) && ns / 1000.0 == flt_of(v) && fabs(ns) < 9e18) return tv_ns(0, (int64_t)ns);
-    return tv_of_double(flt_of(v) / 1e6);
-  }
-  return tv_of_num(v);
-}
-
-typedef struct TArgs { int64_t year; int mon, mday, hour, min, sec; TV sub; } TArgs;
-
-static void time_normalize_mday(TArgs *a) {
-  switch (a->mon) {
-    case 2: {
-      int m2 = t_leap(a->year) ? 29 : 28;
-      if (a->mday > m2) { a->mday -= m2; a->mon++; }
-      break;
-    }
-    case 4: case 6: case 9: case 11:
-      if (a->mday == 31) { a->mon++; a->mday = 1; }
-      break;
-  }
-}
-static void time_validate(const TArgs *a) {
-  if (a->mon < 1 || a->mon > 12) mrbbc_raise("ArgumentError", "mon out of range");
-  if (a->mday < 1 || a->mday > 31) mrbbc_raise("ArgumentError", "mday out of range");
-  if (a->hour < 0 || a->hour > 24) mrbbc_raise("ArgumentError", "hour out of range");
-  if (a->min < 0 || a->min > (a->hour == 24 ? 0 : 59)) mrbbc_raise("ArgumentError", "min out of range");
-  if (a->sec < 0 || a->sec > (a->hour == 24 ? 0 : 60)) mrbbc_raise("ArgumentError", "sec out of range");
-  if (a->hour == 24 && tv_cmp(&a->sub, &(TV){0, 0, TF_NS, 0}) != 0) mrbbc_raise("ArgumentError", "subsecx out of range");
-}
-/* the fields read as UTC (timegmw), plus the subseconds */
-static TV time_args_utc(const TArgs *a) {
-  int64_t days, s;
-  if (a->year < -100000000000LL || a->year > 100000000000LL) tv_range_fail();
-  days = days_from_civil(a->year, a->mon, a->mday);
-  s = days * 86400 + a->hour * 3600 + a->min * 60 + a->sec;
-  return tv_add(tv_ns(s, 0), a->sub);
-}
-/* the fields read in the process's zone (mktime; a time in a DST gap or overlap is the C library's choice) */
-static TV time_args_local(const TArgs *a) {
-  struct tm tm;
-  time_t tt;
-  TArgs b = *a;
-  int64_t extra = 0;
-  if (b.hour == 24) { b.hour = 23; extra = 3600; }
-  if (b.year - 1900 < INT_MIN || b.year - 1900 > INT_MAX) tv_range_fail();
-  memset(&tm, 0, sizeof tm);
-  tm.tm_year = (int)(b.year - 1900);
-  tm.tm_mon = b.mon - 1;
-  tm.tm_mday = b.mday;
-  tm.tm_hour = b.hour;
-  tm.tm_min = b.min;
-  tm.tm_sec = b.sec;
-  tm.tm_isdst = -1;
-  tt = mktime(&tm);
-  if (tt == (time_t)-1 && !(tm.tm_year == 69 && tm.tm_mon == 11 && tm.tm_mday == 31 && tm.tm_hour == 23 && tm.tm_min == 59))
-    mrbbc_raise("ArgumentError", "time out of range");
-  return tv_add(tv_ns((int64_t)tt + extra, 0), a->sub);
-}
-
-/* time_arg: Time.utc/gm/local/mktime's 1..8 arguments (the seventh is usec, the eighth ignored) or 10 (Time#to_a's) */
-static void time_read_args(TArgs *a, const MV *v, long argc) {
-  const MV *year, *mon = NULL, *mday = NULL, *hour = NULL, *min = NULL, *sec = NULL, *usec = NULL;
-  char msg[120];
-  if (argc == 10) {
-    year = &v[5]; mon = &v[4]; mday = &v[3]; hour = &v[2]; min = &v[1]; sec = &v[0];
-  } else if (argc >= 1 && argc <= 8) {
-    year = &v[0];
-    if (argc > 1) mon = &v[1];
-    if (argc > 2) mday = &v[2];
-    if (argc > 3) hour = &v[3];
-    if (argc > 4) min = &v[4];
-    if (argc > 5) sec = &v[5];
-    if (argc == 7 && tag_of(&v[6]) != MRBBC_NIL) usec = &v[6];
-  } else {
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..8)", argc);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  a->year = time_obj2int64(year);
-  a->mon = mon == NULL || tag_of(mon) == MRBBC_NIL ? 1 : time_month_arg(mon);
-  a->mday = mday == NULL || tag_of(mday) == MRBBC_NIL ? 1 : time_ubits(mday, 5);
-  time_normalize_mday(a);
-  a->hour = hour == NULL || tag_of(hour) == MRBBC_NIL ? 0 : time_ubits(hour, 5);
-  a->min = min == NULL || tag_of(min) == MRBBC_NIL ? 0 : time_ubits(min, 6);
-  a->sub = tv_ns(0, 0);
-  if (usec != NULL) {
-    a->sec = sec == NULL || tag_of(sec) == MRBBC_NIL ? 0 : time_ubits(sec, 6);
-    a->sub = time_usec_arg(usec);
-  } else {
-    a->sec = sec == NULL || tag_of(sec) == MRBBC_NIL ? 0 : time_sec_arg(sec, &a->sub);
-  }
-  time_validate(a);
-}
-
-/* ---- the class methods ---- */
-static TV time_now_tv(void) {
-#if MRBBC_HAS_CLOCK_GETTIME
-  struct timespec ts;
-  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) return tv_ns((int64_t)ts.tv_sec, ts.tv_nsec);
-#endif
-  return tv_ns((int64_t)time(NULL), 0);
-}
-
-static void time_s_at(MV *dst, const MV *argv, long argc, long kw) {
-  MV in = time_kw_in(argv, argc, kw, 0);
-  TV v;
-  int mode = TM_LOCAL;
-  int32_t off = 0;
-  char msg[200];
-  if (argc < 1 || argc > 3) {
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", argc);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (argc == 1 && tag_of(&argv[1]) == MRBBC_TIME) {
-    const MTime *s = time_of(&argv[1]);
-    v = s->v;
-    mode = s->mode;
-    off = s->off;
-  } else if (argc == 1) {
-    v = tv_of_num(&argv[1]);
-  } else {
-    int64_t scale = 1000;  /* nanoseconds per unit: :microsecond, the default */
-    const MV *sub = &argv[2];
-    TV s;
-    if (argc == 3) {
-      const MV *u = &argv[3];
-      const char *un = tag_of(u) == MRBBC_SYM ? sym_of(u) : "";
-      if (strcmp(un, "nanosecond") == 0 || strcmp(un, "nsec") == 0) scale = 1;
-      else if (strcmp(un, "microsecond") == 0 || strcmp(un, "usec") == 0) scale = 1000;
-      else if (strcmp(un, "millisecond") == 0) scale = 1000000;
-      else {
-        MV s2 = to_s_string(u);
-        snprintf(msg, sizeof msg, "unexpected unit: %.*s", (int)(str_of(&s2)->len < 120 ? str_of(&s2)->len : 120), str_of(&s2)->p);
-        mrbbc_raise("ArgumentError", msg);
-      }
-    }
-    v = tv_of_num(&argv[1]);
-    if (tag_of(sub) == MRBBC_INT) {
-      int64_t ns;
-      if (__builtin_mul_overflow(int_of(sub), scale, &ns)) tv_range_fail();
-      s = tv_ns(0, ns);
-    } else if (tag_of(sub) == MRBBC_FLT) {
-      double ns = flt_of(sub) * (double)scale;
-      if (ns == floor(ns) && ns / (double)scale == flt_of(sub) && fabs(ns) < 9e18) s = tv_ns(0, (int64_t)ns);
-      else s = tv_of_double(flt_of(sub) * ((double)scale / 1e9));
-    } else {
-      s = tv_of_num(sub);
-    }
-    v = tv_add(v, s);
-  }
-  {
-    MTime tmp;
-    tmp.v = v;
-    tmp.mode = mode;
-    tmp.off = off;
-    time_set_zone(&tmp, &in);
-    *dst = time_value(tmp.v, tmp.mode, tmp.off);
-  }
-}
-
-static void time_s_utc_local(MV *dst, const MV *argv, long argc, int utc) {
-  TArgs a;
-  time_read_args(&a, &argv[1], argc);
-  if (utc) *dst = time_value(time_args_utc(&a), TM_UTC, 0);
-  else *dst = time_value(time_args_local(&a), TM_LOCAL, 0);
-}
-
-/* Time.new: now, or the calendar fields with a zone (time_init_args, time_init_vtm); a String argument is not lowered */
-static void time_init(const MV *obj, long argc, long kw) {
-  const MV *v = &obj[1];
-  MV in = time_kw_in(obj, argc, kw, 1);
-  MTime *t = time_of(obj);
-  const MV *zone = argc == 7 ? &v[6] : NULL;
-  char msg[120];
-  if (argc > 7) {
-    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..7)", argc);
-    mrbbc_raise("ArgumentError", msg);
-  }
-  if (zone != NULL && tag_of(zone) != MRBBC_NIL && tag_of(&in) != MRBBC_NIL)
-    mrbbc_raise("ArgumentError", "timezone argument given as positional and keyword arguments");
-  if (zone == NULL || tag_of(zone) == MRBBC_NIL) zone = &in;
-  if (argc == 0) {
-    t->v = time_now_tv();
-    t->mode = TM_LOCAL;
-    t->off = 0;
-    time_set_zone(t, zone);
-    return;
-  }
-  if (argc == 1 && tag_of(&v[0]) == MRBBC_STR)
-    mrbbc_raise("NotImplementedError", "Time.new of a String is not lowered yet");
-  {
-    TArgs a;
-    long off = 0;
-    int zk = 0;
-    a.year = time_obj2int64(&v[0]);
-    a.mon = argc < 2 || tag_of(&v[1]) == MRBBC_NIL ? 1 : time_month_arg(&v[1]);
-    a.mday = argc < 3 || tag_of(&v[2]) == MRBBC_NIL ? 1 : time_ubits(&v[2], 5);
-    a.hour = argc < 4 || tag_of(&v[3]) == MRBBC_NIL ? 0 : time_ubits(&v[3], 5);
-    a.min = argc < 5 || tag_of(&v[4]) == MRBBC_NIL ? 0 : time_ubits(&v[4], 6);
-    a.sub = tv_ns(0, 0);
-    a.sec = argc < 6 || tag_of(&v[5]) == MRBBC_NIL ? 0 : time_sec_arg(&v[5], &a.sub);
-    if (tag_of(zone) != MRBBC_NIL) zk = time_zone_arg(zone, &off);
-    time_validate(&a);
-    time_normalize_mday(&a);
-    if (zk == 1) {
-      t->v = time_args_utc(&a);
-      t->mode = TM_UTC;
-      t->off = 0;
-    } else if (zk == 2) {
-      t->v = tv_add(time_args_utc(&a), tv_ns(-off, 0));
-      t->mode = TM_FIXED;
-      t->off = (int32_t)off;
-    } else {
-      t->v = time_args_local(&a);
-      t->mode = TM_LOCAL;
-      t->off = 0;
-    }
-  }
-}
-
-/* ---- strftime (CRuby's strftime.c) ---- */
-enum { TS_LEFT = 1, TS_CHCASE = 2, TS_LOWER = 4, TS_UPPER = 8 };
-
-static void ts_case(char *s, long n, int flags) {
-  long i;
-  if ((flags & (TS_UPPER | TS_LOWER)) == TS_UPPER) {
-    for (i = 0; i < n; i++) s[i] = (char)toupper((unsigned char)s[i]);
-  } else if ((flags & (TS_UPPER | TS_LOWER)) == TS_LOWER) {
-    for (i = 0; i < n; i++) s[i] = (char)tolower((unsigned char)s[i]);
-  }
-}
-static void ts_fill(Buf *b, int flags, int precision, char padding, long i) {
-  if (!(flags & TS_LEFT) && precision > i) {
-    long k;
-    for (k = 0; k < precision - i; k++) buf_char(b, padding ? padding : ' ');
-  }
-}
-/* FMT: a number with a default padding and width */
-static void ts_num(Buf *b, int flags, int precision, char padding, char def_pad, int def_prec, long long val) {
-  char t[96];
-  int prec = (flags & TS_LEFT) ? 1 : precision <= 0 ? def_prec : precision;
-  if (prec > 1024) prec = 1024;
-  if (padding == '0' || (!padding && def_pad == '0')) snprintf(t, sizeof t, "%0*lld", prec > 80 ? 80 : prec, val);
-  else snprintf(t, sizeof t, "%*lld", prec > 80 ? 80 : prec, val);
-  if (prec > 80) {
-    long n = (long)strlen(t), k;
-    for (k = n; k < prec; k++) buf_char(b, (padding == '0' || (!padding && def_pad == '0')) ? '0' : ' ');
-  }
-  buf_str(b, t);
-}
-static int ts_weeknumber(const TFields *f, int firstweekday) {
-  int wday = f->wday, ret;
-  if (firstweekday == 1) wday = wday == 0 ? 6 : wday - 1;
-  ret = (f->yday - 1 + 7 - wday) / 7;
-  return ret < 0 ? 0 : ret;
-}
-/* iso8601wknum of the fields (yday 0-based in y0, the year mod 400 for its leap years) */
-static int ts_iso_week(int64_t year, int mon, int mday, int wday, int yday0) {
-  int weeknum, jan1day, w = wday == 0 ? 6 : wday - 1;
-  weeknum = (yday0 + 7 - w) / 7;
-  if (weeknum < 0) weeknum = 0;
-  jan1day = wday - (yday0 % 7);
-  if (jan1day < 0) jan1day += 7;
-  switch (jan1day) {
-    case 1: break;
-    case 2: case 3: case 4: weeknum++; break;
-    default:
-      if (weeknum == 0) {
-        int64_t y = year - 1;
-        weeknum = ts_iso_week(y, 12, 31, jan1day == 0 ? 6 : jan1day - 1, 364 + t_leap(y));
-      }
-      break;
-  }
-  if (mon == 12) {
-    if ((wday == 1 && mday >= 29 && mday <= 31) || (wday == 2 && (mday == 30 || mday == 31)) || (wday == 3 && mday == 31))
-      weeknum = 1;
-  }
-  return weeknum;
-}
-/* the digits of the subseconds, p of them, floored (%L, %N, xmlschema) */
-static void ts_subsec(Buf *b, const TV *v, int p) {
-  char t[16];
-  int k;
-  if (p <= 9) {
-    snprintf(t, sizeof t, "%09ld", (long)v->nsec);
-    buf_put(b, t, (size_t)p);
-    return;
-  }
-  snprintf(t, sizeof t, "%09ld", (long)v->nsec);
-  buf_str(b, t);
-  if (v->kind == TF_NS) {
-    for (k = 9; k < p; k++) buf_char(b, '0');
-    return;
-  }
-  {
-    uint64_t m;
-    int kk;
-    if (v->kind != TF_DY) mrbbc_raise("NotImplementedError", "the digits of an inexact Time fraction are not lowered yet");
-    dy_parts(v->fd, &m, &kk);
-    if (kk > 59) mrbbc_raise("NotImplementedError", "the digits of this Time fraction are not lowered yet");
-    {
-      uint64_t mask = ((uint64_t)1 << kk) - 1, r = m;
-      for (k = 0; k < p; k++) {
-        r *= 10;
-        if (k >= 9) buf_char(b, (char)('0' + (r >> kk)));
-        r &= mask;
-      }
-    }
-  }
-}
-
-static int time_strftime(Buf *b, const char *fmt, long len, const MTime *t, const TFields *f);
-
-static void ts_composite(Buf *b, const char *sub, const MTime *t, const TFields *f, int flags, int precision, char padding) {
-  Buf o = BUF_INIT;
-  time_strftime(&o, sub, (long)strlen(sub), t, f);
-  if (o.n > 0) ts_case(o.p, (long)o.n, flags);
-  if (precision > (long)o.n) {
-    long k;
-    for (k = 0; k < precision - (long)o.n; k++) buf_char(b, padding ? padding : ' ');
-  }
-  if (o.n > 0) buf_put(b, o.p, o.n);
-  buf_release(&o);
-}
-
-/* 0 when the format ends inside a directive (CRuby's "invalid format") */
-static int time_strftime(Buf *b, const char *format, long flen, const MTime *t, const TFields *f) {
-  static const char *const days_l[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-  static const char *const months_l[] = {"January", "February", "March", "April", "May", "June", "July", "August",
-                                         "September", "October", "November", "December"};
-  const char *end = format + flen;
-  int gmt = t->mode == TM_UTC;
-  while (format < end) {
-    const char *sp, *tp = NULL;
-    long i = 0;
-    int precision = -1, flags = 0, colons = 0;
-    char padding = 0;
-    const char *pct = memchr(format, '%', (size_t)(end - format));
-    if (pct == NULL) pct = end;
-    buf_put(b, format, (size_t)(pct - format));
-    format = pct;
-    if (format == end) break;
-    sp = format;
-  again:
-    if (++format >= end) goto unknown;
-    switch (*format) {
-      case '%':
-        ts_fill(b, flags, precision, padding, 1);
-        buf_char(b, '%');
-        format++;
-        continue;
-      case 'a': case 'A':
-        if (flags & TS_CHCASE) { flags &= ~(TS_LOWER | TS_CHCASE); flags |= TS_UPPER; }
-        tp = days_l[f->wday];
-        i = *format == 'a' ? 3 : (long)strlen(tp);
-        break;
-      case 'h': case 'b': case 'B':
-        if (flags & TS_CHCASE) { flags &= ~(TS_LOWER | TS_CHCASE); flags |= TS_UPPER; }
-        tp = months_l[f->mon - 1];
-        i = *format == 'B' ? (long)strlen(tp) : 3;
-        break;
-      case 'c': ts_composite(b, "%a %b %e %H:%M:%S %Y", t, f, flags, precision, padding); format++; continue;
-      case 'd': ts_num(b, flags, precision, padding, '0', 2, f->mday); format++; continue;
-      case 'H': ts_num(b, flags, precision, padding, '0', 2, f->hour); format++; continue;
-      case 'I': case 'l': {
-        int h = f->hour == 0 ? 12 : f->hour > 12 ? f->hour - 12 : f->hour;
-        ts_num(b, flags, precision, padding, *format == 'I' ? '0' : ' ', 2, h);
-        format++;
-        continue;
-      }
-      case 'j': ts_num(b, flags, precision, padding, '0', 3, f->yday); format++; continue;
-      case 'm': ts_num(b, flags, precision, padding, '0', 2, f->mon); format++; continue;
-      case 'M': ts_num(b, flags, precision, padding, '0', 2, f->min); format++; continue;
-      case 'p': case 'P':
-        if ((*format == 'p' && (flags & TS_CHCASE)) || (*format == 'P' && !(flags & (TS_CHCASE | TS_UPPER)))) {
-          flags &= ~(TS_UPPER | TS_CHCASE);
-          flags |= TS_LOWER;
-        }
-        tp = f->hour < 12 ? "AM" : "PM";
-        i = 2;
-        break;
-      case 's': ts_num(b, flags, precision, padding, '0', 1, t->v.sec); format++; continue;
-      case 'S': ts_num(b, flags, precision, padding, '0', 2, f->sec); format++; continue;
-      case 'U': ts_num(b, flags, precision, padding, '0', 2, ts_weeknumber(f, 0)); format++; continue;
-      case 'W': ts_num(b, flags, precision, padding, '0', 2, ts_weeknumber(f, 1)); format++; continue;
-      case 'w': ts_num(b, flags, precision, padding, '0', 1, f->wday); format++; continue;
-      case 'u': ts_num(b, flags, precision, padding, '0', 1, f->wday == 0 ? 7 : f->wday); format++; continue;
-      case 'x': case 'D': ts_composite(b, "%m/%d/%y", t, f, flags, precision, padding); format++; continue;
-      case 'X': case 'T': ts_composite(b, "%H:%M:%S", t, f, flags, precision, padding); format++; continue;
-      case 'F': ts_composite(b, "%Y-%m-%d", t, f, flags, precision, padding); format++; continue;
-      case 'r': ts_composite(b, "%I:%M:%S %p", t, f, flags, precision, padding); format++; continue;
-      case 'R': ts_composite(b, "%H:%M", t, f, flags, precision, padding); format++; continue;
-      case 'v': ts_composite(b, "%e-%^b-%4Y", t, f, flags, precision, padding); format++; continue;
-      case 'y': ts_num(b, flags, precision, padding, '0', 2, t_fmod(f->year, 100)); format++; continue;
-      case 'Y': ts_num(b, flags, precision, padding, '0', f->year >= 0 ? 4 : 5, f->year); format++; continue;
-      case 'C': ts_num(b, flags, precision, padding, '0', 2, t_fdiv(f->year, 100)); format++; continue;
-      case 'e': ts_num(b, flags, precision, padding, ' ', 2, f->mday); format++; continue;
-      case 'k': ts_num(b, flags, precision, padding, ' ', 2, f->hour); format++; continue;
-      case 'n': ts_fill(b, flags, precision, padding, 1); buf_char(b, '\n'); format++; continue;
-      case 't': ts_fill(b, flags, precision, padding, 1); buf_char(b, '\t'); format++; continue;
-      case 'V': case 'G': case 'g': {
-        int64_t y4 = t_fmod(f->year, 400) + 100 + 1900;
-        int w = ts_iso_week(y4, f->mon, f->mday, f->wday, f->yday - 1);
-        if (*format == 'V') {
-          ts_num(b, flags, precision, padding, '0', 2, w);
-        } else {
-          int64_t yv = f->year;
-          if (f->mon == 12 && w == 1) yv++;
-          else if (f->mon == 1 && w >= 52) yv--;
-          if (*format == 'G') ts_num(b, flags, precision, padding, '0', yv >= 0 ? 4 : 5, yv);
-          else ts_num(b, flags, precision, padding, '0', 2, t_fmod(yv, 100));
-        }
-        format++;
-        continue;
-      }
-      case 'L': case 'N':
-        if (precision <= 0) precision = *format == 'L' ? 3 : 9;
-        if (precision > 4096) mrbbc_raise("NotImplementedError", "a strftime width this large is not lowered yet");
-        ts_subsec(b, &t->v, precision);
-        format++;
-        continue;
-      case 'z': {
-        long off = gmt ? 0 : f->off;
-        int sign = 1, zs;
-        char zb[160];
-        int n;
-        if (off < 0 || (gmt && (flags & TS_LEFT))) { off = -off; sign = -1; }
-        switch (colons) {
-          case 0: zs = 5; break;
-          case 1: zs = 6; break;
-          case 2: zs = 9; break;
-          case 3: zs = off % 3600 == 0 ? 3 : off % 60 == 0 ? 6 : 9; break;
-          default: format--; goto unknown;
-        }
-        if (precision < zs) precision = zs;
-        if (precision > 100) precision = 100;
-        precision -= zs - 2;
-        n = snprintf(zb, sizeof zb, padding == ' ' ? "%+*ld" : "%+.*ld", precision + (padding == ' '), sign * (off / 3600));
-        if (sign < 0 && off < 3600) *(padding == ' ' ? zb + n - 2 : zb) = '-';
-        buf_put(b, zb, (size_t)n);
-        off %= 3600;
-        format++;
-        if (colons == 3 && off == 0) continue;
-        if (colons >= 1) buf_char(b, ':');
-        snprintf(zb, sizeof zb, "%02d", (int)(off / 60));
-        buf_str(b, zb);
-        off %= 60;
-        if (colons == 3 && off == 0) continue;
-        if (colons >= 2) {
-          snprintf(zb, sizeof zb, ":%02d", (int)off);
-          buf_str(b, zb);
-        }
-        continue;
-      }
-      case 'Z':
-        if (flags & TS_CHCASE) { flags &= ~(TS_UPPER | TS_CHCASE); flags |= TS_LOWER; }
-        if (gmt) { tp = "UTC"; i = 3; }
-        else if (f->zone_kind == 0) i = 0;
-        else { tp = f->zone; i = (long)strlen(tp); }
-        break;
-      case 'E':
-        if (format + 1 >= end || !strchr("cCxXyY", format[1])) goto unknown;
-        goto again;
-      case 'O':
-        if (format + 1 >= end || !strchr("deHkIlmMSuUVwWy", format[1])) goto unknown;
-        goto again;
-      case '-':
-        if (precision > 0) goto unknown;
-        flags |= TS_LEFT;
-        padding = 0;
-        precision = 0;
-        goto again;
-      case '^':
-        if (precision > 0) goto unknown;
-        flags |= TS_UPPER;
-        goto again;
-      case '#':
-        if (precision > 0) goto unknown;
-        flags |= TS_CHCASE;
-        goto again;
-      case '_':
-        if (precision > 0) goto unknown;
-        padding = ' ';
-        goto again;
-      case ':':
-        for (colons = 1; colons <= 3; ++colons) {
-          if (format + colons >= end) goto unknown;
-          if (format[colons] == 'z') break;
-          if (format[colons] != ':') goto unknown;
-        }
-        format += colons - 1;
-        goto again;
-      case '0':
-        padding = '0';
-        /* fallthrough */
-      case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9': {
-        unsigned long u = 0;
-        int ov = 0;
-        while (format < end && isdigit((unsigned char)*format)) {
-          u = u * 10 + (unsigned long)(*format - '0');
-          if (u > INT_MAX) ov = 1;
-          format++;
-        }
-        format--;
-        if (ov) goto unknown;
-        precision = (int)u;
-        goto again;
-      }
-      default:
-      unknown:
-        if (format >= end) return 0;
-        i = format - sp + 1;
-        tp = sp;
-        precision = -1;
-        flags = 0;
-        padding = 0;
-        break;
-    }
-    if (i) {
-      long start;
-      if (precision > 1 << 20) mrbbc_raise("NotImplementedError", "a strftime width this large is not lowered yet");
-      ts_fill(b, flags, precision, padding, i);
-      start = (long)b->n;
-      buf_put(b, tp, (size_t)i);
-      ts_case(b->p + start, i, flags);
-    }
-    format++;
-  }
-  return 1;
-}
-
-static MV time_format(const MTime *t, const char *fmt, unsigned char enc) {
-  TFields f;
-  Buf b = BUF_INIT;
-  MV r;
-  time_fields(t, &f);
-  time_strftime(&b, fmt, (long)strlen(fmt), t, &f);
-  r = new_str_enc(enc, b.p ? b.p : "", (long)b.n);
-  buf_release(&b);
-  return r;
-}
-
-/* Time#inspect (CRuby 4.0: the subseconds, their digits without trailing zeros, or a fraction for a Float's) */
-static void time_inspect_buf(Buf *b, const MTime *t) {
-  TFields f;
-  char h[64];
-  time_fields(t, &f);
-  time_strftime(b, "%Y-%m-%d %H:%M:%S", 17, t, &f);
-  if (t->v.kind == TF_NS) {
-    if (t->v.nsec != 0) {
-      int n;
-      snprintf(h, sizeof h, ".%09ld", (long)t->v.nsec);
-      for (n = (int)strlen(h); h[n - 1] == '0'; n--) {}
-      buf_put(b, h, (size_t)n);
-    }
-  } else {
-    uint64_t m;
-    int k;
-    if (t->v.kind != TF_DY) mrbbc_raise("NotImplementedError", "inspect of an inexact Time fraction is not lowered yet");
-    dy_parts(t->v.fd, &m, &k);
-    if (k > 63) mrbbc_raise("NotImplementedError", "inspect of this Time fraction is not lowered yet");
-    snprintf(h, sizeof h, " %llu/%llu", (unsigned long long)m, (unsigned long long)((uint64_t)1 << k));
-    buf_str(b, h);
-  }
-  if (t->mode == TM_UTC) {
-    buf_str(b, " UTC");
-  } else {
-    long off = f.off;
-    char sign = off < 0 ? (off = -off, '-') : '+';
-    snprintf(h, sizeof h, " %c%02ld%02ld", sign, off / 3600, off / 60 % 60);
-    buf_str(b, h);
-    if (off % 60) {
-      snprintf(h, sizeof h, "%02ld", off % 60);
-      buf_str(b, h);
-    }
-  }
-}
-
-/* Time#xmlschema / iso8601(digits) */
-static MV time_xmlschema(const MTime *t, const MV *digits) {
-  TFields f;
-  Buf b = BUF_INIT;
-  char h[64];
-  int64_t nd = 0;
-  MV r;
-  if (digits != NULL) {
-    nd = int_arg(digits);
-    if (nd < 0) nd = 0;
-    if (nd > 4096) mrbbc_raise("NotImplementedError", "xmlschema of this many digits is not lowered yet");
-  }
-  time_fields(t, &f);
-  if (f.year >= -9999 && f.year <= 9999) snprintf(h, sizeof h, "%0*lld", f.year < 0 ? 5 : 4, (long long)f.year);
-  else snprintf(h, sizeof h, "%lld", (long long)f.year);
-  buf_str(&b, h);
-  snprintf(h, sizeof h, "-%02d-%02dT%02d:%02d:%02d", f.mon, f.mday, f.hour, f.min, f.sec);
-  buf_str(&b, h);
-  if (nd > 0) {
-    buf_char(&b, '.');
-    ts_subsec(&b, &t->v, (int)nd);
-  }
-  if (t->mode == TM_UTC) {
-    buf_char(&b, 'Z');
-  } else {
-    long off = f.off;
-    char sign = off < 0 ? '-' : '+';
-    if (off < 0) off = -off;
-    off /= 60;
-    snprintf(h, sizeof h, "%c%02ld:%02ld", sign, off / 60, off % 60);
-    buf_str(&b, h);
-  }
-  r = new_str_enc(MRBBC_ENC_USASCII, b.p, (long)b.n);
-  buf_release(&b);
-  return r;
-}
-
-/* round, floor and ceil (digits 0..): mode 0 round (a half goes up), 1 floor, 2 ceil */
-static MV time_round_impl(const MTime *t, const MV *digits, int mode) {
-  int64_t nd = 0, unit = 1, r;
-  int k, extra;
-  TV v = t->v;
-  if (digits != NULL && tag_of(digits) != MRBBC_NIL) {
-    nd = int_arg(digits);
-    if (nd < 0) mrbbc_raise("ArgumentError", "negative ndigits given");
-  }
-  if (nd >= 9) {
-    if (v.kind == TF_NS) return time_value(v, t->mode, t->off);
-    mrbbc_raise("NotImplementedError", "rounding an inexact Time fraction past nanoseconds is not lowered yet");
-  }
-  for (k = 0; k < 9 - nd; k++) unit *= 10;
-  r = v.nsec % unit;
-  extra = v.kind != TF_NS; /* a fraction past the nanoseconds */
-  if (mode == 1 || (mode == 0 && (r * 2 + (extra ? 1 : 0) < unit))) {
-    v = tv_ns(v.sec, v.nsec - r);
-  } else if (mode == 2 && r == 0 && !extra) {
-    v = tv_ns(v.sec, v.nsec);
-  } else if (mode == 0 && extra && r * 2 + 1 == unit) {
-    /* r + e against unit / 2 with e in (0, 1): e < 1/2 rounds down */
-    int down;
-    if (v.kind == TF_DY) {
-      uint64_t m;
-      int kk;
-      dy_parts(v.fd, &m, &kk);
-      down = kk > 10 && dy_nsec(m, kk - 1) == 2 * (int64_t)v.nsec;
-    } else {
-      down = v.fd * 1e9 - floor(v.fd * 1e9) < 0.5;
-    }
-    v = down ? tv_ns(v.sec, v.nsec - r) : tv_ns(v.sec, v.nsec - r + unit);
-  } else {
-    v = tv_ns(v.sec, v.nsec - r + unit);
-  }
-  return time_value(v, t->mode, t->off);
-}
-
-static void time_check_mutable(const MV *v) {
-  if (HDR(ptr_of(v))->frozen) {
-    Buf b = BUF_INIT;
-    char msg[200];
-    time_inspect_buf(&b, time_of(v));
-    snprintf(msg, sizeof msg, "can't modify frozen Time: %.*s", (int)(b.n < 120 ? b.n : 120), b.p ? b.p : "");
-    buf_release(&b);
-    mrbbc_raise("FrozenError", msg);
-  }
-}
-
-static int time_eq_values(const MV *a, const MV *b) {
-  return tag_of(a) == MRBBC_TIME && tag_of(b) == MRBBC_TIME && tv_cmp(&time_of(a)->v, &time_of(b)->v) == 0;
-}
-
-/* + - < <= > >= == != <=> with a Time on the left */
-static void time_binop(int op, MV *dst, const MV *a, const MV *b) {
-  const MTime *t = time_of(a);
-  switch (op) {
-    case MRBBC_OP_ADD:
-    case MRBBC_OP_SUB:
-      if (tag_of(b) == MRBBC_TIME) {
-        if (op == MRBBC_OP_ADD) mrbbc_raise("TypeError", "time + time?");
-        {
-          const TV *x = &t->v, *y = &time_of(b)->v;
-          int64_t ds, ns;
-          if (x->kind == TF_NS && y->kind == TF_NS && !__builtin_sub_overflow(x->sec, y->sec, &ds) &&
-              !__builtin_mul_overflow(ds, (int64_t)1000000000, &ns) && !__builtin_add_overflow(ns, (int64_t)(x->nsec - y->nsec), &ns)) {
-            *dst = flt_value(ns % 1000000000 == 0 ? (double)(ns / 1000000000) : (double)ns / 1e9);
-          } else {
-            *dst = flt_value((double)(x->sec - y->sec) + (tv_fd(x) - tv_fd(y)));
-          }
-        }
-        return;
-      }
-      {
-        TV d = tv_of_num(b);
-        TV v = tv_add(t->v, op == MRBBC_OP_ADD ? d : tv_neg(d));
-        *dst = time_value(v, t->mode, t->off);
-      }
-      return;
-    case MRBBC_OP_EQ: *dst = bool_value(time_eq_values(a, b)); return;
-    case MRBBC_OP_NEQ: *dst = bool_value(!time_eq_values(a, b)); return;
-    case MRBBC_OP_CMP:
-      if (tag_of(b) != MRBBC_TIME) { *dst = nil_value(); return; }
-      *dst = int_value(tv_cmp(&t->v, &time_of(b)->v));
-      return;
-    case MRBBC_OP_LT: case MRBBC_OP_LE: case MRBBC_OP_GT: case MRBBC_OP_GE:
-      if (tag_of(b) != MRBBC_TIME) cmp_fail(a, b);
-      *dst = bool_value(compare_result(op, tv_cmp(&t->v, &time_of(b)->v)));
-      return;
-    default: no_method(op_method(op), a);
-  }
-}
-
-static uint64_t time_hash_code(const MV *v) {
-  const TV *x = &time_of(v)->v;
-  uint64_t h = (uint64_t)x->sec * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uint32_t)x->nsec * 0xC2B2AE3D27D4EB4Full;
-  if (x->kind != TF_NS) {
-    double fd = x->fd;
-    uint64_t bits;
-    memcpy(&bits, &fd, sizeof bits);
-    h ^= bits;
-  }
-  return h ^ (h >> 29);
-}
-
-/* the SEND0 builtins with a Time receiver (to_s, inspect, to_i, to_f, hash, to_a, min, dup, clone); 0 for the others */
-static int time_send0(MV *dst, const MV *recv, int m) {
-  const MTime *t = time_of(recv);
-  switch (m) {
-    case MRBBC_M_TO_S:
-      *dst = time_format(t, t->mode == TM_UTC ? "%Y-%m-%d %H:%M:%S UTC" : "%Y-%m-%d %H:%M:%S %z", MRBBC_ENC_USASCII);
-      return 1;
-    case MRBBC_M_INSPECT: {
-      Buf b = BUF_INIT;
-      time_inspect_buf(&b, t);
-      *dst = new_str_enc(MRBBC_ENC_USASCII, b.p, (long)b.n);
-      buf_release(&b);
-      return 1;
-    }
-    case MRBBC_M_TO_I: *dst = int_value(t->v.sec); return 1;
-    case MRBBC_M_TO_F: *dst = flt_value(tv_to_f(&t->v)); return 1;
-    case MRBBC_M_HASH: *dst = int_value((int64_t)(time_hash_code(recv) >> 2)); return 1;
-    case MRBBC_M_MIN: {
-      TFields f;
-      time_fields(t, &f);
-      *dst = int_value(f.min);
-      return 1;
-    }
-    case MRBBC_M_TO_A: {
-      TFields f;
-      MV r[2];
-      MrbbcGCFrame frame;
-      time_fields(t, &f);
-      mrbbc_gc_enter(&frame, r, 2);
-      r[0] = new_ary_value(10);
-      { MV x = int_value(f.sec); mrbbc_ary_push(&r[0], &x); }
-      { MV x = int_value(f.min); mrbbc_ary_push(&r[0], &x); }
-      { MV x = int_value(f.hour); mrbbc_ary_push(&r[0], &x); }
-      { MV x = int_value(f.mday); mrbbc_ary_push(&r[0], &x); }
-      { MV x = int_value(f.mon); mrbbc_ary_push(&r[0], &x); }
-      r[1] = int_value(f.year);
-      mrbbc_ary_push(&r[0], &r[1]);
-      { MV x = int_value(f.wday); mrbbc_ary_push(&r[0], &x); }
-      { MV x = int_value(f.yday); mrbbc_ary_push(&r[0], &x); }
-      { MV x = bool_value(f.isdst); mrbbc_ary_push(&r[0], &x); }
-      r[1] = f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone));
-      mrbbc_ary_push(&r[0], &r[1]);
-      *dst = r[0];
-      mrbbc_gc_leave(&frame);
-      return 1;
-    }
-    case MRBBC_M_DUP:
-    case MRBBC_M_CLONE: {
-      int frozen = m == MRBBC_M_CLONE && HDR(ptr_of(recv))->frozen;
-      MV c = time_value(t->v, t->mode, t->off);
-      if (frozen) HDR(ptr_of(&c))->frozen = 1;
-      *dst = c;
-      return 1;
-    }
-    default: return 0;
-  }
-}
 
 /* Process.clock_gettime(id, unit) */
 static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *unit) {
@@ -26229,7 +23446,7 @@ static void time_clock_gettime(MV *dst, const MV *recv, const MV *id, const MV *
 }
 
 /* Time's methods by name (mrbbc_time_send): argv is the receiver then argc arguments, and the keyword hash after them when
- * kw is 1. The class methods are now, at, utc/gm and local/mktime; Process.clock_gettime(id, unit) is here too. */
+ * kw is 1. eql?, Process.clock_gettime(id, unit) and File::Stat#ctime are here; Time's own are time_send_gem's (mruby-time). */
 void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *name) {
   const MV *recv = &argv[0];
   char msg[200];
@@ -26245,149 +23462,13 @@ void mrbbc_time_send(MV *dst, const MV *argv, long argc, long kw, const char *na
         mrbbc_raise("NotImplementedError", msg);
     }
   }
-  if (time_class_p(recv)) {
-    if (strcmp(name, "now") == 0 && argc == 0) {
-      MV in = time_kw_in(argv, argc, kw, 0);
-      MTime tmp;
-      tmp.v = time_now_tv();
-      tmp.mode = TM_LOCAL;
-      tmp.off = 0;
-      time_set_zone(&tmp, &in);
-      *dst = time_value(tmp.v, tmp.mode, tmp.off);
-      return;
-    }
-    if (strcmp(name, "at") == 0) { time_s_at(dst, argv, argc, kw); return; }
-    if (kw == 0 && (strcmp(name, "utc") == 0 || strcmp(name, "gm") == 0)) { time_s_utc_local(dst, argv, argc, 1); return; }
-    if (kw == 0 && (strcmp(name, "local") == 0 || strcmp(name, "mktime") == 0)) { time_s_utc_local(dst, argv, argc, 0); return; }
-    no_method(name, recv);
-  }
+  if (time_send_gem(dst, argv, argc, kw, name)) return;
   if (strcmp(name, "clock_gettime") == 0 && argc == 2 && kw == 0) {
     time_clock_gettime(dst, recv, &argv[1], &argv[2]);
     return;
   }
   if (argc == 0 && kw == 0 && strcmp(name, "ctime") == 0 && stat_read(dst, recv, name)) return; /* File::Stat#ctime */
-  if (tag_of(recv) != MRBBC_TIME) no_method(name, recv);
-  {
-    MTime *t = time_of(recv);
-    TFields f;
-    if (kw != 0) {
-      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %d)", argc + 1, 0);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    if (argc == 0) {
-      static const char *const fields[] = {"year", "month", "mon", "day", "mday", "hour", "sec", "wday", "yday",
-                                           "sunday?", "monday?", "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?",
-                                           "utc_offset", "gmt_offset", "gmtoff", "zone", "dst?", "isdst"};
-      size_t k;
-      for (k = 0; k < sizeof fields / sizeof fields[0]; k++) {
-        if (strcmp(name, fields[k]) != 0) continue;
-        time_fields(t, &f);
-        switch (k) {
-          case 0: *dst = int_value(f.year); return;
-          case 1: case 2: *dst = int_value(f.mon); return;
-          case 3: case 4: *dst = int_value(f.mday); return;
-          case 5: *dst = int_value(f.hour); return;
-          case 6: *dst = int_value(f.sec); return;
-          case 7: *dst = int_value(f.wday); return;
-          case 8: *dst = int_value(f.yday); return;
-          case 16: case 17: case 18: *dst = int_value(f.off); return;
-          case 19:
-            *dst = f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone));
-            return;
-          case 20: case 21: *dst = bool_value(f.isdst); return;
-          default: *dst = bool_value(f.wday == (int)(k - 9)); return;
-        }
-      }
-      if (strcmp(name, "usec") == 0 || strcmp(name, "tv_usec") == 0) { *dst = int_value(t->v.nsec / 1000); return; }
-      if (strcmp(name, "nsec") == 0 || strcmp(name, "tv_nsec") == 0) { *dst = int_value(t->v.nsec); return; }
-      if (strcmp(name, "tv_sec") == 0) { *dst = int_value(t->v.sec); return; }
-      if (strcmp(name, "subsec") == 0) {
-        if (t->v.kind == TF_NS && t->v.nsec == 0) { *dst = int_value(0); return; }
-        mrbbc_raise("NotImplementedError", "Time#subsec is a Rational, which is not lowered yet");
-      }
-      if (strcmp(name, "to_r") == 0) mrbbc_raise("NotImplementedError", "Time#to_r is a Rational, which is not lowered yet");
-      if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { *dst = bool_value(t->mode == TM_UTC); return; }
-      if (strcmp(name, "to_time") == 0) { *dst = *recv; return; }
-      if (strcmp(name, "ctime") == 0 || strcmp(name, "asctime") == 0) {
-        *dst = time_format(t, "%a %b %e %H:%M:%S %Y", MRBBC_ENC_USASCII);
-        return;
-      }
-    }
-    if (argc <= 1 && (strcmp(name, "iso8601") == 0 || strcmp(name, "xmlschema") == 0)) {
-      *dst = time_xmlschema(t, argc == 1 ? &argv[1] : NULL);
-      return;
-    }
-    if (argc == 1 && strcmp(name, "strftime") == 0) {
-      const MV *fmt = &argv[1];
-      Buf b = BUF_INIT;
-      MV r;
-      if (tag_of(fmt) != MRBBC_STR) {
-        snprintf(msg, sizeof msg, "no implicit conversion of %s into String", class_name(fmt));
-        mrbbc_raise("TypeError", msg);
-      }
-      time_fields(t, &f);
-      if (!time_strftime(&b, str_of(fmt)->p, str_of(fmt)->len, t, &f)) {
-        buf_release(&b);
-        snprintf(msg, sizeof msg, "invalid format: %.*s", (int)(str_of(fmt)->len < 150 ? str_of(fmt)->len : 150), str_of(fmt)->p);
-        mrbbc_raise("ArgumentError", msg);
-      }
-      r = new_str_enc(str_of(fmt)->enc, b.p ? b.p : "", (long)b.n);
-      buf_release(&b);
-      *dst = r;
-      return;
-    }
-    if (argc <= 1 && (strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0 || strcmp(name, "round") == 0)) {
-      *dst = time_round_impl(t, argc == 1 ? &argv[1] : NULL, name[0] == 'f' ? 1 : name[0] == 'c' ? 2 : 0);
-      return;
-    }
-    if (argc == 0 && (strcmp(name, "utc") == 0 || strcmp(name, "gmtime") == 0)) {
-      if (t->mode != TM_UTC) time_check_mutable(recv);
-      t->mode = TM_UTC;
-      t->off = 0;
-      *dst = *recv;
-      return;
-    }
-    if (argc == 0 && (strcmp(name, "getutc") == 0 || strcmp(name, "getgm") == 0)) {
-      *dst = time_value(t->v, TM_UTC, 0);
-      return;
-    }
-    if (argc <= 1 && strcmp(name, "localtime") == 0) {
-      MTime tmp = *t;
-      tmp.mode = TM_LOCAL;
-      tmp.off = 0;
-      if (argc == 1) time_set_zone(&tmp, &argv[1]);
-      if (tmp.mode != t->mode || tmp.off != t->off) time_check_mutable(recv);
-      *t = tmp;
-      *dst = *recv;
-      return;
-    }
-    if (argc <= 1 && strcmp(name, "getlocal") == 0) {
-      MTime tmp = *t;
-      tmp.mode = TM_LOCAL;
-      tmp.off = 0;
-      if (argc == 1) time_set_zone(&tmp, &argv[1]);
-      *dst = time_value(tmp.v, tmp.mode, tmp.off);
-      return;
-    }
-  }
   no_method(name, recv);
-}
-
-static int time_key_cmp(const MV *a, const MV *b) { return tv_cmp(&time_of(a)->v, &time_of(b)->v); }
-static void time_alloc(MV *dst) { *dst = time_value(tv_ns(0, 0), TM_LOCAL, 0); }
-static void time_floor_ceil(MV *dst, const MV *recv, int mode) { *dst = time_round_impl(time_of(recv), NULL, mode); }
-/* the instance methods of a Time the runtime answers (respond_to?) */
-static int time_responds(const char *name) {
-  static const char *const names[] = {
-      "year", "month", "mon", "day", "mday", "hour", "min", "sec", "usec", "tv_usec", "nsec", "tv_nsec", "tv_sec", "subsec",
-      "wday", "yday", "zone", "utc_offset", "gmt_offset", "gmtoff", "utc?", "gmt?", "utc", "gmtime", "getutc", "getgm",
-      "localtime", "getlocal", "iso8601", "xmlschema", "strftime", "to_s", "inspect", "to_a", "to_i", "to_f", "to_r", "hash",
-      "eql?", "==", "<=>", "<", "<=", ">", ">=", "+", "-", "round", "floor", "ceil", "between?", "sunday?", "monday?",
-      "tuesday?", "wednesday?", "thursday?", "friday?", "saturday?", "dst?", "isdst", "ctime", "asctime", "to_time"};
-  size_t i;
-  for (i = 0; i < sizeof names / sizeof names[0]; i++)
-    if (strcmp(names[i], name) == 0) return 1;
-  return 0;
 }
 
 /* ---- Set (core in Ruby 4.0), Mutex and Monitor ----
@@ -27169,3 +24250,64 @@ static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_
   *dst = nil_when_same && ary_of(&r[2])->len == before ? nil_value() : r[0];
   mrbbc_gc_leave(&frame);
 }
+
+#if MRBBC_SEPARATE_GEMS
+/* ---- the gem parts' stand-ins ----
+ * With MRBBC_SEPARATE_GEMS, a build without a gem leaves its object (mrbrt_gem_*.c) out of the link: these weak definitions
+ * take the place of the functions the rest of the runtime calls in it. A predicate answers no (nothing is a Time class or a
+ * Lazy); the others are reached only with a value of the gem's (a Complex, a Time), which nothing makes without the gem, or
+ * through a class the lowering hides (mrbbc_gem_hide_const), so each raises NotImplementedError naming the gem. */
+static void gem_absent(const char *gem) __attribute__((noreturn));
+static void gem_absent(const char *gem) {
+  char msg[120];
+  snprintf(msg, sizeof msg, "%s is not in this build of the runtime", gem);
+  mrbbc_raise("NotImplementedError", msg);
+}
+#define RT_ABSENT __attribute__((weak)) RT_SHARED
+#define CPX_ABSENT gem_absent("mruby-complex")
+#define TIME_ABSENT gem_absent("mruby-time")
+RT_ABSENT void cpx_binop(int op, MV *dst, const MV *a, const MV *b) { (void)op, (void)dst, (void)a, (void)b; CPX_ABSENT; }
+RT_ABSENT int cpx_send0(MV *dst, const MV *recv, int m) { (void)dst, (void)recv, (void)m; CPX_ABSENT; }
+RT_ABSENT void cpx_format(Buf *b, const MV *v) { (void)b, (void)v; CPX_ABSENT; }
+RT_ABSENT int cpx_eq(const MV *a, const MV *b) { (void)a, (void)b; CPX_ABSENT; }
+RT_ABSENT void num_complex_send0(MV *dst, const MV *recv, int m) { (void)dst, (void)recv, (void)m; CPX_ABSENT; }
+RT_ABSENT void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs, int polar) {
+  (void)dst, (void)recv, (void)args, (void)nargs, (void)polar;
+  CPX_ABSENT;
+}
+RT_ABSENT int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name) {
+  (void)dst, (void)argv, (void)argc, (void)kw, (void)name;
+  return 0; /* mrbbc_time_send answers eql?, Process.clock_gettime and File::Stat#ctime without it */
+}
+RT_ABSENT int time_send0(MV *dst, const MV *recv, int m) { (void)dst, (void)recv, (void)m; TIME_ABSENT; }
+RT_ABSENT void time_binop(int op, MV *dst, const MV *a, const MV *b) { (void)op, (void)dst, (void)a, (void)b; TIME_ABSENT; }
+RT_ABSENT void time_inspect_buf(Buf *b, const struct MTime *t) { (void)b, (void)t; TIME_ABSENT; }
+RT_ABSENT int time_eq_values(const MV *a, const MV *b) { (void)a, (void)b; TIME_ABSENT; }
+RT_ABSENT int time_key_cmp(const MV *a, const MV *b) { (void)a, (void)b; TIME_ABSENT; }
+RT_ABSENT uint64_t time_hash_code(const MV *v) { (void)v; TIME_ABSENT; }
+RT_ABSENT void time_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; TIME_ABSENT; }
+RT_ABSENT void time_alloc(MV *dst) { (void)dst; TIME_ABSENT; }
+RT_ABSENT int time_class_p(const MV *v) { (void)v; return 0; }
+RT_ABSENT int time_responds(const char *name) { (void)name; return 0; }
+RT_ABSENT void time_floor_ceil(MV *dst, const MV *recv, int mode) { (void)dst, (void)recv, (void)mode; TIME_ABSENT; }
+#if MRBBC_LIBUV
+RT_ABSENT MV time_from_ns(int64_t sec, int32_t nsec) { (void)sec, (void)nsec; TIME_ABSENT; }
+RT_ABSENT double time_arg_seconds(const MV *v) { (void)v; TIME_ABSENT; }
+#endif
+/* the entries the lowered code calls (mrbrt.h): each send site of a removed gem's method has a guard first
+ * (mrbbc_gem_guard), whose NoMethodError comes before the call for every receiver the gem's builtin would serve */
+__attribute__((weak)) void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) { (void)dst, (void)argv, (void)argc; CPX_ABSENT; }
+__attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val,
+                                        int which) {
+  (void)dst, (void)recv, (void)args, (void)nargs, (void)key, (void)val, (void)which;
+  gem_absent("mruby-random");
+}
+RT_ABSENT void random_init(const MV *obj, long argc, long kw) { (void)obj, (void)argc, (void)kw; gem_absent("mruby-random"); }
+RT_ABSENT int lazy_value(const MV *v) { (void)v; return 0; }
+RT_ABSENT void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
+  (void)dst, (void)lz, (void)limit, (void)each_blk, (void)one;
+  gem_absent("mruby-enum-lazy");
+}
+RT_ABSENT void lazy_add(MV *dst, const MV *lz, int op, const MV *val) { (void)dst, (void)lz, (void)op, (void)val; gem_absent("mruby-enum-lazy"); }
+RT_ABSENT void lazy_of(MV *dst, const MV *recv) { (void)dst, (void)recv; gem_absent("mruby-enum-lazy"); }
+#endif

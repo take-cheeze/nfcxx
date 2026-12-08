@@ -1,0 +1,272 @@
+/* mrbrt_gem_enum_lazy.c: the builtins of mruby-enum-lazy (Enumerator::Lazy), a part of the runtime (mrbrt_internal.h).
+ * mrbrt.c #includes it; with -DMRBBC_SEPARATE_GEMS=1 it is an object of its own, which a build without the gem leaves
+ * out. */
+#include "mrbrt_internal.h"
+
+/* ---- Enumerator::Lazy (lazy, and its map, select, filter, reject, filter_map, take_while, take, each_slice, first, to_a,
+ * force, each and find) ----
+ * recv.lazy of an Array, a Hash (its [key, value] pairs) or a Range of Integers (an endless one too) is an instance of the
+ * builtin class Enumerator::Lazy with the source in its hidden ivar "src" and its stages in "ops", an Array of [code, block
+ * or count] pairs; each stage method gives a new Lazy with one more. first, first(n), to_a, force, each and find run the
+ * elements through the stages one at a time, as CRuby's, and stop once they have what they need (a take that has taken its
+ * count, a take_while whose block is falsy, or the count of first): a block runs only for the elements that reach it. */
+RT_SHARED int lazy_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_LAZY); }
+
+static void lazy_new(MV *dst, const MV *src, const MV *ops) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  MClass *cls;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *src;
+  roots[1] = *ops;
+  cls = builtin_cls(BC_LAZY);  /* made (allocated) before the object, which nothing roots yet */
+  o = gc_alloc(GC_OBJ, sizeof *o);
+  o->cls = cls;
+  set_obj(&roots[2], MRBBC_OBJ, o);
+  mrbbc_setiv(&roots[2], "src", &roots[0]);
+  mrbbc_setiv(&roots[2], "ops", &roots[1]);
+  *dst = roots[2];
+  mrbbc_gc_leave(&frame);
+}
+
+/* recv.lazy */
+RT_SHARED void lazy_of(MV *dst, const MV *recv) {
+  MV roots[1];
+  MrbbcGCFrame frame;
+  if (lazy_value(recv)) {
+    *dst = *recv;
+    return;
+  }
+  if (tag_of(recv) == MRBBC_RANGE) {
+    const MRange *r = (const MRange *)ptr_of(recv);
+    if (tag_of(&r->first) != MRBBC_INT || (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
+      mrbbc_raise("NotImplementedError", "lazy of a Range of non-Integers is not lowered yet");
+  } else if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) {
+    if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "lazy of an object is not lowered yet");
+    no_method("lazy", recv);
+  }
+  mrbbc_gc_enter(&frame, roots, 1);
+  roots[0] = new_ary_value(0);
+  lazy_new(dst, recv, &roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 4);
+  roots[0] = *lz;
+  roots[3] = *val;
+  mrbbc_getiv(&roots[1], &roots[0], "ops");
+  roots[2] = new_ary_value(ary_of(&roots[1])->len + 1);
+  for (i = 0; i < ary_of(&roots[1])->len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[1])->items[i]);
+  roots[1] = new_ary_value(2);
+  {
+    MV code = int_value(op);
+    mrbbc_ary_push(&roots[1], &code);
+  }
+  mrbbc_ary_push(&roots[1], &roots[3]);
+  mrbbc_ary_push(&roots[2], &roots[1]);
+  mrbbc_getiv(&roots[1], &roots[0], "src");
+  lazy_new(dst, &roots[1], &roots[2]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The run of a Lazy: roots[0] its ops, roots[1] the result Array (or nil), roots[2] the each block (or nil), roots[3] the
+ * per-stage state (an Array: a take's count so far, an each_slice's buffer). */
+typedef struct LazyRun {
+  MV roots[4];
+  long limit; /* the count the result stops at (-1: none) */
+} LazyRun;
+
+enum { LZ_GO = 0, LZ_FULL = 1, LZ_UNWIND = 2, LZ_END = 3 }; /* LZ_END + i: stage i ended the source */
+
+static int lazy_yield(MV *out, const MV *blk, const MV *v) {
+  MV argv[2];
+  int mark;
+  if (tag_of(blk) == MRBBC_BLK) mrbbc_blk_args(argv, blk);
+  else argv[0] = nil_value();  /* a Symbol block (&:name) */
+  argv[1] = *v;
+  mark = gc_protect(&argv[1]);
+  gc_protect(&argv[0]);
+  mrbbc_yield(out, blk, argv, 1);
+  gc_unprotect(mark);
+  return mrbbc_unwinding();
+}
+
+static int lazy_push(LazyRun *run, long i, const MV *v) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int rc = LZ_GO;
+  long nops = ary_of(&run->roots[0])->len;
+  mrbbc_gc_enter(&frame, roots, 3);
+  roots[0] = *v;
+  if (i == nops) {
+    if (tag_of(&run->roots[2]) != MRBBC_NIL) {
+      if (lazy_yield(&roots[1], &run->roots[2], &roots[0])) rc = LZ_UNWIND;
+    } else {
+      mrbbc_ary_push(&run->roots[1], &roots[0]);
+      if (run->limit >= 0 && ary_of(&run->roots[1])->len >= run->limit) rc = LZ_FULL;
+    }
+    mrbbc_gc_leave(&frame);
+    return rc;
+  }
+  {
+    const MV *pair = &ary_of(&run->roots[0])->items[i];
+    int op = (int)int_of(&ary_of(pair)->items[0]);
+    roots[2] = ary_of(pair)->items[1];
+    switch (op) {
+      case LZ_MAP:
+      case LZ_SELECT:
+      case LZ_REJECT:
+      case LZ_FILTER_MAP:
+      case LZ_TAKE_WHILE: {
+        int truth;
+        if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
+        truth = mrbbc_truthy_ptr(&roots[1]);
+        if (op == LZ_MAP || (op == LZ_FILTER_MAP && truth)) rc = lazy_push(run, i + 1, &roots[1]);
+        else if ((op == LZ_SELECT && truth) || (op == LZ_REJECT && !truth) || (op == LZ_TAKE_WHILE && truth))
+          rc = lazy_push(run, i + 1, &roots[0]);
+        else if (op == LZ_TAKE_WHILE) rc = LZ_END + (int)i;
+        break;
+      }
+      case LZ_DROP_WHILE: {
+        MV *done = &ary_of(&run->roots[3])->items[i];
+        if (int_of(done)) {
+          rc = lazy_push(run, i + 1, &roots[0]);
+        } else {
+          if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
+          if (!mrbbc_truthy_ptr(&roots[1])) {
+            *done = int_value(1);
+            rc = lazy_push(run, i + 1, &roots[0]);
+          }
+        }
+        break;
+      }
+      case LZ_TAKE: {
+        MV *count = &ary_of(&run->roots[3])->items[i];
+        int64_t taken = int_of(count) + 1;
+        *count = int_value(taken);
+        rc = lazy_push(run, i + 1, &roots[0]);
+        if (rc == LZ_GO && taken >= int_of(&roots[2])) rc = LZ_END + (int)i;
+        break;
+      }
+      case LZ_EACH_SLICE: {
+        MV *buf = &ary_of(&run->roots[3])->items[i];
+        if (tag_of(buf) == MRBBC_NIL) {
+          roots[1] = new_ary_value(4);
+          ary_of(&run->roots[3])->items[i] = roots[1];
+          buf = &ary_of(&run->roots[3])->items[i];
+        }
+        mrbbc_ary_push(buf, &roots[0]);
+        buf = &ary_of(&run->roots[3])->items[i];
+        if (ary_of(buf)->len >= int_of(&roots[2])) {
+          roots[1] = *buf;
+          ary_of(&run->roots[3])->items[i] = nil_value();
+          rc = lazy_push(run, i + 1, &roots[1]);
+        }
+        break;
+      }
+      default:
+        mrbbc_raise("NotImplementedError", "this stage of Enumerator::Lazy is not lowered yet");
+    }
+  }
+  mrbbc_gc_leave(&frame);
+  return rc;
+}
+
+/* the end of the source (or of stage from - 1's): each_slice buffers after it pass their last, shorter slice on */
+static int lazy_flush(LazyRun *run, long from) {
+  long i, nops = ary_of(&run->roots[0])->len;
+  for (i = from; i < nops; i++) {
+    MV *buf = &ary_of(&run->roots[3])->items[i];
+    if (tag_of(buf) == MRBBC_ARY && ary_of(buf)->len > 0) {
+      MV slice = *buf;
+      int mark = gc_protect(&slice), rc;
+      ary_of(&run->roots[3])->items[i] = nil_value();
+      rc = lazy_push(run, i + 1, &slice);
+      gc_unprotect(mark);
+      if (rc == LZ_FULL || rc == LZ_UNWIND) return rc;
+      if (rc >= LZ_END) return lazy_flush(run, rc - LZ_END + 1);
+    }
+  }
+  return LZ_GO;
+}
+
+/* Runs the Lazy: into an Array of at most limit elements (-1: all; one: the first element or nil instead), or yielding each
+ * to each_blk (the value is then nil; the caller gives the receiver) */
+RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
+  LazyRun run;
+  MrbbcGCFrame frame;
+  MV src;
+  long i, nops;
+  int rc = LZ_GO, mark;
+  mrbbc_gc_enter(&frame, run.roots, 4);
+  mrbbc_getiv(&run.roots[0], lz, "ops");
+  run.roots[1] = new_ary_value(0);
+  run.roots[2] = each_blk != NULL ? *each_blk : nil_value();
+  run.limit = limit;
+  nops = ary_of(&run.roots[0])->len;
+  run.roots[3] = new_ary_value(nops);
+  for (i = 0; i < nops; i++) {
+    MV none = int_value(0);
+    const MV *pair = &ary_of(&run.roots[0])->items[i];
+    if (int_of(&ary_of(pair)->items[0]) == LZ_EACH_SLICE) none = nil_value();
+    mrbbc_ary_push(&run.roots[3], &none);
+  }
+  mrbbc_getiv(&src, lz, "src");
+  mark = gc_protect(&src);
+  if (limit == 0) rc = LZ_FULL;
+  for (i = 0; i < nops && rc == LZ_GO; i++) {  /* a take(0) ends the source before the first element */
+    const MV *pair = &ary_of(&run.roots[0])->items[i];
+    if (int_of(&ary_of(pair)->items[0]) == LZ_TAKE && int_of(&ary_of(pair)->items[1]) == 0) rc = LZ_END + (int)i;
+  }
+  if (rc == LZ_GO) {
+    if (tag_of(&src) == MRBBC_RANGE) {
+      const MRange *r = (const MRange *)ptr_of(&src);
+      int64_t k = int_of(&r->first), last = 0;
+      int endless = tag_of(&r->last) == MRBBC_NIL;
+      if (!endless) last = int_of(&r->last) - (r->exclude ? 1 : 0);
+      for (; rc == LZ_GO && (endless || k <= last); k++) {
+        MV item = int_value(k);
+        rc = lazy_push(&run, 0, &item);
+      }
+    } else if (tag_of(&src) == MRBBC_ARY) {
+      for (i = 0; rc == LZ_GO && i < ary_of(&src)->len; i++) {
+        MV item = ary_of(&src)->items[i];
+        rc = lazy_push(&run, 0, &item);
+      }
+    } else {
+      for (i = 0; rc == LZ_GO && i < hash_of(&src)->len; i++) {
+        MV pair = new_ary_value(2);
+        int m2 = gc_protect(&pair);
+        mrbbc_ary_push(&pair, &hash_of(&src)->keys[i]);
+        mrbbc_ary_push(&pair, &hash_of(&src)->vals[i]);
+        rc = lazy_push(&run, 0, &pair);
+        gc_unprotect(m2);
+      }
+    }
+  }
+  if (rc == LZ_GO) rc = lazy_flush(&run, 0);
+  else if (rc >= LZ_END) rc = lazy_flush(&run, rc - LZ_END + 1);
+  gc_unprotect(mark);
+  if (rc == LZ_UNWIND && each_blk == NULL) {
+    /* a break or a return out of a stage's block while first, to_a or force runs it: the call that took the block has
+     * returned (CRuby's break is LocalJumpError there too; its return would leave the block's method, which the lowering's
+     * first and to_a do not check for) */
+    int brk = unwind_break;
+    unwind_pending = 0;
+    unwind_break = 0;
+    unwind_home = NULL;
+    mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "a return out of a block of Enumerator::Lazy is not lowered yet");
+  }
+  if (rc != LZ_UNWIND) {
+    if (each_blk != NULL) *dst = nil_value();
+    else if (one) *dst = ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value();
+    else *dst = run.roots[1];
+  }
+  mrbbc_gc_leave(&frame);
+}
+

@@ -15,6 +15,12 @@ module ScriptWorldMrbbcBuild
     out
   end
 
+  # The lowerer's arguments of the gems of the build, as bc2cpp's mrbbc backend passes them (backend.rb).
+  def self.gem_args
+    args = ENV.key?('BC2CPP_MRBBC_GEMS') ? ["--gems=#{ENV['BC2CPP_MRBBC_GEMS']}"] : []
+    args + ENV.fetch('BC2CPP_MRBBC_WITHOUT_GEMS', '').split(',').reject(&:empty?).map { |g| "--without-gem=#{g}" }
+  end
+
   def self.build(sources:, output:, return_status: false, value: ENV.fetch('MRBBC_VALUE', '8'))
     root = File.expand_path('../../..', __dir__)
     output = File.expand_path(output)
@@ -34,6 +40,8 @@ module ScriptWorldMrbbcBuild
                .to_h { |key| [key, nil] }
       env.merge!('BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir, 'OUT_DIR' => dir,
                  'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
+      # the build's gems reach the lowering, as they choose the runtime's gem parts below (gem_args)
+      env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS'))
       ir = File.join(dir, 'program.ir')
       File.binwrite(ir, capture(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
                                '--backend=mrbbc', "--mrbbc-value=#{value}",
@@ -48,9 +56,12 @@ module ScriptWorldMrbbcBuild
       cc = ENV.fetch('CC', 'cc')
       cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", '-DMRBBC_LIBUV=1', *status_flag,
                 *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
-      # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program.
+      # The runtime's objects come from the cache (mrbbc_runtime_cache.rb): one compile per flag set, not one per program,
+      # and mrbrt.c apart from its gem parts, so an edit to one gem's builtins compiles that part only, and a build without
+      # the gem (BC2CPP_MRBBC_GEMS, BC2CPP_MRBBC_WITHOUT_GEMS) links without it.
       objects = begin
-        %w[mrbrt.c mrbrt_uv.c].map { |source| MrbbcRuntimeCache.object(cc, source, cflags) }
+        removed = MrbbcRuntimeCache.removed_gems(lower, gem_args)
+        [*MrbbcRuntimeCache.runtime_objects(cc, cflags, removed: removed), MrbbcRuntimeCache.object(cc, 'mrbrt_uv.c', cflags)]
       rescue MrbbcRuntimeCache::Error => e
         abort "build command failed: #{e.message}"
       end

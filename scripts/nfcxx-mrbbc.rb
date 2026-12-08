@@ -16,6 +16,8 @@ module NfcxxMrbbc
 
   RUNTIME = %w[scripts/setup-mrbbc-scripts.rb bc2cpp/tools/script_world/mrbbc_build.rb scripts/pathb-qbe-emit.rb
                tests/mrbbc/runtime/mrbrt.c tests/mrbbc/runtime/mrbrt.h tests/mrbbc/runtime/mrbbc_builtin_names.inc
+               tests/mrbbc/runtime/mrbrt_internal.h tests/mrbbc/runtime/mrbrt_crmath.c tests/mrbbc/runtime/mrbrt_gem_complex.c
+               tests/mrbbc/runtime/mrbrt_gem_enum_lazy.c tests/mrbbc/runtime/mrbrt_gem_random.c tests/mrbbc/runtime/mrbrt_gem_time.c
                tests/mrbbc/runtime/mrbrt_uv.c tests/mrbbc/runtime/mrbrt_uv.h tests/mrbbc/runtime/uv_driver.c
                build/mrbbc/mrbbc_lower].freeze
 
