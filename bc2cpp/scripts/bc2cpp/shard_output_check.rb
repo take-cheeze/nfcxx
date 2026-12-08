@@ -626,7 +626,7 @@ SHARED_ENTRY_TEXT = <<~'CPP'
   }
   static mrb_value SeB(mrb_state* M, mrb_value self) {
     return bc2cpp_cfunc_result({M, M->gc.arena_idx, SeB_impl(M, self)});
-  }
+  }  static const se_fn se_entries[] = { SeA, SeK, SeB };
 CPP
 shared = ImplicitState.rewrite([SHARED_ENTRY_TEXT]).first
 suite.check('SHARED_ENTRY: a block wrapper takes the state-free entry, a kept body the one passing the state, a sole caller none',
@@ -809,7 +809,21 @@ end
 # interpreter does. BC2CPP_SHARED_ENTRY=0 keeps the wrapper.
 IMPLICIT_SOURCE = COLO_SOURCE + <<~'RUBY'
   class ColoLeaf
-    def twice(x); x * 2; end
+    # Past CALL_INLINE's size, so #both calls it.
+    def twice(x)
+      a = x + x
+      b = a - x
+      c = b + x
+      d = c - x
+      e = d + x
+      f = e - a
+      g = f + a
+      h = g - a
+      i = h + b
+      j = i - b
+      a + j
+    end
+
     def both(a, b); twice(a) + twice(b); end
   end
 RUBY
