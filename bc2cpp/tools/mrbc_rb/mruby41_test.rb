@@ -1,0 +1,128 @@
+# frozen_string_literal: true
+
+# mruby 4.1's codegen fixes, opt in (MrbcRb.options[:mruby41]: with_options(mruby41: true), `mrbc_rb --mruby41`, run_mrbc's
+# mruby41). Off, the emitter keeps the fork's codegen byte for byte (golden_test.rb); on:
+#   #6874  a bare `nil?` as an if/unless condition tests self (LOADSELF; the fork loads nil, so it is always true)
+#   #6854  an array literal with a splat has no static length when a pattern matches it (the fork counts `*a` as one element)
+#   #6830  string literal patterns, double-quoted and interpolated (the fork's grammar reads only '...' and %q there)
+#   bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb      (no oracle needed)
+#   MRUBY41=<mruby 4.1 bin dir> ...   also runs each program's .mrb on that mruby and compares with it running the source
+
+require 'stringio'
+require 'tmpdir'
+require_relative 'cli'
+require_relative 'codedump'
+
+failures = 0
+checks = 0
+check = lambda do |ok, what|
+  checks += 1
+  next if ok
+
+  failures += 1
+  puts "FAIL #{what}"
+end
+
+on = ->(src) { MrbcRb.with_options(mruby41: true) { MrbcRb.compile(src, 't.rb') } }
+off = ->(src) { MrbcRb.compile(src, 't.rb') }
+listing = ->(image) { MrbcRb::Codedump.listing(MrbcRb::RiteDump.parse(image)) }
+refused = lambda do |src|
+  off.call(src)
+  false
+rescue MrbcRb::Unsupported
+  true
+end
+
+# #6874: the receiver of a bare nil? is self. Each program's last value is what MRUBY41 compares.
+NIL_P = {
+  'if' => "class K\n  def f\n    if nil?\n      :yes\n    else\n      :no\n    end\n  end\nend\nK.new.f\n",
+  'unless' => "class K\n  def f\n    r = false\n    unless nil?\n      r = true\n    end\n    r\n  end\nend\nK.new.f\n",
+  'ternary' => "def f = (nil? ? 1 : 2)\nf\n",
+  'modifier' => "def f = (:set unless nil?)\nf\n",
+  'statement' => "def f\n  x = 0\n  x = 1 if nil?\n  x\nend\nf\n",
+  'nil receiver' => "class NilClass\n  def g = (nil? ? :nil : :obj)\nend\nnil.g\n"
+}.freeze
+NIL_P.each do |name, src|
+  a = listing.call(on.call(src))
+  b = listing.call(off.call(src))
+  check.call(a.match?(/LOADSELF\s+R\d+\s+\(R0\)\n\s*\d+\s+\d+\s+JMPNIL/) && !a.match?(/LOADNIL\s+R\d+\s+\(nil\)\n\s*\d+\s+\d+\s+JMPNIL/),
+             "nil? #{name}: on does not test self:\n#{a}")
+  check.call(!b.include?('LOADSELF'), "nil? #{name}: off tests self (the fork tests nil)")
+end
+# An explicit receiver is unchanged.
+["x = nil\nx.nil? ? 1 : 2\n", "nil.nil? ? 1 : 2\n", "def f(a) = (a.nil? ? 1 : 2)\nf(1)\n"].each do |src|
+  check.call(on.call(src) == off.call(src), "nil? with a receiver changed: #{src.inspect}")
+end
+
+# #6854: a literal with a splat is matched at run time (deconstruct and size); without a splat the static length stays.
+SPLAT = {
+  'case' => "a = [1, 2]\ncase [*a]\nin [1, 2] then :match\nelse :nomatch\nend\n",
+  'in' => "a = [1, 2]\n[*a] in [1, 2]\n",
+  'in short' => "a = [1, 2]\n[*a] in [1, 2, 3]\n",
+  'middle' => "a = [1, 2]\n[1, *a, 4] in [1, 1, 2, 4]\n",
+  'empty splat' => "a = []\n[*a] in []\n"
+}.freeze
+SPLAT.each do |name, src|
+  a = listing.call(on.call(src))
+  b = listing.call(off.call(src))
+  check.call(a.include?(':deconstruct') && a.include?(':size'), "splat #{name}: on has no run-time match:\n#{a}")
+  check.call(!b.include?(':deconstruct'), "splat #{name}: off is not the fork's static match")
+end
+["case [1, 2]\nin [1, 2] then :m\nend\n", "[1, 2] in [1, 2]\n", "a = 1\n[a, 2] in [1, 2]\n"].each do |src|
+  check.call(on.call(src) == off.call(src), "no splat changed: #{src.inspect}")
+end
+
+# #6830: string literal patterns. Off, a double-quoted or interpolated one is the fork's syntax error (Unsupported here).
+STRINGS = {
+  'double' => "case \"hello\"\nin \"hello\" then :match\nend\n",
+  'single subject' => "case 'world'\nin \"world\" then :double\nend\n",
+  'alternation' => "case \"ab\"\nin \"ab\" | \"cd\" then :alt\nend\n",
+  'interpolated' => "e = \"lo\"\ncase \"hello\"\nin \"hel\#{e}\" then :interp\nend\n",
+  'in array' => "case [\"x\", 1]\nin [\"x\", n] then n\nend\n",
+  'else' => "case \"zz\"\nin \"ab\" then 1\nelse :none\nend\n",
+  'predicate' => "\"ab\" in \"ab\"\n",
+  'mismatch' => "\"ab\" in \"cd\"\n"
+}.freeze
+STRINGS.each do |name, src|
+  check.call(refused.call(src), "string pattern #{name}: off is not refused")
+  image = begin
+    on.call(src)
+  rescue MrbcRb::Error => e
+    check.call(false, "string pattern #{name}: on refused (#{e.message})")
+    next
+  end
+  check.call(listing.call(image).include?(':==='), "string pattern #{name}: on does not test with ===")
+end
+# A single-quoted pattern is the fork's own: the same bytes either way.
+src = "case 'a'\nin 'a' then 1\nend\n"
+check.call(on.call(src) == off.call(src), 'single-quoted string pattern changed')
+
+# The command line: --mruby41 includes the codegen fixes.
+Dir.mktmpdir('mrbc_rb_mruby41') do |dir|
+  path = File.join(dir, 's.rb')
+  File.write(path, STRINGS['double'])
+  out = StringIO.new
+  status = MrbcRb::Cli.run(['--mruby41', '-g', '-o', '-', path], stdin: StringIO.new, stdout: out, stderr: StringIO.new, env: {}, prog: 'mrbc_rb')
+  check.call(status.zero? && out.string.b == MrbcRb.with_options(mruby41: true, it_param: true, embedded_vars: true) { MrbcRb.compile(File.read(path), path) },
+             'cli --mruby41 compiles a string pattern')
+end
+
+# MRUBY41: the .mrb of each program, its last value printed with p, prints what mruby 4.1 prints running the source.
+if (bin = ENV.fetch('MRUBY41', '')) != ''
+  mruby = File.join(bin, 'mruby')
+  Dir.mktmpdir('mrbc_rb_mruby41_run') do |dir|
+    NIL_P.merge(SPLAT).merge(STRINGS).each_with_index do |(name, body), i|
+      prog = "v = begin\n#{body}end\np v\n"
+      rb = File.join(dir, "p#{i}.rb")
+      mrb = File.join(dir, "p#{i}.mrb")
+      File.write(rb, prog)
+      File.binwrite(mrb, MrbcRb.with_options(mruby41: true) { MrbcRb.compile(prog, rb) })
+      want = IO.popen([mruby, rb], err: %i[child out], &:read)
+      got = IO.popen([mruby, '-b', mrb], err: %i[child out], &:read)
+      check.call(want == got && !want.include?('Error'), "MRUBY41 #{name}: source #{want.inspect}, .mrb #{got.inspect}")
+    end
+  end
+end
+
+puts "mrbc_rb mruby41: #{checks} checks, #{failures} failures"
+exit(failures.zero? ? 0 : 1)

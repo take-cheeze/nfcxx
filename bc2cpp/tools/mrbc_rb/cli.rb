@@ -30,7 +30,9 @@
 #                                to the real mrbc then (it would compile the call): what needs the fallback fails (exit 1)
 #   --mruby41                    an addition: the mruby 4.1 language the emitter covers beyond the fork's parser: `it` as with
 #                                --it-param, and brace-less interpolation `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` (MrbcRb.embedded_vars;
-#                                the fork reads the characters). No fallback either: the fork's mrbc compiles the 4.0 language
+#                                the fork reads the characters), and mruby 4.1's codegen fixes (MrbcRb.options[:mruby41]: a bare
+#                                `nil?` condition tests self, a splatted array literal has no static length in a pattern, string
+#                                literal patterns). No fallback either: the fork's mrbc compiles the 4.0 language
 #   -v, --verbose                not implemented here (only the exits that need no compile print what mrbc prints first: the version
 #                                line of -v with no input, an unreadable input or a usage error): mrbc prints the C parser's AST dump (parser_dump of the fork's own node types,
 #                                with the line numbers its lexer reached) and then the disassembly with `irep 0x<address of the irep
@@ -111,7 +113,8 @@ module MrbcRb
                                      the call): what needs the fallback fails (exit 1)
         --mruby41                    an addition: mruby 4.1's language where it differs from mrbc's: `it` as with --it-param,
                                      and `"#@ivar"`, `"#@@cvar"`, `"#$gvar"` interpolate the variable (mrbc reads the
-                                     characters); no fallback either (exit 1)
+                                     characters), and 4.1's codegen fixes: a bare `nil?` condition tests self, `[*a] in
+                                     [1, 2]` is matched at run time, string literal patterns; no fallback either (exit 1)
       Not reproducible here, so handed to the real mrbc named by MRBC_FALLBACK, run with the original arguments (its output
       and status are passed on):
         -v, --verbose                the C parser's AST dump and `irep 0x<address>` lines (the address changes from run to run)
@@ -138,7 +141,7 @@ module MrbcRb
       @prog = prog
       @outfile = nil
       @initname = nil
-      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = @embedded_vars = false
+      @dump_struct = @static = @debug = @no_lv = @check = @disasm = @no_ext_ops = @no_optimize = @it_param = @embedded_vars = @mruby41 = false
       @verbose = @version_shown = false
       @verbose_flag = nil
       @stdin_data = nil
@@ -264,7 +267,7 @@ module MrbcRb
           when '--no-ext-ops' then @no_ext_ops = true
           when '--no-optimize' then @no_optimize = true
           when '--it-param' then @it_param = true
-          when '--mruby41' then @it_param = @embedded_vars = true
+          when '--mruby41' then @it_param = @embedded_vars = @mruby41 = true
           when '--verbose' then @verbose = true
           when '--help' then help
           else usage_error(nil)
@@ -337,7 +340,7 @@ module MrbcRb
 
       sources = inputs.each_with_index.map { |f, i| [i.zero? && stdin_first ? read_stdin : File.binread(f), f] }
       compiled = begin
-        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars) { MrbcRb.compile_files_result(sources) }
+        MrbcRb.with_options(no_ext_ops: @no_ext_ops, no_optimize: @no_optimize, it_param: @it_param, embedded_vars: @embedded_vars, mruby41: @mruby41) { MrbcRb.compile_files_result(sources) }
       rescue MrbcRb::Error => e
         fallback("#{e.class.name.split('::').last}(#{e.message})")
       rescue StandardError => e

@@ -174,6 +174,15 @@ and off (no oracle needed); with `MRUBY41=<bin dir of a 4.1 build>` it also runs
 with that mruby running the source. Where it is on and off is as for `it_param` (on for `--backend=mrbbc` and the Discourse
 census; `tests/bc2cpp/mrbbc_embedded_vars.rb` compares programs with CRuby), and `--mruby41` has no fallback either.
 
+`--mruby41` also applies the codegen fixes of 4.1 that change what a program does (`MrbcRb.with_options(mruby41: true)`,
+`run_mrbc(..., mruby41: true)`, which implies the two options above): a bare `nil?` as an if/unless condition tests self,
+where the fork loads nil and so always takes the nil branch (#6874); an array literal with a splat has no static length when
+a pattern matches it, where the fork counts `*a` as one element and decides `[*a] in [1, 2]` false at compile time (#6854);
+and double-quoted and interpolated strings are value patterns (#6830; the fork's grammar reads only `'...'` and `%q` there).
+The bytes stay the fork's codegen otherwise; mruby 4.1's own registers differ, so the check is by behaviour:
+`mruby41_test.rb` checks the option on and off, and with `MRUBY41=<bin dir>` runs each program's `.mrb` on mruby 4.1 against
+that mruby running the source. bc2cpp's `--backend=mrbbc` compiles with `mruby41: true`.
+
 ## Verification modes and the CI policy (`BC2CPP_MRBC_RB`)
 
 | Mode | Needs a mrbc | What it checks |
