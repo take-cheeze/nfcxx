@@ -19,6 +19,7 @@
 #   tests/mrbbc/lower/run.sh
 # MRBBC_LOWER_ONLY=PATTERN runs only the programs whose name (without .rb) matches the shell pattern.
 # MRBBC_VALUE selects the value layout (8, the default; 4 or 16): the lowering's --value and the runtime's MRBBC_VALUE.
+# MRBBC_LOWER_FLAGS goes to mrbbc_lower (for example "--no-ic --shared-dispatch", the Wio firmware's dispatch).
 # MRBBC_GC_THRESHOLD=1 collects before every allocation (GC stress); RT_CFLAGS goes to the runtime's compile and the link
 # (for example -DMRBBC_GC_CONSERVATIVE=1, or -fsanitize=address; -DMRBBC_SEPARATE_GEMS=1 compiles the gem parts apart).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
@@ -121,6 +122,7 @@ MRUBY=${MRUBY:-$root/build/mruby-tool/bin/mruby}
 QBE=${QBE:-$root/build/qbe/qbe}
 VALUE=${MRBBC_VALUE:-8}
 RT_CFLAGS=${RT_CFLAGS:-}
+LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
 TARGET=${MRBBC_TARGET:-host}
 BACKEND=${MRBBC_BACKEND:-qbe}
 C_CFLAGS=${MRBBC_C_CFLAGS:--O1}
@@ -212,7 +214,8 @@ $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -c 
 build() {
   local rb=$1 base=$2
   "$MRBC" -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
+  # shellcheck disable=SC2086
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" $LOWER_FLAGS "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
   if [ "$BACKEND" = c ]; then
     "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$work/$base.ir" > "$work/$base.c" 2> "$work/$base.err" \

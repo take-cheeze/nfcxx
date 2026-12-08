@@ -893,11 +893,13 @@ jobs:
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           # value 4 runs the suite with the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem
-          # parts"); the other legs with the one object
+          # parts"); the other legs with the one object. It also runs it with the Wio firmware's dispatch (C, no inline caches,
+          # the shared dispatcher).
           - name: runtime and lowering (value 4, separate gem parts)
             run: |
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
           - name: runtime and lowering (value 16)
             run: |

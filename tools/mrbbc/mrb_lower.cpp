@@ -296,6 +296,8 @@ struct Shared {
   // a send of the family with keyword arguments and a name known at run time calls the module's mrbbc_user_call_kw
   mutable bool user_call_kw = false;
   mutable bool find_and_call = false;
+  mutable bool find_call = false;  // a send of mrbbc_find_call's packed form (lower_send)
+  mutable bool find_self_call = false;  // a self call of that form (mrbbc_find_self_call)
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -2418,8 +2420,8 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
-void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
-                          const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw) {
+// The numbers of the bodies a call of name may run: the program's methods of the name, a run-time accessor's, a define_method's.
+std::vector<int> method_ids(const Shared &sh, const std::string &name) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
   if (named != sh.methods_named.end()) ids = named->second;
@@ -2432,9 +2434,15 @@ void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, con
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
-  if (ids.empty()) return;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
+void emit_method_branches(Ctx &c, const Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
+                          const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw) {
+  const std::vector<int> ids = method_ids(sh, name);
+  if (ids.empty()) return;
     if (g_shared_dispatch && ids.size() > 1) {
       sh.user_call_kw = true;
       const std::string ok = c.fresh();
@@ -3581,16 +3589,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const unsigned blk_reg = block_reg(a, n, k);
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
+  // a send of constant counts and no block passes them in one word (mrbbc_find_call); its nil block is the slot just before
+  // the argument vector (so the block is argv[-1], and nil_block runs first)
+  const bool packed = shared_fc && !has_blk && n != 15 && k != 15;
   std::ostringstream saved_body;
   if (dispatch) {
+    const std::string pre_blk = packed ? nil_block(c, "nil" + pc) : "";
     const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
     const std::string id = c.fresh();
-    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc);
+    const std::string blk = has_blk ? c.reg(blk_reg) : packed ? pre_blk : nil_block(c, "nil" + pc);
     const auto named = sh.methods_named.find(name);
     const bool multi = named != sh.methods_named.end() && named->second.size() > 1;
     if (shared_fc) {
       sh.user_call_kw = true;
-      sh.find_and_call = true;
+      (packed ? sh.find_call : sh.find_and_call) = true;
       sd_id = id;
       sd_argv = ca.argv;
       sd_blk = blk;
@@ -4104,10 +4116,29 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     } else if (fb.find("mrbbc_send_fail") != std::string::npos && fb.find('\n') == fb.size() - 1) {
       fail_kind = (mode == SendMode::kPublic) ? 6 : 4;
     }
-    const std::string call = "(call int &\"mrbbc_find_and_call\" (const int " + std::to_string(finder | fail_kind) + ") " +
-                             c.reg(0) + " " + c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\" " +
-                             sd_argc + " " + sd_kw + ")";
-    if (fail_kind != 0) {
+    // the unwind check of a packed send is its result (-2 for a pending exit), where emit_unwind_check would check
+    const bool report = packed && !(c.kind == Kind::Main && !c.sh.top_return);
+    const std::string call = packed
+        ? "(call int &\"mrbbc_find_call\" (const long " +
+              std::to_string(finder | fail_kind | (report ? 8 : 0) | (n << 8) | ((k != 0 ? 1 : 0) << 16)) + ") " + c.reg(0) +
+              " " + c.reg(a) + " " + sd_argv + " @\"" + symbol_data(sh, name) + "\")"
+        : "(call int &\"mrbbc_find_and_call\" (const int " + std::to_string(finder | fail_kind) + ") " + c.reg(0) + " " +
+              c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\" " + sd_argc + " " + sd_kw + ")";
+    if (packed) {
+      c.line("(let " + sd_id + " int " + call + ")");
+      if (report) {
+        const std::string pend = c.fresh();
+        c.line("(let " + pend + " bool (eq int " + sd_id + " (const int -2)))");
+        emit_unwind_exit(c, pend);
+      }
+      if (fail_kind == 0) {
+        const std::string neg = c.fresh();
+        c.line("(let " + neg + " bool (lt.s int " + sd_id + " (const int 0)))");
+        c.line("(if " + neg + " (then");
+        c.body << fb;
+        c.line("))");
+      }
+    } else if (fail_kind != 0) {
       c.line("(eval " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
@@ -7066,6 +7097,27 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
+        // a self call of constant counts and no block, under the shared dispatch: one call finds and runs the method
+        // (mrbbc_find_self_call, the find_call form: the nil block is argv[-1] and the result -2 is a pending exit)
+        if (g_no_ic && g_shared_dispatch && in.op != mrb::OP_SSENDB && n != 15 && k != 15 &&
+            !method_ids(sh, name).empty()) {
+          const std::string pc = std::to_string(in.pc);
+          nil_block(c, "nil" + pc);
+          const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(0), x[0], n, k);
+          sh.user_call_kw = true;
+          sh.find_self_call = true;
+          const bool report = !(c.kind == Kind::Main && !c.sh.top_return);
+          const std::string id = c.fresh();
+          c.line("(let " + id + " int (call int &\"mrbbc_find_self_call\" (const long " +
+                 std::to_string((report ? 8 : 0) | (n << 8) | ((k != 0 ? 1 : 0) << 16)) + ") " + c.reg(x[0]) + " " +
+                 ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
+          if (report) {
+            const std::string pend = c.fresh();
+            c.line("(let " + pend + " bool (eq int " + id + " (const int -2)))");
+            emit_unwind_exit(c, pend);
+          }
+          break;
+        }
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
         // the block: the one the instruction passes (after the arguments), or nil
         const std::string blk = in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
@@ -8419,6 +8471,68 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
+  }
+  if (sh.find_call) {
+    // mrbbc_find_and_call of a packed send (lower_send): desc is finder | fail kind | 8 (report a pending exit as -2) |
+    // argc << 8 | kw << 16, and the block is the nil slot before argv
+    const std::string P = "(ptr (struct \"MV\"))";
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_call\" (ret int) (params (param %0 \"desc\" long) (param %1 \"self\" " << P << ")"
+       << " (param %2 \"dst\" " << P << ") (param %3 \"argv\" " << P << ") (param %4 \"sym\" (ptr (const char))))\n"
+       << "  (let %5 long (and long %0 (const long 1)))\n"
+       << "  (let %6 bool (eq long %5 (const long 0)))\n"
+       << "  (let %7 long (cshr long %0 (const long 8)))\n"
+       << "  (let %8 long (and long %7 (const long 255)))\n"
+       << "  (let %9 long (cshr long %0 (const long 16)))\n"
+       << "  (let %10 (ptr unsigned_char) (offset %3 -" << kV() << "))\n"
+       << "  (let %11 int (const int -1))\n"
+       << "  (if %6 (then\n"
+       << "    (let %12 int (call int &\"mrbbc_find_any\" %3 %4 %8 %9))\n"
+       << "    (set %11 %12)\n"
+       << "  ) (else\n"
+       << "    (let %13 int (call int &\"mrbbc_find_send_self\" %1 %3 %4 %8 %9))\n"
+       << "    (set %11 %13)))\n"
+       << "  (let %14 bool (ne int %11 (const int -1)))\n"
+       << "  (if %14 (then\n"
+       << "    (eval (call void &\"mrbbc_user_call_kw\" %11 %2 %3 %10 %8 %9))\n"
+       << "  ) (else\n"
+       << "    (let %18 long (and long %0 (const long 6)))\n"
+       << "    (let %19 bool (eq long %18 (const long 2)))\n"
+       << "    (if %19 (then (eval (call void &\"mrbbc_no_method\" %2 %4))))\n"
+       << "    (let %20 bool (eq long %18 (const long 4)))\n"
+       << "    (if %20 (then (eval (call void &\"mrbbc_send_fail\" %2 %4 (const int 0)))))\n"
+       << "    (let %21 bool (eq long %18 (const long 6)))\n"
+       << "    (if %21 (then (eval (call void &\"mrbbc_send_fail\" %2 %4 (const int 1)))))\n"
+       << "  ))\n"
+       << "  (let %15 long (and long %0 (const long 8)))\n"
+       << "  (let %16 bool (ne long %15 (const long 0)))\n"
+       << "  (if %16 (then\n"
+       << "    (let %17 bool (call bool &\"mrbbc_unwinding\"))\n"
+       << "    (if %17 (then (return (const int -2))))))\n"
+       << "  (return %11))\n";
+    sh.functions += fc.str();
+  }
+  if (sh.find_self_call) {
+    // a self call's mrbbc_find and the method it finds (mrbbc_find raises when there is none): desc as mrbbc_find_call's,
+    // argv[0] is self
+    const std::string P = "(ptr (struct \"MV\"))";
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_self_call\" (ret int) (params (param %0 \"desc\" long) (param %1 \"dst\" " << P << ")"
+       << " (param %2 \"argv\" " << P << ") (param %3 \"sym\" (ptr (const char))))\n"
+       << "  (let %4 long (cshr long %0 (const long 8)))\n"
+       << "  (let %5 long (and long %4 (const long 255)))\n"
+       << "  (let %6 long (cshr long %0 (const long 16)))\n"
+       << "  (let %7 (ptr unsigned_char) (offset %2 -" << kV() << "))\n"
+       << "  (let %8 int (call int &\"mrbbc_find\" %2 %3 %5 %6))\n"
+       << "  (let %9 bool (lt.s int (const int -1) %8))\n"
+       << "  (if %9 (then (eval (call void &\"mrbbc_user_call_kw\" %8 %1 %2 %7 %5 %6))))\n"
+       << "  (let %10 long (and long %0 (const long 8)))\n"
+       << "  (let %11 bool (ne long %10 (const long 0)))\n"
+       << "  (if %11 (then\n"
+       << "    (let %12 bool (call bool &\"mrbbc_unwinding\"))\n"
+       << "    (if %12 (then (return (const int -2))))))\n"
+       << "  (return %8))\n";
+    sh.functions += fc.str();
   }
   if (sh.find_and_call) {
     std::ostringstream fc;
