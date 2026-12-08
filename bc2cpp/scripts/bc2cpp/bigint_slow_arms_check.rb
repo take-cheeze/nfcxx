@@ -97,8 +97,8 @@ DRIVER = <<~'RUBY'
   end
   o = BsOps.new
   big = 2**70
-  # 2**62 and -2**62 - 1 pass a word-boxed 62-bit Fixnum: heap Integers, whose sums and products overflow.
-  vals = [big, -big, big + 1, 2**62, -(2**62) - 1, 5, -3, 1.5]
+  # 2**62 and -2**62 - 1 pass a word-boxed 62-bit Fixnum (heap Integers); 2**61 is a Fixnum whose sum overflows it.
+  vals = [big, -big, big + 1, 2**62, -(2**62) - 1, 2**61, 5, -3, 1.5]
   show.call('bit') { vals.reject { |v| v.is_a?(Float) }.map { |v| [o.bit(v, 0), o.bit(v, 70), o.bit(v, 3)] } }
   vals.each do |x|
     show.call("shr #{x}") { [o.shr(x, 1), o.shr(x, 70), o.shr(x, -2)] }
