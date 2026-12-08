@@ -35,6 +35,7 @@ require_relative 'owner_set_share'
 require_relative 'label_table'
 require_relative 'foreign_core_units'
 require_relative 'shard_output'
+require_relative 'proc_spec_chunk'
 require_relative 'runtime_header'
 require_relative 'cross_gem_share'
 require_relative 'shared_generation'
@@ -1718,6 +1719,8 @@ BC2CPP_MAIN = lambda do
     (1...shards).each { |k| File.write(ShardOutput.shard_path(out_dir, symbol, k), ShardOutput.empty_shard(symbol, k, shards)) }
     shards = 1
   end
+  # PROC_SPEC_CHUNK (proc_spec_chunk.rb): registered first of all, so it reads each translation unit as written.
+  ProcSpecChunk.capture_stdout(out_dir, symbol, shards) if ProcSpecChunk.enabled?
   # IMPLICIT_STATE (implicit_state.rb): registered before ShardOutput, so it rewrites the files the split leaves.
   ImplicitState.capture_stdout(out_dir, symbol, shards) if ImplicitState.enabled?
   if shards > 1
@@ -2663,7 +2666,7 @@ BC2CPP_MAIN = lambda do
     // block registers its ENTER word and local names under its entry (bc2cpp_proc_spec_register); the two methods answer for a
     // registered block from a stand-in irep proc that holds them, and for any other proc as mruby does.
     // PROC_SPEC_ROWS: each spec is a constant row of the image; registering keeps its address only, so the table costs
-    // one pointer per block where a hash node per block cost about 30 bytes of heap. A later row of a key wins.
+    // one pointer per block where a hash node per block cost about 30 bytes of heap.
     #include <vector>
     #include <mruby/irep.h>
     #include <mruby/opcode.h>
@@ -2683,12 +2686,30 @@ BC2CPP_MAIN = lambda do
       const bc2cpp_proc_name* names;  // nlocals - 1 local names, then a 0
     };
     extern "C" mrb_int mrb_proc_arity(const struct RProc* p);
-    inline std::vector<const Bc2cppProcSpec*>& bc2cpp_proc_specs() {
-      static std::vector<const Bc2cppProcSpec*> specs;
+    // PROC_SPEC_CHUNK (proc_spec_chunk.rb): a translation unit's static rows, linked in by one registration that reads
+    // none of them, so the rows may sit where static init cannot read (the Wio's QSPI flash).
+    struct Bc2cppProcSpecChunk {
+      const Bc2cppProcSpec* const* rows;
+      uint32_t n;
+      Bc2cppProcSpecChunk* next;
+    };
+    struct Bc2cppProcSpecs {
+      std::vector<const Bc2cppProcSpec*> rows;
+      Bc2cppProcSpecChunk* chunks = nullptr;  // the latest first
+      bool empty() const { return rows.empty() && !chunks; }
+    };
+    inline Bc2cppProcSpecs& bc2cpp_proc_specs() {
+      static Bc2cppProcSpecs specs;
       return specs;
     }
     [[maybe_unused]] static int bc2cpp_proc_spec_register(const Bc2cppProcSpec* row) {
-      bc2cpp_proc_specs().push_back(row);
+      bc2cpp_proc_specs().rows.push_back(row);
+      return 0;
+    }
+    [[maybe_unused]] static int bc2cpp_proc_spec_register(Bc2cppProcSpecChunk* chunk) {
+      Bc2cppProcSpecs& specs = bc2cpp_proc_specs();
+      chunk->next = specs.chunks;
+      specs.chunks = chunk;
       return 0;
     }
     // BC2CPP_PROC_SPEC_ROWS=0: the row is built at static init on the heap, as before the rows.
@@ -2704,9 +2725,15 @@ BC2CPP_MAIN = lambda do
         if (!e || MRB_ENV_LEN(e) < 3) return nullptr;
         key = (const void*)bc2cpp_block_entry(const_cast<struct REnv*>(e));
       }
-      const auto& specs = bc2cpp_proc_specs();
-      for (auto it = specs.rbegin(); it != specs.rend(); ++it) {
+      // Rows of one key describe the one block that key names, so which of them is found first cannot change an answer.
+      const Bc2cppProcSpecs& specs = bc2cpp_proc_specs();
+      for (auto it = specs.rows.rbegin(); it != specs.rows.rend(); ++it) {
         if ((*it)->key == key) return *it;
+      }
+      for (const Bc2cppProcSpecChunk* c = specs.chunks; c; c = c->next) {
+        for (uint32_t i = c->n; i-- > 0;) {
+          if (c->rows[i]->key == key) return c->rows[i];
+        }
       }
       return nullptr;
     }
