@@ -33,7 +33,7 @@ module ColdCompact
     mrb_fixnum mrb_integer mrb_float mrb_fixnum_value mrb_bool_value mrb_true_value mrb_false_value mrb_nil_value
     mrb_obj_eq mrb_equal mrb_num_add mrb_num_sub mrb_num_mul mrb_div_int_value mrb_int_value
     BC2CPP_FIXNUM_PAIR_P BC2CPP_FIXNUM_WORD bc2cpp_fixnum_add bc2cpp_fixnum_sub bc2cpp_fixnum_mul
-    bc2cpp_fixnum_add_fits bc2cpp_fixnum_sub_fits
+    bc2cpp_fixnum_add_fits bc2cpp_fixnum_sub_fits bc2cpp_fixnum_mul_fits
     bc2cpp_num_add_float bc2cpp_num_sub_float bc2cpp_num_mul_float bc2cpp_num_div_float
     bc2cpp_slow_add bc2cpp_slow_add_f bc2cpp_slow_sub bc2cpp_slow_sub_f bc2cpp_slow_mul bc2cpp_slow_mul_f
     bc2cpp_slow_div bc2cpp_slow_div_f bc2cpp_slow_lt bc2cpp_slow_lt_f bc2cpp_slow_le bc2cpp_slow_le_f
@@ -64,8 +64,8 @@ module ColdCompact
   PAIR_TEST = /\ABC2CPP_FIXNUM_PAIR_P\((r\d+), (r\d+)\)\z/
   IMM_TEST = /\Amrb_fixnum_p\((r\d+)\)\z/
   TIER = /\A\s*if \((.*)\) \{ (r\d+) = mrb_num_(add|sub|mul)\(M, (r\d+), ([^;]*)\); \}\n\z/
-  # FIXNUM_GUARD_BOUNDS: a tier with no overflow arm (TaggedFixnum.tier_fits).
-  FITS_TIER = /\A\s*(r\d+) = bc2cpp_fixnum_(add|sub)_fits\((r\d+), ([^;]*)\);\n\z/
+  # FIXNUM_GUARD_BOUNDS, FIXNUM_INTERVAL_FITS: a tier with no overflow arm (TaggedFixnum.tier_fits).
+  FITS_TIER = /\A\s*(r\d+) = bc2cpp_fixnum_(add|sub|mul)_fits\((r\d+), ([^;]*)\);\n\z/
 
   # `cond` without the BranchHints wrapper `hint` (BC2CPP_BRANCH_HINTS=0 prints none).
   def unhinted(cond, hint)
