@@ -9,6 +9,7 @@
 - `emit_sim_main`: emits `dsp_graph.py`'s `SIM_MAIN` C harness for `hexagon-sim` (VTCM base from `cfgbase`, `ssr |= 1u << 26`, `blob.bin` load, and per-call `hexagon_sim_read_pcycles` profiling).
 - `QFLOAT_PRELUDE` / `QFLOAT_EXP2_POLY`: Hexagon v68+ `qf32` HVX intrinsics and `2**x` Horner polynomial (`qf_ops.py`).
 - `qdq_requant_ref` / `emit_qdq_requant_c`: ORT-exact fp32 `QLinearConv`/`QLinearMatMul` requantization reference and C helper (`hmxsim_rq.py`).
+- `qlinear_add_ref` / `emit_qlinear_add_c` / `emit_qdq_ring_pad_c`: ORT-exact fp32 `QLinearAdd` kernel and 32-channel-blocked `(Cb, L, 32)` ring-padding helper (`onnx_qdq.py`).
 
 ## Running it
 
