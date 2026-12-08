@@ -957,5 +957,32 @@ module UopGen
       put_field.call(n - 1 - index, 5, st.bytesize)
       out
     end
+
+    # Builds AX650 `neu mode` `npu_graph_info` JSON & compose segment manifest from ScheduleIR
+    # (compose_emit.py / template_model_generator.py).
+    def self.build_npu_graph_info(sched, mcode_bytes:, npu_params_bytes:)
+      tensor_entry = lambda do |buf, offset|
+        {
+          name: buf[:name],
+          shape: buf[:shape],
+          elem_type: buf[:elem_type],
+          nbytes: buf[:nbytes],
+          offset: offset
+        }
+      end
+      alloc_map = {}
+      sched[:allocations].each { |a| alloc_map[a[:name]] = a[:offset] }
+      {
+        schema_version: 1,
+        inputs: sched[:inputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        outputs: sched[:outputs].map { |b| tensor_entry.call(b, alloc_map.fetch(b[:name])) },
+        memory_size: sched[:memory_size],
+        mcode_size: mcode_bytes,
+        npu_params_size: npu_params_bytes,
+        segments: sched[:kernels].each_with_index.map do |k, idx|
+          { segment: idx, kernel: k[:name], chain: k[:chain], inputs: k[:inputs], output: k[:output] }
+        end
+      }
+    end
   end
 end
