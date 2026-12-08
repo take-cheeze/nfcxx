@@ -48,6 +48,11 @@ module NfcxxMrbbc
     Helper.new(name: "nfcxx-state-records", var: "NFCXX_STATE_RECORDS_BACKEND",
                build: %w[scripts/nfcxx-state.rb scripts/nfcxx-state-records-main.rb], stale: %w[scripts/nfcxx-state-records.rb],
                status: false),
+    Helper.new(name: "nfcxx-early-exit", var: "NFCXX_EARLY_EXIT_BACKEND",
+               build: %w[scripts/nfcxx-early-exit.rb], stale: [], status: true, script: "nfcxx-early-exit.rb"),
+    Helper.new(name: "nfcxx-link", var: "NFCXX_LINK_BACKEND",
+               build: %w[scripts/nfcxx-link-core.rb scripts/nfcxx-link-main.rb], stale: %w[scripts/nfcxx-link.rb],
+               status: true, script: "nfcxx-link.rb"),
     # (add further helpers here, one entry each)
   ].freeze
 

@@ -630,6 +630,10 @@ jobs:
             # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
             - "scripts/nfcxx-cache-plan.rb"
             - "scripts/nfcxx-early-exit.rb"
+            # the driver's compiled link helper (tests/bc2cpp/run_nfcxx_link.sh)
+            - "scripts/nfcxx-link.rb"
+            - "scripts/nfcxx-link-core.rb"
+            - "scripts/nfcxx-link-main.rb"
             - "scripts/setup-libclang-edg.sh"
             # a glob, as the bash name was: this build step is not a bc2cpp world script
             - "scripts/build-libclang-edg.*"
