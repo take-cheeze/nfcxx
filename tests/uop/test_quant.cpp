@@ -1,10 +1,12 @@
 // The int8 quantization operators QuantizeLinear, DequantizeLinear, MatMulInteger and QLinearMatMul of hir
 // (nfcuop_hir.cpp: shape inference; nfcuop_lower.cpp: lowering to UOps). Split from test_nn.cpp so each translation
 // unit compiles within the CI memory budget.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -226,7 +228,9 @@ static void quant_check() {
     for (bool zp_input : {false, true}) {
       hir::Graph g;
       int x = g.add_input("x", f32, xs), s = g.add_initializer("s", arr(f32, {C}, sv));
-      int z = zp_input ? g.add_input("z", i8, {C}) : g.add_initializer("z", arr(i8, {C}, zv));
+      int z;
+      if (zp_input) z = g.add_input("z", i8, {C});
+      else z = g.add_initializer("z", arr(i8, {C}, zv));
       int q = g.add_node("QuantizeLinear", {x, s, z}, {Attribute::Int("axis", axis)}, "q");
       int d = g.add_node("DequantizeLinear", {q, s, z}, {Attribute::Int("axis", axis)}, "d");
       V wq, wd;
@@ -325,8 +329,14 @@ static void quant_check() {
     const double as_ = values_of(f32, {}, {0.02})[0], ys = values_of(f32, {}, {0.7})[0], az = 7, yz = -5;
     hir::Graph g;
     int a = g.add_input("a", i8, {M, K}), b = g.add_input("b", i8, {K, N});
-    int sb = per_column ? g.add_initializer("sb", arr(f32, {N}, bs)) : g.add_initializer("sb", arr(f32, {}, {bs[0]}));
-    int zb = per_column ? g.add_initializer("zb", arr(i8, {N}, bz)) : g.add_input("zb", i8, {});
+    int sb, zb;
+    if (per_column) {
+      sb = g.add_initializer("sb", arr(f32, {N}, bs));
+      zb = g.add_initializer("zb", arr(i8, {N}, bz));
+    } else {
+      sb = g.add_initializer("sb", arr(f32, {}, {bs[0]}));
+      zb = g.add_input("zb", i8, {});
+    }
     int y = g.add_node("QLinearMatMul", {a, g.add_initializer("sa", arr(f32, {}, {as_})), g.add_initializer("za", arr(i8, {}, {az})), b, sb, zb,
                                          g.add_initializer("sy", arr(f32, {}, {ys})), g.add_initializer("zy", arr(i8, {}, {yz}))}, {}, "y");
     V want;
