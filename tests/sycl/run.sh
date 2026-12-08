@@ -171,15 +171,24 @@ if [ ! -x "$root/build/pathb/cmake/bin/cpfe" ] || [ $have_nfcxx = 0 ] || ! comma
 fi
 export NFCXX_SYCL_NODE=${NFCXX_SYCL_NODE:-node}
 build() { "$root/scripts/sycl-build.rb" --cxx="$nfcxx" "$1.cpp" -o "$out/$1" > "$out/$1.log" 2>&1; }
-for t in vecadd saxpy2d reduce bytes chain matmul usm tables libm groups barvar atomics redcustom slices; do
-  if build $t && [ "$("$out/$t" 2>"$out/$t.err" | tail -1)" = "$t ok" ]; then
+sycl_jobs=$(nproc 2>/dev/null || echo 4)
+wg_tests=(vecadd saxpy2d reduce bytes chain matmul usm tables libm groups barvar atomics redcustom slices)
+wg_pids=()
+for t in "${wg_tests[@]}" trap_div; do
+  while [ "$(jobs -rp | wc -l)" -ge "$sycl_jobs" ]; do sleep 0.02; done
+  (build "$t"; echo $? > "$out/$t.brc") &
+  wg_pids+=($!)
+done
+for p in "${wg_pids[@]}"; do wait "$p" 2>/dev/null || true; done
+for t in "${wg_tests[@]}"; do
+  if [ "$(cat "$out/$t.brc" 2>/dev/null)" = 0 ] && [ "$("$out/$t" 2>"$out/$t.err" | tail -1)" = "$t ok" ]; then
     echo "webgpu     $t: ok"
   else
     echo "webgpu     $t: FAIL"; tail -3 "$out/$t.log" "$out/$t.err" 2>/dev/null; fail=1
   fi
 done
 # a trap: the kernel divides by zero
-if build trap_div; then
+if [ "$(cat "$out/trap_div.brc" 2>/dev/null)" = 0 ]; then
   "$out/trap_div" > "$out/trap_div.out" 2> "$out/trap_div.err"; rc=$?
   if [ $rc = 71 ] && grep -q "division by zero" "$out/trap_div.err"; then echo "webgpu     trap_div: trapped (exit 71)"; else echo "webgpu     trap_div: FAIL (exit $rc)"; cat "$out/trap_div.err"; fail=1; fi
 else echo "webgpu     trap_div: FAIL (build)"; tail -3 "$out/trap_div.log"; fail=1; fi

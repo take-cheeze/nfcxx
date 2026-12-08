@@ -326,8 +326,10 @@ jobs:
         if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
         uses: actions/cache@v6
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-v1
+          path: |
+            ~/.cache/ms-playwright
+            ~/.local/share/pw
+          key: playwright-chromium-${{ runner.os }}-v2
 
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
@@ -701,9 +703,9 @@ jobs:
           - name: SYCL on WebGPU and Vulkan (host path, Chromium's WebGPU through Playwright, lavapipe for Vulkan)
             run: |
               sudo apt-get install -y -q spirv-tools libvulkan-dev mesa-vulkan-drivers
-              npm install --prefix "$RUNNER_TEMP/pw" playwright
-              "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
-              NFCXX_PLAYWRIGHT="$RUNNER_TEMP/pw/node_modules/playwright" tests/sycl/run.sh
+              [ -d "$HOME/.local/share/pw/node_modules/playwright" ] || npm install --prefix "$HOME/.local/share/pw" playwright
+              "$HOME/.local/share/pw/node_modules/.bin/playwright" install --with-deps chromium
+              NFCXX_PLAYWRIGHT="$HOME/.local/share/pw/node_modules/playwright" tests/sycl/run.sh
     name: ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -740,8 +742,10 @@ jobs:
         if: matrix.name == 'SYCL on WebGPU and Vulkan (host path, Chromium''s WebGPU through Playwright, lavapipe for Vulkan)'
         uses: actions/cache@v6
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-v1
+          path: |
+            ~/.cache/ms-playwright
+            ~/.local/share/pw
+          key: playwright-chromium-${{ runner.os }}-v2
 
       - name: ${{ matrix.name }}
         run: ${{ matrix.run }}
@@ -759,7 +763,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [build, test, arm-build, arm-test, macos-suites, pathb-changes, pathb-build, pathb-test,
-      mrbc-rb, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
       cext2mrbgem, mrbbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -1030,11 +1034,6 @@ jobs:
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-emit-hip
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=nfcxx-sanitize
           bash tests/bc2cpp/run_parallel.sh <<'CMDS'
-          # The native worlds run serially within a shard and are the longest commands: four shards, started first.
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/4
-          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 3/4
           bundle exec ruby tests/bc2cpp/mrbbc_backend.rb
           bundle exec ruby tests/bc2cpp/mrbbc_each_char.rb
           bundle exec ruby tests/bc2cpp/mrbbc_exceptions.rb
@@ -1104,6 +1103,44 @@ jobs:
 
       - name: Golden, CLI and integration tests against the fork's mrbc
         run: tests/bc2cpp/run_mrbc_rb.sh
+
+  mrbbc-worlds:
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUBY_YJIT_ENABLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libuv1-dev pkg-config
+
+      - name: Restore the mrbbc runtime objects
+        uses: actions/cache@v6
+        with:
+          path: build/mrbbc/rt-cache
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+
+      - name: Native mrbbc worlds (4 shards in parallel)
+        run: |
+          git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp
+          scripts/setup-mrbbc.sh
+          scripts/setup-qbe.sh
+          bash tests/mrbbc/runtime/onigmo.sh > /dev/null
+          bash tests/bc2cpp/run_parallel.sh <<'CMDS'
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 0/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 1/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 2/4
+          bundle exec ruby tests/bc2cpp/run_worlds.rb --backend mrbbc --shard 3/4
+          CMDS
 
   # mrbc-snapshot: the oracle-free verification. bc2cpp/tools/mrbc_rb/snapshot.txt (and snapshot_world.txt for the inputs of the pinned
   # world; the world commit in its header is informational, a pin bump alone does not fail: keys are content hashes) records, per input (content hash of the file
