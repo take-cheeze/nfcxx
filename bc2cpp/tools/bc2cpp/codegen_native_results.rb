@@ -236,6 +236,8 @@ class CodeGen
     owners.to_h do |owner|
       kind = NativeResultFacts.kind(name, owner)
       return nil unless kind && NativeDirect.registration_count(name, owner, paths) == 1
+      # SELF_RESULTS: the receiver here is any instance the name reaches, so only an owner nothing subclasses.
+      return nil if NativeResultFacts.self_result?(name, owner) && !@closed_world.native_subclass_free?([owner])
       return nil if kind.is_a?(String) && !@closed_world.native_class_constant_stable?(kind)
 
       [owner, kind]
